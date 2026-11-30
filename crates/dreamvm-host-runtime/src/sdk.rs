@@ -817,9 +817,55 @@ impl InitGate {
 
 struct InitPanicGuard(InitGate);
 
+/// Reports a body that unwinds before settling readiness. Once readiness is
+/// settled, its drop is a no-op.
 impl Drop for InitPanicGuard {
     fn drop(&mut self) {
         self.0.mark_failed(ProcessExit::stop("rust_panic"));
+    }
+}
+
+#[cfg(test)]
+mod init_gate_tests {
+    use super::*;
+
+    /// Spawns `spec` and waits until its readiness gate is freed.
+    fn gate_freed_after_exit<H>(node: &Node, spec: ProcessSpec<H>) -> bool {
+        let (gate, _ready) = InitGate::new(None);
+        let gate_alive = Arc::downgrade(&gate.0);
+        let (core_spec, _, _) = spec.into_core_spec(node.clone(), gate);
+        node.core.spawn_process(core_spec).expect("process starts");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate_alive.strong_count() > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    #[test]
+    fn a_finished_async_or_thread_process_frees_its_readiness_gate() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let node = vm.node();
+        assert!(gate_freed_after_exit(
+            node,
+            ProcessSpec::async_task(|_ctx| async { Ok(()) })
+        ));
+        assert!(gate_freed_after_exit(
+            node,
+            ProcessSpec::async_task(|_ctx| async { Err(ProcessExit::normal()) })
+        ));
+        assert!(gate_freed_after_exit(
+            node,
+            ProcessSpec::thread(|_ctx| Ok(()))
+        ));
+        assert!(gate_freed_after_exit(
+            node,
+            ProcessSpec::thread(|_ctx| Err(ProcessExit::normal()))
+        ));
+        let _ = vm.stop_blocking();
     }
 }
 
@@ -1613,11 +1659,11 @@ impl ProcessSpec<home::AsyncTask> {
                     match factory(ctx).await {
                         Ok(()) => {
                             init_gate.mark_ready();
-                            core::mem::forget(panic_guard);
+                            drop(panic_guard);
                         }
                         Err(exit) => {
                             init_gate.mark_failed(exit.clone());
-                            core::mem::forget(panic_guard);
+                            drop(panic_guard);
                             if exit.reason_atom != "normal" {
                                 let atom_id = node.core.inner.atoms.intern(&exit.reason_atom);
                                 let _ = exit_ctx
@@ -1665,7 +1711,7 @@ impl ProcessSpec<home::Thread> {
                         Ok(()) => init_gate.mark_ready(),
                         Err(exit) => init_gate.mark_failed(exit.clone()),
                     }
-                    core::mem::forget(panic_guard);
+                    drop(panic_guard);
                     res.map_err(|e| e.reason_atom)
                 });
                 (spec, true)
@@ -4567,7 +4613,9 @@ where
         pid: cpid,
         _account: account,
     };
-    let service = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // Every callback that can unwind runs here, while releasing the reserved
+    // pid still retracts the process and its name.
+    let (service, trap_exit) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
         dreamvm_resources::core_resource::with_core_resource_owner(owner.clone(), || {
             let mut init_ctx = ServiceInitContext {
@@ -4575,10 +4623,10 @@ where
                 owner: &owner,
                 node,
             };
-            init(&mut init_ctx)
+            init(&mut init_ctx).map(|service| (service, S::trap_exit()))
         })
     })) {
-        Ok(Ok(service)) => service,
+        Ok(Ok(started)) => started,
         Ok(Err(error)) => {
             inner.dir.release_pid(raw_pid);
             return Err(error);
@@ -4623,7 +4671,7 @@ where
         young_cap: 256,
         old_cap: 256,
         mem_opts: dreamvm_core_actor::SpawnMemOpts {
-            trap_exit: S::trap_exit(),
+            trap_exit,
             ..dreamvm_core_actor::SpawnMemOpts::default()
         },
         group_leader,

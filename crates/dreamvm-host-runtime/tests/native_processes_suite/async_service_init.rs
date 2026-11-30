@@ -154,3 +154,48 @@ fn the_init_awaits_a_process_on_the_same_scheduler() {
     assert_eq!(reply, atom("warm"));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// A service with an asynchronous call handler whose `trap_exit` panics.
+struct PanickingTrap;
+
+impl TypedGenServer for PanickingTrap {
+    type Calls = dreamvm_host_runtime::async_calls!(Ping);
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn trap_exit() -> bool {
+        panic!("trap_exit panicked");
+    }
+}
+
+impl dreamvm_host_runtime::AsyncHandleCall<Ping> for PanickingTrap {
+    async fn handle_call(
+        &mut self,
+        _: Ping,
+        _: &mut dreamvm_host_runtime::SerializedServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        TypedCallReply::Reply(atom("pong"))
+    }
+}
+
+/// A start that panics in a service callback reports the panic and leaves
+/// the reserved name free for the next start.
+#[test]
+fn a_panicking_service_start_releases_its_name() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let started = node.spawn_service_blocking(ServiceSpec::typed(|| PanickingTrap).named("trap"));
+    assert!(
+        matches!(
+            started,
+            Err(dreamvm_host_runtime::SpawnError::FactoryPanicked { .. })
+        ),
+        "the start reports the panic"
+    );
+    assert!(node.whereis("trap").is_none());
+    let handle = node
+        .spawn_service_blocking(warmed_spec().named("trap"))
+        .expect("the name is free again");
+    drop(handle);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
