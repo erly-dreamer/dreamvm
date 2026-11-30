@@ -3615,7 +3615,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             return self.system(from, request);
         }
         // gen_server stops on its parent's `EXIT` once it traps exits
-        // (`decode_msg/9` in gen_server.erl), suspended or not.
+        // (`decode_msg/6` in gen_server.erl), suspended or not.
         let parent_exit = S::trap_exit()
             .then_some(self.parent)
             .flatten()

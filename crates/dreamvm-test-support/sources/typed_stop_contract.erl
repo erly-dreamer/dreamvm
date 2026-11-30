@@ -60,7 +60,7 @@ call_crash(Name, Request) ->
     {CallReason, down(Ref)}.
 
 %% A server whose parent exits with `shutdown`. gen_server.erl runs terminate
-%% on its parent's `EXIT` only once it traps exits (`decode_msg/9`); without
+%% on its parent's `EXIT` only once it traps exits (`decode_msg/6`); without
 %% trap_exit the exit signal ends it at once. `Start(Observer)` starts the
 %% server linked to its caller; its terminate tells `Observer`, so the
 %% observer's mailbox after the server's DOWN shows whether terminate ran.
