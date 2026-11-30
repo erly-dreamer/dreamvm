@@ -560,6 +560,24 @@ impl Default for CoreSocketRcvBuf {
     }
 }
 
+impl CoreSocketRcvBuf {
+    /// The buffers and bytes per buffer a zero-length receive reads, bounded
+    /// like an explicit request: at most 1024 buffers of at most
+    /// [`MAX_INET_IO_BYTES`] each.
+    fn plan(self) -> (usize, usize) {
+        let (count, size) = match self {
+            Self::Single(size) => (1, size),
+            Self::Multi { count, size } => (count, size),
+        };
+        (
+            usize::try_from(count).unwrap_or(1).clamp(1, 1024),
+            usize::try_from(size)
+                .unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
+                .clamp(1, MAX_INET_IO_BYTES),
+        )
+    }
+}
+
 struct CoreSocketOtpOpts {
     debug: bool,
     iow: bool,
@@ -5113,21 +5131,12 @@ fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
         Ok(l) => l,
         Err(e) => return BifRet::err(e),
     };
-    let rcvbuf_cfg = res
+    let zero_plan = res
         .otp_opts
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .rcvbuf;
-    let zero_plan = match rcvbuf_cfg {
-        CoreSocketRcvBuf::Single(size) => (1, size),
-        CoreSocketRcvBuf::Multi { count, size } => (count, size),
-    };
-    let zero_plan = (
-        usize::try_from(zero_plan.0).unwrap_or(1).clamp(1, 1024),
-        usize::try_from(zero_plan.1)
-            .unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
-            .clamp(1, MAX_INET_IO_BYTES),
-    );
+        .rcvbuf
+        .plan();
     let flags_i32 = match decode_msg_flags(env, *flags_v) {
         Ok(flags) => flags,
         Err(ret) => return ret,
@@ -5433,7 +5442,8 @@ fn read_stream_now(
     let closed = |output: TrackedBinVec| ReadNow::Error("closed", output.to_vec());
     if want == 0 {
         'reads: for _ in 0..reads {
-            let mut remaining = size;
+            // The whole result stays within one explicit request's bound.
+            let mut remaining = size.min(MAX_INET_IO_BYTES - output.len());
             while remaining > 0 {
                 let take = remaining.min(chunk_cap);
                 match recv_into(&mut output, take) {
@@ -5579,16 +5589,12 @@ fn cbif_prim_socket_nif_recvfrom_safe_4_now<'ctx, 'call, 'vm>(
     };
     // A zero length reads one `{otp, rcvbuf}` buffer, as OTP does.
     let cap = if req_len == 0 {
-        match res
-            .otp_opts
+        res.otp_opts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .rcvbuf
-        {
-            CoreSocketRcvBuf::Single(size) | CoreSocketRcvBuf::Multi { size, .. } => {
-                usize::try_from(size).unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
-            }
-        }
+            .plan()
+            .1
     } else {
         req_len
     };
@@ -5755,17 +5761,16 @@ fn receive_messages_now<'call>(
             .otp_opts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let default_size = match opts.rcvbuf {
-            CoreSocketRcvBuf::Single(size) | CoreSocketRcvBuf::Multi { size, .. } => size,
-        };
         (
             if buf_sz == 0 {
-                usize::try_from(default_size).unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
+                opts.rcvbuf.plan().1
             } else {
                 buf_sz
             },
             if ctrl_sz == 0 {
-                usize::try_from(opts.rcvctrlbuf).unwrap_or(1024)
+                usize::try_from(opts.rcvctrlbuf)
+                    .unwrap_or(1024)
+                    .min(MAX_INET_IO_BYTES)
             } else {
                 ctrl_sz
             },
@@ -8715,6 +8720,24 @@ impl CoreInetBifRegistry {
 mod tests {
     use super::*;
     use dreamvm_core_bif::RegionOwnerBifExt;
+
+    #[test]
+    fn a_configured_receive_plan_is_bounded_like_an_explicit_request() {
+        let huge = 1_i64 << 40;
+        assert_eq!(
+            CoreSocketRcvBuf::Single(huge).plan(),
+            (1, MAX_INET_IO_BYTES)
+        );
+        assert_eq!(
+            CoreSocketRcvBuf::Multi {
+                count: huge,
+                size: huge
+            }
+            .plan(),
+            (1024, MAX_INET_IO_BYTES)
+        );
+        assert_eq!(CoreSocketRcvBuf::default().plan(), (1, 8192));
+    }
 
     #[test]
     fn a_native_sctp_option_reaches_the_kernel_by_number() {
