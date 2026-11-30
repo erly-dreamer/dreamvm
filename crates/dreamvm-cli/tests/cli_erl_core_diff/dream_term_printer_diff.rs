@@ -20,6 +20,7 @@ use crate::support;
 
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use support::{TempDir, dream_bin, otp_root, tempdir};
 
@@ -79,6 +80,10 @@ MultiRecords = term_printer_probe:multi_records(),
 Ids = [self(), make_ref(), EPid, EPort, ERef, {'EXIT', self(), normal}, [self(), make_ref()]],
 "##;
 
+/// Wall bound of one runtime leg. A test runs two serial legs, which must fit under the
+/// nextest cap with room for the probe compile.
+const LEG_BOUND: Duration = Duration::from_secs(60);
+
 /// Runs `expr` after [`TERMS`] with the probe module on the code path. Each runtime gets
 /// its own working directory, so a crash dump from one cannot be mistaken for the other's.
 fn run(dream: bool, otp: &Path, ebin: &Path, expr: &str) -> Output {
@@ -102,7 +107,7 @@ fn run(dream: bool, otp: &Path, ebin: &Path, expr: &str) -> Output {
         .current_dir(&cwd)
         .env("DREAMVM_OTP_ROOT", otp)
         .env("RUST_LOG", "off");
-    let out = command.output().expect("run term printer probe");
+    let out = support::output_bounded(&mut command, LEG_BOUND);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -125,11 +130,18 @@ fn compile_probe(otp: &Path) -> TempDir {
 
 /// Replaces the VM-specific identity numbers in printed text: all numbers of a local pid or
 /// reference (channel `0`), and the channel of a remote one. A local port keeps its number,
-/// which `list_to_port/1` chose. Every other byte is kept.
+/// which `list_to_port/1` chose. Local pids and references keep their component count.
+/// Quoted strings and atoms are data and are kept as printed, like every other byte.
 fn normalize_identities(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
+        if text[i] == b'"' || text[i] == b'\'' {
+            let end = skip_quoted(text, i, text[i]);
+            out.extend_from_slice(&text[i..end]);
+            i = end;
+            continue;
+        }
         let rest = &text[i..];
         let prefix = [&b"#Ref<"[..], b"#Port<", b"<"]
             .into_iter()
@@ -141,7 +153,7 @@ fn normalize_identities(text: &[u8]) -> Vec<u8> {
             out.extend_from_slice(prefix);
             match (groups[0], prefix) {
                 ("0", b"#Port<") => out.extend_from_slice(groups.join(".").as_bytes()),
-                ("0", _) => out.extend_from_slice(b"0.LOCAL"),
+                ("0", _) => out.extend_from_slice(format!("0.LOCAL{}", groups.len()).as_bytes()),
                 (_, _) => {
                     out.extend_from_slice(b"CHANNEL");
                     for group in &groups[1..] {
@@ -279,6 +291,9 @@ fn normalize_braced_at(bytes: &[u8], start: usize, brace_idx: usize) -> Option<(
                 if depth_brace == 0 {
                     if i > entry_start {
                         entries.push(normalize_maps(&bytes[entry_start..i]));
+                    } else if !entries.is_empty() {
+                        // A trailing separator: leave the container as printed.
+                        return None;
                     }
                     if entries.iter().any(|e| e.ends_with(b"...")) {
                         return None;
@@ -313,7 +328,12 @@ fn normalize_braced_at(bytes: &[u8], start: usize, brace_idx: usize) -> Option<(
 fn normalize_identities_keeps_shapes_and_carried_numbers() {
     assert_eq!(
         normalize_identities(b"{<0.65538.1>,#Ref<0.0.0.12351>,<<1,2>>,#Port<0.7>}\r\n"),
-        b"{<0.LOCAL>,#Ref<0.LOCAL>,<<1,2>>,#Port<0.7>}\r\n"
+        b"{<0.LOCAL3>,#Ref<0.LOCAL4>,<<1,2>>,#Port<0.7>}\r\n"
+    );
+    // Quoted data that looks like an identity is not an identity.
+    assert_eq!(
+        normalize_identities(b"{\"<0.1.2>\",'#Ref<0.1.2.3>',<0.1.2>}"),
+        b"{\"<0.1.2>\",'#Ref<0.1.2.3>',<0.LOCAL3>}"
     );
     assert_eq!(
         normalize_identities(b"[<10555.123.45>,#Port<10555.900>,#Ref<10555.3.2.1>]"),
@@ -327,6 +347,8 @@ fn normalize_maps_sorts_entries_preserving_formatting() {
         normalize_maps(b"#{b => 1,a => #{y => 2,x => 1},\"c,d\" => 3}"),
         b"#{\"c,d\" => 3,a => #{x => 1,y => 2},b => 1}"
     );
+    // A trailing separator is not erased.
+    assert_eq!(normalize_maps(b"#{b => 1,a => 2,}"), b"#{b => 1,a => 2,}");
     assert_eq!(
         normalize_maps(b"#term_printer_probe:point{y=1,x=0,printer_probe_zeta=z}"),
         b"#term_printer_probe:point{printer_probe_zeta=z,x=0,y=1}"
@@ -356,12 +378,13 @@ fn display_prints_every_term_like_otp() {
     }
     let [stock_text, dream_text] =
         [&stock, &dream].map(|o| normalize_maps(&normalize_identities(&o.stdout)));
-    assert_eq!(
+    // Latin-1 string characters are raw bytes, not UTF-8: compare bytes.
+    assert!(
+        dream_text == stock_text,
+        "DREAM:\n{}\nOTP:\n{}",
         String::from_utf8_lossy(&dream_text),
         String::from_utf8_lossy(&stock_text)
     );
-    // Latin-1 string characters are raw bytes, not UTF-8.
-    assert_eq!(dream_text, stock_text);
 }
 
 #[test]
@@ -373,6 +396,7 @@ Big = [lists:duplicate(100, $a), lists:seq(1, 50), {a, {b, {c, {d, {e}}}}}, <<1,
        <<"abcdefgh">>, [aaaa, bbbb, cccc], 'a long atom name', {'EXIT', foo},
        fun lists:map/2, [1 | tail], #{1 => 2}, "ab\ncd", 1 bsl 100, 1.5],
 Out = fun(V) -> io:format("~w~n", [V]) end,
+Verdict = fun(Name, V) -> io:format("VERDICT ~s ~w~n", [Name, V]) end,
 [Out(erts_internal:term_to_string(T)) || T <- Ts],
 [Out(erts_internal:term_to_string(T, L)) || T <- Ts, L <- [2, 3, 4, 7]],
 [Out(erts_internal:term_to_string(T, L))
@@ -380,7 +404,7 @@ Out = fun(V) -> io:format("~w~n", [V]) end,
 Out([try erts_internal:term_to_string(x, L) catch C:R:S -> {C, R, hd(S)} end
      || L <- [0, 1, -1, 2147483647, 2147483648, 1 bsl 100, 2.0, [], bad, "10", {10}]]),
 Channelless = fun(Text) -> lists:dropwhile(fun(C) -> C =/= $. end, Text) end,
-Out([erts_internal:term_to_string(I) =:= ToList(I)
+Verdict("identities", [erts_internal:term_to_string(I) =:= ToList(I)
      || {I, ToList} <- [{self(), fun erlang:pid_to_list/1}, {make_ref(), fun erlang:ref_to_list/1},
                         {EPid, fun erlang:pid_to_list/1}, {EPort, fun erlang:port_to_list/1},
                         {ERef, fun erlang:ref_to_list/1},
@@ -393,24 +417,47 @@ Parse = fun(M) ->
             Back =:= M
         end,
 Trunc = fun(M, L) ->
+            %% A truncated print is a prefix of the full print plus "... ".
             S = erts_internal:term_to_string(M, L),
-            lists:suffix("...", S) andalso length(S) =< L + 3
+            Full = erts_internal:term_to_string(M),
+            lists:suffix("... ", S) andalso S =/= Full
+                andalso lists:prefix(lists:sublist(S, length(S) - 4), Full)
         end,
-Out([Parse(M) || M <- MultiMaps]),
-Out([[Trunc(M, L) || L <- [2, 3, 4]] || M <- MultiMaps]),
+Verdict("map-roundtrip", [Parse(M) || M <- MultiMaps]),
+Verdict("map-truncation", [[Trunc(M, L) || L <- [2, 3, 4]] || M <- MultiMaps]),
 [Out(erts_internal:term_to_string(R, L)) || R <- MultiRecords, L <- [2, 3, 4, 7]],
-Out([[Trunc(R, L) || L <- [26, 27]] || R <- MultiRecords]),
+Verdict("record-truncation", [[Trunc(R, L) || L <- [26, 27]] || R <- MultiRecords]),
 [io:format("REC:~ts~n", [erts_internal:term_to_string(R)]) || R <- MultiRecords],
-Out([Parse(maps:from_list([{I, {I}} || I <- lists:seq(1, N)])) || N <- [33, 100, 1000]]),
+Verdict("large-map-roundtrip", [Parse(maps:from_list([{I, {I}} || I <- lists:seq(1, N)])) || N <- [33, 100, 1000]]),
 halt().
 "##;
     let [stock, dream] = [false, true].map(|dream| run(dream, &otp, &ebin, expr));
     let [stock_norm, dream_norm] = [&stock, &dream].map(|o| normalize_maps(&o.stdout));
     let stock_text = String::from_utf8_lossy(&stock_norm);
-    let identities = format!("[{}]\n", ["true"; 15].join(","));
+    // The oracle itself must report every independent check as true, so equal
+    // `false` verdicts from both VMs cannot pass.
+    for (name, expected) in [
+        (
+            "identities",
+            "[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true]",
+        ),
+        ("map-roundtrip", "[true,true,true,true]"),
+        (
+            "map-truncation",
+            "[[true,true,true],[true,true,true],[true,true,true],[true,true,true]]",
+        ),
+        ("record-truncation", "[[true,true],[true,true]]"),
+        ("large-map-roundtrip", "[true,true,true]"),
+    ] {
+        let line = format!("VERDICT {name} {expected}\n");
+        assert!(
+            stock_text.contains(&line),
+            "OTP oracle lacks `{line}`: {stock_text}"
+        );
+    }
     assert!(
-        stock_text.contains(&identities) && stock_text.ends_with("[true,true,true]\n"),
-        "OTP oracle: {stock_text}"
+        dream_norm == stock_norm,
+        "DREAM:\n{}\nOTP:\n{stock_text}",
+        String::from_utf8_lossy(&dream_norm)
     );
-    assert_eq!(String::from_utf8_lossy(&dream_norm), stock_text);
 }

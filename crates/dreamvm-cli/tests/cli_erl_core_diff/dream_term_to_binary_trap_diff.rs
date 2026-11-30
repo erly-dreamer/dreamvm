@@ -15,31 +15,33 @@ const CORPUS: &str = r#"-module(large_etf_yield_corpus).
 main() ->
     Big = lists:seq(1, 1000000),
     Encoded = term_to_binary(Big),
+    %% Each case is {Name, Codec, Summarize}: only `Codec` runs inside the
+    %% observed window; `Summarize` (digest, roundtrip) runs after it.
     Cases = [
-        {term_to_binary, fun() ->
-            Bytes = iolist_to_binary(term_to_binary(Big)),
-            {byte_size(Bytes), erlang:md5(Bytes), binary_to_term(Bytes) =:= Big}
-        end},
-        {term_to_binary_opts, fun() ->
-            Bytes = iolist_to_binary(term_to_binary(Big, [{minor_version, 1}])),
-            {byte_size(Bytes), erlang:md5(Bytes), binary_to_term(Bytes) =:= Big}
-        end},
-        {term_to_iovec, fun() ->
-            Bytes = iolist_to_binary(term_to_iovec(Big)),
-            {byte_size(Bytes), erlang:md5(Bytes), binary_to_term(Bytes) =:= Big}
-        end},
-        {binary_to_term, fun() ->
-            Term = binary_to_term(Encoded),
-            {length(Term), erlang:phash2(Term), Term =:= Big}
-        end}
+        {term_to_binary,
+         fun() -> term_to_binary(Big) end,
+         fun(Out) -> encoded_digest(Out, Big) end},
+        {term_to_binary_opts,
+         fun() -> term_to_binary(Big, [{minor_version, 1}]) end,
+         fun(Out) -> encoded_digest(Out, Big) end},
+        {term_to_iovec,
+         fun() -> term_to_iovec(Big) end,
+         fun(Out) -> encoded_digest(Out, Big) end},
+        {binary_to_term,
+         fun() -> binary_to_term(Encoded) end,
+         fun(Term) -> {length(Term), erlang:phash2(Term), Term =:= Big} end}
     ],
     lists:foreach(
-      fun({Name, F}) ->
-              {Digest, Balanced, SiblingRan} = run_case(F),
+      fun({Name, Codec, Summarize}) ->
+              {Digest, Balanced, SiblingRan} = run_case(Codec, Summarize),
               io:format("LARGEETF ~w ~w ~w ~w~n", [Name, Digest, Balanced, SiblingRan])
       end, Cases).
 
-run_case(F) ->
+encoded_digest(Out, Big) ->
+    Bytes = iolist_to_binary(Out),
+    {byte_size(Bytes), erlang:md5(Bytes), binary_to_term(Bytes) =:= Big}.
+
+run_case(Codec, Summarize) ->
     Parent = self(),
     Phase = ets:new(phase, [public]),
     ets:insert(Phase, {phase, before}),
@@ -47,9 +49,10 @@ run_case(F) ->
         receive go -> ok end,
         erlang:trace(self(), true, [running, {tracer, Parent}]),
         ets:insert(Phase, {phase, inside}),
-        Digest = F(),
+        Out = Codec(),
+        erlang:trace(self(), false, [running]),
         ets:insert(Phase, {phase, finished}),
-        Parent ! {done, self(), Digest}
+        Parent ! {done, self(), Summarize(Out)}
     end),
     Sibling = spawn_link(fun() -> watch(Phase, 0, Parent) end),
     Worker ! go,
@@ -57,10 +60,15 @@ run_case(F) ->
     Sibling ! stop,
     Ticks = receive {ticks, T} -> T after 5000 -> -1 end,
     ets:delete(Phase),
-    Outs = [in_out || {out, _} <- Events],
-    Ins = [in_out || {in, _} <- Events],
-    Balanced = (length(Outs) =:= length(Ins)) andalso (Outs =:= Ins),
+    Kinds = [Kind || {Kind, _} <- Events],
+    %% Tracing starts and stops while the worker runs, so preemption inside the
+    %% codec is exactly an ordered run of [out, in] pairs, at least two of them.
+    Balanced = length(Kinds) >= 4 andalso out_in_pairs(Kinds),
     {Digest, Balanced, Ticks > 0}.
+
+out_in_pairs([out, in | Rest]) -> out_in_pairs(Rest);
+out_in_pairs([]) -> true;
+out_in_pairs(_) -> false.
 
 watch(Phase, Ticks, Parent) ->
     receive
