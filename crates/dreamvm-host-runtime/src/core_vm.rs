@@ -4808,9 +4808,37 @@ struct CoreOsMonService {
     /// Where this worker monitors its `cpu_sup:util` callers. Weak, because the
     /// directory owns this service's process.
     dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
-    /// Each monitored local caller's previous CPU sample, dropped on its `DOWN`
-    /// as `cpu_sup` does (`handle_info({'DOWN', ...})`).
-    cpu_clients: std::collections::HashMap<u64, Arc<[dreamvm_bif_io::os_mon::CpuStat]>>,
+    /// Each monitored local caller's previous CPU sample, keyed by its pid,
+    /// dropped on its monitor's `DOWN` as `cpu_sup`'s measurement loop does.
+    cpu_clients: std::collections::HashMap<u64, CpuClient>,
+    /// This worker's pid, once it monitors a caller.
+    observer: Option<RawWord>,
+}
+
+/// A monitored `cpu_sup:util` caller: its monitor and previous CPU sample.
+#[cfg(feature = "os-mon")]
+struct CpuClient {
+    monitor_ref: u64,
+    previous: Arc<[dreamvm_bif_io::os_mon::CpuStat]>,
+}
+
+/// A worker that stops demonitors the callers it still watches.
+#[cfg(feature = "os-mon")]
+impl Drop for CoreOsMonService {
+    fn drop(&mut self) {
+        let (Some(observer), Some(dir)) = (self.observer, self.dir.upgrade()) else {
+            return;
+        };
+        for (client, entry) in self.cpu_clients.drain() {
+            let _ = dir.send_signal(
+                RawWord(client),
+                dreamvm_core_actor::SignalEnvelope::Demonitor {
+                    observer,
+                    monitor_ref: entry.monitor_ref,
+                },
+            );
+        }
+    }
 }
 
 #[cfg(feature = "os-mon")]
@@ -4825,6 +4853,7 @@ impl CoreOsMonService {
             atoms,
             dir,
             cpu_clients: std::collections::HashMap::new(),
+            observer: None,
         }
     }
 
@@ -4837,26 +4866,37 @@ impl CoreOsMonService {
         client: RawWord,
     ) -> Option<&mut Arc<[dreamvm_bif_io::os_mon::CpuStat]>> {
         if client.as_pid().is_some() && !self.cpu_clients.contains_key(&client.0) {
+            let monitor_ref = dreamvm_core_actor::alloc_kernel_ref_id();
             let monitored = self.dir.upgrade().is_some_and(|dir| {
                 dir.send_signal(
                     client,
                     dreamvm_core_actor::SignalEnvelope::Monitor {
                         observer: self_pid,
-                        monitor_ref: dreamvm_core_actor::alloc_kernel_ref_id(),
+                        monitor_ref,
                         named_target_atom: 0,
                     },
                 )
             });
             if monitored {
-                self.cpu_clients.insert(client.0, Arc::from([]));
+                self.observer = Some(self_pid);
+                self.cpu_clients.insert(
+                    client.0,
+                    CpuClient {
+                        monitor_ref,
+                        previous: Arc::from([]),
+                    },
+                );
             }
         }
-        self.cpu_clients.get_mut(&client.0)
+        self.cpu_clients
+            .get_mut(&client.0)
+            .map(|entry| &mut entry.previous)
     }
 
-    /// Drops the CPU sample of a caller whose monitor reported `DOWN`.
-    fn forget_client(&mut self, client: RawWord) {
-        self.cpu_clients.remove(&client.0);
+    /// Drops the CPU sample of the caller whose monitor `monitor_ref` reported `DOWN`.
+    fn forget_monitor(&mut self, monitor_ref: u64) {
+        self.cpu_clients
+            .retain(|_, entry| entry.monitor_ref != monitor_ref);
     }
 
     fn atom_etf(name: &str) -> EtfTerm {
@@ -5215,21 +5255,23 @@ fn extract_gen_reply_alias_ref(read: &TurnRead<'_, '_>, raw_tag: RawWord) -> Opt
     None
 }
 
-/// The pid in a process monitor's `{'DOWN', Ref, process, Pid, Reason}`.
+/// The monitor in a process monitor's `{'DOWN', Ref, process, Pid, Reason}`.
 #[cfg(feature = "os-mon")]
-fn monitored_down_pid(heap: &RegionOwner, msg: RawWord, atom_down: u32) -> Option<RawWord> {
+fn process_down_ref(heap: &RegionOwner, msg: RawWord) -> Option<u64> {
     if msg.tag() != TAG_TUPLE {
         return None;
     }
-    heap.with_turn_read(msg, |read, _| {
-        let s = read.space_slice(msg.0);
-        let idx = msg.ptr_index();
-        let five = RawWord::header_payload(s.get(idx)?.0) == 5;
-        let pid = *s.get(idx + 4)?;
-        (five && s.get(idx + 1)?.as_atom() == Some(atom_down) && pid.as_pid().is_some())
-            .then_some(pid)
-    })
-    .flatten()
+    let reference = heap
+        .with_turn_read(msg, |read, _| {
+            let s = read.space_slice(msg.0);
+            let idx = msg.ptr_index();
+            (RawWord::header_payload(s.get(idx)?.0) == 5
+                && *s.get(idx + 1)? == RawWord::atom(dreamvm_core_word::ATOM_DOWN)
+                && *s.get(idx + 3)? == RawWord::atom(dreamvm_core_word::ATOM_PROCESS))
+            .then_some(*s.get(idx + 2)?)
+        })
+        .flatten()?;
+    dreamvm_core_actor::read_local_ref_id(heap, reference)
 }
 
 #[cfg(feature = "os-mon")]
@@ -5246,8 +5288,8 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
     ) -> dreamvm_core_actor::homes::ServiceTurnStep {
         use dreamvm_core_actor::homes::ServiceTurnStep;
 
-        if let Some(client) = monitored_down_pid(heap, msg, self.atoms.intern("DOWN")) {
-            self.forget_client(client);
+        if let Some(monitor_ref) = process_down_ref(heap, msg) {
+            self.forget_monitor(monitor_ref);
             return ServiceTurnStep::YieldMore;
         }
         let atom_system = self.atoms.intern("system");
@@ -5928,6 +5970,55 @@ mod os_mon_caller_tests {
             &mut alias_outbound,
         );
         assert!(service.cpu_clients.is_empty(), "the caller's entry is gone");
+        let _ = vm.stop();
+    }
+
+    /// A worker that stops demonitors its callers, so a surviving caller no
+    /// longer lists it in `monitored_by` and never sends it a `DOWN`.
+    #[test]
+    fn a_stopped_cpu_worker_releases_its_caller_monitors() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let (down_tx, down_rx) = mpsc::channel();
+        let (observer, _) = vm
+            .node()
+            .spawn_process_monitored(CoreProcessSpec::async_fn(move |ctx| async move {
+                let _ = down_tx.send(ctx.recv_raw().await);
+            }))
+            .unwrap();
+        let (client, _) = vm
+            .node()
+            .spawn_process_monitored(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+
+        let mut service = CoreOsMonService::new(
+            CoreOsMonKind::Cpu,
+            Arc::clone(&inner.atoms),
+            Arc::downgrade(&inner.dir),
+        );
+        let mut heap = RegionOwner::with_capacity(256, 16);
+        let (mut outbound, mut alias_outbound) = (Vec::new(), Vec::new());
+        let gen_call = inner.atoms.intern("$gen_call");
+        let call = util_call(&mut heap, &inner.atoms, client.raw_pid());
+        let _ = service.step_message(
+            observer.raw_pid(),
+            call,
+            gen_call,
+            0,
+            &mut heap,
+            &mut outbound,
+            &mut alias_outbound,
+        );
+        assert_eq!(service.cpu_clients.len(), 1, "the caller is monitored");
+
+        drop(service);
+        let _ = vm.node().exit_raw(client.raw_pid(), "kill");
+        assert!(
+            down_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "no DOWN reaches a stopped worker"
+        );
         let _ = vm.stop();
     }
 }
