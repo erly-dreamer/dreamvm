@@ -852,6 +852,116 @@ async fn re_arm_during_reconnect_attempt_keeps_one_attempt() {
     assert_eq!(pool.healthy_count(), 1);
 }
 
+/// A connector that panics (in its synchronous factory call or inside its
+/// future) settles its attempt as a connect failure instead of wedging the
+/// entry, so a later re-arm can still bring the peer up.
+#[tokio::test]
+async fn panicking_connector_settles_as_connect_failure() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pool = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        {
+            let calls = Arc::clone(&calls);
+            move |_node| {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                assert!(call != 1, "connector factory panics on call 1");
+                async move {
+                    assert!(call != 2, "connector future panics on call 2");
+                    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+                    Ok::<MockAsyncAdapter, ConnectError>(adapter)
+                }
+            }
+        },
+    );
+    let node = test_node("panicky@localhost");
+
+    async fn wait_for(pool: &Pool<MockAsyncAdapter>, done: impl Fn(&PeerState) -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !done(&pool.peers()[0].state) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    for expected_call in 1..=2 {
+        pool.add_peer(node.clone()).await;
+        wait_for(&pool, |s| matches!(s, PeerState::Failed { .. })).await;
+        assert!(
+            matches!(pool.peers()[0].state, PeerState::Failed { .. }),
+            "call {expected_call}: a panicking connector must settle as Failed; got {:?}",
+            pool.peers()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), expected_call);
+    }
+    let events = pool.poll_events(Duration::from_millis(10)).await;
+    let panics = events
+        .iter()
+        .filter(|e| {
+            matches!(e, PoolEvent::ReconnectFailed { error, .. }
+                if error.to_string().contains("panicked"))
+        })
+        .count();
+    assert_eq!(panics, 2, "got: {events:?}");
+
+    pool.add_peer(node.clone()).await;
+    wait_for(&pool, |s| matches!(s, PeerState::Up)).await;
+    assert_eq!(pool.healthy_count(), 1, "re-arm must recover the peer");
+}
+
+/// A reconnect timer left over from a removed membership must not drive the
+/// re-added peer: the re-added entry keeps its own retry schedule.
+#[tokio::test(start_paused = true)]
+async fn stale_reconnect_timer_does_not_drive_re_added_peer() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pool = Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::from_millis(200),
+                max_attempts: Some(2),
+            },
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        {
+            let calls = Arc::clone(&calls);
+            move |_node| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
+                    ConnectError::message("refused".to_owned()),
+                ))
+            }
+        },
+    );
+    let node = test_node("staletimer@localhost");
+
+    // t=0: attempt 1 fails, the first membership's timer is due at t=200.
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // t=50: re-add; its attempt 1 fails and its own timer is due at t=250.
+    pool.remove_peer(&node).await;
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(175)).await;
+
+    // t=225: only the stale timer has fired, and it must have done nothing.
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(pool.peers()[0].state, PeerState::Reconnecting { .. }),
+        "the stale timer must not run the re-added peer's attempt; got {:?}",
+        pool.peers()
+    );
+
+    // t=325: the re-added peer's own timer ran its final attempt.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(
+        matches!(pool.peers()[0].state, PeerState::Failed { .. }),
+        "got {:?}",
+        pool.peers()
+    );
+}
+
 /// An actor whose adapter closes on its first poll may exit before the
 /// connect path finishes publishing it. Its exit must still settle the
 /// published entry: no peer may be left `Up` with a dead actor.
