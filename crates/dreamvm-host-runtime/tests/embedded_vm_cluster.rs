@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig, VmClusterError};
 use dreamvm_host_runtime::{Delivery, NodeDest, ProcessSpec, ShutdownOutcome, VmConfig};
+#[cfg(feature = "beam-core")]
 use dreamvm_nif::core_codec::OwnedTerm;
-use erly_symbols::{Atom, NodeName, Pid};
+#[cfg(feature = "beam-core")]
+use erly_symbols::Pid;
+use erly_symbols::{Atom, NodeName};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -15,6 +18,8 @@ fn name(text: &str) -> NodeName {
     NodeName::parse(text).expect("valid node name")
 }
 
+// BEAM code on each member reads its node name and sends across the mesh.
+#[cfg(feature = "beam-core")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_named_vms_form_a_mesh_and_deliver_across_it() {
     let a = name("embedded_a@127.0.0.1");
@@ -148,6 +153,8 @@ async fn two_named_vms_form_a_mesh_and_deliver_across_it() {
     }
 }
 
+// The members run a `.beam` probe on OTP's applications, which needs the BEAM runtime.
+#[cfg(feature = "beam-core")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_named_vms_spawn_captured_closures_with_literals_across_the_mesh() {
     let Some(otp) = dreamvm_test::toolchain::OtpInstallation::discover().ok() else {

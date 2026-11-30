@@ -1,7 +1,8 @@
 //! An embedded VM must run, answer evals, receive, and drain just as fast with
 //! a connected-but-idle distribution peer as with no peer at all.
 
-#![cfg(feature = "cluster")]
+// Every case loads OTP applications and evaluates Erlang, which needs the BEAM runtime.
+#![cfg(all(feature = "cluster", feature = "beam-core"))]
 #![forbid(unsafe_code)]
 
 use dreamvm_host_runtime::VmNodeExt;

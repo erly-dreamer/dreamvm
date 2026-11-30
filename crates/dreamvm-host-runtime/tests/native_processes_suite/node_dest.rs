@@ -319,7 +319,8 @@ fn supervisor_specs_follow_otp_validation() {
 /// reference, so neither of the immediate reply's local routes (alias, plain
 /// local pid) matches it. The reply routes by the caller's decoded pid and
 /// reaches the caller's `gen_server:call`.
-#[cfg(feature = "cluster")]
+// The nodes autoload OTP's `gen_server`, which needs the BEAM runtime.
+#[cfg(all(feature = "cluster", feature = "beam-core"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_from_another_node_receives_the_typed_reply() {
     use std::net::SocketAddr;
