@@ -9,12 +9,12 @@ use erly_etf::Term;
 use erly_symbols::Atom;
 
 use crate::core_erlang::error::CoreErlangError;
-use crate::nesting::{MAX_NESTING_DEPTH, Nesting};
 use crate::core_erlang::types::{
     Anno, CAlias, CApply, CBinary, CBitstr, CCall, CCase, CCatch, CClause, CCons, CFun, CLet,
     CLetrec, CLiteral, CMap, CMapPair, COpaque, CPrimop, CReceive, CRecord, CRecordPair, CSeq,
     CTry, CTuple, CValues, CVar, Cerl, FunctionName, Module, VarName,
 };
+use crate::nesting::{MAX_NESTING_DEPTH, Nesting};
 
 type Result<T> = std::result::Result<T, CoreErlangError>;
 
@@ -330,7 +330,11 @@ fn decode_clause_list(term: &Term, field: &'static str) -> Result<Vec<Cerl>> {
     })?;
     items
         .into_iter()
-        .map(|item| decode_role(item, field, "c_clause", |node| matches!(node, Cerl::Clause(_))))
+        .map(|item| {
+            decode_role(item, field, "c_clause", |node| {
+                matches!(node, Cerl::Clause(_))
+            })
+        })
         .collect()
 }
 

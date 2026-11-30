@@ -971,7 +971,10 @@ impl Printer {
     }
 
     fn print_cons_tail(&mut self, mut tail: &Expr) {
-        while let Expr::Cons { head, tail: rest, .. } = tail {
+        while let Expr::Cons {
+            head, tail: rest, ..
+        } = tail
+        {
             self.push(", ");
             self.print_expr(head);
             tail = rest;

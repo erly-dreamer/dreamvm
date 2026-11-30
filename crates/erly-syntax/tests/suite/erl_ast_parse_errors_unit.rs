@@ -461,15 +461,21 @@ fn function_returning_list(elements: usize) -> Term {
 /// `-type t() :: [[...[integer()]...]].` with `levels` list types.
 fn nested_list_type(levels: usize) -> Term {
     let one = || small_int(1);
-    let mut ty = tuple(vec![term_atom("type"), one(), term_atom("integer"), Term::Nil]);
-    for _ in 0..levels {
-        ty = tuple(vec![term_atom("type"), one(), term_atom("list"), list(vec![ty])]);
-    }
-    attribute(
+    let mut ty = tuple(vec![
+        term_atom("type"),
         one(),
-        "type",
-        tuple(vec![term_atom("t"), ty, Term::Nil]),
-    )
+        term_atom("integer"),
+        Term::Nil,
+    ]);
+    for _ in 0..levels {
+        ty = tuple(vec![
+            term_atom("type"),
+            one(),
+            term_atom("list"),
+            list(vec![ty]),
+        ]);
+    }
+    attribute(one(), "type", tuple(vec![term_atom("t"), ty, Term::Nil]))
 }
 
 #[test]

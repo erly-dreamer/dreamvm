@@ -273,7 +273,10 @@ impl fmt::Display for ParseError {
                 write!(f, "invalid Unicode codepoint 0x{value:x} in string")
             }
             ParseError::NestingTooDeep { limit } => {
-                write!(f, "expressions or types nest deeper than the reader limit of {limit}")
+                write!(
+                    f,
+                    "expressions or types nest deeper than the reader limit of {limit}"
+                )
             }
             ParseError::ModuleAttributeMissing => f.write_str("-module attribute missing"),
             ParseError::DuplicateModuleAttribute => f.write_str("duplicate -module attribute"),

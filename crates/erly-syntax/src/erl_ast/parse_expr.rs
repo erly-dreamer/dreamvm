@@ -19,11 +19,11 @@ use crate::erl_ast::decode_helpers::{
     parse_record_name_term, tuple_tag,
 };
 use crate::erl_ast::error::ParseError;
-use crate::nesting::{MAX_NESTING_DEPTH, Nesting};
 use crate::erl_ast::expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, Qualifier,
     ReceiveAfter, RecordFieldInit, UnaryOpKind,
 };
+use crate::nesting::{MAX_NESTING_DEPTH, Nesting};
 
 // ---------------------------------------------------------------------------
 // Public entry points
