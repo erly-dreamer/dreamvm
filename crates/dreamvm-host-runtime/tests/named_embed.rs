@@ -248,6 +248,7 @@ fn named_node_config_debug_redacts_every_cookie() {
 
 /// A stray message sent to the membership service's registered name is
 /// dropped, and `dreamvm_cluster:members/0` keeps answering.
+#[cfg(feature = "beam-core")]
 #[test]
 fn membership_service_survives_a_stray_message() {
     let vm = NamedVm::start_blocking(VmConfig::new(), private_epmd_node("stray@127.0.0.1"))
@@ -293,4 +294,81 @@ fn tls_and_quic_together_are_rejected() {
         matches!(err, NamedNodeError::Node(DistNodeError::InvalidConfig(_))),
         "expected InvalidConfig, got {err:?}"
     );
+}
+
+/// An application that takes the membership service's registered name while
+/// the VM boots fails the named start with the typed spawn error, and the
+/// listener and the owned EPMD are released by the time start returns.
+#[cfg(feature = "beam-core")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_taken_membership_name_fails_start_and_releases_the_node() {
+    use std::process::Command;
+
+    use dreamvm_host_runtime::SpawnError;
+    use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+
+    const APP: &str = "membership_squatter";
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join(format!("{APP}.erl"));
+    std::fs::write(
+        &source,
+        format!(
+            "-module({APP}).\n\
+             -behaviour(application).\n\
+             -export([start/2, stop/1]).\n\
+             start(_Type, _Args) ->\n    \
+                 Pid = spawn(fun() -> receive stop -> ok end end),\n    \
+                 true = register('__dreamvm_cluster_members', Pid),\n    \
+                 {{ok, Pid}}.\n\
+             stop(_State) -> ok.\n"
+        ),
+    )
+    .expect("write the application module");
+    std::fs::write(
+        dir.path().join(format!("{APP}.app")),
+        format!(
+            "{{application, {APP}, [{{vsn, \"1\"}}, {{modules, [{APP}]}}, {{registered, []}}, \
+             {{applications, [kernel, stdlib]}}, {{mod, {{{APP}, []}}}}]}}.\n"
+        ),
+    )
+    .expect("write the application resource file");
+    let mut erlc = Command::new(otp.executable("erlc").expect("erlc"));
+    erlc.arg("-o").arg(dir.path()).arg(&source);
+    let out = output_bounded(&mut erlc, Duration::from_secs(30));
+    assert!(
+        out.status.success(),
+        "erlc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let free_port = || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a free loopback port")
+    };
+    let (epmd, listen) = (free_port(), free_port());
+    let err = NamedVm::start(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(dir.path())
+            .start_application(APP),
+        NamedNodeConfig::new(
+            NodeName::parse("squatted@127.0.0.1").expect("valid node name"),
+            COOKIE,
+        )
+        .epmd(EpmdStrategy::Private, epmd)
+        .listen(listen),
+    )
+    .await
+    .expect_err("the membership name is taken");
+    assert!(
+        matches!(
+            err,
+            NamedNodeError::Membership(SpawnError::AlreadyStarted { .. })
+        ),
+        "expected the typed membership spawn error, got {err:?}"
+    );
+    assert_port_is_free(listen);
+    assert_port_is_free(epmd);
 }

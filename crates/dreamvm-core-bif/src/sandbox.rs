@@ -856,7 +856,9 @@ mod tests {
             );
         }
 
-        // `ets:*` (registered by `dreamvm-ets`, not linked here) needs StatefulIsolate.
+        // `ets:*` is registered by `dreamvm-ets`, which this crate does not link,
+        // and needs StatefulIsolate.
+        assert_eq!(CoreBifRegistry::resolve_by_names("ets", "new", 2), None);
         assert_eq!(
             required_surface_for_mfa("ets", "new", 2),
             SandboxSurface::StatefulIsolate

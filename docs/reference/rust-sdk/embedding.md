@@ -380,7 +380,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   QUIC carries its own TLS settings), or the `SpawnError` of the
   `dreamvm_cluster:members/0` service. `VmCluster::start` returns
   `VmClusterError::Member` for a member that did not start, `Connect` for a
-  failed dial (its source is the handshake or configuration error), and
+  failed dial (its source is the underlying dial error, such as a refused
+  socket connect or a handshake failure), and
   `Mesh` or `Membership` when the members do not converge within the mesh
   deadline, which starts after every dial has connected.
 - `NamedNodeConfig`'s `Debug` output redacts the cookie and per-peer cookies.

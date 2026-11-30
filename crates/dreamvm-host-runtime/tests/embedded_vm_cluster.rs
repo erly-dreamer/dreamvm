@@ -376,3 +376,53 @@ async fn partition_drops_messages_across_the_split_until_heal() {
         );
     }
 }
+
+/// Every member listens on `127.0.0.1`, so a member advertising
+/// `127.0.0.2` cannot be dialled: start reports `Connect` with the dial's
+/// own error as its source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_dial_reports_connect_with_its_source() {
+    let a = name("connect_a@127.0.0.1");
+    let b = name("connect_b@127.0.0.2");
+    let err = VmCluster::start(
+        VmClusterConfig::new("vm-cluster-connect-cookie")
+            .node(a.clone(), VmConfig::new())
+            .node(b.clone(), VmConfig::new()),
+    )
+    .await
+    .expect_err("connect_b's advertised host has no listener");
+    let VmClusterError::Connect {
+        from,
+        to,
+        source: Some(source),
+    } = err
+    else {
+        panic!("expected Connect with a source, got {err:?}");
+    };
+    assert_eq!((from, to), (a, b));
+    assert!(
+        matches!(*source, dreamvm_cluster::DistNodeError::Io(_)),
+        "expected the dial's socket error, got {source:?}"
+    );
+}
+
+/// A `hub_tier` cluster without core members dials nobody, so each worker's
+/// membership stays itself and start reports `Membership` with that view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_tier_membership_timeout_reports_the_incomplete_view() {
+    let a = name("member_a@127.0.0.1");
+    let b = name("member_b@127.0.0.1");
+    let err = VmCluster::start(
+        VmClusterConfig::new("vm-cluster-membership-cookie")
+            .hub_tier([], 1)
+            .node(a.clone(), VmConfig::new())
+            .node(b, VmConfig::new()),
+    )
+    .await
+    .expect_err("workers without a core never converge");
+    let VmClusterError::Membership { node, members } = err else {
+        panic!("expected Membership, got {err:?}");
+    };
+    assert_eq!(node, a);
+    assert_eq!(members, [a]);
+}

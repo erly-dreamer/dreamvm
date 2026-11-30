@@ -593,7 +593,7 @@ pub mod distribution {
     //! or the [`SpawnError`](crate::process::SpawnError) of the service
     //! answering `dreamvm_cluster:members/0`. A cluster failure is a
     //! [`VmClusterError`] naming the member that did not start, the pair whose
-    //! dial failed (with the handshake error as its source), or the member
+    //! dial failed (with the underlying dial error as its source), or the member
     //! whose view of the cluster did not converge before the mesh deadline.
     pub use dreamvm_cluster::{DistNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy};
     #[cfg(feature = "quic")]

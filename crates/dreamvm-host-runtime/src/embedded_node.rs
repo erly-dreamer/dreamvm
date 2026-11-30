@@ -8,7 +8,7 @@
 //! VMs in one process as a verified full mesh sharing one private EPMD.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "quic")]
@@ -44,11 +44,11 @@ struct NamedNodeEpmdReport {
 /// no longer answers.
 pub trait VmNodeExt {
     /// The EPMD address this VM's named node registered with, and whether the
-    /// VM owns that daemon. An owned daemon stops with the VM: its port is free
-    /// once stop returns, or once a drop returns outside a current-thread Tokio
-    /// runtime. A drop inside a current-thread runtime only signals the daemon
-    /// to stop, so the port frees later. `None` when the VM has no named node.
-    /// Fixed when the VM booted.
+    /// VM owns that daemon. An owned daemon stops with the VM, and its port is
+    /// free once [`NamedVm::stop`] or [`NamedVm::stop_blocking`] returns.
+    /// Dropping the VM instead may release the port asynchronously, after the
+    /// drop returns. `None` when the VM has no named node. Fixed when the VM
+    /// booted.
     fn named_node_epmd(&self) -> Option<(SocketAddr, EpmdOwnership)>;
 }
 
@@ -509,8 +509,32 @@ async fn attach(
         .map_err(|_| {
             DistNodeError::InvalidConfig("the VM already has upper-layer hooks".to_owned())
         })?;
-    hooks.ensure_boot_accepting()?;
-    let weak_node = Arc::downgrade(&node);
+    let stop_hooks = Arc::clone(&hooks);
+    let stop_tokio = parts.tokio;
+    vm.core().on_vm_stop(move || {
+        shutdown_hooks_blocking(&stop_tokio, &stop_hooks);
+    });
+    // The membership service starts before peers are accepted, so a failed
+    // start never admits a peer. A failure ends distribution before it is
+    // reported: the listener and an owned EPMD are released when start returns.
+    let started = match spawn_membership_service(vm, Arc::downgrade(&node)).await {
+        Ok(()) => hooks.ensure_boot_accepting().map_err(NamedNodeError::from),
+        Err(error) => Err(NamedNodeError::Membership(error)),
+    };
+    if let Err(error) = started {
+        let _ = hooks.finish_shutdown().await;
+        return Err(error);
+    }
+    vm.core().record_boot_report(NamedNodeEpmdReport {
+        address: epmd_addr,
+        ownership: epmd_ownership,
+    });
+    Ok((hooks, node, listen_addr))
+}
+
+/// Starts the process registered as `__dreamvm_cluster_members`, which answers
+/// `dreamvm_cluster:members/0` with the node's cluster membership.
+async fn spawn_membership_service(vm: &Vm, node: Weak<CoreDreamNode>) -> Result<(), SpawnError> {
     vm.node()
         .spawn_process(
             ProcessSpec::async_task(move |mut ctx| async move {
@@ -522,7 +546,7 @@ async fn attach(
                     let Delivery::Info((req_ref, reply_to)) = delivery else {
                         continue;
                     };
-                    let members: Vec<Atom> = weak_node
+                    let members: Vec<Atom> = node
                         .upgrade()
                         .map(|n| {
                             n.cluster_members()
@@ -538,17 +562,7 @@ async fn attach(
             .registered(Atom::known("__dreamvm_cluster_members")),
         )
         .await
-        .map_err(NamedNodeError::Membership)?;
-    vm.core().record_boot_report(NamedNodeEpmdReport {
-        address: epmd_addr,
-        ownership: epmd_ownership,
-    });
-    let stop_hooks = Arc::clone(&hooks);
-    let stop_tokio = parts.tokio;
-    vm.core().on_vm_stop(move || {
-        shutdown_hooks_blocking(&stop_tokio, &stop_hooks);
-    });
-    Ok((hooks, node, listen_addr))
+        .map(drop)
 }
 
 fn shutdown_hooks_blocking(tokio: &tokio::runtime::Handle, hooks: &Arc<NodeVmHooks>) {
@@ -659,8 +673,8 @@ pub enum VmClusterError {
         from: NodeName,
         /// The member it could not reach.
         to: NodeName,
-        /// The handshake or configuration error, or `None` when the peer could
-        /// not be reached.
+        /// The dial's own error (address resolution, socket connect, TLS, or
+        /// handshake), or `None` when the peer refused the connection.
         #[source]
         source: Option<Box<DistNodeError>>,
     },
