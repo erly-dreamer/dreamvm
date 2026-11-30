@@ -958,7 +958,13 @@ struct AttachedCoreRustlerVm {
 impl Drop for AttachedCoreRustlerVm {
     fn drop(&mut self) {
         let mut map = ATTACHED_VM_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&self.resources_key);
+        // A later attachment under the same key replaced this entry; leave it.
+        if map
+            .get(&self.resources_key)
+            .is_some_and(|entry| entry.as_ptr() == Arc::as_ptr(&self.state))
+        {
+            map.remove(&self.resources_key);
+        }
         ATTACH_GENERATION.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -1120,9 +1126,9 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
         let _ = self.state.domain.drain_callbacks();
     }
 
-    fn drain_finalizers(&self, _limit: usize) {
+    fn drain_finalizers(&self, limit: usize) {
         if self.state.domain.has_pending_callbacks() {
-            let _ = self.state.domain.drain_callbacks();
+            let _ = self.state.domain.drain_callbacks_up_to(limit);
         }
     }
 }
@@ -1529,6 +1535,60 @@ mod tests {
 
         drop(vm_state);
         drop(lease);
+    }
+
+    #[test]
+    fn dropping_an_earlier_lease_keeps_a_later_lease_on_the_same_key() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = SharedColdResourceTable::new();
+        let key = resources.table_id();
+        let first =
+            attach_core_rustler_vm_impl(key, test_callbacks(Arc::clone(&atoms), resources.clone()));
+        let second =
+            attach_core_rustler_vm_impl(key, test_callbacks(Arc::clone(&atoms), resources.clone()));
+        let second_domain = Arc::clone(&lookup_attached_vm_state(key).expect("attached").domain);
+
+        drop(first);
+        let current = lookup_attached_vm_state(key).expect("later lease stays attached");
+        assert!(Arc::ptr_eq(&current.domain, &second_domain));
+        drop(current);
+        drop(second);
+        assert!(lookup_attached_vm_state(key).is_none());
+    }
+
+    struct CountedDestructor(Arc<core::sync::atomic::AtomicUsize>);
+
+    impl Resource for CountedDestructor {
+        const IMPLEMENTS_DESTRUCTOR: bool = true;
+
+        fn destructor(self, _env: Env<'_>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn lease_drain_runs_at_most_the_requested_callbacks() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = SharedColdResourceTable::new();
+        let key = resources.table_id();
+        let lease = attach_core_rustler_vm_impl(key, test_callbacks(atoms, resources.clone()));
+        let domain = Arc::clone(&lookup_attached_vm_state(key).expect("attached").domain);
+        domain.register_resource_type::<CountedDestructor>();
+
+        let destroyed = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..3 {
+            let resource =
+                ResourceArc::new_in_domain(&domain, CountedDestructor(Arc::clone(&destroyed)));
+            let handle = resource.handle().expect("cold handle");
+            assert!(domain.table.retire_handle(handle));
+            drop(resource);
+        }
+
+        lease.drain_finalizers(2);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 2);
+        assert!(domain.has_pending_callbacks());
+        lease.drain_finalizers(usize::MAX);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 3);
     }
 
     fn attach_for_load(dev_reload: bool) -> Box<dyn CoreVmRustlerLease> {

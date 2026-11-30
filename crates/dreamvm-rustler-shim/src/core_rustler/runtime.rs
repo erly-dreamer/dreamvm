@@ -1072,8 +1072,15 @@ impl CoreResourceDomain {
     /// queued `Resource::down` and `Resource::destructor` callbacks inside `CaughtDispatch`,
     /// `with_scheduler_thread`, and `catch_unwind` using a fresh process-independent `Env<'_>`.
     pub fn drain_callbacks(self: &Arc<Self>) -> CoreCallbackDrainReport {
+        self.drain_callbacks_up_to(usize::MAX)
+    }
+
+    /// [`Self::drain_callbacks`] that runs at most `limit` queued callbacks and
+    /// leaves the rest queued for a later drain.
+    pub(crate) fn drain_callbacks_up_to(self: &Arc<Self>, limit: usize) -> CoreCallbackDrainReport {
         let mut report = CoreCallbackDrainReport::default();
         let _caught = CaughtDispatch::new();
+        let mut ran = 0;
 
         loop {
             let table_stats = self.table.drain_finalizers();
@@ -1087,12 +1094,16 @@ impl CoreResourceDomain {
                 }
             }
 
+            if ran == limit {
+                break;
+            }
             let Some(cb) = self.pop_pending_callback() else {
                 if self.table.pending_count() == 0 {
                     break;
                 }
                 continue;
             };
+            ran += 1;
 
             let res = with_core_resource_domain(self, || {
                 dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
