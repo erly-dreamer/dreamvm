@@ -853,7 +853,7 @@ pub struct CoreSocketResource {
     sendfile_source: Mutex<Option<dreamvm_resources::SendfileSource>>,
     /// The process and select handle of a `connect` waiting to complete,
     /// which only that process can cancel (OTP's `connector`).
-    connector: Mutex<Option<(RawWord, Option<u64>)>>,
+    connector: Mutex<Option<(RawWord, u64)>>,
     counters: CoreSocketCounters,
 }
 
@@ -997,8 +997,15 @@ impl CoreSocketResource {
     /// the socket closed or its unowned descriptor invalidated concurrently so
     /// callers do not arm a dead descriptor.
     fn register_select(&self, waiter: CorePendingSelect) -> bool {
+        self.register_operation_select(waiter, None)
+    }
+
+    /// [`Self::register_select`] for an `op` that waits, publishing what the
+    /// wait means for the socket (`accepting`, or `connecting` and its
+    /// connector) together with the select, before the reactor can see it.
+    fn register_operation_select(&self, waiter: CorePendingSelect, op: Option<CoreIoOp>) -> bool {
         let mut requests = self.requests();
-        if self.is_closed() || !self.push_select(waiter) {
+        if self.is_closed() || !self.push_select_for(waiter, op) {
             return false;
         }
         requests.mark_armed(waiter.select_ref);
@@ -1026,12 +1033,28 @@ impl CoreSocketResource {
     }
 
     fn push_select(&self, waiter: CorePendingSelect) -> bool {
+        self.push_select_for(waiter, None)
+    }
+
+    fn push_select_for(&self, waiter: CorePendingSelect, op: Option<CoreIoOp>) -> bool {
         let mut guard = self
             .selects
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.is_closed() || self.raw_fd < 0 || !self.has_valid_poll_target() {
             return false;
+        }
+        match op {
+            Some(CoreIoOp::Accept) => self.set_read_state(ESOCK_STATE_ACCEPTING),
+            Some(CoreIoOp::Connect) => {
+                self.set_write_state(ESOCK_STATE_CONNECTING);
+                *self
+                    .connector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((waiter.caller_pid, waiter.select_ref));
+            }
+            _ => {}
         }
         // OTP keeps SELECTED in the descriptor state once a select was issued.
         match waiter.interest {
@@ -2247,6 +2270,12 @@ impl CoreSocketRegistry {
                 {
                     let mut requests = arc.requests();
                     let activated = requests.drop_pid(dead_pid);
+                    // OTP `essio_down`: with no acceptor left the socket stops
+                    // accepting.
+                    if requests.counts().2 == 0 {
+                        arc.read_state
+                            .fetch_and(!ESOCK_STATE_ACCEPTING, Ordering::AcqRel);
+                    }
                     let mut s_guard = arc
                         .selects
                         .lock()
@@ -3327,6 +3356,25 @@ fn alloc_socket_handle_word(ctx: &mut BifCtx<'_>, cold: &ColdRef) -> RawWord {
     alloc_cold_handle_in_heap(&mut ctx.heap, cold)
 }
 
+/// Whether `w` is a reference, local or external, as `is_reference/1` sees it.
+fn is_reference_word(heap: &HeapMut<'_>, w: RawWord) -> bool {
+    let wu = unwrap_object_word(heap, w);
+    (wu.0 & TAG_MASK) == TAG_BOXED
+        && heap
+            .object_tail(wu, TAG_BOXED)
+            .and_then(|tail| tail.first())
+            .is_some_and(|hdr| match hdr.0 & HDR_SUBTAG_MASK {
+                HDR_LOCAL_REF => true,
+                dreamvm_core_word::HDR_EXTERNAL_ID => {
+                    // The kind is the header flags' low two bits, as
+                    // `is_reference/1` reads them.
+                    dreamvm_core_word::HeaderWord(hdr.0).flags() & 0b11
+                        == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF
+                }
+                _ => false,
+            })
+}
+
 fn parse_select_ref_id(heap: &HeapMut<'_>, w: RawWord) -> Option<u64> {
     let wu = unwrap_object_word(heap, w);
     if (wu.0 & TAG_MASK) == TAG_BOXED
@@ -3581,7 +3629,8 @@ fn raise_invalid_of<'call>(
 }
 
 /// `prim_socket:nif_command/1`: sets the `debug`, `socket_debug`, or
-/// `use_registry` flag. OTP: `esock_command`.
+/// `use_registry` flag. OTP: `esock_command`, which passes any other command
+/// to the I/O backend; the Unix backend's `essio_command` answers `ok` for it.
 pub fn cbif_prim_socket_nif_command_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -3597,7 +3646,7 @@ pub fn cbif_prim_socket_nif_command_1<'ctx, 'call, 'vm>(
         Some("debug") => &reg.debug,
         Some("socket_debug") => &reg.socket_debug,
         Some("use_registry") => &reg.default_use_registry,
-        _ => return raise_invalid_of(env, "command", command),
+        _ => return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
     };
     let Some(on) = read_bool(data) else {
         return raise_invalid_of(env, "data", data);
@@ -3628,6 +3677,29 @@ pub fn cbif_prim_net_nif_command_1<'ctx, 'call, 'vm>(
         .net_debug
         .store(on, Ordering::Release);
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+}
+
+/// OTP `esock_encode_domain`: the domain's name, or its number when it has none.
+fn domain_term(atoms: &AtomTable, domain: i32) -> RawWord {
+    match domain {
+        libc::AF_INET => RawWord::atom(atoms.intern("inet")),
+        libc::AF_INET6 => RawWord::atom(atoms.intern("inet6")),
+        libc::AF_UNIX => RawWord::atom(atoms.intern("local")),
+        libc::AF_UNSPEC => RawWord::atom(atoms.intern("unspec")),
+        other => RawWord::small(i64::from(other)),
+    }
+}
+
+/// OTP `esock_encode_type`: the type's name, or its number when it has none.
+fn type_term(atoms: &AtomTable, socktype: i32) -> RawWord {
+    match socktype {
+        libc::SOCK_STREAM => RawWord::atom(atoms.intern("stream")),
+        libc::SOCK_DGRAM => RawWord::atom(atoms.intern("dgram")),
+        libc::SOCK_RAW => RawWord::atom(atoms.intern("raw")),
+        libc::SOCK_SEQPACKET => RawWord::atom(atoms.intern("seqpacket")),
+        libc::SOCK_RDM => RawWord::atom(atoms.intern("rdm")),
+        other => RawWord::small(i64::from(other)),
+    }
 }
 
 /// OTP `esock_decode_domain`: `inet`, `inet6`, `local`, `unspec`, or a C
@@ -3724,9 +3796,15 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
     let (domain, socktype) = (Domain::from(dom_raw), Type::from(typ_raw));
     let proto = (proto_raw != 0).then(|| Protocol::from(proto_raw));
     let reg = socket_registry_from_env(env);
+    // A restricted policy admits only the plain stream, datagram, and
+    // seqpacket types; a native type number with modifier bits counts as raw.
+    let plain_type = matches!(
+        typ_raw,
+        libc::SOCK_STREAM | libc::SOCK_DGRAM | libc::SOCK_SEQPACKET
+    );
     if !reg.check_net_open(
         matches!(dom_raw, libc::AF_INET | libc::AF_INET6),
-        typ_raw == libc::SOCK_RAW,
+        !plain_type,
     ) {
         return alloc_error_atom(env.ctx, env.atoms, "eacces");
     }
@@ -4073,11 +4151,12 @@ fn handle_socket_would_block<'call>(
     let Some(ref_id) = select_ref else {
         return BifRet::err(BifErr::BadArg);
     };
-    if !res.register_select(CorePendingSelect {
+    let waiter = CorePendingSelect {
         caller_pid: env.self_pid,
         interest,
         select_ref: ref_id,
-    }) {
+    };
+    if !res.register_operation_select(waiter, Some(op)) {
         if res.is_closed() {
             return alloc_error_atom(env.ctx, env.atoms, "closed");
         }
@@ -4092,13 +4171,6 @@ fn handle_socket_would_block<'call>(
     reg.ensure_reactor();
     reg.wake_reactor();
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("select"))))
-}
-
-/// Whether `ret`, from [`handle_socket_would_block`], left the caller
-/// waiting for readiness.
-fn waits(env: &CoreBifEnv<'_, '_, '_>, ret: BifRet<'_>) -> bool {
-    ret.into_result()
-        .is_ok_and(|v| atom_eq(env.atoms, v.raw(), "select"))
 }
 
 /// `{ok, Value}`, or with `{otp, select_read}` and a select handle,
@@ -4230,18 +4302,13 @@ fn cbif_prim_socket_nif_accept_2_now<'ctx, 'call, 'vm>(
             if res.read_state.load(Ordering::Acquire) & ESOCK_STATE_ACCEPTING != 0 {
                 res.counters.accept_rewaited();
             }
-            let ret = handle_socket_would_block(
+            handle_socket_would_block(
                 env,
                 &res,
                 CoreIoOp::Accept,
                 CoreIoInterest::Read,
                 select_ref,
-            );
-            // The socket is accepting only once its wait is registered.
-            if waits(env, ret) {
-                res.set_read_state(ESOCK_STATE_ACCEPTING);
-            }
-            ret
+            )
         }
         Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
     }
@@ -4261,6 +4328,10 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
         Err(ret) => return ret,
     };
     let (ref_raw, addr_raw) = (a1_v.raw(), a2_v.raw());
+    // OTP `nif_connect` checks the handle before the address.
+    if !is_reference_word(&env.ctx.heap, ref_raw) {
+        return BifRet::err(BifErr::BadArg);
+    }
     // OTP answers `{invalid, sockaddr}` for any address it cannot decode.
     let Ok(sa) = decode_sockaddr(env.ctx, env.atoms, addr_raw) else {
         return alloc_nif_invalid(env.ctx, env.atoms, "sockaddr");
@@ -4293,23 +4364,13 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
             if e.kind() == io::ErrorKind::WouldBlock
                 || e.raw_os_error() == Some(libc::EINPROGRESS) =>
         {
-            let ret = handle_socket_would_block(
+            handle_socket_would_block(
                 env,
                 &res,
                 CoreIoOp::Connect,
                 CoreIoInterest::Write,
                 select_ref,
-            );
-            // The connect is pending, and owned, only once its wait is
-            // registered.
-            if waits(env, ret) {
-                res.set_write_state(ESOCK_STATE_CONNECTING);
-                *res.connector
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((env.self_pid, select_ref));
-            }
-            ret
+            )
         }
         Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
     }
@@ -5526,6 +5587,12 @@ fn cbif_prim_socket_nif_recvfrom_safe_4_now<'ctx, 'call, 'vm>(
                 return alloc_error_atom(env.ctx, env.atoms, "closed");
             };
             match recv_res {
+                // OTP `recv_check_result`: a stream's zero-byte read is the
+                // peer's end of stream; an empty datagram is data.
+                Ok(message) if res.socktype == libc::SOCK_STREAM && message.count == 0 => {
+                    res.counters.read_failed();
+                    alloc_error_atom(env.ctx, env.atoms, "closed")
+                }
                 Ok(message) => {
                     // MSG_TRUNC may report the original length; keep initialized bytes.
                     let n = message.count.min(buf.len());
@@ -6615,24 +6682,29 @@ fn execute_getopt_target<'call>(
     native_spec_w: Option<RawWord>,
 ) -> BifRet<'call> {
     match target {
-        ResolvedOptTarget::SocketDomain => {
-            let d = match res.domain {
-                libc::AF_INET => "inet",
-                libc::AF_INET6 => "inet6",
-                libc::AF_UNIX => "local",
-                _ => "unspec",
-            };
-            alloc_ok_tuple(env.ctx, RawWord::atom(env.atoms.intern(d)))
-        }
-        ResolvedOptTarget::SocketType => {
-            let t = match res.socktype {
-                libc::SOCK_STREAM => "stream",
-                libc::SOCK_DGRAM => "dgram",
-                libc::SOCK_RAW => "raw",
-                libc::SOCK_SEQPACKET => "seqpacket",
-                _ => "stream",
-            };
-            alloc_ok_tuple(env.ctx, RawWord::atom(env.atoms.intern(t)))
+        // OTP `esock_getopt_sock_domain` and `_type` ask the kernel.
+        ResolvedOptTarget::SocketDomain | ResolvedOptTarget::SocketType => {
+            let (opt, encode): (i32, fn(&AtomTable, i32) -> RawWord) =
+                if matches!(target, ResolvedOptTarget::SocketDomain) {
+                    (libc::SO_DOMAIN, domain_term)
+                } else {
+                    (libc::SO_TYPE, type_term)
+                };
+            let mut buf = [0u8; 4];
+            {
+                let guard = res
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(sock) = guard.as_ref() else {
+                    return alloc_error_atom(env.ctx, env.atoms, "closed");
+                };
+                if let Err(e) = sock.getsockopt_into(libc::SOL_SOCKET, opt, &mut buf) {
+                    return alloc_io_error(env.ctx, env.atoms, &e);
+                }
+            }
+            let value = encode(env.atoms, leading_i32(&buf));
+            alloc_ok_tuple(env.ctx, value)
         }
         ResolvedOptTarget::SocketProtocol => {
             // OTP `esock_getopt_sock_protocol` answers the number, or
@@ -6885,15 +6957,7 @@ fn execute_getopt_target<'call>(
                 } else {
                     ATOM_FALSE
                 }),
-                1999 => {
-                    let d = match res.domain {
-                        libc::AF_INET => "inet",
-                        libc::AF_INET6 => "inet6",
-                        libc::AF_UNIX => "local",
-                        _ => "unspec",
-                    };
-                    RawWord::atom(env.atoms.intern(d))
-                }
+                1999 => domain_term(env.atoms, res.domain),
                 _ => return alloc_error_atom(env.ctx, env.atoms, "einval"),
             };
             drop(opts);
@@ -7219,19 +7283,10 @@ pub fn cbif_prim_socket_nif_info_1<'ctx, 'call, 'vm>(
         )
     });
     let ctrs_w = alloc_map_from_raw_pairs(env.ctx, &ctr_pairs);
-    let domain_str = match domain {
-        libc::AF_INET => "inet",
-        libc::AF_INET6 => "inet6",
-        libc::AF_UNIX => "local",
-        _ => "unspec",
-    };
-    let type_str = match socktype {
-        libc::SOCK_STREAM => "stream",
-        libc::SOCK_DGRAM => "dgram",
-        libc::SOCK_RAW => "raw",
-        libc::SOCK_SEQPACKET => "seqpacket",
-        _ => "stream",
-    };
+    let (domain_w, type_w) = (
+        domain_term(env.atoms, domain),
+        type_term(env.atoms, socktype),
+    );
     // OTP 29 `prim_socket.erl:266`: `#{protocol := NumProtocol} = nif_info(SockRef)`
     let proto_w = RawWord::small(i64::from(protocol));
     let owner_w = if owner_p == RawWord::NIL {
@@ -7266,10 +7321,7 @@ pub fn cbif_prim_socket_nif_info_1<'ctx, 'call, 'vm>(
     let pairs = [
         (RawWord::atom(env.atoms.intern("counters")), ctrs_w),
         (RawWord::atom(env.atoms.intern("ctype")), ctype_w),
-        (
-            RawWord::atom(env.atoms.intern("domain")),
-            RawWord::atom(env.atoms.intern(domain_str)),
-        ),
+        (RawWord::atom(env.atoms.intern("domain")), domain_w),
         (
             RawWord::atom(env.atoms.intern("num_acceptors")),
             alloc_u64_word(&mut env.ctx.heap, acceptors),
@@ -7285,10 +7337,7 @@ pub fn cbif_prim_socket_nif_info_1<'ctx, 'call, 'vm>(
         (RawWord::atom(env.atoms.intern("owner")), owner_w),
         (RawWord::atom(env.atoms.intern("protocol")), proto_w),
         (RawWord::atom(env.atoms.intern("rstates")), rstates_w),
-        (
-            RawWord::atom(env.atoms.intern("type")),
-            RawWord::atom(env.atoms.intern(type_str)),
-        ),
+        (RawWord::atom(env.atoms.intern("type")), type_w),
         (RawWord::atom(env.atoms.intern("wstates")), wstates_w),
     ];
     let info_w = alloc_map_from_raw_pairs(env.ctx, &pairs);
@@ -7305,10 +7354,15 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
     let [sock_v, op_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let op = atom_name_owned(env.atoms, op_v.raw());
-    let (Some(op), Some(ref_id)) = (op, parse_select_ref_id(&env.ctx.heap, ref_v.raw())) else {
+    let Some(op) = atom_name_owned(env.atoms, op_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if !is_reference_word(&env.ctx.heap, ref_v.raw()) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    // Only a local reference can name an operation of this node; any other
+    // reference finds nothing.
+    let ref_id = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
         Err(ret) => return ret,
@@ -7327,10 +7381,10 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
                 .connector
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_if(|connector| *connector == (env.self_pid, Some(ref_id)));
-            if pending.is_none() {
+                .take_if(|connector| Some(*connector) == ref_id.map(|r| (env.self_pid, r)));
+            let Some((_, ref_id)) = pending else {
                 return alloc_error_atom(env.ctx, env.atoms, "not_found");
-            }
+            };
             res.clear_write_state(ESOCK_STATE_CONNECTING);
             let answer = match reg.cancel_scoped(id, ref_id, None) {
                 CoreCancel::Cancelled => ATOM_OK,
@@ -7340,7 +7394,9 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
         }
         _ => return BifRet::err(BifErr::BadArg),
     };
-    let outcome = reg.cancel_scoped(id, ref_id, Some((kind, env.self_pid)));
+    let outcome = ref_id.map_or(CoreCancel::NotFound, |ref_id| {
+        reg.cancel_scoped(id, ref_id, Some((kind, env.self_pid)))
+    });
     // OTP `essio_cancel_accept_current`: the socket stops accepting once no
     // acceptor is left.
     if kind == CoreRequestKind::Acceptor && res.requests().counts().2 == 0 {
@@ -10826,7 +10882,7 @@ mod tests {
             let res = reg.get_socket(cold.id()).unwrap();
             let s = alloc_socket_handle_word(env.ctx, &cold);
             res.set_write_state(ESOCK_STATE_CONNECTING);
-            *res.connector.lock().unwrap() = Some((env.self_pid, Some(31)));
+            *res.connector.lock().unwrap() = Some((env.self_pid, 31));
             let connecting =
                 || res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0;
 
@@ -11002,7 +11058,7 @@ mod tests {
             let c = alloc_socket_handle_word(env.ctx, &cold);
             let connector = RawWord::small(3);
             res.set_write_state(ESOCK_STATE_CONNECTING);
-            *res.connector.lock().unwrap() = Some((connector, Some(42)));
+            *res.connector.lock().unwrap() = Some((connector, 42));
             let connecting =
                 || res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0;
             // Only the connector finalizes its connect.
@@ -11031,7 +11087,7 @@ mod tests {
             assert!(dreamvm_core_bif::yielding::take_pending_cold_outcome().is_some());
             // The connector's own connect call finalizes its pending connect.
             res.set_write_state(ESOCK_STATE_CONNECTING);
-            *res.connector.lock().unwrap() = Some((env.self_pid, Some(44)));
+            *res.connector.lock().unwrap() = Some((env.self_pid, 44));
             let r = env.ctx.heap.alloc_local_ref(44);
             assert_eq!(
                 nif!(env, cbif_prim_socket_nif_connect_3, [c, r, addr]),
@@ -11282,12 +11338,29 @@ mod tests {
                 nif!(env, cbif_prim_socket_nif_command_1, [c]),
                 Err(BifErr::BadArg)
             );
+            // The Unix backend answers `ok` for a command it does not know.
             let c = command(env, "bogus", Some(truth));
-            let args = [env.ctx.brand_raw(c)];
-            assert!(raised(cbif_prim_socket_nif_command_1(env, &args)));
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_command_1, [c]),
+                Ok(RawWord::atom(ATOM_OK))
+            );
             let c = command(env, "debug", Some(RawWord::small(1)));
             let args = [env.ctx.brand_raw(c)];
-            assert!(raised(cbif_prim_socket_nif_command_1(env, &args)));
+            let _ = dreamvm_core_bif::yielding::take_pending_cold_outcome();
+            assert!(cbif_prim_socket_nif_command_1(env, &args).is_cold_outcome());
+            let reason_raw = match dreamvm_core_bif::yielding::take_pending_cold_outcome()
+                .as_deref()
+            {
+                Some(dreamvm_core_bif::yielding::BifColdOutcome::Exception {
+                    reason_raw, ..
+                }) => *reason_raw,
+                _ => panic!("expected an exception"),
+            };
+            let [invalid, detail] = elems(env, reason_raw)[..] else {
+                panic!("expected {{invalid, Detail}}");
+            };
+            assert_eq!(invalid, atom(env, "invalid"));
+            assert_eq!(elems(env, detail), [atom(env, "data"), RawWord::small(1)]);
             for flag in ["debug", "socket_debug"] {
                 let c = command(env, flag, Some(truth));
                 assert_eq!(
@@ -11393,6 +11466,233 @@ mod tests {
                 res.read_state.load(Ordering::Acquire) & ESOCK_STATE_ACCEPTING,
                 0
             );
+        });
+    }
+
+    #[test]
+    fn a_restricted_policy_refuses_a_native_raw_type_with_modifier_bits() {
+        with_socket_env(|env, reg| {
+            reg.set_net_policy(CoreNetPolicy::EgressAllowlist {
+                cidrs: Arc::from(Vec::new()),
+                allow_ports: Arc::from(Vec::new()),
+                allow_loopback_bind: true,
+                max_connects: u64::MAX,
+                connect_count: Arc::new(AtomicU64::new(0)),
+                audit: None,
+            });
+            let opts = alloc_map_from_raw_pairs(env.ctx, &[]);
+            let inet = atom(env, "inet");
+            let raw_cloexec = RawWord::small(i64::from(libc::SOCK_RAW | libc::SOCK_CLOEXEC));
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_open_4,
+                [inet, raw_cloexec, RawWord::small(0), opts]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "eacces")]);
+            let stream = atom(env, "stream");
+            let tcp = RawWord::small(i64::from(libc::IPPROTO_TCP));
+            let got = nif!(env, cbif_prim_socket_nif_open_4, [inet, stream, tcp, opts]).unwrap();
+            assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK));
+        });
+    }
+
+    #[test]
+    fn info_keeps_a_type_without_a_name_as_its_number() {
+        with_socket_env(|env, _reg| {
+            let opts = alloc_map_from_raw_pairs(env.ctx, &[]);
+            let local = atom(env, "local");
+            let stream_nonblock =
+                RawWord::small(i64::from(libc::SOCK_STREAM | libc::SOCK_NONBLOCK));
+            let opened = nif!(
+                env,
+                cbif_prim_socket_nif_open_4,
+                [local, stream_nonblock, RawWord::small(0), opts]
+            )
+            .unwrap();
+            let s = elems(env, opened)[1];
+            let info = nif!(env, cbif_prim_socket_nif_info_1, [s]).unwrap();
+            assert_eq!(map_field(env, info, "type"), Some(stream_nonblock));
+            assert_eq!(map_field(env, info, "domain"), Some(local));
+            // The kernel reports the type without its modifier bits.
+            let (socket, so_type) = (
+                atom(env, "socket"),
+                RawWord::small(i64::from(libc::SO_TYPE)),
+            );
+            let got = nif!(env, cbif_prim_socket_nif_getopt_3, [s, socket, so_type]).unwrap();
+            assert_eq!(elems(env, got)[1], atom(env, "stream"));
+        });
+    }
+
+    #[test]
+    fn a_wait_that_fails_to_register_publishes_no_operation_state() {
+        with_socket_env(|env, reg| {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            let cold = reg.insert_socket(sock, libc::AF_INET, libc::SOCK_STREAM, 0, env.self_pid);
+            let res = reg.get_socket(cold.id()).unwrap();
+            res.close_socket();
+            for op in [CoreIoOp::Accept, CoreIoOp::Connect] {
+                let ret = handle_socket_would_block(env, &res, op, CoreIoInterest::Write, Some(81));
+                let got = ret.into_result().unwrap().raw();
+                assert_eq!(elems(env, got)[1], atom(env, "closed"));
+            }
+            assert_eq!(
+                res.read_state.load(Ordering::Acquire) & ESOCK_STATE_ACCEPTING,
+                0
+            );
+            assert_eq!(
+                res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING,
+                0
+            );
+            assert!(res.connector.lock().unwrap().is_none());
+
+            // A registered connect wait publishes `connecting` and its connector.
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            let cold = reg.insert_socket(sock, libc::AF_INET, libc::SOCK_STREAM, 0, env.self_pid);
+            let res = reg.get_socket(cold.id()).unwrap();
+            let ret = handle_socket_would_block(
+                env,
+                &res,
+                CoreIoOp::Connect,
+                CoreIoInterest::Write,
+                Some(82),
+            );
+            assert_eq!(ret.into_result().map(|v| v.raw()), Ok(atom(env, "select")));
+            assert_ne!(
+                res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING,
+                0
+            );
+            assert_eq!(*res.connector.lock().unwrap(), Some((env.self_pid, 82)));
+        });
+    }
+
+    #[test]
+    fn connect_and_cancel_check_their_handle_as_otp_does() {
+        with_socket_env(|env, reg| {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            let s = adopt(
+                env,
+                reg,
+                sock,
+                libc::AF_INET,
+                libc::SOCK_STREAM,
+                libc::IPPROTO_TCP,
+            );
+            let addr = {
+                let pairs = [
+                    (atom(env, "addr"), atom(env, "loopback")),
+                    (atom(env, "family"), atom(env, "inet")),
+                    (atom(env, "port"), atom(env, "x")),
+                ];
+                alloc_map_from_raw_pairs(env.ctx, &pairs)
+            };
+            // The handle is checked before the (undecodable) address.
+            let bogus = atom(env, "bogus");
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_connect_3, [s, bogus, addr]),
+                Err(BifErr::BadArg)
+            );
+
+            // An external reference is a reference, but names nothing here.
+            let words = dreamvm_core_word::erly_bridge::external_ref_words(
+                dreamvm_core_word::NodeSlot(1),
+                &[1, 2, 3],
+            )
+            .unwrap();
+            let words = words.as_words();
+            let top = env.ctx.heap.young_top;
+            env.ctx.heap.young[top..top + words.len()].copy_from_slice(words);
+            env.ctx.heap.young_top = top + words.len();
+            let external = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+            let (recv, connect) = (atom(env, "recv"), atom(env, "connect"));
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_cancel_3, [s, recv, external]),
+                Ok(atom(env, "not_found"))
+            );
+            let got = nif!(env, cbif_prim_socket_nif_cancel_3, [s, connect, external]).unwrap();
+            assert_eq!(
+                elems(env, got),
+                [atom(env, "error"), atom(env, "not_found")]
+            );
+        });
+    }
+
+    #[test]
+    fn the_last_acceptor_exiting_stops_the_socket_accepting() {
+        with_socket_env(|env, reg| {
+            let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            listener
+                .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                .unwrap();
+            listener.listen(4).unwrap();
+            let owner = env.self_pid;
+            let l = adopt(
+                env,
+                reg,
+                listener,
+                libc::AF_INET,
+                libc::SOCK_STREAM,
+                libc::IPPROTO_TCP,
+            );
+            let acceptor = RawWord::small(5);
+            env.self_pid = acceptor;
+            let r = env.ctx.heap.alloc_local_ref(91);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_accept_2, [l, r]),
+                Ok(atom(env, "select"))
+            );
+            env.self_pid = owner;
+            reg.on_process_exit(acceptor);
+            let r = env.ctx.heap.alloc_local_ref(92);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_accept_2, [l, r]),
+                Ok(atom(env, "select"))
+            );
+            assert_eq!(info_counter(env, l, "acc_waits"), 0);
+        });
+    }
+
+    #[test]
+    fn recvfrom_on_a_stream_at_end_of_stream_fails_closed() {
+        with_socket_env(|env, reg| {
+            let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+            let s = adopt(
+                env,
+                reg,
+                Socket::from(b),
+                libc::AF_UNIX,
+                libc::SOCK_STREAM,
+                0,
+            );
+            drop(a);
+            let (zero, r) = (RawWord::small(0), env.ctx.heap.alloc_local_ref(95));
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_recvfrom_safe_4,
+                [s, zero, zero, r]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "closed")]);
+            assert_eq!(info_counter(env, s, "read_fails"), 1);
+            // An empty datagram is data.
+            let (c, d) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let s = adopt(
+                env,
+                reg,
+                Socket::from(d),
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM,
+                0,
+            );
+            c.send(b"").unwrap();
+            let r = env.ctx.heap.alloc_local_ref(96);
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_recvfrom_safe_4,
+                [s, zero, zero, r]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK));
         });
     }
 }
