@@ -405,6 +405,33 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     let scoped_val: i64 = scoped_val;
     assert_eq!(scoped_val, 67);
 
+    // Closing one scoped fun drops its idle captures before the scope ends.
+    let node_for_close = node.clone();
+    tokio::task::spawn_blocking(move || {
+        let drops = Arc::new(AtomicUsize::new(0));
+        node_for_close.with_callback_scope(|scope| {
+            let guard = DropCounter(Arc::clone(&drops));
+            let closable = scope
+                .fun(move |(x,): (i64,)| {
+                    let _keep = &guard;
+                    x
+                })
+                .expect("scope.fun");
+            closable.control().close();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while drops.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                1,
+                "a closed scoped fun keeps its captures until scope exit"
+            );
+        });
+    })
+    .await
+    .expect("join close scope task");
+
     let (caught_tag, caught_cls, caught_rsn): (Atom, Atom, Atom) = node
         .eval("fun_probe", "call_stashed_ets", Vec::<i64>::new(), timeout)
         .await

@@ -1337,6 +1337,8 @@ struct ScopeCallReq {
 
 enum ScopeEvent {
     Invoke(ScopeCallReq),
+    /// One scoped fun was closed: drop its handler now, or when its running call returns.
+    Close(usize),
     Shutdown,
 }
 
@@ -1363,6 +1365,18 @@ impl<'scope> ScopeSlotTable<'scope> {
         let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
         self.cv.notify_all();
+    }
+
+    fn close_slot(&self, slot_idx: usize) {
+        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let released = guard
+            .get_mut(slot_idx)
+            .map(|slot| core::mem::replace(slot, ScopeSlotCustody::Closed));
+        self.cv.notify_all();
+        drop(guard);
+        // An idle handler and its captures drop here, outside the lock; a
+        // running call finds the slot closed and drops its handler on return.
+        drop(released);
     }
 
     fn register(&self, slot_idx: usize, handler: ScopedHandler<'scope>) {
@@ -1489,11 +1503,15 @@ impl NativeCallableObj for ScopedProxyCallable {
     }
     fn close(&self) {
         self.local_closed.store(true, Ordering::Release);
-        let _ = self
+        if let Some(tx) = self
             .event_tx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
+            .take()
+        {
+            // The scope has already ended if this fails; its table is cleared.
+            let _ = tx.send(ScopeEvent::Close(self.slot_idx));
+        }
     }
     fn is_closed(&self) -> bool {
         self.local_closed.load(Ordering::Acquire) || self.gate.closed.load(Ordering::Acquire)
@@ -1957,6 +1975,7 @@ impl Node {
                                 let _ = req.reply_tx.send(rep);
                             });
                         }
+                        ScopeEvent::Close(slot_idx) => table_ref.close_slot(slot_idx),
                         ScopeEvent::Shutdown => break,
                     }
                 }
