@@ -8214,7 +8214,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         let (name_label, os_pid) = self
             .port_host
             .port_name_and_os_pid(port)
-            .unwrap_or_else(|| ("port".to_owned(), None));
+            .unwrap_or_else(|| (b"port".to_vec(), None));
         let alloc_cons_on = |h: &mut RegionOwner, head: RawWord, tail: RawWord| -> RawWord {
             h.reserve_young(2);
             let idx = h.young_top;
@@ -8223,9 +8223,9 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             h.young_top = idx + 2;
             RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_YOUNG, idx)
         };
-        let charlist = |h: &mut RegionOwner, s: &str| -> RawWord {
+        let charlist = |h: &mut RegionOwner, s: &[u8]| -> RawWord {
             let mut cur = RawWord::nil();
-            for &b in s.as_bytes().iter().rev() {
+            for &b in s.iter().rev() {
                 cur = alloc_cons_on(h, RawWord::small(i64::from(b)), cur);
             }
             cur

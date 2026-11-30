@@ -311,10 +311,12 @@ pub enum CorePortFraming {
 /// Port target specification (`{spawn, Cmd}` | `{spawn_executable, Path}` | built-in driver).
 #[derive(Clone)]
 pub enum CorePortOpenName {
-    /// `{spawn, Cmd}` executed via `/bin/sh -c <Cmd>`.
-    Spawn(String),
+    /// `{spawn, Cmd}` executed via `/bin/sh -c <Cmd>`. Like every program name
+    /// and argument, the command is the bytes the OS receives: a binary as given,
+    /// a character list UTF-8 encoded (`erts_convert_filename_to_encoding`).
+    Spawn(Vec<u8>),
     /// `{spawn_executable, Path}` executed directly without shell interpolation.
-    SpawnExecutable(String),
+    SpawnExecutable(Vec<u8>),
     /// `{fd, In, Out}`: the VM's own inherited descriptors, with no child process.
     Fd {
         /// The descriptor the port reads.
@@ -337,18 +339,16 @@ pub enum CorePortOpenName {
 }
 
 impl CorePortOpenName {
-    /// The port's `name`: the command it was opened with, or `"In/Out"` for an
-    /// `{fd, In, Out}` port.
+    /// The port's `name`: the bytes of the command it was opened with, or
+    /// `"In/Out"` for an `{fd, In, Out}` port.
     #[must_use]
-    pub fn command(&self) -> String {
+    pub fn command(&self) -> Vec<u8> {
         match self {
-            Self::Spawn(c)
-            | Self::SpawnExecutable(c)
-            | Self::RamFile(c)
-            | Self::TraceIp(c)
-            | Self::TraceFile(c)
-            | Self::Inet(_, c) => c.clone(),
-            Self::Fd { input, output } => format!("{input}/{output}"),
+            Self::Spawn(c) | Self::SpawnExecutable(c) => c.clone(),
+            Self::RamFile(c) | Self::TraceIp(c) | Self::TraceFile(c) | Self::Inet(_, c) => {
+                c.clone().into_bytes()
+            }
+            Self::Fd { input, output } => format!("{input}/{output}").into_bytes(),
         }
     }
 }
@@ -374,12 +374,12 @@ pub struct CorePortOpenOpts {
     pub write: bool,
     /// Environment overrides (`None` clears the variable).
     pub env: Vec<(String, Option<String>)>,
-    /// Working directory (`{cd, Dir}`).
-    pub cd: Option<String>,
-    /// Explicit argv elements (`{args, [...]}` for `spawn_executable`).
-    pub args: Vec<String>,
-    /// Explicit `argv[0]` (`{arg0, Name}` for `spawn_executable`).
-    pub arg0: Option<String>,
+    /// Working directory (`{cd, Dir}`), as the bytes the OS receives.
+    pub cd: Option<Vec<u8>>,
+    /// Explicit argv elements (`{args, [...]}` for `spawn_executable`), as bytes.
+    pub args: Vec<Vec<u8>>,
+    /// Explicit `argv[0]` (`{arg0, Name}` for `spawn_executable`), as bytes.
+    pub arg0: Option<Vec<u8>>,
     /// Output queue busy high watermark.
     pub high_watermark: usize,
     /// Output queue busy low watermark.
@@ -1234,7 +1234,7 @@ impl PortDriver for OsSpawnPortDriver {
 
 #[derive(Clone, Debug)]
 struct PortRuntimeMeta {
-    name_label: String,
+    name_label: Vec<u8>,
     os_pid: Option<u32>,
     framing: CorePortFraming,
     binary_mode: bool,
@@ -1429,7 +1429,7 @@ impl CorePortHost {
             || {
                 // The name's bytes as a Latin-1 atom, cut to the longest atom
                 // (`erts_atom_put(.., ERTS_ATOM_ENC_LATIN1, 1)`).
-                let name: String = command.bytes().take(255).map(char::from).collect();
+                let name: String = command.iter().take(255).map(|&b| char::from(b)).collect();
                 vec![
                     port_trace::word(owner_pid),
                     port_trace::word(RawWord::atom(atoms.intern(&name))),
@@ -1541,8 +1541,9 @@ impl CorePortHost {
                     )));
                 }
                 CorePortOpenName::RamFile(_) | CorePortOpenName::Inet(_, _) => {}
-                CorePortOpenName::Spawn(cmd_str) => {
+                CorePortOpenName::Spawn(cmd_bytes) => {
                     if let Some(factory) = virtual_ports
+                        && let Ok(cmd_str) = core::str::from_utf8(cmd_bytes)
                         && let Some(driver) = factory(cmd_str)
                     {
                         let port = self.table.open_port(
@@ -1552,11 +1553,11 @@ impl CorePortHost {
                             table_cfg,
                             self.trap_host.as_ref(),
                         )?;
-                        self.record_meta(port, cmd_str.clone(), None, &opts);
+                        self.record_meta(port, cmd_bytes.clone(), None, &opts);
                         return Ok(port);
                     }
                     if let Some(cb) = audit {
-                        cb("spawn", cmd_str);
+                        cb("spawn", &String::from_utf8_lossy(cmd_bytes));
                     }
                     return Err(CorePortErr::Io(std::io::Error::from(
                         ErrorKind::PermissionDenied,
@@ -1564,7 +1565,7 @@ impl CorePortHost {
                 }
                 CorePortOpenName::SpawnExecutable(path) => {
                     if let Some(cb) = audit {
-                        cb("spawn_executable", path);
+                        cb("spawn_executable", &String::from_utf8_lossy(path));
                     }
                     return Err(CorePortErr::Io(std::io::Error::from(
                         ErrorKind::PermissionDenied,
@@ -1609,7 +1610,7 @@ impl CorePortHost {
                     table_cfg,
                     self.trap_host.as_ref(),
                 )?;
-                self.record_meta(port, command, None, &opts);
+                self.record_meta(port, command.into_bytes(), None, &opts);
                 lock_poisoned(&self.ram_files).insert(port.0, Arc::downgrade(&state));
                 Ok(port)
             }
@@ -1617,7 +1618,7 @@ impl CorePortHost {
                 let port =
                     self.inet
                         .open(proto, sched_home, owner_pid, opts.binary_mode, table_cfg)?;
-                self.record_meta(port, command, None, &opts);
+                self.record_meta(port, command.into_bytes(), None, &opts);
                 Ok(port)
             }
             CorePortOpenName::TraceIp(command) => {
@@ -1631,7 +1632,7 @@ impl CorePortHost {
                     table_cfg,
                     self.trap_host.as_ref(),
                 )?;
-                self.record_meta(port, command, None, &opts);
+                self.record_meta(port, command.into_bytes(), None, &opts);
                 Ok(port)
             }
             CorePortOpenName::TraceFile(command) => {
@@ -1649,16 +1650,17 @@ impl CorePortHost {
                 )?;
                 let host: Weak<DirectoryIoTrapHost> = Arc::downgrade(&self.trap_host);
                 driver.attach(port, Arc::downgrade(&self.table), host);
-                self.record_meta(port, command, None, &opts);
+                self.record_meta(port, command.into_bytes(), None, &opts);
                 Ok(port)
             }
-            CorePortOpenName::Spawn(cmd_str) => {
+            CorePortOpenName::Spawn(cmd_bytes) => {
                 // As ERTS `spawn_start`: the shell `exec`s the command line,
                 // so the port program replaces the shell.
                 let mut cmd = Command::new("/bin/sh");
-                cmd.arg("-c").arg(format!("exec {cmd_str}"));
+                cmd.arg("-c")
+                    .arg(os_string([b"exec ".as_slice(), &cmd_bytes].concat())?);
                 self.spawn_command_port(
-                    "spawn", cmd_str, cmd, sched_home, owner_pid, table_cfg, &opts,
+                    "spawn", cmd_bytes, cmd, sched_home, owner_pid, table_cfg, &opts,
                 )
             }
             CorePortOpenName::Fd { input, output } => {
@@ -1668,12 +1670,14 @@ impl CorePortHost {
                 if path.is_empty() {
                     return Err(CorePortErr::BadArg);
                 }
-                let mut cmd = Command::new(&path);
-                cmd.args(&opts.args);
+                let mut cmd = Command::new(os_string(path.clone())?);
+                for arg in &opts.args {
+                    cmd.arg(os_string(arg.clone())?);
+                }
                 #[cfg(unix)]
                 if let Some(ref arg0) = opts.arg0 {
                     use std::os::unix::process::CommandExt;
-                    cmd.arg0(arg0);
+                    cmd.arg0(os_string(arg0.clone())?);
                 }
                 self.spawn_command_port(
                     "spawn_executable",
@@ -1691,7 +1695,7 @@ impl CorePortHost {
     fn record_meta(
         &self,
         port: RawWord,
-        name_label: String,
+        name_label: Vec<u8>,
         os_pid: Option<u32>,
         opts: &CorePortOpenOpts,
     ) {
@@ -1701,7 +1705,7 @@ impl CorePortHost {
     fn record_reserved_meta(
         &self,
         port: RawWord,
-        name_label: String,
+        name_label: Vec<u8>,
         os_pid: Option<u32>,
         opts: &CorePortOpenOpts,
     ) {
@@ -1711,7 +1715,7 @@ impl CorePortHost {
     fn record_meta_with_state(
         &self,
         port: RawWord,
-        name_label: String,
+        name_label: Vec<u8>,
         os_pid: Option<u32>,
         opts: &CorePortOpenOpts,
         published: bool,
@@ -1792,7 +1796,7 @@ impl CorePortHost {
     #[allow(clippy::too_many_arguments)]
     fn open_fd_port_with_files(
         &self,
-        name_label: String,
+        name_label: Vec<u8>,
         reader: Option<std::fs::File>,
         writer: Option<std::fs::File>,
         sched_home: u16,
@@ -1959,7 +1963,7 @@ impl CorePortHost {
     fn spawn_command_port(
         &self,
         driver_name: &'static str,
-        name_label: String,
+        name_label: Vec<u8>,
         mut cmd: Command,
         sched_home: u16,
         owner_pid: RawWord,
@@ -1967,7 +1971,7 @@ impl CorePortHost {
         opts: &CorePortOpenOpts,
     ) -> Result<RawWord, CorePortErr> {
         if let Some(ref cd) = opts.cd {
-            cmd.current_dir(cd);
+            cmd.current_dir(os_string(cd.clone())?);
         }
         // As ERTS: a child starts from the VM's environment table, then the
         // port's `{env, ...}` option sets or (with `false`) removes entries.
@@ -2430,7 +2434,8 @@ impl CorePortHost {
     }
 
     /// Returns `(name_label, os_pid)` metadata for a live port (`port_info(Port, name | os_pid)`).
-    pub fn port_name_and_os_pid(&self, port: RawWord) -> Option<(String, Option<u32>)> {
+    /// The name is the command's bytes, which `port_info` lists one character each.
+    pub fn port_name_and_os_pid(&self, port: RawWord) -> Option<(Vec<u8>, Option<u32>)> {
         // A closing port still answers `port_info` while it flushes.
         self.table.port_info(port)?;
         if let Ok(g) = self.metas.lock()
@@ -2439,7 +2444,7 @@ impl CorePortHost {
             return Some((m.name_label.clone(), m.os_pid));
         }
         let drv_name = self.table.port_driver_name(port).unwrap_or("port");
-        Some((drv_name.to_owned(), None))
+        Some((drv_name.as_bytes().to_vec(), None))
     }
 
     /// Returns `erlang:port_info/1` snapshot for `port`.
@@ -3468,13 +3473,13 @@ pub fn parse_core_open_port_args(
                     .ok_or(CorePortErr::BadOpt)?;
                 line_bytes = Some(max);
             } else if key == port_atoms.cd {
-                opts.cd = Some(read_raw_string(src, val).ok_or(CorePortErr::BadOpt)?);
+                opts.cd = Some(read_raw_bytes(src, val).ok_or(CorePortErr::BadOpt)?);
             } else if key == port_atoms.arg0 {
                 saw_argv = true;
-                opts.arg0 = Some(read_raw_string(src, val).ok_or(CorePortErr::BadOpt)?);
+                opts.arg0 = Some(read_raw_bytes(src, val).ok_or(CorePortErr::BadOpt)?);
             } else if key == port_atoms.args {
                 saw_argv = true;
-                opts.args = read_raw_string_list(src, val).ok_or(CorePortErr::BadOpt)?;
+                opts.args = read_raw_bytes_list(src, val).ok_or(CorePortErr::BadOpt)?;
             } else if key == port_atoms.env {
                 opts.env = read_raw_env_list(src, val, port_atoms).ok_or(CorePortErr::BadOpt)?;
             } else if key == port_atoms.busy_limits_port {
@@ -3571,15 +3576,15 @@ pub fn parse_core_open_port_args(
         return Err(CorePortErr::BadArg);
     }
     let kind_atom = name_elems[0].as_atom().ok_or(CorePortErr::BadArg)?;
-    let cmd_str = read_raw_string(src, name_elems[1]).ok_or(CorePortErr::BadArg)?;
+    let cmd = read_raw_bytes(src, name_elems[1]).ok_or(CorePortErr::BadArg)?;
     let name = if kind_atom == port_atoms.spawn {
         if saw_argv {
             return Err(CorePortErr::BadArg);
         }
         // A `{spawn, Command}` whose first word names a linked-in driver opens that driver.
-        resolve_linked_in_driver(&cmd_str).unwrap_or(CorePortOpenName::Spawn(cmd_str))
+        resolve_linked_in_driver(&cmd).unwrap_or(CorePortOpenName::Spawn(cmd))
     } else if kind_atom == port_atoms.spawn_executable {
-        CorePortOpenName::SpawnExecutable(cmd_str)
+        CorePortOpenName::SpawnExecutable(cmd)
     } else if kind_atom == port_atoms.spawn_driver {
         if saw_argv {
             return Err(CorePortErr::BadArg);
@@ -3587,7 +3592,7 @@ pub fn parse_core_open_port_args(
         // `{spawn_driver, Name}` opens only a loaded driver; with none of that name
         // `erts_open_driver` fails with `BADARG` (`erts/emulator/beam/io.c:580-627`).
         // The VM's loaded drivers are its linked-in ones.
-        resolve_linked_in_driver(&cmd_str).ok_or(CorePortErr::BadArg)?
+        resolve_linked_in_driver(&cmd).ok_or(CorePortErr::BadArg)?
     } else {
         let _ = atoms;
         return Err(CorePortErr::BadArg);
@@ -3598,7 +3603,9 @@ pub fn parse_core_open_port_args(
 /// The linked-in driver an `open_port` command names, as OTP's driver lookup does: the
 /// command's first space-delimited word is the driver name and the whole command is
 /// passed to the driver's start callback. `None` means no such driver is linked in.
-fn resolve_linked_in_driver(command: &str) -> Option<CorePortOpenName> {
+/// The linked-in drivers take text commands, so a command that is not UTF-8 names none.
+fn resolve_linked_in_driver(command: &[u8]) -> Option<CorePortOpenName> {
+    let command = core::str::from_utf8(command).ok()?;
     match command.split(' ').next()? {
         "ram_file_drv" => Some(CorePortOpenName::RamFile(command.to_owned())),
         "trace_ip_drv" => Some(CorePortOpenName::TraceIp(command.to_owned())),
@@ -3622,7 +3629,11 @@ fn read_tuple_elems(src: &impl RawWordSource, w: RawWord) -> Option<&[RawWord]> 
     tail.get(1..1 + arity)
 }
 
-fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String> {
+/// A program name, argument or directory as the bytes the OS receives, as
+/// `erts_convert_filename_to_encoding` makes them with the UTF-8 native filename
+/// encoding: a binary is passed as it is, and a character list is UTF-8 encoded.
+/// Anything else (an iolist, a bitstring) is `None`.
+fn read_raw_bytes(src: &impl RawWordSource, mut cur: RawWord) -> Option<Vec<u8>> {
     if is_boxed_word(cur) {
         // Any heap, reference-counted, or sub binary, including a window that
         // starts between bytes; it must hold a whole number of bytes.
@@ -3630,27 +3641,47 @@ fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String>
         if bit_len % 8 != 0 {
             return None;
         }
-        return String::from_utf8(bytes.into_owned()).ok();
+        return Some(bytes.into_owned());
     }
-    let mut out = String::new();
+    let mut out = Vec::new();
     while is_cons_word(cur) {
         let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
-        let ch_i = pair[0].as_small()?;
-        let ch_u = u32::try_from(ch_i).ok()?;
-        out.push(char::from_u32(ch_u)?);
+        let ch = char::from_u32(u32::try_from(pair[0].as_small()?).ok()?)?;
+        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
         cur = pair[1];
     }
     (cur == RawWord::NIL).then_some(out)
 }
 
-fn read_raw_string_list(src: &impl RawWordSource, mut cur: RawWord) -> Option<Vec<String>> {
+/// [`read_raw_bytes`] for a value that must also be text (an environment entry).
+fn read_raw_string(src: &impl RawWordSource, cur: RawWord) -> Option<String> {
+    String::from_utf8(read_raw_bytes(src, cur)?).ok()
+}
+
+fn read_raw_bytes_list(src: &impl RawWordSource, mut cur: RawWord) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     while is_cons_word(cur) {
         let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
-        out.push(read_raw_string(src, pair[0])?);
+        out.push(read_raw_bytes(src, pair[0])?);
         cur = pair[1];
     }
     (cur == RawWord::NIL).then_some(out)
+}
+
+/// The OS form of a program name, argument or directory. Unix takes any bytes;
+/// elsewhere they must be UTF-8.
+fn os_string(bytes: Vec<u8>) -> Result<std::ffi::OsString, CorePortErr> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes)
+            .map(std::ffi::OsString::from)
+            .map_err(|_| CorePortErr::BadArg)
+    }
 }
 
 fn read_raw_env_list(
@@ -3813,7 +3844,7 @@ mod tests {
             .open_port(
                 0,
                 owner_pid,
-                CorePortOpenName::Spawn(cmd),
+                CorePortOpenName::Spawn(cmd.into_bytes()),
                 CorePortOpenOpts::default(),
             )
             .expect_err("table at capacity must fail with SystemLimit");
@@ -3835,7 +3866,7 @@ mod tests {
             .open_port(
                 0,
                 owner_pid,
-                CorePortOpenName::SpawnExecutable("/nonexistent/dreamvm-missing-bin".to_owned()),
+                CorePortOpenName::SpawnExecutable("/nonexistent/dreamvm-missing-bin".into()),
                 CorePortOpenOpts::default(),
             )
             .expect_err("missing executable must fail");
@@ -3874,7 +3905,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(reader),
                 None,
                 0,
@@ -3926,7 +3957,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 None,
                 Some(std::fs::File::from(dup_write)),
                 0,
@@ -4006,7 +4037,7 @@ mod tests {
                 host.trap_host.as_ref(),
             )
             .expect("open stub");
-        host.record_meta(port, "custom_tcp_name".to_owned(), None, &opts);
+        host.record_meta(port, "custom_tcp_name".into(), None, &opts);
 
         // Close transitions into `closing` because `flush()` returned true.
         host.port_close(port, owner_pid, &mut Vec::new())
@@ -4014,7 +4045,7 @@ mod tests {
         assert!(host.table.port_info(port).is_some());
         assert_eq!(
             host.port_name_and_os_pid(port),
-            Some(("custom_tcp_name".to_owned(), None))
+            Some((b"custom_tcp_name".to_vec(), None))
         );
         assert!(host.port_parallelism(port));
 
@@ -4071,7 +4102,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(std::fs::File::from(r_fd)),
                 None,
                 0,
@@ -4143,7 +4174,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 None,
                 Some(std::fs::File::from(write_fd)),
                 0,
@@ -4214,7 +4245,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 None,
                 Some(std::fs::File::from(write_fd)),
                 0,
@@ -4500,7 +4531,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(slave_file),
                 None,
                 0,
@@ -4566,7 +4597,7 @@ mod tests {
             .expect("open pty slave2");
         let port2 = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(slave2),
                 None,
                 0,
@@ -4613,7 +4644,7 @@ mod tests {
         };
         let port3 = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(slave3),
                 None,
                 0,
@@ -4713,7 +4744,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 None,
                 Some(std::fs::File::from(write_fd)),
                 0,
@@ -4778,7 +4809,7 @@ mod tests {
             rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe2");
         let _idle_port = host2
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 None,
                 Some(std::fs::File::from(write_fd2)),
                 0,
@@ -4809,7 +4840,7 @@ mod tests {
             .open_port(
                 0,
                 owner_pid,
-                CorePortOpenName::Spawn("sleep 0.25".to_owned()),
+                CorePortOpenName::Spawn("sleep 0.25".into()),
                 CorePortOpenOpts::default(),
             )
             .expect("open sleep port");
@@ -4879,7 +4910,7 @@ mod tests {
         };
         let err = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 None,
                 Some(std::fs::File::from(
                     read_fd.as_fd().try_clone_to_owned().expect("dup read"),
@@ -4902,7 +4933,7 @@ mod tests {
         };
         let err = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(std::fs::File::from(
                     write_fd.as_fd().try_clone_to_owned().expect("dup write"),
                 )),
@@ -4944,7 +4975,7 @@ mod tests {
         };
         let err = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(std::fs::File::from(
                     master.as_fd().try_clone_to_owned().expect("dup ptmx"),
                 )),
@@ -4967,7 +4998,7 @@ mod tests {
         };
         let err = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 None,
                 Some(std::fs::File::from(
                     master.as_fd().try_clone_to_owned().expect("dup ptmx"),
@@ -4992,7 +5023,7 @@ mod tests {
         set_nonblocking_fd(&nb_file).expect("set O_NONBLOCK on second ptmx");
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(nb_file),
                 None,
                 0,
@@ -5040,7 +5071,7 @@ mod tests {
         let reserved_port = reservation.port();
         host.record_reserved_meta(
             reserved_port,
-            "0/1".to_owned(),
+            "0/1".into(),
             None,
             &CorePortOpenOpts::default(),
         );
@@ -5063,7 +5094,7 @@ mod tests {
         host.mark_meta_published(published_port);
         assert_eq!(
             host.port_name_and_os_pid(published_port),
-            Some(("0/1".to_owned(), None))
+            Some((b"0/1".to_vec(), None))
         );
         host.port_close(published_port, owner_pid, &mut Vec::new())
             .expect("close published port");
@@ -5085,7 +5116,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(std::fs::File::from(in_read_fd)),
                 Some(std::fs::File::from(out_write_fd)),
                 0,
@@ -5133,7 +5164,7 @@ mod tests {
         );
         assert_eq!(
             host.port_name_and_os_pid(port),
-            Some(("0/1".to_owned(), None)),
+            Some((b"0/1".to_vec(), None)),
             "port_info(Port, name) must keep reporting \"0/1\" while flushing after input EOF"
         );
 
@@ -5191,7 +5222,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 Some(std::fs::File::from(in_read_fd)),
                 Some(std::fs::File::from(out_write_fd)),
                 0,
@@ -5247,7 +5278,7 @@ mod tests {
         assert!(host.table.port_info(port).is_some());
         assert_eq!(
             host.port_name_and_os_pid(port),
-            Some(("0/1".to_owned(), None))
+            Some((b"0/1".to_vec(), None))
         );
 
         // 3. `{Port, closed}` must NOT arrive before queued output finishes draining.
@@ -5319,7 +5350,7 @@ mod tests {
         };
         let port = host
             .open_fd_port_with_files(
-                "0/1".to_owned(),
+                "0/1".into(),
                 None,
                 Some(write_file),
                 0,

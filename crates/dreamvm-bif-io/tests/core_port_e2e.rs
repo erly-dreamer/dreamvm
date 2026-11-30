@@ -120,11 +120,11 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::SpawnExecutable("/bin/sh".to_owned()),
+            CorePortOpenName::SpawnExecutable("/bin/sh".into()),
             CorePortOpenOpts {
                 args: vec![
-                    "-c".to_owned(),
-                    "head -c 30; head -c 1 >/dev/null; exit 7".to_owned(),
+                    "-c".into(),
+                    "head -c 30; head -c 1 >/dev/null; exit 7".into(),
                 ],
                 framing: CorePortFraming::Packet(2),
                 binary_mode: true,
@@ -287,7 +287,7 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
             // As in OTP, `spawn` execs its command line, so a command list needs
             // its own shell.
             CorePortOpenName::Spawn(
-                "/bin/sh -c 'echo out1; echo err2 1>&2; echo $CORE_PORT_VAR'".to_owned(),
+                "/bin/sh -c 'echo out1; echo err2 1>&2; echo $CORE_PORT_VAR'".into(),
             ),
             CorePortOpenOpts {
                 framing: CorePortFraming::Line(256),
@@ -295,7 +295,7 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
                 stderr_to_stdout: true,
                 eof: true,
                 env: vec![("CORE_PORT_VAR".to_owned(), Some("env_ok".to_owned()))],
-                cd: Some("/tmp".to_owned()),
+                cd: Some("/tmp".into()),
                 ..Default::default()
             },
         )
@@ -350,7 +350,7 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
             .open_port(
                 0,
                 owner_pid,
-                CorePortOpenName::Spawn("cat <&3 >&4".to_owned()),
+                CorePortOpenName::Spawn("cat <&3 >&4".into()),
                 CorePortOpenOpts {
                     use_stdio: false,
                     framing: CorePortFraming::Packet(1),
@@ -577,7 +577,7 @@ fn otp_differential_line_bare_cr_crlf_eof_and_list_vs_binary_and_env_false() {
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::Spawn("printf 'ab\\rcd\\nef\\r\\ngh\\r'".to_owned()),
+            CorePortOpenName::Spawn("printf 'ab\\rcd\\nef\\r\\ngh\\r'".into()),
             CorePortOpenOpts {
                 framing: CorePortFraming::Line(5),
                 binary_mode: true,
@@ -663,7 +663,7 @@ fn otp_differential_line_bare_cr_crlf_eof_and_list_vs_binary_and_env_false() {
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::Spawn("printf '%s' \"${HOME:-UNSET_OK}\"".to_owned()),
+            CorePortOpenName::Spawn("printf '%s' \"${HOME:-UNSET_OK}\"".into()),
             CorePortOpenOpts {
                 binary_mode: false,
                 eof: true,
@@ -720,7 +720,7 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
             owner_pid,
             CorePortOpenName::Spawn(
                 "/bin/sh -c \"printf '\\000\\000\\000\\005hel'; sleep 0.02; printf 'lo\\000\\000\\000\\003abc'\""
-                    .to_owned(),
+                    .into(),
             ),
             CorePortOpenOpts {
                 framing: CorePortFraming::Packet(4),
@@ -740,8 +740,7 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
             owner_pid,
             CorePortOpenName::Spawn(
                 // The child outlives its port; keep it off the test's stderr.
-                "/bin/sh -c \"printf '\\020\\000\\000\\000'; exec sleep 30\" 2>/dev/null"
-                    .to_owned(),
+                "/bin/sh -c \"printf '\\020\\000\\000\\000'; exec sleep 30\" 2>/dev/null".into(),
             ),
             CorePortOpenOpts {
                 framing: CorePortFraming::Packet(4),
@@ -788,7 +787,7 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::Spawn("sleep 30 2>/dev/null".to_owned()),
+            CorePortOpenName::Spawn("sleep 30 2>/dev/null".into()),
             CorePortOpenOpts {
                 read: true,
                 write: false,
@@ -822,7 +821,7 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::Spawn("head -c 12 >/dev/null".to_owned()),
+            CorePortOpenName::Spawn("head -c 12 >/dev/null".into()),
             CorePortOpenOpts {
                 read: false,
                 write: true,
@@ -857,9 +856,9 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
             .open_port(
                 0,
                 owner_pid,
-                CorePortOpenName::SpawnExecutable("/bin/sleep".to_owned()),
+                CorePortOpenName::SpawnExecutable("/bin/sleep".into()),
                 CorePortOpenOpts {
-                    args: vec!["60".to_owned()],
+                    args: vec!["60".into()],
                     ..Default::default()
                 },
             )
@@ -965,7 +964,7 @@ fn fd_port_opens_over_the_standard_streams_only() {
         .expect("open_port({fd, 0, 1}, [out])");
     assert_eq!(
         host.port_name_and_os_pid(port),
-        Some(("0/1".to_owned(), None))
+        Some((b"0/1".to_vec(), None))
     );
     assert!(
         host.open_port_raw(

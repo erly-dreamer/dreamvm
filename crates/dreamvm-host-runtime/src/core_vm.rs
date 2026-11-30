@@ -4552,10 +4552,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         let (name_label, os_pid) = self
             .port_host
             .port_name_and_os_pid(port)
-            .unwrap_or_else(|| ("port".to_owned(), None));
-        let charlist = |s: &str| -> EtfTerm {
+            .unwrap_or_else(|| (b"port".to_vec(), None));
+        let charlist = |s: &[u8]| -> EtfTerm {
             EtfTerm::List {
-                elements: s.bytes().map(EtfTerm::SmallInteger).collect(),
+                elements: s.iter().copied().map(EtfTerm::SmallInteger).collect(),
                 tail: Box::new(EtfTerm::Nil),
             }
         };

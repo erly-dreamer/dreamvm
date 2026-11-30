@@ -43,6 +43,7 @@ mod dream_os_signal_diff;
 mod dream_port_exit_getifaddrs_diff;
 mod dream_port_lifecycle_diff;
 mod dream_port_monitor_diff;
+mod dream_port_raw_filename_diff;
 mod dream_port_trace_lifecycle_diff;
 mod dream_portable_hash_diff;
 mod dream_prim_tty_init_diff;
