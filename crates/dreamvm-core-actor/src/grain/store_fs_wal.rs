@@ -239,6 +239,33 @@ impl FsWalGrainStore {
         Ok(original_len + frame.len() as u64)
     }
 
+    /// Publish a journal replacement too large for one WAL frame by rewriting the shard's
+    /// WAL, which splits the journal across frames and replaces the file in one rename.
+    /// A failed rewrite leaves the record as it was.
+    fn replace_by_compaction(
+        &self,
+        shard: &mut FsShardState,
+        key: &GrainKey,
+        snapshot: Option<&SnapshotRecord>,
+        journal: &[JournalRecord],
+    ) -> Result<(), StorageError> {
+        if shard.recovery_required {
+            return Err(StorageError::Io(
+                "reopen grain store after an uncertain WAL write".into(),
+            ));
+        }
+        let rec = shard.records.get_mut(key).expect("fenced record");
+        let previous = (rec.snapshot.clone(), core::mem::take(&mut rec.journal));
+        rec.apply_journal_replace(snapshot, journal);
+        if let Err(err) = self.compact_shard_wal(shard) {
+            let rec = shard.records.get_mut(key).expect("fenced record");
+            (rec.snapshot, rec.journal) = previous;
+            return Err(err);
+        }
+        shard.superseded_bytes = 0;
+        Ok(())
+    }
+
     fn compact_shard_wal(&self, shard: &mut FsShardState) -> Result<(), StorageError> {
         let tmp_path = shard.shard_dir.join("wal.log.tmp");
         {
@@ -380,6 +407,9 @@ impl GrainStorageAdapter for FsWalGrainStore {
         let rec = GrainRecordState::fenced_record(&mut shard.records, key, epoch)?;
         rec.check_journal_replace(epoch, snapshot, journal)?;
         let payload = encode_wal_journal_replace(key, epoch, snapshot, journal);
+        if payload.len() > MAX_FRAME_LEN {
+            return self.replace_by_compaction(&mut shard, key, snapshot, journal);
+        }
         let wal_len = self.append_wal_frame(&mut shard, &payload)?;
 
         let key_len = key.grain_type.as_str().len() + key.grain_id.len();

@@ -38,6 +38,7 @@
     '__bif_persist__'/1,
     '__bif_try_replay_effect__'/1,
     '__bif_record_effect__'/1,
+    '__bif_leave_effect__'/0,
     '__bif_schedule_reminder__'/3,
     '__bif_cancel_reminder__'/1,
     '__bif_request_passivate__'/0,
@@ -336,7 +337,13 @@ effect(Label, Fun) when is_function(Fun, 0) ->
         {replayed, Value} ->
             Value;
         live ->
-            Value = Fun(),
+            %% The fun and the effects it performs form one journaled effect.
+            Value =
+                try
+                    Fun()
+                after
+                    '__bif_leave_effect__'()
+                end,
             case '__bif_record_effect__'(Value) of
                 ok ->
                     Value;
@@ -896,6 +903,7 @@ drain_mailbox_envs(Acc) ->
 '__bif_persist__'(_MaybeNewState) -> erlang:nif_error(undef).
 '__bif_try_replay_effect__'(_Label) -> erlang:nif_error(undef).
 '__bif_record_effect__'(_Value) -> erlang:nif_error(undef).
+'__bif_leave_effect__'() -> erlang:nif_error(undef).
 '__bif_schedule_reminder__'(_Name, _Schedule, _Payload) -> erlang:nif_error(undef).
 '__bif_cancel_reminder__'(_ReminderId) -> erlang:nif_error(undef).
 '__bif_request_passivate__'() -> erlang:nif_error(undef).

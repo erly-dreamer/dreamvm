@@ -2236,7 +2236,7 @@ const REPLAY_PROBE_ERL: &str = r#"
 -module(replay_probe).
 -behaviour(dreamvm_grain).
 -export([activate/2, handle_call/3, handle_cast/2]).
--export([register/0, work/0, get/0, boom/0, pings/0, runs/1]).
+-export([register/0, work/0, get/0, boom/0, nested/0, nested_state/0, pings/0, runs/1]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, S}) -> {ok, S}.
@@ -2248,6 +2248,13 @@ handle_call(work, _From, S) ->
 handle_call(notify, _From, _S) ->
     Sent = dreamvm_grain:cast({replay_probe, <<"pings">>}, ping),
     {reply, Sent, Sent};
+handle_call(nested, _From, _S) ->
+    R = dreamvm_grain:effect(outer, fun() ->
+        _ = dreamvm_grain:cast({replay_probe, <<"pings">>}, ping),
+        bump(outer),
+        done
+    end),
+    {reply, R, R};
 handle_call(boom, _From, _S) -> erlang:error(boom);
 handle_call(get, _From, S) -> {reply, S}.
 
@@ -2263,6 +2270,8 @@ register() ->
 work() -> dreamvm_grain:call({replay_probe, <<"w">>}, get).
 get() -> dreamvm_grain:call({replay_probe, <<"n">>}, get).
 boom() -> dreamvm_grain:call({replay_probe, <<"b">>}, get).
+nested() -> dreamvm_grain:call({replay_probe, <<"x">>}, nested).
+nested_state() -> dreamvm_grain:call({replay_probe, <<"x">>}, get).
 pings() -> dreamvm_grain:call({replay_probe, <<"pings">>}, get).
 runs(Name) -> persistent_term:get({?MODULE, Name}, 0).
 "#;
@@ -2404,6 +2413,39 @@ fn beam_committed_replay_runs_no_live_effects() {
         "{outcome:?}"
     );
     assert_error(outcome);
+}
+
+/// An effect is one journal boundary: a cast inside its fun runs with the fun, and replay
+/// returns the effect's recorded result without running the fun or the cast again.
+#[test]
+fn beam_nested_effect_replays_as_one_effect() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut vm, host, _store) = replay_probe_vm(tmp.path());
+    let done = || ExecOutcome::Value(Term::Atom(Atom::known("done")));
+
+    assert_eq!(
+        vm.run_scheduled_etf("replay_probe", "nested", &[])
+            .expect("nested"),
+        done()
+    );
+    assert_eq!(eval_int(&mut vm, "replay_probe", "pings"), 1);
+    assert_eq!(replay_probe_runs(&mut vm, "outer"), 1);
+
+    host.evict_without_passivate_blocking(
+        &GrainKey::from_static("replay_probe", "x"),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        vm.run_scheduled_etf("replay_probe", "nested_state", &[])
+            .expect("replay"),
+        done()
+    );
+    assert_eq!(replay_probe_runs(&mut vm, "outer"), 1, "the fun ran again");
+    assert_eq!(
+        eval_int(&mut vm, "replay_probe", "pings"),
+        1,
+        "the cast ran again"
+    );
 }
 
 /// The interrupted last turn resumes once: recorded effects replay, later effects run

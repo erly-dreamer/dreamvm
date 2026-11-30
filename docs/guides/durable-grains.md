@@ -452,7 +452,9 @@ handle_cast(passivate_now, Count) ->
 - `effect(Label, Fun)`: run `Fun`, journal its return value, and replay the
   recorded result during `journal` crash recovery (pass a deterministic
   idempotency key for external side effects in case a crash occurs before the
-  journal commits). Recovery replays committed turns without running `Fun`,
+  journal commits). Calls, casts, and other effects made inside `Fun` belong to
+  that one effect: they are not journaled on their own, and replay skips them
+  with `Fun`. Recovery replays committed turns without running `Fun`,
   outbound `call/2,3`, `cast/2`, `persist`, or reminder changes again: each
   returns the result the turn recorded, errors included, so a replayed
   `cast/2` or `schedule_reminder/3` returns the outcome it had when it first

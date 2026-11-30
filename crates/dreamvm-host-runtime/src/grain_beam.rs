@@ -230,6 +230,9 @@ enum ReplayStep {
 
 impl BeamActorCell {
     fn replay_step(&mut self) -> ReplayStep {
+        if self.effect_depth > 0 {
+            return ReplayStep::Live;
+        }
         let replay = if self.in_branch_replay {
             TurnReplay::Committed
         } else {
@@ -270,6 +273,9 @@ struct BeamActorCell {
     replay_turn_seq: u64,
     /// The first replayed turn whose effects differ from the ones it recorded.
     replay_diverged: Option<u64>,
+    /// How many `effect/2` funs are running. The outermost effect is one journal boundary:
+    /// the effects its fun performs run live and are neither journaled nor replayed.
+    effect_depth: u32,
     boot_claimed: bool,
     ready: bool,
     boot_abort_err: Option<GrainError>,
@@ -1329,6 +1335,7 @@ fn spawn_beam_grain_actor_process(
             in_branch_replay: false,
             replay_turn_seq: 0,
             replay_diverged: None,
+            effect_depth: 0,
             boot_claimed: false,
             ready: false,
             boot_abort_err: None,
@@ -3144,11 +3151,16 @@ fn record_live_effect_bytes(
 ) -> Result<(), GrainError> {
     let use_cursor = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        let nested = cell.effect_depth > 0;
         let Some(top) = cell.turn_stack.last_mut() else {
             return Ok(());
         };
         if mark_snapshot {
             top.snapshot_on_commit = true;
+        }
+        if nested {
+            // Part of an enclosing `effect/2`, which journals only its own result.
+            return Ok(());
         }
         if !top.should_journal || actor.options.durability != DurabilityMode::Journal {
             return Ok(());
@@ -3196,7 +3208,12 @@ fn impl_bif_try_replay_effect<'call>(
         if cell.turn_stack.is_empty() && !cell.in_branch_replay {
             return env.ret_atom_str("bad_context");
         }
-        cell.replay_step()
+        let step = cell.replay_step();
+        if matches!(step, ReplayStep::Live) {
+            // The fun runs now; `__bif_leave_effect__/0` closes it.
+            cell.effect_depth += 1;
+        }
+        step
     };
 
     match step {
@@ -3221,6 +3238,23 @@ fn impl_bif_try_replay_effect<'call>(
         }
         ReplayStep::Live => env.ret_atom_str("live"),
     }
+}
+
+/// Close the `effect/2` fun that `__bif_try_replay_effect__/1` let run, whether it returned
+/// or raised.
+///
+/// stability: internal
+fn impl_bif_leave_effect<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    if let Some((host, _, _, _, _)) = host_and_vm_for_bif(env)
+        && let Some(actor) = host.beam.actor_for_pid(env.self_pid)
+    {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        cell.effect_depth = cell.effect_depth.saturating_sub(1);
+    }
+    env.ret_atom_str("ok")
 }
 
 /// Record an `EffectCompletion` entry in the durable grain journal.
@@ -6175,6 +6209,13 @@ register_bif!(
     1
 );
 register_bif!(
+    cbif_grain_leave_effect_0,
+    impl_bif_leave_effect,
+    "dreamvm_grain",
+    "__bif_leave_effect__",
+    0
+);
+register_bif!(
     cbif_grain_schedule_reminder_3,
     impl_bif_schedule_reminder,
     "dreamvm_grain",
@@ -6341,6 +6382,7 @@ pub(crate) fn link_anchor() -> usize {
         cbif_grain_persist_1 as *const (),
         cbif_grain_try_replay_effect_1 as *const (),
         cbif_grain_record_effect_1 as *const (),
+        cbif_grain_leave_effect_0 as *const (),
         cbif_grain_schedule_reminder_3 as *const (),
         cbif_grain_cancel_reminder_1 as *const (),
         cbif_grain_request_passivate_0 as *const (),

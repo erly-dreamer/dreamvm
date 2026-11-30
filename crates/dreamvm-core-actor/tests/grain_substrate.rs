@@ -2232,3 +2232,55 @@ fn journal_replace_is_one_fenced_write_on_both_stores() {
     assert_eq!((snap.schema, snap.bytes), (2, b"new".to_vec()));
     assert_eq!(loaded.journal, [turn(2, 2, b"A"), turn(3, 2, b"B")]);
 }
+
+#[test]
+fn fs_wal_journal_replace_larger_than_one_frame_survives_reopen() {
+    let dir = TempDirGuard::new("journal_replace_large");
+    let key = GrainKey::from_static("ledger", b"big");
+    let half_frame = vec![9_u8; 33 * 1024 * 1024];
+    let turn = |payload: &[u8]| JournalRecord::TurnStart {
+        turn_seq: 2,
+        schema: 2,
+        request_id: None,
+        kind: JournalTurnKind::Call,
+        payload: payload.to_vec(),
+    };
+    let config = || FsWalConfig {
+        fsync_on_write: false,
+    };
+    let store = FsWalGrainStore::open_with_config(&dir.0, config()).expect("open");
+    let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+    let snapshot = |bytes: &[u8]| SnapshotRecord {
+        epoch,
+        last_turn_seq: 1,
+        schema: 2,
+        payload_kind: SnapshotPayloadKind::OpaqueBytes,
+        bytes: bytes.to_vec(),
+        dedup_entries: Vec::new(),
+    };
+    store
+        .put_snapshot(&key, epoch, &snapshot(b"old"), 1)
+        .expect("snapshot");
+    store
+        .append_journal(&key, epoch, &[turn(b"old")])
+        .expect("journal");
+
+    // Together the snapshot and journal exceed one WAL frame, though each fits on its own.
+    store
+        .replace_snapshot_and_journal(
+            &key,
+            epoch,
+            Some(&snapshot(&half_frame)),
+            &[turn(&half_frame)],
+        )
+        .expect("replace");
+    drop(store);
+
+    let store = FsWalGrainStore::open_with_config(&dir.0, config()).expect("reopen");
+    let loaded = store.fence_bump_and_load(&key, 1).expect("load");
+    assert_eq!(
+        loaded.snapshot.expect("snapshot").bytes.len(),
+        half_frame.len()
+    );
+    assert_eq!(loaded.journal, [turn(&half_frame)]);
+}
