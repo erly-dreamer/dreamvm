@@ -5,7 +5,8 @@
 -module(typed_stop_contract).
 -behaviour(gen_server).
 -export([unknown_call/1, stop_reason/2, stop_order/1, call_crash/2, start_reference/1]).
--export([parent_shutdown/1, start_linked_reference/1, native_parent_shutdown/1]).
+-export([parent_shutdown/1, parent_start_timeout/0, start_linked_reference/1,
+         native_parent_shutdown/1]).
 -export([suspended_parent_shutdown/1, native_suspended_parent_shutdown/1]).
 -export([init/1, handle_call/3, handle_cast/2, terminate/2]).
 
@@ -65,15 +66,17 @@ call_crash(Name, Request) ->
 %% server linked to its caller; its terminate tells `Observer`, so the
 %% observer's mailbox after the server's DOWN shows whether terminate ran.
 parent_shutdown(Start) ->
-    parent_shutdown(Start, running).
+    parent_shutdown(Start, running, 5000).
 
 %% `parent_shutdown/1` for a server `sys:suspend/1` suspended first. Its
 %% suspended loop still takes the parent's `EXIT` and terminates (sys.erl
 %% `suspend_loop/6`), while other messages wait for `sys:resume/1`.
 suspended_parent_shutdown(Start) ->
-    parent_shutdown(Start, suspended).
+    parent_shutdown(Start, suspended, 5000).
 
-parent_shutdown(Start, Mode) ->
+%% `StartBudget` is the readiness deadline; it stays inside the host's budget
+%% for the whole contract so this diagnostic is the one that surfaces.
+parent_shutdown(Start, Mode, StartBudget) ->
     Self = self(),
     {Parent, ParentRef} = spawn_monitor(fun() ->
                            {ok, Pid} = Start(Self),
@@ -84,7 +87,12 @@ parent_shutdown(Start, Mode) ->
         {server, Parent, P} -> P;
         {'DOWN', ParentRef, process, Parent, StartFailure} ->
             error({parent_start_failed, StartFailure})
-    after 10000 -> error(parent_start_timeout)
+    after StartBudget ->
+        exit(Parent, kill),
+        receive {'DOWN', ParentRef, process, Parent, _} -> ok
+        after 1000 -> ok
+        end,
+        error(parent_start_timeout)
     end,
     erlang:demonitor(ParentRef, [flush]),
     Ref = erlang:monitor(process, Pid),
@@ -98,6 +106,18 @@ parent_shutdown(Start, Mode) ->
     after 2000 -> no_down
     end,
     {Down, arrivals(none, [])}.
+
+%% Control: a parent whose `Start` never answers fails the contract at its
+%% readiness deadline and is retired, not left running.
+parent_start_timeout() ->
+    Stuck = fun(_Observer) ->
+        register(typed_stop_stuck_parent, self()),
+        receive never -> ok end
+    end,
+    Outcome = try parent_shutdown(Stuck, running, 100)
+              catch error:Reason -> Reason
+              end,
+    io:format("~0p", [{Outcome, whereis(typed_stop_stuck_parent)}]).
 
 %% Starts the stock server linked to its caller, trapping exits when
 %% `TrapExit` is true.

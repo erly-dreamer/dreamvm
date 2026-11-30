@@ -3,31 +3,31 @@
 %% Each of `Iters` passes runs both the one-shot API (zlib:gzip/1) and the
 %% streaming API (zlib:open + deflateInit/deflate/deflateEnd over `ChunkSize`
 %% iodata chunks) over the same deterministic `Bytes`-long payload, then
-%% gunzips the one-shot output back and uncompresses the streamed output,
-%% folding a crc32 over each recovered plaintext.
+%% gunzips the one-shot output back and uncompresses the streamed output.
 %%
-%% The answer is the SEMANTIC differential -- {Size, RoundTripCrc,
-%% StreamRoundTripCrc} -- which any conforming zlib reproduces byte-for-byte
-%% on the decompressed side. Compressed byte lengths are deliberately not
-%% returned: two libz builds can emit different compressed bytes for identical
-%% input, so they are not a correctness field.
+%% The answer is {Size, Crc} of the payload. Each pass checks that both
+%% recoveries equal the payload, and raises otherwise. Compressed byte lengths
+%% are deliberately not returned: two libz builds can emit different compressed
+%% bytes for identical input, so they are not a correctness field.
 -module(subsys_zlib).
 -export([run/3]).
 
 run(Bytes, ChunkSize, Iters) ->
     Data = payload(Bytes),
     Chunks = chunkify(Data, ChunkSize),
-    {RtCrc, StreamRtCrc} = loop(Iters, Data, Chunks, {0, 0}),
-    {byte_size(Data), RtCrc, StreamRtCrc}.
+    ok = loop(Iters, Data, Chunks),
+    {byte_size(Data), erlang:crc32(Data)}.
 
-loop(0, _Data, _Chunks, Acc) ->
-    Acc;
-loop(N, Data, Chunks, _Acc) ->
+%% Every pass recovers exactly `Data` from both the one-shot and the streamed
+%% compression, so a checksum collision cannot stand in for the plaintext.
+loop(0, _Data, _Chunks) ->
+    ok;
+loop(N, Data, Chunks) ->
     One = zlib:gzip(Data),
     Stream = stream_deflate(Chunks),
-    RtCrc = erlang:crc32(zlib:gunzip(One)),
-    StreamRtCrc = erlang:crc32(zlib:uncompress(Stream)),
-    loop(N - 1, Data, Chunks, {RtCrc, StreamRtCrc}).
+    Data = zlib:gunzip(One),
+    Data = zlib:uncompress(Stream),
+    loop(N - 1, Data, Chunks).
 
 stream_deflate(Chunks) ->
     Z = zlib:open(),

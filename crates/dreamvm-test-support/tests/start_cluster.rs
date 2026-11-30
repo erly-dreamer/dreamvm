@@ -13,7 +13,11 @@
 
 #![cfg(feature = "otp-harness")]
 
+#[path = "support/charlist.rs"]
+mod charlist;
 mod support;
+
+use charlist::charlist_to_string;
 
 use std::time::{Duration, Instant};
 
@@ -248,10 +252,15 @@ fn from_specs_honours_per_node_companion_library() {
     assert_eq!(nodes.len(), 2);
 
     let path = charlist_to_string(&code_which(&nodes[0], "erly_companion"));
-    assert!(
-        path.ends_with("/erly_companion.beam"),
+    let staged = nodes[0]
+        .companion_dir()
+        .expect("nodes[0] staged a companion library")
+        .join("erly_companion.beam");
+    assert_eq!(
+        path,
+        staged.to_string_lossy(),
         "nodes[0] asked for the companion library; code:which/1 must \
-         answer with the staged .beam path; got: {path}"
+         answer with the staged .beam path"
     );
     match &code_which(&nodes[1], "erly_companion") {
         Term::Atom(a) if a.as_str() == "non_existing" => {}
@@ -260,28 +269,6 @@ fn from_specs_honours_per_node_companion_library() {
              code:which/1 must answer `non_existing`, got: {other:?}"
         ),
     }
-}
-
-/// Decode a proper list of code points (an Erlang string) into a `String`.
-fn charlist_to_string(term: &Term) -> String {
-    let Term::List { elements, tail } = term else {
-        panic!("expected a charlist, got {term:?}");
-    };
-    assert!(
-        matches!(**tail, Term::Nil),
-        "charlist must be a proper list; got tail {tail:?}"
-    );
-    elements
-        .iter()
-        .map(|el| match el {
-            Term::SmallInteger(b) => char::from(*b),
-            Term::Integer(c) => u32::try_from(*c)
-                .ok()
-                .and_then(char::from_u32)
-                .unwrap_or_else(|| panic!("invalid code point {c}")),
-            other => panic!("charlist element must be an integer; got {other:?}"),
-        })
-        .collect()
 }
 
 /// Call `code:which(Module)` on `fixture` and return the raw reply.

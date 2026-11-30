@@ -2,7 +2,7 @@
 //!
 //! Self-skips via `OtpFixture::start` returning `None` when
 //! `epmd` / `erl` are absent. Run directly:
-//!   cargo test -p erly-otp-harness --test companion_library
+//!   cargo test -p dreamvm-test-support --features otp-harness --test companion_library
 //!
 //! The assertion is `code:which(erly_companion)` returning
 //! `{file, _}` (loaded from the tempdir `-pa` path) rather than
@@ -12,7 +12,11 @@
 
 #![cfg(feature = "otp-harness")]
 
+#[path = "support/charlist.rs"]
+mod charlist;
 mod support;
+
+use charlist::charlist_to_string;
 
 use std::time::{Duration, Instant};
 
@@ -96,22 +100,16 @@ fn companion_loaded_on_code_path_at_boot() {
                  with_companion_library did not work"
             );
         }
-        Term::List { elements, tail } => {
+        Term::List { .. } => {
             // Charlist path -- the module is on the code path.
-            assert!(
-                matches!(**tail, Term::Nil),
-                "code:which(erly_companion) must be a proper charlist; got tail {tail:?}"
-            );
-            let path: String = elements
-                .iter()
-                .map(|el| match el {
-                    Term::SmallInteger(b) => char::from(*b),
-                    other => panic!("charlist element must be a byte; got {other:?}"),
-                })
-                .collect();
-            assert!(
-                path.ends_with("/erly_companion.beam"),
-                "code:which(erly_companion) must name the staged .beam; got: {path}"
+            let staged = fixture
+                .companion_dir()
+                .expect("the fixture staged a companion library")
+                .join("erly_companion.beam");
+            assert_eq!(
+                charlist_to_string(&reply),
+                staged.to_string_lossy(),
+                "code:which(erly_companion) must name the staged .beam"
             );
         }
         other => panic!("code:which(erly_companion) returned unexpected reply: {other:?}"),

@@ -506,18 +506,20 @@ fn send_message_silent_actions_match_pinned_otp() {
     }
 }
 
-fn committed_trace_control(entry: &str, expected: &str) {
+/// Runs `module:entry()` from the committed fixture under pinned OTP and
+/// DREAM (1 and 2 schedulers) and requires the printed text to equal `expected`.
+fn committed_control(module: &str, entry: &str, expected: &str) {
     let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
     let directory = support::tempdir("trace-committed-control");
-    let evaluation = format!("trace_events:{entry}(), halt(0).");
+    let evaluation = format!("{module}:{entry}(), halt(0).");
     std::fs::write(
-        directory.join("trace_events.beam"),
-        dreamvm_test_support::fixtures::fixture_bytes("trace_events"),
+        directory.join(format!("{module}.beam")),
+        dreamvm_test_support::fixtures::fixture_bytes(module),
     )
-    .expect("stage committed trace event bytecode");
+    .expect("stage committed fixture bytecode");
     let run_checked = |command: &mut Command| {
         let output = support::output_bounded(command, Duration::from_secs(30));
         assert!(
@@ -553,12 +555,17 @@ fn committed_trace_control(entry: &str, expected: &str) {
 
 #[test]
 fn send_message_process_dump_uses_original_stack() {
-    committed_trace_control("message_process_dump", "PROCESS_DUMP=[{send,hit}]\n");
+    committed_control(
+        "trace_events",
+        "message_process_dump",
+        "PROCESS_DUMP=[{send,hit}]\n",
+    );
 }
 
 #[test]
 fn public_trace_wrappers_preserve_real_keyfind_calls() {
-    committed_trace_control(
+    committed_control(
+        "trace_events",
         "trace_wrapper_calls",
         "TRACE_WRAPPER={flags,{call_count,2},[{tracer,[call],{erlang,ensure_tracer_module_loaded,2}}]}\n\
          TRACE_WRAPPER={pattern,{call_count,3},[{meta,[call_count],{erlang,ensure_tracer_module_loaded,2}},{tracer,[call],{erlang,ensure_tracer_module_loaded,2}}]}\n",
@@ -567,7 +574,8 @@ fn public_trace_wrappers_preserve_real_keyfind_calls() {
 
 #[test]
 fn send_message_trace_actions_match_pinned_otp() {
-    committed_trace_control(
+    committed_control(
+        "trace_events",
         "message_trace_actions",
         r#"TRACE_ACTION={default,enable,true,[{send,hit,{enable,true,true}}]}
 TRACE_ACTION={default,enable_for,true,[{send,hit,{enable_for,true,true}}]}
@@ -587,7 +595,8 @@ TRACE_ACTION={named,trace_for,true,[{send,hit,{trace_for,false,true}}]}
 
 #[test]
 fn send_message_tracer_actions_match_pinned_otp() {
-    committed_trace_control(
+    committed_control(
+        "trace_events",
         "message_trace_tracers",
         "TRACE_TRACER={default,pid,true,[],[{send,hit}]}\n\
 TRACE_TRACER={default,module,true,[],[{send,hit}]}\n\
@@ -600,7 +609,8 @@ TRACE_TRACER={named,invalid,false,[{send,hit,'EXIT'}],[]}\n",
 
 #[test]
 fn receive_message_tracer_actions_are_rejected_like_pinned_otp() {
-    committed_trace_control(
+    committed_control(
+        "trace_events",
         "receive_trace_tracers",
         "RECEIVE_TRACER={default,pid,badarg}\n\
 RECEIVE_TRACER={default,module,badarg}\n\
@@ -858,4 +868,33 @@ fn send_message_match_spec_association_removal_case_c_divergence() {
         let dream = probe_lines(&String::from_utf8_lossy(&output.stdout));
         assert_eq!(dream, expected);
     }
+}
+
+#[test]
+fn trace_probes_restore_the_callers_legacy_send_pattern() {
+    committed_control(
+        "trace_events",
+        "send_pattern_restored",
+        "PROCESS_DUMP=[{send,hit}]\n\
+TRACE_TRACER={default,pid,true,[],[{send,hit}]}\n\
+SEND_PATTERN={match_spec,false}\n",
+    );
+}
+
+#[test]
+fn a_failed_port_probe_setup_leaves_no_port_behind() {
+    committed_control(
+        "trace_port_lifecycle",
+        "read_probe_setup_failure",
+        "PORT_SETUP={{error,badarg},0}\n",
+    );
+}
+
+#[test]
+fn a_parent_that_never_starts_is_retired_at_the_readiness_deadline() {
+    committed_control(
+        "typed_stop_contract",
+        "parent_start_timeout",
+        "{parent_start_timeout,undefined}",
+    );
 }

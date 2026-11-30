@@ -1518,6 +1518,14 @@ impl OtpFixture {
         &self.node_name
     }
 
+    /// Directory holding the staged `erly_companion.beam` that was put on the
+    /// peer's code path, when [`OtpNodeSpec::with_companion_library`] was set.
+    pub fn companion_dir(&self) -> Option<&std::path::Path> {
+        self._companion_tempdir
+            .as_ref()
+            .map(tempfile::TempDir::path)
+    }
+
     /// The cookie shared between both peers.
     pub fn cookie(&self) -> &str {
         &self.cookie

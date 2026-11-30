@@ -12,7 +12,7 @@
 //! absent (`OtpFixture::start` returns `None`).
 //!
 //! Run directly:
-//!   cargo test -p erly-otp-harness --test with_tls
+//!   cargo test -p dreamvm-test-support --features otp-harness --test with_tls
 
 #![cfg(feature = "otp-harness")]
 
@@ -37,7 +37,7 @@ use erly_symbols::NodeName;
 /// Path to the committed TLS fixture directory, relative to the
 /// workspace root.
 ///
-/// Resolved from `CARGO_MANIFEST_DIR` (erly-otp-harness) two levels
+/// Resolved from `CARGO_MANIFEST_DIR` (`dreamvm-test-support`) two levels
 /// up to the workspace root, then into the sibling crate's fixture
 /// directory.
 fn fixtures_dir() -> std::path::PathBuf {

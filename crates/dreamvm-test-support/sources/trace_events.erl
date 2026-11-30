@@ -13,7 +13,8 @@
 -export([enable_receive_trace/2, enable_send_trace/2, builtin_module_trace/2]).
 -export([open_ip_tracer/1, ip_tracer_owner/0, send_via_ip_tracer/3]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
--export([message_process_dump/0, message_dump_worker/1, trace_wrapper_calls/0, message_trace_actions/0, message_trace_tracers/0, receive_trace_tracers/0]).
+-export([message_process_dump/0, message_dump_worker/1, trace_wrapper_calls/0, message_trace_actions/0, message_trace_tracers/0, receive_trace_tracers/0,
+         send_pattern_restored/0]).
 
 -export([reject_bytecode_tracer/0, enabled/3, trace/5]).
 
@@ -165,6 +166,7 @@ message_process_dump() ->
     NonemptyDump = {'andalso',{is_binary,{process_dump}},
         {'>',{byte_size,{process_dump}},0}},
     Spec = [{['_','$1'],[{'=:=','$1',hit}],[{message,NonemptyDump}]}],
+    Prior = send_pattern(),
     Events = try
         1 = erlang:trace_pattern(send, Spec, []),
         1 = erlang:trace(P, true, [send]),
@@ -175,11 +177,25 @@ message_process_dump() ->
         message_dump_events(P, Parent)
     after
         erlang:trace(P, false, [all]),
-        1 = erlang:trace_pattern(send, true, []),
+        1 = erlang:trace_pattern(send, Prior, []),
         P ! stop
     end,
     receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
     io:format("PROCESS_DUMP=~0p~n", [Events]).
+
+%% The legacy send match specification (true, false or a program), so a probe
+%% can put back exactly what its caller had installed.
+send_pattern() ->
+    {match_spec, Pattern} = erlang:trace_info(send, match_spec),
+    Pattern.
+
+%% Control: probes that install their own legacy send pattern leave the one
+%% the caller installed, here `false`, rather than a default.
+send_pattern_restored() ->
+    1 = erlang:trace_pattern(send, false, []),
+    message_process_dump(),
+    message_trace_tracer(default, pid),
+    io:format("SEND_PATTERN=~w~n", [erlang:trace_info(send, match_spec)]).
 
 message_dump_worker(Parent) ->
     receive
@@ -255,6 +271,7 @@ message_trace_actions() ->
 
 message_trace_action(Session, Named, Mode) ->
     Parent = self(),
+    Prior = send_pattern(),
     {P, Watch} = spawn_monitor(?MODULE, message_dump_worker, [Parent]),
     Action = case Mode of
         enable -> {enable_trace, procs};
@@ -290,7 +307,7 @@ message_trace_action(Session, Named, Mode) ->
     case Session of
         default ->
             1 = erlang:trace(P, false, [all]),
-            1 = erlang:trace_pattern(send, true, []);
+            1 = erlang:trace_pattern(send, Prior, []);
         _ ->
             1 = trace:process(Session, P, false, [all]),
             1 = trace:send(Session, true, [])
@@ -322,6 +339,7 @@ message_trace_tracer(Named, Kind) ->
         invalid -> {tracer, 42}
     end,
     Spec = [{['_',hit],[],[{message,{trace,[],{const,[Tracer]}}}]}],
+    Prior = send_pattern(),
     Result = try
         case Session of
             default ->
@@ -356,7 +374,7 @@ message_trace_tracer(Named, Kind) ->
         case Session of
             default ->
                 erlang:trace(P, false, [all]),
-                1 = erlang:trace_pattern(send, true, []);
+                1 = erlang:trace_pattern(send, Prior, []);
             _ -> true = trace:session_destroy(Session)
         end,
         P ! stop,

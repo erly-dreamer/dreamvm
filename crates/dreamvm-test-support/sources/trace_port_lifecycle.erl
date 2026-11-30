@@ -1,7 +1,7 @@
 %% Pinned-OTP future-Port default inheritance and original birth/close events.
 %% tcp_inet is an actual pinned driver, without a child executable or network I/O.
 -module(trace_port_lifecycle).
--export([run/0, read_probe/2, start_probe/2, early_link_close/0, early_unlinked_close/0,
+-export([run/0, read_probe/2, read_probe_setup_failure/0, start_probe/2, early_link_close/0, early_unlinked_close/0,
          early_priority_close/0]).
 
 run() ->
@@ -62,23 +62,38 @@ run() ->
 read_probe(Count, TraceMode) when is_integer(Count), Count >= 0,
                                   (TraceMode =:= 0 orelse TraceMode =:= 1) ->
     Port = open_port({spawn_executable, "/bin/cat"}, [binary]),
-    case TraceMode of
-        1 -> 1 = erlang:trace(Port, true, [send, {tracer, self()}]);
-        0 -> ok
-    end,
-    try read_probe_loop(Port, Count, Count, TraceMode)
+    try
+        case TraceMode of
+            1 -> 1 = erlang:trace(Port, true, [send, {tracer, self()}]);
+            0 -> ok
+        end,
+        read_probe_loop(Port, Count, Count, TraceMode),
+        case TraceMode of
+            1 -> 1 = erlang:trace(Port, false, [send]);
+            0 -> ok
+        end
     catch Class:Reason:Stack ->
         %% Keep the original failure; a failed disable or close adds nothing.
         _ = catch erlang:trace(Port, false, [send]),
         _ = catch erlang:port_close(Port),
         erlang:raise(Class, Reason, Stack)
     end,
-    case TraceMode of
-        1 -> 1 = erlang:trace(Port, false, [send]);
-        0 -> ok
-    end,
     true = erlang:port_close(Port),
     Count.
+
+%% Control: a probe whose trace setup fails (the new-port tracer already owns
+%% the send flag) raises and leaves no port behind.
+read_probe_setup_failure() ->
+    Before = length(erlang:ports()),
+    Other = spawn(fun() -> receive stop -> ok end end),
+    0 = erlang:trace(new_ports, true, [send, {tracer, Other}]),
+    Outcome = try read_probe(0, 1) of
+        Count -> {returned, Count}
+    catch Class:Reason -> {Class, Reason}
+    end,
+    0 = erlang:trace(new_ports, false, [send]),
+    Other ! stop,
+    io:format("PORT_SETUP=~w~n", [{Outcome, length(erlang:ports()) - Before}]).
 
 read_probe_loop(_Port, 0, _Sequence, _TraceMode) -> ok;
 read_probe_loop(Port, Remaining, Sequence, TraceMode) ->

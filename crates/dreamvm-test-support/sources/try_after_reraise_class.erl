@@ -105,10 +105,6 @@ stacktrace_capture_fixed_work(Row, BadArg) ->
                 erlang:error({f19_stacktrace_capture_worker_failed, Reason})
         after 120000 ->
             exit(Pid, kill),
-            receive
-                {'DOWN', Monitor, process, Pid, _} -> ok
-            after 5000 -> ok
-            end,
             erlang:error(f19_stacktrace_capture_timeout)
         end
     after

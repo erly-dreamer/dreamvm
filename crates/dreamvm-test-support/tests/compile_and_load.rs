@@ -2,7 +2,7 @@
 //!
 //! Self-skips via `OtpFixture::start` returning `None` when
 //! `epmd` / `erl` are absent. Run directly:
-//!   cargo test -p erly-otp-harness --test compile_and_load
+//!   cargo test -p dreamvm-test-support --features otp-harness --test compile_and_load
 //!
 //! `compile_and_load` returning `Ok(atom)` proves OTP accepted the
 //! `.beam` via `code:load_binary/3` and reported

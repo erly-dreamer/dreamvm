@@ -21,26 +21,39 @@ run() ->
     %% Spawn a process whose single scheduling slot outlasts the threshold:
     %% one ets:insert/2 of a large list is a long native call, where a pure
     %% Erlang loop is cut into sub-millisecond reduction slices.
-    Child = spawn(fun() ->
+    {Child, Down} = spawn_monitor(fun() ->
         Pairs = [{I, I} || I <- lists:seq(1, 400000)],
         erlang:yield(),
         T = ets:new(long_schedule_child, [set]),
         true = ets:insert(T, Pairs),
-        ets:delete(T),
-        Self ! child_done
+        ets:delete(T)
     end),
 
     %% Wait for the monitor message.
     receive
         {monitor, Child, long_schedule, Props} when is_list(Props) ->
             true = has_key(timeout, Props),
-            erlang:system_monitor(undefined),
+            stop_monitor(Child, Down),
             pass
     after 3000 ->
         %% Every slot completed in <= 1ms (OTP clamps the 0ms request to 1ms),
         %% so the monitor correctly did not fire.
-        erlang:system_monitor(undefined),
+        stop_monitor(Child, Down),
         skip
+    end.
+
+%% Let the child finish, turn the monitor off and drop the child's queued
+%% events, so none of its later slots outlive the call in the caller's mailbox.
+stop_monitor(Child, Down) ->
+    receive {'DOWN', Down, process, Child, _} -> ok
+    after 5000 -> exit(Child, kill)
+    end,
+    erlang:system_monitor(undefined),
+    flush_child_events(Child).
+
+flush_child_events(Child) ->
+    receive {monitor, Child, long_schedule, _} -> flush_child_events(Child)
+    after 50 -> ok
     end.
 
 %% Check whether Key appears as the first element of any tuple in Props.
