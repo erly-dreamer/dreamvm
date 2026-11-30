@@ -49,10 +49,12 @@ pub use dreamvm_host_runtime::grain_host::cluster_node_slot;
 
 /// Enable distributed grain routing, consistent-hash arbitration, residence caching, and live
 /// handoffs on a [`NamedVm`](crate::distribution::NamedVm) (`features = ["grains", "cluster"]`).
+/// Calling it again, or from several tasks at once, returns the same coordinator.
 ///
 /// # Errors
 ///
-/// Returns [`GrainError`] if spawning the cluster grain endpoint fails.
+/// Returns [`GrainError`] if spawning the cluster grain endpoint fails; grains then stay
+/// unclustered, as before the call.
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 pub async fn enable_cluster_grains(
     vm: &crate::distribution::NamedVm,

@@ -8981,7 +8981,8 @@ impl GrainHost {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] if spawning the cluster endpoint fails.
+    /// Returns [`GrainError`] if spawning the cluster endpoint fails; routing then stays as
+    /// it was before the call.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     pub async fn enable_cluster_routing(
         self: &Arc<Self>,

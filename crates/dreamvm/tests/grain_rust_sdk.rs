@@ -2341,6 +2341,47 @@ mod cluster_sdk_tests {
         }
     }
 
+    /// Enabling cluster routing fails cleanly when its endpoint cannot start: grains stay
+    /// unclustered and the quorum keeps its voter counts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_cluster_enable_leaves_grains_unclustered() {
+        use dreamvm::prelude::atom;
+        use dreamvm::process::ProcessSpec;
+
+        let local = NodeName::parse("enable_fail_n1@127.0.0.1").unwrap();
+        let absent = NodeName::parse("enable_fail_n2@127.0.0.1").unwrap();
+        let cluster = VmCluster::start(
+            VmClusterConfig::new("grain-enable-fail-cookie").node(local.clone(), VmConfig::new()),
+        )
+        .await
+        .expect("start VmCluster");
+        let member = cluster.member(&local).unwrap();
+        // Another process already holds the name the grain endpoint registers.
+        member
+            .node()
+            .spawn_process(
+                ProcessSpec::async_task(|mut ctx| async move {
+                    ctx.ready();
+                    while ctx.recv::<u64>().await.is_some() {}
+                    Ok(())
+                })
+                .registered(atom("__dreamvm_grain_dist")),
+            )
+            .await
+            .expect("squat the endpoint name");
+        let host = member.node().grain_host();
+        let voters = host.quorum().voters();
+
+        assert!(
+            enable_cluster_grains(member, [local.clone(), absent])
+                .await
+                .is_err()
+        );
+        assert!(host.cluster_coordinator().is_none());
+        assert_eq!(host.quorum().voters(), voters);
+        assert!(host.quorum().has_quorum());
+    }
+
     /// The target confirms a move only once the grain has activated there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn migration_fails_when_the_target_cannot_activate_the_grain() {
