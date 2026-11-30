@@ -116,48 +116,67 @@ pub fn sdk_dependencies(
     usage
 }
 
-/// The Cargo workspace root for the manifest `doc` in `manifest_dir`: that
-/// directory when it declares `[workspace]`, else the nearest of its next four
-/// ancestors that does, searching no higher than `stop_at`.
-#[must_use]
-pub fn cargo_workspace_root(
-    manifest_dir: &Path,
-    stop_at: Option<&Path>,
-    doc: &toml::Table,
-) -> PathBuf {
-    if doc.contains_key("workspace") {
-        return manifest_dir.to_path_buf();
-    }
-    for ancestor in manifest_dir.ancestors().skip(1).take(4) {
-        let candidate = ancestor.join("Cargo.toml");
-        if candidate.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&candidate)
-            && let Ok(doc) = toml::from_str::<toml::Table>(&raw)
-            && doc.contains_key("workspace")
-        {
-            return ancestor.to_path_buf();
-        }
-        if Some(ancestor) == stop_at {
-            break;
-        }
-    }
-    manifest_dir.to_path_buf()
+/// The Cargo workspace a package manifest belongs to.
+#[derive(Debug, Clone)]
+pub struct CargoWorkspace {
+    /// The directory of the workspace's root manifest; its `Cargo.lock` is the
+    /// lockfile for every member.
+    pub root: PathBuf,
+    /// The root manifest's `[workspace.dependencies]`.
+    pub dependencies: toml::Table,
 }
 
-/// The `[workspace.dependencies]` table of the manifest in `workspace_root`.
-#[must_use]
-pub fn workspace_dependencies(workspace_root: &Path) -> toml::Table {
-    let Ok(raw) = std::fs::read_to_string(workspace_root.join("Cargo.toml")) else {
-        return toml::Table::new();
-    };
-    let Ok(doc) = toml::from_str::<toml::Table>(&raw) else {
-        return toml::Table::new();
-    };
-    doc.get("workspace")
+/// The workspace of the package manifest `manifest_path`, as Cargo resolves it:
+/// an explicit `package.workspace`, an enclosing `[workspace]`, or the package
+/// itself. Cargo's own diagnostics are returned for a manifest it rejects.
+///
+/// # Errors
+///
+/// Returns Cargo's message when it cannot locate the workspace, or the read or
+/// parse error of the root manifest it names.
+pub fn cargo_workspace(manifest_path: &Path) -> Result<CargoWorkspace, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = std::process::Command::new(cargo)
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "cannot run cargo to locate the workspace of {}: {e}",
+                manifest_path.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo cannot locate the workspace of {}: {}",
+            manifest_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let located = String::from_utf8_lossy(&output.stdout);
+    let root_manifest = PathBuf::from(located.trim());
+    let root = root_manifest
+        .parent()
+        .ok_or_else(|| {
+            format!(
+                "cargo reported no workspace manifest for {}",
+                manifest_path.display()
+            )
+        })?
+        .to_path_buf();
+    let raw = std::fs::read_to_string(&root_manifest)
+        .map_err(|e| format!("cannot read {}: {e}", root_manifest.display()))?;
+    let doc: toml::Table = toml::from_str(&raw)
+        .map_err(|e| format!("cannot parse {}: {e}", root_manifest.display()))?;
+    let dependencies = doc
+        .get("workspace")
         .and_then(|w| w.get("dependencies"))
         .and_then(toml::Value::as_table)
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    Ok(CargoWorkspace { root, dependencies })
 }
 
 /// The DREAM checkout that `sdk_crate_dir`, the target of a `path`
@@ -303,13 +322,10 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Option<DiscoveredLeafCrate> 
         return None;
     }
 
-    let workspace_root = cargo_workspace_root(&crate_dir, None, &doc);
-    let deps = sdk_dependencies(
-        &doc,
-        &crate_dir,
-        &workspace_dependencies(&workspace_root),
-        &workspace_root,
-    );
+    // A manifest Cargo cannot place in a workspace is not a leaf to build; the
+    // build that follows reports Cargo's own diagnostic.
+    let workspace = cargo_workspace(manifest_path).ok()?;
+    let deps = sdk_dependencies(&doc, &crate_dir, &workspace.dependencies, &workspace.root);
 
     Some(DiscoveredLeafCrate {
         crate_ident: pkg_name.replace('-', "_"),
@@ -1001,6 +1017,8 @@ mod tests {
              [dependencies]\nrustler = \"0.37\"\n",
         )
         .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
         let leaf = parse_leaf_manifest(&manifest).expect("a library crate");
         assert_eq!(leaf.crate_type_without_rlib, Some(6));
         let diagnostics =

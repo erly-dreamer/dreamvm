@@ -3,6 +3,7 @@
 #[path = "../support/mod.rs"]
 pub(crate) mod support;
 
+mod dream_build_panic_flags;
 #[cfg(unix)]
 mod dream_build_producer_signal_cleanup;
 mod dream_check_lint;

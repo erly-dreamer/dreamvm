@@ -19,8 +19,8 @@ use dreamvm_host_runtime::config::unified::{
     UnifiedEnvOverrides, UnifiedResolveInputs, resolve_unified,
 };
 use dreamvm_host_runtime::dev_reload::{
-    cargo_workspace_root, foreign_sdk_path_message, in_checkout, missing_rlib_crate_type,
-    sdk_dependencies, workspace_dependencies,
+    cargo_workspace, foreign_sdk_path_message, in_checkout, missing_rlib_crate_type,
+    sdk_dependencies,
 };
 use sha2::{Digest, Sha256};
 
@@ -430,9 +430,9 @@ pub(crate) enum BuildError {
     BadProducer(String),
     /// The build environment forces `panic = "abort"`.
     #[error(
-        "dreamvm build refuses panic=abort: {0}\n\
+        "dreamvm build refuses `-C panic=abort` set by {0}\n\
          the native panic contract requires unwinding; \
-         remove `-C panic=abort` from RUSTFLAGS / your cargo profile"
+         remove the flag there or follow it with `-C panic=unwind`"
     )]
     PanicAbort(String),
 }
@@ -527,9 +527,11 @@ impl BuildManifest {
             .iter()
             .find(|f| ALLOCATOR_FEATURES.contains(&f.as_str()))
         {
-            return Err(BuildError::BadEntry(format!(
-                "build.runtime_features must not name allocator feature {feature:?}; select the allocator with build.allocator"
-            )));
+            return Err(BuildError::Config(UnifiedConfigError::InvalidSetting {
+                field: "build.runtime_features".to_owned(),
+                value: feature.clone(),
+                expected: "a feature other than an allocator; select the allocator with build.allocator",
+            }));
         }
 
         let mut rust_feats_seen = BTreeSet::new();
@@ -679,10 +681,11 @@ pub(crate) fn discover_rust_crates(
         BuildError::BadEntry(format!("cannot parse {}: {e}", cargo_toml_path.display()))
     })?;
     let manifest_parent = cargo_toml_path.parent().unwrap_or(manifest_dir);
-    let workspace_root = cargo_workspace_root(manifest_parent, Some(manifest_dir), &root_doc);
+    let workspace = cargo_workspace(&cargo_toml_path).map_err(BuildError::BadEntry)?;
+    let workspace_root = workspace.root;
+    let ws_deps = workspace.dependencies;
     manifest.rust.lockfile_path = Some(workspace_root.join("Cargo.lock"));
 
-    let ws_deps = workspace_dependencies(&workspace_root);
     let mut member_manifests: Vec<(PathBuf, toml::Table)> = Vec::new();
     if root_doc.contains_key("package") {
         member_manifests.push((cargo_toml_path.clone(), root_doc.clone()));
@@ -877,33 +880,76 @@ fn valid_application_identity(value: &str) -> bool {
 // panic=abort refusal
 // ---------------------------------------------------------------------------
 
-/// Refuse rustflags that force `panic = "abort"`.
+/// A compiler flag and the place it was configured.
+pub(crate) type RustFlag = (&'static str, String);
+
+/// The rustc flags Cargo will see for a build: the environment's (Cargo reads
+/// `CARGO_ENCODED_RUSTFLAGS`, else `RUSTFLAGS`, else `CARGO_BUILD_RUSTFLAGS`,
+/// and only the first one present) followed by the manifest's `rust.rustflags`.
+/// Flags from Cargo configuration files are not visible here.
+pub(crate) fn effective_rustflags(manifest_flags: &[String]) -> Vec<RustFlag> {
+    let words = |source: &'static str, text: &str, separator: fn(char) -> bool| {
+        text.split(separator)
+            .filter(|word| !word.is_empty())
+            .map(|word| (source, word.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let env = |name: &str| std::env::var(name).ok();
+    let mut flags = if let Some(encoded) = env("CARGO_ENCODED_RUSTFLAGS") {
+        words("CARGO_ENCODED_RUSTFLAGS", &encoded, |c| c == '\u{1f}')
+    } else if let Some(plain) = env("RUSTFLAGS") {
+        words("RUSTFLAGS", &plain, char::is_whitespace)
+    } else if let Some(plain) = env("CARGO_BUILD_RUSTFLAGS") {
+        words("CARGO_BUILD_RUSTFLAGS", &plain, char::is_whitespace)
+    } else {
+        Vec::new()
+    };
+    for entry in manifest_flags {
+        flags.extend(words(
+            "rust.rustflags in dreamvm.toml",
+            entry,
+            char::is_whitespace,
+        ));
+    }
+    flags
+}
+
+/// Make `command`'s Cargo see exactly `effective_rustflags(manifest_flags)`.
+/// Nothing is set when the manifest adds no flags, leaving Cargo's own lookup.
+fn apply_manifest_rustflags(command: &mut std::process::Command, manifest_flags: &[String]) {
+    if manifest_flags.iter().any(|flag| !flag.trim().is_empty()) {
+        let encoded: Vec<String> = effective_rustflags(manifest_flags)
+            .into_iter()
+            .map(|(_, word)| word)
+            .collect();
+        command.env("CARGO_ENCODED_RUSTFLAGS", encoded.join("\u{1f}"));
+    }
+}
+
+/// Refuse rustflags that end up selecting `panic = "abort"`.
 ///
 /// The generated `Cargo.toml` pins `panic = "unwind"` in its release profile,
-/// but a `-C panic=abort` in the compiler flags overrides the profile, so each
-/// flag source is checked explicitly. `source` names where `rustflags` came
-/// from, for the diagnostic. As in rustc, the last `panic` codegen option in a
-/// source wins.
-pub(crate) fn refuse_panic_abort(source: &str, rustflags: &str) -> Result<(), BuildError> {
-    let mut words = rustflags.split_whitespace();
-    let mut strategy = None;
-    while let Some(word) = words.next() {
-        let option = match word {
-            "-C" | "--codegen" => words.next(),
+/// but a `-C panic=abort` in the compiler flags overrides the profile. As in
+/// rustc, the last `panic` codegen option wins, so a later `-C panic=unwind`
+/// clears an earlier abort; the error names the source of the winning flag.
+pub(crate) fn refuse_panic_abort(flags: &[RustFlag]) -> Result<(), BuildError> {
+    let mut words = flags.iter();
+    let mut winner = None;
+    while let Some((source, word)) = words.next() {
+        let option = match word.as_str() {
+            "-C" | "--codegen" => words.next().map(|(_, value)| value.as_str()),
             _ => word
                 .strip_prefix("--codegen=")
                 .or_else(|| word.strip_prefix("-C")),
         };
         if let Some(value) = option.and_then(|o| o.strip_prefix("panic=")) {
-            strategy = Some(value.trim_matches('"'));
+            winner = Some((*source, value.trim_matches('"')));
         }
     }
-    if strategy == Some("abort") {
-        return Err(BuildError::PanicAbort(format!(
-            "found in {source}: {rustflags:?}"
-        )));
+    match winner {
+        Some((source, "abort")) => Err(BuildError::PanicAbort(source.to_owned())),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,14 +1212,21 @@ fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Re
 }
 
 /// Whether `dir` carries the completion marker of the bundle with `archive_hash`.
+///
+/// Only a regular file is read: opening a FIFO or device in its place would
+/// block the build.
 fn cached_marker_matches(dir: &Path, archive_hash: &str) -> bool {
-    std::fs::read_to_string(dir.join(".bundle-sha256"))
-        .is_ok_and(|marker| marker.trim() == archive_hash)
+    let marker = dir.join(".bundle-sha256");
+    std::fs::metadata(&marker).is_ok_and(|meta| meta.is_file())
+        && std::fs::read_to_string(&marker).is_ok_and(|text| text.trim() == archive_hash)
 }
 
 /// Materialize the embedded source bundle once under `<scratch_root>/sources/<sha256>/`
 /// so temporary `dreamvm build` invocations share stable path-dependency coordinates
 /// and avoid re-extracting ~11 MB of workspace sources on every build.
+///
+/// Callers hold the scratch root's build lock, so a directory seen here is not
+/// one another build is publishing.
 fn materialize_cached_runtime_source(
     scratch_root: &Path,
     archive_bytes: &[u8],
@@ -2015,22 +2068,9 @@ pub fn run(args: BuildArgs) -> ExitCode {
         }
     };
 
-    let flag_sources = [
-        ("RUSTFLAGS", std::env::var("RUSTFLAGS").unwrap_or_default()),
-        (
-            "CARGO_BUILD_RUSTFLAGS",
-            std::env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default(),
-        ),
-        (
-            "the manifest's rust.rustflags",
-            manifest.rust.rustflags.join(" "),
-        ),
-    ];
-    for (source, flags) in &flag_sources {
-        if let Err(e) = refuse_panic_abort(source, flags) {
-            eprintln!("dreamvm build: {e}");
-            return ExitCode::from(EXIT_USAGE);
-        }
+    if let Err(e) = refuse_panic_abort(&effective_rustflags(&manifest.rust.rustflags)) {
+        eprintln!("dreamvm build: {e}");
+        return ExitCode::from(EXIT_USAGE);
     }
 
     let options = BuildOptions {
@@ -2284,6 +2324,11 @@ fn generate_and_build(
         eprintln!("dreamvm build: cannot prepare runtime archives: {error}");
         EXIT_BUILD_FAILED
     })?;
+    // One build at a time owns the scratch root's sources and shared target.
+    let _scratch_lock = crate_dir
+        .scratch_root()
+        .map(acquire_shared_target_lock)
+        .transpose()?;
     let (source_root, bundled_lock) = match (sdk_workspace, crate_dir.scratch_root()) {
         (Some(workspace), _) => {
             let lock = workspace.join("Cargo.lock");
@@ -2516,7 +2561,6 @@ fn generate_and_build(
 
     if let Some(scratch_root) = crate_dir.scratch_root() {
         let shared_target_dir = scratch_root.join("cargo-target");
-        let _target_lock = acquire_shared_target_lock(scratch_root)?;
         let built_binary = run_cargo_build_in_target(
             crate_dir.path(),
             &target,
@@ -2955,6 +2999,7 @@ fn build_rust_outer_binary(
     if !rust.default_features {
         command.arg("--no-default-features");
     }
+    apply_manifest_rustflags(&mut command, &rust.rustflags);
     let output = command
         .stderr(std::process::Stdio::inherit())
         .output()
@@ -4165,16 +4210,7 @@ fn run_cargo_build_in_target(
         .args(cargo_build_args(target, locked, target_dir, rust))
         .current_dir(dir)
         .stdout(Stdio::piped());
-    if !rust.rustflags.is_empty() {
-        let mut combined = std::env::var("RUSTFLAGS").unwrap_or_default();
-        for flag in &rust.rustflags {
-            if !combined.is_empty() {
-                combined.push(' ');
-            }
-            combined.push_str(flag);
-        }
-        command.env("RUSTFLAGS", combined);
-    }
+    apply_manifest_rustflags(&mut command, &rust.rustflags);
     let mut child = command.spawn().map_err(|error| {
         eprintln!(
             "dreamvm build: cannot run `{program} {subcommand}` (is the Rust toolchain installed?): {error}"
@@ -5048,6 +5084,65 @@ mod tests {
         );
     }
 
+    /// The lockfile is the one of the workspace Cargo selects, which an
+    /// explicit `package.workspace` can place away from the package's ancestors.
+    #[test]
+    fn the_lockfile_belongs_to_the_workspace_cargo_selects() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        std::fs::write(
+            root.join("ws/Cargo.toml"),
+            "[workspace]\nmembers = [\"../native/svc\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("native/svc/src")).unwrap();
+        std::fs::write(
+            root.join("native/svc/Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             workspace = \"../../ws\"\n[dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("native/svc/src/lib.rs"), "").unwrap();
+
+        let mut manifest = BuildManifest::parse(
+            "[project]\nruntime = \"minimal\"\n[rust]\nmanifest = \"native/svc/Cargo.toml\"\n[build]\nsnapshot = false\n",
+        )
+        .unwrap();
+        discover_rust_crates(&mut manifest, root).unwrap();
+        let lockfile = manifest.rust.lockfile_path.clone().expect("lockfile path");
+        assert_eq!(lockfile.file_name().unwrap(), "Cargo.lock");
+        assert_eq!(
+            lockfile.parent().unwrap().canonicalize().unwrap(),
+            root.join("ws").canonicalize().unwrap()
+        );
+    }
+
+    /// A manifest Cargo rejects in the workspace search is Cargo's error, not a
+    /// silently chosen lockfile.
+    #[test]
+    fn an_invalid_ancestor_manifest_is_reported() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        std::fs::write(root.join("Cargo.toml"), "[workspace\nbroken").unwrap();
+        std::fs::create_dir_all(root.join("native/src")).unwrap();
+        std::fs::write(
+            root.join("native/Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("native/src/lib.rs"), "").unwrap();
+
+        let mut manifest =
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n")
+                .unwrap();
+        let error = discover_rust_crates(&mut manifest, root)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unclosed table"), "{error}");
+    }
+
     /// Discovery runs Cargo in the workspace, so its own `.cargo/config.toml`
     /// applies when `dreamvm build --manifest` starts outside the project: a
     /// member depending on a registry only that config defines is found.
@@ -5187,31 +5282,60 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("alloc-mimalloc") && error.contains("build.allocator"),
+            error.contains("invalid `build.runtime_features` value `alloc-mimalloc`")
+                && error.contains("build.allocator")
+                && !error.contains("[rust]"),
             "{error}"
         );
     }
 
     #[test]
     fn panic_abort_is_refused_in_any_spelling() {
-        assert!(refuse_panic_abort("env", "-C panic=abort").is_err());
-        assert!(refuse_panic_abort("env", "-Cpanic=\"abort\"").is_err());
-        assert!(refuse_panic_abort("env", "--codegen panic=abort").is_err());
-        assert!(refuse_panic_abort("env", "--codegen=panic=abort").is_err());
-        assert!(refuse_panic_abort("env", "--cfg foo -C panic=abort -C opt-level=3").is_err());
+        let flags = |text: &str| -> Vec<RustFlag> {
+            text.split_whitespace()
+                .map(|word| ("env", word.to_owned()))
+                .collect()
+        };
+        for abort in [
+            "-C panic=abort",
+            "-Cpanic=abort",
+            "--codegen panic=abort",
+            "--codegen=panic=abort",
+            "--cfg foo -C panic=abort -C opt-level=3",
+            "-C panic=unwind -C panic=abort",
+        ] {
+            assert!(refuse_panic_abort(&flags(abort)).is_err(), "{abort}");
+        }
         // The last strategy wins, and lookalike values are not abort.
-        assert!(refuse_panic_abort("env", "-C panic=abort -C panic=unwind").is_ok());
-        assert!(refuse_panic_abort("env", "-C panic=unwind -C panic=abort").is_err());
-        assert!(refuse_panic_abort("env", "-C panic=abortx").is_ok());
-        assert!(refuse_panic_abort("env", "--cfg 'panic=abort'").is_ok());
-        let message = refuse_panic_abort("RUSTFLAGS", "-C panic=abort")
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("found in RUSTFLAGS"), "{message}");
-        // The healthy cases pass.
-        assert!(refuse_panic_abort("env", "").is_ok());
-        assert!(refuse_panic_abort("env", "-C panic=unwind").is_ok());
-        assert!(refuse_panic_abort("env", "-C target-cpu=native").is_ok());
+        for fine in [
+            "",
+            "-C panic=unwind",
+            "-C target-cpu=native",
+            "-C panic=abort -C panic=unwind",
+            "-C panic=abortx",
+            "--cfg 'panic=abort'",
+        ] {
+            assert!(refuse_panic_abort(&flags(fine)).is_ok(), "{fine}");
+        }
+        // The winning flag's source is the one named, not the flag it overrode.
+        let mixed = [
+            ("RUSTFLAGS", "-C".to_owned()),
+            ("RUSTFLAGS", "panic=unwind".to_owned()),
+            ("rust.rustflags in dreamvm.toml", "-Cpanic=abort".to_owned()),
+        ];
+        let message = refuse_panic_abort(&mixed).unwrap_err().to_string();
+        assert!(
+            message.contains("rust.rustflags in dreamvm.toml"),
+            "{message}"
+        );
+        let cleared = [
+            ("RUSTFLAGS", "-Cpanic=abort".to_owned()),
+            (
+                "rust.rustflags in dreamvm.toml",
+                "-Cpanic=unwind".to_owned(),
+            ),
+        ];
+        assert!(refuse_panic_abort(&cleared).is_ok());
     }
 
     #[test]
@@ -5398,6 +5522,27 @@ mod tests {
             !source.join(".bundle-sha256").exists(),
             "an interrupted refresh must not keep the previous generation's marker"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_file_marker_is_not_opened() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let dir = scratch.path().to_path_buf();
+        let fifo = dir.join(".bundle-sha256");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(cached_marker_matches(&dir, "hash"));
+        });
+        let matched = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading the marker must not block on a FIFO");
+        assert!(!matched);
     }
 
     #[test]
