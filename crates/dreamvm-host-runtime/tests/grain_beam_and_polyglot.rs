@@ -3339,3 +3339,53 @@ fn beam_activation_failure_keeps_its_reason() {
         );
     }
 }
+
+/// A BEAM branch activation whose branch write fails stops, so the next turn starts from
+/// the stored branch instead of the failed turn's state.
+#[test]
+fn beam_branch_activation_stops_after_a_failed_branch_write() {
+    use dreamvm_core_actor::grain::{FaultAction, FaultOp};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let counter_erl = heal_counter_erl("branch_fail_counter");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("branch_fail_counter", &counter_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    let registered = vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "register",
+            &[
+                Term::Atom(Atom::known("branch_fail_counter")),
+                Term::Atom(Atom::known("snapshot")),
+            ],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+
+    host.quorum().set_voters(3, 1);
+    assert_eq!(heal_call(&mut vm, "branch_fail_counter", "add", 40), Ok(40));
+    store.faults().inject(
+        Some(FaultOp::PutBranch),
+        Some(GrainKey::from_static("branch_fail_counter", "api")),
+        1,
+        FaultAction::FailIo("branch write failed".into()),
+    );
+    assert!(heal_call(&mut vm, "branch_fail_counter", "add", 5).is_err());
+    assert_eq!(
+        heal_call(&mut vm, "branch_fail_counter", "add", 1),
+        Ok(41),
+        "the next turn starts from the stored branch"
+    );
+}

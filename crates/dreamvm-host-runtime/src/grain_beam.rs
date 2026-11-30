@@ -6233,8 +6233,15 @@ fn impl_actor_commit_turn<'call>(
                     .unwrap_or_else(PoisonError::into_inner)
                     .active_turn_seq()
                     .is_some();
+        // A branch activation stops after a failed branch write, so no queued turn builds on
+        // the failed one: the next activation starts again from the stored branch.
+        let failed_branch_activation = actor.branch.is_some()
+            && matches!(
+                frame.journal_mode,
+                BeamTurnJournalMode::MinorityBranch { .. }
+            );
         fail_reminder_ack(frame.reminder_ack, &err);
-        if unterminated || matches!(err, GrainError::StaleEpoch(_)) {
+        if unterminated || failed_branch_activation || matches!(err, GrainError::StaleEpoch(_)) {
             resolve_completed_callers(
                 &host,
                 &actor,
