@@ -218,84 +218,96 @@ impl Default for Backend {
     }
 }
 
-thread_local! {
-    static FALLBACK_BACKEND: Backend = Backend::default();
+/// Installs a fresh backend as the logging service of `context`, a VM's
+/// newly built context.
+pub(crate) fn install_vm_backend(context: &dreamvm_resources::vm_settings::VmContext) {
+    let _ = context
+        .services()
+        .install_logging(Arc::new(Backend::default()));
 }
 
-/// Run against the active VM backend, or the standalone-test fallback.
-pub(crate) fn with_backend<R>(f: impl FnOnce(&Backend) -> R) -> R {
-    let mut f = Some(f);
-    let current_result = dreamvm_resources::vm_settings::with_current_services(|services| {
+/// Runs `f` against the backend of the VM this thread is running, if any.
+pub(crate) fn with_backend<R>(f: impl FnOnce(&Backend) -> R) -> Option<R> {
+    dreamvm_resources::vm_settings::with_current_services(|services| {
         services
             .and_then(|services| services.logging::<Backend>())
-            .map(|backend| f.take().expect("backend callback consumed once")(backend))
-    });
-    match current_result {
-        Some(result) => result,
-        None => FALLBACK_BACKEND
-            .with(|backend| f.take().expect("backend callback available for fallback")(backend)),
-    }
+            .map(f)
+    })
 }
 
-/// (Re)configure the active VM backend's ring-buffer capacity and level.
+/// (Re)configure the current VM backend's ring-buffer capacity and level.
 ///
 /// Reconfiguration replaces this VM's ring when the capacity changes, dropping
 /// its buffered events. Composition roots should therefore call it before the
-/// VM starts producing logs.
+/// VM starts producing logs. On a thread that runs no VM this does nothing.
 pub fn configure(capacity: usize, primary: Threshold) {
-    with_backend(|backend| backend.configure(capacity, primary));
+    let _ = with_backend(|backend| backend.configure(capacity, primary));
 }
 
-/// Set the primary level threshold (`logger:set_primary_config`'s level knob).
+/// Set the current VM's primary level threshold (`logger:set_primary_config`'s
+/// level knob). On a thread that runs no VM this does nothing.
 pub fn set_primary_level(level: Threshold) {
-    with_backend(|backend| backend.set_primary_level(level));
+    let _ = with_backend(|backend| backend.set_primary_level(level));
 }
 
-/// The current primary level threshold.
+/// The current VM's primary level threshold, or the default threshold on a
+/// thread that runs no VM.
 pub fn primary_level() -> Threshold {
-    with_backend(Backend::primary_level)
+    with_backend(Backend::primary_level).unwrap_or_default()
 }
 
-/// Set a per-module level override (`logger:set_module_level/2`).
+/// Set a per-module level override (`logger:set_module_level/2`) on the
+/// current VM. On a thread that runs no VM this does nothing.
 ///
 /// A later set for the same module replaces the earlier one.
 pub fn set_module_level(module: &str, level: Threshold) {
-    with_backend(|backend| backend.set_module_level(module, level));
+    let _ = with_backend(|backend| backend.set_module_level(module, level));
 }
 
 /// The `logger:allow/2` hot-gate.
 ///
-/// Returns `true` iff an event at `level` from `module` would pass the
-/// effective threshold. This is consulted *before* the message is rendered, so
-/// a below-threshold log costs only the lock-read and the integer compare,
-/// matching OTP's `?DO_LOG` short-circuit (`logger.hrl`), where `allow/2`
-/// returning `false` skips the whole `macro_log` call.
+/// Returns `true` iff an event at `level` from `module` would pass the current
+/// VM's effective threshold. This is consulted *before* the message is
+/// rendered, so a below-threshold log costs only the lock-read and the integer
+/// compare, matching OTP's `?DO_LOG` short-circuit (`logger.hrl`), where
+/// `allow/2` returning `false` skips the whole `macro_log` call. On a thread
+/// that runs no VM it returns `true` and leaves filtering to the `tracing`
+/// subscriber.
 ///
 /// Implements OTP's `less_or_equal_level/2` comparison.
 pub fn allow(level: Level, module: Option<&str>) -> bool {
-    with_backend(|backend| backend.allow(level, module))
+    with_backend(|backend| backend.allow(level, module)).unwrap_or(true)
 }
 
-/// Emit an already-constructed [`LogEvent`]: push to the ring buffer and bridge
-/// to `tracing`.
+/// Emit an already-constructed [`LogEvent`]: push it to the current VM's ring
+/// buffer and handlers, and bridge it to `tracing`. On a thread that runs no
+/// VM the event goes to `tracing` only.
 ///
 /// The caller is responsible for the [`allow`] gate; `emit` does not re-check
 /// it (the gate runs before rendering, `emit` runs after), so the expensive
 /// render only happens for events that passed.
 pub fn emit(event: LogEvent) {
-    with_backend(|backend| backend.emit(event));
+    dreamvm_resources::vm_settings::with_current_services(|services| {
+        match services.and_then(|services| services.logging::<Backend>()) {
+            Some(backend) => backend.emit(event),
+            None => bridge_to_tracing(&event),
+        }
+    });
 }
 
-/// A snapshot of the recent log events (oldest-first).
+/// A snapshot of the current VM's recent log events (oldest-first), empty on a
+/// thread that runs no VM. From another thread, read the VM's own [`Backend`],
+/// such as [`VmIsolate::logging_backend`](crate::core_vm::VmIsolate::logging_backend).
 ///
 /// Returns owned clones so the caller does not hold the ring lock.
 pub fn recent_events() -> Vec<LogEvent> {
-    with_backend(Backend::recent_events)
+    with_backend(Backend::recent_events).unwrap_or_default()
 }
 
-/// The number of events currently buffered.
+/// The number of events the current VM's ring holds, `0` on a thread that runs
+/// no VM.
 pub fn buffered_count() -> usize {
-    with_backend(Backend::buffered_count)
+    with_backend(Backend::buffered_count).unwrap_or(0)
 }
 
 /// Emit a `tracing` event for a log event, applying the 8 -> 5 level map and
@@ -352,15 +364,27 @@ pub(crate) fn emit_host(event: &LogEvent) {
     bridge_to_tracing(event);
 }
 
+/// Installs a VM context with a fresh backend on this test thread until the
+/// guard drops, as a VM's scheduler thread runs with its VM's context.
+#[cfg(test)]
+pub(crate) fn enter_test_vm() -> dreamvm_resources::vm_settings::ContextGuard {
+    let context = dreamvm_resources::vm_settings::VmContext::new(Arc::new(
+        dreamvm_resources::env_store::EnvStore::from_pairs::<_, &str, &str>([]),
+    ));
+    install_vm_backend(&context);
+    dreamvm_resources::vm_settings::enter(context)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Direct unit tests run without a scheduler and use a thread-local
-    // standalone compatibility backend.
+    // Direct unit tests stand in for a VM's scheduler thread with
+    // `enter_test_vm`.
 
     #[test]
     fn allow_uses_primary_threshold() {
+        let _vm = enter_test_vm();
         set_primary_level(Threshold::Level(Level::Notice));
         assert!(allow(Level::Error, None));
         assert!(allow(Level::Notice, None));
@@ -370,6 +394,7 @@ mod tests {
 
     #[test]
     fn module_override_takes_precedence() {
+        let _vm = enter_test_vm();
         set_primary_level(Threshold::Level(Level::Error));
         // Module set to debug: now info/debug from that module pass even though
         // primary is error.
@@ -378,12 +403,6 @@ mod tests {
         // A different module still follows primary (error).
         assert!(!allow(Level::Info, Some("quiet_mod")));
         assert!(!allow(Level::Info, None));
-        // Restore the default for any test that does not take the lock.
-        set_primary_level(Threshold::default());
-        // There is no public `unset_module_level` API (correct: OTP has none),
-        // so "chatty_mod" remains in the module_levels table with Level::Debug.
-        // This is safe: the name is unique to this test and no other test calls
-        // `allow(_, Some("chatty_mod"))`, so the residue is inert.
     }
 
     #[test]
@@ -412,12 +431,25 @@ mod tests {
 
     #[test]
     fn emit_appends_to_ring() {
-        // Use a unique marker because standalone tests share the compatibility
-        // ring when no current VM is installed.
         const MARKER: &str = "ring-test-marker-b9e2";
+        let _vm = enter_test_vm();
         emit(LogEvent::new(Level::Error, MARKER, Vec::new()));
         let found = recent_events().iter().any(|e| e.message == MARKER);
         assert!(found, "emitted event should be readable from the ring");
+    }
+
+    #[test]
+    fn a_thread_without_a_vm_keeps_no_log_state() {
+        emit(LogEvent::new(
+            Level::Error,
+            "off-vm-marker-41d7",
+            Vec::new(),
+        ));
+        set_primary_level(Threshold::None);
+        assert!(recent_events().is_empty());
+        assert_eq!(buffered_count(), 0);
+        assert_eq!(primary_level(), Threshold::default());
+        assert!(allow(Level::Debug, None), "tracing filters off-VM events");
     }
 
     // --- tracing bridge capture ---------------------------------------------

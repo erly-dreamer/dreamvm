@@ -30,24 +30,11 @@ use crate::logging::level::Level;
 
 /// Logging-ring capture extensions on [`CrashDump`].
 pub trait CrashDumpLogExt {
-    /// Fill `recent_log` from the current VM or standalone-test backend.
-    ///
-    /// Production capture sites should use [`Self::capture_recent_log_from`]
-    /// with their explicit scheduler backend.
-    fn capture_recent_log(&mut self);
-
-    /// Fill `recent_log` from an explicitly selected VM backend.
+    /// Fill `recent_log` from a VM's backend.
     fn capture_recent_log_from(&mut self, backend: &crate::logging::Backend);
 }
 
 impl CrashDumpLogExt for CrashDump {
-    fn capture_recent_log(&mut self) {
-        self.recent_log = crate::logging::backend::recent_events()
-            .into_iter()
-            .map(LogEntry::from)
-            .collect();
-    }
-
     fn capture_recent_log_from(&mut self, backend: &crate::logging::Backend) {
         self.recent_log = backend
             .recent_events()

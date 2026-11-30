@@ -868,7 +868,12 @@ pub(crate) fn install_core_vm_subsystems(
         (hooks.attach_live_node)(vm, native_children.node().clone());
     }
     let cs_arc = vm.code_server();
-    crate::daemon_cmd::register_live_crashdump_vm(vm.dir(), Some(&cs_arc), vm.atoms());
+    crate::daemon_cmd::register_live_crashdump_vm(
+        vm.dir(),
+        Some(&cs_arc),
+        vm.atoms(),
+        &vm.logging_backend(),
+    );
     CoreVmSubsystems {
         #[cfg(feature = "distribution")]
         node,

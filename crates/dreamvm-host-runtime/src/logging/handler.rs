@@ -23,21 +23,27 @@ pub trait LogHandler: Send + Sync + 'static {
     fn handle(&self, event: &LogEvent);
 }
 
-/// Register an additional Rust handler.
+/// Register an additional Rust handler on the current VM's backend.
 ///
-/// A handler with an id already present replaces the existing one.
+/// A handler with an id already present replaces the existing one. On a
+/// thread that runs no VM the handler is dropped; register it on a VM's
+/// [`Backend`](crate::logging::Backend) with
+/// [`Backend::add_handler`](crate::logging::Backend::add_handler) instead.
 pub fn add_handler(handler: Box<dyn LogHandler>) {
-    crate::logging::backend::with_backend(|backend| backend.add_handler(handler));
+    let _ = crate::logging::backend::with_backend(|backend| backend.add_handler(handler));
 }
 
-/// Remove a Rust handler by id. Returns `true` if a handler was removed.
+/// Remove a Rust handler by id from the current VM's backend. Returns `true`
+/// if a handler was removed, and `false` on a thread that runs no VM.
 pub fn remove_handler(id: &str) -> bool {
-    crate::logging::backend::with_backend(|backend| backend.remove_handler(id))
+    crate::logging::backend::with_backend(|backend| backend.remove_handler(id)).unwrap_or(false)
 }
 
-/// The number of additional handlers currently registered.
+/// The number of additional handlers registered on the current VM's backend,
+/// `0` on a thread that runs no VM.
 pub fn handler_count() -> usize {
     crate::logging::backend::with_backend(crate::logging::backend::Backend::handler_count)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -63,6 +69,7 @@ mod tests {
 
     #[test]
     fn add_dispatch_remove() {
+        let _vm = crate::logging::backend::enter_test_vm();
         let count = Arc::new(AtomicUsize::new(0));
         add_handler(Box::new(Counting {
             id: "test-handler-add-dispatch".to_string(),
@@ -79,6 +86,7 @@ mod tests {
 
     #[test]
     fn re_add_same_id_replaces() {
+        let _vm = crate::logging::backend::enter_test_vm();
         let c1 = Arc::new(AtomicUsize::new(0));
         let c2 = Arc::new(AtomicUsize::new(0));
         add_handler(Box::new(Counting {
@@ -113,6 +121,7 @@ mod tests {
 
     #[test]
     fn a_panicking_handler_drop_does_not_poison_the_registry() {
+        let _vm = crate::logging::backend::enter_test_vm();
         add_handler(Box::new(PanicsOnDrop));
         let removal = std::panic::catch_unwind(|| remove_handler("test-handler-panics-on-drop"));
         assert!(removal.is_err(), "the handler's own panic still propagates");

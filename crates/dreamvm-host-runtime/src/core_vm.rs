@@ -1005,6 +1005,21 @@ pub enum VmIsolateShutdownOutcome {
 }
 
 impl VmIsolate {
+    /// The logging backend this VM records OTP logger events into: its ring of
+    /// recent events, level thresholds, and Rust handlers. Any thread can read it.
+    ///
+    /// # Panics
+    ///
+    /// Never: every `VmIsolate` installs its backend when it is built.
+    #[cfg(feature = "logging")]
+    #[must_use]
+    pub fn logging_backend(&self) -> Arc<crate::logging::Backend> {
+        self.vm_context()
+            .services()
+            .logging_arc()
+            .expect("every VmIsolate installs a logging backend")
+    }
+
     /// The settings, services, accounting, and environment this VM's code reads.
     #[doc(hidden)]
     #[must_use]
@@ -1268,6 +1283,8 @@ impl VmIsolate {
 
         let vm_context =
             dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&config.environment));
+        #[cfg(feature = "logging")]
+        crate::logging::backend::install_vm_backend(&vm_context);
         let code_view = match &cluster {
             CoreClusterBackend::Single(sim) => sim.code_server_view(),
             CoreClusterBackend::Multi(pool) => pool.code_server_view(),
@@ -1435,6 +1452,8 @@ impl VmIsolate {
 
         let vm_context =
             dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&config.environment));
+        #[cfg(feature = "logging")]
+        crate::logging::backend::install_vm_backend(&vm_context);
         #[cfg(feature = "ports")]
         let port_host = {
             let port_code = code_view.clone();

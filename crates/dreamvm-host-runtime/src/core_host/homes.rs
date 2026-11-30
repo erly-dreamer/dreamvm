@@ -8959,6 +8959,8 @@ impl CoreVm {
                 Arc::clone(&env_store),
                 Arc::clone(&owners),
             );
+            #[cfg(feature = "logging")]
+            crate::logging::backend::install_vm_backend(&vm_context);
             if config.unicode_printable_range {
                 vm_context
                     .settings()

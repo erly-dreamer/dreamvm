@@ -47,8 +47,8 @@ pub(crate) use erlexec::{
 pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags};
 use init_args::{host_part_for_bare_name, invoked_program_name, resolve_boot_value};
 use signals::{
-    BootSigterm, PanicCapture, UnreceivedSigterm, daemon_crash_reason, install_oom_hook,
-    set_boot_sigterm, set_otp_boot_dispositions, trap_daemon_operator_signals, trap_interrupt,
+    BootSigterm, UnreceivedSigterm, daemon_crash_reason, install_oom_hook, set_boot_sigterm,
+    set_otp_boot_dispositions, trap_daemon_operator_signals, trap_interrupt,
 };
 pub(crate) use signals::{
     route_os_signal, sd_notify_ready, sd_notify_stopping, write_crashdump_now, write_halt_crashdump,
@@ -734,8 +734,7 @@ fn run_inner(
         );
     }
 
-    let panic_capture = Arc::new(PanicCapture::default());
-    install_fatal_panic_hook(&config.crashdump, Arc::clone(&panic_capture));
+    install_fatal_panic_hook(&config.crashdump);
 
     install_oom_hook(
         config.crashdump.path.as_deref(),
@@ -799,10 +798,7 @@ fn run_inner(
     )
 }
 
-fn install_fatal_panic_hook(
-    crashdump: &dreamvm_host_runtime::config::CrashdumpConfig,
-    hook_capture: Arc<PanicCapture>,
-) {
+fn install_fatal_panic_hook(crashdump: &dreamvm_host_runtime::config::CrashdumpConfig) {
     let panic_dump_enabled = crashdump.enabled;
     let panic_dump_path = crashdump.path.clone();
     let panic_dump_seconds = crashdump.dump_seconds;
@@ -823,7 +819,6 @@ fn install_fatal_panic_hook(
         if panic_dump_enabled {
             write_crashdump_now(
                 &reason,
-                hook_capture.logging_backend.get().map(Arc::as_ref),
                 panic_dump_path.as_deref(),
                 panic_dump_seconds,
                 panic_dump_format,

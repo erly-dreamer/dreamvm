@@ -64,7 +64,6 @@ pub(super) fn trap_daemon_operator_signals(
                 tracing::info!("SIGUSR1 received -- writing crashdump (no VM stop)");
                 write_crashdump_now(
                     "Received SIGUSR1",
-                    None,
                     crashdump_path.as_deref(),
                     erl_crash_dump_seconds,
                     crashdump_format,
@@ -260,26 +259,23 @@ pub(super) fn trap_interrupt(
     }
 }
 
-/// VM-owned state made available to the process-wide panic hook.
-#[derive(Default)]
-pub(super) struct PanicCapture {
-    pub(super) logging_backend: std::sync::OnceLock<Arc<dreamvm_host_runtime::logging::Backend>>,
-}
-
 struct LiveVmCrashHandles {
     dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
     code_server: std::sync::Weak<dreamvm_core_code::CodeServer>,
     atoms: std::sync::Weak<dreamvm_core_word::AtomTable>,
+    logging: std::sync::Weak<dreamvm_host_runtime::logging::Backend>,
 }
 
 static LIVE_VM_HANDLES: std::sync::Mutex<Option<LiveVmCrashHandles>> = std::sync::Mutex::new(None);
 
 /// Registers weak handles to the active CLI VM so `SIGUSR1`, `erlang:halt(Slogan)`, and
-/// fatal crashdumps populate live processes, schedulers, modules, `FlightRing`, and incidents.
+/// fatal crashdumps populate live processes, schedulers, modules, `FlightRing`, incidents,
+/// and the VM's recent log events.
 pub(crate) fn register_live_crashdump_vm(
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
     code_server: Option<&Arc<dreamvm_core_code::CodeServer>>,
     atoms: &Arc<dreamvm_core_word::AtomTable>,
+    logging: &Arc<dreamvm_host_runtime::logging::Backend>,
 ) {
     *LIVE_VM_HANDLES
         .lock()
@@ -287,6 +283,7 @@ pub(crate) fn register_live_crashdump_vm(
         dir: Arc::downgrade(dir),
         code_server: code_server.map_or_else(std::sync::Weak::new, Arc::downgrade),
         atoms: Arc::downgrade(atoms),
+        logging: Arc::downgrade(logging),
     });
 }
 
@@ -332,10 +329,7 @@ pub(super) fn crashdump_calling_thread() -> String {
 
 /// Builds the crash dump both writers share: slogan, system version, calling thread, recent
 /// log lines, and build provenance.
-fn build_crashdump(
-    slogan: &str,
-    logging_backend: Option<&dreamvm_host_runtime::logging::Backend>,
-) -> dreamvm_host_runtime::logging::CrashDump {
+fn build_crashdump(slogan: &str) -> dreamvm_host_runtime::logging::CrashDump {
     let created = {
         use std::time::{SystemTime, UNIX_EPOCH};
         let secs = SystemTime::now()
@@ -345,6 +339,11 @@ fn build_crashdump(
         format!("{secs}")
     };
 
+    let logging_backend = LIVE_VM_HANDLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|h| h.logging.upgrade());
     let mut dump = {
         let handles = LIVE_VM_HANDLES
             .lock()
@@ -392,7 +391,7 @@ fn build_crashdump(
 
     if let Some(backend) = logging_backend {
         dreamvm_host_runtime::logging::crashdump::CrashDumpLogExt::capture_recent_log_from(
-            &mut dump, backend,
+            &mut dump, &backend,
         );
     }
 
@@ -476,7 +475,7 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
     let Ok(mut file) = std::fs::File::create(&path) else {
         return;
     };
-    let text = dreamvm_host_runtime::logging::crashdump_to_text(&build_crashdump(slogan, None));
+    let text = dreamvm_host_runtime::logging::crashdump_to_text(&build_crashdump(slogan));
     let bytes = limit.map_or(text.as_bytes(), |n| &text.as_bytes()[..n.min(text.len())]);
     let _ = file.write_all(bytes);
     let _ = write!(stderr, "done\r\n");
@@ -486,7 +485,6 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
 /// [crashdump] path` / the default `erl_crash.dump`.
 pub(crate) fn write_crashdump_now(
     slogan: &str,
-    logging_backend: Option<&dreamvm_host_runtime::logging::Backend>,
     crashdump_path: Option<&std::path::Path>,
     erl_crash_dump_seconds: Option<u64>,
     format: dreamvm_host_runtime::config::CrashdumpFormat,
@@ -517,7 +515,7 @@ pub(crate) fn write_crashdump_now(
         requested_path
     };
 
-    let dump = build_crashdump(slogan, logging_backend);
+    let dump = build_crashdump(slogan);
 
     if format.write_text() {
         match std::fs::File::create(&text_path) {

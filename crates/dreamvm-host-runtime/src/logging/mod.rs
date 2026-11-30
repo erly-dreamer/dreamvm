@@ -11,17 +11,24 @@
 //! # Quick start
 //!
 //! An embedding application installs the default `tracing` subscriber once at
-//! startup, then reads recent events back from the current VM's ring:
+//! startup, then reads recent events back from a VM's ring:
 //!
 //! ```no_run
-//! use dreamvm_host_runtime::logging::{init, recent_events, Format};
+//! use dreamvm_host_runtime::core_vm::VmIsolate;
+//! use dreamvm_host_runtime::logging::{init, Format};
 //!
 //! // Idempotent: returns false if an embedder already installed a subscriber.
 //! init(Format::Text, "info");
 //!
-//! // After OTP code logs, the current VM's ring holds the rendered events.
-//! let _recent = recent_events();
+//! let vm = VmIsolate::new();
+//! // After OTP code logs, the VM's ring holds the rendered events.
+//! let _recent = vm.logging_backend().recent_events();
 //! ```
+//!
+//! Each VM owns one [`Backend`]. The free functions such as [`recent_events`]
+//! and [`backend::emit`] act on the VM whose scheduler thread calls them, for
+//! example from a BIF. On a thread that runs no VM they keep no state: an
+//! emitted event goes to `tracing` only, and reads come back empty.
 //!
 //! # Background: the logger and ring model
 //!
@@ -43,8 +50,9 @@
 //! # Main entry points
 //!
 //! - [`Backend`] holds the per-VM ring, level thresholds, and Rust handler
-//!   registry; [`backend::emit`] and [`recent_events`] drive the current VM's
-//!   backend.
+//!   registry; [`VmIsolate::logging_backend`](crate::core_vm::VmIsolate::logging_backend)
+//!   returns a VM's backend, and [`backend::emit`] and [`recent_events`] drive
+//!   the current VM's backend.
 //! - [`init`] / [`init_with_target`] install an idempotent default `tracing`
 //!   subscriber (text or JSON, stderr or file, optional size rotation).
 //! - [`DreamLogBridge`] adapts the Rust `log` facade onto a VM backend.

@@ -199,7 +199,6 @@ fn do_break(state: &BreakState) {
                     "Crash dump requested by user",
                     None,
                     None,
-                    None,
                     dreamvm_host_runtime::config::CrashdumpFormat::Text,
                 );
                 // ERTS_ERROR_EXIT: the crash dump, then abort().
