@@ -555,10 +555,15 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
         String::from_utf8_lossy(&bisect_out.stderr)
     );
     let bj: Value = serde_json::from_slice(&bisect_out.stdout).expect("bisect json");
+    assert_eq!(bj["status"], "found_with_skips");
     assert_eq!(
-        bj["first_bad_commit"].as_str().unwrap(),
+        bj["first_testable_bad_commit"].as_str().unwrap(),
         shas[3].as_str(),
-        "expected commit-3-bug as culprit (skipping commit-2-build_err with 125): {bj}"
+        "expected commit-3-bug as first testable bad commit (commit-2-build_err exits 125): {bj}"
+    );
+    assert!(
+        bj["first_bad_commit"].is_null(),
+        "an untestable commit precedes the first testable bad one, so the first bad commit is unknown: {bj}"
     );
 
     // Now append a commit where the scenario input surface diverged (`126` / `scenario_surface_diverged`)
@@ -598,6 +603,129 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
             )),
         "expected explicit divergence message: {dj}"
     );
+}
+
+fn make_repro(tmp: &Path) -> std::path::PathBuf {
+    let scenario_dir = tmp.join("scen");
+    compile_erl_to_dir(REPLAY_BISECT_ERL, "wave_f_replay_mod", &scenario_dir);
+    let scenario_path = tmp.join("repro.sim.cbor");
+    let _ = cargo_bin_cmd!("dreamvm")
+        .args([
+            "test",
+            "--sim",
+            "--nodes",
+            "1",
+            "--schedulers",
+            "1",
+            "--pa",
+            scenario_dir.to_str().unwrap(),
+            "--module",
+            "wave_f_replay_mod",
+            "--function",
+            "sim_entry",
+            "--out-reproducer",
+            scenario_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("create repro.sim.cbor");
+    assert!(scenario_path.is_file());
+    scenario_path
+}
+
+fn commit_state(repo: &Path, state: &str) -> String {
+    std::fs::write(repo.join("state.txt"), format!("{state}\n")).expect("write state");
+    git_in(repo, &["add", "state.txt"]);
+    git_in(repo, &["commit", "--allow-empty", "-m", &format!("state {state}")]);
+    git_in(repo, &["rev-parse", "HEAD"])
+}
+
+const STATE_PROBE: &str = concat!(
+    "v=$(cat state.txt); ",
+    "case $v in ",
+    "ok) echo scenario_surface_diverged; exit 0;; ",
+    "build_err) exit 125;; ",
+    "kill) kill -KILL $$;; ",
+    "*) echo boom >&2; exit 1;; esac"
+);
+
+fn run_bisect(scenario: &Path, repo: &Path, good: &str, bad: &str) -> std::process::Output {
+    cargo_bin_cmd!("dreamvm")
+        .args([
+            "debug",
+            "bisect",
+            "--scenario",
+            scenario.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--good",
+            good,
+            "--bad",
+            bad,
+            "--command",
+            STATE_PROBE,
+            "--json",
+        ])
+        .output()
+        .expect("dreamvm debug bisect")
+}
+
+#[test]
+fn bisect_verdicts_come_from_exit_status_and_signals_are_skips() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro(tmp.path());
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    // `ok` prints the surface-divergence phrase but exits 0, so it is still good.
+    let shas: Vec<String> = ["ok", "kill", "bug", "bug"]
+        .iter()
+        .map(|s| commit_state(&repo, s))
+        .collect();
+    let out = run_bisect(&scenario, &repo, &shas[0], &shas[3]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(j["status"], "found_with_skips");
+    assert_eq!(j["first_testable_bad_commit"], shas[2].as_str());
+    assert!(j["first_bad_commit"].is_null());
+    assert_eq!(j["skipped_commits"][0], shas[1].as_str());
+    assert_eq!(
+        j["failure_reason"], "boom",
+        "the reason must come from stderr when stdout is empty: {j}"
+    );
+}
+
+#[test]
+fn bisect_refuses_untestable_good_endpoint_and_merge_ranges() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro(tmp.path());
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    let c0 = commit_state(&repo, "build_err");
+    let c1 = commit_state(&repo, "bug");
+    let out = run_bisect(&scenario, &repo, &c0, &c1);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--good commit") && err.contains("could not be tested"),
+        "stderr: {err}"
+    );
+
+    git_in(&repo, &["checkout", "-b", "side", &c0]);
+    std::fs::write(repo.join("side.txt"), "side\n").unwrap();
+    git_in(&repo, &["add", "side.txt"]);
+    git_in(&repo, &["commit", "-m", "side work"]);
+    git_in(&repo, &["checkout", "main"]);
+    git_in(&repo, &["merge", "--no-ff", "-m", "merge side", "side"]);
+    let merged = git_in(&repo, &["rev-parse", "HEAD"]);
+    let out = run_bisect(&scenario, &repo, &c0, &merged);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("merge commit"), "stderr: {err}");
 }
 
 #[test]

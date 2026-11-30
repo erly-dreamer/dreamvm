@@ -2,9 +2,9 @@
 //! deterministic simulation scenario and seed using an isolated temporary git worktree.
 //!
 //! Because scheduling decisions, network delays, and RNG draws are locked to `master_seed`,
-//! `dreamvm debug bisect` classifies each candidate commit deterministically (`0` = good, `125` = skip
-//! on build/compile errors, `126` or `"scenario_surface_diverged"` = scenario input surface
-//! diverged, other non-zero = bad).
+//! `dreamvm debug bisect` classifies each candidate commit deterministically from the probe's exit
+//! status (`0` = good, `125` = skip on build/compile errors, `126` = scenario input surface
+//! diverged, other non-zero = bad). Output text never changes a verdict. The range must be linear.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use dreamvm_core_exec::sim_replay::{ReplayScenarioConfig, SimReplayEngine};
 use dreamvm_host_runtime::logging::sim_reproducer::{
     SimCounterexampleArtifact, read_sim_reproducer,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::test_sim_cmd::collect_beam_blobs;
 
@@ -34,8 +34,8 @@ pub(crate) struct BisectArgs {
     /// Target git repository directory (defaults to current directory).
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
-    /// Optional shell probe command executed in the isolated worktree (`0`=good, `125`=skip,
-    /// `126`=surface diverged, other non-zero=bad). Receives `DREAMVM_BISECT_SCENARIO`,
+    /// Optional shell probe command executed in the isolated worktree. Its exit status is the
+    /// verdict (`0`=good, `125`=skip, `126`=surface diverged, other non-zero=bad). Receives `DREAMVM_BISECT_SCENARIO`,
     /// `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, and `DREAMVM_BISECT_WORKTREE`.
     #[arg(long, value_name = "CMD")]
     pub command: Option<String>,
@@ -55,9 +55,12 @@ enum ProbeVerdict {
     SurfaceDiverged(String),
 }
 
+/// A detached git worktree in a temporary directory. The directory is owned by `_dir` from
+/// before `git worktree add` runs, so every exit path removes it.
 struct TempGitWorktree {
     repo_root: PathBuf,
     worktree_dir: PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl TempGitWorktree {
@@ -66,9 +69,8 @@ impl TempGitWorktree {
             .prefix("dreamvm-bisect-wt-")
             .tempdir()
             .map_err(|e| format!("failed creating temp dir: {e}"))?;
-        let wt_path = dir.keep();
-        // Remove empty dir first so `git worktree add` creates it cleanly across git versions:
-        let _ = std::fs::remove_dir(&wt_path);
+        // `git worktree add` accepts an existing empty directory.
+        let wt_path = dir.path().to_path_buf();
         let out = Command::new("git")
             .current_dir(repo_root)
             .args(["worktree", "add", "--detach"])
@@ -76,9 +78,8 @@ impl TempGitWorktree {
             .arg(initial_commit)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("failed spawning git worktree add: {e}"))?;
+            .map_err(|e| format!("failed spawning git worktree add (is git installed?): {e}"))?;
         if !out.status.success() {
-            let _ = std::fs::remove_dir_all(&wt_path);
             return Err(format!(
                 "git worktree add failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -87,6 +88,7 @@ impl TempGitWorktree {
         Ok(Self {
             repo_root: repo_root.to_path_buf(),
             worktree_dir: wt_path,
+            _dir: dir,
         })
     }
 
@@ -103,11 +105,20 @@ impl TempGitWorktree {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        let _ = Command::new("git")
+        // Remove untracked and ignored files so no output of an earlier revision survives. This
+        // runs only inside the temporary worktree, never in the user's checkout.
+        let out = Command::new("git")
             .current_dir(&self.worktree_dir)
-            .args(["clean", "-fd"])
+            .args(["clean", "-fdx"])
             .stdin(Stdio::null())
-            .status();
+            .output()
+            .map_err(|e| format!("git clean failed to start: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git clean after checkout of {commit} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
         Ok(())
     }
 }
@@ -122,7 +133,6 @@ impl Drop for TempGitWorktree {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = std::fs::remove_dir_all(&self.worktree_dir);
     }
 }
 
@@ -146,7 +156,7 @@ fn git_commit_line(repo: &Path, good_sha: &str, bad_sha: &str) -> Result<Vec<Str
     let range = format!("{good_sha}..{bad_sha}");
     let out = Command::new("git")
         .current_dir(repo)
-        .args(["rev-list", "--reverse", "--ancestry-path", &range])
+        .args(["rev-list", "--reverse", "--topo-order", "--ancestry-path", &range])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("failed running git rev-list: {e}"))?;
@@ -154,6 +164,18 @@ fn git_commit_line(repo: &Path, good_sha: &str, bad_sha: &str) -> Result<Vec<Str
         return Err(format!(
             "git rev-list {range} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let merges = Command::new("git")
+        .current_dir(repo)
+        .args(["rev-list", "--min-parents=2", "--ancestry-path", &range])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed running git rev-list: {e}"))?;
+    if let Some(merge) = String::from_utf8_lossy(&merges.stdout).lines().next() {
+        return Err(format!(
+            "{range} contains the merge commit {merge}; bisect needs a linear history. \
+             Choose --good and --bad on a single branch without merges between them"
         ));
     }
     let mut commits = vec![good_sha.to_owned()];
@@ -210,32 +232,28 @@ fn run_probe_at_commit(
             Ok(o) => o,
             Err(e) => return ProbeVerdict::Skip(format!("probe spawn error: {e}")),
         };
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let code = out.status.code().unwrap_or(1);
-        if code == 126
-            || combined.contains("scenario_surface_diverged")
-            || combined.contains("scenario input surface diverged")
-        {
-            return ProbeVerdict::SurfaceDiverged(combined.trim().to_owned());
-        }
-        if code == 125 {
-            return ProbeVerdict::Skip(combined.trim().to_owned());
-        }
-        if code == 0 {
-            return ProbeVerdict::Good;
-        }
-        return ProbeVerdict::Bad(
-            combined
-                .lines()
-                .next()
-                .unwrap_or("non-zero exit")
-                .trim()
-                .to_owned(),
-        );
+        let combined = {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            format!("{}\n{}", stdout.trim(), stderr.trim()).trim().to_owned()
+        };
+        let Some(code) = out.status.code() else {
+            return ProbeVerdict::Skip(format!(
+                "probe was terminated by a signal ({}); fix or rerun it",
+                out.status
+            ));
+        };
+        return match code {
+            0 => ProbeVerdict::Good,
+            125 => ProbeVerdict::Skip(combined),
+            126 => ProbeVerdict::SurfaceDiverged(combined),
+            _ => ProbeVerdict::Bad(
+                combined
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map_or_else(|| format!("probe exited with status {code}"), |l| l.trim().to_owned()),
+            ),
+        };
     }
 
     // Built-in `.beam` / `.erl` worktree probe:
@@ -453,17 +471,37 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
         tested.insert(endpoint_idx, v);
     }
 
-    if !matches!(tested.get(&hi), Some(ProbeVerdict::Bad(_))) {
-        eprintln!(
-            "dreamvm debug bisect: --bad commit {bad_sha} did not reproduce scenario failure"
-        );
-        return ExitCode::FAILURE;
+    match tested.get(&hi) {
+        Some(ProbeVerdict::Bad(_)) => {}
+        Some(ProbeVerdict::Skip(why)) => {
+            eprintln!(
+                "dreamvm debug bisect: --bad commit {bad_sha} could not be tested ({why}); \
+                 choose a --bad commit that builds"
+            );
+            return ExitCode::FAILURE;
+        }
+        _ => {
+            eprintln!(
+                "dreamvm debug bisect: --bad commit {bad_sha} did not reproduce scenario failure"
+            );
+            return ExitCode::FAILURE;
+        }
     }
-    if matches!(tested.get(&lo), Some(ProbeVerdict::Bad(_))) {
-        eprintln!(
-            "dreamvm debug bisect: --good commit {good_sha} already reproduces scenario failure"
-        );
-        return ExitCode::FAILURE;
+    match tested.get(&lo) {
+        Some(ProbeVerdict::Good) => {}
+        Some(ProbeVerdict::Skip(why)) => {
+            eprintln!(
+                "dreamvm debug bisect: --good commit {good_sha} could not be tested ({why}); \
+                 choose a --good commit that builds and passes"
+            );
+            return ExitCode::FAILURE;
+        }
+        _ => {
+            eprintln!(
+                "dreamvm debug bisect: --good commit {good_sha} already reproduces scenario failure"
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     let mut skipped_commits: Vec<String> = Vec::new();
@@ -547,7 +585,10 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
             "{}",
             serde_json::to_string(&json!({
                 "status": if ambiguous_skips.is_empty() { "found" } else { "found_with_skips" },
-                "first_bad_commit": culprit_sha,
+                // With skipped commits the first bad commit is unknown: only the first one
+                // that could be tested is reported.
+                "first_bad_commit": if ambiguous_skips.is_empty() { json!(culprit_sha) } else { Value::Null },
+                "first_testable_bad_commit": culprit_sha,
                 "subject": subject,
                 "failure_reason": reason,
                 "master_seed": format!("0x{:016x}", art.master_seed),

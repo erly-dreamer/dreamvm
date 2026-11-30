@@ -624,7 +624,7 @@ All ten `dreamvm debug` subcommands:
 | `debug lineage <TARGET_OR_DUMP>` | Inspect the 16-slot `StateLineage` transition ring on a CBOR snapshot (`--incident ID`, `--json`) or print the live `dreamvm_debug:arm_lineage/2` and `lineage/1` calls for a process. |
 | `debug arm-context --match <M:F/A>` | Print the `dreamvm_debug:arm_context/2` `beam_call` expression (or JSON with `--json`) for an ingress `CausalToken` rule (`--match` / `--target`, `--route LABEL`, `--ttl-ms` default `300000`, `--json`). |
 | `debug export` | Reproduce a crash incident from a zero-arity entry point (`--dump`, `--pa`, optional `--module`/`--function`, `--out`) and write a minimized `.sim.cbor` scenario. |
-| `debug bisect` | Binary-search git commits (`--scenario`, `--good`, `--bad`, optional `--command CMD` custom probe) inside a temporary git worktree (exporting `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, and `DREAMVM_BISECT_WORKTREE`). Build failures (`125`) are skipped; scenario surface divergence (`126`) exits `2` naming the divergence commit. |
+| `debug bisect` | Binary-search git commits (`--scenario`, `--good`, `--bad`, optional `--command CMD` custom probe) inside a temporary git worktree (exporting `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, and `DREAMVM_BISECT_WORKTREE`). The probe's exit status is the verdict: `0` good, `125` skip (also used when the probe is killed by a signal), `126` scenario surface divergence (exits `2` naming the divergence commit), anything else bad. The range between `--good` and `--bad` must be linear: a range containing a merge commit is refused, so choose both endpoints on one branch. `--good` must pass and `--bad` must fail when tested. With `--json`, skipped commits before the first testable bad commit report `status: found_with_skips`, a null `first_bad_commit`, and `first_testable_bad_commit`. |
 
 The `arm-shadow`, `freeze`, `thaw`, and `arm-context` subcommands are local
 policy planners: they do not connect to or mutate a remote node over
@@ -637,6 +637,14 @@ the live node returns the numeric `LeaseId` to pass to `dreamvm debug thaw`.
 crashdump, live-node, replay, and diagnostic tools (`read_only` by default
 unless `--allow-mutating` is passed), advertising `capability`,
 `runtime_cost`, and `payload_class` alongside `dreamvm://session/summary`.
+`dreamvm_incident_annotate` requires a loaded dump and a known incident id and
+reports an error otherwise. With `--allow-mutating` it saves the dump through a
+temporary file and a rename; if saving fails it returns `persist_failed` and
+leaves both the file and the session unchanged. `dreamvm_debug_freeze` rejects
+a `scope` other than `process`, `tree`, or `node`, and `dreamvm_sim_check`
+rejects integer arguments outside the small-integer range and reports
+`turn_limit_reached` when a run stops at its turn bound. Requests that are not
+valid JSON-RPC 2.0 envelopes receive error `-32600`.
 
 A spec may name types from modules outside the checked set, such as
 `String.t()` or `Inspect.Opts.t()`. Those resolve against the installed OTP and
