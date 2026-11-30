@@ -218,7 +218,7 @@ struct DevResourceLayoutTable {
     reborrowers: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     dynamic_counts: HashMap<(&'static str, u32), (&'static str, LiveCountFn)>,
     loaded_crates: HashMap<String, LoadedDevCrateInfo>,
-    dynamic_imports: Vec<(String, String, u32)>,
+    beam_imports: HashMap<String, Vec<(String, String, u32)>>,
 }
 
 static HAS_DEV_RESOURCE_LAYOUTS: AtomicBool = AtomicBool::new(false);
@@ -383,16 +383,15 @@ pub fn record_dev_crate_info(info: LoadedDevCrateInfo) {
     HAS_DEV_RESOURCE_LAYOUTS.store(true, Ordering::Release);
 }
 
-/// Records a dynamically registered `#[beam_module]` import `(module, function, arity)`.
+/// Records the `#[beam_module]` imports `(module, function, arity)` that the
+/// current generation of dev crate `crate_name` declares, replacing those of
+/// its earlier generations.
 #[doc(hidden)]
-pub fn record_dynamic_beam_import(module: &str, function: &str, arity: u32) {
+pub fn record_dev_crate_beam_imports(crate_name: &str, imports: Vec<(String, String, u32)>) {
     let mut table = DEV_RESOURCE_LAYOUTS
         .write()
         .unwrap_or_else(PoisonError::into_inner);
-    let entry = (module.to_owned(), function.to_owned(), arity);
-    if !table.dynamic_imports.contains(&entry) {
-        table.dynamic_imports.push(entry);
-    }
+    table.beam_imports.insert(crate_name.to_owned(), imports);
     HAS_DEV_RESOURCE_LAYOUTS.store(true, Ordering::Release);
 }
 
@@ -414,18 +413,25 @@ pub fn dev_loaded_crates_snapshot() -> Vec<LoadedDevCrateInfo> {
     out
 }
 
-/// Snapshots all dynamically registered `#[beam_module]` imports `(module, function, arity)`.
+/// Snapshots the `#[beam_module]` imports `(module, function, arity)` the
+/// current generations of all dev crates declare, sorted and without repeats.
 #[doc(hidden)]
 #[must_use]
 pub fn dev_dynamic_beam_imports_snapshot() -> Vec<(String, String, u32)> {
     if !HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
         return Vec::new();
     }
-    DEV_RESOURCE_LAYOUTS
+    let mut out: Vec<(String, String, u32)> = DEV_RESOURCE_LAYOUTS
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .dynamic_imports
-        .clone()
+        .beam_imports
+        .values()
+        .flatten()
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Companion registration tracking panicked/contained destructors per resource label.

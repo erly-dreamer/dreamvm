@@ -39,7 +39,7 @@ use dreamvm_core_bif::registry::CoreBifRegistry;
     feature = "dev-reload",
     any(debug_assertions, feature = "force-dev-reload")
 ))]
-use dreamvm_resources::record_dynamic_beam_import;
+use dreamvm_resources::record_dev_crate_beam_imports;
 pub use dreamvm_resources::{LoadedDevCrateInfo, ResourceReloadAction, ServiceReloadAction};
 use dreamvm_resources::{record_dev_crate_info, register_dev_resource_layout_shaped};
 
@@ -64,6 +64,9 @@ pub struct DevCrateReloadReport {
     pub artifact_bytes: u64,
     /// Updated `(module, function, arity)` BIF/NIF entries.
     pub updated_bifs: Vec<(String, String, u32)>,
+    /// Entries an earlier generation registered and this one omits; calls
+    /// to them now reach their module's Erlang definition.
+    pub retired_bifs: Vec<(String, String, u32)>,
     /// Per-resource layout survival / quarantine decisions.
     pub resource_actions: Vec<ResourceReloadAction>,
     /// Per-service layout survival / migration / restart decisions.
@@ -162,7 +165,6 @@ struct RegistryInner {
     rustler_current_domain_fn: usize,
     rustler_alloc_erased_fn: usize,
     crates: HashMap<String, CrateHistory>,
-    dynamic_imports: Vec<(String, String, u32)>,
 }
 
 /// Process- or VM-scoped coordinator managing `RTLD_NODELETE` `cdylib` generations.
@@ -207,7 +209,6 @@ impl DevReloadRegistry {
                 rustler_current_domain_fn: 0,
                 rustler_alloc_erased_fn: 0,
                 crates: HashMap::new(),
-                dynamic_imports: Vec::new(),
             }),
         }
     }
@@ -269,16 +270,6 @@ impl DevReloadRegistry {
             .collect();
         out.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
         out
-    }
-
-    /// Returns all dynamically registered `#[beam_module]` imports `(module, function, arity)`.
-    #[must_use]
-    pub fn dynamic_beam_imports(&self) -> Vec<(String, String, u32)> {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .dynamic_imports
-            .clone()
     }
 
     /// Loads `built_cdylib` as the next generation of `crate_name` and
@@ -398,15 +389,17 @@ impl DevReloadRegistry {
                 }
             }
 
+            let retired_bifs: Vec<(String, String, u32)> =
+                CoreBifRegistry::retire_dev_bifs(crate_name, next_gen)
+                    .into_iter()
+                    .map(|(m, f, a)| (m.to_owned(), f.to_owned(), u32::from(a)))
+                    .collect();
+
             let history = guard.crates.entry(crate_name.to_owned()).or_default();
             history.current_gen = next_gen;
             history.retained_generations += 1;
             history.total_pinned_bytes = history.total_pinned_bytes.saturating_add(artifact_bytes);
-            for m in touched_modules {
-                if !history.modules.contains(&m) {
-                    history.modules.push(m);
-                }
-            }
+            history.modules = touched_modules;
 
             let mut resource_actions = Vec::new();
             for &(rust_ty, label, hash, size, align) in &staged.resources {
@@ -490,15 +483,12 @@ impl DevReloadRegistry {
                 crate::native_children::register_loaded_native_child(registration);
             }
 
-            let mut beam_imports = Vec::new();
-            for &(m, f, a) in &staged.imports {
-                record_dynamic_beam_import(m, f, a);
-                let triple = (m.to_owned(), f.to_owned(), a);
-                beam_imports.push(triple.clone());
-                if !guard.dynamic_imports.contains(&triple) {
-                    guard.dynamic_imports.push(triple);
-                }
-            }
+            let beam_imports: Vec<(String, String, u32)> = staged
+                .imports
+                .iter()
+                .map(|&(m, f, a)| (m.to_owned(), f.to_owned(), a))
+                .collect();
+            record_dev_crate_beam_imports(crate_name, beam_imports.clone());
 
             Ok(DevCrateReloadReport {
                 crate_name: crate_name.to_owned(),
@@ -506,6 +496,7 @@ impl DevReloadRegistry {
                 pinned_path,
                 artifact_bytes,
                 updated_bifs,
+                retired_bifs,
                 resource_actions,
                 service_actions,
                 beam_imports,
@@ -597,7 +588,8 @@ impl DevReloadRegistry {
         (next_gen, res_actions, svc_actions)
     }
 
-    /// Bumps `CodeServer` module and dev epochs for every BEAM module touched by `report`.
+    /// Bumps `CodeServer` module and dev epochs for every BEAM module whose
+    /// entries `report` updated or retired.
     #[cfg(feature = "dev-reload-beam")]
     pub fn notify_code_server(
         &self,
@@ -607,7 +599,7 @@ impl DevReloadRegistry {
     ) -> u64 {
         let mut latest_epoch = code_server.dev_epoch();
         let mut seen = Vec::new();
-        for (m, _, _) in &report.updated_bifs {
+        for (m, _, _) in report.updated_bifs.iter().chain(&report.retired_bifs) {
             if !seen.contains(m) {
                 seen.push(m.clone());
                 latest_epoch = code_server.bump_dev_epoch_and_module(m, atoms);

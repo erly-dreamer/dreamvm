@@ -93,6 +93,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
    spellings (including `#[repr]`) and feeds them to the derive through the
    environment digest, so the two views cover each other.
 
+The source scanner follows the library's module tree from its root file
+(`[lib] path`, or `src/lib.rs`) the way `rustc` does. A type's digest covers
+every local type reachable through its fields at any depth. Because the derive
+looks the digest up by type name, types with the same name in different
+modules share one digest, so an edit to either quarantines both. A module file
+the scanner cannot read or parse stops the build with its location.
+
+### Native functions across generations
+
+Each generation replaces the native functions its crate registered. A function
+an earlier generation registered and the new one omits is removed: calls to it,
+including from call sites that already ran it, continue in the module's Erlang
+definition, as when a reloaded NIF library leaves a function to its Erlang
+fallback. `dreamvm:code_info/0` lists only the modules and `#[beam_module]`
+imports of each crate's current generation.
+
 Each resource slot in `ColdResourceTable` stores `ResourceLayoutMeta { type_name,
 layout_hash, dylib_gen }` alongside, and strictly separate from, the table's
 slot-recycling `ColdHandleId.generation`.

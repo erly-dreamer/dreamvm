@@ -555,6 +555,12 @@ pub fn format_reload_report_banner(report: &DevCrateReloadReport) -> String {
     if !report.updated_bifs.is_empty() {
         details.push(format!("{} native fn(s)", report.updated_bifs.len()));
     }
+    if !report.retired_bifs.is_empty() {
+        details.push(format!(
+            "{} native fn(s) removed",
+            report.retired_bifs.len()
+        ));
+    }
     for r in &report.resource_actions {
         match r {
             ResourceReloadAction::Preserved { label, .. } => {
@@ -2581,6 +2587,7 @@ fn notify_live_vm_after_rust_reload(
         let mut touched_mods: BTreeSet<String> = report
             .updated_bifs
             .iter()
+            .chain(&report.retired_bifs)
             .map(|(m, _, _)| m.clone())
             .collect();
         for m in dreamvm_rustler_shim::__private::dev_rustler_modules_for_crate(crate_name) {

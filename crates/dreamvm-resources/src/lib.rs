@@ -82,7 +82,7 @@ pub use nif_resource::{
     DevInnerReborrowFn, DevResourceLayoutInfo, DevServiceLayoutInfo, LoadedDevCrateInfo,
     dev_dynamic_beam_imports_snapshot, dev_loaded_crates_snapshot,
     dev_resource_layout_for_rust_type, dev_resource_layouts_snapshot, load_count,
-    lookup_dev_inner_reborrower, record_dev_crate_info, record_dynamic_beam_import,
+    lookup_dev_inner_reborrower, record_dev_crate_beam_imports, record_dev_crate_info,
     register_dev_inner_reborrower, register_dev_resource_layout,
     register_dev_resource_layout_shaped,
 };

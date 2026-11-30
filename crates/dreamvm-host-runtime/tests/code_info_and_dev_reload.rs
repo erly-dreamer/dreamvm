@@ -304,3 +304,76 @@ dyn_added() -> 10.
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn a_retired_dev_bif_hands_calls_back_to_the_erlang_definition() {
+    use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, CoreBifRegistry};
+    use dreamvm_core_bif::{BifRet, BifVal};
+    use dreamvm_core_word::RawWord;
+
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => return,
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+    let beam = compile_erl_bytes(
+        &otp,
+        "retire_probe",
+        r#"
+-module(retire_probe).
+-export([entry/0, gone/0]).
+entry() -> ?MODULE:gone().
+gone() -> 10.
+"#,
+    );
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(beam),
+    )
+    .expect("start dev VM");
+    let node = vm.node();
+    let call = || -> i64 {
+        node.eval_blocking(
+            "retire_probe",
+            "entry",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("call entry")
+    };
+
+    fn native_gone<'ctx, 'call, 'vm>(
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        _args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        BifRet::ok(env.ctx.brand_raw(RawWord::small(777)))
+    }
+    static GONE: CoreBifRegistration = CoreBifRegistration {
+        module: "retire_probe",
+        function: "gone",
+        arity: 0,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: native_gone,
+        native_impl: "retire_crate",
+        origin: "code_info_and_dev_reload",
+    };
+    CoreBifRegistry::upsert_dev_bif(&GONE, "retire_crate", 1).expect("dev row");
+    // Twice, so the call site has cached the native slot.
+    assert_eq!(call(), 777);
+    assert_eq!(call(), 777);
+
+    // Generation 2 of the crate registers nothing.
+    assert_eq!(
+        CoreBifRegistry::retire_dev_bifs("retire_crate", 2),
+        [("retire_probe", "gone", 0)]
+    );
+    assert_eq!(call(), 10);
+    assert_eq!(call(), 10);
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

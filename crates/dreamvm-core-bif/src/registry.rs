@@ -563,6 +563,10 @@ struct DevBifEntry {
     func: CoreBifFn,
     crate_name: &'static str,
     dylib_gen: u32,
+    /// A later generation of `crate_name` no longer registers this row: it
+    /// resolves no more, and a call cached before declines to the module's
+    /// Erlang definition.
+    retired: bool,
 }
 
 #[derive(Default)]
@@ -1106,6 +1110,7 @@ impl CoreBifRegistry {
             func: reg.func,
             crate_name,
             dylib_gen,
+            retired: false,
         };
         let is_user_native = !crate_name.starts_with("dreamvm-");
         let is_rustler = !reg.is_public && reg.wants_process && is_user_native;
@@ -1165,6 +1170,45 @@ impl CoreBifRegistry {
         HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire)
     }
 
+    /// Retires the rows `crate_name` registered before generation
+    /// `dylib_gen` and did not register again in it, returning their MFAs.
+    ///
+    /// A retired MFA no longer resolves, so a call reaches its module's
+    /// Erlang definition, as when a reloaded NIF library omits a function.
+    /// A call site that cached the row's slot declines to that definition.
+    pub fn retire_dev_bifs(
+        crate_name: &str,
+        dylib_gen: u32,
+    ) -> Vec<(&'static str, &'static str, u8)> {
+        if !HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut table = DEV_BIF_TABLE.write().unwrap_or_else(|e| e.into_inner());
+        let mut retired = Vec::new();
+        for (idx, entry) in table.dynamic_entries.iter_mut().enumerate() {
+            if entry.crate_name == crate_name && entry.dylib_gen < dylib_gen && !entry.retired {
+                entry.retired = true;
+                retired.push((
+                    DEV_DYNAMIC_BIF_BASE + idx,
+                    (entry.module, entry.function, entry.arity),
+                ));
+            }
+        }
+        let DevBifTable {
+            all_index,
+            public_index,
+            ..
+        } = &mut *table;
+        for &(slot, mfa) in &retired {
+            for index in [&mut *all_index, &mut *public_index] {
+                if index.get(&mfa) == Some(&slot) {
+                    index.remove(&mfa);
+                }
+            }
+        }
+        retired.into_iter().map(|(_, mfa)| mfa).collect()
+    }
+
     /// Returns summaries of all dev-reloaded native crates registered in this process.
     #[must_use]
     pub fn dev_crate_generations() -> Vec<DevCrateBifSummary> {
@@ -1179,7 +1223,7 @@ impl CoreBifRegistry {
                 let count = table
                     .dynamic_entries
                     .iter()
-                    .filter(|e| e.crate_name == crate_name && e.dylib_gen <= dylib_gen)
+                    .filter(|e| e.crate_name == crate_name && !e.retired)
                     .count();
                 DevCrateBifSummary {
                     crate_name,
@@ -1302,7 +1346,11 @@ impl CoreBifRegistry {
         if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
             let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
             for e in &table.dynamic_entries {
-                if e.is_public && e.module == module && !out.contains(&(e.function, e.arity)) {
+                if e.is_public
+                    && !e.retired
+                    && e.module == module
+                    && !out.contains(&(e.function, e.arity))
+                {
                     out.push((e.function, e.arity));
                 }
             }
@@ -1320,7 +1368,10 @@ impl CoreBifRegistry {
                 && HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire)
                 && {
                     let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
-                    table.dynamic_entries.iter().any(|e| e.module == module)
+                    table
+                        .dynamic_entries
+                        .iter()
+                        .any(|e| e.module == module && !e.retired)
                 })
     }
 
@@ -1652,6 +1703,9 @@ impl CoreBifRegistry {
             let Some(dev_entry) = entry_opt else {
                 return BifRet::err(BifErr::BadArg);
             };
+            if dev_entry.retired {
+                return crate::yielding::decline_call();
+            }
             return call_isolated(env, |env| (dev_entry.func)(env, args));
         }
         if let Some(entry) = CORE_BIF_TABLE.get(slot) {
@@ -3708,5 +3762,48 @@ mod adaptive_cost_tests {
             CoreBifRegistry::resolve_by_names(m, "added_by_leaf", 1),
             Some(added)
         );
+    }
+
+    #[test]
+    fn a_generation_that_omits_a_row_retires_it() {
+        let m = "test_dev_retire";
+        let row = |function, is_public| CoreBifRegistration {
+            module: m,
+            function,
+            arity: 1,
+            base_cost: 1,
+            capability: None,
+            is_public,
+            wants_process: false,
+            func: cbif_test_extra_reds,
+            native_impl: "leaf-crate",
+            origin: "unit",
+        };
+        let crate_name = "retire_test";
+        CoreBifRegistry::upsert_dev_bif(&row("kept", true), crate_name, 1).unwrap();
+        CoreBifRegistry::upsert_dev_bif(&row("dropped", true), crate_name, 1).unwrap();
+        CoreBifRegistry::upsert_dev_bif(&row("dropped_nif", false), crate_name, 1).unwrap();
+        CoreBifRegistry::upsert_dev_bif(&row("kept", true), crate_name, 2).unwrap();
+
+        let mut retired = CoreBifRegistry::retire_dev_bifs(crate_name, 2);
+        retired.sort_unstable();
+        assert_eq!(retired, [(m, "dropped", 1), (m, "dropped_nif", 1)]);
+        assert!(CoreBifRegistry::retire_dev_bifs(crate_name, 2).is_empty());
+        assert!(CoreBifRegistry::resolve_by_names(m, "kept", 1).is_some());
+        assert_eq!(CoreBifRegistry::resolve_by_names(m, "dropped", 1), None);
+        assert_eq!(
+            CoreBifRegistry::resolve_nif_stub_by_names(m, "dropped_nif", 1),
+            None
+        );
+        assert_eq!(CoreBifRegistry::public_exports_for_module(m), [("kept", 1)]);
+        let summary = CoreBifRegistry::dev_crate_generations()
+            .into_iter()
+            .find(|s| s.crate_name == crate_name)
+            .unwrap();
+        assert_eq!((summary.dylib_gen, summary.bif_count), (2, 1));
+
+        // A later generation that registers the row again revives it.
+        CoreBifRegistry::upsert_dev_bif(&row("dropped", true), crate_name, 3).unwrap();
+        assert!(CoreBifRegistry::resolve_by_names(m, "dropped", 1).is_some());
     }
 }
