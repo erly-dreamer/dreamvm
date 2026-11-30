@@ -673,7 +673,7 @@ peers over Erlang distribution without requiring a local DREAM daemon.
 | `cluster nodes PEER` | List nodes visible from the probe connection. |
 | `cluster status PEER` | Report connected nodes, hidden nodes, and uptime. |
 | `cluster app-status APP PEER` | Report whether an OTP application is running, loaded, or absent. |
-| `cluster rpc NODE MODULE FUNCTION` | Make an `rpc:call` and print the returned term as `io_lib:write/1` does, such as `{ok,42}`. |
+| `cluster rpc NODE MODULE FUNCTION` | Make an `rpc:call` and print the returned term as `io_lib:format("~tw", [Term])` does, such as `{ok,42}`. Atoms outside Latin-1 print as themselves. |
 | `cluster global-converge N1 N2` | Check global-name convergence between two nodes. |
 
 Probes accept `--name`, `--cookie`, and `--epmd-address`. RPC arguments use

@@ -545,7 +545,7 @@ async fn probe_rpc(args: RpcArgs) -> u8 {
 
     match outcome {
         Ok(term) => {
-            println!("{}", erly_etf::io_lib::write(&term));
+            println!("{}", erly_etf::io_lib::write_unicode(&term));
             EXIT_SUCCESS
         }
         Err(e) => {
