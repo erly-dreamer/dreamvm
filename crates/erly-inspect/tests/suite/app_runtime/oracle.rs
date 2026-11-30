@@ -28,9 +28,79 @@ struct Entry {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Every captured scenario, in fixture order. Dropping, repeating or
+/// reordering a row must be a deliberate change to this inventory.
+const EXPECTED_SCENARIOS: [(&str, &str); 27] = [
+    ("which_applications", "which_applications list shape"),
+    (
+        "loaded_applications",
+        "loaded_applications includes oracle_app",
+    ),
+    ("get_all_env", "get_all_env known app returns proplist"),
+    (
+        "get_all_env_unknown",
+        "get_all_env unknown app returns empty list",
+    ),
+    (
+        "get_all_key",
+        "get_all_key known app returns Some with all keys",
+    ),
+    (
+        "get_all_key_unknown",
+        "get_all_key unknown app returns undefined",
+    ),
+    (
+        "get_application_mod",
+        "get_application module known returns Some atom",
+    ),
+    ("get_key_description", "get_key description returns String"),
+    ("get_key_vsn", "get_key vsn returns String"),
+    ("get_key_modules", "get_key modules returns AtomList"),
+    (
+        "get_key_applications",
+        "get_key applications returns AtomList",
+    ),
+    ("get_key_env", "get_key env returns Env proplist"),
+    ("get_key_mod", "get_key mod returns Mod Some"),
+    ("get_key_undefined", "get_key unknown app returns undefined"),
+    ("load", "load sasl (not yet loaded) returns ok"),
+    ("load", "load sasl again returns already_loaded error"),
+    ("start", "start sasl (loaded, not started) returns ok"),
+    (
+        "ensure_started",
+        "ensure_started sasl (already running) returns ok",
+    ),
+    ("stop", "stop sasl (running) returns ok"),
+    ("unload", "unload sasl (stopped, loaded) returns ok"),
+    ("unload", "unload sasl again returns not_loaded error"),
+    (
+        "ensure_all_started",
+        "ensure_all_started sasl (unloaded) returns ok with started list",
+    ),
+    (
+        "ensure_all_started_unknown",
+        "ensure_all_started unknown app returns error",
+    ),
+    ("permit_true", "permit sasl true (running) returns ok"),
+    (
+        "permit_false",
+        "permit sasl false (running) returns ok and stops it",
+    ),
+    ("set_env_kv", "set_env sasl kv returns bare ok"),
+    ("unset_env", "unset_env sasl kv returns bare ok"),
+];
+
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
-    assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
+    let found: Vec<(&str, &str)> = parsed
+        .entry
+        .iter()
+        .map(|e| (e.bif.as_str(), e.description.as_str()))
+        .collect();
+    assert_eq!(
+        found, EXPECTED_SCENARIOS,
+        "oracle fixture scenarios differ from the expected inventory"
+    );
     parsed.entry
 }
 
@@ -75,11 +145,11 @@ fn app_runtime_decoders_match_otp() {
             "get_key_mod" => assert_get_key(entry, reply, ApplicationKey::Mod),
             "get_key_undefined" => assert_get_key_undefined(entry, reply),
             "load" if entry.description.contains("already_loaded") => {
-                assert_mutation_failed_contains(entry, reply, "already_loaded")
+                assert_mutation_failed_with(entry, reply, "already_loaded")
             }
             "load" => assert_mutation_ok(entry, reply),
             "unload" if entry.description.contains("not_loaded") => {
-                assert_mutation_failed_contains(entry, reply, "not_loaded")
+                assert_mutation_failed_with(entry, reply, "not_loaded")
             }
             "unload" => assert_mutation_ok(entry, reply),
             "start" => assert_mutation_ok(entry, reply),
@@ -548,20 +618,22 @@ fn assert_mutation_ok(entry: &Entry, reply: Term) {
     });
 }
 
-/// `parse_mutation_reply` must decode `Err(MutationFailed)` whose `Debug`
-/// rendering of the reason term contains `needle` (e.g. `already_loaded`,
-/// `not_loaded`) -- confirms both the error-branch decode path and that
-/// OTP's reason atom matches the grep-verified `application_controller.erl`
-/// source citations in the encoder docs.
-fn assert_mutation_failed_contains(entry: &Entry, reply: Term, needle: &str) {
+/// `parse_mutation_reply` must decode `Err(MutationFailed)` whose reason is
+/// exactly `{Tag, sasl}`, the tuple `application_controller` builds from the
+/// refusal tag and the requested application.
+fn assert_mutation_failed_with(entry: &Entry, reply: Term, tag: &str) {
     let err = parse_mutation_reply(reply, "application:mutation")
         .expect_err(&format!("{}: expected MutationFailed", entry.description));
     match err {
-        AppRuntimeError::MutationFailed { reason, .. } => {
-            let rendered = format!("{reason:?}");
-            assert!(
-                rendered.contains(needle),
-                "{}: reason {rendered} does not contain {needle:?}",
+        AppRuntimeError::MutationFailed { call, reason } => {
+            assert_eq!(call, "application:mutation", "{}", entry.description);
+            assert_eq!(
+                *reason,
+                Term::Tuple(vec![
+                    Term::Atom(erly_symbols::Atom::known(tag)),
+                    Term::Atom(erly_symbols::Atom::known("sasl")),
+                ]),
+                "{}",
                 entry.description
             );
         }

@@ -19,7 +19,10 @@ fn atom_term(s: &str) -> Term {
 
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
-        Term::List { elements, .. } => elements.as_slice(),
+        Term::List { elements, tail } => {
+            assert_eq!(**tail, Term::Nil, "list must be proper: {t:?}");
+            elements.as_slice()
+        }
         Term::Nil => &[],
         _ => panic!("expected list, got {t:?}"),
     }

@@ -23,8 +23,8 @@
 #   reply_hex    -- term_to_binary hex of the raw rpc:call reply
 
 [[entry]]
-description = "which_groups known scope returns group list"
-bif = "which_groups_default"
+description = "which_groups explicit custom scope returns group list"
+bif = "which_groups_custom_scope"
 call_arg = "-"
 reply_hex = "836c00000002770e6f7261636c655f67726f75705f62770e6f7261636c655f67726f75705f616a"
 

@@ -207,13 +207,16 @@ proptest! {
         };
         // Reconstruct the millis value from the encoded term.
         match arg {
-            Term::Integer(i) => prop_assert_eq!(*i as u32, millis),
+            Term::Integer(i) => {
+                prop_assert!(*i >= 0, "finite timeout must be non-negative: {i}");
+                prop_assert_eq!(i64::from(*i), i64::from(millis));
+            }
             Term::BigInt(b) => {
-                let mut val: u64 = 0;
-                for (i, &byte) in b.digits.iter().enumerate() {
-                    val |= u64::from(byte) << (i * 8);
-                }
-                prop_assert_eq!(val as u32, millis);
+                // Only values above i32::MAX reach this arm: a positive,
+                // minimal little-endian magnitude of at most four bytes.
+                prop_assert!(millis > i32::MAX as u32);
+                prop_assert_eq!(b.sign, erly_etf::Sign::Positive);
+                prop_assert_eq!(&b.digits[..], &millis.to_le_bytes()[..]);
             }
             other => panic!("unexpected timeout term: {other:?}"),
         }

@@ -8,7 +8,10 @@ use erly_symbols::Pid;
 
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
-        Term::List { elements, .. } => elements.as_slice(),
+        Term::List { elements, tail } => {
+            assert_eq!(**tail, Term::Nil, "list must be proper: {t:?}");
+            elements.as_slice()
+        }
         Term::Nil => &[],
         _ => panic!("expected list, got {t:?}"),
     }
@@ -189,9 +192,14 @@ fn join_multiple_pids_preserved_in_order() {
     );
     let elems = extract_list_elements(&env.args);
     let pids = extract_list_elements(&elems[2]);
-    assert_eq!(pids.len(), 3);
-    assert_eq!(pids[0], Term::Pid(make_pid(1)));
-    assert_eq!(pids[2], Term::Pid(make_pid(3)));
+    assert_eq!(
+        pids,
+        &[
+            Term::Pid(make_pid(1)),
+            Term::Pid(make_pid(2)),
+            Term::Pid(make_pid(3)),
+        ]
+    );
 }
 
 #[test]
