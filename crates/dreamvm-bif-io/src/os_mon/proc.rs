@@ -36,16 +36,22 @@ pub struct LoadAvg {
 
 /// Parse `/proc/loadavg`. Returns `None` if the first line does not have the
 /// `Load1 Load5 Load15 Runnable/Total ...` shape OTP's `fread` pattern
-/// requires.
+/// requires, or if a load average is not a finite, non-negative number.
 ///
 /// Format (`man 5 proc`): `0.52 0.41 0.37 1/512 12345`. OTP reads only the
 /// first five fields; the trailing last-pid field is ignored.
 pub fn parse_loadavg(contents: &str) -> Option<LoadAvg> {
+    let load = |field: &str| {
+        field
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
     let line = contents.lines().next()?;
     let mut fields = line.split_whitespace();
-    let load1 = fields.next()?.parse::<f64>().ok()?;
-    let load5 = fields.next()?.parse::<f64>().ok()?;
-    let load15 = fields.next()?.parse::<f64>().ok()?;
+    let load1 = load(fields.next()?)?;
+    let load5 = load(fields.next()?)?;
+    let load15 = load(fields.next()?)?;
     let entities = fields.next()?; // "Runnable/Total"
     let (runnable, total) = entities.split_once('/')?;
     let runnable = runnable.parse::<u64>().ok()?;
@@ -177,9 +183,10 @@ pub use dreamvm_resources::os_monitor::CpuCounters as CpuStat;
 /// OTP's `cpu_sup` `util_measure` discards the aggregate `cpu ` line and reads
 /// only the per-CPU rows; we mirror that by keeping lines whose tag is
 /// `cpu<digit>` and skipping the bare `cpu ` aggregate. Returns the rows in
-/// file order (ascending CPU index, as the kernel emits them). A row whose
-/// counters do not parse is skipped (matching the C `sscanf` which would leave
-/// them zero / ignore a malformed line).
+/// file order (ascending CPU index, as the kernel emits them). Counter
+/// columns a kernel does not provide (older kernels end before `steal`) read
+/// as zero; a row with a counter that is present but not an unsigned integer
+/// is skipped.
 pub fn parse_proc_stat(contents: &str) -> Vec<CpuStat> {
     let mut cpus = Vec::new();
     for line in contents.lines() {
@@ -203,24 +210,39 @@ pub fn parse_proc_stat(contents: &str) -> Vec<CpuStat> {
         let Ok(id) = id_field.parse::<u64>() else {
             continue;
         };
-        // Eight positional counters; missing trailing fields default to 0
+        // Eight positional counters; missing trailing fields read as 0
         // (older kernels may omit `steal`).
-        let mut next = || {
-            fields
-                .next()
-                .and_then(|f| f.parse::<u64>().ok())
-                .unwrap_or(0)
-        };
+        let mut counters = [0u64; 8];
+        let mut valid = true;
+        for (slot, field) in counters.iter_mut().zip(fields) {
+            match field.parse::<u64>() {
+                Ok(value) => *slot = value,
+                Err(_) => valid = false,
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let [
+            user,
+            nice_user,
+            kernel,
+            idle,
+            io_wait,
+            hard_irq,
+            soft_irq,
+            steal,
+        ] = counters;
         cpus.push(CpuStat {
             id,
-            user: next(),
-            nice_user: next(),
-            kernel: next(),
-            idle: next(),
-            io_wait: next(),
-            hard_irq: next(),
-            soft_irq: next(),
-            steal: next(),
+            user,
+            nice_user,
+            kernel,
+            idle,
+            io_wait,
+            hard_irq,
+            soft_irq,
+            steal,
         });
     }
     cpus
@@ -372,5 +394,19 @@ btime 1700000000
         assert_eq!(cpus.len(), 1);
         assert_eq!(cpus[0].soft_irq, 7);
         assert_eq!(cpus[0].steal, 0, "absent steal defaults to 0");
+    }
+
+    #[test]
+    fn proc_stat_skips_a_row_with_an_invalid_counter() {
+        let cpus = parse_proc_stat("cpu0 1 2 x 4 5 6 7 8\ncpu1 1 2 3 4 5 6 7 8\n");
+        assert_eq!(cpus.len(), 1);
+        assert_eq!(cpus[0].id, 1);
+    }
+
+    #[test]
+    fn loadavg_rejects_values_outside_the_load_domain() {
+        assert!(parse_loadavg("-0.5 0.1 0.1 1/2 3").is_none());
+        assert!(parse_loadavg("inf 0.1 0.1 1/2 3").is_none());
+        assert!(parse_loadavg("0.1 NaN 0.1 1/2 3").is_none());
     }
 }

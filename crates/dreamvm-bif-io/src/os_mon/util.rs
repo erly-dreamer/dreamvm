@@ -51,14 +51,25 @@ pub struct CpuDelta {
 
 /// Per-CPU jiffy delta between a new and an old `/proc/stat` snapshot.
 ///
-/// Mirrors `cpu_sup`'s `cpu_util_diff/2` for the common same-CPU-set case.
-/// `old` is matched by CPU id; a CPU absent from `old` (first call, or a newly
-/// onlined CPU) diffs against zero, the clause OTP's `cpu_util_diff` uses when
-/// a new CPU appears. Linux counters only ever advance, so the backwards and
-/// 32-bit-wrap handling in OTP's `val_diff` is a no-op here on 64-bit jiffy
-/// counters; a defensive `saturating_sub` keeps a non-monotonic read (which
-/// "should never happen" per OTP's own comment) from underflowing.
+/// Mirrors `cpu_sup`'s `cpu_util_diff/2`. Both slices must be sorted by
+/// ascending, unique CPU id, as `/proc/stat` lists them; matching walks them
+/// in step. `old` is matched by CPU id; a CPU absent from `old` (first call,
+/// or a newly onlined CPU) diffs against zero, the clause OTP's
+/// `cpu_util_diff` uses when a new CPU appears. Linux counters only ever
+/// advance, so the backwards and 32-bit-wrap handling in OTP's `val_diff` is
+/// a no-op here on 64-bit jiffy counters; a defensive `saturating_sub` keeps
+/// a non-monotonic read (which "should never happen" per OTP's own comment)
+/// from underflowing.
+///
+/// A CPU whose counters did not advance at all is charged one `user` jiffy,
+/// as `cpu_util_diff` does for a caller that samples again immediately. Every
+/// CPU therefore has a nonzero window, and its busy and non-busy shares add
+/// up to 100%.
 pub fn diff(new: &[CpuStat], old: &[CpuStat]) -> Vec<CpuDelta> {
+    debug_assert!(
+        new.windows(2).all(|w| w[0].id < w[1].id) && old.windows(2).all(|w| w[0].id < w[1].id),
+        "CPU snapshots must be sorted by unique ascending id"
+    );
     let mut old_idx = 0;
     new.iter()
         .map(|n| {
@@ -73,20 +84,25 @@ pub fn diff(new: &[CpuStat], old: &[CpuStat]) -> Vec<CpuDelta> {
                 CpuStat::default()
             };
             // Emit order reversed to OTP's prepend order (see CpuDelta docs).
+            let mut busy = vec![
+                ("soft_irq", n.soft_irq.saturating_sub(o.soft_irq)),
+                ("hard_irq", n.hard_irq.saturating_sub(o.hard_irq)),
+                ("kernel", n.kernel.saturating_sub(o.kernel)),
+                ("nice_user", n.nice_user.saturating_sub(o.nice_user)),
+                ("user", n.user.saturating_sub(o.user)),
+            ];
+            let non_busy = vec![
+                ("steal", n.steal.saturating_sub(o.steal)),
+                ("idle", n.idle.saturating_sub(o.idle)),
+                ("wait", n.io_wait.saturating_sub(o.io_wait)),
+            ];
+            if busy.iter().chain(&non_busy).all(|(_, v)| *v == 0) {
+                busy[4].1 = 1;
+            }
             CpuDelta {
                 cpu: n.id,
-                busy: vec![
-                    ("soft_irq", n.soft_irq.saturating_sub(o.soft_irq)),
-                    ("hard_irq", n.hard_irq.saturating_sub(o.hard_irq)),
-                    ("kernel", n.kernel.saturating_sub(o.kernel)),
-                    ("nice_user", n.nice_user.saturating_sub(o.nice_user)),
-                    ("user", n.user.saturating_sub(o.user)),
-                ],
-                non_busy: vec![
-                    ("steal", n.steal.saturating_sub(o.steal)),
-                    ("idle", n.idle.saturating_sub(o.idle)),
-                    ("wait", n.io_wait.saturating_sub(o.io_wait)),
-                ],
+                busy,
+                non_busy,
             }
         })
         .collect()
@@ -148,11 +164,9 @@ pub enum UtilCpus {
     One(u64),
 }
 
-/// Avoid a divide-by-zero when the delta window has zero jiffies (e.g. two
-/// `util` calls back-to-back within one tick). OTP charges this to `user` (see
-/// `cpu_util_diff`'s `{user, 0} -> {user, 1}` clause); we mirror the spirit by
-/// treating a zero total as 0% busy / 100% non-busy, which is what the dash-
-/// board renders for an idle window and avoids a NaN.
+/// Percentage of `part` in `total`. [`diff`] charges every unchanged CPU one
+/// `user` jiffy, so a sampled window is never empty; the zero guard only
+/// covers an empty CPU list, where OTP's own division would fail.
 fn safe_pct(part: u128, total: u128) -> f64 {
     if total == 0 {
         0.0
@@ -484,16 +498,37 @@ mod tests {
     }
 
     #[test]
-    fn zero_window_does_not_divide_by_zero() {
-        // Two identical snapshots: no jiffies elapsed.
-        let snap = vec![cpu(0, 100, 100, 800)];
-        let UtilResult::One(d) = util_rel(&snap, &snap, false, false) else {
+    fn unchanged_cpu_is_charged_one_user_jiffy() {
+        // OTP's cpu_util_diff charges `user` one tick for a CPU whose
+        // counters did not move, so back-to-back calls report that CPU as
+        // fully busy in every mode, and busy + non-busy stays 100.
+        let old = vec![cpu(0, 100, 100, 800), cpu(1, 100, 100, 800)];
+        let new = vec![cpu(0, 100, 100, 800), cpu(1, 200, 100, 1700)];
+        let summed = |v: &UtilValue| match v {
+            UtilValue::Summed(x) => *x,
+            UtilValue::Detailed(_) => panic!("summed"),
+        };
+        let UtilResult::PerCpu(per_cpu) = util_rel(&new, &old, false, true) else {
+            panic!("per_cpu");
+        };
+        assert_eq!(summed(&per_cpu[0].busy), 100.0);
+        assert_eq!(summed(&per_cpu[0].non_busy), 0.0);
+        assert!((summed(&per_cpu[1].busy) - 10.0).abs() < 1e-9);
+
+        let UtilResult::One(bare) = util_rel(&old, &old, false, false) else {
             panic!("bare");
         };
-        let UtilValue::Summed(b) = d.busy else {
-            panic!("summed");
+        assert_eq!(summed(&bare.busy), 100.0);
+        assert_eq!(summed(&bare.non_busy), 0.0);
+
+        let UtilResult::PerCpu(detailed) = util_rel(&old, &old, true, true) else {
+            panic!("detailed per_cpu");
         };
-        assert_eq!(b, 0.0, "zero window yields 0% busy, not NaN");
+        let UtilValue::Detailed(busy) = &detailed[0].busy else {
+            panic!("detailed");
+        };
+        let user = busy.iter().find(|s| s.state == "user").unwrap().share;
+        assert_eq!(user, 100.0);
     }
 
     #[test]
@@ -813,16 +848,18 @@ mod shapers {
     }
 
     /// The `{Total, Allocated}` byte pair from `/proc/meminfo`, matching
-    /// `memsup`'s `get_basic_mem`.
+    /// `memsup`'s `get_basic_mem`. `None` when memory cannot be read.
     #[must_use]
     pub fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
-        let mi = read_meminfo_opt()?;
-        let total_kb = mi.total.unwrap_or(0);
-        let used_kb = match (mi.available, mi.free) {
-            (Some(avail), _) => total_kb.saturating_sub(avail),
-            (None, Some(free)) => total_kb.saturating_sub(free),
-            (None, None) => 0,
-        };
+        basic_memory_bytes(&read_meminfo_opt()?)
+    }
+
+    /// `get_basic_mem` on Linux reads the physical and available page counts
+    /// from `sysconf`, which report `MemTotal` and `MemFree`, so allocated
+    /// memory includes the page cache. `None` when either field is missing.
+    fn basic_memory_bytes(mi: &proc::MemInfo) -> Option<(i64, i64)> {
+        let total_kb = mi.total?;
+        let used_kb = total_kb.saturating_sub(mi.free?);
         Some((kb_to_bytes(total_kb), kb_to_bytes(used_kb)))
     }
 
@@ -859,8 +896,12 @@ mod shapers {
     fn util_desc_term(d: &UtilDesc) -> EtfTerm {
         let cpus = match &d.cpu {
             UtilCpus::All => atom("all"),
-            UtilCpus::Many(ids) => list_of(ids.iter().map(|id| integer_term(*id as i64)).collect()),
-            UtilCpus::One(id) => integer_term(*id as i64),
+            UtilCpus::Many(ids) => list_of(
+                ids.iter()
+                    .map(|id| u128_integer_term(u128::from(*id)))
+                    .collect(),
+            ),
+            UtilCpus::One(id) => u128_integer_term(u128::from(*id)),
         };
         EtfTerm::Tuple(vec![
             cpus,
@@ -912,6 +953,10 @@ mod shapers {
     }
 
     /// Run `cpu_sup:util/0,1` against a calling process's previous sample.
+    ///
+    /// Where no sample can be taken (a non-Linux host, or an unreadable
+    /// `/proc/stat`), the result is OTP's documented unavailable value:
+    /// `0` for `util/0` and `{all, 0, 0, []}` for `util/1`.
     ///
     /// # Errors
     ///
@@ -1016,6 +1061,40 @@ mod shapers {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn basic_memory_allocated_is_total_minus_free() {
+            let mi = proc::parse_meminfo(
+                "MemTotal: 16384000 kB\nMemFree: 2048000 kB\nMemAvailable: 9000000 kB\n",
+            );
+            assert_eq!(
+                basic_memory_bytes(&mi),
+                Some((16_384_000 * 1024, (16_384_000 - 2_048_000) * 1024))
+            );
+        }
+
+        #[test]
+        fn basic_memory_needs_total_and_free() {
+            let no_total = proc::parse_meminfo("MemFree: 10 kB\nMemAvailable: 20 kB\n");
+            assert_eq!(basic_memory_bytes(&no_total), None);
+            let no_free = proc::parse_meminfo("MemTotal: 10 kB\nMemAvailable: 5 kB\n");
+            assert_eq!(basic_memory_bytes(&no_free), None);
+        }
+
+        #[test]
+        fn cpu_ids_encode_as_unsigned_integers() {
+            let desc = UtilDesc {
+                cpu: UtilCpus::One(u64::MAX),
+                busy: UtilValue::Summed(0.0),
+                non_busy: UtilValue::Summed(100.0),
+            };
+            let term = util_desc_term(&desc);
+            let EtfTerm::Tuple(fields) = &term else {
+                panic!("util_desc is a tuple");
+            };
+            assert_eq!(fields[0], u128_integer_term(u128::from(u64::MAX)));
+            assert_ne!(fields[0], integer_term(-1));
+        }
 
         #[test]
         fn application_environment_uses_otp_units_and_defaults() {

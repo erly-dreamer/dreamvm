@@ -713,6 +713,14 @@ main(_) ->
                    PerCpu),
     io:format("util_per_cpu_shapes_ok=~p~n", [PerCpuOk]),
 
+    %% Back-to-back calls: a CPU whose counters did not move is charged one
+    %% user tick, so every CPU's busy and non-busy shares still add up to 100.
+    _ = cpu_sup:util([per_cpu]),
+    Again = cpu_sup:util([per_cpu]),
+    io:format("util_per_cpu_back_to_back_sums_to_100=~p~n",
+              [lists:all(fun({_, B2, NB2, []}) -> abs(B2 + NB2 - 100) < 1.0e-6 end,
+                         Again)]),
+
     %% Stop os_mon cleanly.
     ok = application:stop(os_mon),
     io:format("os_mon_stopped=true~n"),
@@ -786,6 +794,7 @@ fn dream_os_mon_application_and_apis_match_otp() {
         "util_per_cpu_is_list=",
         "util_per_cpu_nonempty=",
         "util_per_cpu_shapes_ok=",
+        "util_per_cpu_back_to_back_sums_to_100=",
         "os_mon_stopped=",
     ] {
         let otp_val = line_value(&otp_out, key);
