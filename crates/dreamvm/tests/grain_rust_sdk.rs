@@ -2295,7 +2295,8 @@ mod cluster_sdk_tests {
         }
 
         async fn on_activate(_ctx: &GrainCtx<Self>, restored: bool) -> Result<(), GrainError> {
-            if restored && REFUSE_RESTORE.load(Ordering::SeqCst) {
+            // Refuse once: the target's activation refuses, the source's restore succeeds.
+            if restored && REFUSE_RESTORE.swap(false, Ordering::SeqCst) {
                 return Err(GrainError::CorruptSnapshot("restore refused".into()));
             }
             Ok(())
@@ -2362,8 +2363,13 @@ mod cluster_sdk_tests {
 
         REFUSE_RESTORE.store(true, Ordering::SeqCst);
         let moved = grain.migrate_to(&target).await;
-        REFUSE_RESTORE.store(false, Ordering::SeqCst);
         assert!(moved.is_err(), "{moved:?}");
+        assert!(
+            !REFUSE_RESTORE.load(Ordering::SeqCst),
+            "the target never activated"
+        );
+        // The refused grain has no other copy, so it resumes on the source with its state.
+        assert_eq!(grain.call(0).await, Ok(5));
 
         for (_member, outcome) in cluster.stop().await {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);

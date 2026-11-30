@@ -2737,6 +2737,9 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
     }
 
     fn passivate_now(&self) -> Result<(), GrainError> {
+        // Passivation persists like a turn, so it needs the same admission: a consistency
+        // grain that lost its quorum lease keeps its activation and writes nothing.
+        self.turn_mode(current_epoch_ms())?;
         if !self.alive.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
@@ -4287,7 +4290,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             .clone();
                         let _ = live_guard.release();
                         // The turn's completion caches the reply once the branch write succeeds.
-                        host.commit_minority_branch_turn(
+                        let committed = host.commit_minority_branch_turn(
                             store.as_ref(),
                             &key,
                             *branch_id,
@@ -4301,7 +4304,20 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 reply_bytes.to_vec(),
                             )),
                             current_epoch_ms(),
-                        )
+                        );
+                        if committed.is_err() {
+                            // Drop the failed turn's branch state: the next branch turn starts
+                            // again from the stored branch.
+                            if branch.is_some() {
+                                host.retire_branch_resident(&key, *branch_id);
+                            } else {
+                                branch_side
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .take();
+                            }
+                        }
+                        committed
                     }
                 }
             };
@@ -6571,18 +6587,19 @@ impl GrainHost {
         drop(current);
     }
 
-    /// The record of `key`'s branch `branch_id` to extend with a branch turn: the cached
-    /// record while `branch_id` is the key's current branch here, else the stored one, else
-    /// a new record. Only the current branch is cached, so a retired branch's late turn
-    /// never touches a later branch's record.
-    fn update_branch_record(
+    /// Extend and store the record of `key`'s branch `branch_id`: the cached record while
+    /// `branch_id` is the key's current branch here, else the stored one, else a new record.
+    /// Only the current branch is cached, so a retired branch's late turn never touches a
+    /// later branch's record, and the cache takes the record only once the store has it. The
+    /// cache stays locked across the write so concurrent turns extend one record in order.
+    fn write_branch_record(
         &self,
         store: &dyn GrainStorageAdapter,
         key: &GrainKey,
         branch_id: BranchId,
         now_ms: u64,
         update: impl FnOnce(&mut BranchRecord),
-    ) -> Result<BranchRecord, GrainError> {
+    ) -> Result<(), GrainError> {
         let mut branches = self
             .local_branches
             .lock()
@@ -6608,10 +6625,18 @@ impl GrainHost {
                 }),
         };
         update(&mut record);
-        if current {
-            branches.insert(key.clone(), record.clone());
+        let stored = store.put_branch(key, &record);
+        if stored.is_ok() && current {
+            branches.insert(key.clone(), record);
         }
-        Ok(record)
+        drop(branches);
+        if stored == Err(StorageError::BranchSealed) {
+            // A branch already merged into the main copy is sealed: the key's next
+            // partition starts a new branch.
+            self.clear_local_branch(key, branch_id);
+            self.retire_branch_resident(key, branch_id);
+        }
+        Ok(stored?)
     }
 
     #[cfg(feature = "beam-core")]
@@ -6650,7 +6675,7 @@ impl GrainHost {
         state_bytes: Vec<u8>,
         now_ms: u64,
     ) -> Result<(), GrainError> {
-        let record = self.update_branch_record(store, key, branch_id, now_ms, |entry| {
+        self.write_branch_record(store, key, branch_id, now_ms, |entry| {
             entry.schema = schema;
             let seq = entry
                 .journal_entries
@@ -6664,24 +6689,7 @@ impl GrainHost {
                 bytes: state_bytes,
                 dedup_entries: Vec::new(),
             });
-        })?;
-        self.put_branch_record(store, key, &record)
-    }
-
-    /// Stores a branch record. A branch already merged into the main copy is sealed: the
-    /// key's next partition starts a new branch.
-    fn put_branch_record(
-        &self,
-        store: &dyn GrainStorageAdapter,
-        key: &GrainKey,
-        record: &BranchRecord,
-    ) -> Result<(), GrainError> {
-        let stored = store.put_branch(key, record);
-        if stored == Err(StorageError::BranchSealed) {
-            self.clear_local_branch(key, record.branch_id);
-            self.retire_branch_resident(key, record.branch_id);
-        }
-        Ok(stored?)
+        })
     }
 
     /// Takes the activation serving branch `branch_id` of `key` out of the resident maps, so
@@ -6760,7 +6768,7 @@ impl GrainHost {
         )>,
         now_ms: u64,
     ) -> Result<(), GrainError> {
-        let record = self.update_branch_record(store, key, branch_id, now_ms, |entry| {
+        self.write_branch_record(store, key, branch_id, now_ms, |entry| {
             entry.schema = schema;
             let prev_seq = entry
                 .journal_entries
@@ -6799,8 +6807,7 @@ impl GrainHost {
                 bytes: state_bytes,
                 dedup_entries: Vec::new(),
             });
-        })?;
-        self.put_branch_record(store, key, &record)
+        })
     }
 
     fn rehydrate_store_reminders(
@@ -9935,6 +9942,61 @@ impl GrainHost {
         Ok(count)
     }
 
+    /// After a handoff the target refused, or that never reached it, bring a grain without
+    /// durability back to life here from its frozen state: no other copy of that state exists.
+    /// Returns the new activation, which replaces `frozen_activation` as the resident.
+    /// Durable grains keep their state in storage and need no restore.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn restore_volatile_grain(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        frozen: &FrozenGrainPayload,
+        frozen_activation: u64,
+    ) -> Option<AsyncGrainHandle> {
+        let factory = self
+            .async_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key.grain_type)
+            .cloned()?;
+        if factory.options().durability != DurabilityMode::None {
+            return None;
+        }
+        let loaded = LoadedGrainRecord {
+            epoch: frozen.from_epoch.as_u64(),
+            snapshot: Some(SnapshotRecord {
+                epoch: frozen.from_epoch.as_u64(),
+                last_turn_seq: frozen.last_turn_seq,
+                schema: frozen.schema,
+                payload_kind: SnapshotPayloadKind::PortableEtf,
+                bytes: frozen.state_bytes.clone(),
+                dedup_entries: frozen.dedup_entries.clone(),
+            }),
+            journal: Vec::new(),
+            reminders: Vec::new(),
+        };
+        let mut residents = self
+            .async_residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !residents
+            .get(key)
+            .is_some_and(|h| h.activation == frozen_activation)
+        {
+            return None;
+        }
+        let restored = factory.spawn_async_actor(
+            Arc::clone(self),
+            key.clone(),
+            frozen.from_epoch,
+            Some(loaded),
+            None,
+            None,
+        );
+        residents.insert(key.clone(), restored.clone());
+        Some(restored)
+    }
+
     /// Live-teleport a resident grain to `target_node` in `<= 64 KiB` [`HandoffFrame`] chunks,
     /// streaming any pre-flush envelopes in strict FIFO order and installing a `GrainMoved`
     /// cache-redirect hint on the source node without ever spawning a duplicate local activation.
@@ -9942,6 +10004,10 @@ impl GrainHost {
     /// For a Rust grain, `target_node` confirms the move only after the grain has restored its
     /// state and finished `on_activate`. That wait counts toward the five-second limit on the
     /// confirmation, so a slower `on_activate` fails the move.
+    /// When the target refuses the grain or the transfer fails before its final frame, a grain
+    /// without durability resumes here with its state, and a durable grain reactivates from
+    /// the snapshot the move stored. If the confirmation never arrives, the outcome is
+    /// unknown and the grain is not resumed here.
     ///
     /// # Errors
     ///
@@ -10014,6 +10080,9 @@ impl GrainHost {
             .map_err(|_| GrainError::HandoffFailed("handoff freeze cancelled".into()))??;
 
         let mut registered_forward_ids: Vec<u64> = Vec::new();
+        // Set while the final frame is sent and unanswered: the target may still install the
+        // grain, so a failure then leaves the outcome unknown.
+        let mut flush_unanswered = false;
         let transfer_outcome: Result<ClusterGrainResidence, GrainError> = async {
             let factory = self
                 .async_types
@@ -10201,6 +10270,7 @@ impl GrainHost {
                 forwarded_count: pre_handoff.len() as u64,
             };
             let flush_wire = GrainWireMessage::Handoff(flush_frame).encode_etf()?;
+            flush_unanswered = true;
             let flush_resp = self
                 .send_cluster_rpc(
                     &cs,
@@ -10209,6 +10279,7 @@ impl GrainHost {
                     Duration::from_secs(5),
                 )
                 .await?;
+            flush_unanswered = false;
             match flush_resp {
                 ClusterGrainRpcResp::HandoffInstalled {
                     node,
@@ -10240,7 +10311,12 @@ impl GrainHost {
         let final_res = match transfer_outcome {
             Ok(r) => r,
             Err(handoff_err) => {
-                self.remove_async_resident(key, frozen.from_epoch, handle.activation);
+                let restored = (!flush_unanswered)
+                    .then(|| self.restore_volatile_grain(key, &frozen, handle.activation))
+                    .flatten();
+                if restored.is_none() {
+                    self.remove_async_resident(key, frozen.from_epoch, handle.activation);
+                }
                 rx.close();
                 for fid in registered_forward_ids {
                     if let Some(w) = cs
@@ -10253,7 +10329,16 @@ impl GrainHost {
                     }
                 }
                 while let Ok(env) = rx.try_recv() {
-                    abort_envelope(env, &handoff_err);
+                    match &restored {
+                        Some(restored) => {
+                            if let Err(tokio::sync::mpsc::error::SendError(env)) =
+                                restored.tx.send(env)
+                            {
+                                abort_envelope(env, &handoff_err);
+                            }
+                        }
+                        None => abort_envelope(env, &handoff_err),
+                    }
                 }
                 return Err(handoff_err);
             }

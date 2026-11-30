@@ -424,6 +424,64 @@ fn sync_main_copy_cut_off_with_a_journal() {
     sync_main_copy_cut_off::<JOURNAL>();
 }
 
+static LEASED_PASSIVATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A snapshot counter under the default `Consistency` policy.
+struct LeasedCounter;
+
+impl SyncGrainSpec for LeasedCounter {
+    const GRAIN_TYPE: &'static str = "leased_counter";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+
+    fn on_passivate(_ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        LEASED_PASSIVATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Without its quorum, a consistency grain refuses passivation: its hook does not run and
+/// nothing is written.
+#[test]
+fn sync_passivation_needs_consistency_admission() {
+    let timeout = Duration::from_secs(1);
+    let (_atoms, host) = standalone_host();
+    host.quorum().set_voters(3, 2);
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<LeasedCounter>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<LeasedCounter>("c").expect("ref");
+    assert_eq!(grain.call_blocking(5, timeout), Ok(5));
+
+    host.quorum().set_voters(3, 1);
+    assert!(host.passivate_grain_blocking(grain.key(), timeout).is_err());
+    assert_eq!(
+        LEASED_PASSIVATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let loaded = store.fence_bump_and_load(grain.key(), 1).expect("load");
+    assert!(
+        loaded.snapshot.is_none(),
+        "wrote a snapshot without its quorum"
+    );
+}
+
 /// An `Availability` snapshot counter that saves itself as it passivates.
 struct PersistOnPassivate;
 
@@ -736,6 +794,7 @@ mod async_reconcile {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn async_branch_turn_caches_its_reply_only_after_the_branch_write() {
         use dreamvm_core_actor::grain::{FaultAction, FaultOp, GrainStorageAdapter, RequestId};
+        use dreamvm_host_runtime::grain_host::decode_grain_bytes;
 
         let (_atoms, host) = standalone_host();
         host.quorum().set_voters(3, 1);
@@ -752,8 +811,11 @@ mod async_reconcile {
         let id = RequestId(7);
         assert!(grain.call_with_id(id, 40).await.is_err());
         assert!(store.list_branches(grain.key()).expect("list").is_empty());
-        assert!(grain.call_with_id(id, 40).await.is_ok(), "retry");
-        assert_eq!(store.list_branches(grain.key()).expect("list").len(), 1);
+        // The retry starts from the stored branch, not from the failed turn's state.
+        assert_eq!(grain.call_with_id(id, 40).await, Ok(40), "retry");
+        let branches = store.list_branches(grain.key()).expect("list");
+        let stored = branches[0].snapshot.as_ref().expect("branch snapshot");
+        assert_eq!(decode_grain_bytes::<i64>(&stored.bytes), Ok(40));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
