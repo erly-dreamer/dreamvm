@@ -398,6 +398,7 @@ impl BeamGrainActor {
 
     /// Whether this activation runs turns itself right now: it owns its grain and is not
     /// frozen for a passivation that may hand its mail on.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
     pub(crate) fn runs_turns_now(&self) -> bool {
         if self.zombie_killed.load(Ordering::Acquire) {
             return false;
