@@ -1,4 +1,4 @@
-//! Test the `from_source_bytes` entry point composed with erly-erl-term.
+//! Test the `from_source_bytes` entry point composed with the `erly_etf::consult` parser.
 //!
 //! Each test parses a hand-written `.appup` source-text input and asserts
 //! the resulting `Appup` shape matches what `from_term` produces from the
@@ -48,7 +48,7 @@ fn parses_handcrafted_high_level_appup_source() {
 }
 
 #[test]
-fn surfaces_erly_erl_term_lex_error_as_source_parse() {
+fn surfaces_term_lex_error_as_source_parse() {
     // Mismatched quote -- tokeniser-level error.
     let src = b"{\"unterminated string.\n";
     let err = from_source_bytes(src).unwrap_err();

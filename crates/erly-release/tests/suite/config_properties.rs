@@ -71,7 +71,7 @@ fn arb_atom() -> impl Strategy<Value = Atom> {
 }
 
 /// Leaf Term that can legally appear as a sys.config env value and
-/// round-trips through erly-erl-term's print_term -> parse_term.
+/// round-trips through `erly_etf::consult`'s print_term -> parse_term.
 ///
 /// Excludes Pid/Port/Reference/NewFun/BitBinary (runtime-only, not
 /// parser-producible).
@@ -138,7 +138,7 @@ fn arb_term() -> impl Strategy<Value = Term> {
             proptest::collection::vec(inner.clone(), 0..6).prop_map(Term::Tuple),
             // Proper list: require at least 1 element. Empty proper list
             // `Term::List { elements: [], tail: Nil }` is non-canonical --
-            // erly-erl-term's parser always emits `Term::Nil` for `[]`.
+            // the `erly_etf::consult` parser always emits `Term::Nil` for `[]`.
             // A generated empty List would survive print_term (prints "[]")
             // but parse back as Term::Nil, breaking structural equality.
             proptest::collection::vec(inner.clone(), 1..6).prop_map(|elements| Term::List {

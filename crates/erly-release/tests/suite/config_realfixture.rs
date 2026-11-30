@@ -5,7 +5,7 @@
 //! parsed shape.
 //!
 //! Per ADR 0010 (view-crate inheritance), sys.config inherits its
-//! oracle from `erly-erl-term`: the parse-Term path is already
+//! oracle from `erly_etf::consult`: the parse-Term path is already
 //! oracle-validated upstream, and this crate's structural validator
 //! is exercised by the assertions below plus the per-error unit
 //! tests in `src/sys_config.rs`. vm.args is structurally novel; the

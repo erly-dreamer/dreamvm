@@ -842,7 +842,7 @@ mod tests {
     #[test]
     fn binary_values_pass_through_unchanged() {
         // Binary values in env entries are accepted (Value::any per scope
-        // doc). Use a literal `<<"hello">>`. The erly-erl-term parser
+        // doc). Use a literal `<<"hello">>`. The `erly_etf::consult` parser
         // accepts this shape and the validator forwards the Term verbatim.
         let cfg = parse("[{kernel, [{greeting, <<\"hello\">>}]}].").expect("parses");
         assert_eq!(cfg.entries.len(), 1);
@@ -923,7 +923,7 @@ mod tests {
 
     #[test]
     fn bytes_that_fail_term_parse_surface_parse_error() {
-        // An unclosed bracket is malformed Erlang source that erly_erl_term
+        // An unclosed bracket is malformed Erlang source that `erly_etf::consult`
         // rejects before any structural validation. Verify that the error
         // surfaces as SysConfigError::Parse, not Empty or any other variant.
         let err = parse_sys_config(b"[{kernel, [").unwrap_err();

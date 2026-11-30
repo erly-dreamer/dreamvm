@@ -196,7 +196,7 @@ pub enum ReleaseError {
         path: String,
     },
 
-    /// `from_rel_source_bytes` failed at the erly-erl-term layer (lex / parse
+    /// `from_rel_source_bytes` failed in the `erly_etf::consult` layer (lex / parse
     /// of the source-text input).
     ///
     /// The typed [`erly_etf::consult::ParseError`] is preserved so callers can

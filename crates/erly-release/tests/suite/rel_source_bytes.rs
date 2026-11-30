@@ -1,4 +1,4 @@
-//! Test the `from_rel_source_bytes` entry point composed with erly-erl-term.
+//! Test the `from_rel_source_bytes` entry point composed with the `erly_etf::consult` parser.
 
 use erly_release::{ReleaseError, from_rel_source_bytes};
 

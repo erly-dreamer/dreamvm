@@ -1,7 +1,7 @@
 //! Error types for `erly-app-resource`.
 //!
 //! All variants surface structural problems in the input term or source bytes.
-//! `SourceParse` carries a source-position diagnostic from `erly-erl-term`
+//! `SourceParse` carries a source-position diagnostic from `erly_etf::consult`
 //! when the input cannot be parsed as an Erlang term at all; the remaining
 //! variants describe property-shape problems in an otherwise-valid term.
 
@@ -54,14 +54,14 @@ pub enum AppResourceError {
         got: TermDescription,
     },
 
-    /// Source-level parse error from `erly-erl-term`.
+    /// Source-level parse error from `erly_etf::consult`.
     ///
     /// Carries the typed [`erly_etf::consult::ParseError`] so the source
     /// position and parser diagnostic remain inspectable and the error
     /// source chain stays intact (callers can downcast).
     #[error("source-text parse error: {source}")]
     SourceParse {
-        /// The typed parse error from erly-erl-term (line/column preserved).
+        /// The typed parse error from `erly_etf::consult` (line/column preserved).
         #[source]
         source: erly_etf::consult::ParseError,
     },

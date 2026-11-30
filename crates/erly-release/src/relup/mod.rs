@@ -62,7 +62,7 @@
 //! - [`from_term`] - parse an [`erly_etf::Term`] into a [`Relup`],
 //!   consuming the term.
 //! - [`from_source_bytes`] - parse `.relup` source bytes directly
-//!   (composes `erly-erl-term`'s source parser with [`from_term`]).
+//!   (composes the `erly_etf::consult` source parser with [`from_term`]).
 //! - [`print_relup`] / [`print_low_level_instruction`] - render a [`Relup`]
 //!   or a single [`LowLevelInstruction`] back to source-level Erlang.
 //! - [`Relup`] / [`VersionedScript`] / [`LowLevelInstruction`] - the typed
@@ -77,7 +77,7 @@
 //!   by module and application names.
 //! - `erly-appup` - the per-application `.appup` parser; this crate
 //!   re-uses its low-level instruction struct types.
-//! - `erly-erl-term` - the source-text parser [`from_source_bytes`]
+//! - `erly_etf::consult` - the source-text parser [`from_source_bytes`]
 //!   composes with for the bytes path.
 //!
 //! ## Runtime stance and limitations
@@ -102,11 +102,10 @@ pub mod error;
 pub use error::{PrintError, RelupError, ToplevelDetail, VersionSide};
 
 // Re-export the typed `#[source]` carried by `RelupError::SourceParse` so
-// callers can name it without taking a direct dependency on
-// `erly-erl-term`. Aliased to the format it belongs to, following
-// `erly-project-lock`: bare `ParseError` at this root would read as "the
-// relup failed to parse", when what failed is the Erlang term syntax
-// underneath it.
+// callers can name it without taking a direct dependency on `erly-etf`.
+// Aliased to the format it belongs to: bare `ParseError` at this root would
+// read as "the relup failed to parse", when what failed is the Erlang term
+// syntax underneath it.
 pub use erly_etf::consult::ParseError as ErlTermParseError;
 
 // The term vocabulary this crate parses over and hands back:
