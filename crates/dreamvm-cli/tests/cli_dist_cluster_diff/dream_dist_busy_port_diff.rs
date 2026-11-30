@@ -1,5 +1,5 @@
-//! Two-node differential: a busy distribution connection, against pinned OTP
-//! 29.0.5.
+//! Two-node differential: a busy distribution connection, against the pinned
+//! OTP.
 //!
 //! # What it proves
 //!
@@ -32,8 +32,20 @@ use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 
 #[allow(unused_imports)]
 use crate::support;
+use support::OwnedChild;
 
 const MESSAGES: u32 = 256;
+
+// Phase bounds, set from what the sender program itself waits for: its
+// `busy_dist_port` wait is 20s, and the drain and report waits are 30s each.
+// One leg's worst case is about 150s and the test runs two, so the nextest
+// override for this test allows 360s.
+const SINK_UP: Duration = Duration::from_secs(20);
+const HOSTNAME: Duration = Duration::from_secs(20);
+const SENDER_READY: Duration = Duration::from_secs(25);
+const SENDER_BUSY: Duration = Duration::from_secs(30);
+const SENDER_DRAINED: Duration = Duration::from_secs(70);
+const SENDER_EXIT: Duration = Duration::from_secs(15);
 
 const SINK: &str = "register(sink, self()), \
     io:format(\"RPID=~s~n\", [os:getpid()]), \
@@ -76,14 +88,6 @@ fn sender_eval(sink: &str) -> String {
     )
 }
 
-fn signal(pid: &str, sig: &str) {
-    let status = Command::new("kill")
-        .args([sig, pid])
-        .status()
-        .expect("signal the sink");
-    assert!(status.success(), "kill {sig} {pid} failed");
-}
-
 /// Reads `child`'s stdout lines into a channel.
 fn line_channel(stdout: std::process::ChildStdout) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
@@ -97,13 +101,19 @@ fn line_channel(stdout: std::process::ChildStdout) -> mpsc::Receiver<String> {
     rx
 }
 
-fn await_line(rx: &mpsc::Receiver<String>, prefix: &str, seen: &mut Vec<String>) -> String {
-    let deadline = Instant::now() + Duration::from_secs(60);
+/// Waits up to `wall` for a line starting with `prefix`, keeping every line seen.
+fn await_line(
+    rx: &mpsc::Receiver<String>,
+    prefix: &str,
+    wall: Duration,
+    seen: &mut Vec<String>,
+) -> String {
+    let deadline = Instant::now() + wall;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let line = rx
             .recv_timeout(left)
-            .unwrap_or_else(|_| panic!("no {prefix} line; saw {seen:?}"));
+            .unwrap_or_else(|_| panic!("no {prefix} line within {wall:?}; saw {seen:?}"));
         seen.push(line.clone());
         if line.starts_with(prefix) {
             return line;
@@ -111,37 +121,72 @@ fn await_line(rx: &mpsc::Receiver<String>, prefix: &str, seen: &mut Vec<String>)
     }
 }
 
+/// A SIGSTOPped process that is continued when this drops, so a failed wait
+/// never leaves the sink frozen.
+struct Paused(rustix::process::Pid);
+
+impl Paused {
+    fn stop(pid: u32) -> Self {
+        let pid = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .expect("the sink pid is a valid pid");
+        rustix::process::kill_process(pid, rustix::process::Signal::STOP)
+            .unwrap_or_else(|error| panic!("stop the sink: {error}"));
+        Self(pid)
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        let _ = rustix::process::kill_process(self.0, rustix::process::Signal::CONT);
+    }
+}
+
+/// A private EPMD on a port nobody took between choosing it and binding it.
+fn private_epmd(otp: &Path) -> (SpawnedEpmd, u16) {
+    let mut last = None;
+    for _ in 0..5 {
+        let port = free_port();
+        match SpawnedEpmd::start(otp, port) {
+            Ok(epmd) => return (epmd, port),
+            Err(error) => last = Some(error),
+        }
+    }
+    panic!("private EPMD never bound a port: {last:?}");
+}
+
 fn run(otp: &Path, dream: bool, label: &str) -> Vec<String> {
-    let epmd_port = free_port();
-    let _epmd = SpawnedEpmd::start(otp, epmd_port).expect("private EPMD");
+    let (_epmd, epmd_port) = private_epmd(otp);
     let cookie = "busy_dist_cookie";
     let sink_name = format!("busy_sink_{label}");
-    let mut sink = Command::new(otp.join("bin/erl"))
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .args(["-noshell", "-sname", &sink_name, "-setcookie", cookie])
-        .args(["-eval", SINK])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start the sink");
-    let sink_lines = line_channel(sink.stdout.take().expect("sink stdout"));
+    let mut sink = OwnedChild::spawn(
+        Command::new(otp.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args(["-noshell", "-sname", &sink_name, "-setcookie", cookie])
+            .args(["-eval", SINK])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    );
+    let sink_lines = line_channel(sink.take_stdout());
     let mut sink_seen = Vec::new();
-    let sink_pid = await_line(&sink_lines, "RPID=", &mut sink_seen)["RPID=".len()..].to_owned();
-    let host = String::from_utf8_lossy(
-        &Command::new(otp.join("bin/erl"))
-            .args([
-                "-noshell",
-                "-eval",
-                "io:format(\"~s\",[element(2,inet:gethostname())]), halt().",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .expect("resolve the host name")
-            .stdout,
-    )
-    .trim()
-    .to_owned();
+    let announced = await_line(&sink_lines, "RPID=", SINK_UP, &mut sink_seen);
+    assert_eq!(
+        announced["RPID=".len()..],
+        sink.id().to_string(),
+        "the sink's announced OS pid is not the process this test owns"
+    );
+    let hostname = support::output_bounded(
+        Command::new(otp.join("bin/erl")).args([
+            "-noshell",
+            "-eval",
+            "io:format(\"~s\",[element(2,inet:gethostname())]), halt().",
+        ]),
+        HOSTNAME,
+    );
+    assert!(hostname.status.success(), "host name probe: {hostname:?}");
+    let host = String::from_utf8_lossy(&hostname.stdout).trim().to_owned();
+    assert!(!host.is_empty(), "host name probe printed nothing");
 
     let mut command = if dream {
         let mut command = Command::new(support::dream_bin());
@@ -150,35 +195,35 @@ fn run(otp: &Path, dream: bool, label: &str) -> Vec<String> {
     } else {
         Command::new(otp.join("bin/erl"))
     };
-    let mut sender = command
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAMVM_OTP_ROOT", otp)
-        .env("RUST_LOG", "off")
-        .args([
-            "+zdbbl",
-            "1",
-            "-noshell",
-            "-sname",
-            &format!("busy_sender_{label}"),
-        ])
-        .args(["-setcookie", cookie])
-        .args(["-eval", &sender_eval(&format!("{sink_name}@{host}"))])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start the node under test");
-    let lines = line_channel(sender.stdout.take().expect("sender stdout"));
+    let mut sender = OwnedChild::spawn(
+        command
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAMVM_OTP_ROOT", otp)
+            .env("RUST_LOG", "off")
+            .args([
+                "+zdbbl",
+                "1",
+                "-noshell",
+                "-sname",
+                &format!("busy_sender_{label}"),
+            ])
+            .args(["-setcookie", cookie])
+            .args(["-eval", &sender_eval(&format!("{sink_name}@{host}"))])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    );
+    let lines = line_channel(sender.take_stdout());
     let mut seen = Vec::new();
-    await_line(&lines, "READY", &mut seen);
-    signal(&sink_pid, "-STOP");
-    let busy = await_line(&lines, "BUSY_SEEN", &mut seen);
-    signal(&sink_pid, "-CONT");
-    drop(busy);
-    await_line(&lines, "CONNECTED=", &mut seen);
-    let _ = sender.wait();
-    let _ = sink.kill();
-    let _ = sink.wait();
+    await_line(&lines, "READY", SENDER_READY, &mut seen);
+    let paused = Paused::stop(sink.id());
+    await_line(&lines, "BUSY_SEEN", SENDER_BUSY, &mut seen);
+    drop(paused);
+    await_line(&lines, "CONNECTED=", SENDER_DRAINED, &mut seen);
+    let status = sender.wait_within(SENDER_EXIT, "the sender");
+    assert!(
+        status.success(),
+        "the sender ended with {status:?}; saw {seen:?}"
+    );
     seen.into_iter()
         .filter(|l| l.contains('=') && !l.starts_with("RPID="))
         .collect()

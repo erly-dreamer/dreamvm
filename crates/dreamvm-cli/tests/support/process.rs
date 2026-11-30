@@ -68,3 +68,84 @@ pub fn timeout_scale() -> f64 {
         .filter(|scale| scale.is_finite() && *scale > 0.0)
         .unwrap_or(if cfg!(debug_assertions) { 10.0 } else { 1.0 })
 }
+
+/// A child the test owns outright: it runs in its own process group, and
+/// dropping it on any path, a panic included, kills the group and reaps the
+/// child. For children whose stdout the test reads line by line, which
+/// [`BoundedChild`] drains instead.
+pub struct OwnedChild {
+    child: std::process::Child,
+}
+
+impl OwnedChild {
+    /// Spawn `cmd` in its own process group with stdin closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `cmd` cannot be spawned.
+    pub fn spawn(cmd: &mut std::process::Command) -> Self {
+        use std::os::unix::process::CommandExt;
+        let child = cmd
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn {cmd:?}: {error}"));
+        Self { child }
+    }
+
+    /// Like [`spawn`](Self::spawn), returning the spawn error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when `cmd` cannot be spawned.
+    pub fn try_spawn(cmd: &mut std::process::Command) -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .map(|child| Self { child })
+    }
+
+    /// The child's pid, which is also its process group.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The child's stdout pipe, once.
+    pub fn take_stdout(&mut self) -> std::process::ChildStdout {
+        self.child.stdout.take().expect("piped stdout")
+    }
+
+    /// The exit status if the child has already ended.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Wait up to `wall` for the child to end; panics, killing the group, past it.
+    pub fn wait_within(&mut self, wall: Duration, what: &str) -> std::process::ExitStatus {
+        let deadline = Instant::now() + wall;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll child") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} still running after {wall:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        if let Some(group) = i32::try_from(self.child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

@@ -32,7 +32,7 @@
 //! `net_kernel:start/1`, and then either reads the cookie surface back or
 //! reconfigures its cookie and dials `P`.
 //!
-//! Three probes, each a fresh node so no established connection can mask the
+//! The value-surface and wire tests run three probes, each a fresh node so no established connection can mask the
 //! result:
 //!
 //! * `table` -- the value surface: what `get_cookie/0,1` report after
@@ -44,6 +44,13 @@
 //!   `set_cookie(P, PeerCookie)`, leaving the default wrong. This separates the
 //!   two lookup arms; a fix that only refreshed the default would fail here.
 //!
+//! Separate tests cover the cookie at startup (`-setcookie ""` inline, from an
+//! arguments file, and from `DREAMVM_COOKIE` / `ERL_COOKIE`, each with the
+//! node started named or left dormant and started later, and the initial
+//! liveness reported with every verdict), which peers an empty cookie
+//! authenticates, inbound handshakes after runtime cookie changes, and a
+//! distribution dial that is queued behind a suspended `auth` server.
+//!
 //! Only booleans, `pong`/`pang`, and the fixed atoms the probe itself chose are
 //! printed -- never a cookie value, a pid, or a port.
 //!
@@ -53,7 +60,7 @@
 use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[allow(unused_imports)]
@@ -61,7 +68,7 @@ use crate::support;
 
 const EMPTY_COOKIE_VALUE_EVAL: &str = concat!(
     "Me=self(), Ref=make_ref(), put(empty_cookie_owner,Me), self()!{unread,Ref}, ",
-    "Before=case is_alive() of ",
+    "Initial=is_alive(), Before=case Initial of ",
     "false -> erlang:get_cookie()=:=nocookie; ",
     "true -> erlang:get_cookie()=:='' end, ",
     "case is_alive() of false -> {ok,_}=net_kernel:start([empty_cookie_probe,shortnames]); ",
@@ -73,7 +80,7 @@ const EMPTY_COOKIE_VALUE_EVAL: &str = concat!(
     "Peer=erlang:get_cookie('other@nowhere')=:='', ",
     "Owner=(Me=:=self() andalso Me=:=get(empty_cookie_owner)), ",
     "receive {unread,Ref} -> ok end, ",
-    "io:format(\"CK=~p~n\",[{Before,Launch,Default,Local,Peer,Owner}]), halt()."
+    "io:format(\"CK=~p~n\",[{Initial,Before,Launch,Default,Local,Peer,Owner}]), halt()."
 );
 
 #[test]
@@ -121,6 +128,7 @@ fn explicit_empty_cookie_survives_inline_and_file_startup() {
                         .env("RUST_LOG", "off")
                         .env_remove("ERL_FLAGS")
                         .env_remove("ERL_AFLAGS")
+                        .env_remove("ERL_ZFLAGS")
                         .current_dir(&directory),
                     Duration::from_secs(15),
                 );
@@ -134,7 +142,7 @@ fn explicit_empty_cookie_survives_inline_and_file_startup() {
                 );
                 assert_eq!(
                     ck_lines(&String::from_utf8_lossy(&output.stdout)),
-                    ["{true,true,true,true,true,true}"],
+                    [format!("{{{named},true,true,true,true,true,true}}")],
                     "{} named={named} file={file}",
                     binary.display()
                 );
@@ -193,12 +201,13 @@ fn explicit_empty_cookie_authenticates_only_matching_peers() {
             };
             let expression = format!(
                 "Me=self(), put(cookie_owner,Me), Ref=make_ref(), self()!{{unread,Ref}}, \
-                 case is_alive() of false -> {{ok,_}}=net_kernel:start([{name},shortnames]); true -> ok end, \
+                 Initial=is_alive(), \
+                 case Initial of false -> {{ok,_}}=net_kernel:start([{name},shortnames]); true -> ok end, \
                  {mutation} pong=net_adm:ping('{empty_node}'), pang=net_adm:ping('{other_node}'), \
                  Default=(erlang:get_cookie() =:= {}), Peer=(erlang:get_cookie('{empty_node}') =:= ''), \
                  Connected=(lists:member('{empty_node}',nodes()) andalso not lists:member('{other_node}',nodes())), \
                  Owner=(self()=:=Me andalso get(cookie_owner)=:=Me), receive {{unread,Ref}} -> ok end, \
-                 io:format(\"CK=~p~n\",[{{Default,Peer,Connected,Owner}}]), halt().",
+                 io:format(\"CK=~p~n\",[{{Initial,Default,Peer,Connected,Owner}}]), halt().",
                 if arm == "per_node" {
                     "wrong_launch_cookie"
                 } else {
@@ -229,6 +238,7 @@ fn explicit_empty_cookie_authenticates_only_matching_peers() {
                     .env("RUST_LOG", "off")
                     .env_remove("ERL_FLAGS")
                     .env_remove("ERL_AFLAGS")
+                    .env_remove("ERL_ZFLAGS")
                     .env_remove("DREAMVM_COOKIE")
                     .env_remove("ERL_COOKIE")
                     .current_dir(&directory),
@@ -244,7 +254,7 @@ fn explicit_empty_cookie_authenticates_only_matching_peers() {
             );
             assert_eq!(
                 ck_lines(&String::from_utf8_lossy(&output.stdout)),
-                ["{true,true,true,true}"],
+                [format!("{{{},true,true,true,true}}", arm == "named")],
                 "{} {arm}",
                 binary.display()
             );
@@ -284,6 +294,7 @@ fn explicit_empty_environment_cookie_survives_launcher_startup() {
                     .env("RUST_LOG", "off")
                     .env_remove("ERL_FLAGS")
                     .env_remove("ERL_AFLAGS")
+                    .env_remove("ERL_ZFLAGS")
                     .current_dir(&directory),
                 Duration::from_secs(15),
             );
@@ -296,7 +307,7 @@ fn explicit_empty_environment_cookie_survives_launcher_startup() {
             );
             assert_eq!(
                 ck_lines(&String::from_utf8_lossy(&output.stdout)),
-                ["{true,true,true,true,true,true}"],
+                [format!("{{{named},true,true,true,true,true,true}}")],
                 "{variable} named={named}"
             );
         }
@@ -306,39 +317,64 @@ fn explicit_empty_environment_cookie_survives_launcher_startup() {
 /// The constant OTP peer: an idle `erl -sname` node holding the private cookie
 /// the nodes under test have to reach by reconfiguring themselves.
 struct PeerGuard {
-    peer: Child,
+    _peer: support::OwnedChild,
 }
 
 impl PeerGuard {
+    /// Starts the peer and returns once it is registered with the private EPMD,
+    /// which is when it can answer a handshake.
     fn start(otp_root: &Path, epmd_port: u16, node: &str, cookie: &str) -> std::io::Result<Self> {
-        let peer = Command::new(otp_root.join("bin/erl"))
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .args([
-                "-noshell",
-                "-sname",
-                node,
-                "-setcookie",
-                cookie,
-                "-eval",
-                "receive after infinity -> ok end.",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        std::thread::sleep(Duration::from_millis(1500));
-        Ok(Self { peer })
+        let mut peer = support::OwnedChild::try_spawn(
+            Command::new(otp_root.join("bin/erl"))
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .args([
+                    "-noshell",
+                    "-sname",
+                    node,
+                    "-setcookie",
+                    cookie,
+                    "-eval",
+                    "receive after infinity -> ok end.",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )?;
+        let registered = format!("name {node} at port ");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if peer.try_wait()?.is_some() {
+                return Err(std::io::Error::other("peer node exited before registering"));
+            }
+            let names = support::output_bounded(
+                Command::new(otp_root.join("bin/epmd")).args([
+                    "-port",
+                    &epmd_port.to_string(),
+                    "-names",
+                ]),
+                Duration::from_secs(10),
+            );
+            if String::from_utf8_lossy(&names.stdout).contains(&registered) {
+                return Ok(Self { _peer: peer });
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::other("peer node never registered"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
-impl Drop for PeerGuard {
-    fn drop(&mut self) {
-        let _ = self.peer.kill();
-        let _ = self.peer.wait();
-    }
-}
-
+/// Runs `cmd` to completion within a bound and returns its stdout, requiring a
+/// clean exit so a printed result row cannot outlive a failed run.
 fn stdout_of(cmd: &mut Command) -> String {
-    let out = cmd.output().expect("spawn failed");
+    let out = support::output_bounded(cmd, Duration::from_secs(30));
+    assert!(
+        out.status.success(),
+        "{cmd:?} failed ({:?})\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -385,16 +421,30 @@ fn table_eval_src(uname: &str) -> String {
 /// peer's override and leaves the default wrong. Both must turn the `pang` into
 /// a `pong`, which is only possible if the handshake reads the cookie store at
 /// dial time.
-fn wire_eval_src(uname: &str, peer_node: &str, peer_cookie: &str, arm: WireArm) -> String {
-    let set_expr = match arm {
-        WireArm::Default => format!("erlang:set_cookie(node(), {peer_cookie})"),
-        WireArm::PerNode => format!("erlang:set_cookie('{peer_node}', {peer_cookie})"),
+fn wire_eval_src(
+    uname: &str,
+    peer_node: &str,
+    launch_cookie: &str,
+    peer_cookie: &str,
+    arm: WireArm,
+) -> String {
+    let (set_expr, default_after) = match arm {
+        WireArm::Default => (
+            format!("erlang:set_cookie(node(), {peer_cookie})"),
+            peer_cookie,
+        ),
+        // The override names the peer only; the default keeps its launch value.
+        WireArm::PerNode => (
+            format!("erlang:set_cookie('{peer_node}', {peer_cookie})"),
+            launch_cookie,
+        ),
     };
     format!(
         "Pr=fun(K,V) -> io:format(\"CK=~s|~p~n\",[K,V]) end, \
          {{ok,_}}=net_kernel:start([{uname},shortnames]), \
          Pr(\"ping_wrong_cookie\", net_adm:ping('{peer_node}')), \
          Pr(\"set_ret\", {set_expr}), \
+         Pr(\"default_after_set\", erlang:get_cookie() =:= {default_after}), \
          Pr(\"ping_right_cookie\", net_adm:ping('{peer_node}')), \
          Pr(\"peer_connected\", lists:member('{peer_node}', nodes())), \
          halt(0)."
@@ -439,12 +489,14 @@ fn suspended_auth_dial_times_out_then_recovers() {
         let expression = format!(
             "{{ok,_}}=net_kernel:start([{node},shortnames]),P=whereis(auth),ok=sys:suspend(P),\
              Parent=self(),spawn(fun()->Parent!{{dial_result,net_adm:ping('{peer}')}} end),\
+             Queued=fun()->{{messages,Ms}}=process_info(P,messages),\
+             lists:any(fun({{'$gen_call',_,{{get_cookie,'{peer}'}}}})->true;(_)->false end,Ms) end,\
              Wait=fun F(0)->erlang:error(missing_cookie_request);F(N)->\
-             {{messages,Ms}}=process_info(P,messages),\
-             case lists:any(fun({{'$gen_call',_,{{get_cookie,'{peer}'}}}})->true;(_)->false end,Ms) of \
+             case Queued() of \
              true->ok;false->receive {{dial_result,Early}}->erlang:error({{early_dial,Early}}) \
              after 1->F(N-1) end end end,ok=Wait(5000),\
              receive {{dial_result,pang}}->ok after 15000->erlang:error(dial_not_bounded) end,\
+             true=Queued(),\
              true=(P=:=whereis(auth)),ok=sys:resume(P),hello=gen_server:call(P,echo),\
              pong=net_adm:ping('{peer}'),\
              erlang:display({{auth_setup_recovered,P=:=whereis(auth)}}),halt()."
@@ -582,8 +634,8 @@ fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
                  receive stop -> halt() end."
             );
             let stderr_path = directory.join("receiver.stderr");
-            let mut receiver = PeerGuard {
-                peer: Command::new(&binary)
+            let mut receiver = support::OwnedChild::spawn(
+                Command::new(&binary)
                     .args(prefix)
                     .args([
                         "+S",
@@ -604,11 +656,9 @@ fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
                     .env_remove("ERL_AFLAGS")
                     .current_dir(&*directory)
                     .stdout(Stdio::piped())
-                    .stderr(std::fs::File::create(&stderr_path).expect("receiver diagnostic"))
-                    .spawn()
-                    .expect("start original inbound receiver"),
-            };
-            let stdout = receiver.peer.stdout.take().expect("receiver stdout");
+                    .stderr(std::fs::File::create(&stderr_path).expect("receiver diagnostic")),
+            );
+            let stdout = receiver.take_stdout();
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let reader = std::thread::spawn(move || {
                 let ready = BufReader::new(stdout).lines().find_map(|line| match line {
@@ -701,8 +751,7 @@ fn both_engines(
     let otp = stdout_of(
         Command::new(otp_root.join("bin/erl"))
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .args(["-noshell", "-setcookie", launch_cookie, "-eval", &eval.otp])
-            .stderr(Stdio::null()),
+            .args(["-noshell", "-setcookie", launch_cookie, "-eval", &eval.otp]),
     );
     let dream = stdout_of(
         Command::new(support::dream_bin())
@@ -716,8 +765,7 @@ fn both_engines(
                 launch_cookie,
                 "-eval",
                 &eval.dream,
-            ])
-            .stderr(Stdio::null()),
+            ]),
     );
     (ck_lines(&otp), ck_lines(&dream))
 }
@@ -765,8 +813,7 @@ fn set_cookie_on_a_distributed_node_matches_otp() {
                 "-noshell",
                 "-eval",
                 "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
-            ])
-            .stderr(Stdio::null()),
+            ]),
     );
     let Some(host) = host_probe
         .lines()
@@ -817,8 +864,20 @@ fn set_cookie_on_a_distributed_node_matches_otp() {
         epmd_port,
         launch_cookie,
         &Eval {
-            otp: wire_eval_src("setckd_otp", &peer_node, peer_cookie, WireArm::Default),
-            dream: wire_eval_src("setckd_drm", &peer_node, peer_cookie, WireArm::Default),
+            otp: wire_eval_src(
+                "setckd_otp",
+                &peer_node,
+                launch_cookie,
+                peer_cookie,
+                WireArm::Default,
+            ),
+            dream: wire_eval_src(
+                "setckd_drm",
+                &peer_node,
+                launch_cookie,
+                peer_cookie,
+                WireArm::Default,
+            ),
         },
     );
     assert_eq!(
@@ -826,6 +885,7 @@ fn set_cookie_on_a_distributed_node_matches_otp() {
         vec![
             "ping_wrong_cookie|pang".to_owned(),
             "set_ret|true".to_owned(),
+            "default_after_set|true".to_owned(),
             "ping_right_cookie|pong".to_owned(),
             "peer_connected|true".to_owned(),
         ],
@@ -845,8 +905,20 @@ fn set_cookie_on_a_distributed_node_matches_otp() {
         epmd_port,
         launch_cookie,
         &Eval {
-            otp: wire_eval_src("setckp_otp", &peer_node, peer_cookie, WireArm::PerNode),
-            dream: wire_eval_src("setckp_drm", &peer_node, peer_cookie, WireArm::PerNode),
+            otp: wire_eval_src(
+                "setckp_otp",
+                &peer_node,
+                launch_cookie,
+                peer_cookie,
+                WireArm::PerNode,
+            ),
+            dream: wire_eval_src(
+                "setckp_drm",
+                &peer_node,
+                launch_cookie,
+                peer_cookie,
+                WireArm::PerNode,
+            ),
         },
     );
     assert_eq!(
@@ -854,6 +926,7 @@ fn set_cookie_on_a_distributed_node_matches_otp() {
         vec![
             "ping_wrong_cookie|pang".to_owned(),
             "set_ret|true".to_owned(),
+            "default_after_set|true".to_owned(),
             "ping_right_cookie|pong".to_owned(),
             "peer_connected|true".to_owned(),
         ],

@@ -6,7 +6,7 @@
 
 use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[allow(unused_imports)]
@@ -28,7 +28,7 @@ enum PeerEngine {
 }
 
 struct PeerGuard {
-    peer: Child,
+    peer: support::OwnedChild,
 }
 
 impl PeerGuard {
@@ -41,10 +41,16 @@ impl PeerGuard {
         ready_file: &Path,
     ) -> std::io::Result<Self> {
         let fixtures = fixtures_dir();
-        let eval = format!(
-            "ok = file:write_file(\"{}\", <<\"ready\">>), dist_closure_spawn_probe:relay().",
-            ready_file.display()
-        );
+        // The readiness file is written by a watcher that waits for the relay
+        // to be registered, so seeing it means the peer can answer. The path
+        // travels in the environment, never inside the Erlang source.
+        let eval = "Ready = os:getenv(\"RELAY_READY_FILE\"), \
+             spawn(fun Watch() -> \
+                 case whereis(dist_closure_spawn_relay) of \
+                     undefined -> timer:sleep(20), Watch(); \
+                     _ -> ok = file:write_file(Ready, <<\"ready\">>) \
+                 end end), \
+             dist_closure_spawn_probe:relay().";
         let mut cmd = match engine {
             PeerEngine::Otp => {
                 let mut c = Command::new(tool_bin(otp_root, "erl"));
@@ -59,14 +65,14 @@ impl PeerGuard {
                 c
             }
         };
-        let peer = cmd
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .arg(&fixtures)
-            .args(["-sname", node, "-setcookie", cookie, "-eval", &eval])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let peer = support::OwnedChild::try_spawn(
+            cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env("RELAY_READY_FILE", ready_file)
+                .arg(&fixtures)
+                .args(["-sname", node, "-setcookie", cookie, "-eval", eval])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )?;
         let mut guard = Self { peer };
         let deadline = Instant::now() + Duration::from_secs(12);
         while !matches!(std::fs::read(ready_file).as_deref(), Ok(b"ready")) {
@@ -76,13 +82,6 @@ impl PeerGuard {
             std::thread::sleep(Duration::from_millis(20));
         }
         Ok(guard)
-    }
-}
-
-impl Drop for PeerGuard {
-    fn drop(&mut self) {
-        let _ = self.peer.kill();
-        let _ = self.peer.wait();
     }
 }
 
