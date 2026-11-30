@@ -1014,7 +1014,10 @@ roundtrip(Options) ->
 /// ignored rather than rejecting the open). A `netns` path is entered before
 /// the socket is created: a missing file is `enoent`, a file that is not a
 /// namespace is `einval`, a non-string value is ignored, and a list that is
-/// not a path is rejected by `prim_socket` before the NIF.
+/// not a path is rejected by `prim_socket` before the NIF. A binary path is
+/// read at any bit offset and length and ends at its first NUL, so an
+/// unaligned copy of a missing path is `enoent` and a path longer than the
+/// system allows is `enametoolong`.
 const OPEN_MATRIX_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
@@ -1042,9 +1045,16 @@ main(_) ->
                      #{netns => "/nonexistent/netns"},
                      #{netns => <<"/nonexistent/netns">>},
                      #{netns => "/etc/passwd"},
-                     #{netns => [1 bsl 30]}]],
+                     #{netns => [1 bsl 30]},
+                     #{netns => "/nonexistent/netns\0x"}]],
+    <<_:1, Unaligned:18/binary, _:7>> = <<0:1, "/nonexistent/netns", 0:7>>,
+    TooLong = binary:copy(<<"a">>, 64 * 1024 * 1024 + 1),
+    Netns =
+        [{Label, Open(inet, stream, tcp, #{netns => Path})}
+         || {Label, Path} <- [{unaligned_missing, Unaligned},
+                              {too_long, TooLong}]],
     io:format("open_matrix=~0p~n",
-              [{socket:is_supported(netns), Matrix, Options}]),
+              [{socket:is_supported(netns), Matrix, Options, Netns}]),
     halt(0).
 "#;
 
@@ -2345,6 +2355,10 @@ fn dream_socket_open_matrix_matches_otp() {
     assert!(
         otp_line.contains("{#{netns => \"/nonexistent/netns\"},{error,enoent}}"),
         "sanity: OTP missing-namespace open changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("[{unaligned_missing,{error,enoent}},{too_long,{error,enametoolong}}]"),
+        "sanity: OTP binary namespace path handling changed: {otp_line}"
     );
     assert_eq!(
         dream, otp,

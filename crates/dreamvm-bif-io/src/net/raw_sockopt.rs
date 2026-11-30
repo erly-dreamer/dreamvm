@@ -127,9 +127,11 @@ fn restore_namespace(original: &std::os::fd::OwnedFd) -> io::Result<()> {
 /// Runs `f` on the calling thread inside the network namespace the file at `path`
 /// names, then moves the thread back to the namespace it was in before. This is
 /// how `inet_drv.c` brackets a socket's creation and `getifaddrs(3)` (`setns(2)`
-/// with `CLONE_NEWNET`). Only the calling thread changes namespace, and only `f`
-/// runs on it meanwhile. If `f` panics the thread is moved back on a best-effort
-/// basis: a failure to move back while unwinding cannot be reported.
+/// with `CLONE_NEWNET`). `path` is read as the C string OTP passes to `open(2)`:
+/// bytes from the first NUL on are ignored. Only the calling thread changes
+/// namespace, and only `f` runs on it meanwhile. If `f` panics the thread is
+/// moved back on a best-effort basis: a failure to move back while unwinding
+/// cannot be reported.
 ///
 /// # Errors
 /// The error opening either namespace file or entering `path`'s, otherwise
@@ -142,6 +144,7 @@ pub fn in_network_namespace<T>(path: &[u8], f: impl FnOnce() -> io::Result<T>) -
     use rustix::fs::{Mode, OFlags, open};
     use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
 
+    let path = path.split(|&b| b == 0).next().unwrap_or_default();
     let flags = OFlags::RDONLY | OFlags::CLOEXEC;
     // `setns(2)` moves the calling thread, so the namespace to return to is the
     // thread's own, not the process's.

@@ -118,6 +118,13 @@ are not yet portable to DREAM's other targets. In particular, Elixir
 - Classic `inet:info/1` omits ERTS C-port-internal `memory`, `input`, and
   `output` fields; use `inet:getstat/1,2` for traffic counters.
 
+### Network namespace paths
+
+A `netns` option (on `socket:open/4`, `prim_net:getifaddrs/1`, and classic
+`gen_tcp`, `gen_udp`, and `inet:getifaddrs/1` sockets) enters the namespace on
+the calling scheduler thread. A path whose `open(2)` blocks, such as a FIFO,
+stalls that scheduler, and the other processes on it, until the open returns.
+
 ### Explicit Mix partition executable
 
 DREAM puts an `elixir` compatibility link first on the VM's `PATH`, so Mix's

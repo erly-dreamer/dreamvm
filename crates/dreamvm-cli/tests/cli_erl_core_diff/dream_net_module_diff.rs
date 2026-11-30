@@ -75,6 +75,8 @@ main(_) ->
     p("getifaddrs_netns_missing", ifaddrs_in("/nonexistent/netns")),
     p("getifaddrs_netns_not_a_namespace", ifaddrs_in("/etc/passwd")),
     p("getifaddrs_netns_binary", ifaddrs_in(<<"/nonexistent/netns">>)),
+    p("getifaddrs_netns_empty_c_string", ifaddrs_in([0])),
+    p("getifaddrs_netns_own", ifaddrs_in("/proc/self/ns/net")),
     halt(0).
 
 %% A namespace path reaches the NIF only through `prim_net:getifaddrs/1`.
@@ -220,6 +222,8 @@ fn dream_net_module_matches_otp() {
         "getifaddrs_netns_missing",
         "getifaddrs_netns_not_a_namespace",
         "getifaddrs_netns_binary",
+        "getifaddrs_netns_empty_c_string",
+        "getifaddrs_netns_own",
     ];
 
     // Sanity: OTP must actually support these on this platform (no crash / no

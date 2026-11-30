@@ -29,7 +29,7 @@ use dreamvm_core_bif::{
     RegionOwnerBifExt,
 };
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary, read_binary_bytes_any_offset};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
     alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
@@ -45,10 +45,9 @@ use dreamvm_core_word::{
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::net::net_nif::{
-    SelectedIfNamesHost, SelectedIfaddr, SelectedIfaddrsHost, SockAddrOwned, errno_name,
-    host_if_index2name, host_if_name2index, hostname_bytes, inet_drv_getservbyname,
-    inet_drv_getservbyport, selected_getifaddrs_host, selected_hatype_name, selected_if_names_host,
-    selected_pkttype_name,
+    SelectedIfNamesHost, SelectedIfaddr, SelectedIfaddrsHost, SockAddrOwned, host_if_index2name,
+    host_if_name2index, hostname_bytes, inet_drv_getservbyname, inet_drv_getservbyport,
+    selected_getifaddrs_host, selected_hatype_name, selected_if_names_host, selected_pkttype_name,
 };
 use crate::net::raw_sockopt::{raw_getsockopt_into, raw_setsockopt, write_linger_ordinal};
 use crate::net::socket_nif::capability::{
@@ -3990,15 +3989,13 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
     ) {
         return alloc_error_atom(env.ctx, env.atoms, "eacces");
     }
-    // OTP `open_get_netns`: a binary `netns` names the namespace file, read
-    // as a C string; any other value is ignored. `prim_socket:open/4` has
-    // already encoded a string path to a binary.
-    let netns = map_field(env, opts_v.raw(), "netns")
-        .and_then(|w| read_bin_bytes(&env.ctx.heap, w))
-        .map(|mut path| {
-            path.truncate(path.iter().position(|&b| b == 0).unwrap_or(path.len()));
-            path
-        });
+    // OTP `open_get_netns`: a binary `netns`, at any bit offset and of any
+    // length, names the namespace file; any other value is ignored.
+    // `prim_socket:open/4` has already encoded a string path to a binary.
+    let netns = map_field(env, opts_v.raw(), "netns").and_then(|w| {
+        let read = turn_read_for(&env.ctx.heap);
+        read_binary_bytes_any_offset(&read, read.brand(w))
+    });
     let created = match netns {
         None => Socket::new(domain, socktype, proto),
         Some(_) if !reg.is_net_unrestricted() => Err(io::Error::from_raw_os_error(libc::EACCES)),
@@ -8424,11 +8421,7 @@ pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
             let list_w = alloc_list_words(env.ctx, &items);
             alloc_ok_tuple(env.ctx, list_w)
         }
-        SelectedIfaddrsHost::Error(error) => alloc_error_atom(
-            env.ctx,
-            env.atoms,
-            errno_name(error.raw_os_error().unwrap_or(libc::EINVAL)),
-        ),
+        SelectedIfaddrsHost::Error(error) => alloc_io_error(env.ctx, env.atoms, &error),
         SelectedIfaddrsHost::SystemLimit => BifRet::err(BifErr::SystemLimit),
     }
 }
@@ -9331,6 +9324,51 @@ mod tests {
             })
             .unwrap();
         assert!(denied_b);
+    }
+
+    #[test]
+    fn getifaddrs_takes_exactly_one_map() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(1024, 128);
+        let (checked, _) = owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
+                let not_a_map = env.ctx.brand_raw(RawWord::atom(atoms.intern("opts")));
+                let no_args = cbif_prim_net_getifaddrs_1(&mut env, &[]).into_result();
+                let atom_arg = cbif_prim_net_getifaddrs_1(&mut env, &[not_a_map]).into_result();
+                matches!(no_args, Err(BifErr::BadArity)) && matches!(atom_arg, Err(BifErr::BadArg))
+            })
+            .unwrap();
+        assert!(checked);
+    }
+
+    #[test]
+    fn netns_is_refused_under_a_restricted_network_policy() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let reg = Arc::new(CoreSocketRegistry::new());
+        reg.set_net_policy(CoreNetPolicy::DenyAll { audit: None });
+        let sub: Arc<dyn core::any::Any + Send + Sync> = reg.clone();
+        let mut owner = RegionOwner::with_capacity(1024, 128);
+        let (refused, _) = owner
+            .with_bif_ctx(|ctx| {
+                ctx.set_subsystems(None, Some(Arc::clone(&sub)));
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
+                let path = env.ctx.heap.alloc_byte_list(b"/proc/self/ns/net");
+                let key = RawWord::atom(atoms.intern("netns"));
+                let opts = alloc_map_from_raw_pairs(env.ctx, &[(key, path)]);
+                let opts_v = env.ctx.brand_raw(opts);
+                let val = cbif_prim_net_getifaddrs_1(&mut env, &[opts_v])
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                let tup = read_tuple(&env.ctx.heap, val).unwrap();
+                tup[0] == RawWord::atom(atoms.intern("error"))
+                    && tup[1] == RawWord::atom(atoms.intern("eacces"))
+            })
+            .unwrap();
+        assert!(refused);
     }
 
     #[test]

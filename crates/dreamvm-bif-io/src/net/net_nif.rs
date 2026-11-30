@@ -257,11 +257,11 @@ pub(crate) fn getservbyport_lookup(port: u16, proto: Option<&CStr>) -> Option<Ve
     if srv.is_null() {
         return None;
     }
-    Some(
-        unsafe { std::ffi::CStr::from_ptr((*srv).s_name) }
-            .to_bytes()
-            .to_vec(),
-    )
+    let name = unsafe { std::ffi::CStr::from_ptr((*srv).s_name) }.to_bytes();
+    let mut copied = Vec::new();
+    copied.try_reserve_exact(name.len()).ok()?;
+    copied.extend_from_slice(name);
+    Some(copied)
 }
 
 pub(crate) fn inet_drv_getservbyname(name: &[u8], proto: &[u8]) -> Option<u16> {
