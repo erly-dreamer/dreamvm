@@ -2474,8 +2474,9 @@ fn encode_actor_meta(out: &mut Vec<u8>, a: &ActorBootRecord) {
     write_words(out, &a.mailbox_entries);
     for m in &a.mailbox_markers {
         write_u32(out, m.abs_idx);
-        out.extend_from_slice(&m.ref_tag16.to_le_bytes());
         write_bool(out, m.active);
+        write_bool(out, m.bound);
+        write_u64(out, m.ref_id);
     }
     write_u32(out, a.mailbox_unread_count);
     write_u32(out, a.mailbox_prio_count);
@@ -2603,8 +2604,9 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
     let mut mailbox_markers = [RecvMarkerSlot::default(); RECV_MARKER_SLOTS];
     for m in &mut mailbox_markers {
         m.abs_idx = cur.read_u32()?;
-        m.ref_tag16 = cur.read_u16()?;
         m.active = cur.read_bool()?;
+        m.bound = cur.read_bool()?;
+        m.ref_id = cur.read_u64()?;
     }
     let mailbox_unread_count = cur.read_u32()?;
     let mailbox_prio_count = cur.read_u32()?;

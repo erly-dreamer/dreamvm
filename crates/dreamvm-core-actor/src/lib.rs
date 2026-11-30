@@ -793,18 +793,28 @@ impl LocalTimerWheel {
 const MAILBOX_TOMBSTONE: RawWord = RawWord(ERR_SENTINEL_TAG);
 pub const RECV_MARKER_SLOTS: usize = 4;
 
+/// One receive-marker slot: a saved queue position, reserved by `recv_mark` or
+/// `recv_marker_reserve` and optionally bound to a reference.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RecvMarkerSlot {
+    /// The queue position (absolute entry index) the marker saved.
     pub abs_idx: u32,
-    pub ref_tag16: u16,
+    /// Whether the slot holds a marker.
     pub active: bool,
+    /// Whether `recv_marker_bind` bound the marker to `ref_id`. Only a bound
+    /// marker answers `recv_marker_use` and `recv_marker_clear`.
+    pub bound: bool,
+    /// The reference the marker is bound to, when `bound`.
+    pub ref_id: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<RecvMarkerSlot>() == 8);
+const _: () = assert!(core::mem::size_of::<RecvMarkerSlot>() == 16);
 
 pub struct MailboxQueue {
     pub entries: Vec<RawWord, OriginAlloc<Processes>>,
-    pub markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
+    /// The receive-marker slots, allocated when the process first marks a
+    /// queue position, behind one pointer like `side`.
+    markers: Option<Box<[RecvMarkerSlot; RECV_MARKER_SLOTS]>>,
     unread_count: u32,
     /// Length of the priority prefix: the first `prio_count` unread messages
     /// from `msg_head` are priority messages, in arrival order.
@@ -847,7 +857,7 @@ impl MailboxQueue {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             entries: Vec::with_capacity_in(cap, OriginAlloc::new()),
-            markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
+            markers: None,
             unread_count: 0,
             prio_count: 0,
             side: None,
@@ -865,7 +875,7 @@ impl MailboxQueue {
         vec.extend_from_slice(entries);
         Self {
             entries: vec,
-            markers,
+            markers: markers.iter().any(|m| m.active).then(|| Box::new(markers)),
             unread_count,
             prio_count,
             side: None,
@@ -876,6 +886,40 @@ impl MailboxQueue {
     #[must_use]
     pub const fn unread_count_raw(&self) -> u32 {
         self.unread_count
+    }
+
+    /// A copy of the receive-marker slots, all inactive when none was used.
+    #[must_use]
+    pub fn markers(&self) -> [RecvMarkerSlot; RECV_MARKER_SLOTS] {
+        self.markers
+            .as_deref()
+            .copied()
+            .unwrap_or([RecvMarkerSlot::default(); RECV_MARKER_SLOTS])
+    }
+
+    /// Replaces the receive-marker slots, as when restoring a checkpoint.
+    pub fn set_markers(&mut self, markers: [RecvMarkerSlot; RECV_MARKER_SLOTS]) {
+        self.markers = markers.iter().any(|m| m.active).then(|| Box::new(markers));
+    }
+
+    fn markers_mut(&mut self) -> &mut [RecvMarkerSlot; RECV_MARKER_SLOTS] {
+        self.markers
+            .get_or_insert_with(|| Box::new([RecvMarkerSlot::default(); RECV_MARKER_SLOTS]))
+    }
+
+    /// The active markers, which shift with the entries they point into.
+    fn active_markers_mut(&mut self) -> impl Iterator<Item = &mut RecvMarkerSlot> {
+        self.markers
+            .as_deref_mut()
+            .into_iter()
+            .flatten()
+            .filter(|m| m.active)
+    }
+
+    fn has_active_marker(&self) -> bool {
+        self.markers
+            .as_deref()
+            .is_some_and(|markers| markers.iter().any(|m| m.active))
     }
 
     /// The number of priority messages queued ahead of the ordinary unread ones.
@@ -1122,8 +1166,8 @@ impl MailboxQueue {
             self.side_mut().causal_tokens.push((ins_abs as u32, ctok));
         }
         self.prio_count += 1;
-        for m in &mut self.markers {
-            if m.active && (m.abs_idx as usize) >= ins_abs {
+        for m in self.active_markers_mut() {
+            if (m.abs_idx as usize) >= ins_abs {
                 m.abs_idx = m.abs_idx.saturating_add(1);
             }
         }
@@ -1168,8 +1212,8 @@ impl MailboxQueue {
                 }
             }
         }
-        for m in &mut self.markers {
-            if m.active && (m.abs_idx as usize) >= ins_abs {
+        for m in self.active_markers_mut() {
+            if (m.abs_idx as usize) >= ins_abs {
                 m.abs_idx = m.abs_idx.saturating_add(n as u32);
             }
         }
@@ -1231,16 +1275,17 @@ impl MailboxQueue {
 
     #[inline(always)]
     pub fn recv_mark(&mut self, slot: usize) {
-        self.markers[slot & 3] = RecvMarkerSlot {
-            abs_idx: self.entries.len() as u32,
-            ref_tag16: 0,
+        let abs_idx = self.entries.len() as u32;
+        self.markers_mut()[slot & 3] = RecvMarkerSlot {
+            abs_idx,
             active: true,
+            ..RecvMarkerSlot::default()
         };
     }
 
     #[inline(always)]
     pub fn recv_set(&self, slot: usize, msg_head: u32, save_cursor: &mut u32) {
-        let m = self.markers[slot & 3];
+        let m = self.markers()[slot & 3];
         if m.active {
             *save_cursor = m.abs_idx.saturating_sub(msg_head);
         }
@@ -1249,11 +1294,13 @@ impl MailboxQueue {
     /// OTP 29 `recv_marker_reserve`: allocates one of the 4 marker slots at current tail.
     #[inline]
     pub fn reserve_marker(&mut self) -> usize {
-        let slot = self.markers.iter().position(|m| !m.active).unwrap_or(0);
-        self.markers[slot] = RecvMarkerSlot {
-            abs_idx: self.entries.len() as u32,
-            ref_tag16: 0,
+        let abs_idx = self.entries.len() as u32;
+        let markers = self.markers_mut();
+        let slot = markers.iter().position(|m| !m.active).unwrap_or(0);
+        markers[slot] = RecvMarkerSlot {
+            abs_idx,
             active: true,
+            ..RecvMarkerSlot::default()
         };
         slot
     }
@@ -1261,46 +1308,43 @@ impl MailboxQueue {
     /// OTP 29 `recv_marker_bind`: associates `ref_id` with a reserved marker slot.
     #[inline]
     pub fn bind_marker(&mut self, slot: usize, ref_id: u64) {
-        if let Some(m) = self.markers.get_mut(slot & 3)
+        if let Some(m) = self
+            .markers
+            .as_deref_mut()
+            .map(|markers| &mut markers[slot & 3])
             && m.active
         {
-            m.ref_tag16 = (ref_id & 0xFFFF) as u16;
+            m.bound = true;
+            m.ref_id = ref_id;
         }
     }
 
+    /// The marker bound to exactly `ref_id`, if any.
+    fn marker_bound_to(&mut self, ref_id: u64) -> Option<&mut RecvMarkerSlot> {
+        self.active_markers_mut()
+            .find(|m| m.bound && m.ref_id == ref_id)
+    }
+
     /// OTP 29 `recv_marker_use`: jumps `save_cursor` directly to `ref_id`'s reserved position
-    /// (unless priority messages are queued ahead of it!).
-    ///
-    /// Slots keep only the low 16 bits of a reference, so two live markers can
-    /// share a tag. Starting from the earliest match is always safe: a receive
-    /// that starts too early only scans messages its pattern cannot match, while
-    /// one that starts too late could skip its reply.
+    /// (unless priority messages are queued ahead of it!). A reference no marker is bound to
+    /// leaves the cursor alone.
     #[inline]
-    pub fn use_marker_by_ref(&self, ref_id: u64, msg_head: u32, save_cursor: &mut u32) {
+    pub fn use_marker_by_ref(&mut self, ref_id: u64, msg_head: u32, save_cursor: &mut u32) {
         if self.prio_count > 0 {
             *save_cursor = 0;
             return;
         }
-        let tag = (ref_id & 0xFFFF) as u16;
-        if let Some(abs_idx) = self
-            .markers
-            .iter()
-            .filter(|m| m.active && m.ref_tag16 == tag)
-            .map(|m| m.abs_idx)
-            .min()
-        {
-            *save_cursor = abs_idx.saturating_sub(msg_head);
+        if let Some(m) = self.marker_bound_to(ref_id) {
+            *save_cursor = m.abs_idx.saturating_sub(msg_head);
         }
     }
 
-    /// OTP 29 `recv_marker_clear`: releases `ref_id`'s marker slot.
+    /// OTP 29 `recv_marker_clear`: releases `ref_id`'s marker slot. A reference no marker is
+    /// bound to leaves every slot alone.
     #[inline]
     pub fn clear_marker_by_ref(&mut self, ref_id: u64, msg_head: &mut u32) {
-        let tag = (ref_id & 0xFFFF) as u16;
-        for m in &mut self.markers {
-            if m.active && m.ref_tag16 == tag {
-                m.active = false;
-            }
+        if let Some(m) = self.marker_bound_to(ref_id) {
+            m.active = false;
         }
         self.reclaim_if_drained(msg_head);
     }
@@ -1385,10 +1429,8 @@ impl MailboxQueue {
                 self.entries.pop();
             }
             let new_len = self.entries.len() as u32;
-            for m in &mut self.markers {
-                if m.active && m.abs_idx > new_len {
-                    m.abs_idx = new_len;
-                }
+            for m in self.active_markers_mut() {
+                m.abs_idx = m.abs_idx.min(new_len);
             }
         }
         self.reclaim_if_drained(msg_head);
@@ -1421,8 +1463,7 @@ impl MailboxQueue {
     #[inline(always)]
     fn reclaim_if_drained(&mut self, msg_head: &mut u32) {
         let head_usize = *msg_head as usize;
-        if (self.unread_count == 0 || head_usize >= self.entries.len())
-            && self.markers.iter().all(|m| !m.active)
+        if (self.unread_count == 0 || head_usize >= self.entries.len()) && !self.has_active_marker()
         {
             self.entries.clear();
             if let Some(side) = self.side.as_mut() {
@@ -1437,10 +1478,8 @@ impl MailboxQueue {
             let new_len = self.entries.len() - head_usize;
             self.entries.copy_within(head_usize.., 0);
             self.entries.truncate(new_len);
-            for m in &mut self.markers {
-                if m.active {
-                    m.abs_idx = m.abs_idx.saturating_sub(drained);
-                }
+            for m in self.active_markers_mut() {
+                m.abs_idx = m.abs_idx.saturating_sub(drained);
             }
             if let Some(side) = self.side.as_mut() {
                 // Tokens of consumed messages are gone already; any left below
@@ -3489,7 +3528,7 @@ impl Actor {
             call_frames: beam.call_frames[..].into(),
             catch_frames: beam.catch_frames[..].into(),
             mailbox_entries: self.exec.mailbox.entries[..].into(),
-            mailbox_markers: self.exec.mailbox.markers,
+            mailbox_markers: self.exec.mailbox.markers(),
             mailbox_unread_count: self.exec.mailbox.unread_count,
             mailbox_prio_count: self.exec.mailbox.prio_count,
             mailbox_side: self.exec.mailbox.side.clone(),
@@ -3590,7 +3629,7 @@ impl Actor {
             .mailbox
             .entries
             .extend_from_slice(&ckpt.mailbox_entries);
-        self.exec.mailbox.markers = ckpt.mailbox_markers;
+        self.exec.mailbox.set_markers(ckpt.mailbox_markers);
         self.exec.mailbox.unread_count = ckpt.mailbox_unread_count;
         self.exec.mailbox.prio_count = ckpt.mailbox_prio_count;
         self.exec.mailbox.side = ckpt.mailbox_side.clone();
@@ -5197,22 +5236,33 @@ mod tests {
     }
 
     #[test]
-    fn colliding_receive_markers_start_from_the_earliest() {
+    fn receive_markers_match_the_whole_bound_reference() {
+        // Three references that share their low 16 bits.
+        let (first, second, third) = (0x1_0007, 0x2_0007, 0x3_0007);
         let mut mailbox = MailboxQueue::new();
-        let mut cursor = 0;
-        mailbox.push_back(RawWord::small(1));
-        let outer = mailbox.reserve_marker();
-        mailbox.bind_marker(outer, 0x1_0007);
+        let mut head = 0;
+        let first_slot = mailbox.reserve_marker();
+        mailbox.bind_marker(first_slot, first);
+        mailbox.push_back(RawWord::small(1)); // the reply to `first`
+        let second_slot = mailbox.reserve_marker();
+        mailbox.bind_marker(second_slot, second);
+        mailbox.clear_marker_by_ref(second, &mut head);
         mailbox.push_back(RawWord::small(2));
-        mailbox.push_back(RawWord::small(3));
-        // A later marker whose reference shares the low 16 bits, left behind
-        // in a lower slot.
-        let inner = mailbox.reserve_marker();
-        mailbox.bind_marker(inner, 0x2_0007);
-        mailbox.markers.swap(outer, inner);
+        let third_slot = mailbox.reserve_marker();
+        mailbox.bind_marker(third_slot, third);
 
-        mailbox.use_marker_by_ref(0x1_0007, 0, &mut cursor);
-        assert_eq!(cursor, 1, "the reply may sit right after the outer marker");
+        let mut cursor = 0;
+        mailbox.use_marker_by_ref(first, head, &mut cursor);
+        assert_eq!(cursor, 0, "the receive for `first` starts before its reply");
+
+        // A reserved but unbound slot answers no reference.
+        let reserved = mailbox.reserve_marker();
+        mailbox.markers_mut().swap(reserved, first_slot);
+        cursor = 2;
+        mailbox.use_marker_by_ref(0, head, &mut cursor);
+        assert_eq!(cursor, 2);
+        mailbox.clear_marker_by_ref(0, &mut head);
+        assert!(mailbox.markers()[first_slot].active);
     }
 
     #[test]

@@ -13745,7 +13745,7 @@ impl SimCluster {
                     group_leader: actor.exec.heap.group_leader,
                     process_dict: actor.exec.heap.process_dict_slice().to_vec(),
                     mailbox_entries: actor.exec.mailbox.entries.to_vec(),
-                    mailbox_markers: actor.exec.mailbox.markers,
+                    mailbox_markers: actor.exec.mailbox.markers(),
                     mailbox_unread_count: actor.exec.mailbox.unread_count_raw(),
                     mailbox_prio_count: actor.exec.mailbox.prio_count(),
                     monitors: actor.exec.monitors.to_vec(),
