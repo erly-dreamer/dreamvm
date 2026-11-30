@@ -625,7 +625,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "dbg_trace_smoke",
     // Port-tracer lifecycle: new_ports default inheritance and birth/close events.
     "trace_port_lifecycle",
-    // OTP behaviour modules (the pinned OTP, stdlib-8.0, kernel-11.0.1).
+    // OTP behaviour modules (the pinned OTP, stdlib-8.1.1, kernel-11.0.4).
     // seq_trace event surface: a single process with an active token + send/receive/
     // print flags self-sends, receives, and prints, so the node-global system seq
     // tracer collects the `{seq_trace, Label, {send|receive|print, ...}}` events.

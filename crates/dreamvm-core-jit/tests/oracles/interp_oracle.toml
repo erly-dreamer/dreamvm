@@ -1207,7 +1207,7 @@ expected_reason = "badarith"
 # against an internally-constructed positive and negative term. Nullary keeps
 # the integer-only arg parser able to drive every case.
 #
-# Verified against the pinned OTP (running the committed fixture): every *_true()
+# Verified against OTP 29.0.5 (running the committed fixture): every *_true()
 # returns true and every *_false() returns false.
 #
 # is_pid_true/0 calls self/0, which needs a live process context, so it runs
@@ -1785,7 +1785,7 @@ expected_value = "failed"
 # BitExtractError::NonFiniteFloat (mapped to the fail branch) for a non-finite
 # decode.
 #
-# Verified against the pinned OTP (the pinned toolchain), running the committed
+# Verified against OTP 29.0.5 (the pinned toolchain), running the committed
 # bs_float_match.beam:
 #   bs_float_match:finite_or_nonfinite_64(<<63,240,0,0,0,0,0,0>>) = {finite,1.0}
 #   bs_float_match:finite_or_nonfinite_64(<<127,248,0,0,0,0,0,0>>) = nonfinite
@@ -1928,7 +1928,7 @@ expected_reason = "function_clause"
 # bin_match_bits fixture: sub-byte tails, fixed-size bitstrings, re-matching,
 # and fields at non-byte-aligned offsets.
 #
-# Verified against the pinned OTP (the pinned toolchain), running the committed
+# Verified against OTP 29.0.5 (the pinned toolchain), running the committed
 # bin_match_bits.beam:
 #   bin_match_bits:tag3_remask(<<5,6,7>>)              = {0,[1,2,0,3,0,0,7]}
 #   bin_match_bits:flags_then_tail(<<170,5,6>>)        = {1,0,5,64,160,6}
@@ -2035,7 +2035,7 @@ expected_value = "{<<234>>,true,8}"
 # (`{fallthrough,0}` instead of `{fallthrough,1}`). That broke every failable
 # sub-byte clause -- notably hpax/HPACK HTTP/2 header decoding.
 #
-# Verified against the pinned OTP (erl -noshell, bs_match_fail_restore.beam on the
+# Verified against OTP 29.0.5 (erl -noshell, bs_match_fail_restore.beam on the
 # pinned OTP). 130 = 2#10000010; sub-byte literal args are pre-assembled into
 # whole bytes for the term-notation parser.
 #
@@ -2146,7 +2146,7 @@ expected_value = "{rest,3}"
 # whole-byte canonicalization. Each function re-matches its result so the
 # oracle checks the exact bits without needing partial-byte literal syntax.
 #
-# Verified against the pinned OTP (the pinned toolchain), running the committed
+# Verified against OTP 29.0.5 (the pinned toolchain), running the committed
 # bin_construct_bits.beam:
 #   bin_construct_bits:mk3(5)                         = 5
 #   bin_construct_bits:one_six(1, 2)                  = {1, 2}
@@ -2265,7 +2265,7 @@ expected_value = "badarg"
 # Semantics: branches to fail if bits_remaining(ctx) != N; falls through
 # otherwise. Context position is unchanged on both paths.
 #
-# Verified against the pinned OTP (erl -noshell -pa /tmp):
+# Verified against OTP 29.0.5 (erl -noshell -pa /tmp):
 #   bs_test_tail2_fixture:check_16bits_or_fail(<<1,2>>).   -> ok
 #   bs_test_tail2_fixture:check_16bits_or_fail(<<1,2,3>>). -> fail
 #   bs_test_tail2_fixture:check_16bits_or_fail(<<1>>).     -> fail
@@ -2629,7 +2629,7 @@ expected_value = "<<104,101,108,108,111,44,32,119,111,114,108,100>>"
 # and UTF-32 match opcodes. OTP emits bs_skip_utf16 for <<_/utf16, Rest/binary>>
 # patterns and bs_skip_utf32 for <<_/utf32, Rest/binary>>.
 #
-# Verified against the pinned OTP (erl -noshell, bs_skip_utf_test.beam):
+# Verified against OTP 29.0.5 (erl -noshell, bs_skip_utf_test.beam):
 #   bs_skip_utf_test:skip_utf16(<<0,65>>).          = <<>>
 #   bs_skip_utf_test:skip_utf16(<<32,172,1,2>>).    = <<1,2>>
 #   bs_skip_utf_test:skip_utf16(<<216,61,222,0,9,10>>). = <<9,10>>  (surrogate pair U+1F61D)
@@ -2757,7 +2757,7 @@ expected_value = "<<13,14>>"
 # with maps:next/1, returning the key list in visit order -- so the
 # comparator's ordering is observable from the returned term.
 #
-# Verified against the pinned OTP:
+# Verified against OTP 29.0.5:
 #   M = #{1 => 10, 2 => 20, 3 => 30},
 #   Desc = fun(A,B) -> A >= B end,  Asc = fun(A,B) -> A =< B end,
 #   Walk = fun W(It,Acc) -> case maps:next(It) of
@@ -2822,7 +2822,7 @@ scheduled = true
 # call_ext maps:fold/3). `down_filter` mirrors down_replicas/1 exactly:
 # `for {Replica, down} <- Replicas, do: Replica` -> the down KEYS.
 #
-# Verified against the pinned OTP:
+# Verified against OTP 29.0.5:
 #   M = #{ {a,1} => up, {b,2} => down, {c,3} => up },
 #   maps:fold(fun(K,V,A)->[{K,V}|A] end, [], M)  (sorted)
 #                                       -> [{{a,1},up},{{b,2},down},{{c,3},up}]
@@ -2889,7 +2889,7 @@ scheduled = true
 # because otherwise OTP 29 erlc proves the extracted tail is a bitstring and
 # folds the result to `true` before either runtime sees it.
 #
-# Verified against the pinned OTP (erl -noshell, mis exec):
+# Verified against OTP 29.0.5 (erl -noshell, mis exec):
 #   bitstring_predicates:tail_bit_size_3(<<160>>)   = 3
 #   bitstring_predicates:tail_byte_size_3(<<160>>)  = 1
 #   bitstring_predicates:tail_size_3(<<160>>)       = 0
@@ -3017,7 +3017,7 @@ expected_value = "true"
 # `<<Acc/binary-unit:4, N:4>>` builds an intermediate partial-byte bitstring
 # and then a whole byte.
 #
-# Verified against the pinned OTP (erl -noshell, mise exec):
+# Verified against OTP 29.0.5 (erl -noshell, mise exec):
 #   bitstring_badarg:binary_to_list_badarg(<<160>>)        = badarg
 #   bitstring_badarg:binary_to_atom_badarg(<<160>>)        = badarg
 #   bitstring_badarg:binary_part_badarg(<<160>>)           = badarg
@@ -3165,7 +3165,7 @@ expected_value = "true"
 # path passes `None` for the module table and returns `undef` for cross-module
 # user-code calls (same limitation as the v0.1-v0.3 behaviour).
 #
-# All values verified against the pinned OTP (mise exec -- erl -noshell):
+# All values verified against OTP 29.0.5 (mise exec -- erl -noshell):
 #   json_decode_unicode:decode_u00e9()           = <<195,169>>
 #   json_decode_unicode:decode_u4e2d()           = <<228,184,173>>
 #   json_decode_unicode:decode_u1f600_surrogate()= <<240,159,152,128>>
@@ -3272,7 +3272,7 @@ scheduled = true
 # int-vs-float, surrogate pairs, whitespace, and the decode error reason
 # shapes. `json.beam` (otp/json) is added to the code path by both the DREAM
 # test (interp_oracle_dual_engine_otp29.rs) and the generator (oracle/interp.rs).
-# All values the pinned OTP.
+# All values OTP 29.0.5.
 #
 # OTP source: lib/stdlib/src/json.erl
 #   encode_value/2 + do_encode_map/2 (the `Key := Value <- Map` comprehension,
@@ -3540,7 +3540,7 @@ scheduled = true
 # (inet:parse_ipv4strict_address/1, parse_ipv6strict_address/1), which are
 # dreamvm-bif-inet BIFs added this lane -- before them, recompose/normalize/
 # parse-with-host raised undef (a live BEAM-compat divergence). All values
-# The pinned OTP.
+# OTP 29.0.5.
 #
 # uri_string returns ERROR VALUES (tuples), never exceptions -- the error
 # entries (parse_bad_port, percent_decode_bad) pin the exact tuple shape.
@@ -3763,7 +3763,7 @@ scheduled = true
 #
 # `otp/base64.beam` (the pinned OTP's stdlib module) is pre-loaded by
 # interp_oracle_dual_engine_otp29.rs.
-# All values the pinned OTP.
+# All values OTP 29.0.5.
 #
 # OTP source: lib/stdlib/src/base64.erl
 #   encode/1,2, decode/1,2, mime_decode/1,2,
@@ -4116,7 +4116,7 @@ scheduled = true
 #
 # `otp/json.beam` (the pinned OTP's module) is pre-loaded by
 # interp_oracle_dual_engine_otp29.rs (same block as the
-# json_differential entries). All values the pinned OTP.
+# json_differential entries). All values OTP 29.0.5.
 #
 # OTP source: lib/stdlib/src/json.erl
 #   encode/2, encode_value/2, encode_key_value_list/2,
@@ -4237,7 +4237,7 @@ scheduled = true
 # the atom `undef`); via_export/0 reaches the EXPORTED `public/1` and
 # returns its value (51 + 1).
 #
-# The pinned OTP oracle (verified live, erlc + erl -noshell):
+# OTP 29.0.5 oracle (verified live, erlc + erl -noshell):
 #   dyn_priv(secret,[41]) -> undef
 #   dyn_remote(export_table_gate,secret) -> undef
 #   via_export/0 -> 52
