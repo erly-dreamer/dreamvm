@@ -346,13 +346,10 @@ pub(super) fn expand_args_file_in_erl_flags(
                 DaemonError::usage("-args_file on the command line requires a path argument")
             })?;
             i += 1;
+            // The file's trailing `--` stays: it ends that source, so an
+            // option inside the file cannot take a value from what follows.
             let expanded = read_erlexec_args_file(Path::new(path_str))?;
-            out.extend(
-                expanded
-                    .before_extra
-                    .into_iter()
-                    .filter(|token| token != "--"),
-            );
+            out.extend(expanded.before_extra);
             extra.extend(expanded.extra);
         } else {
             out.push(tokens[i].clone());

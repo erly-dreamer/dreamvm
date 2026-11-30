@@ -540,3 +540,24 @@ fn daemon_check_accepts_all_epmd_modes_and_rejects_partial_tls_env_without_manif
         .assert()
         .success();
 }
+
+/// An `-args_file` is its own flag source: an option at its end cannot take a
+/// value from the command-line token that follows the file, as in erlexec.
+#[test]
+fn daemon_args_file_options_do_not_borrow_operands_from_the_command_line() {
+    for (contents, message) in [
+        ("-env NAME\n", "-env requires NAME and VALUE"),
+        ("-epmd\n", "flag '-epmd' requires a command"),
+    ] {
+        let dir = tempfile::tempdir().expect("args file dir");
+        let file = dir.path().join("vm.args");
+        std::fs::write(&file, contents).expect("write args file");
+        dreamvm_cli()
+            .args(["daemon", "--check", "--", "-args_file"])
+            .arg(&file)
+            .arg("value")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(message));
+    }
+}
