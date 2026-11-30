@@ -31,8 +31,7 @@ pub use net::{
 };
 #[cfg(feature = "ports")]
 pub use port::{
-    CodeServerSource, InetHost, InetProto, OsReadFraming, PacketMode, PortMessage,
-    PreparedReadStep, RamFilePort, RamFilePrepareError, RamReply, RamReplyHead, TraceFileDriver,
+    CodeServerSource, InetHost, InetProto, RamFilePort, RamReply, RamReplyHead, TraceFileDriver,
     TraceFileStartError, TraceIpDriver, TraceIpStartError, core_port_host, errno_name,
 };
 
