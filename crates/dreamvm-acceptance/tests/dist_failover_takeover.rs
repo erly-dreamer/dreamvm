@@ -36,7 +36,7 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::cluster_lab::{ClusterLab, NodeSpec};
+use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 use harness::dist_app_sys_config;
 
 #[test]
@@ -44,6 +44,12 @@ fn dist_failover_healed_partition_no_auto_handback_until_explicit_takeover() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let app_ebin_root =
         harness::build_dist_app_ebin(dir.path(), "healed-partition dist_app failover fixture");
+    let probe_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/dist_failover/dist_ac_probe.erl");
+    let Some(probe_ebin) = cluster_lab::compile_fixture(&probe_src, &dir.path().join("probe-ebin"))
+    else {
+        return;
+    };
 
     let n1 = "n1@127.0.0.1";
     let n2 = "n2@127.0.0.1";
@@ -55,13 +61,13 @@ fn dist_failover_healed_partition_no_auto_handback_until_explicit_takeover() {
     let specs = [
         NodeSpec::dream(n2)
             .start_apps(["r5_dist_app"])
-            .extra_ebins([app_ebin_root.clone()])
+            .extra_ebins([app_ebin_root.clone(), probe_ebin.clone()])
             .sys_config(dist_app_sys_config(n1, n2, n1, timeout_ms))
             .with_embedded_epmd()
             .isolated(),
         NodeSpec::dream(n1)
             .start_apps(["r5_dist_app"])
-            .extra_ebins([app_ebin_root])
+            .extra_ebins([app_ebin_root, probe_ebin])
             .sys_config(dist_app_sys_config(n1, n2, n2, timeout_ms))
             .isolated()
             .after(Duration::from_millis(750)),
@@ -122,6 +128,13 @@ fn dist_failover_healed_partition_no_auto_handback_until_explicit_takeover() {
         "step 2: during the partition r5_dist_app must keep RUNNING on n1. Got {p1:?}"
     );
 
+    // Trace each node's `dist_ac` receives before the heal, so the `{nodeup, _}`
+    // it is about to get is observed rather than assumed.
+    for node in [n1, n2] {
+        let armed = lab.rpc(node, "dist_ac_probe", "arm", &[]);
+        assert_eq!(armed.as_deref(), Ok("armed"), "tracing dist_ac on {node}");
+    }
+
     // --- step 3: heal partition -> verify NO automatic hand-back ------------
     let reconnected = lab.connect_peer(n2, n1);
     assert!(
@@ -133,13 +146,27 @@ fn dist_failover_healed_partition_no_auto_handback_until_explicit_takeover() {
         "step 3: nodes must reconnect mesh"
     );
 
+    // Wait for each `dist_ac` to receive the `{nodeup, Peer}` of the heal. The
+    // mesh poll alone can finish before that message is delivered.
+    for (node, peer) in [(n1, n2), (n2, n1)] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let seen = lab.rpc(node, "dist_ac_probe", "nodeup_seen", &[peer]);
+            if seen.as_deref() == Ok("true") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dist_ac on {node} never received {{nodeup, {peer}}}; last probe {seen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     // A takeover request is a synchronous call to the node's own `dist_ac`,
-    // which handled its `{nodeup, _}` before it (the connection was up before
-    // the request was issued). Each node already runs the application locally,
-    // so each must refuse with the exact error tuple; that also replaces a
-    // fixed delay as the boundary after which the status samples below are
-    // taken. OTP `dist_ac` has the same refusal for an application running
-    // locally.
+    // which therefore handles the already-received `{nodeup, _}` before it.
+    // Each node already runs the application locally, so each must refuse with
+    // the exact error tuple; the status samples below follow that boundary.
     let refused = "{error,{already_running_locally,r5_dist_app}}";
     for node in [n1, n2] {
         let takeover_local = lab.rpc(
