@@ -5,10 +5,14 @@
 //! `net:getnameinfo/2` flags, and `socket:cancel/2` results.
 //!
 //! The driver prints one `tag|term` line per probe and both runs must print
-//! the same lines. Maps are printed as sorted key lists and references as the
-//! atom `ref`, since map print order and reference text are unspecified.
-//! Name lookups stay off DNS: hosts are numeric, and a service name comes
-//! from the local services table.
+//! the same lines. A probe whose setup fails prints `setup_failed` and fails
+//! the test, so two runs that both cannot open sockets do not pass. Maps are
+//! printed as sorted key lists and references as the atom `ref`, since map
+//! print order and reference text are unspecified. Name lookups stay off
+//! DNS: hosts are numeric, and a service name comes from the local services
+//! table. Probes OTP itself cannot run safely, such as a negative native get
+//! size, which it allocates as about 4 GiB, are covered by `dreamvm-bif-io`'s
+//! own tests instead.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -27,6 +31,20 @@ main(_) ->
              maps:get(protocol, socket:info(T))},
         close([T, L]),
         R
+      end),
+    %% Where the host has no MPTCP, both sides see the same open error.
+    p("mptcp_counts", fun() ->
+        Before = maps:get(counters, socket:info()),
+        case socket:open(inet, stream, mptcp) of
+            {ok, M} ->
+                After = maps:get(counters, socket:info()),
+                R = {socket:getopt(M, {socket, protocol}),
+                     maps:get(num_ptcp, After) - maps:get(num_ptcp, Before)},
+                close([M]),
+                R;
+            {error, Reason} ->
+                {unsupported, Reason}
+        end
       end),
     p("global_counts", fun() ->
         Before = maps:get(counters, socket:info()),
@@ -47,7 +65,7 @@ main(_) ->
     p("traffic_counters", fun traffic/0),
     p("native_sizes", fun() ->
         {ok, T} = socket:open(inet, stream, tcp),
-        R = [size_of(socket:getopt_native(T, {socket, 7}, N)) || N <- [0, 2, 8, -1]],
+        R = [size_of(socket:getopt_native(T, {socket, 7}, N)) || N <- [0, 2, 8]],
         close([T]),
         R
       end),
@@ -57,8 +75,29 @@ main(_) ->
     p("nameinfo_service", fun() ->
         net:getnameinfo(loopback(7), [numerichost, dgram])
       end),
+    p("nameinfo_improper_flags", fun() ->
+        net:getnameinfo(loopback(22), [numerichost, numericserv | ignored])
+      end),
     p("nameinfo_bad_flag", fun() ->
-        net:getnameinfo(loopback(22), [numerichost, bogus])
+        catch_all(fun() -> net:getnameinfo(loopback(22), [numerichost, bogus]) end)
+      end),
+    p("native_integer_range", fun() ->
+        {ok, T} = socket:open(inet, stream, tcp),
+        R = [catch_all(fun() -> socket:getopt_native(T, {socket, 1 bsl 40}, integer) end),
+             catch_all(fun() -> socket:setopt_native(T, {socket, 1 bsl 40}, 1) end)],
+        close([T]),
+        R
+      end),
+    %% Only the process that started a receive can cancel it.
+    p("foreign_cancel", fun() ->
+        {ok, S} = socket:open(local, dgram, default),
+        {select, Info} = socket:recv(S, 0, nowait),
+        Me = self(),
+        spawn(fun() -> Me ! {foreign, socket:cancel(S, Info)} end),
+        Foreign = receive {foreign, F} -> F after 5000 -> no_reply end,
+        R = {Foreign, socket:cancel(S, Info)},
+        close([S]),
+        R
       end),
     p("cancel", fun() ->
         {ok, T} = socket:open(inet, stream, tcp),
@@ -78,12 +117,17 @@ traffic() ->
     ok = socket:connect(C, loopback(Port)),
     {ok, A} = socket:accept(LS),
     [ok = socket:send(C, binary:copy(<<7>>, N)) || N <- [3, 10, 1]],
-    {ok, <<_:14/binary>>} = socket:recv(A, 14),
+    {ok, <<_:3/binary>>} = socket:recv(A, 3),
+    {ok, <<_:11/binary>>} = socket:recv(A, 11),
+    %% A polling receive that times out with some bytes counts them.
+    ok = socket:send(C, <<"abc">>),
+    {ok, <<"abc">>} = socket:recv(A, 3, [peek], 5000),
+    {error, {timeout, <<"abc">>}} = socket:recv(A, 5, [], 0),
     ok = socket:shutdown(C, write),
     {error, closed} = socket:recv(A, 0),
     Counters = fun(S, Keys) -> maps:with(Keys, maps:get(counters, socket:info(S))) end,
     R = {Counters(C, [write_byte, write_pkg, write_pkg_max, write_fails]),
-         Counters(A, [read_byte, read_pkg, read_pkg_max, read_fails]),
+         Counters(A, [read_byte, read_pkg, read_pkg_max, read_fails, read_waits]),
          Counters(LS, [acc_success, acc_fails, acc_tries])},
     close([A, C, LS]),
     R.
@@ -104,8 +148,11 @@ canon(R) when is_reference(R) -> ref;
 canon(X) -> X.
 
 p(Tag, F) ->
-    R = catch_all(F),
-    io:format("~s|~0p~n", [Tag, canon(R)]).
+    try F() of
+        R -> io:format("~s|~0p~n", [Tag, canon(R)])
+    catch Cl:E ->
+        io:format("~s|setup_failed|~0p~n", [Tag, canon({Cl, E})])
+    end.
 "#;
 
 /// Runs the driver under `dreamvm escript` or pinned OTP's `escript` and
@@ -147,6 +194,11 @@ fn dream_socket_state_matches_otp() {
     };
     let script = support::executable_tempfile("socket-state", ".escript", DRIVER);
     let stock = run(false, &script, &otp);
-    assert_eq!(stock.len(), 9, "OTP driver output:\n{}", stock.join("\n"));
+    assert_eq!(stock.len(), 13, "OTP driver output:\n{}", stock.join("\n"));
+    assert!(
+        !stock.iter().any(|l| l.contains("|setup_failed|")),
+        "a probe could not set up its sockets on OTP:\n{}",
+        stock.join("\n")
+    );
     assert_eq!(run(true, &script, &otp), stock);
 }
