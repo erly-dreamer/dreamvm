@@ -610,7 +610,13 @@ pub(super) fn select_boot_cache(
     })
 }
 
-pub(super) fn try_load_cached_snapshot(snap_path: &Path) -> Option<PrevalidatedBootImage> {
+/// Load a cached snapshot from `cache_dir`, which must pass the same private
+/// directory check as a write because the snapshot carries code.
+pub(super) fn try_load_cached_snapshot(
+    cache_dir: &Path,
+    snap_path: &Path,
+) -> Option<PrevalidatedBootImage> {
+    ensure_private_dir(cache_dir).ok()?;
     let bytes = fs::read(snap_path).ok()?;
     match PrevalidatedBootImage::from_bytes(&bytes) {
         Ok(image) => Some(image),
@@ -859,7 +865,24 @@ mod tests {
         let snap = dir.join("bad.snap");
         write_bytes_atomic(&dir, &snap, b"NOT_A_VALID_SNAPSHOT").expect("write bad snap");
         assert!(snap.exists());
-        assert!(try_load_cached_snapshot(&snap).is_none());
+        assert!(try_load_cached_snapshot(&dir, &snap).is_none());
         assert!(!snap.exists(), "corrupt snapshot must be evicted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_load_cached_snapshot_ignores_a_directory_that_fails_custody() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("elsewhere");
+        fs::create_dir(&real).expect("real dir");
+        fs::write(real.join("planted.snap"), b"NOT_A_VALID_SNAPSHOT").expect("planted snap");
+        let link = tmp.path().join("u1000");
+        std::os::unix::fs::symlink(&real, &link).expect("symlinked cache dir");
+
+        assert!(try_load_cached_snapshot(&link, &link.join("planted.snap")).is_none());
+        assert!(
+            real.join("planted.snap").exists(),
+            "a directory that fails custody is not read or modified"
+        );
     }
 }

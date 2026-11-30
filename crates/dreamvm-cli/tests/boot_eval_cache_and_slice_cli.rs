@@ -207,6 +207,25 @@ fn eval_cache_handles_opt_out_defmodule_warnings_and_syntax_errors() {
     let beams = find_files_with_ext(&cache_home.path().join("dreamvm/eval-cache"), "beam");
     assert_eq!(beams.len(), 1);
 
+    // A framed entry the VM refuses to load falls back to ordinary evaluation
+    // and is retired, so the next runs can rebuild it.
+    let mut refused = b"FOR1".to_vec();
+    refused.resize(64, 0xff);
+    fs::write(&beams[0], refused).expect("replace cached module");
+    let out_refused = Command::new(DREAMVM_BIN)
+        .args(["elixir", "-e", r#"IO.puts("cached_eval_ok")"#])
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .env_remove("DREAMVM_NO_EVAL_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
+        .output()
+        .expect("run refused cached eval");
+    assert!(out_refused.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out_refused.stdout).trim(),
+        "cached_eval_ok"
+    );
+    assert!(!beams[0].exists(), "a refused cache entry must be removed");
+
     // 3. `defmodule`, warnings, and syntax errors preserve exact Elixir behavior without caching broken code.
     let out_defmod = Command::new(DREAMVM_BIN)
         .args([

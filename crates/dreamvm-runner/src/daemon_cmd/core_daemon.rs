@@ -286,7 +286,8 @@ fn run_core_node_inner(
             &candidate_boot_args,
             unicode_stdio,
         ) {
-            if let Some(img) = boot_cache::try_load_cached_snapshot(&sel.snap_path) {
+            if let Some(img) = boot_cache::try_load_cached_snapshot(&sel.cache_dir, &sel.snap_path)
+            {
                 restored_image = Some(img);
                 cached_boot = Some(sel);
             } else if let Some(img) =

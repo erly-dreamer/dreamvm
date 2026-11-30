@@ -260,11 +260,14 @@ run_cached_elixir(RawFlags, PlainBins, EvalSpec) ->
     case EvalSpec of
         none ->
             'Elixir.Kernel.CLI':main(init:get_plain_arguments());
-        {cached_eval, ModAtom, BeamBin, PostArgvBins} ->
+        {cached_eval, ModAtom, BeamBin, PostArgvBins, FinalPathBin} ->
             case code:load_binary(ModAtom, "nofile", BeamBin) of
                 {module, ModAtom} ->
                     run_cached_eval_module(ModAtom, PostArgvBins);
                 {error, _} ->
+                    %% Drop the refused entry so the next run compiles a
+                    %% fresh one instead of refusing the same file again.
+                    _ = file:delete(b2s(FinalPathBin)),
                     'Elixir.Kernel.CLI':main(init:get_plain_arguments())
             end;
         {compile_and_cache_eval, ExprBin, ModAtom, PostArgvBins, TmpPathBin, FinalPathBin} ->

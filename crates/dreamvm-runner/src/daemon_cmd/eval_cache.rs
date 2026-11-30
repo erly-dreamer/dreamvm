@@ -4,7 +4,7 @@
 //! for `dreamvm elixir -e '<expr>'`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dreamvm_core_code::RuntimeBundle;
 use erly_etf::Term as EtfTerm;
@@ -24,6 +24,8 @@ pub(super) enum EvalCachePlan {
         mod_atom: String,
         beam_bytes: Vec<u8>,
         post_argv: Vec<String>,
+        /// Removed by the boot module when the VM refuses the cached module.
+        final_path: PathBuf,
     },
     CompileAndCache {
         expr: String,
@@ -87,8 +89,22 @@ pub(super) fn plan_elixir_eval_cache(
     let Some(cache_dir) = private_cache_subdir("eval-cache") else {
         return EvalCachePlan::None;
     };
-
     let key = eval_cache_key(&otp.sha256(), &elixir.sha256(), expr);
+    plan_in_cache_dir(&cache_dir, &key, expr, rest)
+}
+
+fn plan_in_cache_dir(cache_dir: &Path, key: &str, expr: &str, rest: &[String]) -> EvalCachePlan {
+    // A hit loads the cached file as code, so reading needs the same private
+    // directory custody as writing.
+    if ensure_private_dir(cache_dir).is_err() {
+        return EvalCachePlan::None;
+    }
+    // The boot module spells file names as Unicode text, so a directory it
+    // cannot spell would make its writes and deletes miss the file read here.
+    if cache_dir.to_str().is_none() {
+        return EvalCachePlan::None;
+    }
+
     let mod_atom = format!("Elixir.DreamVM.EvalCache.{key}");
     let final_path = cache_dir.join(format!("{key}.beam"));
     let post_argv: Vec<String> = rest.to_vec();
@@ -99,28 +115,21 @@ pub(super) fn plan_elixir_eval_cache(
                 mod_atom,
                 beam_bytes: bytes,
                 post_argv,
+                final_path,
             };
         }
         let _ = fs::remove_file(&final_path);
     }
 
-    if ensure_private_dir(&cache_dir).is_err() {
-        return EvalCachePlan::None;
-    }
     let seen_path = cache_dir.join(format!("{key}.seen"));
     if !seen_path.exists() {
-        enforce_bounded_cache(&cache_dir, "seen", MAX_EVAL_CACHE_ENTRIES, Some(&seen_path));
+        enforce_bounded_cache(cache_dir, "seen", MAX_EVAL_CACHE_ENTRIES, Some(&seen_path));
         let _ = fs::write(&seen_path, b"");
         return EvalCachePlan::None;
     }
     let _ = fs::remove_file(&seen_path);
-    enforce_bounded_cache(
-        &cache_dir,
-        "beam",
-        MAX_EVAL_CACHE_ENTRIES,
-        Some(&final_path),
-    );
-    let tmp_path = next_unique_tmp_path(&cache_dir, &format!("{key}.beam"));
+    enforce_bounded_cache(cache_dir, "beam", MAX_EVAL_CACHE_ENTRIES, Some(&final_path));
+    let tmp_path = next_unique_tmp_path(cache_dir, &format!("{key}.beam"));
     EvalCachePlan::CompileAndCache {
         expr: expr.to_owned(),
         mod_atom,
@@ -130,6 +139,10 @@ pub(super) fn plan_elixir_eval_cache(
     }
 }
 
+fn path_to_etf(path: PathBuf) -> EtfTerm {
+    EtfTerm::Binary(path.into_os_string().into_encoded_bytes())
+}
+
 pub(super) fn eval_plan_to_etf(plan: EvalCachePlan) -> EtfTerm {
     match plan {
         EvalCachePlan::None => EtfTerm::Atom(Atom::known("none")),
@@ -137,6 +150,7 @@ pub(super) fn eval_plan_to_etf(plan: EvalCachePlan) -> EtfTerm {
             mod_atom,
             beam_bytes,
             post_argv,
+            final_path,
         } => {
             let ma =
                 Atom::from_utf8(mod_atom.as_bytes()).unwrap_or_else(|_| Atom::known("undefined"));
@@ -145,6 +159,7 @@ pub(super) fn eval_plan_to_etf(plan: EvalCachePlan) -> EtfTerm {
                 EtfTerm::Atom(ma),
                 EtfTerm::Binary(beam_bytes),
                 plain_args_to_etf(&post_argv),
+                path_to_etf(final_path),
             ])
         }
         EvalCachePlan::CompileAndCache {
@@ -161,8 +176,8 @@ pub(super) fn eval_plan_to_etf(plan: EvalCachePlan) -> EtfTerm {
                 EtfTerm::Binary(expr.into_bytes()),
                 EtfTerm::Atom(ma),
                 plain_args_to_etf(&post_argv),
-                EtfTerm::Binary(tmp_path.to_string_lossy().into_owned().into_bytes()),
-                EtfTerm::Binary(final_path.to_string_lossy().into_owned().into_bytes()),
+                path_to_etf(tmp_path),
+                path_to_etf(final_path),
             ])
         }
     }
@@ -199,6 +214,41 @@ mod tests {
             "--no-halt".to_owned(),
         ];
         assert_eq!(extract_single_elixir_eval(&with_no_halt), None);
+    }
+
+    fn framed_module() -> Vec<u8> {
+        let mut bytes = b"FOR1".to_vec();
+        bytes.resize(16, 0);
+        bytes
+    }
+
+    #[test]
+    fn a_private_cache_directory_hits_and_names_the_entry_to_retire() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("u1");
+        fs::create_dir(&dir).expect("cache dir");
+        fs::write(dir.join("k.beam"), framed_module()).expect("cached module");
+
+        let EvalCachePlan::Hit { final_path, .. } = plan_in_cache_dir(&dir, "k", "1", &[]) else {
+            panic!("a framed entry in a private directory is a hit");
+        };
+        assert_eq!(final_path, dir.join("k.beam"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_directory_that_fails_custody_is_never_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("elsewhere");
+        fs::create_dir(&real).expect("real dir");
+        fs::write(real.join("k.beam"), framed_module()).expect("planted module");
+        let link = tmp.path().join("u1");
+        std::os::unix::fs::symlink(&real, &link).expect("symlinked cache dir");
+
+        assert!(matches!(
+            plan_in_cache_dir(&link, "k", "1", &[]),
+            EvalCachePlan::None
+        ));
     }
 
     #[test]
