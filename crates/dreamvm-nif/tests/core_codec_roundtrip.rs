@@ -797,3 +797,97 @@ fn byte_scratch_keeps_every_pin_distinct_and_borrowed_across_page_growth() {
         assert_eq!(*pin, input.as_slice());
     }
 }
+
+/// A map written through a sink is keyed by `=:=` as BEAM code reads it: a loaded
+/// fun and its decoded copy are one key and the map finds either by the other,
+/// references are one key whatever id count they carry, and decoded funs that
+/// differ only in their unique hash are distinct keys.
+#[test]
+fn map_pairs_key_by_exact_equality_with_the_vm_fun_table() {
+    use dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap;
+    use dreamvm_core_word::erly_bridge::external_ref_words;
+    use dreamvm_core_word::{
+        CLOSURE_FLAG_HAS_MOD_ID, FunIdentity, FunIdentityTable, FunLambda, NodeSlot, SPACE_YOUNG,
+        TAG_BOXED,
+    };
+    use dreamvm_nif::CoreEncodeError;
+
+    const MD5: [u8; 16] = [0x3C; 16];
+    let atoms = AtomTable::with_bootstrap();
+    let module = atoms.intern("nif_map_probe");
+    let funs = Arc::new(FunIdentityTable::default());
+    funs.record(
+        1,
+        FunIdentity {
+            module_atom: module,
+            uniq: MD5,
+            lambdas: vec![FunLambda {
+                index: 0,
+                old_uniq: 12_345,
+                arity: 0,
+            }]
+            .into(),
+        },
+    );
+    atoms.attach_fun_table(funs);
+    let mut region = RegionOwner::with_capacity(8192, 0);
+    region
+        .with_heap_mut(|hm| {
+            let local = hm.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 1, &[]);
+            let refs: Vec<RawWord> = [&[17][..], &[17, 0, 0, 0, 0]]
+                .into_iter()
+                .map(|ids| {
+                    let encoded = external_ref_words(NodeSlot(3), ids).unwrap();
+                    let words = encoded.as_words();
+                    let top = hm.young_top;
+                    hm.young[top..top + words.len()].copy_from_slice(words);
+                    hm.young_top += words.len();
+                    RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+                })
+                .collect();
+            let creator = RawWord::local_pid(0, 0, 1);
+            let mut sink = HeapMutSink::new(hm, &atoms);
+            let wire_copy = sink
+                .write_wire_fun(module, 0, 0, 0, 12_345, &MD5, creator, &[])
+                .unwrap();
+            let ints = |n| (0..n).map(|i| (RawWord::small(i), RawWord::small(i)));
+
+            let mut pairs: Vec<_> = ints(32).collect();
+            pairs.push((local, RawWord::small(-1)));
+            let map = sink.write_map_pairs(&pairs).unwrap();
+            pairs.push((wire_copy, RawWord::small(-2)));
+            assert_eq!(
+                sink.write_map_pairs(&pairs),
+                Err(CoreEncodeError::MapDuplicateKey)
+            );
+
+            let mut pairs: Vec<_> = ints(40).collect();
+            pairs.extend(refs.iter().map(|&r| (r, RawWord::small(0))));
+            assert_eq!(
+                sink.write_map_pairs(&pairs),
+                Err(CoreEncodeError::MapDuplicateKey)
+            );
+
+            let mut pairs: Vec<_> = ints(30).collect();
+            for u in 1..=3_u8 {
+                let fun = sink
+                    .write_wire_fun(module, 0, 0, 0, 12_345, &[u; 16], creator, &[])
+                    .unwrap();
+                pairs.push((fun, RawWord::small(i64::from(u))));
+            }
+            let distinct = sink.write_map_pairs(&pairs).unwrap();
+
+            drop(sink);
+            for key in [local, wire_copy] {
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(hm, Some(&atoms), map, key),
+                    Ok(RawWord::small(-1))
+                );
+            }
+            assert_eq!(
+                dreamvm_core_heap::term_cmp::map_size(&*hm, distinct),
+                Some(33)
+            );
+        })
+        .unwrap();
+}

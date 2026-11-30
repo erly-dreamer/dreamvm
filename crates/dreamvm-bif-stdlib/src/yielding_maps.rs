@@ -217,7 +217,7 @@ impl CoreYieldingBif for FromList {
                     };
                     if self
                         .bulk
-                        .add_with_atoms(&ctx.heap, Some(atoms), roots, PAIRS, k, v)
+                        .add(&ctx.heap, Some(atoms), roots, PAIRS, k, v)
                         .is_err()
                     {
                         failed = true;
@@ -249,9 +249,9 @@ impl CoreYieldingBif for FromList {
                 CoreYieldStep::Yielded { reductions }
             }
             FromListPhase::Build { built_leaves } => {
-                let built =
-                    self.bulk
-                        .build_with_atoms(&mut ctx.heap, Some(atoms), roots, PAIRS, budget);
+                let built = self
+                    .bulk
+                    .build(&mut ctx.heap, Some(atoms), roots, PAIRS, budget);
                 let leaves = self.bulk.leaves_built();
                 self.phase = FromListPhase::Build {
                     built_leaves: leaves,
@@ -444,10 +444,7 @@ impl CoreYieldingBif for Merge {
     ) -> CoreYieldStep {
         self.merge.set_words(&roots[MERGE_WORDS..]);
         let iterations = u64::from(reductions_budget.max(1)) << MAP_ITEMS_PER_RED_SHIFT;
-        let (slice, used) = match self
-            .merge
-            .run_with_atoms(&mut ctx.heap, Some(atoms), iterations)
-        {
+        let (slice, used) = match self.merge.run(&mut ctx.heap, Some(atoms), iterations) {
             Ok(done) => done,
             Err(_) => {
                 return CoreYieldStep::Failed {

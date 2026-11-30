@@ -1337,6 +1337,7 @@ pub fn hamt_insert_raw(
 /// Insert entry allowing explicit `custom_hash` for deterministic collision-bucket testing.
 pub fn hamt_insert_with_custom_hash_raw(
     heap: &mut HeapMut<'_>,
+    atoms: Option<&AtomTable>,
     root: RawWord,
     key: RawWord,
     val: RawWord,
@@ -1344,7 +1345,7 @@ pub fn hamt_insert_with_custom_hash_raw(
 ) -> Result<RawWord, HeapErr> {
     let inserted = hamt_insert_rec(
         heap,
-        None,
+        atoms,
         root,
         key,
         val,
@@ -2133,20 +2134,9 @@ impl HamtBulk {
         self.entries.is_empty()
     }
 
-    /// Adds `k => v` to the rooted pair vector at `roots[base..]`, deduplicating equal keys.
+    /// Adds `k => v` to the rooted pair vector at `roots[base..]`; a later `=:=` key
+    /// replaces the value of an earlier one.
     pub fn add(
-        &mut self,
-        heap: &HeapMut<'_>,
-        roots: &mut ProcWordVec,
-        base: usize,
-        k: RawWord,
-        v: RawWord,
-    ) -> Result<(), HeapErr> {
-        self.add_with_atoms(heap, None, roots, base, k, v)
-    }
-
-    /// [`Self::add`] resolving local closure keys via `AtomTable::fun_table()`.
-    pub fn add_with_atoms(
         &mut self,
         heap: &HeapMut<'_>,
         atoms: Option<&AtomTable>,
@@ -2202,17 +2192,6 @@ impl HamtBulk {
 
     /// Builds the 32-way CHAMP trie bottom-up in bounded slices of `units` work.
     pub fn build(
-        &mut self,
-        heap: &mut HeapMut<'_>,
-        roots: &mut ProcWordVec,
-        base: usize,
-        units: u64,
-    ) -> Result<Option<RawWord>, HeapErr> {
-        self.build_with_atoms(heap, None, roots, base, units)
-    }
-
-    /// [`Self::build`] resolving local closure keys via `AtomTable::fun_table()`.
-    pub fn build_with_atoms(
         &mut self,
         heap: &mut HeapMut<'_>,
         atoms: Option<&AtomTable>,
@@ -2737,15 +2716,6 @@ impl HamtMerge {
 
     /// Runs up to `iterations` structural merge work units.
     pub fn run(
-        &mut self,
-        heap: &mut HeapMut<'_>,
-        iterations: u64,
-    ) -> Result<(MergeSlice, u64), HeapErr> {
-        self.run_with_atoms(heap, None, iterations)
-    }
-
-    /// [`Self::run`] resolving local closure keys via `AtomTable::fun_table()`.
-    pub fn run_with_atoms(
         &mut self,
         heap: &mut HeapMut<'_>,
         atoms: Option<&AtomTable>,
@@ -3333,10 +3303,20 @@ mod tests {
                 let mut roots = ProcWordVec::new_in(crate::OriginAlloc::new());
                 let mut bulk = HamtBulk::new();
                 for k in 1..=300i64 {
-                    bulk.add(heap, &mut roots, 0, RawWord::small(k), RawWord::small(-k))
-                        .unwrap();
+                    bulk.add(
+                        heap,
+                        None,
+                        &mut roots,
+                        0,
+                        RawWord::small(k),
+                        RawWord::small(-k),
+                    )
+                    .unwrap();
                 }
-                let bulk_built = bulk.build(heap, &mut roots, 0, u64::MAX).unwrap().unwrap();
+                let bulk_built = bulk
+                    .build(heap, None, &mut roots, 0, u64::MAX)
+                    .unwrap()
+                    .unwrap();
                 assert!(same_trie(heap, full, bulk_built));
             })
             .unwrap();
@@ -3404,6 +3384,7 @@ mod tests {
                 for k in 1..=4i64 {
                     h = hamt_insert_with_custom_hash_raw(
                         heap,
+                        None,
                         h,
                         RawWord::small(k),
                         RawWord::small(k * 100),
@@ -3545,6 +3526,7 @@ mod tests {
                 let mut map_id_order = alloc_empty_hamt_raw(heap);
                 map_id_order = hamt_insert_with_custom_hash_raw(
                     heap,
+                    None,
                     map_id_order,
                     z_atom,
                     RawWord::small(1),
@@ -3553,6 +3535,7 @@ mod tests {
                 .unwrap();
                 map_id_order = hamt_insert_with_custom_hash_raw(
                     heap,
+                    None,
                     map_id_order,
                     a_atom,
                     RawWord::small(2),
@@ -3610,7 +3593,7 @@ mod tests {
 
                 let mut merge = HamtMerge::new(map_id_order, map_lex_order, 2, 2);
                 let merged = loop {
-                    match merge.run_with_atoms(heap, Some(&atoms), 1).unwrap().0 {
+                    match merge.run(heap, Some(&atoms), 1).unwrap().0 {
                         MergeSlice::Done(r) => break r,
                         MergeSlice::Paused => {}
                     }
@@ -3645,6 +3628,7 @@ mod tests {
                 for k in 0..256i64 {
                     bulk.add(
                         heap,
+                        None,
                         &mut roots,
                         0,
                         RawWord::small(k),
@@ -3658,7 +3642,7 @@ mod tests {
                 let mut total_slices = 0usize;
                 let map = loop {
                     total_slices += 1;
-                    match bulk.build(heap, &mut roots, 0, 16).unwrap() {
+                    match bulk.build(heap, None, &mut roots, 0, 16).unwrap() {
                         Some(m) => break m,
                         None => {
                             if bulk.leaves_built() == 0 {
@@ -3699,7 +3683,7 @@ mod tests {
                 let mut pauses = 0usize;
                 let mut total_used = 0u64;
                 let merged_same = loop {
-                    let (slice, used) = same_merge.run(heap, 1).unwrap();
+                    let (slice, used) = same_merge.run(heap, None, 1).unwrap();
                     assert!(used <= 1);
                     total_used += used;
                     match slice {
@@ -3719,7 +3703,7 @@ mod tests {
                 let mut diff_merge = HamtMerge::new(a, b, 128, 128);
                 let mut diff_pauses = 0usize;
                 let merged_diff = loop {
-                    let (slice, used) = diff_merge.run(heap, 1).unwrap();
+                    let (slice, used) = diff_merge.run(heap, None, 1).unwrap();
                     assert!(used <= 1);
                     match slice {
                         MergeSlice::Done(r) => break r,
@@ -3766,10 +3750,7 @@ mod tests {
                 // Step with `units = 1` so `BulkTask::Collide` must pause mid-sort across slices.
                 let mut collide_pauses = 0usize;
                 let map = loop {
-                    match bulk
-                        .build_with_atoms(heap, Some(&atoms), &mut roots, 0, 1)
-                        .unwrap()
-                    {
+                    match bulk.build(heap, Some(&atoms), &mut roots, 0, 1).unwrap() {
                         Some(m) => break m,
                         None => {
                             if matches!(bulk.tasks.last(), Some(BulkTask::Collide(_))) {
@@ -3840,7 +3821,7 @@ mod tests {
         let mut gc_during_count = false;
         let merged_same = loop {
             let (slice, _) = owner
-                .with_heap_mut(|heap| same_merge.run(heap, 1).unwrap().0)
+                .with_heap_mut(|heap| same_merge.run(heap, None, 1).unwrap().0)
                 .unwrap();
             match slice {
                 MergeSlice::Done(r) => break r,
@@ -3928,7 +3909,7 @@ mod tests {
         let mut gc_during_collision = false;
         let merged_coll = loop {
             let (slice, _) = owner2
-                .with_heap_mut(|heap| coll_merge.run_with_atoms(heap, Some(&atoms), 1).unwrap().0)
+                .with_heap_mut(|heap| coll_merge.run(heap, Some(&atoms), 1).unwrap().0)
                 .unwrap();
             match slice {
                 MergeSlice::Done(r) => break r,

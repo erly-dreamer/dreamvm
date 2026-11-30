@@ -3119,6 +3119,7 @@ mod tests {
         write_u32(&mut envelope, 1); // Fun identities
         write_u32(&mut envelope, fun_id);
         write_u32(&mut envelope, 0); // Fun module atom
+        envelope.extend_from_slice(&[0; 16]); // Fun module MD5
         write_u32(&mut envelope, 0); // Lambdas
         // Empty remaining collections, unset flags and options, the default
         // `system_logger`, and zero ETS next ID.

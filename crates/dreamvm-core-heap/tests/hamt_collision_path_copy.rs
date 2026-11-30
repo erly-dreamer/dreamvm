@@ -39,7 +39,8 @@ fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
             let val = RawWord::small((i as i64) + 10_000);
             let (next, ov) = owner
                 .with_heap_mut(|heap| {
-                    hamt_insert_with_custom_hash_raw(heap, root, key, val, COLLISION_HASH).unwrap()
+                    hamt_insert_with_custom_hash_raw(heap, None, root, key, val, COLLISION_HASH)
+                        .unwrap()
                 })
                 .unwrap();
             root = next;
@@ -80,6 +81,7 @@ fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
                 for idx in [0usize, ENTRIES / 2, ENTRIES - 1] {
                     r = hamt_insert_with_custom_hash_raw(
                         heap,
+                        None,
                         r,
                         RawWord::small(idx as i64),
                         RawWord::small((idx as i64) + 99_000),
@@ -175,8 +177,15 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
                 ];
                 for &(k, hash) in &cases {
                     let val = heap.alloc_tuple2(RawWord::small(k), RawWord::small(k * 100));
-                    h = hamt_insert_with_custom_hash_raw(heap, h, RawWord::small(k), val, hash)
-                        .unwrap();
+                    h = hamt_insert_with_custom_hash_raw(
+                        heap,
+                        None,
+                        h,
+                        RawWord::small(k),
+                        val,
+                        hash,
+                    )
+                    .unwrap();
                 }
                 h
             })
