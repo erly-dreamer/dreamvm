@@ -112,7 +112,8 @@ your deployment target:
   Use `codegen = "aot"` when static AOT should keep the JIT compiler available
   for dynamically loaded code, or `codegen = "aot-closed"` for direct
   cross-module call relocations and pure leaf inlining across a closed module
-  set.
+  set. A module left out of native compilation still runs; a module DREAM
+  cannot load at all is named in a build warning.
 - **Whole-program dead-code elimination (`--shake=modules|deep`):** Prunes
   `.beam` modules that nothing can reach from the applications' start
   callbacks, the `[project] entry` module, `[project] start_apps`, and

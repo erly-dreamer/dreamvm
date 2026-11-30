@@ -81,6 +81,15 @@ pub struct AotObjectArtifact {
     pub meta: AotModuleMeta,
 }
 
+/// A bundled module that DREAM's loader rejected during AOT compilation.
+#[derive(Clone, Debug)]
+pub struct AotLoadFailure {
+    /// Module name (the `.beam` file stem).
+    pub module: String,
+    /// The loader's diagnostic.
+    pub reason: String,
+}
+
 /// Summary and artifacts produced by [`compile_bundle_aot_objects`].
 #[derive(Clone, Debug, Default)]
 pub struct AotBundleReport {
@@ -88,8 +97,11 @@ pub struct AotBundleReport {
     pub objects: Vec<AotObjectArtifact>,
     /// Modules skipped because one or more atoms were outside `frozen_atoms`.
     pub skipped_unfrozen: usize,
-    /// Modules skipped because they exceeded `JIT_FUNC_INSN_LIMIT` or carried debug line breakpoints.
+    /// Modules skipped because no function fits `JIT_FUNC_INSN_LIMIT` or they carry debug
+    /// line breakpoints. These still run, through the interpreter.
     pub skipped_not_admitted: usize,
+    /// Modules DREAM's loader rejected, so they could not be compiled (and cannot run).
+    pub load_failures: Vec<AotLoadFailure>,
     /// Exported `CallConv::Tail` callees indexed in closed-world mode (`0` in `OpenWorld`).
     pub closed_callees: usize,
     /// Exported `<= 8`-instruction pure leaf callees eligible for cross-module SSA inlining (`0` in `OpenWorld`).
@@ -199,11 +211,16 @@ fn collect_bundle_aot_candidates(
             if seen_stems.contains(mod_name) {
                 continue;
             }
-            if let Ok(atom) = erly_symbols::Atom::from_utf8(mod_name.as_bytes())
-                && let Ok(Some(resolved)) = code_path.resolve_module(&atom)
-            {
+            // A runtime that lacks the module is a clean skip; one that fails to read it is not.
+            let resolved = code_path
+                .resolve_module_name_cow(mod_name)
+                .map_err(|error| AotBuildError::BundleRead {
+                    path: mod_name.to_owned(),
+                    detail: error.to_string(),
+                })?;
+            if let Some((_, bytes)) = resolved {
                 seen_stems.insert(mod_name.to_owned());
-                raw_candidates.push((mod_name.to_owned(), resolved.bytes));
+                raw_candidates.push((mod_name.to_owned(), bytes.into_owned()));
             }
         }
     }
@@ -226,7 +243,15 @@ pub fn build_bundle_aot_frozen_atoms(
     let raw_candidates = collect_bundle_aot_candidates(bundle)?;
     let mut extra_atoms = BTreeSet::<String>::new();
     for (_, bytes) in &raw_candidates {
-        let _ = scan_beam_iff_atoms(bytes, &mut extra_atoms);
+        // Unwrap compiler-gzipped modules as the loader does. A module whose atoms
+        // cannot be read contributes none; the loader then rejects it at compilation.
+        let Ok(iff) = erly_beam::decompress_beam(bytes) else {
+            continue;
+        };
+        let mut module_atoms = Vec::new();
+        if scan_beam_iff_atoms(&iff, &mut module_atoms).is_ok() {
+            extra_atoms.extend(module_atoms);
+        }
     }
     let frozen = match base_frozen {
         Some(base) => base
@@ -241,8 +266,8 @@ pub fn build_bundle_aot_frozen_atoms(
 /// Compiles all AOT-eligible bundled application `.beam` modules (plus hot OTP/Elixir core runtime
 /// modules when `Otp` or `Elixir` profile is active) against `frozen_atoms`.
 ///
-/// Modules containing atoms outside `frozen_atoms` or exceeding `JIT_FUNC_INSN_LIMIT` are skipped
-/// gracefully and recorded in [`AotBundleReport`].
+/// Modules containing atoms outside `frozen_atoms` or not admitted by the JIT are skipped and
+/// counted in [`AotBundleReport`]; modules the loader rejects are listed by name and reason.
 ///
 /// # Errors
 ///
@@ -269,9 +294,10 @@ pub fn compile_bundle_aot_objects(
                 }
                 loaded_modules.push((label, code_mod));
             }
-            Err(_) => {
-                report.skipped_not_admitted += 1;
-            }
+            Err(error) => report.load_failures.push(AotLoadFailure {
+                module: label,
+                reason: format!("{error:?}"),
+            }),
         }
     }
 
@@ -355,7 +381,10 @@ pub fn emit_aot_build_rs_with_frozen_atoms(
         );
         for obj in objects {
             let rel = format!(".dreamvm/aot/{}.o", obj.stem);
-            let _ = writeln!(out, "    println!(\"cargo:rerun-if-changed={rel}\");");
+            let _ = writeln!(
+                out,
+                "    println!(\"cargo:rerun-if-changed={{}}\", {rel:?});"
+            );
             let _ = writeln!(
                 out,
                 "    println!(\"cargo:rustc-link-arg={{}}\", manifest_dir.join({rel:?}).display());"

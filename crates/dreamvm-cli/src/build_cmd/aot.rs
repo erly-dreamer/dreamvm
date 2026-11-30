@@ -95,6 +95,12 @@ pub(super) fn emit_aot_artifacts(
 
     let report = compile_bundle_aot_objects(&runtime_bundle, &frozen_atoms, Some(triple), mode)
         .map_err(|e| e.to_string())?;
+    for failure in &report.load_failures {
+        eprintln!(
+            "dreamvm build: warning: module {} is not compiled ahead of time because DREAM cannot load it: {}",
+            failure.module, failure.reason
+        );
+    }
 
     let emit_frozen_file = standalone_frozen && !report.objects.is_empty();
     let aot_dir = crate_dir.join(".dreamvm/aot");
