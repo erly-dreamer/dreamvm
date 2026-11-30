@@ -35,7 +35,7 @@ use dreamvm_core_word::{
 use crate::cold_resources::{ColdHandleId, ColdRef, cold_handle_key};
 use crate::ets_full::{DetachedRow, EtsColdVec, EtsWordVec, hash_term_exact, term_eq_exact_cross};
 use crate::flatmap::alloc_flatmap_pairs_raw;
-use crate::literal_pool::LiteralPool;
+use crate::literal_pool::{LiteralPool, LiteralSnapshot};
 use crate::literal_release::{shift_literal_block, shift_literal_ptr};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{
@@ -194,38 +194,52 @@ impl CorePersistentTermTable {
         }
     }
 
-    /// Runs `f` over `heap` with a literal space at least as new as `lit_version`.
-    /// With `adopt`, the heap's owner keeps that space afterwards, so a returned
-    /// literal pointer stays readable.
+    /// Runs `f` over `heap` with a literal space at least as new as `lit_version`, and
+    /// returns the covering snapshot it used when `heap`'s own was older. A caller that
+    /// hands out a stored literal asks the heap's owner to adopt that snapshot
+    /// ([`HeapMut::request_literals`]).
+    ///
+    /// `heap` must read this table's pool: versions order the snapshots of one pool
+    /// only, and a heap moved to another pool's snapshot misreads its own literals.
     fn with_covering<R>(
         &self,
         heap: &mut HeapMut<'_>,
         lit_version: u64,
-        adopt: bool,
         f: impl FnOnce(&mut HeapMut<'_>) -> R,
-    ) -> R {
+    ) -> (R, Option<LiteralSnapshot>) {
         if heap.lit.version() >= lit_version {
-            return f(heap);
+            return (f(heap), None);
         }
+        debug_assert!(
+            heap.lit.is_of(&self.literals) || heap.lit.len() == 1,
+            "a persistent_term table read through another pool's literals"
+        );
         let lits = self.literals.covering(lit_version);
-        if adopt {
-            heap.request_literals(&lits);
-        }
-        heap.with_literal_view(&lits, f)
+        (heap.with_literal_view(&lits, f), Some(lits))
     }
 
     /// Looks up `key` (`=:=`) and returns its stored value, the same object on
     /// every call. `atoms` carries the VM's atom and fun tables, so a closure
     /// key is found whenever `=:=` calls the stored key and the probe equal.
+    ///
+    /// A stored object may lie past `heap`'s literal snapshot. The heap's owner then
+    /// adopts a covering snapshot when this heap scope ends; until then `heap.lit` is
+    /// the older one and cannot read the returned object.
     pub fn get(&self, heap: &mut HeapMut<'_>, atoms: &AtomTable, key: RawWord) -> Option<RawWord> {
         let snap = self.snapshot();
         if snap.entries.is_empty() {
             return None;
         }
-        self.with_covering(heap, snap.lit_version, true, |heap| {
+        let (value, covering) = self.with_covering(heap, snap.lit_version, |heap| {
             let (_, pos) = snap.find(heap, key, atoms);
             pos.map(|idx| snap.entries[idx].value)
-        })
+        });
+        if let (Some(value), Some(lits)) = (value, &covering)
+            && value.is_direct_ptr()
+        {
+            heap.request_literals(lits);
+        }
+        value
     }
 
     /// Materializes `[{Key, Value}, ...]` for `persistent_term:get/0`: a fresh list and
@@ -235,7 +249,7 @@ impl CorePersistentTermTable {
         if snap.entries.is_empty() {
             return Ok(RawWord::nil());
         }
-        self.with_covering(heap, snap.lit_version, true, |heap| {
+        let (list, covering) = self.with_covering(heap, snap.lit_version, |heap| {
             let mut list = RawWord::nil();
             for entry in snap.entries.iter().rev() {
                 let key = copy_literal_to_heap(heap, entry.key, &entry.cold_refs)?;
@@ -243,7 +257,11 @@ impl CorePersistentTermTable {
                 list = heap.alloc_cons(pair, list);
             }
             Ok(list)
-        })
+        });
+        if let Some(lits) = &covering {
+            heap.request_literals(lits);
+        }
+        list
     }
 
     /// Publishes `(key, value)` (`persistent_term:put/2`). No-op if already
@@ -284,7 +302,7 @@ impl CorePersistentTermTable {
     ) -> Result<PersistentPutNewResult, HeapErr> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
-        self.with_covering(heap, prev.lit_version, false, |heap| {
+        self.with_covering(heap, prev.lit_version, |heap| {
             let (hash, existing) = prev.find(heap, key, atoms);
             if let Some(pos) = existing {
                 // `put_common`: an `EQ` value changes nothing and keeps its identity.
@@ -344,6 +362,7 @@ impl CorePersistentTermTable {
             }
             Ok(PersistentPutNewResult::Ok)
         })
+        .0
     }
 
     /// Removes `key` (`persistent_term:erase/1`), returning `true` when an
@@ -356,9 +375,8 @@ impl CorePersistentTermTable {
         if prev.entries.is_empty() {
             return false;
         }
-        let (_, found) = self.with_covering(heap, prev.lit_version, false, |heap| {
-            prev.find(heap, key, atoms)
-        });
+        let ((_, found), _) =
+            self.with_covering(heap, prev.lit_version, |heap| prev.find(heap, key, atoms));
         let Some(pos) = found else {
             return false;
         };
@@ -465,6 +483,7 @@ fn push_unique(carriers: &mut Vec<ColdRef>, cold: &ColdRef) {
 }
 
 /// Copies `literal` (a stored key) into `heap` without sharing, as `copy_struct` does.
+/// `cold_refs` are the binding's carriers; the copy takes those of the key's handles.
 fn copy_literal_to_heap(
     heap: &mut HeapMut<'_>,
     literal: RawWord,
@@ -474,15 +493,24 @@ fn copy_literal_to_heap(
         return Ok(literal);
     }
     let mut words: EtsWordVec = Vec::new_in(OriginAlloc::new());
+    let mut row_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
     let root = copy_terms_into(
         heap,
         &[literal],
         &mut words,
         SPACE_DETACHED,
-        &mut |_, _, _| {},
+        &mut |_, slot, generation| {
+            for carrier in cold_refs {
+                let id = carrier.id();
+                if id.slot_idx == slot
+                    && id.generation == generation
+                    && !row_cold.iter().any(|c| c.same_custody(carrier))
+                {
+                    row_cold.push(carrier.clone());
+                }
+            }
+        },
     )?[0];
-    let mut row_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
-    row_cold.extend(cold_refs.iter().cloned());
     let row = DetachedRow::from_parts(words, Vec::new_in(OriginAlloc::new()), row_cold, root);
     Ok(row.copy_to_heap(heap, root))
 }
@@ -683,11 +711,42 @@ mod tests {
         // Runtime sharing survives the copy: both elements are one object.
         let idx = first.ptr_index();
         assert_eq!(owner.lit[idx + 1], owner.lit[idx + 2]);
-        assert_eq!(owner.young_top, top, "a lookup allocates nothing");
+        assert_eq!(owner.young_top, top, "a lookup allocates no heap words");
     }
 
     #[test]
-    fn equal_puts_keep_identity_and_info_tracks_physical_memory() {
+    fn only_a_returned_stored_object_moves_the_reader_to_a_newer_snapshot() {
+        let (table, mut writer, atoms) = table_and_heap();
+        let mut reader = RegionOwner::with_literals(64, 0, table.literals().snapshot());
+        let ((), _) = writer
+            .with_heap_mut(|heap| {
+                let boxed = heap.alloc_tuple(&[RawWord::small(1)]);
+                table.put(heap, &atoms, RawWord::atom(1), boxed).unwrap();
+                let key = heap.alloc_tuple(&[RawWord::small(2)]);
+                table.put(heap, &atoms, key, RawWord::atom(9)).unwrap();
+            })
+            .unwrap();
+        let before = reader.lit.version();
+        let ((missing, immediate), _) = reader
+            .with_heap_mut(|heap| {
+                let key = heap.alloc_tuple(&[RawWord::small(2)]);
+                (
+                    table.get(heap, &atoms, RawWord::atom(5)),
+                    table.get(heap, &atoms, key),
+                )
+            })
+            .unwrap();
+        assert_eq!((missing, immediate), (None, Some(RawWord::atom(9))));
+        assert_eq!(reader.lit.version(), before, "nothing to read through it");
+        let (boxed, _) = reader
+            .with_heap_mut(|heap| table.get(heap, &atoms, RawWord::atom(1)).unwrap())
+            .unwrap();
+        assert!(reader.lit.version() > before);
+        assert!(reader.lit.len() > boxed.ptr_index());
+    }
+
+    #[test]
+    fn equal_puts_keep_identity_and_info_tracks_stored_words() {
         let (table, mut owner, atoms) = table_and_heap();
         let (c0, m0) = table.info();
         assert_eq!(c0, 0);
