@@ -54,7 +54,7 @@ fn compile_erl(dir: &Path, mod_name: &str, src: &str, extra: &[&str]) -> Vec<u8>
             .arg(dir)
             .arg(&erl_path)
             .env("ERL_CRASH_DUMP", "/dev/null"),
-        Duration::from_secs(20),
+        Duration::from_secs(10),
     )
     .status;
     assert!(status.success(), "erlc failed on {mod_name}");
@@ -74,7 +74,7 @@ fn compile_elixir(dir: &Path, stem: &str, mod_name: &str, src: &str) -> Vec<u8> 
             .arg(dir)
             .arg(&ex_path)
             .env("ERL_CRASH_DUMP", "/dev/null"),
-        Duration::from_secs(60),
+        Duration::from_secs(30),
     );
     assert!(
         out.status.success(),
@@ -107,7 +107,7 @@ fn compile_gleam(dir: &Path, pkg: &str, code: &str) -> (Vec<u8>, Vec<u8>, std::p
             .arg(&out_dir)
             .arg("--lib")
             .arg(&lib_dir),
-        Duration::from_secs(60),
+        Duration::from_secs(30),
     );
     assert!(
         out.status.success(),
@@ -141,7 +141,7 @@ fn eval_otp_oracle(code_paths: &[&Path], expr: &str) -> String {
     let out = output_bounded(
         cmd.args(["-eval", &full])
             .env("ERL_CRASH_DUMP", "/dev/null"),
-        Duration::from_secs(20),
+        Duration::from_secs(10),
     );
     assert!(
         out.status.success(),

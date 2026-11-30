@@ -252,7 +252,7 @@ fn run_cargo_tree(features: &str) -> String {
             "-e",
             "normal",
         ]),
-        Duration::from_secs(60),
+        Duration::from_secs(40),
     );
     assert!(
         out.status.success(),

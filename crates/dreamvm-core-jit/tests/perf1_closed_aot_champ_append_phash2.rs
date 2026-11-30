@@ -55,7 +55,7 @@ fn compile_erl_with_flags(dir: &Path, mod_name: &str, erl_src: &str, flags: &[&s
     let status = output_bounded(
         cmd.args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
             .env("ERL_CRASH_DUMP", "/dev/null"),
-        Duration::from_secs(20),
+        Duration::from_secs(10),
     )
     .status;
     assert!(status.success(), "erlc failed on {mod_name}.erl");
@@ -79,7 +79,7 @@ fn eval_otp_string(code_paths: &[&Path], expr: &str) -> String {
     let out = output_bounded(
         cmd.args(["-eval", &full_eval])
             .env("ERL_CRASH_DUMP", "/dev/null"),
-        Duration::from_secs(20),
+        Duration::from_secs(10),
     );
     assert!(
         out.status.success(),
