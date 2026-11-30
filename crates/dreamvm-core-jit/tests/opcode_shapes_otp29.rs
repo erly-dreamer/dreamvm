@@ -47,6 +47,9 @@ fn outcome_term(outcome: DualExecOutcome) -> Term {
         DualExecOutcome::Exception { class, reason } => {
             Term::Tuple(vec![atom("exception"), atom(&class), reason])
         }
+        DualExecOutcome::Exited(reason) => {
+            panic!("unexpected exit by signal with reason {reason:?}")
+        }
         DualExecOutcome::Fault(code) => {
             panic!("unexpected execution fault {code}")
         }

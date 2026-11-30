@@ -33,7 +33,7 @@ use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_jit::JitEngine;
-use dreamvm_core_word::{ATOM_ERROR, AtomTable};
+use dreamvm_core_word::AtomTable;
 use dreamvm_test::toolchain::{OtpOracleOutcome, OtpOraclePool};
 use erly_etf::{BigInt, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
@@ -253,18 +253,12 @@ fn project_cluster_outcome(
         let reason = normalize_etf_term(&detached_to_etf_with_code(rsn_det, atoms, lits, Some(cs)));
         DualExecOutcome::Exception { class, reason }
     } else {
-        let reason = normalize_etf_term(&detached_to_etf_with_code(
+        DualExecOutcome::Exited(normalize_etf_term(&detached_to_etf_with_code(
             &rec.exit_reason,
             atoms,
             lits,
             Some(cs),
-        ));
-        DualExecOutcome::Exception {
-            class: atoms
-                .resolve(ATOM_ERROR)
-                .unwrap_or_else(|| "error".to_owned()),
-            reason,
-        }
+        )))
     }
 }
 

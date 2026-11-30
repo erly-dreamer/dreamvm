@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
-//! Dual-Engine `MicroCoreHarness` (`#![forbid(unsafe_code)]` in consuming test crates,
-//! no legacy term-crate dependency) verifying `Interp == Cranelift JIT == OTP 29.0.5`
-//! and `jit.compiled_module(mod_id).is_some()` (`ADR 0008`).
+//! Dual-engine `MicroCoreHarness`: runs one call on the interpreter (`dreamvm-core-exec`) and
+//! on the Cranelift JIT, projects both outcomes to `erly_etf::Term`, and asserts they agree.
+//! Callers compare the agreed outcome with the pinned OTP, from a committed oracle or a live
+//! `erl` run.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -22,10 +23,10 @@ use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_jit::JitEngine;
 use dreamvm_core_word::{
-    ATOM_ERROR, AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN,
-    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HeaderWord, RawWord, SMALL_MAX,
-    SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HeaderWord, RawWord, SMALL_MAX, SMALL_MIN,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term};
 use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
@@ -33,7 +34,13 @@ use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DualExecOutcome {
     Value(Term),
-    Exception { class: String, reason: Term },
+    Exception {
+        class: String,
+        reason: Term,
+    },
+    /// A scheduled process ended by an exit signal (a link or `exit/2`), with neither a return
+    /// value nor an exception of its own. Carries the exit reason.
+    Exited(Term),
     Fault(u32),
 }
 
@@ -134,10 +141,13 @@ impl MicroCoreHarness {
             .register_module(module);
     }
 
-    /// Executes `mod_name:fun_name(args...)` on BOTH `dreamvm-core-exec` (Interpreter)
-    /// AND `dreamvm-core-jit` (Cranelift), asserting:
-    /// 1. `jit.compiled_module(mod_id).is_some()` (`ADR 0008` native execution proof), and
-    /// 2. `interp_outcome == jit_outcome`.
+    /// Executes `mod_name:fun_name(args...)` on the interpreter and on the Cranelift JIT and
+    /// asserts that the JIT compiled `mod_name` (unless the call is a native BIF, which has no
+    /// BEAM code to compile) and that both outcomes agree.
+    ///
+    /// `scheduled = true` spawns the call as a `SimCluster` process. `scheduled = false` calls
+    /// the entry directly when every argument is an immediate, and otherwise also schedules it,
+    /// since a structured argument needs a process heap.
     pub fn call_dual(
         &mut self,
         mod_name: &str,
@@ -145,48 +155,7 @@ impl MicroCoreHarness {
         args: &[Term],
         scheduled: bool,
     ) -> DualExecOutcome {
-        let trace = std::env::var_os("MICRO_ORACLE_TRACE").is_some();
-        let mod_atom = self.atoms.intern(mod_name);
-        let mod_id = self
-            .code_server
-            .active_id_of(mod_atom)
-            .unwrap_or_else(|| panic!("module {mod_name:?} not registered in CodeServer"));
-
-        if trace {
-            use std::io::Write as _;
-            let _ = writeln!(
-                std::io::stderr(),
-                "[trace] interp {mod_name}:{fun_name}/{} (sched={scheduled})",
-                args.len()
-            );
-            let _ = std::io::stderr().flush();
-        }
-        let interp_out = if scheduled {
-            self.run_scheduled_interp(mod_name, fun_name, args)
-        } else {
-            self.run_direct_interp(mod_id, mod_name, fun_name, args)
-        };
-
-        if trace {
-            use std::io::Write as _;
-            let _ = writeln!(
-                std::io::stderr(),
-                "[trace] jit    {mod_name}:{fun_name}/{} (sched={scheduled})",
-                args.len()
-            );
-            let _ = std::io::stderr().flush();
-        }
-        let jit_out = if scheduled {
-            self.run_scheduled_jit(mod_id, mod_name, fun_name, args)
-        } else {
-            self.run_direct_jit(mod_id, mod_name, fun_name, args)
-        };
-
-        assert!(
-            self.jit.compiled_module(mod_id).is_some(),
-            "ADR 0008 violation: {mod_name}:{fun_name}/{} did not compile/enter Cranelift JIT!",
-            args.len()
-        );
+        let (interp_out, jit_out) = self.call_dual_pair(mod_name, fun_name, args, scheduled);
         assert_eq!(
             interp_out,
             jit_out,
@@ -196,7 +165,8 @@ impl MicroCoreHarness {
         interp_out
     }
 
-    #[allow(dead_code)]
+    /// [`Self::call_dual`] without the agreement assertion: returns the interpreter and JIT
+    /// outcomes for the caller to compare.
     pub fn call_dual_pair(
         &mut self,
         mod_name: &str,
@@ -208,21 +178,44 @@ impl MicroCoreHarness {
         let mod_id = self
             .code_server
             .active_id_of(mod_atom)
-            .unwrap_or_else(|| panic!("module {mod_name} not loaded in MicroCoreHarness"));
+            .unwrap_or_else(|| panic!("module {mod_name:?} not registered in CodeServer"));
+        let direct = !scheduled && self.try_immediate_args(args).is_some();
+        let route = if direct { "direct" } else { "scheduled" };
+        let trace = |engine: &str| {
+            if std::env::var_os("MICRO_ORACLE_TRACE").is_some() {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[trace] {engine:<6} {mod_name}:{fun_name}/{} ({route})",
+                    args.len()
+                );
+                let _ = std::io::stderr().flush();
+            }
+        };
 
-        let interp_out = if scheduled {
+        trace("interp");
+        let interp_out = if direct {
+            self.run_direct_interp(mod_name, fun_name, args)
+        } else {
             self.run_scheduled_interp(mod_name, fun_name, args)
-        } else {
-            self.run_direct_interp(mod_id, mod_name, fun_name, args)
         };
-        let jit_out = if scheduled {
-            self.run_scheduled_jit(mod_id, mod_name, fun_name, args)
-        } else {
+        trace("jit");
+        let jit_out = if direct {
             self.run_direct_jit(mod_id, mod_name, fun_name, args)
+        } else {
+            self.run_scheduled_jit(mod_name, fun_name, args)
         };
+
+        let native_bif = dreamvm_core_exec::beam_ops::is_native_bif_mfa_with_cs(
+            Some(&self.atoms),
+            Some(&self.code_server),
+            mod_atom,
+            self.atoms.intern(fun_name),
+            args.len() as u8,
+        );
         assert!(
-            self.jit.compiled_module(mod_id).is_some(),
-            "ADR 0008 violation: {mod_name}:{fun_name}/{} did not compile/enter Cranelift JIT!",
+            native_bif || self.jit.compiled_module(mod_id).is_some(),
+            "the JIT did not compile {mod_name} for {mod_name}:{fun_name}/{}",
             args.len()
         );
         (interp_out, jit_out)
@@ -244,28 +237,21 @@ impl MicroCoreHarness {
         Some(out)
     }
 
-    fn run_direct_interp(
-        &self,
-        _mod_id: u32,
-        mod_name: &str,
-        fun_name: &str,
-        args: &[Term],
-    ) -> DualExecOutcome {
-        if let Some(imm_args) = self.try_immediate_args(args) {
-            let res = execute_beam_mfa(
-                &self.code_server,
-                &self.atoms,
-                mod_name,
-                fun_name,
-                &imm_args,
-                233,
-                0,
-            )
-            .unwrap_or_else(|| panic!("missing export {mod_name}:{fun_name}/{}", args.len()));
-            self.project_beam_exec_result(res)
-        } else {
-            self.run_scheduled_interp(mod_name, fun_name, args)
-        }
+    fn run_direct_interp(&self, mod_name: &str, fun_name: &str, args: &[Term]) -> DualExecOutcome {
+        let imm_args = self
+            .try_immediate_args(args)
+            .expect("direct route takes immediate arguments");
+        let res = execute_beam_mfa(
+            &self.code_server,
+            &self.atoms,
+            mod_name,
+            fun_name,
+            &imm_args,
+            233,
+            0,
+        )
+        .unwrap_or_else(|| panic!("missing export {mod_name}:{fun_name}/{}", args.len()));
+        self.project_beam_exec_result(res)
     }
 
     fn run_direct_jit(
@@ -279,24 +265,23 @@ impl MicroCoreHarness {
             .jit
             .get_or_compile(&self.code_server, mod_id)
             .unwrap_or_else(|e| panic!("Cranelift compile error on {mod_name}: {e}"));
-        if let Some(imm_args) = self.try_immediate_args(args) {
-            let res = self
-                .jit
-                .execute_beam_mfa(
-                    &self.code_server,
-                    &self.atoms,
-                    mod_name,
-                    fun_name,
-                    &imm_args,
-                    233,
-                    0,
-                )
-                .unwrap_or_else(|e| panic!("JIT exec error on {mod_name}:{fun_name}: {e}"))
-                .unwrap_or_else(|| panic!("missing export {mod_name}:{fun_name}/{}", args.len()));
-            self.project_beam_exec_result(res)
-        } else {
-            self.run_scheduled_jit(mod_id, mod_name, fun_name, args)
-        }
+        let imm_args = self
+            .try_immediate_args(args)
+            .expect("direct route takes immediate arguments");
+        let res = self
+            .jit
+            .execute_beam_mfa(
+                &self.code_server,
+                &self.atoms,
+                mod_name,
+                fun_name,
+                &imm_args,
+                233,
+                0,
+            )
+            .unwrap_or_else(|e| panic!("JIT exec error on {mod_name}:{fun_name}: {e}"))
+            .unwrap_or_else(|| panic!("missing export {mod_name}:{fun_name}/{}", args.len()));
+        self.project_beam_exec_result(res)
     }
 
     fn run_scheduled_interp(
@@ -328,7 +313,6 @@ impl MicroCoreHarness {
 
     fn run_scheduled_jit(
         &mut self,
-        mod_id: u32,
         mod_name: &str,
         fun_name: &str,
         args: &[Term],
@@ -354,20 +338,6 @@ impl MicroCoreHarness {
             "exceeded max_turns ({max_turns}) on {mod_name}:{fun_name}/{} (Cranelift JIT)",
             args.len()
         );
-        if self.jit.compiled_module(mod_id).is_none()
-            && dreamvm_core_exec::beam_ops::is_native_bif_mfa_with_cs(
-                Some(&self.atoms),
-                Some(&self.code_server),
-                self.atoms.intern(mod_name),
-                self.atoms.intern(fun_name),
-                args.len() as u8,
-            )
-        {
-            let _ = self
-                .jit
-                .get_or_compile(&self.code_server, mod_id)
-                .unwrap_or_else(|e| panic!("Cranelift compile error on {mod_name}: {e}"));
-        }
         self.project_cluster_record(&cluster, pid, mod_name, fun_name)
     }
 
@@ -440,19 +410,12 @@ impl MicroCoreHarness {
                 detached_to_etf_with_code(rsn_det, &self.atoms, lits, Some(&self.code_server));
             DualExecOutcome::Exception { class, reason }
         } else {
-            let reason = detached_to_etf_with_code(
+            DualExecOutcome::Exited(detached_to_etf_with_code(
                 &rec.exit_reason,
                 &self.atoms,
                 lits,
                 Some(&self.code_server),
-            );
-            DualExecOutcome::Exception {
-                class: self
-                    .atoms
-                    .resolve(ATOM_ERROR)
-                    .unwrap_or_else(|| "error".to_string()),
-                reason,
-            }
+            ))
         }
     }
 }
@@ -508,6 +471,19 @@ pub fn detached_to_etf_with_code(
     owner
         .with_turn_read(w, |read, _| raw_word_to_etf_with_code(read, atoms, cs, w))
         .expect("TurnRead over DetachedTerm copy")
+}
+
+/// The node every pid, port and reference in a projected term belongs to.
+const LOCAL_NODE: &str = "nonode@nohost";
+
+/// The local pid word for `pid`, the inverse of the pid projection in [`raw_word_to_etf`].
+fn local_pid_word(pid: &EtfPid) -> RawWord {
+    assert!(
+        pid.node().as_str() == LOCAL_NODE && pid.creation() == 0,
+        "fixture input pid {pid:?} is not a local pid"
+    );
+    RawWord::local_pid_from_numbers(pid.id(), pid.serial())
+        .unwrap_or_else(|| panic!("fixture input pid {pid:?} does not fit a pid word"))
 }
 
 fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &Term) -> RawWord {
@@ -581,10 +557,23 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &Term) -> 
             }
             acc
         }
-        Term::Pid(p) => RawWord::local_pid(0, (p.serial() & 0x3FFF) as u16, p.id()),
-        Term::Port(p) => RawWord::port(p.id() as u32, (p.creation() & 0x3FFF) as u16),
+        Term::Pid(p) => local_pid_word(p),
+        Term::Port(p) => {
+            assert!(
+                p.node().as_str() == LOCAL_NODE && p.creation() == 0,
+                "fixture input port {p:?} is not a local port"
+            );
+            RawWord::port_from_number(p.id())
+                .unwrap_or_else(|| panic!("fixture input port {p:?} does not fit a port word"))
+        }
         Term::Reference(r) => {
-            let id0 = r.ids().first().copied().unwrap_or(1) as u64;
+            let id0 = match r.ids() {
+                [lo] if r.node().as_str() == LOCAL_NODE => u64::from(*lo),
+                [lo, hi] if r.node().as_str() == LOCAL_NODE => {
+                    u64::from(*lo) | (u64::from(*hi) << 32)
+                }
+                _ => panic!("fixture input reference {r:?} is not a local one-word reference"),
+            };
             let top = heap.young_top;
             if let Some(end) = top.checked_add(2)
                 && let Some(dst) = heap.young.get_mut(top..end)
@@ -621,7 +610,7 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &Term) -> 
         Term::NewFun(nf) => {
             let m = atoms.intern(nf.module.as_str());
             let uniq_bin = alloc_binary_raw(heap, &nf.uniq);
-            let cpid = RawWord::local_pid(0, (nf.pid.serial() & 0x3FFF) as u16, nf.pid.id());
+            let cpid = local_pid_word(&nf.pid);
             let mut fvs = Vec::with_capacity(nf.free_vars.len());
             for fv in &nf.free_vars {
                 fvs.push(alloc_etf_in_heap(heap, atoms, fv));
@@ -755,20 +744,11 @@ pub fn raw_word_to_etf_with_code(
         let s = atoms.resolve(a_id).unwrap_or_default();
         return Term::Atom(s.parse::<Atom>().expect("valid atom"));
     }
-    if let Some((sched, r#gen, id)) = w.as_pid() {
-        return Term::Pid(EtfPid::new(
-            Atom::known("nonode@nohost"),
-            id,
-            ((sched as u32) << 14) | (r#gen as u32),
-            0,
-        ));
+    if let Some((number, serial)) = w.local_pid_numbers() {
+        return Term::Pid(EtfPid::new(Atom::known(LOCAL_NODE), number, serial, 0));
     }
-    if let Some((id, r#gen)) = w.as_port() {
-        return Term::Port(EtfPort::new(
-            Atom::known("nonode@nohost"),
-            id as u64,
-            r#gen as u32,
-        ));
+    if let Some(number) = w.as_port_number() {
+        return Term::Port(EtfPort::new(Atom::known(LOCAL_NODE), number, 0));
     }
     if w.tag() == TAG_CONS {
         let mut elems = Vec::new();
@@ -827,13 +807,14 @@ pub fn raw_word_to_etf_with_code(
                 let mut bytes = Vec::with_capacity(byte_len + 1);
                 let mut pos = 0usize;
                 while pos + 8 <= total_bits {
-                    let b = read_bits_be_u64(read, read.brand(w), pos, 8).unwrap_or(0) as u8;
+                    let b = read_bits_be_u64(read, read.brand(w), pos, 8)
+                        .expect("sub-bitstring byte read") as u8;
                     bytes.push(b);
                     pos += 8;
                 }
                 let rem = (total_bits - pos) as u8;
-                let last =
-                    read_bits_be_u64(read, read.brand(w), pos, rem as usize).unwrap_or(0) as u8;
+                let last = read_bits_be_u64(read, read.brand(w), pos, rem as usize)
+                    .expect("sub-bitstring tail read") as u8;
                 bytes.push(last << (8 - rem));
                 return Term::BitBinary(BitBinary::new(bytes, rem).expect("valid BitBinary"));
             }
@@ -854,7 +835,7 @@ pub fn raw_word_to_etf_with_code(
                 let ref_id = s[idx + 1].0;
                 return Term::Reference(
                     EtfRef::new(
-                        Atom::known("nonode@nohost"),
+                        Atom::known(LOCAL_NODE),
                         0,
                         &[ref_id as u32, (ref_id >> 32) as u32],
                     )
@@ -888,7 +869,7 @@ pub fn raw_word_to_etf_with_code(
                     let uniq: [u8; 16] = uniq_bv.as_slice().try_into().expect("16B uniq");
                     let cpid = match &raw_word_to_etf_with_code(read, atoms, cs, s[idx + 5]) {
                         Term::Pid(p) => p.clone(),
-                        _ => EtfPid::new(Atom::known("nonode@nohost"), 0, 0, 0),
+                        _ => EtfPid::new(Atom::known(LOCAL_NODE), 0, 0, 0),
                     };
                     let env_len = payload.saturating_sub(4);
                     let free_vars = (0..env_len)
@@ -932,12 +913,12 @@ pub fn raw_word_to_etf_with_code(
                             module: m_str.parse().unwrap(),
                             old_index: lam.old_index as i32,
                             old_uniq: lam.old_uniq as i32,
-                            pid: EtfPid::new(Atom::known("nonode@nohost"), 0, 0, 0),
+                            pid: EtfPid::new(Atom::known(LOCAL_NODE), 0, 0, 0),
                             free_vars,
                         });
                     }
                 }
-                return Term::Atom("fun".parse().unwrap());
+                panic!("local fun {w:?} cannot be projected without its module's code");
             }
             HDR_NATIVE_REC => {
                 let n_fields = hdr.payload();
