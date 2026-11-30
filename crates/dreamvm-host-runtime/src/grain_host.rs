@@ -8758,7 +8758,17 @@ impl GrainHost {
 
     /// Abruptly drop an in-memory resident grain **without** calling `on_passivate` or writing
     /// a snapshot (used to test ungraceful crash recovery and `EffectCompletion` journal replay).
-    pub fn evict_without_passivate_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) {
+    /// Returns once the activation has stopped; a key with no activation returns at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError::HandoffFailed`] if the activation does not confirm it stopped
+    /// within `timeout`.
+    pub fn evict_without_passivate_blocking(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        timeout: Duration,
+    ) -> Result<(), GrainError> {
         #[cfg(feature = "tokio")]
         {
             let maybe_handle = self
@@ -8768,8 +8778,7 @@ impl GrainHost {
                 .remove(key);
             if let Some(handle) = maybe_handle {
                 self.directory.invalidate(key);
-                self.evict_removed_blocking(RemovedResident::Async(handle), timeout);
-                return;
+                return self.evict_removed_blocking(RemovedResident::Async(handle), timeout);
             }
         }
 
@@ -8783,8 +8792,7 @@ impl GrainHost {
                 .remove(key);
             if let Some(actor) = maybe_beam {
                 self.directory.invalidate(key);
-                self.evict_removed_blocking(RemovedResident::Beam(actor), timeout);
-                return;
+                return self.evict_removed_blocking(RemovedResident::Beam(actor), timeout);
             }
         }
 
@@ -8794,30 +8802,39 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
         self.directory.invalidate(key);
-        if let Some((_, driver)) = maybe_sync {
-            self.evict_removed_blocking(RemovedResident::Sync(driver), timeout);
+        match maybe_sync {
+            Some((_, driver)) => {
+                self.evict_removed_blocking(RemovedResident::Sync(driver), timeout)
+            }
+            None => Ok(()),
         }
     }
 
-    /// Stop a resident already removed from its registry without passivating it.
-    fn evict_removed_blocking(self: &Arc<Self>, removed: RemovedResident, timeout: Duration) {
+    /// Stop a resident already removed from its registry without passivating it, and wait
+    /// until it confirms.
+    fn evict_removed_blocking(
+        self: &Arc<Self>,
+        removed: RemovedResident,
+        timeout: Duration,
+    ) -> Result<(), GrainError> {
         let (done, slot) = ReplyResponder::new_sync();
         let done = Some(done);
         match removed {
             #[cfg(feature = "tokio")]
             RemovedResident::Async(handle) => {
+                // A closed mailbox means the activation already stopped.
                 if handle
                     .tx
                     .send(GrainEnvelope::EvictWithoutPassivate { done })
                     .is_err()
                 {
-                    return;
+                    return Ok(());
                 }
                 if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
                     h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
                 }) {
-                    let _ = tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout));
-                    return;
+                    return tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout))
+                        .map(drop);
                 }
             }
             #[cfg(feature = "beam-core")]
@@ -8831,7 +8848,7 @@ impl GrainHost {
                 driver.handle_envelope(GrainEnvelope::EvictWithoutPassivate { done });
             }
         }
-        let _ = wait_sync_reply(&slot, timeout);
+        wait_sync_reply(&slot, timeout).map(drop)
     }
 
     /// Lock an activation registry once no purge holds `key` reserved.
@@ -8977,7 +8994,7 @@ impl GrainHost {
         let removed = self.reserve_and_remove_resident(key);
         let purged = self.purge_reserved(key);
         if let Some(removed) = removed {
-            self.evict_removed_blocking(removed, timeout);
+            let _ = self.evict_removed_blocking(removed, timeout);
         }
         purged
     }
@@ -9008,7 +9025,9 @@ impl GrainHost {
                     let _ = tokio::time::timeout(timeout, rx).await;
                 }
             }
-            Some(removed) => self.evict_removed_blocking(removed, timeout),
+            Some(removed) => {
+                let _ = self.evict_removed_blocking(removed, timeout);
+            }
             None => {}
         }
         purged
@@ -11637,7 +11656,8 @@ mod purge_tests {
         let grain = host.grain::<Counter>("dormant").expect("grain ref");
         let timeout = Duration::from_secs(5);
         assert_eq!(grain.call(5).await.expect("call"), 5);
-        host.evict_without_passivate_blocking(grain.key(), timeout);
+        host.evict_without_passivate_blocking(grain.key(), timeout)
+            .expect("evict");
 
         // A call issued during the purge activates only after it, from fresh state.
         let (tx, rx) = std::sync::mpsc::channel();
@@ -11929,7 +11949,8 @@ mod healed_branch_tests {
         let main = host.resolve_or_activate_sync(&key).expect("main copy");
         let main_epoch = host.sync_residents.lock().unwrap()[&key].0;
         assert!(main_epoch > GrainEpoch(1));
-        host.evict_without_passivate_blocking(&key, Duration::from_secs(1));
+        host.evict_without_passivate_blocking(&key, Duration::from_secs(1))
+            .expect("evict");
         host.quorum().set_voters(3, 1);
         let branch = host
             .resolve_or_activate_sync(&key)
@@ -12152,7 +12173,8 @@ mod merge_order_tests {
         host.quorum().set_voters(3, 2);
         let main = host.resolve_or_activate_async(&key).expect("main copy");
         assert!(main.branch.is_none());
-        host.evict_without_passivate_blocking(&key, Duration::from_secs(1));
+        host.evict_without_passivate_blocking(&key, Duration::from_secs(1))
+            .expect("evict");
         host.quorum().set_voters(3, 1);
         let new = host.resolve_or_activate_async(&key).expect("second branch");
         assert!(new.branch.is_some() && !new.tx.same_channel(&old.tx));

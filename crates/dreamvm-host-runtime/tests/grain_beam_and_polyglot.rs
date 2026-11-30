@@ -700,10 +700,11 @@ activate(_Id, fresh) ->
 activate(_Id, {snapshot, S}) ->
     {ok, S}.
 
-handle_call({arm_fun, Factor}, _From, S) ->
-    {reply, armed, S#{mul := Factor, token := make_ref()}};
+handle_call({arm_fun, Factor}, _From, #{creator := C} = S) ->
+    Tok = make_ref(),
+    {reply, {armed, Tok, C}, S#{mul := Factor, token := Tok}};
 handle_call({apply_fun, Input}, _From, #{mul := M, token := Tok, creator := C}) ->
-    {reply, {Input * M, is_pid(C) andalso is_reference(Tok)}}.
+    {reply, {Input * M, Tok, C}}.
 "#;
 
     let driver_erl = r#"
@@ -745,7 +746,9 @@ phase1_live() ->
 
     %% Populate fast-lane pure-data grain and ETF-fallback fun-carrying grain!
     ok = dreamvm_grain:call({snap_fast_grain, <<"f-1">>}, {put_tag, 4242}),
-    armed = dreamvm_grain:call({snap_etf_fun_grain, <<"fun-1">>}, {arm_fun, 6}),
+    {armed, Tok, Creator} = dreamvm_grain:call({snap_etf_fun_grain, <<"fun-1">>}, {arm_fun, 6}),
+    true = is_reference(Tok) andalso is_pid(Creator),
+    persistent_term:put(snap_fun_identities, {Tok, Creator}),
     ok.
 
 phase2_after_crash_and_passivate() ->
@@ -767,7 +770,9 @@ phase2_after_crash_and_passivate() ->
 
     %% Wake passivated `snap_fast_grain` (FastLane) and `snap_etf_fun_grain` (PortableEtf)!
     {4242, <<"fast-lane-raw-words">>} = dreamvm_grain:call({snap_fast_grain, <<"f-1">>}, read_val),
-    {54, true} = dreamvm_grain:call({snap_etf_fun_grain, <<"fun-1">>}, {apply_fun, 9}),
+    %% The restored state holds the very reference and pid it stored.
+    {Tok, Creator} = persistent_term:get(snap_fun_identities),
+    {54, Tok, Creator} = dreamvm_grain:call({snap_etf_fun_grain, <<"fun-1">>}, {apply_fun, 9}),
     ok.
 
 phase3_corrupt_check() ->
@@ -795,7 +800,8 @@ phase3_corrupt_check() ->
 
     // Simulate hard crash on `journal_wallet_grain` (no passivation snapshot written!).
     let wallet_key = GrainKey::from_static("journal_wallet_grain", "w-1");
-    host.evict_without_passivate_blocking(&wallet_key, Duration::from_secs(2));
+    host.evict_without_passivate_blocking(&wallet_key, Duration::from_secs(2))
+        .expect("evict");
 
     // Gracefully passivate `snap_fast_grain` and `snap_etf_fun_grain` so both write `DREAM_GRAIN_SNAP_V1`!
     let fast_key = GrainKey::from_static("snap_fast_grain", "f-1");
@@ -1091,25 +1097,30 @@ verify_storm_after_sweep() ->
         host.evict_without_passivate_blocking(
             &GrainKey::from_static("mig_acct", id),
             Duration::from_secs(2),
-        );
+        )
+        .expect("evict");
     }
     assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "upgrade_and_rewrite_v2");
     // Verify `a2` and `a4_journal_only` records in storage now carry `schema == 2` across snapshot and journal!
+    // The load fences each key, so the activations the strict driver started stop first.
     for id in ["a2", "a4_journal_only"] {
-        let loaded = host
-            .default_store()
-            .fence_bump_and_load(&GrainKey::from_static("mig_acct", id), 1)
-            .unwrap();
+        let key = GrainKey::from_static("mig_acct", id);
+        host.evict_without_passivate_blocking(&key, Duration::from_secs(2))
+            .expect("evict");
+        let loaded = host.default_store().fence_bump_and_load(&key, 1).unwrap();
         assert_eq!(loaded.snapshot.unwrap().schema, 2);
+        let turn_schemas: Vec<u32> = loaded
+            .journal
+            .iter()
+            .filter_map(|rec| match rec {
+                dreamvm_core_actor::grain::JournalRecord::TurnStart { schema, .. } => Some(*schema),
+                _ => None,
+            })
+            .collect();
         assert!(
-            !loaded.journal.is_empty(),
-            "expected rewritten journal entries for {id}"
+            !turn_schemas.is_empty() && turn_schemas.iter().all(|&schema| schema == 2),
+            "expected rewritten schema-2 journal turns for {id}, got {turn_schemas:?}"
         );
-        for rec in &loaded.journal {
-            if let dreamvm_core_actor::grain::JournalRecord::TurnStart { schema, .. } = rec {
-                assert_eq!(*schema, 2, "stale journal schema for {id}");
-            }
-        }
     }
 
     // 2. Durable `ReminderId` (`one_shot` & `repeating`) firing across passivation + `cancel_reminder/1`:
@@ -1546,10 +1557,13 @@ end
 
         // Crash Rust grain on `n1` (`evict_without_passivate_blocking`) and wake from WAL:
         // `Elixir.PolyElixirTaxGrain` on `n2` MUST NOT be re-invoked during replay!
-        vm1.node().grain_host().evict_without_passivate_blocking(
-            &GrainKey::from_static("poly_rust_order", &rust_k_n1),
-            Duration::from_secs(2),
-        );
+        vm1.node()
+            .grain_host()
+            .evict_without_passivate_blocking(
+                &GrainKey::from_static("poly_rust_order", &rust_k_n1),
+                Duration::from_secs(2),
+            )
+            .expect("evict");
         let recovered_total = rust_ref
             .call(PolyOrderCall::ReadTotal)
             .await
@@ -1622,7 +1636,7 @@ end
         );
 
         // Retrying `dedup_req_id` on migrated `vm2` hits preserved `dedup_entries` (`writes` stays `1`)!
-        let (_, t_dedup, _, w_dedup, _): (Atom, i64, i64, i64, Atom) = vm3
+        let dedup_reply: (Atom, i64, i64, i64, Atom) = vm3
             .node()
             .grain_host()
             .call_dynamic_grain_with_id::<String, _, _>(
@@ -1633,7 +1647,7 @@ end
             )
             .await
             .expect("dedup hit after BEAM grain teleport");
-        assert_eq!((t_dedup, w_dedup), (35, 1));
+        assert_eq!(dedup_reply, (ok_tag, t1, sz1, w1, host1));
 
         // The migration stored the durable grain's snapshot with its portable lane, so
         // recovery under other code still finds a state to upcast.
@@ -1803,7 +1817,8 @@ end
 
         vm1.node()
             .grain_host()
-            .evict_without_passivate_blocking(&avail_key, Duration::from_secs(2));
+            .evict_without_passivate_blocking(&avail_key, Duration::from_secs(2))
+            .expect("evict");
         let merged_map: std::collections::BTreeMap<Atom, OwnedTerm> = vm1
             .node()
             .grain_host()
@@ -1866,20 +1881,23 @@ end
             let _ = m.node().grain_host().refresh_connected_ring_members().await;
         }
 
+        // The ring routes to the restarted incarnation, not just to its node name.
+        let reborn_creation = vm3_reborn.creation();
         let reborn_key = (0..600)
             .map(|i| format!("reborn-{i}"))
             .find(|cand| {
-                vm1.node()
+                let ring = vm1
+                    .node()
                     .grain_host()
                     .cluster_coordinator()
                     .unwrap()
-                    .current_ring()
+                    .current_ring();
+                let owner = ring
                     .owner_for(&GrainKey::from_static("poly_beam_tele_grain", cand))
-                    .unwrap()
-                    .node
-                    == n3
+                    .unwrap();
+                owner.node == n3 && owner.creation == reborn_creation
             })
-            .unwrap();
+            .expect("a key owned by the restarted vm3 incarnation");
         let (_, rt, _, _, rhost): (Atom, i64, i64, i64, Atom) = vm1
             .node()
             .grain_host()
@@ -1995,7 +2013,8 @@ fn beam_rewrite_replaces_snapshot_and_journal_together() {
     };
 
     assert_eval_ok(&mut vm, "rw_acct", "seed");
-    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2))
+        .expect("evict");
     assert_eval_ok(&mut vm, "rw_acct", "upgrade");
 
     // A failed rewrite write reports the error and leaves the schema 1 records in place.
@@ -2455,7 +2474,8 @@ fn beam_nested_effect_replays_as_one_effect() {
     host.evict_without_passivate_blocking(
         &GrainKey::from_static("replay_probe", "x"),
         Duration::from_secs(2),
-    );
+    )
+    .expect("evict");
     assert_eq!(
         vm.run_scheduled_etf("replay_probe", "nested_state", &[])
             .expect("replay"),
@@ -2511,7 +2531,8 @@ fn beam_interrupted_turn_commits_when_it_resumes() {
     );
     assert_eq!(replay_probe_runs(&mut vm, "second"), 2);
 
-    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2))
+        .expect("evict");
     assert_seven_eight(
         vm.run_scheduled_etf("replay_probe", "work", &[])
             .expect("work"),
@@ -2592,7 +2613,8 @@ fn beam_replay_returns_recorded_error_outcomes() {
         .run_scheduled_etf("outcomes_probe", "get", &[])
         .expect("get");
 
-    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2))
+        .expect("evict");
     let replayed = vm
         .run_scheduled_etf("outcomes_probe", "get", &[])
         .expect("get");
@@ -2683,7 +2705,8 @@ fn failed_journal_turn_aborts(reentrancy: &'static str) {
     assert_eval_ok(&mut vm, "abort_probe", "live");
     assert_eq!(eval_int(&mut vm, "abort_probe", "runs"), 1);
 
-    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2))
+        .expect("evict");
     let aborts = store
         .fence_bump_and_load(&key, 1)
         .expect("load")
@@ -2699,7 +2722,8 @@ fn failed_journal_turn_aborts(reentrancy: &'static str) {
         "the retried request ran again"
     );
 
-    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2))
+        .expect("evict");
     assert_eq!(eval_int(&mut vm, "abort_probe", "value"), 7);
 }
 
@@ -2918,7 +2942,8 @@ fn beam_journal_main_replays_before_it_merges_a_branch() {
     // The main copy's update lives only in its journal.
     host.quorum().set_voters(3, 2);
     assert_eq!(heal_call(&mut vm, grain_type, "add", 100), Ok(100));
-    host.evict_without_passivate_blocking(&key, timeout);
+    host.evict_without_passivate_blocking(&key, timeout)
+        .expect("evict");
 
     host.quorum().set_voters(3, 1);
     assert_eq!(
@@ -2926,7 +2951,8 @@ fn beam_journal_main_replays_before_it_merges_a_branch() {
         Ok(40),
         "branch turn"
     );
-    host.evict_without_passivate_blocking(&key, timeout);
+    host.evict_without_passivate_blocking(&key, timeout)
+        .expect("evict");
 
     host.quorum().set_voters(3, 2);
     for recovery in ["merge", "first recovery", "second recovery"] {
@@ -2935,7 +2961,8 @@ fn beam_journal_main_replays_before_it_merges_a_branch() {
             Ok(140),
             "{recovery}"
         );
-        host.evict_without_passivate_blocking(&key, timeout);
+        host.evict_without_passivate_blocking(&key, timeout)
+            .expect("evict");
     }
 }
 
@@ -3017,7 +3044,8 @@ fn beam_replay_and_rewrite_upcast_the_same_reminder_payload() {
     assert_eval_ok(&mut vm, "rem_up_v2", "ticked");
     for id in ["replayed", "rewritten"] {
         let key = GrainKey::from_static("rem_up", id);
-        host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+        host.evict_without_passivate_blocking(&key, Duration::from_secs(2))
+            .expect("evict");
     }
     assert_eval_ok(&mut vm, "rem_up_v2", "upgrade");
 }
@@ -3240,7 +3268,8 @@ fn beam_oversized_error_reply_is_replaced_by_one_that_fits() {
     host.evict_without_passivate_blocking(
         &GrainKey::from_static("huge_probe", "h"),
         Duration::from_secs(2),
-    );
+    )
+    .expect("evict");
     assert_eq!(eval_int(&mut vm, "huge_probe", "get"), 0, "reactivates");
     assert_eq!(
         vm.run_scheduled_etf("huge_probe", "huge", &[])
@@ -3289,7 +3318,8 @@ fn beam_oversized_reply_fails_its_call() {
     host.evict_without_passivate_blocking(
         &GrainKey::from_static("huge_probe", "h"),
         Duration::from_secs(2),
-    );
+    )
+    .expect("evict");
     assert_eq!(eval_int(&mut vm, "huge_probe", "get"), 0, "reactivates");
     assert_eq!(
         vm.run_scheduled_etf("huge_probe", "huge_ok", &[])
@@ -3698,7 +3728,8 @@ fn beam_stored_reminders_start_or_fail_cleanly() {
         "the unreadable reminder's turn was journaled: {journal:?}"
     );
 
-    host.evict_without_passivate_blocking(&wide, Duration::from_secs(2));
+    host.evict_without_passivate_blocking(&wide, Duration::from_secs(2))
+        .expect("evict");
     assert_eq!(due(&mut vm, "wide"), wide_due, "replayed");
 }
 

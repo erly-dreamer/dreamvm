@@ -70,6 +70,7 @@ async fn rust_processes_link_monitor_and_exit_across_nodes() {
     let monitored = victim(&node_b).await;
     let demonitored = victim(&node_b).await;
     let unlinked = victim(&node_b).await;
+    #[cfg(feature = "fiber")]
     let fiber_monitored = victim(&node_b).await;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<(&'static str, String)>();
@@ -143,18 +144,21 @@ async fn rust_processes_link_monitor_and_exit_across_nodes() {
         .expect("unlinker starts");
 
     // A fiber monitors a remote process the same way.
-    let report = tx.clone();
-    let target = fiber_monitored.clone();
-    node_a
-        .spawn_process(ProcessSpec::fiber(move |fiber| {
-            let _monitor = fiber.monitor(&target).expect("monitor");
-            fiber.exit(&target, Atom::known("kill")).expect("exit");
-            let seen = describe(fiber.recv_timeout::<OwnedTerm>(TIMEOUT).ok());
-            let _ = report.send(("fiber monitor", seen));
-            Ok(())
-        }))
-        .await
-        .expect("fiber starts");
+    #[cfg(feature = "fiber")]
+    {
+        let report = tx.clone();
+        let target = fiber_monitored.clone();
+        node_a
+            .spawn_process(ProcessSpec::fiber(move |fiber| {
+                let _monitor = fiber.monitor(&target).expect("monitor");
+                fiber.exit(&target, Atom::known("kill")).expect("exit");
+                let seen = describe(fiber.recv_timeout::<OwnedTerm>(TIMEOUT).ok());
+                let _ = report.send(("fiber monitor", seen));
+                Ok(())
+            }))
+            .await
+            .expect("fiber starts");
+    }
 
     // The other way: a Rust process on a that links to a trapping watcher on b
     // and then exits sends its exit reason over the link.
@@ -214,32 +218,34 @@ async fn rust_processes_link_monitor_and_exit_across_nodes() {
         .expect("unreachable monitor starts");
     drop(tx);
 
+    // Every reporter drops its sender when it finishes, which closes the channel.
     let mut seen = Vec::new();
-    for _ in 0..8 {
+    loop {
         match tokio::time::timeout(TIMEOUT, rx.recv()).await {
             Ok(Some(row)) => seen.push(row),
-            _ => panic!("every process reports; so far {seen:?}"),
+            Ok(None) => break,
+            Err(_) => panic!("every process finishes; so far {seen:?}"),
         }
     }
     seen.sort();
     let b_node = b.as_str();
     let a_node = a.as_str();
-    assert_eq!(
-        seen,
-        [
-            ("demonitor", "closed".to_owned()),
-            ("exit over link", format!("exit {a_node} bye")),
-            ("fiber monitor", "down killed".to_owned()),
-            ("link", format!("exit {b_node} boom")),
-            ("monitor", "down killed".to_owned()),
-            ("unlink", "closed".to_owned()),
-            (
-                "unreachable link",
-                "exit nowhere@127.0.0.1 noconnection".to_owned()
-            ),
-            ("unreachable monitor", "down noconnection".to_owned()),
-        ]
-    );
+    let mut expected = vec![
+        ("demonitor", "closed".to_owned()),
+        ("exit over link", format!("exit {a_node} bye")),
+        ("link", format!("exit {b_node} boom")),
+        ("monitor", "down killed".to_owned()),
+        ("unlink", "closed".to_owned()),
+        (
+            "unreachable link",
+            "exit nowhere@127.0.0.1 noconnection".to_owned(),
+        ),
+        ("unreachable monitor", "down noconnection".to_owned()),
+    ];
+    #[cfg(feature = "fiber")]
+    expected.push(("fiber monitor", "down killed".to_owned()));
+    expected.sort();
+    assert_eq!(seen, expected);
 
     for (_name, outcome) in cluster.stop().await {
         outcome.expect("member stops");

@@ -76,7 +76,8 @@ fn reminder_replay_preserves_the_live_callback_fields() {
         live,
         "original:Repeating { next_due_epoch_ms: 1, interval_ms: 5 }:1:[42]|"
     );
-    host.evict_without_passivate_blocking(grain.key(), timeout);
+    host.evict_without_passivate_blocking(grain.key(), timeout)
+        .expect("evict");
     assert_eq!(
         grain.call_blocking(true, timeout).expect("recovered state"),
         live
@@ -102,7 +103,8 @@ fn recovered_reminder_turn_does_not_answer_a_call_with_its_id() {
         .reminder_id;
     let timeout = Duration::from_secs(1);
     let live = grain.call_blocking(true, timeout).expect("live state");
-    host.evict_without_passivate_blocking(grain.key(), timeout);
+    host.evict_without_passivate_blocking(grain.key(), timeout)
+        .expect("evict");
     assert_eq!(
         grain.call_blocking_with_id(RequestId(reminder_id.as_u128()), true, timeout),
         Ok(live)
@@ -121,7 +123,8 @@ fn reminder_tick_retries_activation_and_ack_without_repeating_callback() {
         .expect("grain reference");
     grain.cast(false).expect("schedule");
     let timeout = Duration::from_secs(1);
-    host.evict_without_passivate_blocking(grain.key(), timeout);
+    host.evict_without_passivate_blocking(grain.key(), timeout)
+        .expect("evict");
     store.faults().inject(
         Some(FaultOp::FenceBumpAndLoad),
         Some(grain.key().clone()),
@@ -167,7 +170,8 @@ fn reminder_dispatch_replaces_cached_peer_residence() {
         .expect("grain reference");
     let timeout = Duration::from_secs(1);
     grain.cast(false).expect("schedule");
-    host.evict_without_passivate_blocking(grain.key(), timeout);
+    host.evict_without_passivate_blocking(grain.key(), timeout)
+        .expect("evict");
     host.directory().insert_or_adopt(
         grain.key().clone(),
         GrainResidence {
@@ -2606,7 +2610,8 @@ mod failed_journal_turns {
         grain.cast(5).expect("cast");
         grain.cast(-1).expect("failing cast");
         assert_eq!(grain.call_blocking((), timeout), Ok(5));
-        host.evict_without_passivate_blocking(grain.key(), timeout);
+        host.evict_without_passivate_blocking(grain.key(), timeout)
+            .expect("evict");
         assert_eq!(effect_records(&store, grain.key()), 0);
         assert_eq!(grain.call_blocking((), timeout), Ok(0), "reactivates");
     }
@@ -2624,7 +2629,8 @@ mod failed_journal_turns {
         grain.cast(5).expect("cast");
         grain.cast(-1).expect("failing cast");
         assert_eq!(grain.call(()).await, Ok(5));
-        host.evict_without_passivate_blocking(grain.key(), timeout);
+        host.evict_without_passivate_blocking(grain.key(), timeout)
+            .expect("evict");
         assert_eq!(effect_records(&store, grain.key()), 0);
         assert_eq!(grain.call(()).await, Ok(0), "reactivates");
     }
@@ -2662,14 +2668,16 @@ mod failed_journal_turns {
         assert_eq!(grain.call_blocking(-1, timeout), Err(refused()));
         assert_eq!(grain.call_blocking(-2, timeout), Err(refused()));
 
-        host.evict_without_passivate_blocking(grain.key(), timeout);
+        host.evict_without_passivate_blocking(grain.key(), timeout)
+            .expect("evict");
         assert_eq!(aborts(&store, grain.key()), 2);
         assert_eq!(
             grain.call_blocking(1, timeout),
             Ok(6),
             "replay skips the failed turns"
         );
-        host.evict_without_passivate_blocking(grain.key(), timeout);
+        host.evict_without_passivate_blocking(grain.key(), timeout)
+            .expect("evict");
         assert_eq!(grain.call_blocking(0, timeout), Ok(6));
     }
 
@@ -2687,10 +2695,12 @@ mod failed_journal_turns {
         assert_eq!(grain.call(-1).await, Err(refused()));
         assert_eq!(grain.call(-1).await, Err(refused()));
 
-        host.evict_without_passivate_blocking(grain.key(), timeout);
+        host.evict_without_passivate_blocking(grain.key(), timeout)
+            .expect("evict");
         assert_eq!(aborts(&store, grain.key()), 2);
         assert_eq!(grain.call(1).await, Ok(6), "replay skips the failed turns");
-        host.evict_without_passivate_blocking(grain.key(), timeout);
+        host.evict_without_passivate_blocking(grain.key(), timeout)
+            .expect("evict");
         assert_eq!(grain.call(0).await, Ok(6));
     }
 }
@@ -3104,7 +3114,8 @@ mod async_outbound_outcomes {
         host.evict_without_passivate_blocking(
             &GrainKey::from_static("async_outbound_caller", "c"),
             Duration::from_secs(2),
-        );
+        )
+        .expect("evict");
         // A fresh activation replays the committed turn before it serves this call.
         let replayed = caller.call(3).await.expect("replayed turn");
         assert_eq!(replayed, seen);
@@ -3125,10 +3136,12 @@ mod async_outbound_outcomes {
 
         let evict_host = Arc::clone(&host);
         tokio::task::spawn_blocking(move || {
-            evict_host.evict_without_passivate_blocking(
-                &GrainKey::from_static("async_outbound_caller", "unsent"),
-                Duration::from_secs(2),
-            );
+            evict_host
+                .evict_without_passivate_blocking(
+                    &GrainKey::from_static("async_outbound_caller", "unsent"),
+                    Duration::from_secs(2),
+                )
+                .expect("evict");
         })
         .await
         .expect("evict");
@@ -3226,7 +3239,8 @@ fn sync_oversized_reply_fails_its_call() {
         grain.call_blocking(true, timeout),
         Err(GrainError::Storage(StorageError::RecordTooLarge { .. }))
     ));
-    host.evict_without_passivate_blocking(grain.key(), Duration::from_secs(2));
+    host.evict_without_passivate_blocking(grain.key(), Duration::from_secs(2))
+        .expect("evict");
     assert_eq!(grain.call_blocking(false, timeout), Ok("ok".to_owned()));
 }
 
@@ -3328,7 +3342,9 @@ mod async_oversized_reply {
         let evict_host = Arc::clone(&host);
         let key = grain.key().clone();
         tokio::task::spawn_blocking(move || {
-            evict_host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+            evict_host
+                .evict_without_passivate_blocking(&key, Duration::from_secs(2))
+                .expect("evict");
         })
         .await
         .expect("evict");
