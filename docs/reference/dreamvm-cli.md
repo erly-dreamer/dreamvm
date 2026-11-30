@@ -166,6 +166,12 @@ survival, `config/*.exs` live diffing, and `dreamvm:code_info/0,1`.
    the code path (shorthand form), calls one exported function, and prints its
    return value using Erlang term syntax.
 
+   Arity is 0 to 255. Each `TERM` is an integer of any size, an atom (quoted
+   atoms accept the escapes `\'` and `\\`), or a list or tuple of terms;
+   empty elements such as `[1,]` are rejected. A first argument with
+   directories (`ebin/foo.beam`) must be an existing file; a bare `foo` or
+   `foo.beam` is looked up on the code path.
+
 **Entry rules.** `[project] entry` is either a call, `"module:function/0"` or
 `"module:function/1"` (an arity-1 function receives the arguments after `--`
 as a list of strings), or a Mix task such as `"mix phx.server"`.

@@ -1556,9 +1556,10 @@ pub(crate) fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
         return Err(format!("MFA {mfa:?}: function name must not be empty"));
     }
 
-    let arity = arity_str.parse::<u32>().map_err(|_| {
-        format!("MFA {mfa:?}: arity {arity_str:?} is not a valid non-negative integer")
-    })?;
+    let arity = arity_str
+        .parse::<u8>()
+        .map(u32::from)
+        .map_err(|_| format!("MFA {mfa:?}: arity {arity_str:?} is not an integer from 0 to 255"))?;
 
     Ok((module.to_string(), function.to_string(), arity))
 }
@@ -1598,29 +1599,8 @@ fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
             }
             Work::Parse(source) => {
                 let source = source.trim();
-                let value = if let Ok(number) = source.parse::<i64>() {
-                    if let Ok(byte) = u8::try_from(number) {
-                        Term::SmallInteger(byte)
-                    } else if let Ok(integer) = i32::try_from(number) {
-                        Term::Integer(integer)
-                    } else {
-                        let mut digits = Vec::new();
-                        digits
-                            .try_reserve_exact(8)
-                            .map_err(|_| "argument storage unavailable")?;
-                        digits.extend_from_slice(&number.unsigned_abs().to_le_bytes());
-                        while digits.last() == Some(&0) {
-                            digits.pop();
-                        }
-                        Term::BigInt(erly_etf::BigInt {
-                            sign: if number < 0 {
-                                erly_etf::Sign::Negative
-                            } else {
-                                erly_etf::Sign::Positive
-                            },
-                            digits,
-                        })
-                    }
+                let value = if let Some(integer) = parse_integer_arg(source)? {
+                    integer
                 } else if (source.starts_with('[') && source.ends_with(']'))
                     || (source.starts_with('{') && source.ends_with('}'))
                 {
@@ -1636,11 +1616,13 @@ fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
                     }
                     continue;
                 } else {
+                    let unquoted;
                     let name = if source.starts_with('\'')
                         && source.ends_with('\'')
                         && source.len() >= 2
                     {
-                        &source[1..source.len() - 1]
+                        unquoted = unquote_atom(&source[1..source.len() - 1])?;
+                        unquoted.as_str()
                     } else if source
                         .chars()
                         .next()
@@ -1668,6 +1650,87 @@ fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
     values
         .pop()
         .ok_or_else(|| "CLI argument parser produced no value".to_owned())
+}
+
+/// Parse an optionally signed decimal integer of any size, or `None` when
+/// `source` is not one.
+#[cfg(feature = "beam-std")]
+fn parse_integer_arg(source: &str) -> Result<Option<erly_etf::Term>, String> {
+    use erly_etf::{BigInt, Sign, Term};
+    let (negative, digits) = match source.as_bytes().first() {
+        Some(b'-') => (true, &source[1..]),
+        Some(b'+') => (false, &source[1..]),
+        _ => (false, source),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    if let Ok(number) = source.parse::<i64>() {
+        return Ok(Some(if let Ok(byte) = u8::try_from(number) {
+            Term::SmallInteger(byte)
+        } else if let Ok(integer) = i32::try_from(number) {
+            Term::Integer(integer)
+        } else {
+            big_term(number < 0, &number.unsigned_abs().to_le_bytes())
+        }));
+    }
+    // Wider than i64: accumulate the little-endian magnitude one digit at a time.
+    let mut magnitude: Vec<u8> = Vec::new();
+    magnitude
+        .try_reserve(digits.len() / 2 + 1)
+        .map_err(|_| "cannot allocate CLI argument parser storage".to_owned())?;
+    for digit in digits.bytes().map(|b| u16::from(b - b'0')) {
+        let mut carry = digit;
+        for byte in &mut magnitude {
+            let value = u16::from(*byte) * 10 + carry;
+            *byte = value as u8;
+            carry = value >> 8;
+        }
+        if carry != 0 {
+            magnitude.push(carry as u8);
+        }
+    }
+    return Ok(Some(big_term(negative, &magnitude)));
+
+    fn big_term(negative: bool, little_endian: &[u8]) -> Term {
+        let mut digits = little_endian.to_vec();
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Term::BigInt(BigInt {
+            sign: if negative {
+                Sign::Negative
+            } else {
+                Sign::Positive
+            },
+            digits,
+        })
+    }
+}
+
+/// Decode the escapes of a single-quoted atom body: `\'` and `\\`.
+#[cfg(feature = "beam-std")]
+fn unquote_atom(inner: &str) -> Result<String, String> {
+    let mut name = String::new();
+    name.try_reserve(inner.len())
+        .map_err(|_| "cannot allocate CLI argument parser storage".to_owned())?;
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            name.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some(escaped @ ('\'' | '\\')) => name.push(escaped),
+            Some(other) => {
+                return Err(format!(
+                    "unsupported escape `\\{other}` in quoted atom '{inner}'; only \\' and \\\\ are accepted"
+                ));
+            }
+            None => return Err(format!("quoted atom '{inner}' ends with a lone backslash")),
+        }
+    }
+    Ok(name)
 }
 
 #[cfg(feature = "beam-std")]
@@ -1700,12 +1763,17 @@ fn split_elements(source: &str) -> Result<Vec<&str>, String> {
         }
         prev_backslash = false;
     }
-    let tail = source[start..].trim();
-    if !tail.is_empty() {
-        elements
-            .try_reserve(1)
-            .map_err(|_| "cannot allocate CLI argument elements")?;
-        elements.push(tail);
+    elements
+        .try_reserve(1)
+        .map_err(|_| "cannot allocate CLI argument elements")?;
+    elements.push(&source[start..]);
+    if elements.len() == 1 && elements[0].trim().is_empty() {
+        elements.clear();
+    } else if elements.iter().any(|element| element.trim().is_empty()) {
+        return Err(format!(
+            "empty element in container argument `{}`",
+            source.trim()
+        ));
     }
     Ok(elements)
 }
@@ -1822,8 +1890,13 @@ fn resolve_run_target(
     if arg.is_file() {
         return Some((RunTarget::File, arg.to_path_buf()));
     }
-    let module_name = arg.file_stem().and_then(|s| s.to_str())?;
-    resolve_run_module(module_name, path)
+    // A path with directories names a file that is not there; only a bare
+    // `name` or `name.beam` is looked up on the code path.
+    if arg.parent().is_some_and(|dir| !dir.as_os_str().is_empty()) {
+        return None;
+    }
+    let label = arg.to_str()?;
+    resolve_run_module(label.strip_suffix(".beam").unwrap_or(label), path)
 }
 
 #[cfg(feature = "beam-std")]
@@ -1874,19 +1947,6 @@ pub(crate) fn cmd_run(
         }
     };
 
-    {
-        let format = if vm_config.logging.format.eq_ignore_ascii_case("json") {
-            dreamvm_host_runtime::logging::Format::Json
-        } else {
-            dreamvm_host_runtime::logging::Format::Text
-        };
-        dreamvm_host_runtime::logging::init_with_target(
-            format,
-            &vm_config.logging.level,
-            logging_file_target(&vm_config.logging),
-        );
-    }
-
     let (module, function, arity) = match parse_mfa(mfa) {
         Ok(triple) => triple,
         Err(msg) => {
@@ -1916,6 +1976,19 @@ pub(crate) fn cmd_run(
             args.len()
         );
         return ExitCode::from(EXIT_USAGE);
+    }
+
+    {
+        let format = if vm_config.logging.format.eq_ignore_ascii_case("json") {
+            dreamvm_host_runtime::logging::Format::Json
+        } else {
+            dreamvm_host_runtime::logging::Format::Text
+        };
+        dreamvm_host_runtime::logging::init_with_target(
+            format,
+            &vm_config.logging.level,
+            logging_file_target(&vm_config.logging),
+        );
     }
 
     let boot_args = daemon_cmd::run_boot_args(
@@ -3321,6 +3394,68 @@ mod unit_tests {
             tail: Box::new(Term::Nil),
         };
         assert_eq!(t, expected);
+    }
+
+    #[test]
+    fn parse_integer_wider_than_i64_is_a_bignum() {
+        let big = |sign, digits: &[u8]| {
+            Term::BigInt(erly_etf::BigInt {
+                sign,
+                digits: digits.to_vec(),
+            })
+        };
+        assert_eq!(
+            parse_one("18446744073709551616").unwrap(),
+            big(erly_etf::Sign::Positive, &[0, 0, 0, 0, 0, 0, 0, 0, 1])
+        );
+        assert_eq!(
+            parse_one("-18446744073709551616").unwrap(),
+            big(erly_etf::Sign::Negative, &[0, 0, 0, 0, 0, 0, 0, 0, 1])
+        );
+        assert_eq!(
+            parse_one("0000000000000000000000000000000000007").unwrap(),
+            Term::SmallInteger(7)
+        );
+    }
+
+    #[test]
+    fn quoted_atoms_decode_their_escapes() {
+        let atom = |name: &str| Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap());
+        assert_eq!(parse_one(r"'it\'s'").unwrap(), atom("it's"));
+        assert_eq!(parse_one(r"'a\\b'").unwrap(), atom("a\\b"));
+        assert!(parse_one(r"'a\nb'").is_err());
+        assert!(parse_one(r"'a\'").is_err());
+    }
+
+    #[test]
+    fn containers_reject_empty_elements_but_accept_blank_interiors() {
+        for bad in ["[1,]", "[,1]", "[1,,2]", "{a,}", "[,]"] {
+            assert!(parse_one(bad).is_err(), "{bad} must be rejected");
+        }
+        assert_eq!(parse_one("[ ]").unwrap(), Term::Nil);
+        assert_eq!(parse_one("{ }").unwrap(), Term::Tuple(Vec::new()));
+    }
+
+    #[test]
+    fn parse_mfa_rejects_arity_beyond_255() {
+        assert_eq!(parse_mfa("m:f/255").unwrap().2, 255);
+        assert!(parse_mfa("m:f/256").is_err());
+    }
+
+    #[test]
+    fn run_target_keeps_dotted_module_names_and_explicit_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("my.mod.beam"), b"").unwrap();
+        let path = build_code_path(vec![dir.path().to_path_buf()], Vec::new());
+        assert!(matches!(
+            resolve_run_target(Path::new("my.mod"), &path),
+            Some((RunTarget::Module(_), _))
+        ));
+        assert!(matches!(
+            resolve_run_target(Path::new("my.mod.beam"), &path),
+            Some((RunTarget::Module(_), _))
+        ));
+        assert!(resolve_run_target(Path::new("nowhere/my.mod.beam"), &path).is_none());
     }
 
     #[test]
