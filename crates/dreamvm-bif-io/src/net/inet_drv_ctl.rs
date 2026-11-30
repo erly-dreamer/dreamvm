@@ -15,8 +15,8 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 
 use crate::net::net_nif::{
-    SelectedIfaddr, SelectedIfaddrsHost, ServiceNameLookup, SockAddrOwned, getservbyname_lookup,
-    getservbyport_lookup, selected_getifaddrs_host,
+    SelectedIfaddr, SelectedIfaddrsHost, SockAddrOwned, getservbyname_lookup, getservbyport_lookup,
+    selected_getifaddrs_host,
 };
 use crate::net::raw_sockopt::{IF_REQ_UNION_SIZE, ioctl_ifconf, ioctl_ifreq};
 use crate::net::socket_ioctl::named_request;
@@ -93,10 +93,7 @@ pub fn getservbyport(data: &[u8]) -> io::Result<Vec<u8>> {
         return Err(einval());
     };
     let proto = rest.get(..usize::from(*proto_len)).ok_or_else(einval)?;
-    match getservbyport_lookup(u16::from_be_bytes([*p1, *p0]), Some(&c_string(proto))) {
-        ServiceNameLookup::Name(name) => Ok(name),
-        ServiceNameLookup::Missing | ServiceNameLookup::SystemLimit => Err(einval()),
-    }
+    getservbyport_lookup(u16::from_be_bytes([*p1, *p0]), Some(&c_string(proto))).ok_or_else(einval)
 }
 
 /// `INET_REQ_GETIFLIST`: the NUL-terminated names of the `SIOCGIFCONF`

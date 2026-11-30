@@ -243,14 +243,8 @@ pub(crate) fn getservbyname_lookup(name: &CStr, proto: Option<&CStr>) -> Option<
     Some(u16::from_be(port as u16))
 }
 
-pub(crate) enum ServiceNameLookup {
-    Name(Vec<u8>),
-    Missing,
-    SystemLimit,
-}
-
 /// `getservbyport(3)` for a host-order `port`; a `None` protocol matches any.
-pub(crate) fn getservbyport_lookup(port: u16, proto: Option<&CStr>) -> ServiceNameLookup {
+pub(crate) fn getservbyport_lookup(port: u16, proto: Option<&CStr>) -> Option<Vec<u8>> {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `proto` outlives the call; the lock serializes the shared static
     // `servent` buffer while the returned name is copied out.
@@ -261,15 +255,13 @@ pub(crate) fn getservbyport_lookup(port: u16, proto: Option<&CStr>) -> ServiceNa
         )
     };
     if srv.is_null() {
-        return ServiceNameLookup::Missing;
+        return None;
     }
-    let name = unsafe { std::ffi::CStr::from_ptr((*srv).s_name) }.to_bytes();
-    let mut copied = Vec::new();
-    if copied.try_reserve_exact(name.len()).is_err() {
-        return ServiceNameLookup::SystemLimit;
-    }
-    copied.extend_from_slice(name);
-    ServiceNameLookup::Name(copied)
+    Some(
+        unsafe { std::ffi::CStr::from_ptr((*srv).s_name) }
+            .to_bytes()
+            .to_vec(),
+    )
 }
 
 pub(crate) fn inet_drv_getservbyname(name: &[u8], proto: &[u8]) -> Option<u16> {
@@ -294,10 +286,7 @@ pub(crate) fn inet_drv_getservbyport(port: u16, proto: &[u8]) -> Option<Vec<u8>>
     } else {
         Some(CString::new(proto).ok()?)
     };
-    match getservbyport_lookup(port, c_proto.as_deref()) {
-        ServiceNameLookup::Name(bytes) => Some(bytes),
-        _ => None,
-    }
+    getservbyport_lookup(port, c_proto.as_deref())
 }
 
 pub(crate) fn host_if_name2index(name: &std::ffi::CStr) -> Result<u32, &'static str> {

@@ -8211,10 +8211,7 @@ pub fn cbif_prim_net_if_name2index_1<'ctx, 'call, 'vm>(
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
     match host_if_name2index(&cs) {
-        Ok(idx) => {
-            let iw = alloc_u64_word(&mut env.ctx.heap, u64::from(idx));
-            alloc_ok_tuple(env.ctx, iw)
-        }
+        Ok(idx) => alloc_ok_tuple(env.ctx, RawWord::small(i64::from(idx))),
         Err(reason) => alloc_error_atom(env.ctx, env.atoms, reason),
     }
 }
@@ -8252,7 +8249,7 @@ pub fn cbif_prim_net_if_names_0<'ctx, 'call, 'vm>(
         SelectedIfNamesHost::Names(entries) => {
             let mut items = Vec::with_capacity(entries.len());
             for (idx, name) in entries {
-                let iw = alloc_u64_word(&mut env.ctx.heap, u64::from(idx));
+                let iw = RawWord::small(i64::from(idx));
                 let nw = match alloc_charlist(env.ctx, &name) {
                     Ok(w) => w,
                     Err(e) => return BifRet::err(e),
@@ -8341,15 +8338,48 @@ fn encode_selected_ifaddr(
     }
 }
 
+/// A flat Latin-1 charlist, as `enif_get_string` reads one; `None` for any
+/// other term.
+fn read_latin1_charlist(ctx: &BifCtx<'_>, mut w: RawWord) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    while w.0 != NIL_RAW {
+        let (head, tail) = ctx.as_cons(ctx.brand_raw(w))?;
+        out.push(u8::try_from(head.raw().as_small()?).ok()?);
+        w = tail.raw();
+    }
+    Some(out)
+}
+
 /// `prim_net:getifaddrs/1` & `nif_getifaddrs/1`
+///
+/// The options map's `netns` key, when present, names a network namespace
+/// file as a string; the interfaces are listed inside that namespace.
 pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    if args.len() > 1 {
+    let [opts_v] = args else {
         return BifRet::err(BifErr::BadArity);
+    };
+    if !is_map_word(env, opts_v.raw()) {
+        return BifRet::err(BifErr::BadArg);
     }
-    match selected_getifaddrs_host() {
+    let netns = match map_lookup(&env.ctx.heap, env.atoms, opts_v.raw(), "netns") {
+        None => None,
+        Some(w) => match read_latin1_charlist(env.ctx, w) {
+            Some(path) => Some(path),
+            None => return BifRet::err(BifErr::BadArg),
+        },
+    };
+    let host = match netns {
+        None => selected_getifaddrs_host(),
+        Some(_) if !socket_registry_from_env(env).is_net_unrestricted() => {
+            SelectedIfaddrsHost::Error(io::Error::from_raw_os_error(libc::EACCES))
+        }
+        Some(path) => crate::net::in_network_namespace(&path, || Ok(selected_getifaddrs_host()))
+            .unwrap_or_else(SelectedIfaddrsHost::Error),
+    };
+    match host {
         SelectedIfaddrsHost::Entries(entries) => {
             let mut items = Vec::with_capacity(entries.len());
             for entry in entries {

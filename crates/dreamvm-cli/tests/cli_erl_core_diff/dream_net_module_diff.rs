@@ -72,7 +72,14 @@ main(_) ->
     p("getservbyport_22", catch net:getservbyport(22)),
     p("getservbyport_64999", catch net:getservbyport(64999)),
     p("getifaddrs", catch net:getifaddrs()),
+    p("getifaddrs_netns_missing", ifaddrs_in("/nonexistent/netns")),
+    p("getifaddrs_netns_not_a_namespace", ifaddrs_in("/etc/passwd")),
+    p("getifaddrs_netns_binary", ifaddrs_in(<<"/nonexistent/netns">>)),
     halt(0).
+
+%% A namespace path reaches the NIF only through `prim_net:getifaddrs/1`.
+ifaddrs_in(Ns) ->
+    try prim_net:getifaddrs(#{netns => Ns}) catch C:R -> {caught, C, R} end.
 
 p(Tag, Val) ->
     io:format("~s=~p~n", [Tag, norm(Val)]).
@@ -210,6 +217,9 @@ fn dream_net_module_matches_otp() {
         "getservbyport_22",
         "getservbyport_64999",
         "getifaddrs",
+        "getifaddrs_netns_missing",
+        "getifaddrs_netns_not_a_namespace",
+        "getifaddrs_netns_binary",
     ];
 
     // Sanity: OTP must actually support these on this platform (no crash / no
@@ -257,6 +267,11 @@ fn dream_net_module_matches_otp() {
         otp.get("getservbyport_65616_tcp").map(String::as_str),
         Some("{ok,\"http\"}"),
         "OTP unsigned port truncation baseline changed"
+    );
+    assert_eq!(
+        otp.get("getifaddrs_netns_missing").map(String::as_str),
+        Some("{error,enoent}"),
+        "OTP missing-namespace baseline changed"
     );
     assert_eq!(
         otp.get("if_index2name_9999").map(String::as_str),
