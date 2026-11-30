@@ -38,6 +38,7 @@ main([Dir]) ->
     emit(advise_float, call(fun() -> file:advise(Fd, 1.0, 1, normal) end)),
     emit(advise_big_bad_advice, call(fun() -> file:advise(Fd, 1 bsl 64, 1, bogus) end)),
     emit(advise_atom_bad_advice, call(fun() -> file:advise(Fd, nope, 1, bogus) end)),
+    emit(advise_integer_advice, call(fun() -> file:advise(Fd, 0, 1, 7) end)),
 
     Tag = setelement(1, Fd, wrong_descriptor),
     Module = setelement(2, Fd, wrong_module),
@@ -150,7 +151,7 @@ fn prim_file_pread_pwrite_matches_otp() {
 
     assert_eq!(
         expected.len(),
-        42,
+        43,
         "OTP positioned-I/O oracle incomplete:\n{otp}"
     );
     assert_result_lines_match(&actual, &expected, &dream, "prim_file positioned I/O");

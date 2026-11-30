@@ -3633,8 +3633,9 @@ pub fn cbif_prim_file_advise_4<'ctx, 'call, 'vm>(
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
+    // OTP answers einval for any advice that is not one of these atoms.
     let Some(adv_name) = atom_name_owned(env.atoms, adv_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
     if !matches!(
         adv_name.as_str(),
