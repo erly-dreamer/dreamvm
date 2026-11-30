@@ -45,7 +45,7 @@
 //! ships no `inet_gethost_native` port; OTP honours it identically), keeping
 //! the differential valid.
 //!
-//! OTP source authority (OTP 29.0.5 / ssh-6.0): `lib/ssh/src/ssh.erl`
+//! OTP source authority (pinned OTP / ssh-6.0.7): `lib/ssh/src/ssh.erl`
 //! (`connect/4`, `daemon/2`), `lib/ssh/src/ssh_transport.erl` (the ecdsa
 //! sign/verify `'ECDSA-Sig-Value'` round-trip at lines 1691/1719),
 //! `lib/ssh/src/ssh_file.erl` (the `authorized_keys` / private-key callbacks),

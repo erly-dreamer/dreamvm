@@ -49,7 +49,7 @@
 //! `rename`/`delete`/`del_dir`, the error cases (missing file/dir, non-empty
 //! dir removal), and a 256 KiB multi-packet transfer.
 //!
-//! OTP source authority (OTP 29.0.5 / ssh-6.0):
+//! OTP source authority (pinned OTP / ssh-6.0.7):
 //! `lib/ssh/src/ssh_sftp.erl` (`start_channel/1,2`, `write_file/3`,
 //! `read_file/2`, `open/3`, `read/3`, `write/3`, `pread/4`, `pwrite/4`,
 //! `position/3`, `close/2`, `list_dir/2`, `opendir/2`, `readdir/2`,

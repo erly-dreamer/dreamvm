@@ -69,7 +69,7 @@
 //! ships no `inet_gethost_native` port; OTP honours it identically). Every line
 //! is a normalized `tag=Result`, deterministic regardless of which VM ran it.
 //!
-//! OTP source authority (OTP 29.0.5 / ssh-6.0): `lib/ssh/src/ssh.erl`
+//! OTP source authority (pinned OTP / ssh-6.0.7): `lib/ssh/src/ssh.erl`
 //! (`tcpip_tunnel_to_server/6`, `tcpip_tunnel_from_server/6`, `connect/4`,
 //! `daemon/2`, `connection_info/2`), `lib/ssh/src/ssh_connection.erl` (the
 //! `direct-tcpip` / `forwarded-tcpip` channel-open + `tcpip-forward` global

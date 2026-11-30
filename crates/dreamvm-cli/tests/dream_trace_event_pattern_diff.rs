@@ -835,13 +835,13 @@ fn send_message_match_spec_association_removal_case_c_divergence() {
     let script = executable_tempfile("trace-send-removal-c", ".escript", source);
 
     // Case C: When the match specification disables the last trace flag without {message, false},
-    // OTP 29.0.5 crashes with SIGSEGV in erl_trace.c:3330 (use-after-free).
+    // the pinned OTP crashes with SIGSEGV in erl_trace.c (use-after-free).
     let mut otp_probe = Command::new(otp_root.join("bin/escript"));
     otp_probe.arg(&script).arg("case_c");
     let otp_output = support::run_bounded(otp_probe, Duration::from_secs(30));
     assert!(
         !otp_output.status.success(),
-        "OTP 29.0.5 must crash with SIGSEGV on Case C; got success: {:?}",
+        "The pinned OTP must crash with SIGSEGV on Case C; got success: {:?}",
         otp_output.status
     );
 

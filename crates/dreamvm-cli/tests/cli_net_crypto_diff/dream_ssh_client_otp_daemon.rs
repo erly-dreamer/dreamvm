@@ -93,7 +93,7 @@
 //!    is deterministic; the reader-starvation cliff did not reproduce under
 //!    deliberate 40-way core saturation.
 //!
-//! OTP ssh source authority (OTP 29.0.5 / ssh-6.0): `lib/ssh/src/ssh.erl`
+//! OTP ssh source authority (pinned OTP / ssh-6.0.7): `lib/ssh/src/ssh.erl`
 //! (`connect/4`, `daemon/2`), `lib/ssh/src/ssh_connection.erl`
 //! (`session_channel/2`, `exec/4`), `lib/ssh/src/ssh_connection_handler.erl`
 //! (the `gen_statem` handshake + state timeouts).
