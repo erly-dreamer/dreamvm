@@ -178,7 +178,7 @@ impl State {
     /// within one poll interval of the timeout.
     fn message_loop(&mut self) -> Reason {
         loop {
-            let readable = match wait_for_input(POLL_INTERVAL) {
+            let readable = match wait_for_input(Some(POLL_INTERVAL)) {
                 Ok(readable) => readable,
                 Err(error) => {
                     print_error(&format!("error in select. {error}"));
@@ -226,7 +226,13 @@ impl State {
             }
             SHUT_DOWN => Some(Reason::ShutDown),
             SET_CMD => {
-                self.command = body.to_vec();
+                // heart.c keeps the command as a C string: it ends at the
+                // first NUL, and an empty string means "no override".
+                let end = body
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .unwrap_or(body.len());
+                self.command = body[..end].to_vec();
                 self.acknowledge()
             }
             CLEAR_CMD => {
@@ -240,7 +246,7 @@ impl State {
                     // received, and does not treat the refusal as an error.
                     return None;
                 }
-                match self.write_message(HEART_CMD, reply.as_bytes()) {
+                match self.write_message(HEART_CMD, &reply) {
                     Ok(()) => None,
                     Err(error) => {
                         print_error(&format!("cannot send the current command: {error}"));
@@ -269,15 +275,20 @@ impl State {
 
     /// The command that reboots the node: the `SET_CMD` override if one was
     /// given, otherwise `HEART_COMMAND`, otherwise nothing.
-    fn reboot_command(&self) -> Option<String> {
+    ///
+    /// The command is an OS byte string end to end: neither the reply size
+    /// nor the shell invocation may see a lossy conversion.
+    fn reboot_command(&self) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStringExt;
         if !self.command.is_empty() {
-            return Some(String::from_utf8_lossy(&self.command).into_owned());
+            return Some(self.command.clone());
         }
-        std::env::var("HEART_COMMAND").ok()
+        std::env::var_os("HEART_COMMAND").map(OsStringExt::into_vec)
     }
 
     /// heart.c's `do_terminate`.
     fn terminate(&mut self, reason: Reason) {
+        use std::os::unix::ffi::OsStrExt;
         if reason == Reason::ShutDown {
             return;
         }
@@ -295,7 +306,9 @@ impl State {
                 } else {
                     Some(Duration::from_secs(seconds.unsigned_abs()))
                 };
-                wait_for_close(bound);
+                // One readiness wait, as heart.c: any activity on the port,
+                // a heartbeat included, ends it.
+                let _ = wait_for_input(bound);
             }
         }
 
@@ -308,10 +321,13 @@ impl State {
         self.kill_old_erlang(reason);
         let status = Command::new("/bin/sh")
             .arg("-c")
-            .arg(&command)
+            .arg(std::ffi::OsStr::from_bytes(&command))
             .status()
             .map_or(-1, std::os::unix::process::ExitStatusExt::into_raw);
-        print_error(&format!("Executed \"{command}\" -> {status}. Terminating."));
+        print_error(&format!(
+            "Executed \"{}\" -> {status}. Terminating.",
+            String::from_utf8_lossy(&command)
+        ));
     }
 
     /// heart.c's `kill_old_erlang`: make sure the VM this program watched is
@@ -426,9 +442,10 @@ impl State {
     }
 }
 
-/// Wait until standard input has something to read, or `timeout` elapses.
+/// Wait until standard input has something to read, or `timeout` elapses;
+/// `None` waits without a bound.
 #[cfg(unix)]
-fn wait_for_input(timeout: Duration) -> Result<bool, rustix::io::Errno> {
+fn wait_for_input(timeout: Option<Duration>) -> Result<bool, rustix::io::Errno> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
     let stdin = rustix::stdio::stdin();
@@ -436,39 +453,15 @@ fn wait_for_input(timeout: Duration) -> Result<bool, rustix::io::Errno> {
         &stdin,
         PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
     )];
-    let deadline = Timespec {
+    let deadline = timeout.map(|timeout| Timespec {
         tv_sec: timeout.as_secs().try_into().unwrap_or(i64::MAX),
         tv_nsec: timeout.subsec_nanos().into(),
-    };
-    match poll(&mut fds, Some(&deadline)) {
+    });
+    match poll(&mut fds, deadline.as_ref()) {
         Ok(0) => Ok(false),
         Ok(_) => Ok(true),
         Err(rustix::io::Errno::INTR) => Ok(false),
         Err(error) => Err(error),
-    }
-}
-
-/// Block until the VM closes its end, bounded by `timeout` when there is one.
-#[cfg(unix)]
-fn wait_for_close(timeout: Option<Duration>) {
-    let deadline = timeout.map(|bound| Instant::now() + bound);
-    let mut scratch = [0_u8; 512];
-    loop {
-        let remaining = match deadline {
-            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                Some(remaining) if !remaining.is_zero() => remaining,
-                _ => return,
-            },
-            None => POLL_INTERVAL,
-        };
-        match wait_for_input(remaining.min(POLL_INTERVAL)) {
-            Ok(true) => match rustix::io::read(rustix::stdio::stdin(), &mut scratch) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            },
-            Ok(false) => {}
-            Err(_) => return,
-        }
     }
 }
 
@@ -499,7 +492,9 @@ fn read_exact_or_eof(buffer: &mut [u8]) -> std::io::Result<bool> {
 /// and a CRLF, on standard error.
 #[cfg(unix)]
 fn print_error(message: &str) {
-    let stamp = crate::pipe_to::strftime_via_date("%a %b %e %T %Y", false).unwrap_or_default();
+    // In process: this runs on the restart path, which must not wait on a
+    // helper program.
+    let stamp = jiff::Zoned::now().strftime("%a %b %e %H:%M:%S %Y");
     eprint!("heart: {stamp}: {message}\r\n");
 }
 

@@ -247,6 +247,12 @@ copy it into `dreamvm.toml`.
 | `+K true` | Accepted as a no-op; DREAM uses Tokio for host I/O. |
 | `-heart` | Supported on Unix (runs DREAM's `{packet, 2}` watchdog and `HEART_COMMAND`); withheld with a warning on non-Unix platforms. |
 
+The `-heart` watchdog follows OTP's `heart`. A command is an OS byte string
+shorter than 2048 bytes; `heart:get_cmd/0` gets no reply for a longer
+`HEART_COMMAND`. After it runs the restart command, the watchdog logs the
+command and its raw `system()` wait status on standard error, so a command that
+exits with status 3 is reported as `768`.
+
 Unknown `+` flags warn by default. Set `DREAMVM_STRICT_VM_FLAGS=1` to make them
 a startup error. The complete inventory is in [VM tuning](vm-tuning.md).
 
