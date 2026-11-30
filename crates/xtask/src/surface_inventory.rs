@@ -332,10 +332,10 @@ fn parse_elixir_wrapper_defs(src: &str) -> Vec<(String, String, u32)> {
 
 fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
     let mut verbs = Vec::new();
-    // The text test only avoids parsing every file; the syntax tree decides
-    // what is a verb.
+    // The text test only avoids parsing every file, and assumes no formatting;
+    // the syntax tree decides what is a verb.
     for file in rust_files_where(&root.join("crates"), |text| {
-        text.contains("module = \"dream")
+        text.contains("bif") && text.contains("dream")
     })? {
         let text = std::fs::read_to_string(&file)
             .map_err(|e| format!("reading {}: {e}", file.display()))?;
@@ -347,8 +347,8 @@ fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
     Ok(verbs)
 }
 
-/// The `#[bif]` functions in `items` and in every inline module that is not
-/// test-only: a probe verb in a `#[cfg(test)]` module is not surface.
+/// The `#[bif]` functions in `items` and in every inline module, skipping
+/// anything `#[cfg(test)]`: a probe verb is not surface.
 fn collect_attr_verbs(
     items: &[syn::Item],
     home: &str,
@@ -357,7 +357,7 @@ fn collect_attr_verbs(
 ) -> Result<(), String> {
     for item in items {
         match item {
-            syn::Item::Fn(f) => out.extend(beam_verb(f, home, file)?),
+            syn::Item::Fn(f) if !is_test_only(&f.attrs) => out.extend(beam_verb(f, home, file)?),
             syn::Item::Mod(m) if !is_test_only(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
                     collect_attr_verbs(inner, home, file, out)?;
@@ -408,7 +408,9 @@ fn scan_registered_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
         let parsed: syn::File =
             syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file.display()))?;
         let home = crate_name_of(&file, root)?;
-        collect_registered(&parsed.items, &home, &file, &mut verbs)?;
+        let mut all = BTreeMap::new();
+        all_fn_tiers(&parsed.items, &mut all);
+        collect_registered(&parsed.items, &all, &home, &file, &mut verbs)?;
     }
     Ok(verbs)
 }
@@ -426,8 +428,70 @@ fn fn_tiers(items: &[syn::Item]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Every documented tier of a function named `name` anywhere in `items`,
+/// one entry per declaration.
+fn all_fn_tiers(items: &[syn::Item], out: &mut BTreeMap<String, Vec<String>>) {
+    for item in items {
+        match item {
+            syn::Item::Fn(f) => {
+                if let Some(tier) = doc_tier(&f.attrs) {
+                    out.entry(f.sig.ident.to_string()).or_default().push(tier);
+                }
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    all_fn_tiers(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The tier of the implementation a registration names.
+///
+/// A bare name resolves in the registering module. A qualified path is looked
+/// up by its last segment across the file, and is an error when more than one
+/// function of that name carries a tier: this does not resolve paths, so it
+/// refuses to guess between them.
+fn implementation_tier(
+    implementation: &str,
+    scoped: &BTreeMap<String, String>,
+    all: &BTreeMap<String, Vec<String>>,
+) -> Result<Option<String>, String> {
+    let (name, qualified) = match implementation.rsplit_once("::") {
+        Some((_, name)) => (name, true),
+        None => (implementation, false),
+    };
+    if !qualified && let Some(tier) = scoped.get(name) {
+        return Ok(Some(tier.clone()));
+    }
+    match all.get(name).map(Vec::as_slice) {
+        None | Some([]) => Ok(None),
+        Some([tier]) => Ok(Some(tier.clone())),
+        Some(_) => Err(format!(
+            "`{implementation}` could be any of several functions named `{name}` in this file; \
+             give the registered implementation a name that is unique within the file"
+        )),
+    }
+}
+
+/// Whether `path` is `register_bif`/`stateless_bif` written bare, or
+/// `inventory::submit` with any prefix: the only spellings the repository
+/// registers through.
+fn registration_macro(path: &syn::Path) -> Option<&'static str> {
+    let names: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    match names.as_slice() {
+        [one] if one == "register_bif" => Some("register_bif"),
+        [one] if one == "stateless_bif" => Some("stateless_bif"),
+        [.., a, b] if a == "inventory" && b == "submit" => Some("submit"),
+        _ => None,
+    }
+}
+
 fn collect_registered(
     items: &[syn::Item],
+    all: &BTreeMap<String, Vec<String>>,
     home: &str,
     file: &Path,
     out: &mut Vec<BeamVerb>,
@@ -437,18 +501,15 @@ fn collect_registered(
         match item {
             syn::Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
-                    collect_registered(inner, home, file, out)?;
+                    collect_registered(inner, all, home, file, out)?;
                 }
             }
             syn::Item::Macro(m) => {
-                let Some(name) = m.mac.path.segments.last().map(|s| s.ident.to_string()) else {
-                    continue;
-                };
-                let found = match name.as_str() {
-                    "register_bif" | "stateless_bif" => macro_registration(&m.mac.tokens),
-                    "submit" => struct_registration(&m.mac.tokens)
+                let found = match registration_macro(&m.mac.path) {
+                    Some("submit") => struct_registration(&m.mac.tokens)
                         .map_err(|e| format!("{}: {e}", file.display()))?,
-                    _ => None,
+                    Some(_) => macro_registration(&m.mac.tokens),
+                    None => None,
                 };
                 let Some((module, function, arity, implementation)) = found else {
                     continue;
@@ -456,16 +517,18 @@ fn collect_registered(
                 if !module.starts_with("dream") {
                     continue;
                 }
-                let tier = tiers.get(&implementation).cloned().ok_or_else(|| {
-                    format!(
-                        "{}: `{module}:{function}/{arity}` is implemented by `{implementation}`, \
-                         which has no `stability:` tag in its rustdoc.\n\
-                         Every first-party BEAM verb carries a tier (acceptance gate 4). \
-                         Add a doc line, e.g. `/// stability: experimental`. Tiers: {}.",
-                        file.display(),
-                        TIERS.join(" | ")
-                    )
-                })?;
+                let tier = implementation_tier(&implementation, &tiers, all)
+                    .map_err(|e| format!("{}: {e}", file.display()))?
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: `{module}:{function}/{arity}` is implemented by \
+                             `{implementation}`, which has no `stability:` tag in its rustdoc.\n\
+                             Every first-party BEAM verb carries a tier (acceptance gate 4). \
+                             Add a doc line, e.g. `/// stability: experimental`. Tiers: {}.",
+                            file.display(),
+                            TIERS.join(" | ")
+                        )
+                    })?;
                 out.push(BeamVerb {
                     module,
                     function,
@@ -500,9 +563,17 @@ fn int_lit(expr: &syn::Expr) -> Option<u32> {
     }
 }
 
-fn last_ident(expr: &syn::Expr) -> Option<String> {
+/// The path of a callback expression as written, `a::b::name`.
+fn callback_path(expr: &syn::Expr) -> Option<String> {
     match expr {
-        syn::Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        syn::Expr::Path(p) => Some(
+            p.path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::"),
+        ),
         _ => None,
     }
 }
@@ -521,7 +592,7 @@ fn macro_registration(tokens: &proc_macro2::TokenStream) -> Option<(String, Stri
         str_lit(args.get(2)?)?,
         str_lit(args.get(3)?)?,
         int_lit(args.get(4)?)?,
-        last_ident(args.get(1)?)?,
+        callback_path(args.get(1)?)?,
     ))
 }
 
@@ -548,30 +619,37 @@ fn struct_registration(
             _ => None,
         })
     };
+    // Only first-party registrations are classified, and their visibility has
+    // to be written out: a struct update or a computed value is not read.
+    let Some(module) = field("module").and_then(str_lit) else {
+        return Ok(None);
+    };
+    if !module.starts_with("dream") {
+        return Ok(None);
+    }
     match field("is_public") {
-        None => {}
         Some(syn::Expr::Lit(syn::ExprLit {
             lit: syn::Lit::Bool(public),
             ..
-        })) => {
+        })) if registration.rest.is_none() => {
             if !public.value {
                 return Ok(None);
             }
         }
-        Some(_) => {
-            return Err(
-                "a `CoreBifRegistration` sets `is_public` to something other than a literal; \
-                 write `true` or `false` so the surface scan can classify it"
-                    .to_owned(),
-            );
+        _ => {
+            return Err(format!(
+                "the `CoreBifRegistration` for `{module}` does not set `is_public` to a literal \
+                 `true` or `false` in the struct itself; write it out so the surface scan can \
+                 classify it"
+            ));
         }
     }
     let read = || {
         Some((
-            str_lit(field("module")?)?,
+            module.clone(),
             str_lit(field("function")?)?,
             int_lit(field("arity")?)?,
-            last_ident(field("func")?)?,
+            callback_path(field("func")?)?,
         ))
     };
     Ok(read())
@@ -698,24 +776,25 @@ fn doc_tier(attrs: &[syn::Attribute]) -> Option<String> {
             continue;
         };
         let syn::Lit::Str(s) = &lit.lit else { continue };
-        // The marker opens the line, after any bold markers: a sentence that
-        // merely mentions "stability:" is prose, not a tag.
-        let value = s.value();
-        let line = value.trim_start().trim_start_matches('*').trim_start();
-        let Some(marker) = line.get(.."stability:".len()) else {
-            continue;
-        };
-        if !marker.eq_ignore_ascii_case("stability:") {
-            continue;
-        }
-        let word: String = line["stability:".len()..]
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if TIERS.contains(&word.as_str()) {
-            return Some(word);
+        // The marker opens a line of the doc text, after any bold markers: a
+        // sentence that merely mentions "stability:" is prose, not a tag.
+        for line in s.value().lines() {
+            let line = line.trim_start().trim_start_matches('*').trim_start();
+            let Some(marker) = line.get(.."stability:".len()) else {
+                continue;
+            };
+            if !marker.eq_ignore_ascii_case("stability:") {
+                continue;
+            }
+            let word: String = line["stability:".len()..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if TIERS.contains(&word.as_str()) {
+                return Some(word);
+            }
         }
     }
     None
@@ -1356,7 +1435,7 @@ mod tests {
                 "dreamvm".to_owned(),
                 "native_info".to_owned(),
                 1,
-                "native_info_1".to_owned()
+                "crate::imp::native_info_1".to_owned()
             ))
         );
     }
@@ -1726,5 +1805,66 @@ mod tests {
     fn sdk_scan_names_facade_owned_items() {
         assert_eq!(sdk_origin("crate".to_owned()), "dreamvm");
         assert_eq!(sdk_origin("erly_symbols".to_owned()), "erly_symbols");
+    }
+
+    #[test]
+    fn a_tag_on_a_later_line_of_one_doc_literal_counts() {
+        let f: syn::ItemFn = syn::parse_quote! {
+            #[doc = "Callback docs.\n\nstability: candidate"]
+            fn f() {}
+        };
+        assert_eq!(doc_tier(&f.attrs).as_deref(), Some("candidate"));
+    }
+
+    fn scan_source(source: &str) -> Result<Vec<BeamVerb>, String> {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("crates/probe/src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), source).unwrap();
+        let mut verbs = scan_beam_verbs(root.path())?;
+        verbs.extend(scan_registered_verbs(root.path())?);
+        Ok(verbs)
+    }
+
+    #[test]
+    fn discovery_does_not_depend_on_attribute_formatting() {
+        let verbs = scan_source(
+            "/// stability: experimental\n#[bif(module=\"dreamvm\",arity=0)]\nfn tight() {}\n\
+             /// stability: experimental\nregister_bif ! (e, imp, \"dreamvm\", \"spaced\", 1);\n\
+             /// stability: experimental\nfn imp() {}\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = verbs.iter().map(|v| v.function.as_str()).collect();
+        assert_eq!(names, ["tight", "spaced"]);
+    }
+
+    #[test]
+    fn test_only_functions_in_ordinary_modules_are_not_surface() {
+        let verbs = scan_source(
+            "mod m {\n    /// stability: internal\n    #[cfg(test)]\n    #[bif(module = \"dreamvm\", name = \"probe\", arity = 0)]\n    fn probe() {}\n}\n",
+        )
+        .unwrap();
+        assert!(verbs.is_empty(), "{verbs:?}");
+    }
+
+    #[test]
+    fn registrations_resolve_tiers_without_guessing() {
+        let shadow = "/// stability: stable\nfn f() {}\nmod inner {\n    /// stability: internal\n    pub fn f() {}\n}\n\
+             register_bif!(e, inner::f, \"dreamvm\", \"x\", 0);\n";
+        assert!(
+            scan_source(shadow)
+                .unwrap_err()
+                .contains("several functions")
+        );
+        let foreign = "external::register_bif!(e, g, \"dreamvm\", \"x\", 0);\n";
+        assert!(scan_source(foreign).unwrap().is_empty());
+    }
+
+    #[test]
+    fn registration_visibility_must_be_written_out_for_first_party_verbs() {
+        let update = "inventory::submit! { CoreBifRegistration { module: \"dreamvm\", function: \"x\", arity: 0, func: f, ..PRIVATE } }\n/// stability: experimental\nfn f() {}\n";
+        assert!(scan_source(update).is_err());
+        let computed = "inventory::submit! { CoreBifRegistration { module: \"erlang\", function: \"x\", arity: 0, is_public: cfg!(unix), func: f } }\n";
+        assert!(scan_source(computed).unwrap().is_empty());
     }
 }
