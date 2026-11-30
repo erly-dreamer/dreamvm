@@ -1572,6 +1572,19 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
                         reason: reason.clone(),
                     });
                 }
+                // A delivered `DOWN` ends its monitor.
+                [EtfTerm::Atom(tag), EtfTerm::Reference(mref), _, _, _]
+                    if tag.as_str() == "DOWN" =>
+                {
+                    if let Some(id) = crate::core_host::homes::local_erl_ref_id(mref)
+                        && self
+                            .monitors
+                            .get(&id)
+                            .is_some_and(|(minted, _)| minted == mref)
+                    {
+                        self.monitors.remove(&id);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2236,6 +2249,79 @@ mod timeout_timer_tests {
             assert!(Instant::now() < deadline, "the timer is released");
             std::thread::sleep(Duration::from_millis(1));
         }
+        let _ = vm.stop_blocking();
+    }
+
+    /// The victim `DownWatcher` monitors and then kills.
+    static DOWN_VICTIM: std::sync::OnceLock<crate::sdk::ProcessHandle> = std::sync::OnceLock::new();
+    /// One more than how many monitors `DownWatcher` still held at its `DOWN`.
+    static MONITORS_AT_DOWN: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// On `go`, monitors and kills the victim; records its monitors at `DOWN`.
+    struct DownWatcher;
+
+    impl GenServer for DownWatcher {
+        type State = ();
+
+        fn init(_args: EtfTerm) -> Result<(), EtfTerm> {
+            Ok(())
+        }
+
+        fn handle_call(state: (), call: Call, context: &mut Context<'_>) -> CallReply<()> {
+            let victim = DOWN_VICTIM.get().expect("victim set");
+            context.monitor(&victim.pid()).expect("monitor");
+            assert!(victim.exit("kill"), "the victim is alive");
+            call.reply(EtfTerm::Atom(Atom::known("ok")), state)
+        }
+
+        fn handle_cast(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+            Action::Continue { state }
+        }
+
+        fn handle_info(state: (), message: EtfTerm, context: &mut Context<'_>) -> Action<()> {
+            if matches!(&message, EtfTerm::Tuple(elems)
+                if matches!(elems.first(), Some(EtfTerm::Atom(a)) if a.as_str() == "DOWN"))
+            {
+                MONITORS_AT_DOWN.store(
+                    context.monitors.len() + 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            Action::Continue { state }
+        }
+    }
+
+    /// A delivered `DOWN` ends its monitor: the server no longer holds it.
+    #[test]
+    fn a_delivered_down_ends_its_monitor() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let victim = vm
+            .node()
+            .spawn_process_blocking(crate::sdk::ProcessSpec::thread(|mut ctx| {
+                ctx.ready();
+                let _ = ctx.recv::<dreamvm_nif::core_codec::OwnedTerm>();
+                Ok(())
+            }))
+            .expect("victim starts");
+        assert!(DOWN_VICTIM.set(victim).is_ok(), "one victim");
+        let service = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::gen_server::<DownWatcher>(EtfTerm::Nil))
+            .expect("raw service starts");
+        let _ = service
+            .call_blocking(Ask("go"), Duration::from_secs(5))
+            .expect("go");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while MONITORS_AT_DOWN.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the DOWN arrives");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            MONITORS_AT_DOWN.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no monitor is held once its DOWN is delivered"
+        );
         let _ = vm.stop_blocking();
     }
 
