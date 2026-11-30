@@ -1,9 +1,10 @@
-//! A file read that waits on its source runs off the scheduler, as OTP runs
-//! `prim_file` reads on its dirty I/O schedulers: on a VM with a single
-//! scheduler, another process keeps running while the read waits, and a
-//! reader killed mid-read leaves no descriptor behind.
+//! A file read, or a network-namespace open, that waits on its source runs
+//! off the scheduler, as OTP runs `prim_file` reads and `nif_getifaddrs` on
+//! its dirty I/O schedulers: on a VM with a single scheduler, another process
+//! keeps running while the call waits, and a reader killed mid-read leaves no
+//! descriptor behind.
 //!
-//! The slow source is a FIFO whose writer holds its data back.
+//! The slow source is a FIFO whose writer holds back its data or its open.
 
 #![cfg(all(unix, feature = "fs"))]
 
@@ -22,21 +23,30 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const WRITER_DELAY: Duration = Duration::from_millis(1500);
 
 const PROBE_ERL: &str = r#"-module(dirty_io_probe).
--export([read_while_beating/2, kill_blocked_reader/2]).
+-export([read_while_beating/2, getifaddrs_while_beating/1, kill_blocked_reader/2]).
 
-%% A reader process reads Size bytes from the FIFO at Path while a beater
-%% process wakes every 5 ms. Answers {Data, LongestGapMs}.
+%% Reads Size bytes from the FIFO at Path. Answers {Data, LongestGapMs}.
 read_while_beating(Path, Size) ->
+    while_beating(fun() ->
+        {ok, Fd} = file:open(Path, [read, raw, binary]),
+        {ok, Data} = file:read(Fd, Size),
+        Data
+    end).
+
+%% Lists interfaces in the namespace named by the file at Path. Answers
+%% {Result, LongestGapMs}.
+getifaddrs_while_beating(Path) ->
+    while_beating(fun() -> prim_net:getifaddrs(#{netns => binary_to_list(Path)}) end).
+
+%% Runs Fun in a process of its own while a beater process wakes every 5 ms.
+%% Answers {Result, LongestGapMs}.
+while_beating(Fun) ->
     Self = self(),
     Beater = spawn(fun() -> beat(erlang:monotonic_time(millisecond), 0) end),
-    spawn(fun() ->
-        {ok, Fd} = file:open(Path, [read, raw, binary]),
-        Self ! {read, file:read(Fd, Size)}
-    end),
-    receive {read, Result} -> ok end,
+    spawn(fun() -> Self ! {done, Fun()} end),
+    receive {done, Result} -> ok end,
     Beater ! {stop, Self},
-    {ok, Data} = Result,
-    receive {gap, Gap} -> {Data, Gap} end.
+    receive {gap, Gap} -> {Result, Gap} end.
 
 beat(Last, Gap) ->
     receive
@@ -113,6 +123,18 @@ fn delayed_writer(path: PathBuf, delay: Duration) -> std::thread::JoinHandle<()>
     })
 }
 
+/// Opens the FIFO for writing after `delay`, which lets a reader's waiting
+/// open return, and closes it.
+fn late_writer(path: PathBuf, delay: Duration) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let _fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open FIFO for writing");
+    })
+}
+
 fn open_descriptors() -> usize {
     std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count)
 }
@@ -146,6 +168,41 @@ fn a_waiting_file_read_leaves_the_scheduler_to_other_processes() {
     assert!(
         gap < 500,
         "a process on the same scheduler waited {gap} ms while a file read waited"
+    );
+}
+
+#[test]
+fn a_waiting_network_namespace_open_leaves_the_scheduler_to_other_processes() {
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let vm = single_scheduler_vm(&otp);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fifo = make_fifo(dir.path());
+    let writer = late_writer(fifo.clone(), WRITER_DELAY);
+
+    let path = OwnedTerm::encode(&fifo.to_string_lossy().into_owned()).expect("path");
+    let started = Instant::now();
+    let (listed, gap): ((Atom, Atom), i64) = vm
+        .node()
+        .eval_blocking(
+            "dirty_io_probe",
+            "getifaddrs_while_beating",
+            &[path],
+            TIMEOUT,
+        )
+        .expect("probe answers");
+    let waited = started.elapsed();
+    writer.join().expect("writer finishes");
+
+    // A FIFO is no network namespace, which `setns(2)` refuses once its open
+    // returns.
+    assert_eq!((listed.0.as_str(), listed.1.as_str()), ("error", "einval"));
+    assert!(
+        waited >= WRITER_DELAY,
+        "the open returned before its writer"
+    );
+    assert!(
+        gap < 500,
+        "a process on the same scheduler waited {gap} ms while a namespace open waited"
     );
 }
 

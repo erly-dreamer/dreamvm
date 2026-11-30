@@ -67,8 +67,10 @@ mod requests;
 
 pub use name_lookup::{cbif_prim_net_getnameinfo_2, cbif_prim_net_nif_getaddrinfo_3};
 
+use dreamvm_nif::typed_bif::{TypedDirtySchedule, run_dirty_job};
 use requests::{
-    CoreRequestCancel, CoreRequestKind, CoreRequestQueues, queued_request, raise_invalid_state,
+    CoreRequestCancel, CoreRequestKind, CoreRequestQueues, RequestBody, finish_parked_request,
+    queued_request, queued_request_parking, raise_invalid_state,
 };
 
 pub use ioctl::{
@@ -850,6 +852,15 @@ impl CoreSocketBacking {
             Self::Unowned(fd) => {
                 crate::net::raw_sockopt::raw_getsockopt_into_ordinal(*fd, level, optname, buf)
             }
+        }
+    }
+
+    /// A descriptor of its own for the socket, for a dirty job to use
+    /// without the socket's lock.
+    fn duplicate(&self) -> io::Result<std::os::fd::OwnedFd> {
+        match self {
+            Self::Owned(sock) => sock.try_clone().map(std::os::fd::OwnedFd::from),
+            Self::Unowned(fd) => crate::net::raw_sockopt::duplicate_descriptor(*fd),
         }
     }
 
@@ -4005,11 +4016,34 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
     let created = match netns {
         None => Socket::new(domain, socktype, proto),
         Some(_) if !reg.is_net_unrestricted() => Err(io::Error::from_raw_os_error(libc::EACCES)),
+        // Opening the namespace file can wait (a FIFO's open waits for a
+        // writer), so the socket is made on the dirty I/O pool.
         Some(path) => {
-            crate::net::in_network_namespace(&path, || Socket::new(domain, socktype, proto))
+            return run_dirty_job(
+                env,
+                args,
+                TypedDirtySchedule::Io,
+                move || {
+                    let created = crate::net::in_network_namespace(&path, || {
+                        Socket::new(domain, socktype, proto)
+                    });
+                    (dom_raw, typ_raw, proto_raw, created)
+                },
+                finish_open_4,
+            );
         }
     };
+    finish_open_4(env, args, (dom_raw, typ_raw, proto_raw, created))
+}
 
+/// Registers a socket `nif_open/4` created, or answers its creation error.
+fn finish_open_4<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    (dom_raw, typ_raw, proto_raw, created): (i32, i32, i32, io::Result<Socket>),
+) -> BifRet<'call> {
+    let opts_v = args[3];
+    let reg = socket_registry_from_env(env);
     match created {
         Ok(sock) => {
             let option = |key| map_field(env, opts_v.raw(), key).and_then(read_bool);
@@ -7791,30 +7825,30 @@ pub fn cbif_prim_socket_nif_sendfile_5<'ctx, 'call, 'vm>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(1)) else {
-        return cbif_prim_socket_nif_sendfile_5_now(env, args);
+        return BifRet::err(BifErr::BadArity);
     };
-    queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
+    queued_request_parking(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
         cbif_prim_socket_nif_sendfile_5_now(env, args)
     })
 }
 
 /// [`cbif_prim_socket_nif_sendfile_5`] once the caller holds the writer turn.
-fn cbif_prim_socket_nif_sendfile_5_now<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+fn cbif_prim_socket_nif_sendfile_5_now<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [sock_v, ref_v, offset_v, count_v, file_v] = args else {
-        return BifRet::err(BifErr::BadArity);
+) -> RequestBody<'call> {
+    let [sock_v, _ref_v, offset_v, count_v, file_v] = args else {
+        return RequestBody::Finished(BifRet::err(BifErr::BadArity));
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(ret) => return ret,
+        Err(ret) => return RequestBody::Finished(ret),
     };
     let Some((offset, count)) = sendfile_range(env, *offset_v, *count_v) else {
-        return BifRet::err(BifErr::BadArg);
+        return RequestBody::Finished(BifRet::err(BifErr::BadArg));
     };
     if res.is_closed() {
-        return alloc_error_atom(env.ctx, env.atoms, "closed");
+        return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
     }
     let busy = res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0
         || res
@@ -7823,21 +7857,21 @@ fn cbif_prim_socket_nif_sendfile_5_now<'ctx, 'call, 'vm>(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some();
     if busy {
-        return alloc_error_invalid(env, "state");
+        return RequestBody::Finished(alloc_error_invalid(env, "state"));
     }
     let Some(file_id) = read_cold_handle_in_heap(&env.ctx.heap, file_v.raw()) else {
         res.counters.sendfile_failed();
-        return alloc_error_invalid(env, "efile");
+        return RequestBody::Finished(alloc_error_invalid(env, "efile"));
     };
     let Some(source) = socket_registry_from_env(env).duplicate_sendfile_source(file_id) else {
         res.counters.sendfile_failed();
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "einval"));
     };
     *res.sendfile_source
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
     res.counters.sendfile().started();
-    send_file_now(env, &res, *ref_v, offset, count)
+    send_file_now(env, args, &res, offset, count)
 }
 
 /// `prim_socket:nif_sendfile/4` (`(SRef, SendRef, Offset, Count)`): continue
@@ -7847,30 +7881,30 @@ pub fn cbif_prim_socket_nif_sendfile_4<'ctx, 'call, 'vm>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(1)) else {
-        return cbif_prim_socket_nif_sendfile_4_now(env, args);
+        return BifRet::err(BifErr::BadArity);
     };
-    queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
+    queued_request_parking(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
         cbif_prim_socket_nif_sendfile_4_now(env, args)
     })
 }
 
 /// [`cbif_prim_socket_nif_sendfile_4`] once the caller holds the writer turn.
-fn cbif_prim_socket_nif_sendfile_4_now<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+fn cbif_prim_socket_nif_sendfile_4_now<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [sock_v, ref_v, offset_v, count_v] = args else {
-        return BifRet::err(BifErr::BadArity);
+) -> RequestBody<'call> {
+    let [sock_v, _ref_v, offset_v, count_v] = args else {
+        return RequestBody::Finished(BifRet::err(BifErr::BadArity));
     };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
-        Err(ret) => return ret,
+        Err(ret) => return RequestBody::Finished(ret),
     };
     let Some((offset, count)) = sendfile_range(env, *offset_v, *count_v) else {
-        return BifRet::err(BifErr::BadArg);
+        return RequestBody::Finished(BifRet::err(BifErr::BadArg));
     };
     if res.is_closed() {
-        return alloc_error_atom(env.ctx, env.atoms, "closed");
+        return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
     }
     let active = res
         .sendfile_source
@@ -7880,9 +7914,12 @@ fn cbif_prim_socket_nif_sendfile_4_now<'ctx, 'call, 'vm>(
     if !active {
         let inv = RawWord::atom(env.atoms.intern("invalid"));
         let state = RawWord::atom(env.atoms.intern("state"));
-        return raise_cold_raw(ExcClass::Error, alloc_tuple2_raw(env.ctx, inv, state));
+        return RequestBody::Finished(raise_cold_raw(
+            ExcClass::Error,
+            alloc_tuple2_raw(env.ctx, inv, state),
+        ));
     }
-    send_file_now(env, &res, *ref_v, offset, count)
+    send_file_now(env, args, &res, offset, count)
 }
 
 /// `prim_socket:nif_sendfile/1`: close the duplicated file after an
@@ -7932,107 +7969,206 @@ fn alloc_error_invalid<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, what: &str) -
     BifRet::ok(env.ctx.brand_raw(tup))
 }
 
-/// Transfer until `count` bytes (or end of file when `count` is 0), stopping
-/// with `{select, Sent}` when the socket would block or when an immutable
-/// source exhausts its per-slot quantum. A finished or failed transfer closes
-/// the selected source. Each transfer call counts in the sendfile counters,
-/// as each `sendfile(2)` does in OTP's `essio_sendfile`.
-fn send_file_now<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    res: &CoreSocketResource,
-    ref_v: BifVal<'call>,
-    offset: i64,
+/// The transfer calls of one `nif_sendfile` call and how it ended:
+/// `Ok` when the transfer completed, `WouldBlock` when the socket filled (or
+/// an immutable source used up its quantum), or the failing call's error.
+struct SendfileRun {
+    /// The bytes each transfer call moved, in order.
+    calls: Vec<usize>,
+    end: io::Result<()>,
+}
+
+impl SendfileRun {
+    fn sent(&self) -> usize {
+        self.calls.iter().sum()
+    }
+}
+
+/// Transfers until `remaining` bytes (or end of file when `remaining` is 0)
+/// in `sendfile(2)` calls of at most 0.5 GB, stopping when the socket would
+/// block or a call fails.
+fn sendfile_loop(
+    mut offset: u64,
     mut remaining: usize,
-) -> BifRet<'call> {
+    mut chunk: impl FnMut(&mut u64, usize) -> io::Result<usize>,
+) -> SendfileRun {
     const CHUNK: usize = 0x2000_0000;
+    let whole_file = remaining == 0;
+    let mut calls = Vec::new();
+    let end = loop {
+        let want = if whole_file {
+            CHUNK
+        } else {
+            remaining.min(CHUNK)
+        };
+        let result = chunk(&mut offset, want);
+        calls.push(*result.as_ref().unwrap_or(&0));
+        match result {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                if !whole_file {
+                    remaining -= n;
+                    if remaining == 0 {
+                        break Ok(());
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    SendfileRun { calls, end }
+}
+
+/// Sends immutable archive bytes from `offset`, at most a 64 KiB quantum in
+/// at most four calls per slot, so a large source yields between selects.
+fn send_immutable(
+    sock: &CoreSocketBacking,
+    bytes: &[u8],
+    mut offset: u64,
+    remaining: usize,
+) -> SendfileRun {
     const IMMUTABLE_QUANTUM: usize = 64 * 1024;
     const IMMUTABLE_ATTEMPTS: usize = 4;
-    let whole_file = remaining == 0;
+    let available = usize::try_from(offset)
+        .ok()
+        .and_then(|start| bytes.len().checked_sub(start))
+        .unwrap_or(0);
+    let target_total = if remaining == 0 {
+        available
+    } else {
+        remaining.min(available)
+    };
+    let mut calls = Vec::new();
     let mut sent = 0usize;
-    let counters = res.counters.sendfile();
-    let outcome = if let Ok(mut offset) = u64::try_from(offset) {
+    let mut attempts = 0usize;
+    let end = loop {
+        if sent >= target_total {
+            break Ok(());
+        }
+        if sent >= IMMUTABLE_QUANTUM || attempts >= IMMUTABLE_ATTEMPTS {
+            break Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let step = (target_total - sent).min(IMMUTABLE_QUANTUM - sent);
+        let start = offset as usize;
+        let result = sock.send_with_flags(&bytes[start..start + step], libc::MSG_NOSIGNAL);
+        let n = *result.as_ref().unwrap_or(&0);
+        calls.push(n);
+        sent += n;
+        match result {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                attempts += 1;
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    SendfileRun { calls, end }
+}
+
+/// Transfers from the selected source. A transfer from an OS descriptor can
+/// wait on the file's filesystem, so it runs on the dirty I/O pool over
+/// duplicates of the socket and file descriptors, and the caller keeps its
+/// writer turn until it finishes. Immutable bytes are sent inline.
+fn send_file_now<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    res: &CoreSocketResource,
+    offset: i64,
+    remaining: usize,
+) -> RequestBody<'call> {
+    let Ok(offset) = u64::try_from(offset) else {
+        // `sendfile(2)` rejects a negative offset.
+        let run = SendfileRun {
+            calls: vec![0],
+            end: Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        };
+        return RequestBody::Finished(sendfile_reply(env, res, args[1], run));
+    };
+    let job = {
         let guard = res
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(sock) = guard.as_ref() else {
-            return alloc_error_atom(env.ctx, env.atoms, "closed");
+            return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
         };
         let source = res
             .sendfile_source
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(input) = source.as_ref() else {
-            return alloc_error_atom(env.ctx, env.atoms, "closed");
+            return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
         };
         match input {
-            dreamvm_resources::SendfileSource::OsFd(fd) => loop {
-                let chunk = if whole_file {
-                    CHUNK
-                } else {
-                    remaining.min(CHUNK)
-                };
-                let result = sock.sendfile_chunk(fd, &mut offset, chunk);
-                let n = *result.as_ref().unwrap_or(&0);
-                sent += n;
-                counters.called(n, sent);
-                match result {
-                    Ok(0) => break Ok(()),
-                    Ok(n) => {
-                        if !whole_file {
-                            remaining -= n;
-                            if remaining == 0 {
-                                break Ok(());
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => break Err(e),
-                }
-            },
-            dreamvm_resources::SendfileSource::ImmutableBytes(bytes) => {
-                let available = usize::try_from(offset)
-                    .ok()
-                    .and_then(|start| bytes.len().checked_sub(start))
-                    .unwrap_or(0);
-                let target_total = if whole_file {
-                    available
-                } else {
-                    remaining.min(available)
-                };
-                let mut attempts = 0usize;
-                loop {
-                    if sent >= target_total {
-                        break Ok(());
-                    }
-                    if sent >= IMMUTABLE_QUANTUM || attempts >= IMMUTABLE_ATTEMPTS {
-                        break Err(io::Error::from(io::ErrorKind::WouldBlock));
-                    }
-                    let step = (target_total - sent).min(IMMUTABLE_QUANTUM - sent);
-                    let start = offset as usize;
-                    let result =
-                        sock.send_with_flags(&bytes[start..start + step], libc::MSG_NOSIGNAL);
-                    let n = *result.as_ref().unwrap_or(&0);
-                    sent += n;
-                    counters.called(n, sent);
-                    match result {
-                        Ok(0) => break Ok(()),
-                        Ok(n) => {
-                            attempts += 1;
-                            offset += n as u64;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => break Err(e),
-                    }
+            dreamvm_resources::SendfileSource::OsFd(fd) => {
+                match (sock.duplicate(), fd.try_clone()) {
+                    (Ok(out), Ok(input)) => Ok((out, input)),
+                    // Without duplicates the transfer runs inline.
+                    _ => Err(sendfile_loop(offset, remaining, |offset, count| {
+                        sock.sendfile_chunk(fd, offset, count)
+                    })),
                 }
             }
+            dreamvm_resources::SendfileSource::ImmutableBytes(bytes) => {
+                Err(send_immutable(sock, bytes, offset, remaining))
+            }
         }
-    } else {
-        // `sendfile(2)` rejects a negative offset.
-        counters.called(0, 0);
-        Err(io::Error::from_raw_os_error(libc::EINVAL))
     };
-    match outcome {
+    match job {
+        Ok((out, input)) => RequestBody::Parked(run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || {
+                sendfile_loop(offset, remaining, |offset, count| {
+                    sendfile_chunk(out.as_fd(), input.as_fd(), offset, count)
+                })
+            },
+            finish_sendfile_job,
+        )),
+        Err(run) => RequestBody::Finished(sendfile_reply(env, res, args[1], run)),
+    }
+}
+
+/// Finishes a dirty sendfile on the caller's scheduler: replies as an inline
+/// transfer would and ends the caller's writer turn.
+fn finish_sendfile_job<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    run: SendfileRun,
+) -> BifRet<'call> {
+    let (sock_v, ref_v) = (args[0], args[1]);
+    let res = extract_socket_handle(env.ctx, env.atoms, sock_v.raw())
+        .ok()
+        .and_then(|id| socket_registry_from_env(env).get_socket(id));
+    let ret = match res {
+        Some(res) => sendfile_reply(env, &res, ref_v, run),
+        None => alloc_error_atom(env.ctx, env.atoms, "closed"),
+    };
+    finish_parked_request(env, CoreRequestKind::Writer, sock_v, ref_v, ret)
+}
+
+/// Counts a transfer's calls in the sendfile counters, as each `sendfile(2)`
+/// counts in OTP's `essio_sendfile`, and replies: `{select, Sent}` when the
+/// socket would block, or, closing the selected source, `{ok, Sent}` or the
+/// error.
+fn sendfile_reply<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    res: &CoreSocketResource,
+    ref_v: BifVal<'call>,
+    run: SendfileRun,
+) -> BifRet<'call> {
+    let counters = res.counters.sendfile();
+    let mut so_far = 0usize;
+    for &n in &run.calls {
+        so_far += n;
+        counters.called(n, so_far);
+    }
+    let sent = run.sent();
+    match run.end {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
             let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
             let ret = handle_socket_would_block(
@@ -8395,9 +8531,31 @@ pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
         Some(_) if !socket_registry_from_env(env).is_net_unrestricted() => {
             SelectedIfaddrsHost::Error(io::Error::from_raw_os_error(libc::EACCES))
         }
-        Some(path) => crate::net::in_network_namespace(&path, || Ok(selected_getifaddrs_host()))
-            .unwrap_or_else(SelectedIfaddrsHost::Error),
+        // Opening the namespace file can wait (a FIFO's open waits for a
+        // writer), so the listing runs on the dirty I/O pool, as OTP runs
+        // `nif_getifaddrs` on its dirty I/O schedulers.
+        Some(path) => {
+            return run_dirty_job(
+                env,
+                args,
+                TypedDirtySchedule::Io,
+                move || {
+                    crate::net::in_network_namespace(&path, || Ok(selected_getifaddrs_host()))
+                        .unwrap_or_else(SelectedIfaddrsHost::Error)
+                },
+                reply_getifaddrs,
+            );
+        }
     };
+    reply_getifaddrs(env, args, host)
+}
+
+/// `{ok, [Interface]}` or `{error, Reason}` for `getifaddrs`.
+fn reply_getifaddrs<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    host: SelectedIfaddrsHost,
+) -> BifRet<'call> {
     match host {
         SelectedIfaddrsHost::Entries(entries) => {
             let mut items = Vec::with_capacity(entries.len());

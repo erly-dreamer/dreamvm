@@ -1738,4 +1738,201 @@ mod tests {
         assert!(!is_cold);
         assert_eq!(err_code, Some(BifErr::BadArg as u8));
     }
+
+    /// Adds the job's output to the native function's first argument.
+    fn finish_sum<'call>(
+        _env: &mut CoreBifEnv<'_, 'call, '_>,
+        args: &[BifVal<'call>],
+        output: i64,
+    ) -> BifRet<'call> {
+        let base = args[0].raw().as_small().expect("small argument");
+        BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(
+            base + output,
+        )))
+    }
+
+    fn pending_job(run: impl FnOnce() -> i64 + Send + 'static) -> DirtyCallSlot {
+        DirtyCallSlot::Pending(NativeDirtyJob {
+            schedule: TypedDirtySchedule::Io,
+            run: Box::new(move || {
+                Box::new(JobOutput {
+                    output: run(),
+                    finish: finish_sum,
+                })
+            }),
+        })
+    }
+
+    /// Calls the park for native job `job_id` with the native function's
+    /// arguments `[base]`, answering the result or `None` when it parked.
+    fn await_native_job(
+        region: &mut RegionOwner,
+        pid: RawWord,
+        job_id: i64,
+        base: i64,
+        atoms: &AtomTable,
+        resources: &SharedColdResourceTable,
+    ) -> Option<Result<RawWord, u8>> {
+        let (out, _) = region
+            .with_bif_ctx(|ctx| {
+                let tuple = alloc_tuple_in_heap(&mut ctx.heap, &[RawWord::small(base)]);
+                let mut env = make_env_with_resources(ctx, pid, atoms, resources);
+                let args = [
+                    BifVal::from_raw_unchecked_call(RawWord::small(0)),
+                    BifVal::from_raw_unchecked_call(RawWord::small(job_id)),
+                    BifVal::from_raw_unchecked_call(tuple),
+                ];
+                let ret = dirty_typed_park_await_slot(&mut env, &args);
+                if ret.is_cold_outcome() {
+                    let stash = take_pending_cold_outcome();
+                    assert!(matches!(stash.as_deref(), Some(BifColdOutcome::AwaitDirty)));
+                    return None;
+                }
+                Some(ret.into_result().map(|v| v.raw()).map_err(|e| e as u8))
+            })
+            .expect("bif ctx");
+        out
+    }
+
+    #[test]
+    fn a_native_job_runs_once_its_caller_parks_and_finishes_on_resumption() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = Arc::new(SharedColdResourceTable::new());
+        let key = resources.table_id();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let woke_tx = Mutex::new(woke_tx);
+        let _guard = register_dirty_bif_waker(
+            key,
+            Arc::clone(&atoms),
+            Arc::clone(&resources),
+            Arc::new(move |pid| {
+                let _ = woke_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send(pid);
+                true
+            }),
+        );
+        let vm = DIRTY_VM_WAKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .expect("registered");
+        let pid = RawWord::small(51);
+        let job_id = 5_100_i64;
+        let (ran_tx, ran_rx) = mpsc::channel();
+        vm.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(pid)
+            .or_default()
+            .insert(
+                job_id as u64,
+                pending_job(move || {
+                    let _ = ran_tx.send(std::thread::current().name().map(str::to_owned));
+                    40
+                }),
+            );
+        assert!(
+            ran_rx.try_recv().is_err(),
+            "a pending job waits for its caller to park"
+        );
+
+        let mut region = RegionOwner::with_capacity(4096, 256);
+        assert_eq!(
+            await_native_job(&mut region, pid, job_id, 2, &atoms, &resources),
+            None,
+            "the first entry submits the job and parks"
+        );
+        let worker = ran_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("job ran");
+        assert!(
+            worker.is_some_and(|name| name.starts_with("dream-typed-dirty-io")),
+            "the job runs on the dirty I/O pool"
+        );
+        assert_eq!(woke_rx.recv_timeout(Duration::from_secs(5)), Ok(pid));
+
+        assert_eq!(
+            await_native_job(&mut region, pid, job_id, 2, &atoms, &resources),
+            Some(Ok(RawWord::small(42))),
+            "the resumed caller finishes with the job's output and its own arguments"
+        );
+        assert_eq!(in_flight_dirty_bif_count(key), 0);
+    }
+
+    #[test]
+    fn an_exiting_caller_drops_its_pending_native_job() {
+        struct DropFlag(Arc<AtomicUsize>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = Arc::new(SharedColdResourceTable::new());
+        let key = resources.table_id();
+        let _guard = register_dirty_bif_waker(key, atoms, resources, test_waker());
+        let vm = DIRTY_VM_WAKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .expect("registered");
+        let pid = RawWord::small(52);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let held = DropFlag(Arc::clone(&dropped));
+        vm.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(pid)
+            .or_default()
+            .insert(
+                1,
+                pending_job(move || {
+                    drop(held);
+                    0
+                }),
+            );
+
+        on_actor_exit_dirty_bif(key, pid);
+
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "what the job held is released"
+        );
+        assert_eq!(in_flight_dirty_bif_count(key), 0);
+    }
+
+    #[test]
+    fn without_a_vm_a_native_job_runs_inline() {
+        let atoms = AtomTable::with_bootstrap();
+        let mut region = RegionOwner::with_capacity(4096, 256);
+        let (out, _) = region
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(
+                    ctx,
+                    RawWord::small(1),
+                    &atoms,
+                    fallback_ets_registry(),
+                );
+                let args = [BifVal::from_raw_unchecked_call(RawWord::small(1))];
+                let caller = std::thread::current().id();
+                let ret = run_dirty_job(
+                    &mut env,
+                    &args,
+                    TypedDirtySchedule::Io,
+                    move || {
+                        assert_eq!(std::thread::current().id(), caller);
+                        6
+                    },
+                    finish_sum,
+                );
+                ret.into_result().map(|v| v.raw()).ok()
+            })
+            .expect("bif ctx");
+        assert_eq!(out, Some(RawWord::small(7)));
+    }
 }

@@ -276,15 +276,45 @@ pub(super) fn queued_request<'ctx, 'call, 'vm>(
     ref_v: BifVal<'call>,
     body: impl FnOnce(&mut CoreBifEnv<'ctx, 'call, 'vm>) -> BifRet<'call>,
 ) -> BifRet<'call> {
+    queued_request_parking(env, kind, sock_v, ref_v, |env| {
+        RequestBody::Finished(body(env))
+    })
+}
+
+/// How a queued operation's body ended.
+pub(super) enum RequestBody<'call> {
+    /// The operation finished; the queue moves on now.
+    Finished(BifRet<'call>),
+    /// The caller parked on a dirty job, keeping its turn; the job's finisher
+    /// calls [`finish_parked_request`].
+    Parked(BifRet<'call>),
+}
+
+impl<'call> RequestBody<'call> {
+    fn into_ret(self) -> BifRet<'call> {
+        match self {
+            Self::Finished(ret) | Self::Parked(ret) => ret,
+        }
+    }
+}
+
+/// [`queued_request`] for a `body` that may park its caller on a dirty job.
+pub(super) fn queued_request_parking<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    kind: CoreRequestKind,
+    sock_v: BifVal<'call>,
+    ref_v: BifVal<'call>,
+    body: impl FnOnce(&mut CoreBifEnv<'ctx, 'call, 'vm>) -> RequestBody<'call>,
+) -> BifRet<'call> {
     let Ok((id, res)) = resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) else {
-        return body(env);
+        return body(env).into_ret();
     };
     let pid = env.self_pid;
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     if select_ref.is_none() {
         // Only a reader's `zero` poll takes part without a handle.
         if kind != CoreRequestKind::Reader || !atom_eq(env.atoms, ref_v.raw(), "zero") {
-            return body(env);
+            return body(env).into_ret();
         }
         let (waiting, held_by_other) = {
             let mut requests = res.requests();
@@ -314,7 +344,46 @@ pub(super) fn queued_request<'ctx, 'call, 'vm>(
             CoreRequestEntry::AlreadyQueued => return raise_invalid_state(env),
         }
     }
-    let ret = body(env);
+    let ret = match body(env) {
+        RequestBody::Finished(ret) => ret,
+        RequestBody::Parked(ret) => return ret,
+    };
+    finish_request(env, kind, id, &res, select_ref, ret)
+}
+
+/// Ends a parked writer's turn once its dirty job has finished with `ret`.
+pub(super) fn finish_parked_request<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    kind: CoreRequestKind,
+    sock_v: BifVal<'call>,
+    ref_v: BifVal<'call>,
+    ret: BifRet<'call>,
+) -> BifRet<'call> {
+    let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
+    let Some(id) = extract_socket_handle(env.ctx, env.atoms, sock_v.raw()).ok() else {
+        return ret;
+    };
+    match (
+        select_ref,
+        super::socket_registry_from_env(env).get_socket(id),
+    ) {
+        (Some(select_ref), Some(res)) => finish_request(env, kind, id, &res, Some(select_ref), ret),
+        // Without a handle the operation never joined the queue.
+        _ => ret,
+    }
+}
+
+/// Moves the `kind` queue on after the current requestor's operation ended
+/// with `ret`, aborting the waiting requestors when it failed.
+fn finish_request<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    kind: CoreRequestKind,
+    id: ColdHandleId,
+    res: &CoreSocketResource,
+    select_ref: Option<u64>,
+    ret: BifRet<'call>,
+) -> BifRet<'call> {
+    let pid = env.self_pid;
     let failure = failure_reason(env, ret);
     // `send_check_fail` keeps the writer and its queue on EINVAL.
     if kind == CoreRequestKind::Writer && failure == Some("einval") {
