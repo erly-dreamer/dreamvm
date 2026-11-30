@@ -422,6 +422,43 @@ mod tests {
     }
 
     #[test]
+    fn fresh_install_that_differs_from_the_source_digest_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("dreamvm-test-source");
+        let entry = tmp.path().join("erl-test-entry");
+        let marker = tmp.path().join("erl-test-owner");
+        std::fs::write(&source, b"dream").unwrap();
+        let stale_digest = super::digest_file(&source).unwrap().replace('0', "1");
+
+        let outcome =
+            super::create_regular_entry(&entry, &marker, &source, &stale_digest, false, false);
+
+        assert!(matches!(outcome, super::Outcome::Error(_)), "{outcome:?}");
+        assert!(!entry.exists());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn owner_marker_state_tells_missing_from_mismatched() {
+        use super::MarkerState;
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("owner");
+        assert_eq!(
+            super::owner_marker_state(&marker, "d"),
+            Ok(MarkerState::Missing)
+        );
+        super::create_owner_marker(&marker, "d").unwrap();
+        assert_eq!(
+            super::owner_marker_state(&marker, "d"),
+            Ok(MarkerState::Matches)
+        );
+        assert_eq!(
+            super::owner_marker_state(&marker, "e"),
+            Ok(MarkerState::Differs)
+        );
+    }
+
+    #[test]
     fn failed_owner_record_creation_removes_only_the_entry_just_created() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("dreamvm-test-source");
@@ -999,6 +1036,23 @@ fn create_regular_entry(
         if let Err(error) = hard_link_or_copy(source, entry_path) {
             return Outcome::Error(format!("cannot create the executable entry: {error}"));
         }
+        match digest_file(entry_path) {
+            Ok(installed) if installed == source_digest => {}
+            Ok(installed) => {
+                return Outcome::Error(cleanup_created_entry(
+                    entry_path,
+                    &installed,
+                    "the installed entry does not match the source executable",
+                ));
+            }
+            Err(error) => {
+                return Outcome::Error(cleanup_created_entry(
+                    entry_path,
+                    source_digest,
+                    &format!("cannot verify the installed entry: {error}"),
+                ));
+            }
+        }
         if let Err(error) = create_owner_marker(marker_path, source_digest) {
             return Outcome::Error(cleanup_created_entry(
                 entry_path,
@@ -1023,15 +1077,13 @@ fn create_regular_entry(
         }
     };
     if entry_digest == source_digest {
-        return match owner_marker_matches(marker_path, &entry_digest) {
-            Ok(true) => Outcome::Exists,
-            Ok(false) => {
-                if marker_path.exists() {
-                    return Outcome::Error(format!(
-                        "ownership record {} does not match the command entry; remove it manually",
-                        marker_path.display()
-                    ));
-                }
+        return match owner_marker_state(marker_path, &entry_digest) {
+            Ok(MarkerState::Matches) => Outcome::Exists,
+            Ok(MarkerState::Differs) => Outcome::Error(format!(
+                "ownership record {} does not match the command entry; remove it manually",
+                marker_path.display()
+            )),
+            Ok(MarkerState::Missing) => {
                 if list {
                     return Outcome::WouldAdopt;
                 }
@@ -1046,8 +1098,8 @@ fn create_regular_entry(
         };
     }
 
-    let owned = match owner_marker_matches(marker_path, &entry_digest) {
-        Ok(owned) => owned,
+    let owned = match owner_marker_state(marker_path, &entry_digest) {
+        Ok(state) => state == MarkerState::Matches,
         Err(error) => return Outcome::Error(error),
     };
     if !owned {
@@ -1101,7 +1153,17 @@ fn create_owner_marker(path: &Path, digest: &str) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(path)?;
-    file.write_all(owner_record(digest).as_bytes())
+    if let Err(error) = file.write_all(owner_record(digest).as_bytes()) {
+        drop(file);
+        return Err(match std::fs::remove_file(path) {
+            Ok(()) => error,
+            Err(cleanup) => std::io::Error::other(format!(
+                "{error}; the incomplete ownership record {} could not be removed: {cleanup}",
+                path.display()
+            )),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(any(not(unix), test))]
@@ -1120,8 +1182,17 @@ fn adopt_regular_entry(entry_path: &Path, marker_path: &Path, digest: &str) -> R
     }
 }
 
+/// What an ownership record says about a command entry's digest.
 #[cfg(any(not(unix), test))]
-fn owner_marker_matches(path: &Path, digest: &str) -> Result<bool, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum MarkerState {
+    Missing,
+    Matches,
+    Differs,
+}
+
+#[cfg(any(not(unix), test))]
+fn owner_marker_state(path: &Path, digest: &str) -> Result<MarkerState, String> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => {}
         Ok(_) => {
@@ -1130,7 +1201,9 @@ fn owner_marker_matches(path: &Path, digest: &str) -> Result<bool, String> {
                 path.display()
             ));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MarkerState::Missing);
+        }
         Err(error) => {
             return Err(format!(
                 "cannot inspect ownership record {}: {error}",
@@ -1140,7 +1213,11 @@ fn owner_marker_matches(path: &Path, digest: &str) -> Result<bool, String> {
     }
     let record = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read ownership record {}: {error}", path.display()))?;
-    Ok(record == owner_record(digest))
+    Ok(if record == owner_record(digest) {
+        MarkerState::Matches
+    } else {
+        MarkerState::Differs
+    })
 }
 
 #[cfg(any(not(unix), test))]
@@ -1407,11 +1484,16 @@ fn copy_new(source: &Path, destination: &Path) -> std::io::Result<()> {
         .create_new(true)
         .open(destination)?;
     if let Err(error) = std::io::copy(&mut source_file, &mut destination_file)
-        .and_then(|_| std::fs::set_permissions(destination, source_permissions))
+        .and_then(|_| destination_file.set_permissions(source_permissions))
     {
         drop(destination_file);
-        let _ = std::fs::remove_file(destination);
-        return Err(error);
+        return Err(match std::fs::remove_file(destination) {
+            Ok(()) => error,
+            Err(cleanup) => std::io::Error::other(format!(
+                "{error}; the incomplete copy {} could not be removed: {cleanup}",
+                destination.display()
+            )),
+        });
     }
     Ok(())
 }
