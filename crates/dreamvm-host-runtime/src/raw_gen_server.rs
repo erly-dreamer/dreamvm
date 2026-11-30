@@ -1153,6 +1153,24 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         let _ = from.reply_in_turn(self.raw_pid, value, &mut self.sent);
     }
 
+    /// Sends a callback's reply and keeps `state`, or stops the server with
+    /// `system_limit` when the reply is not a term this VM can build, as
+    /// [`Self::exit_step`] does for such an exit reason.
+    fn reply_then(
+        &mut self,
+        from: ReplyTo,
+        value: &EtfTerm,
+        state: G::State,
+    ) -> Result<G::State, ServiceTurnStep> {
+        match from.reply_in_turn(self.raw_pid, value, &mut self.sent) {
+            Err(ReplyError::TermConversion(_)) => {
+                let reason = EtfTerm::Atom(Atom::known("system_limit"));
+                Err(self.stop(&reason, state))
+            }
+            Ok(()) | Err(ReplyError::VmStopped) => Ok(state),
+        }
+    }
+
     fn stop(&mut self, reason: &EtfTerm, state: G::State) -> ServiceTurnStep {
         match self.callback(|ctx| G::terminate(reason, state, ctx)) {
             Ok(()) => self.exit_step(reason),
@@ -1177,24 +1195,28 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
 
     fn apply_call_reply(&mut self, reply: CallReply<G::State>) -> ServiceTurnStep {
         match reply {
-            CallReply::Reply { from, reply, state } => {
-                self.reply(from, &reply);
-                self.after_callback(state, None)
-            }
+            CallReply::Reply { from, reply, state } => match self.reply_then(from, &reply, state) {
+                Ok(state) => self.after_callback(state, None),
+                Err(stopped) => stopped,
+            },
             CallReply::ReplyTimeout {
                 from,
                 reply,
                 state,
                 after_ms,
-            } => {
-                self.reply(from, &reply);
-                self.after_callback(state, Some(after_ms))
-            }
+            } => match self.reply_then(from, &reply, state) {
+                Ok(state) => self.after_callback(state, Some(after_ms)),
+                Err(stopped) => stopped,
+            },
             CallReply::ReplyHibernate { from, reply, state } => {
-                self.reply(from, &reply);
-                self.cancel_timeout();
-                self.hibernate(state);
-                ServiceTurnStep::YieldMore
+                match self.reply_then(from, &reply, state) {
+                    Ok(state) => {
+                        self.cancel_timeout();
+                        self.hibernate(state);
+                        ServiceTurnStep::YieldMore
+                    }
+                    Err(stopped) => stopped,
+                }
             }
             CallReply::NoReply { state } => self.after_callback(state, None),
             CallReply::NoReplyTimeout { state, after_ms } => {
@@ -1932,10 +1954,15 @@ mod timeout_timer_tests {
 
         fn handle_call(state: (), call: Call, _context: &mut Context<'_>) -> CallReply<()> {
             let reply = EtfTerm::Atom(Atom::known("ok"));
-            if matches!(&call.request, EtfTerm::Atom(a) if a.as_str() == "arm") {
-                call.reply_timeout(reply, state, 60_000)
-            } else {
-                call.reply(reply, state)
+            match &call.request {
+                EtfTerm::Atom(a) if a.as_str() == "arm" => call.reply_timeout(reply, state, 60_000),
+                // A map with a repeated key is not a term the VM can build.
+                EtfTerm::Atom(a) if a.as_str() == "unbuildable" => {
+                    let key = EtfTerm::Atom(Atom::known("k"));
+                    let map = EtfTerm::Map(vec![(key.clone(), EtfTerm::Nil), (key, EtfTerm::Nil)]);
+                    call.reply(map, state)
+                }
+                _ => call.reply(reply, state),
             }
         }
 
@@ -1984,6 +2011,24 @@ mod timeout_timer_tests {
         assert_eq!(timers.armed_count(), 1, "re-arming replaces the timer");
         ask("plain");
         assert_eq!(timers.armed_count(), 0, "a cleared timeout keeps no timer");
+        let _ = vm.stop_blocking();
+    }
+
+    /// A reply the VM cannot build stops the server with `system_limit`
+    /// instead of leaving its caller without an answer.
+    #[test]
+    fn an_unbuildable_reply_stops_the_server_with_system_limit() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::gen_server::<Arming>(EtfTerm::Nil))
+            .expect("raw service starts");
+        let answer = service.call_blocking(Ask("unbuildable"), Duration::from_secs(5));
+        assert!(
+            matches!(&answer, Err(crate::sdk::CallError::ServerDown(reason))
+                if reason.as_atom() == Some(Atom::known("system_limit"))),
+            "{answer:?}"
+        );
         let _ = vm.stop_blocking();
     }
 }
