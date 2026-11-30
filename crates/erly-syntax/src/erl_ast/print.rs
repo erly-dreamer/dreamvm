@@ -30,6 +30,11 @@ use crate::erl_ast::type_expr::{
 // ---------------------------------------------------------------------------
 
 /// Pretty-print a parsed [`Module`] back to Erlang source.
+///
+/// The printer expects the shapes [`parse_forms`](crate::erl_ast::parse_forms)
+/// produces. A hand-built tree must keep them; for example, a
+/// [`Form::Function`] with no clauses prints as a lone `.` that no
+/// Erlang parser accepts.
 pub fn print_module(module: &Module) -> String {
     let mut p = Printer::new();
     for form in &module.forms {
@@ -39,6 +44,9 @@ pub fn print_module(module: &Module) -> String {
 }
 
 /// Pretty-print a single [`Form`] back to Erlang source.
+///
+/// As with [`print_module`], the form must have a shape the parser
+/// produces.
 pub fn print_form(form: &Form) -> String {
     let mut p = Printer::new();
     p.print_form(form);
@@ -138,54 +146,28 @@ fn print_atom(p: &mut Printer, atom: &Atom) {
     erly_symbols::push_atom_name(&mut p.buf, atom.as_str());
 }
 
-/// Print a string literal `"..."`. For non-ASCII codepoints, fall back
-/// to a list-of-integers representation so the output is always safe ASCII.
+/// Print a string literal `"..."` in ASCII, escaping quotes, backslashes,
+/// control characters, and non-ASCII codepoints.
+///
+/// The output always stays a string literal, never an integer list: a
+/// string is the only list spelling a binary segment accepts
+/// (`<<"\x{E9}"/utf8>>`).
 fn print_string(p: &mut Printer, codepoints: &[u32]) {
-    // If any codepoint is non-ASCII or a non-printable control character
-    // that cannot be represented safely in a quoted Erlang string, emit a
-    // list of integers instead.
-    let all_printable_ascii = codepoints.iter().all(|&cp| (0x20..0x80).contains(&cp));
-    if all_printable_ascii {
-        p.push_char('"');
-        for &cp in codepoints {
-            match cp {
-                34 => p.push("\\\""), // '"'
-                92 => p.push("\\\\"), // '\\'
-                // Control characters in the printable-ASCII range are
-                // excluded above (cp >= 0x20 guard), so these are unreachable
-                // from well-formed input; kept for completeness.
-                8 => p.push("\\b"),  // BS
-                12 => p.push("\\f"), // FF
-                10 => p.push("\\n"), // LF
-                13 => p.push("\\r"), // CR
-                9 => p.push("\\t"),  // HT
-                // cp is in 0x20..0x7F, not '"' or '\\', so it is a printable
-                // ASCII character that can be embedded safely.
-                other => {
-                    // Safety: `other` is in 0x20..0x7F (guaranteed by the
-                    // all_printable_ascii guard and the non-control-char
-                    // checks above). Cast through u8 is exact.
-                    p.push_char(char::from_u32(other).expect("guarded by all_printable_ascii"))
-                }
-            }
+    p.push_char('"');
+    for &cp in codepoints {
+        match cp {
+            0x22 => p.push("\\\""),
+            0x5C => p.push("\\\\"),
+            0x08 => p.push("\\b"),
+            0x09 => p.push("\\t"),
+            0x0A => p.push("\\n"),
+            0x0C => p.push("\\f"),
+            0x0D => p.push("\\r"),
+            0x20..=0x7E => p.push_char(char::from(cp as u8)),
+            other => p.push_fmt(format_args!("\\x{{{other:X}}}")),
         }
-        p.push_char('"');
-    } else {
-        // Emit as a list of integers: [65, 66, ...]
-        print_integer_list(p, codepoints);
     }
-}
-
-/// Emit `[N1, N2, ...]` for a sequence of codepoints (non-ASCII fallback).
-fn print_integer_list(p: &mut Printer, codepoints: &[u32]) {
-    p.push_char('[');
-    for (i, &cp) in codepoints.iter().enumerate() {
-        if i > 0 {
-            p.push(", ");
-        }
-        p.push_display(cp);
-    }
-    p.push_char(']');
+    p.push_char('"');
 }
 
 /// Print a BigInt as a decimal string, with optional `-` prefix.
@@ -634,8 +616,11 @@ impl Printer {
                     if i > 0 {
                         self.push(", ");
                     }
-                    if i == bytes.len() - 1 {
-                        self.push_fmt(format_args!("{b}:{bits_in_last_byte}"));
+                    if i == bytes.len() - 1 && bits_in_last_byte != 8 {
+                        // The final byte's significant bits are its high
+                        // bits; the segment value is those bits alone.
+                        let value = b >> (8 - bits_in_last_byte);
+                        self.push_fmt(format_args!("{value}:{bits_in_last_byte}"));
                     } else {
                         self.push_display(b);
                     }
@@ -825,7 +810,8 @@ impl Printer {
                     }
                     self.push_char('\n');
                     self.push("    ");
-                    print_atom(self, name);
+                    // The binder is a variable (`fun Fact(N) -> ...`).
+                    self.push(name.as_str());
                     self.print_lambda_clause(clause);
                 }
                 self.push("\nend");
@@ -875,7 +861,7 @@ impl Printer {
                     }
                     self.print_receive_after(after);
                 }
-                self.push("end");
+                self.push("\nend");
             }
             Expr::Try {
                 body,
@@ -976,17 +962,7 @@ impl Printer {
                 ..
             } => {
                 self.push("#{");
-                for (i, e) in entries.iter().enumerate() {
-                    if i > 0 {
-                        self.push(", ");
-                    }
-                    self.print_expr(&e.key);
-                    match e.kind {
-                        MapEntryKind::Assoc => self.push(" => "),
-                        MapEntryKind::Exact => self.push(" := "),
-                    }
-                    self.print_expr(&e.value);
-                }
+                self.print_map_entries(entries);
                 self.push(" || ");
                 self.print_qualifiers(qualifiers);
                 self.push_char('}');
@@ -994,18 +970,15 @@ impl Printer {
         }
     }
 
-    fn print_cons_tail(&mut self, tail: &Expr) {
-        match tail {
-            Expr::Nil { .. } => {}
-            Expr::Cons { head, tail, .. } => {
-                self.push(", ");
-                self.print_expr(head);
-                self.print_cons_tail(tail);
-            }
-            other => {
-                self.push(" | ");
-                self.print_expr(other);
-            }
+    fn print_cons_tail(&mut self, mut tail: &Expr) {
+        while let Expr::Cons { head, tail: rest, .. } = tail {
+            self.push(", ");
+            self.print_expr(head);
+            tail = rest;
+        }
+        if !matches!(tail, Expr::Nil { .. }) {
+            self.push(" | ");
+            self.print_expr(tail);
         }
     }
 
@@ -1024,10 +997,10 @@ impl Printer {
     }
 
     fn print_bin_element(&mut self, el: &BinElement) {
-        self.print_expr(&el.value);
+        self.print_bin_operand(&el.value);
         if let Some(ref sz) = el.size {
             self.push_char(':');
-            self.print_expr(sz);
+            self.print_bin_operand(sz);
         }
         if !el.type_specs.is_empty() {
             self.push_char('/');
@@ -1037,6 +1010,33 @@ impl Printer {
                 }
                 self.print_bin_type_spec(spec);
             }
+        }
+    }
+
+    /// Print a segment value or size. The grammar admits only a primary
+    /// expression there (`<<X:8>>`, `<<"ab">>`), so anything else, including
+    /// a negative number, is parenthesised: `<<(X + 1):(N * 8)>>`.
+    fn print_bin_operand(&mut self, expr: &Expr) {
+        let primary = match expr {
+            Expr::Integer { value, .. } => *value >= 0,
+            Expr::BigInteger { value, .. } => value.sign != Sign::Negative,
+            Expr::Float { value, .. } => value.value() >= 0.0,
+            Expr::Atom { .. }
+            | Expr::Char { .. }
+            | Expr::String { .. }
+            | Expr::Var { .. }
+            | Expr::Nil { .. }
+            | Expr::Tuple { .. }
+            | Expr::Cons { .. }
+            | Expr::Bin { .. } => true,
+            _ => false,
+        };
+        if primary {
+            self.print_expr(expr);
+        } else {
+            self.push_char('(');
+            self.print_expr(expr);
+            self.push_char(')');
         }
     }
 
@@ -1109,12 +1109,10 @@ impl Printer {
     }
 
     fn print_if_clause(&mut self, clause: &Clause) {
-        // `if` clauses have no patterns. The guards ARE the condition --
-        // no `when` keyword, just the guard sequence directly.
-        // Each `;`-separated alternative is joined with `;` (already handled
-        // by the caller's semicolons between clauses).
-        // Within a single `if` clause, multiple guards are separated by `;`
-        // and tests within a guard by `,`.
+        // `if` clauses have no patterns: the guard sequence is the
+        // condition, with no `when` keyword. The caller separates clauses
+        // with `;\n`; within this clause, guards are separated by `; `
+        // and the tests within a guard by `, `.
         for (i, guard_group) in clause.guards.iter().enumerate() {
             if i > 0 {
                 self.push("; ");
@@ -1131,10 +1129,23 @@ impl Printer {
     }
 
     fn print_catch_clause(&mut self, clause: &Clause) {
-        // Catch clauses have a single pattern (which may be a tuple
-        // `{Class, Reason, Stack}` or just a pattern).
-        if let Some(pat) = clause.patterns.first() {
-            self.print_expr(pat);
+        // The parser stores every catch pattern as the tuple
+        // `{Class, Reason, Stack}`, with `throw` for an unqualified pattern
+        // and `_` for an absent stacktrace. Print it back as
+        // `Class:Reason:Stack`; the tuple itself would be read as a thrown
+        // tuple.
+        match clause.patterns.first() {
+            Some(Expr::Tuple { elements, .. }) if elements.len() == 3 => {
+                self.print_expr(&elements[0]);
+                self.push_char(':');
+                self.print_expr(&elements[1]);
+                if !matches!(&elements[2], Expr::Var { name, .. } if name.as_str() == "_") {
+                    self.push_char(':');
+                    self.print_expr(&elements[2]);
+                }
+            }
+            Some(pat) => self.print_expr(pat),
+            None => {}
         }
         self.print_guard_seq(&clause.guards);
         self.push(" ->\n        ");
@@ -1146,7 +1157,6 @@ impl Printer {
         self.print_expr(&after.timeout);
         self.push(" ->\n        ");
         self.print_body(&after.body);
-        self.push_char('\n');
     }
 
     fn print_qualifiers(&mut self, qualifiers: &[Qualifier]) {

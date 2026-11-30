@@ -23,8 +23,8 @@ use crate::erl_ast::type_expr::{FunctionTypeShape, TypeConstraint, TypeExpr};
 ///   and OTP assigns its own on recompile.
 /// - **Literal canonicalisation.** `Cons` chains of non-negative
 ///   `Integer` codepoints terminated by `Nil` are collapsed to
-///   [`Expr::String`], matching what the printer emits for non-ASCII
-///   strings.
+///   [`Expr::String`], so a string and the integer list it denotes
+///   compare equal.
 /// - **Char canonicalisation.** [`Expr::Char`] and [`TypeExpr::Char`]
 ///   are collapsed to the integer form, matching how OTP re-parses
 ///   the pretty-printer's integer output.
@@ -400,9 +400,8 @@ fn normalise_qualifier(q: Qualifier) -> Qualifier {
 /// Normalise an expression: erase annos and canonicalise literals.
 ///
 /// Literal canonicalisation: Cons chains of Integer codepoints terminated
-/// by Nil are collapsed to Expr::String.  This handles non-ASCII strings
-/// that the printer emits as `[C1, C2, ...]` which OTP recompiles to Cons
-/// chains (see print.rs::print_string for the inverse direction).
+/// by Nil are collapsed to Expr::String, so a string and the integer list
+/// it denotes compare equal.
 fn normalise_expr(expr: Expr) -> Expr {
     match expr {
         Expr::Atom { value, .. } => Expr::Atom {

@@ -17,9 +17,7 @@
 //     The pretty-printer emits no line numbers; OTP assigns its own on
 //     recompile, so the line values will differ.
 //   - Cons chains of Integer codepoints terminated by Nil are normalised
-//     to Expr::String.  The printer emits non-ASCII String literals as
-//     integer lists ([C1, C2, ...]) which OTP recompiles to Cons chains.
-//     Canonical form is Expr::String so both sides unify.
+//     to Expr::String, so a string and the integer list it denotes unify.
 //   - Form::File paths are normalised to basename only.  The probe's
 //     normalise_file_attrs does this on the ETF before sending it back;
 //     we do the same to the original Module so both sides carry just the
@@ -55,8 +53,8 @@ static TEST_SIMPLE_BEAM: &[u8] =
 static GLEAM_BEAM: &[u8] =
     include_bytes!("../../../erly-symbols/tests/fixtures/cross_lang_calls_gleam.beam");
 
-// From erly-erl-rewrite -- these exercise the constructs the clause-separator
-// bug (case/if/receive/try/maybe) and the spurious `when`-prefix bug touched.
+// From erly-erl-rewrite -- these exercise case and if clause separators and
+// guards.
 static BOOL_OPS_BEAM: &[u8] = include_bytes!("../fixtures/bool_ops.beam");
 static CASE_IF_BEAM: &[u8] = include_bytes!("../fixtures/case_if.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
@@ -67,6 +65,12 @@ static NESTED_BEAM: &[u8] = include_bytes!("../fixtures/nested.beam");
 // an undeclared field) and emit the spec's named target once, with bare
 // signatures after each `;`.
 static RECORDS_AND_SPECS_BEAM: &[u8] = include_bytes!("../fixtures/records_and_specs.beam");
+// Constructs whose printed text must keep its grammatical role: receive
+// with and without `after`, a named fun's variable binder, qualified and
+// unqualified catch patterns, compound binary segment values and sizes,
+// escaped and non-ASCII strings in lists and binary segments, bitstring
+// attribute values, and folded type constants.
+static PRINTER_SYNTAX_BEAM: &[u8] = include_bytes!("../fixtures/printer_syntax.beam");
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -110,6 +114,11 @@ fn nested_round_trips() {
 #[test]
 fn records_and_specs_round_trips() {
     assert_round_trips(RECORDS_AND_SPECS_BEAM, "records_and_specs");
+}
+
+#[test]
+fn printer_syntax_round_trips() {
+    assert_round_trips(PRINTER_SYNTAX_BEAM, "printer_syntax");
 }
 
 /// Float literals the printer has to render so `erl_scan` reads them

@@ -30,9 +30,9 @@
 //     avoid the fixed-depth recursion limit blowing up test time.
 //   BinOp (non-arithmetic: Send, list ops): operator precedence
 //     interaction with parenthesisation needs more investigation.
-//   String with non-ASCII codepoints: the printer emits integer-list
-//     fallback that the equivalence normaliser handles, but the
-//     round-trip through OTP has encoding subtleties for rare codepoints.
+//   String with non-ASCII or control codepoints: the printer escapes
+//     them; the `printer_syntax` fixture in erl_ast_round_trip_realotp.rs
+//     covers that round trip.
 //   BigInteger / Float / Char: parseable and printable, but floating-
 //     point representation and character-escape rules in the OTP scanner
 //     add equivalence edge cases that need dedicated study.
