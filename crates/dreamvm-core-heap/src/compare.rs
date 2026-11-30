@@ -12,12 +12,13 @@ use core::cmp::Ordering;
 use core::hint::cold_path;
 
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_NATIVE_FUN, EMPTY_TUPLE_RAW,
-    FLATMAP_FLAG_ALL_ATOMS, FunIdentityTable, FunUniq, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
-    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord,
-    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable, NodeSlot,
-    RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE, local_fun_entry,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_NATIVE_FUN,
+    CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FunIdentityTable, FunUniq,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
+    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
+    NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    TAG_TUPLE, local_fun_entry,
 };
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
@@ -697,8 +698,26 @@ fn beam_eq_exact_generic<
                         }
                     }
                     (HDR_CLOSURE, HDR_CLOSURE) => {
-                        let funs = tables.and_then(AtomTable::fun_table);
-                        let (ka, kb) = (FunKey::of(sa, ta, funs), FunKey::of(sb, tb, funs));
+                        // A loaded fun names its fun entry, one per module and MD5, and
+                        // its lambda: two loaded funs are one fun exactly when they name
+                        // the same pair, so only a decoded fun needs the fun table.
+                        let loaded = |hdr: RawWord| {
+                            HeaderWord(hdr.0).flags()
+                                & (CLOSURE_FLAG_HAS_MOD_ID
+                                    | CLOSURE_FLAG_WIRE_FUN
+                                    | CLOSURE_FLAG_EXT_FUN
+                                    | CLOSURE_FLAG_NATIVE_FUN)
+                                == CLOSURE_FLAG_HAS_MOD_ID
+                        };
+                        let (ka, kb) = if loaded(ha) && loaded(hb) {
+                            if ha != hb || ta.get(1) != tb.get(1) {
+                                return false;
+                            }
+                            (FunKey::of(sa, ta, None), FunKey::of(sb, tb, None))
+                        } else {
+                            let funs = tables.and_then(AtomTable::fun_table);
+                            (FunKey::of(sa, ta, funs), FunKey::of(sb, tb, funs))
+                        };
                         if !ka.same_entry(&kb) {
                             return false;
                         }

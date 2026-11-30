@@ -595,7 +595,8 @@ mod tests {
     use crate::cold_resources::{SharedColdResourceTable, alloc_cold_handle_in_heap};
     use crate::region::RegionOwner;
     use dreamvm_core_word::{
-        CLOSURE_FLAG_HAS_MOD_ID, FunIdentity, FunIdentityTable, FunLambda, SPACE_YOUNG,
+        CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_WIRE_FUN, FunIdentity, FunIdentityTable, FunLambda,
+        SPACE_YOUNG,
     };
 
     fn table_and_heap() -> (CorePersistentTermTable, RegionOwner, AtomTable) {
@@ -774,14 +775,13 @@ mod tests {
     }
 
     #[test]
-    fn closure_keys_look_up_and_no_op_across_generations_like_eqeq() {
+    fn closure_keys_look_up_and_no_op_through_decoded_copies_like_eqeq() {
         let funs = Arc::new(FunIdentityTable::default());
         let atoms = AtomTable::with_bootstrap();
         atoms.attach_fun_table(Arc::clone(&funs));
         let m_atom = atoms.intern("m");
-        // Two generations of the same module: the funs of the same lambda are
-        // one fun to `=:=`, while their raw words carry different generation
-        // ids.
+        // A loaded fun and its decoded copy are one fun to `=:=`, while their
+        // raw words differ.
         funs.record(
             70,
             FunIdentity {
@@ -794,18 +794,19 @@ mod tests {
                 }]),
             },
         );
-        funs.record(
-            71,
-            FunIdentity {
-                module_atom: m_atom,
-                uniq: [0x5A; 16],
-                lambdas: Box::new([FunLambda {
-                    index: 0,
-                    old_uniq: -11,
-                    arity: 0,
-                }]),
-            },
-        );
+        let decoded_copy = |heap: &mut HeapMut<'_>| {
+            let uniq = crate::binary::alloc_binary_raw(heap, &[0x5A; 16]);
+            heap.alloc_closure(
+                CLOSURE_FLAG_WIRE_FUN,
+                u64::from(m_atom),
+                &[
+                    RawWord::small(0),
+                    RawWord::small(-11),
+                    uniq,
+                    RawWord::local_pid(0, 1, 0),
+                ],
+            )
+        };
 
         // The helper's seed atom table has no fun table; this test carries its
         // own, with the two module generations recorded below.
@@ -821,11 +822,11 @@ mod tests {
             })
             .unwrap();
 
-        // A gen-2 fun of the same lambda looks the binding up, as `=:=` says.
+        // The decoded copy looks the binding up, as `=:=` says.
         let ((found, count), _) = owner
             .with_heap_mut(|heap| {
-                let gen2 = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 71, &[]);
-                let found = table.get(heap, &atoms, gen2);
+                let copy = decoded_copy(heap);
+                let found = table.get(heap, &atoms, copy);
                 let (count, _) = table.info();
                 (found, count)
             })
@@ -833,14 +834,14 @@ mod tests {
         assert_eq!(found, Some(stored_word), "lookup agrees with `=:=`");
         assert_eq!(count, 1);
 
-        // An equal write through the gen-2 fun changes nothing and keeps the
+        // An equal write through the decoded copy changes nothing and keeps the
         // stored object's identity.
         let ((identity_kept, count), _) = owner
             .with_heap_mut(|heap| {
-                let gen2 = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 71, &[]);
+                let copy = decoded_copy(heap);
                 let equal_value = heap.alloc_tuple(&[RawWord::atom(atoms.intern("v"))]);
-                table.put(heap, &atoms, gen2, equal_value).unwrap();
-                let kept = table.get(heap, &atoms, gen2);
+                table.put(heap, &atoms, copy, equal_value).unwrap();
+                let kept = table.get(heap, &atoms, copy);
                 let (count, _) = table.info();
                 (kept, count)
             })
@@ -852,12 +853,12 @@ mod tests {
         );
         assert_eq!(count, 1);
 
-        // `put_new` sees the key as present through the gen-2 fun.
+        // `put_new` sees the key as present through the decoded copy.
         let ((conflict, count), _) = owner
             .with_heap_mut(|heap| {
-                let gen2 = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 71, &[]);
+                let copy = decoded_copy(heap);
                 let other = heap.alloc_tuple(&[RawWord::atom(atoms.intern("other"))]);
-                let conflict = table.put_new(heap, &atoms, gen2, other);
+                let conflict = table.put_new(heap, &atoms, copy, other);
                 let (count, _) = table.info();
                 (conflict, count)
             })
@@ -868,8 +869,8 @@ mod tests {
         // Erasing through the gen-2 fun removes the one binding.
         let ((erased, count), _) = owner
             .with_heap_mut(|heap| {
-                let gen2 = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 71, &[]);
-                let erased = table.erase(heap, &atoms, gen2);
+                let copy = decoded_copy(heap);
+                let erased = table.erase(heap, &atoms, copy);
                 let (count, _) = table.info();
                 (erased, count)
             })
