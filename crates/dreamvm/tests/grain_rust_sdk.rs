@@ -2760,9 +2760,8 @@ mod cluster_sdk_tests {
         // on the owner, which keeps its unsaved hits, and no other node activates a copy that
         // would fence it.
         let on_third = cluster.member(&third).unwrap();
-        let activations = || {
-            [on_third, on_cut].map(|member| member.node().grain_info().total_activations)
-        };
+        let activations =
+            || [on_third, on_cut].map(|member| member.node().grain_info().total_activations);
         let before = activations();
         assert_eq!(
             on_third.node().grain_host().reconcile_branches(&key).await,
@@ -2799,7 +2798,11 @@ mod cluster_sdk_tests {
         // network splits again: the cut-off node starts a fresh branch.
         let quiet_key = quiet_from_owner.key().clone();
         assert_eq!(
-            on_cut.node().grain_host().reconcile_branches(&quiet_key).await,
+            on_cut
+                .node()
+                .grain_host()
+                .reconcile_branches(&quiet_key)
+                .await,
             Ok(1)
         );
         cluster

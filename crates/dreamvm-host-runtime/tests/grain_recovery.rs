@@ -379,7 +379,12 @@ fn sync_split_heal_and_reconcile<const MODE: u8>() {
         Ok(5),
         "{mode:?}: inactive main copy"
     );
-    assert!(store.list_branches(cold_main.key()).expect("branches").is_empty());
+    assert!(
+        store
+            .list_branches(cold_main.key())
+            .expect("branches")
+            .is_empty()
+    );
     assert_eq!(main.reconcile_sync_branches(cold_main.key()), Ok(0));
 }
 
@@ -447,7 +452,11 @@ fn a_failed_merge_fails_the_main_copy_activation() {
     host.quorum().set_voters(3, 2);
     let refused = Err(GrainError::InvalidKey("branch refused".into()));
     assert_eq!(grain.call_blocking(1, timeout), refused);
-    assert_eq!(grain.call_blocking(1, timeout), refused, "still no main copy");
+    assert_eq!(
+        grain.call_blocking(1, timeout),
+        refused,
+        "still no main copy"
+    );
     assert_eq!(store.list_branches(grain.key()).expect("branches").len(), 1);
 }
 
@@ -725,7 +734,12 @@ mod async_reconcile {
             Ok(5),
             "{mode:?}: inactive main copy"
         );
-        assert!(store.list_branches(cold_main.key()).expect("branches").is_empty());
+        assert!(
+            store
+                .list_branches(cold_main.key())
+                .expect("branches")
+                .is_empty()
+        );
         assert_eq!(main.reconcile_branches(cold_main.key()).await, Ok(0));
     }
 
