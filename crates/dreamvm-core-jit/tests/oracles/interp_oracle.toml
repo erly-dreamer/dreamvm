@@ -193,6 +193,7 @@ fixture = "exceptions"
 function = "raise_error"
 args = ["1"]
 expected_exception = "error"
+expected_reason = "1"
 
 # ---------------------------------------------------------------------------
 # jump_test fixture: branch/1 (v0.4 A1a -- jump opcode)

@@ -38,12 +38,52 @@ struct InterpOracleEntry {
     known_divergence: Option<String>,
 }
 
-fn parse_arg(s: &str) -> Term {
+fn parse_arg(s: &str) -> Result<Term, String> {
     let s = s.trim();
     if let Ok(i) = s.parse::<i64>() {
-        return integer_term(i);
+        return Ok(integer_term(i));
     }
-    parse_term_notation(s).unwrap_or_else(|e| panic!("failed to parse arg {s:?}: {e}"))
+    parse_term_notation(s).map_err(|e| format!("bad arg {s:?}: {e}"))
+}
+
+/// What a row expects, parsed from its notation strings.
+enum Expected {
+    Value(Term),
+    /// An exception's class and reason. Stacktraces are not part of the stored oracle.
+    Exception {
+        class: String,
+        reason: Term,
+    },
+}
+
+fn parse_expected(entry: &InterpOracleEntry) -> Result<Expected, String> {
+    match (
+        &entry.expected_value,
+        &entry.expected_exception,
+        &entry.expected_reason,
+    ) {
+        (Some(value), None, None) => parse_term_notation(value)
+            .map(Expected::Value)
+            .map_err(|e| format!("bad expected_value {value:?}: {e}")),
+        (None, Some(class), Some(reason)) => parse_term_notation(reason)
+            .map(|reason| Expected::Exception {
+                class: class.clone(),
+                reason,
+            })
+            .map_err(|e| format!("bad expected_reason {reason:?}: {e}")),
+        _ => Err(
+            "a row needs either expected_value, or expected_exception with expected_reason"
+                .to_string(),
+        ),
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic")
 }
 
 fn fixture_requires_otp_json(fixture: &str) -> bool {
@@ -51,6 +91,35 @@ fn fixture_requires_otp_json(fixture: &str) -> bool {
         fixture,
         "json_decode_unicode" | "json_differential" | "json_encode2_decode3"
     )
+}
+
+/// A fresh harness with `fixture_name` and the OTP modules it calls loaded.
+fn fixture_harness(fixture_name: &str) -> MicroCoreHarness {
+    let mut harness = MicroCoreHarness::new();
+    if fixture_requires_otp_json(fixture_name) {
+        harness.load_shared_fixture("otp/json");
+    }
+    if fixture_name == "bitstring_badarg" {
+        harness.load_shared_fixture("otp/binary");
+    }
+    if fixture_name == "base64_differential" {
+        harness.load_shared_fixture("otp/base64");
+    }
+    if fixture_name == "uri_string_differential" {
+        for dep in [
+            "otp/binary",
+            "otp/unicode_util",
+            "otp/unicode",
+            "otp/sets",
+            "otp/string",
+            "otp/proplists",
+            "otp/uri_string",
+        ] {
+            harness.load_shared_fixture(dep);
+        }
+    }
+    harness.load_shared_fixture(fixture_name);
+    harness
 }
 
 #[test]
@@ -76,42 +145,10 @@ fn interp_oracle_429_entries_dual_engine_interp_and_cranelift_jit_otp29() {
     let mut failures: Vec<String> = Vec::new();
 
     for (fixture_name, entries) in &by_fixture {
-        let setup_res = std::panic::catch_unwind(|| {
-            let mut harness = MicroCoreHarness::new();
-            if fixture_requires_otp_json(fixture_name) {
-                harness.load_shared_fixture("otp/json");
-            }
-            if fixture_name == "bitstring_badarg" {
-                harness.load_shared_fixture("otp/binary");
-            }
-            if fixture_name == "base64_differential" {
-                harness.load_shared_fixture("otp/base64");
-            }
-            if fixture_name == "uri_string_differential" {
-                for dep in [
-                    "otp/binary",
-                    "otp/unicode_util",
-                    "otp/unicode",
-                    "otp/sets",
-                    "otp/string",
-                    "otp/proplists",
-                    "otp/uri_string",
-                ] {
-                    harness.load_shared_fixture(dep);
-                }
-            }
-            harness.load_shared_fixture(fixture_name);
-            harness
-        });
-
-        let mut harness = match setup_res {
+        let mut harness = match std::panic::catch_unwind(|| fixture_harness(fixture_name)) {
             Ok(h) => h,
             Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("load panic");
+                let msg = panic_message(payload.as_ref());
                 for entry in entries {
                     failures.push(format!(
                         "[{} / {}:{}] LOAD FAILED: {msg}",
@@ -123,7 +160,23 @@ fn interp_oracle_429_entries_dual_engine_interp_and_cranelift_jit_otp29() {
         };
 
         for entry in entries {
-            let args: Vec<Term> = entry.args.iter().map(|a| parse_arg(a)).collect();
+            let row = format!(
+                "[{} / {}:{} (sched={})]",
+                entry.name, fixture_name, entry.function, entry.scheduled
+            );
+            let parsed = entry
+                .args
+                .iter()
+                .map(|a| parse_arg(a))
+                .collect::<Result<Vec<Term>, String>>()
+                .and_then(|args| Ok((args, parse_expected(entry)?)));
+            let (args, expected) = match parsed {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    failures.push(format!("{row} MALFORMED ROW: {e}"));
+                    continue;
+                }
+            };
             let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 harness.call_dual(fixture_name, &entry.function, &args, entry.scheduled)
             }));
@@ -131,90 +184,53 @@ fn interp_oracle_429_entries_dual_engine_interp_and_cranelift_jit_otp29() {
             let outcome = match call_res {
                 Ok(o) => o,
                 Err(payload) => {
-                    let msg = payload
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| payload.downcast_ref::<&str>().copied())
-                        .unwrap_or("exec panic");
-                    failures.push(format!(
-                        "[{} / {}:{} (sched={})] PANIC: {msg}",
-                        entry.name, fixture_name, entry.function, entry.scheduled
-                    ));
+                    failures.push(format!("{row} PANIC: {}", panic_message(payload.as_ref())));
+                    // The panic may have left the harness mid-call; later rows get a fresh one.
+                    harness = fixture_harness(fixture_name);
                     continue;
                 }
             };
 
             if let Some(div_reason) = &entry.known_divergence {
-                let exp_str = entry.expected_value.as_deref().unwrap();
-                let exp_term = parse_term_notation(exp_str).unwrap();
+                let Expected::Value(exp_term) = &expected else {
+                    failures.push(format!("{row} KNOWN_DIVERGENCE on a non-value row"));
+                    continue;
+                };
                 match outcome {
-                    DualExecOutcome::Value(got) if got != exp_term => {
+                    DualExecOutcome::Value(got) if got != *exp_term => {
                         xfail_verified += 1;
                     }
                     DualExecOutcome::Value(got) => {
                         failures.push(format!(
-                            "[{} / {}:{}] KNOWN_DIVERGENCE tripwire: now matches OTP ({got:?}) — drop known_divergence ({div_reason})",
-                            entry.name, fixture_name, entry.function
+                            "{row} KNOWN_DIVERGENCE tripwire: now matches OTP ({got:?}) — drop known_divergence ({div_reason})"
                         ));
                     }
                     other => {
                         failures.push(format!(
-                            "[{} / {}:{}] KNOWN_DIVERGENCE unexpected non-value: {other:?}",
-                            entry.name, fixture_name, entry.function
+                            "{row} KNOWN_DIVERGENCE unexpected non-value: {other:?}"
                         ));
                     }
                 }
                 continue;
             }
 
-            match (&entry.expected_value, &entry.expected_exception) {
-                (Some(exp_str), None) => {
-                    let expected = parse_term_notation(exp_str).unwrap_or_else(|e| {
-                        panic!("bad expected_value {exp_str:?} on {}: {e}", entry.name)
-                    });
-                    match outcome {
-                        DualExecOutcome::Value(got) if got == expected => {
-                            passed += 1;
-                        }
-                        other => {
-                            failures.push(format!(
-                                "[{} / {}:{} (sched={})] expected Value({exp_str}), got {other:?}",
-                                entry.name, fixture_name, entry.function, entry.scheduled
-                            ));
-                        }
-                    }
+            match (expected, outcome) {
+                (Expected::Value(exp), DualExecOutcome::Value(got)) if got == exp => passed += 1,
+                (
+                    Expected::Exception {
+                        class: exp_class,
+                        reason: exp_reason,
+                    },
+                    DualExecOutcome::Exception { class, reason },
+                ) if class == exp_class && reason == exp_reason => passed += 1,
+                (Expected::Value(exp), other) => {
+                    failures.push(format!("{row} expected Value({exp:?}), got {other:?}"));
                 }
-                (None, Some(exp_class)) => match outcome {
-                    DualExecOutcome::Exception { class, reason } => {
-                        if class != *exp_class {
-                            failures.push(format!(
-                                "[{} / {}:{} (sched={})] expected class {exp_class:?}, got {class:?} (reason={reason:?})",
-                                entry.name, fixture_name, entry.function, entry.scheduled
-                            ));
-                            continue;
-                        }
-                        if let Some(rsn_str) = &entry.expected_reason {
-                            let exp_rsn = parse_term_notation(rsn_str).unwrap_or_else(|e| {
-                                panic!("bad expected_reason {rsn_str:?} on {}: {e}", entry.name)
-                            });
-                            if reason != exp_rsn {
-                                failures.push(format!(
-                                    "[{} / {}:{} (sched={})] expected reason {rsn_str} ({exp_rsn:?}), got {reason:?}",
-                                    entry.name, fixture_name, entry.function, entry.scheduled
-                                ));
-                                continue;
-                            }
-                        }
-                        passed += 1;
-                    }
-                    other => {
-                        failures.push(format!(
-                            "[{} / {}:{} (sched={})] expected Exception({exp_class}), got {other:?}",
-                            entry.name, fixture_name, entry.function, entry.scheduled
-                        ));
-                    }
-                },
-                _ => panic!("malformed oracle entry {}", entry.name),
+                (Expected::Exception { class, reason }, other) => {
+                    failures.push(format!(
+                        "{row} expected Exception({class}, {reason:?}), got {other:?}"
+                    ));
+                }
             }
         }
     }
