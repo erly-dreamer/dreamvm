@@ -45,7 +45,7 @@ use dreamvm_core_heap::etf_wire::{
     MAX_ETF_BYTES, ScalarPair, VmIdentity, decode_etf_v131_to_detached,
 };
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
-use dreamvm_core_heap::region::{OffHeapBinTable, TurnRead, compute_flatmap_flags};
+use dreamvm_core_heap::region::{TurnRead, compute_flatmap_flags};
 use dreamvm_core_word::{
     ATOM_BADARG, AtomTable, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_EXTERNAL_ID,
     HDR_SUBTAG_MASK, HeaderSubtag, HeaderWord, NodeIdentityTable, NodeSlot, RawWord,
@@ -3742,7 +3742,8 @@ impl CoreDreamNode {
         let nodes = &self.shared.nodes;
         let sender = from.map_or(SenderKey::Anonymous, |pid| SenderKey::Pid(pid.0));
         let frames = self.shared.collect_routed_peer_tx(peer, slot, |vp| {
-            with_detached_term_read(payload, |read, root| {
+            payload.with_read(|read, root| {
+                let root = root.raw();
                 let mut encode = |token: Option<(&TurnRead<'_, '_>, RawWord)>| match *cmd {
                     CorePeerCmd::SendPid {
                         to_slot,
@@ -3787,7 +3788,10 @@ impl CoreDreamNode {
                     _ => unreachable!("only message sends use routed VM send admission"),
                 };
                 if let Some(token) = token {
-                    with_detached_term_read(token, |read, root| encode(Some((read, root))))
+                    token.with_read(|read, root| {
+                        let root = root.raw();
+                        encode(Some((read, root)))
+                    })
                 } else {
                     encode(None)
                 }
@@ -4065,7 +4069,8 @@ impl CoreDreamNode {
                     from_local_pid.0,
                     TxAdmission::Uncounted,
                     |vp| {
-                        with_detached_term_read(&reason, |reason_tr, reason_w| {
+                        reason.with_read(|reason_tr, reason_w| {
+                            let reason_w = reason_w.raw();
                             vp.send_dop_exit_turn_read(
                                 from_local_pid,
                                 to_slot,
@@ -4114,7 +4119,8 @@ impl CoreDreamNode {
                     from_local_pid.0,
                     TxAdmission::Uncounted,
                     |vp| {
-                        with_detached_term_read(&reason, |reason_tr, reason_w| {
+                        reason.with_read(|reason_tr, reason_w| {
+                            let reason_w = reason_w.raw();
                             vp.send_dop_exit2_turn_read(
                                 from_local_pid,
                                 to_slot,
@@ -4162,7 +4168,8 @@ impl CoreDreamNode {
                     from_local_pid.0,
                     TxAdmission::Uncounted,
                     |vp| {
-                        with_detached_term_read(&reason, |reason_tr, reason_w| {
+                        reason.with_read(|reason_tr, reason_w| {
+                            let reason_w = reason_w.raw();
                             vp.send_dop_altact_alias_exit_turn_read(
                                 from_local_pid,
                                 remote_alias_ref,
@@ -4259,9 +4266,12 @@ impl CoreDreamNode {
                             reply_tag,
                             monitor_tag,
                         );
-                        with_detached_term_read(&opts_list, |opts_tr, opts_w| {
-                            with_detached_term_read(&arg_list, |args_tr, args_w| {
-                                with_detached_term_read(&group_leader, |gl_tr, gl_w| {
+                        opts_list.with_read(|opts_tr, opts_w| {
+                            let opts_w = opts_w.raw();
+                            arg_list.with_read(|args_tr, args_w| {
+                                let args_w = args_w.raw();
+                                group_leader.with_read(|gl_tr, gl_w| {
+                                    let gl_w = gl_w.raw();
                                     match trace_token {
                                         None => vp.send_dop_spawn_request_turn_read(
                                             req_ref_id,
@@ -4280,7 +4290,8 @@ impl CoreDreamNode {
                                             nodes,
                                         ),
                                         Some(ref tok_term) => {
-                                            with_detached_term_read(tok_term, |tok_tr, tok_w| {
+                                            tok_term.with_read(|tok_tr, tok_w| {
+                                                let tok_w = tok_w.raw();
                                                 vp.send_dop_spawn_request_turn_read(
                                                     req_ref_id,
                                                     from_local_pid,
@@ -4391,7 +4402,8 @@ impl CoreDreamNode {
             let mut collected = Vec::new();
             for (peer_name, vp) in map.iter_mut() {
                 let mut traced = Vec::new();
-                let _ = with_detached_term_read(&reason, |tr, reason_w| {
+                let _ = reason.with_read(|tr, reason_w| {
+                    let reason_w = reason_w.raw();
                     vp.notify_local_process_exit(
                         local_pid,
                         tr,
@@ -6875,29 +6887,33 @@ fn apply_peer_cmd(
             trace_token,
         } => {
             let sender = from_local_pid.map_or(SenderKey::Anonymous, |p| SenderKey::Pid(p.0));
-            with_detached_term_read(&payload, |tr, pay_word| match trace_token {
-                None => core_peer.send_dop_send_ext_pid_detached_from(
-                    sender,
-                    tr,
-                    to_slot,
-                    remote_id_serial,
-                    pay_word,
-                    None,
-                    atoms,
-                    nodes,
-                ),
-                Some(ref tok_term) => with_detached_term_read(tok_term, |tok_tr, tok_w| {
-                    core_peer.send_dop_send_ext_pid_detached_from(
+            payload.with_read(|tr, pay_word| {
+                let pay_word = pay_word.raw();
+                match trace_token {
+                    None => core_peer.send_dop_send_ext_pid_detached_from(
                         sender,
                         tr,
                         to_slot,
                         remote_id_serial,
                         pay_word,
-                        Some((tok_tr, tok_w)),
+                        None,
                         atoms,
                         nodes,
-                    )
-                }),
+                    ),
+                    Some(ref tok_term) => tok_term.with_read(|tok_tr, tok_w| {
+                        let tok_w = tok_w.raw();
+                        core_peer.send_dop_send_ext_pid_detached_from(
+                            sender,
+                            tr,
+                            to_slot,
+                            remote_id_serial,
+                            pay_word,
+                            Some((tok_tr, tok_w)),
+                            atoms,
+                            nodes,
+                        )
+                    }),
+                }
             })
         }
         CorePeerCmd::RegSend {
@@ -6905,27 +6921,31 @@ fn apply_peer_cmd(
             to_name_atom,
             payload,
             trace_token,
-        } => with_detached_term_read(&payload, |tr, pay_word| match trace_token {
-            None => core_peer.send_dop_reg_send_turn_read(
-                tr,
-                from_local_pid,
-                to_name_atom,
-                pay_word,
-                None,
-                atoms,
-                nodes,
-            ),
-            Some(ref tok_term) => with_detached_term_read(tok_term, |tok_tr, tok_w| {
-                core_peer.send_dop_reg_send_turn_read(
+        } => payload.with_read(|tr, pay_word| {
+            let pay_word = pay_word.raw();
+            match trace_token {
+                None => core_peer.send_dop_reg_send_turn_read(
                     tr,
                     from_local_pid,
                     to_name_atom,
                     pay_word,
-                    Some((tok_tr, tok_w)),
+                    None,
                     atoms,
                     nodes,
-                )
-            }),
+                ),
+                Some(ref tok_term) => tok_term.with_read(|tok_tr, tok_w| {
+                    let tok_w = tok_w.raw();
+                    core_peer.send_dop_reg_send_turn_read(
+                        tr,
+                        from_local_pid,
+                        to_name_atom,
+                        pay_word,
+                        Some((tok_tr, tok_w)),
+                        atoms,
+                        nodes,
+                    )
+                }),
+            }
         }),
         CorePeerCmd::Link {
             from_local_pid,
@@ -6965,7 +6985,8 @@ fn apply_peer_cmd(
             to_slot,
             remote_id_serial,
             reason,
-        } => with_detached_term_read(&reason, |reason_tr, reason_w| {
+        } => reason.with_read(|reason_tr, reason_w| {
+            let reason_w = reason_w.raw();
             core_peer.send_dop_exit_turn_read(
                 from_local_pid,
                 to_slot,
@@ -6981,7 +7002,8 @@ fn apply_peer_cmd(
             to_slot,
             remote_id_serial,
             reason,
-        } => with_detached_term_read(&reason, |reason_tr, reason_w| {
+        } => reason.with_read(|reason_tr, reason_w| {
+            let reason_w = reason_w.raw();
             core_peer.send_dop_exit2_turn_read(
                 from_local_pid,
                 to_slot,
@@ -6996,7 +7018,8 @@ fn apply_peer_cmd(
             from_local_pid,
             remote_alias_ref,
             reason,
-        } => with_detached_term_read(&reason, |reason_tr, reason_w| {
+        } => reason.with_read(|reason_tr, reason_w| {
+            let reason_w = reason_w.raw();
             core_peer.send_dop_altact_alias_exit_turn_read(
                 from_local_pid,
                 remote_alias_ref,
@@ -7011,27 +7034,31 @@ fn apply_peer_cmd(
             remote_alias_ref,
             payload,
             trace_token,
-        } => with_detached_term_read(&payload, |tr, pay_w| match trace_token {
-            None => core_peer.send_dop_alias_send_turn_read(
-                tr,
-                from_local_pid,
-                remote_alias_ref,
-                pay_w,
-                None,
-                atoms,
-                nodes,
-            ),
-            Some(ref tok_term) => with_detached_term_read(tok_term, |tok_tr, tok_w| {
-                core_peer.send_dop_alias_send_turn_read(
+        } => payload.with_read(|tr, pay_w| {
+            let pay_w = pay_w.raw();
+            match trace_token {
+                None => core_peer.send_dop_alias_send_turn_read(
                     tr,
                     from_local_pid,
                     remote_alias_ref,
                     pay_w,
-                    Some((tok_tr, tok_w)),
+                    None,
                     atoms,
                     nodes,
-                )
-            }),
+                ),
+                Some(ref tok_term) => tok_term.with_read(|tok_tr, tok_w| {
+                    let tok_w = tok_w.raw();
+                    core_peer.send_dop_alias_send_turn_read(
+                        tr,
+                        from_local_pid,
+                        remote_alias_ref,
+                        pay_w,
+                        Some((tok_tr, tok_w)),
+                        atoms,
+                        nodes,
+                    )
+                }),
+            }
         }),
         CorePeerCmd::SpawnRequest {
             req_ref_id,
@@ -7054,27 +7081,14 @@ fn apply_peer_cmd(
                 reply_tag,
                 monitor_tag,
             );
-            with_detached_term_read(&opts_list, |opts_tr, opts_w| {
-                with_detached_term_read(&arg_list, |args_tr, args_w| {
-                    with_detached_term_read(&group_leader, |gl_tr, gl_w| match trace_token {
-                        None => core_peer.send_dop_spawn_request_turn_read(
-                            req_ref_id,
-                            from_local_pid,
-                            gl_tr,
-                            gl_w,
-                            mod_atom,
-                            fun_atom,
-                            arity,
-                            opts_tr,
-                            opts_w,
-                            args_tr,
-                            args_w,
-                            None,
-                            atoms,
-                            nodes,
-                        ),
-                        Some(ref tok_term) => with_detached_term_read(tok_term, |tok_tr, tok_w| {
-                            core_peer.send_dop_spawn_request_turn_read(
+            opts_list.with_read(|opts_tr, opts_w| {
+                let opts_w = opts_w.raw();
+                arg_list.with_read(|args_tr, args_w| {
+                    let args_w = args_w.raw();
+                    group_leader.with_read(|gl_tr, gl_w| {
+                        let gl_w = gl_w.raw();
+                        match trace_token {
+                            None => core_peer.send_dop_spawn_request_turn_read(
                                 req_ref_id,
                                 from_local_pid,
                                 gl_tr,
@@ -7086,11 +7100,30 @@ fn apply_peer_cmd(
                                 opts_w,
                                 args_tr,
                                 args_w,
-                                Some((tok_tr, tok_w)),
+                                None,
                                 atoms,
                                 nodes,
-                            )
-                        }),
+                            ),
+                            Some(ref tok_term) => tok_term.with_read(|tok_tr, tok_w| {
+                                let tok_w = tok_w.raw();
+                                core_peer.send_dop_spawn_request_turn_read(
+                                    req_ref_id,
+                                    from_local_pid,
+                                    gl_tr,
+                                    gl_w,
+                                    mod_atom,
+                                    fun_atom,
+                                    arity,
+                                    opts_tr,
+                                    opts_w,
+                                    args_tr,
+                                    args_w,
+                                    Some((tok_tr, tok_w)),
+                                    atoms,
+                                    nodes,
+                                )
+                            }),
+                        }
                     })
                 })
             })
@@ -7117,7 +7150,8 @@ fn apply_peer_cmd(
             seq_token,
         } => {
             let mut traced = Vec::new();
-            with_detached_term_read(&reason, |tr, reason_w| {
+            reason.with_read(|tr, reason_w| {
+                let reason_w = reason_w.raw();
                 core_peer.notify_local_process_exit(
                     local_pid,
                     tr,
@@ -7175,34 +7209,6 @@ fn apply_peer_cmd(
 // ============================================================================
 // Zero-AST `DetachedTerm` / `ProcessSlab` / `TurnRead` Helpers
 // ============================================================================
-
-fn with_detached_term_read<R>(
-    term: &DetachedTerm,
-    f: impl FnOnce(&TurnRead<'_, '_>, RawWord) -> R,
-) -> R {
-    match term {
-        DetachedTerm::Immediate(w) => {
-            let bins = OffHeapBinTable::new();
-            let tr = TurnRead::new([&[], &[], &[], &[]], &bins);
-            f(&tr, *w)
-        }
-        DetachedTerm::InlineWords { root, len, words } => {
-            let bins = OffHeapBinTable::new();
-            let count = (*len as usize).min(words.len());
-            let slice = words.get(..count).unwrap_or(&[]);
-            let tr = TurnRead::new([&[], &[], &[], slice], &bins);
-            f(&tr, *root)
-        }
-        DetachedTerm::Slab(slab) => {
-            let mut bins = OffHeapBinTable::new();
-            for arc in &slab.shared_bins {
-                bins.alloc_shared_arc(Arc::clone(arc));
-            }
-            let tr = TurnRead::new([&[], &[], slab.custody.literal_words(), &slab.words], &bins);
-            f(&tr, slab.root)
-        }
-    }
-}
 
 fn copy_from_source_to_detached(
     src: &impl dreamvm_core_heap::etf_wire::RawWordSource,
