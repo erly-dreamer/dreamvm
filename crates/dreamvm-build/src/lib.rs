@@ -79,9 +79,8 @@ pub use companion_stubs::{
     write_companion_stubs_to_ebin,
 };
 pub use notices::{
-    BundledNotices, NOTICE_FILENAME, PackagedApplicationOutput, ROOT_NOTICE,
-    THIRD_PARTY_NOTICES_FILENAME, pack_application_to_dir, third_party_notices_text,
-    write_third_party_notices,
+    BundledNotices, NOTICE_FILENAME, ROOT_NOTICE, THIRD_PARTY_NOTICES_FILENAME,
+    third_party_notices_text, write_third_party_notices,
 };
 pub use shake::{
     AppArchiveInput, ShakeError, ShakeMode, ShakeRoots, ShakenAppArchive, TreeShakeReport,

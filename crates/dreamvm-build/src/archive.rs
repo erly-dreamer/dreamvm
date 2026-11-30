@@ -136,7 +136,8 @@ pub struct ArchiveEntryInfo {
     pub mode: u32,
     /// Lowercase hex SHA-256 of the uncompressed payload.
     pub sha256_hex: String,
-    /// Validated `.beam` summary when `path` is an `ebin/*.beam` module.
+    /// Validated `.beam` summary when `path` is a module directly in `ebin/`;
+    /// files in subdirectories of `ebin/` are plain resources.
     pub beam: Option<BeamValidation>,
 }
 
@@ -466,23 +467,13 @@ pub fn pack_application_with_options(
     let mut sorted_files: Vec<(String, Vec<u8>)> = files.into_iter().collect();
     shell_sort_by(&mut sorted_files, |a, b| a.0.cmp(&b.0));
 
-    let mut seen_modules = HashMap::<String, String>::new();
+    // Each module's filename stem must be its name and filenames are unique, so
+    // modules are unique too.
     let mut beam_digests = HashMap::<String, String>::new();
     for (path, bytes) in &sorted_files {
-        if is_beam_path(path) {
+        if is_module_path(path) {
             let validation = validate_beam_for_archive_path(path, bytes)?;
             beam_digests.insert(path.clone(), hex_digest(&validation.sha256));
-            if let Some(existing_path) =
-                seen_modules.insert(validation.module_name.clone(), path.clone())
-            {
-                return Err(PackApplicationError::InvalidBeam {
-                    path: path.clone(),
-                    reason: format!(
-                        "duplicate BEAM module {:?} (already defined at {existing_path:?})",
-                        validation.module_name
-                    ),
-                });
-            }
         }
     }
 
@@ -578,11 +569,9 @@ pub fn inspect_archive(
     }
 
     let mut files = HashMap::<String, ArchiveFileEntry>::new();
-    let mut seen_modules = HashMap::<String, String>::new();
     let mut ordered_paths = Vec::<String>::with_capacity(zip.len().min(MAX_APPLICATION_FILES));
     let mut prior_zip_path: Option<String> = None;
     let mut declared_total_bytes = 0_u64;
-    let mut inflated_total_bytes = 0_u64;
     let app_path = format!("ebin/{expected_name}.app");
     let mut index_file: Option<(Vec<u8>, u32)> = None;
     let mut app_resource: Option<Vec<u8>> = None;
@@ -635,14 +624,9 @@ pub fn inspect_archive(
             )));
         }
         let mode = unix_mode & 0o777;
-        let read_limit = if path == app_path {
-            MAX_APP_RESOURCE_BYTES as u64
-        } else {
-            MAX_APPLICATION_FILE_BYTES
-        };
-        let cap = declared_size
-            .min(read_limit)
-            .min(MAX_INITIAL_ENTRY_ALLOC_BYTES) as usize;
+        // The declared sizes were charged against the per-entry and aggregate
+        // limits above, so a member may not inflate past its own declaration.
+        let cap = declared_size.min(MAX_INITIAL_ENTRY_ALLOC_BYTES) as usize;
         let mut payload = Vec::with_capacity(cap);
         let mut scratch = [0u8; 8192];
         loop {
@@ -655,28 +639,12 @@ pub fn inspect_archive(
             let Some(chunk) = scratch.get(..n) else {
                 break;
             };
-            let next_len = payload.len() as u64 + n as u64;
-            if next_len > read_limit {
-                if path == app_path {
-                    return Err(ArchiveValidationError::InvalidAppResource(format!(
-                        "resource expands beyond the {MAX_APP_RESOURCE_BYTES} byte limit"
-                    )));
-                }
+            if payload.len() as u64 + n as u64 > declared_size {
                 return Err(ArchiveValidationError::InvalidArchive(format!(
-                    "entry {path:?} expands beyond the file-size limit"
+                    "entry {path:?} expands beyond its declared size {declared_size}"
                 )));
             }
             payload.extend_from_slice(chunk);
-        }
-        inflated_total_bytes = inflated_total_bytes
-            .checked_add(payload.len() as u64)
-            .ok_or_else(|| {
-                ArchiveValidationError::InvalidArchive("inflated payload size overflow".to_owned())
-            })?;
-        if inflated_total_bytes > MAX_APPLICATION_TOTAL_BYTES {
-            return Err(ArchiveValidationError::InvalidArchive(format!(
-                "inflated payload exceeds the {MAX_APPLICATION_TOTAL_BYTES} byte limit"
-            )));
         }
         let digest = sha256_hex(&payload);
         let entry_size = payload.len() as u64;
@@ -691,20 +659,8 @@ pub fn inspect_archive(
         } else if path == app_path {
             app_resource = Some(payload);
             None
-        } else if is_beam_path(&path) {
-            let validation = validate_beam_for_archive_path(&path, &payload)?;
-            if let Some(existing_path) =
-                seen_modules.insert(validation.module_name.clone(), path.clone())
-            {
-                return Err(ArchiveValidationError::InvalidBeam {
-                    path,
-                    reason: format!(
-                        "duplicate BEAM module {:?} (already defined at {existing_path:?})",
-                        validation.module_name
-                    ),
-                });
-            }
-            Some(validation)
+        } else if is_module_path(&path) {
+            Some(validate_beam_for_archive_path(&path, &payload)?)
         } else {
             None
         };
@@ -946,8 +902,12 @@ fn parse_index(
     Ok(indexed)
 }
 
-fn is_beam_path(path: &str) -> bool {
-    path.starts_with("ebin/") && Path::new(path).extension().is_some_and(|ext| ext == "beam")
+/// Whether an archive member is a loadable module: a `.beam` file directly in
+/// `ebin/`. As on OTP's code path, files in subdirectories of `ebin/` are
+/// plain resources that no bare module lookup reaches.
+pub(crate) fn is_module_path(path: &str) -> bool {
+    path.strip_prefix("ebin/")
+        .is_some_and(|name| !name.contains('/') && name.ends_with(".beam"))
 }
 
 fn shell_sort_by<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> core::cmp::Ordering) {
@@ -1559,7 +1519,9 @@ mod tests {
     }
 
     #[test]
-    fn core_build_rejects_duplicate_beam_modules_unsorted_zip_and_lying_sizes() {
+    fn core_build_keeps_nested_ebin_files_as_resources_and_rejects_bad_zips() {
+        // A `.beam` below a subdirectory of `ebin/` is not on the code path, so it
+        // packs as a plain resource rather than a second `factorial` module.
         let root = real_app_tree();
         std::fs::create_dir_all(root.path().join("ebin/nested")).unwrap();
         std::fs::write(
@@ -1568,18 +1530,43 @@ mod tests {
         )
         .unwrap();
         for compression in [ArchiveCompression::Deflated, ArchiveCompression::Stored] {
-            let dup_err =
+            let packed =
                 pack_application_with_options("core_probe", "1.2.3", root.path(), compression)
-                    .unwrap_err();
-            assert!(
-                matches!(
-                    dup_err,
-                    PackApplicationError::InvalidBeam { ref reason, .. }
-                        if reason.contains("duplicate BEAM module")
-                ),
-                "expected duplicate BEAM module error, got {dup_err:?}"
-            );
+                    .unwrap();
+            let manifest = inspect_archive("core_probe", "1.2.3", &packed).unwrap();
+            let nested = manifest
+                .entries
+                .iter()
+                .find(|entry| entry.path == "ebin/nested/factorial.beam")
+                .expect("nested file is packed");
+            assert!(nested.beam.is_none(), "nested file is not a module");
+            let modules = manifest.entries.iter().filter(|e| e.beam.is_some()).count();
+            assert_eq!(modules, 2, "factorial and arith are the only modules");
         }
+
+        // A member that inflates past its declared size is refused while it is
+        // read, not after the whole payload has been buffered.
+        let stored = pack_application_with_options(
+            "core_probe",
+            "1.2.3",
+            real_app_tree().path(),
+            ArchiveCompression::Stored,
+        )
+        .unwrap();
+        let mut understated = stored.clone();
+        let cd_pos = understated
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header must exist");
+        let size_field = cd_pos + 24..cd_pos + 28;
+        let real = u32::from_le_bytes(understated[size_field.clone()].try_into().unwrap());
+        understated[size_field].copy_from_slice(&(real - 1).to_le_bytes());
+        let over_err = inspect_archive("core_probe", "1.2.3", &understated).unwrap_err();
+        assert!(
+            matches!(over_err, ArchiveValidationError::InvalidArchive(ref msg)
+                if msg.contains("expands beyond its declared size")),
+            "expected inflation past the declared size to be refused, got {over_err:?}"
+        );
 
         // Cross-application BEAM module collision in `validate_unique_manifests`.
         let root_a = real_app_tree();

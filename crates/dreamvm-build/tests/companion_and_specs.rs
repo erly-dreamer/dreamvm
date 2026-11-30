@@ -9,9 +9,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use dreamvm_build::{
-    CompanionExportSpec, CompanionModuleInput, discover_beam_artifacts, is_spec_verified,
-    pack_application_with_companions, synthesize_companion_beam, verify_beam_artifacts,
-    write_companion_stubs_to_ebin,
+    CompanionBuildError, CompanionExportSpec, CompanionModuleInput, discover_beam_artifacts,
+    is_spec_verified, pack_application_with_companions, synthesize_companion_beam,
+    verify_beam_artifacts, write_companion_stubs_to_ebin,
 };
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 use tempfile::tempdir;
@@ -81,6 +81,85 @@ fn companion_stub_synthesizes_writes_app_and_packs_valid_archive() {
         updated_app.contains("my_rust_math"),
         ".app should list companion module: {updated_app}"
     );
+}
+
+fn companion(module: &str) -> CompanionModuleInput {
+    CompanionModuleInput {
+        module: module.to_owned(),
+        exports: vec![CompanionExportSpec {
+            name: "ping".to_owned(),
+            arity: 0,
+            drmt_spec: None,
+        }],
+        spec_verified: false,
+        rust_crate: None,
+    }
+}
+
+/// A rejected companion set writes nothing, and packaging refuses inputs it
+/// would otherwise overwrite or silently leave out.
+#[test]
+fn companion_writes_are_all_or_nothing_and_packaging_refuses_conflicts() {
+    let tmp = tempdir().expect("tempdir");
+    let ebin = tmp.path().join("ebin");
+    fs::create_dir_all(&ebin).expect("create ebin");
+
+    let repeated = write_companion_stubs_to_ebin(&ebin, &[companion("twice"), companion("twice")]);
+    assert!(
+        matches!(repeated, Err(CompanionBuildError::DuplicateModule(ref m)) if m == "twice"),
+        "a repeated module name must be refused, got {repeated:?}"
+    );
+    let invalid =
+        write_companion_stubs_to_ebin(&ebin, &[companion("first"), companion(&"x".repeat(300))]);
+    assert!(
+        matches!(invalid, Err(CompanionBuildError::InvalidAtom { .. })),
+        "an over-long module name must be refused, got {invalid:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&ebin).expect("read ebin").count(),
+        0,
+        "a rejected companion set must not publish any stub"
+    );
+
+    let app_root = tmp.path().join("demo_app");
+    let app_ebin = app_root.join("ebin");
+    fs::create_dir_all(&app_ebin).expect("create app ebin");
+    fs::write(
+        app_ebin.join("demo_app.app"),
+        b"{application, demo_app, [{vsn, \"0.1.0\"}, {modules, [owned]}]}.\n",
+    )
+    .expect("write .app");
+    fs::write(
+        app_ebin.join("owned.beam"),
+        synthesize_companion_beam(&companion("owned")).expect("synthesize"),
+    )
+    .expect("write owned.beam");
+    let conflict =
+        pack_application_with_companions("demo_app", "0.1.0", &app_root, &[companion("owned")]);
+    assert!(
+        matches!(conflict, Err(CompanionBuildError::ModuleConflict { ref module, .. }) if module == "owned"),
+        "a companion must not replace the application's own module, got {:?}",
+        conflict.as_ref().map(Vec::len)
+    );
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(app_ebin.join("owned.beam")).expect("remove owned.beam");
+        fs::create_dir_all(app_root.join("priv")).expect("create priv");
+        std::os::unix::fs::symlink("/dev/null", app_root.join("priv/link")).expect("symlink");
+        let linked =
+            pack_application_with_companions("demo_app", "0.1.0", &app_root, &[companion("owned")]);
+        assert!(
+            matches!(
+                linked,
+                Err(CompanionBuildError::Pack(
+                    dreamvm_build::PackApplicationError::UnsupportedFileType(_)
+                ))
+            ),
+            "a symlink must be refused as by pack_application, got {:?}",
+            linked.as_ref().map(Vec::len)
+        );
+    }
 }
 
 #[test]

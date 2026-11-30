@@ -67,6 +67,19 @@ pub enum CompanionBuildError {
     /// Updating the application's `.app` manifest failed.
     #[error("failed to update .app manifest: {0}")]
     AppResource(#[from] AppResourceError),
+    /// The same companion module name was supplied more than once.
+    #[error("companion module {0:?} is listed more than once")]
+    DuplicateModule(String),
+    /// The application already ships a `.beam` with a companion module's name.
+    #[error(
+        "companion module {module:?} collides with the application's own {path}; rename the Rust module or the Erlang one"
+    )]
+    ModuleConflict {
+        /// Companion module name.
+        module: String,
+        /// The application's existing `.beam` file.
+        path: PathBuf,
+    },
     /// Packaging the staged application failed.
     #[error("failed to pack application with companion stubs: {0}")]
     Pack(#[from] PackApplicationError),
@@ -122,13 +135,16 @@ pub fn synthesize_companion_beam(
 /// Materializes companion `.beam` stubs into `ebin_dir`, updating any present
 /// `*.app` resource's `{modules, [...]}` list if the module is not yet listed.
 ///
-/// Uses write-if-changed semantics so unchanged `.beam` or `.app` files keep
-/// their modification timestamps.
+/// Every stub is synthesized and every `.app` resource parsed before the first
+/// write, so an invalid module or descriptor leaves `ebin_dir` untouched. Uses
+/// write-if-changed semantics so unchanged `.beam` or `.app` files keep their
+/// modification timestamps; a stub replaces an existing `.beam` of the same
+/// name, so `ebin_dir` should be a directory the caller generates.
 ///
 /// # Errors
 ///
-/// Returns [`CompanionBuildError`] on synthesis, validation, `.app` parse, or
-/// filesystem write failure.
+/// Returns [`CompanionBuildError`] on a repeated module name, synthesis,
+/// validation, `.app` parse, or filesystem write failure.
 pub fn write_companion_stubs_to_ebin(
     ebin_dir: &Path,
     modules: &[CompanionModuleInput],
@@ -136,45 +152,52 @@ pub fn write_companion_stubs_to_ebin(
     if modules.is_empty() {
         return Ok(Vec::new());
     }
-    std::fs::create_dir_all(ebin_dir)?;
-    let mut written = Vec::with_capacity(modules.len());
-    let mut added_names = Vec::with_capacity(modules.len());
+    let mut stubs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(modules.len());
     for spec in modules {
-        let bytes = synthesize_companion_beam(spec)?;
-        let beam_path = ebin_dir.join(format!("{}.beam", spec.module));
-        let unchanged = std::fs::read(&beam_path).is_ok_and(|existing| existing == bytes);
-        if !unchanged {
-            std::fs::write(&beam_path, &bytes)?;
+        if stubs.iter().any(|(name, _)| *name == spec.module) {
+            return Err(CompanionBuildError::DuplicateModule(spec.module.clone()));
         }
-        written.push(beam_path);
-        added_names.push(spec.module.clone());
+        stubs.push((&spec.module, synthesize_companion_beam(spec)?));
     }
 
+    std::fs::create_dir_all(ebin_dir)?;
+    let mut app_updates = Vec::new();
     for entry in std::fs::read_dir(ebin_dir)? {
-        let entry = entry?;
-        let path = entry.path();
+        let path = entry?.path();
         if path.extension().and_then(|e| e.to_str()) != Some("app") {
             continue;
         }
-        let raw = std::fs::read(&path)?;
-        let mut app = parse_app_resource(&raw)?;
-        let mut changed = false;
-        for name in &added_names {
-            if !app.modules.iter().any(|m| m.as_str() == name) {
+        let mut app = parse_app_resource(&std::fs::read(&path)?)?;
+        let before = app.modules.len();
+        for (name, _) in &stubs {
+            if !app.modules.iter().any(|m| m.as_str() == *name) {
                 app.modules.push(parse_atom(name)?);
-                changed = true;
             }
         }
-        if changed {
-            let rendered = render_app_resource(&app);
-            std::fs::write(&path, rendered.as_bytes())?;
+        if app.modules.len() != before {
+            app_updates.push((path, render_app_resource(&app)));
         }
     }
 
+    let mut written = Vec::with_capacity(stubs.len());
+    for (name, bytes) in &stubs {
+        let beam_path = ebin_dir.join(format!("{name}.beam"));
+        let unchanged = std::fs::read(&beam_path).is_ok_and(|existing| existing == *bytes);
+        if !unchanged {
+            std::fs::write(&beam_path, bytes)?;
+        }
+        written.push(beam_path);
+    }
+    for (path, rendered) in app_updates {
+        std::fs::write(&path, rendered.as_bytes())?;
+    }
     Ok(written)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+/// Copies an application subtree for staging. Like [`pack_application`], it
+/// refuses symlinks and other entries that are neither directories nor regular
+/// files instead of silently leaving them out.
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), CompanionBuildError> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -185,6 +208,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             copy_dir_recursive(&from, &to)?;
         } else if file_type.is_file() {
             std::fs::copy(&from, &to)?;
+        } else {
+            return Err(PackApplicationError::UnsupportedFileType(from).into());
         }
     }
     Ok(())
@@ -234,8 +259,10 @@ impl Drop for StagingTempDir {
 ///
 /// # Errors
 ///
-/// Returns [`CompanionBuildError`] when synthesis, staging, `.app` update, or
-/// archive packing fails.
+/// Returns [`CompanionBuildError::ModuleConflict`] when the application already
+/// has a `.beam` named after a companion module, and other
+/// [`CompanionBuildError`]s when synthesis, staging, `.app` update, or archive
+/// packing fails.
 pub fn pack_application_with_companions(
     name: impl AsRef<str>,
     version: impl AsRef<str>,
@@ -248,8 +275,17 @@ pub fn pack_application_with_companions(
     if companions.is_empty() {
         return Ok(pack_application(name, version, root)?);
     }
-    let staging = StagingTempDir::new()?;
     let ebin_src = root.join("ebin");
+    for companion in companions {
+        let path = ebin_src.join(format!("{}.beam", companion.module));
+        if path.exists() {
+            return Err(CompanionBuildError::ModuleConflict {
+                module: companion.module.clone(),
+                path,
+            });
+        }
+    }
+    let staging = StagingTempDir::new()?;
     if ebin_src.is_dir() {
         copy_dir_recursive(&ebin_src, &staging.path().join("ebin"))?;
     }

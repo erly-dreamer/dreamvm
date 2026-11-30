@@ -702,11 +702,7 @@ pub fn shake_bundle_archives(
         for entry in &app_entries_vec[app_idx] {
             if entry.name == app_res_path {
                 parsed_app = parse_app_resource(&entry.bytes).ok();
-            } else if entry.name.starts_with("ebin/")
-                && Path::new(&entry.name)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("beam"))
-            {
+            } else if crate::archive::is_module_path(&entry.name) {
                 let sc =
                     scan_beam_dependencies(&entry.bytes, Some(&app.name)).map_err(|detail| {
                         ShakeError::UnreadableBeam {
@@ -1028,11 +1024,7 @@ pub fn shake_bundle_archives(
                 orig_app_entry = Some((entry.compression, entry.bytes.clone()));
                 continue;
             }
-            if entry.name.starts_with("ebin/")
-                && Path::new(&entry.name)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("beam"))
-            {
+            if crate::archive::is_module_path(&entry.name) {
                 app_mods_before += 1;
                 let stem = Path::new(&entry.name)
                     .file_stem()
