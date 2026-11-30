@@ -1,8 +1,6 @@
 //! Owned value types the substrate operations take and return that are
-//! not already owned by `erly-symbols` / `erly-etf`.
-//!
-//! The Node crates re-export these so callers can keep their existing
-//! import paths (`erly_node_blocking::SendTarget`, etc.).
+//! not already owned by `erly-symbols` / `erly-etf`, re-exported from
+//! [`crate::substrate`].
 
 use erly_etf::Term;
 use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
@@ -128,12 +126,13 @@ impl GenCallEnvelope {
 /// `'DOWN'` message's `Object` field, parameterized by the node the
 /// monitored entity lives on.
 ///
-/// `MonitorTarget` is local-only (its `Name` variant is always a local-node
-/// registered name; see `erly_symbols::MonitorTarget`); a fired monitor's
-/// DOWN `Object`, by contrast, can name the monitored entity's node. The
-/// `node` argument carries that information: the local node sysname for an
-/// inbound or outbound-local-name monitor, the peer's node name for an
-/// outbound named-remote monitor.
+/// A `MonitorTarget::Pid` carries its own node and renders as that pid. A
+/// `MonitorTarget::Name` names a process registered on the local node, while
+/// a fired monitor's DOWN `Object` names the node too; `node` supplies it:
+/// the local node sysname for an inbound or outbound-local-name monitor, the
+/// peer's node name for an outbound named-remote monitor. Use
+/// [`MonitorDownTarget::to_term`](crate::substrate::MonitorDownTarget::to_term)
+/// for the `Object` term itself.
 pub fn monitor_target_to_down_target(
     target: &MonitorTarget,
     node: &NodeName,
@@ -147,42 +146,19 @@ pub fn monitor_target_to_down_target(
     }
 }
 
-/// Render a [`MonitorTarget`] as the `Object` term carried in a `'DOWN'`
-/// message, parameterized by the node the monitored entity lives on.
-///
-/// A pid-target monitor's object is the bare pid; a name-target monitor's
-/// object is the `{Name, Node}` 2-tuple that OTP
-/// `erl_bif_info.c:1810-1814` (and the `erlang:monitor/2` docs)
-/// prescribe. `node` is *which* node the monitored entity lives on: the
-/// local node sysname for an inbound or outbound-local-name monitor,
-/// the peer's node name for an outbound named-remote monitor.
-pub fn monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term {
-    match target {
-        MonitorTarget::Pid(pid) => Term::Pid(pid.clone()),
-        MonitorTarget::Name(name) => Term::Tuple(vec![
-            Term::Atom(name.clone()),
-            Term::Atom(node.as_atom().clone()),
-        ]),
-    }
-}
-
 /// Try to decode `message` as a `'$gen_cast'` envelope.
 ///
 /// Returns `Ok(Msg)` if the term matches `{'$gen_cast', Msg}` per
 /// `gen.erl:240-340` and `gen_server.erl:cast/2`, and `Err(message)` --
 /// the term unchanged -- otherwise.
 ///
-/// The companion of [`GenCallEnvelope::try_from_term`]: the substrate's
-/// driver-side bridge calls this on plain `Message` events to surface
-/// `{'$gen_cast', _}` as the typed [`SubstrateEvent::Cast`](crate::substrate::SubstrateEvent::Cast)
-/// rather than dumping the raw envelope on hosts that already pre-decode
-/// `'$gen_call'`.
+/// The companion of [`GenCallEnvelope::try_from_term`] for a
+/// [`NodeSubstrate`](crate::substrate::NodeSubstrate) implementation: a driver
+/// that decodes its own mailbox can use it to surface `{'$gen_cast', _}` as
+/// the typed [`SubstrateEvent::Cast`](crate::substrate::SubstrateEvent::Cast).
 ///
-/// Consumes the term and hands the payload back by move. Every caller
-/// already owns the message and needs it back on the non-cast path, which
-/// is why this returns `Result<Term, Term>` rather than `Option<Term>`:
-/// the borrowing shape forced a deep copy of the whole cast payload on
-/// each message.
+/// Consumes the term and moves the payload out, so the non-cast path gets
+/// the original term back without a copy.
 pub fn try_strip_gen_cast(mut message: Term) -> Result<Term, Term> {
     let is_cast = matches!(&message, Term::Tuple(elements)
         if elements.len() == 2
@@ -252,25 +228,6 @@ mod tests {
     }
 
     #[test]
-    fn named_monitor_term_retains_node_atom_storage() {
-        // Use a >22-byte node name so `Atom` is `Shared(Arc<str>)` rather than
-        // stack-inlined, letting `.as_ptr()` verify shared storage retention.
-        let node =
-            NodeName::parse("long_substrate_node_name@host.example").expect("valid node name");
-        let node_storage = node.as_atom().as_str().as_ptr();
-
-        let term = monitor_target_to_term(&MonitorTarget::Name(Atom::known("worker")), &node);
-
-        let Term::Tuple(elements) = &term else {
-            panic!("expected name tuple");
-        };
-        let Term::Atom(node_atom) = &elements[1] else {
-            panic!("expected node atom");
-        };
-        assert_eq!(node_atom.as_str().as_ptr(), node_storage);
-    }
-
-    #[test]
     fn decode_bare_mref_tag() {
         let pid = test_pid();
         let mref = test_ref();
@@ -282,6 +239,7 @@ mod tests {
         let env = GenCallEnvelope::try_from_term(&term).unwrap();
         assert_eq!(env.from_pid, pid);
         assert!(matches!(env.tag, GenCallTag::Mref(r) if r == mref));
+        assert_eq!(env.request, Term::Atom(Atom::known("hello")));
     }
 
     #[test]

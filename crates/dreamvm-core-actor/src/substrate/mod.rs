@@ -124,5 +124,5 @@ pub use timer::TimerError;
 pub use traits::NodeSubstrate;
 pub use value_types::{
     GenCallEnvelope, GenCallTag, LinkTarget, SendTarget, monitor_target_to_down_target,
-    monitor_target_to_term, try_strip_gen_cast,
+    try_strip_gen_cast,
 };
