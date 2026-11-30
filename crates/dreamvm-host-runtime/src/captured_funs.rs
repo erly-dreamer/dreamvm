@@ -1056,9 +1056,14 @@ impl<F> MutCustody<F> {
     fn refusal(&self) -> Option<NativeCallableResult> {
         match self {
             Self::Idle(_) => None,
-            Self::InUse { .. } => Some(NativeCallableResult::Busy),
+            Self::InUse {
+                close_requested: false,
+            } => Some(NativeCallableResult::Busy),
             Self::Poisoned => Some(NativeCallableResult::Poisoned),
-            Self::Closed => Some(NativeCallableResult::Closed),
+            Self::Closed
+            | Self::InUse {
+                close_requested: true,
+            } => Some(NativeCallableResult::Closed),
         }
     }
 }
@@ -1090,11 +1095,20 @@ where
     }
     fn close(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
-            MutCustody::InUse { close_requested } => *close_requested = true,
-            MutCustody::Idle(_) | MutCustody::Poisoned => *guard = MutCustody::Closed,
-            MutCustody::Closed => {}
-        }
+        let released = match &mut *guard {
+            MutCustody::InUse { close_requested } => {
+                *close_requested = true;
+                None
+            }
+            MutCustody::Idle(_) | MutCustody::Poisoned => {
+                Some(core::mem::replace(&mut *guard, MutCustody::Closed))
+            }
+            MutCustody::Closed => None,
+        };
+        drop(guard);
+        // Idle captures drop outside the lock, so their destructors may use
+        // this fun's control handle.
+        drop(released);
     }
     fn is_closed(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());

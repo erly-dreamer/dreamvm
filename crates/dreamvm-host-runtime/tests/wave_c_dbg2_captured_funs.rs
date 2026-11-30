@@ -30,7 +30,7 @@ const FUN_PROBE_ERL: &str = r#"-module(fun_probe).
     call_async_with_pdict/2,
     double_it/1,
     test_fun_mut_recursion_and_poison/2,
-    test_fun_mut_close_precedence/2,
+    test_fun_mut_close_precedence/3,
     test_fun_once_semantics/1,
     stash_in_ets_and_call/1,
     call_stashed_ets/0,
@@ -90,10 +90,12 @@ test_fun_mut_recursion_and_poison(MutRec, MutPanic) ->
     ok = PoisonCaught,
     ok.
 
-test_fun_mut_close_precedence(ClosesThenPanics, Closed) ->
+test_fun_mut_close_precedence(ClosesThenPanics, Closed, ClosesThenCalls) ->
     %% A close requested while the body runs survives that body's panic:
     ok = try ClosesThenPanics(boom) catch error:{rust_panic, _} -> ok end,
     ok = try ClosesThenPanics(boom) catch error:callback_closed -> ok end,
+    %% A call made after the running body closed its own fun is refused as closed:
+    ok = try ClosesThenCalls(self_call) catch error:callback_closed -> ok end,
     %% A closed fun refuses before it decodes its arguments:
     ok = try Closed(not_an_atom) catch error:callback_closed -> ok end,
     ok = try Closed(1) catch error:callback_closed -> ok end,
@@ -356,11 +358,41 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     *control_slot.lock().unwrap() = Some(closes_control.clone());
     let closed: Fun<(Atom,), i64> = node.fun_mut(|(_cmd,): (Atom,)| 0_i64).expect("fun_mut");
     closed.control().close();
+    // Closes itself, then has a fresh process call it before returning; that
+    // call's error is what this body raises.
+    type SelfFun = Fun<(Atom,), i64>;
+    let self_slot: Arc<std::sync::Mutex<Option<SelfFun>>> = Arc::new(std::sync::Mutex::new(None));
+    let self_in_body = Arc::clone(&self_slot);
+    let node_in_body = node.clone();
+    let closes_then_calls: SelfFun = node
+        .fun_mut(move |(_cmd,): (Atom,)| -> Result<i64, CallbackError> {
+            let me = self_in_body
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("self installed");
+            me.control().close();
+            node_in_body
+                .eval_blocking::<_, i64>(
+                    "erlang",
+                    "apply",
+                    &[
+                        node_in_body.encode_term(&me).unwrap(),
+                        node_in_body
+                            .encode_term(&vec![Atom::known("normal")])
+                            .unwrap(),
+                    ],
+                    Duration::from_secs(2),
+                )
+                .map_err(CallbackError::Eval)
+        })
+        .expect("fun_mut closes then calls");
+    *self_slot.lock().unwrap() = Some(closes_then_calls.clone());
     let close_ok: Atom = node
         .eval(
             "fun_probe",
             "test_fun_mut_close_precedence",
-            vec![closes_then_panics, closed],
+            vec![closes_then_panics, closed, closes_then_calls],
             timeout,
         )
         .await
@@ -368,6 +400,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     assert_eq!(close_ok.as_str(), "ok");
     assert!(closes_control.is_closed());
     control_slot.lock().unwrap().take();
+    self_slot.lock().unwrap().take();
 
     // 4. Mode 4 (`node.fun_once`): `badarity` & `badarg` do NOT consume; 2nd valid call raises `callback_consumed`!
     let owned_secret = Box::new(100_i64);
