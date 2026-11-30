@@ -125,37 +125,30 @@ config :kernel, inet_dist_listen_min: 9200
 
     let rungs = compute_three_rung_config_plan(&old_cfg, &new_cfg, &meta);
 
-    // 1. `:kernel.inet_dist_listen_min` -> Rung 3 boot-only restart diagnostic
-    assert!(rungs.contains(&ConfigReloadRung::Rung3HeldListenerVmSwap {
-        parameter: "kernel.inet_dist_listen_min".to_owned(),
-    }));
-
-    // 2. `:logger.level` -> Rung 1 live `config_change/3`
-    assert!(rungs.contains(&ConfigReloadRung::Rung1LiveConfigChange {
-        app: "logger".to_owned(),
-        changed: vec![("level".to_owned(), ConfigValue::elixir(":debug"))],
-        added: Vec::new(),
-        removed: Vec::new(),
-    }));
-
-    // 3. `:my_worker.pool_size` -> Rung 2 targeted OTP application subtree bounce
-    assert!(rungs.contains(&ConfigReloadRung::Rung2TargetedAppBounce {
-        app: "my_worker".to_owned(),
-        keys: vec!["pool_size".to_owned()],
-    }));
-
-    // 4. `:my_web.feature_flag` -> Rung 3 `compile_env` restart diagnostic (without partial live mutation)
-    assert!(rungs.contains(&ConfigReloadRung::Rung3CompileEnvRestart {
-        parameter: "my_web.feature_flag".to_owned(),
-    }));
-    assert!(
-        !rungs.iter().any(|r| matches!(
-            r,
-            ConfigReloadRung::Rung1LiveConfigChange { app, .. }
-                | ConfigReloadRung::Rung2TargetedAppBounce { app, .. }
-                if app == "my_web"
-        )),
-        "compile_env key change must emit restart diagnostic without partial live update: {rungs:?}"
+    // The complete plan, in order: the held-listener VM swap diagnostic, the
+    // live `config_change/3` for logger, the `compile_env` restart diagnostic
+    // for my_web (which gets no live update or bounce), and the targeted
+    // application bounce for my_worker.
+    assert_eq!(
+        rungs,
+        vec![
+            ConfigReloadRung::Rung3HeldListenerVmSwap {
+                parameter: "kernel.inet_dist_listen_min".to_owned(),
+            },
+            ConfigReloadRung::Rung1LiveConfigChange {
+                app: "logger".to_owned(),
+                changed: vec![("level".to_owned(), ConfigValue::elixir(":debug"))],
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+            ConfigReloadRung::Rung3CompileEnvRestart {
+                parameter: "my_web.feature_flag".to_owned(),
+            },
+            ConfigReloadRung::Rung2TargetedAppBounce {
+                app: "my_worker".to_owned(),
+                keys: vec!["pool_size".to_owned()],
+            },
+        ]
     );
 
     // Bad save with unbalanced brackets returns a clean error without panicking!
@@ -168,7 +161,8 @@ fn polyglot_dev_error_overlay_renders_root_cause_and_auto_clears_over_http() {
     let server = DevOverlayServer::start(0).expect("start overlay server");
     let addr = server.local_addr();
 
-    let http_get = |path: &str| -> String {
+    // One GET: the response split into its status line, headers and body.
+    let http_get = |path: &str| -> (String, Vec<String>, String) {
         let mut s = TcpStream::connect(addr).expect("connect overlay");
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         write!(
@@ -178,12 +172,37 @@ fn polyglot_dev_error_overlay_renders_root_cause_and_auto_clears_over_http() {
         .unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
-        resp
+        let (head, body) = resp.split_once("\r\n\r\n").expect("header/body separator");
+        let mut lines = head.lines();
+        let status_line = lines.next().expect("status line").to_owned();
+        let headers: Vec<String> = lines.map(str::to_owned).collect();
+        let declared = headers
+            .iter()
+            .find_map(|h| h.strip_prefix("Content-Length: "))
+            .expect("Content-Length header");
+        assert_eq!(
+            declared.parse::<usize>().unwrap(),
+            body.len(),
+            "{path} body length"
+        );
+        (status_line, headers, body.to_owned())
+    };
+    // `/status.json` must answer 200 with a JSON content type and a JSON object.
+    let status_json = |path: &str| -> serde_json::Value {
+        let (status_line, headers, body) = http_get(path);
+        assert_eq!(status_line, "HTTP/1.1 200 OK", "{path} status");
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("Content-Type: application/json; charset=utf-8")),
+            "{path} must declare a JSON content type: {headers:?}"
+        );
+        serde_json::from_str(&body)
+            .unwrap_or_else(|e| panic!("{path} body is not JSON: {e}: {body}"))
     };
 
     // Initial state is clean.
-    let status0 = http_get("/status.json");
-    assert!(status0.contains("\"status\":\"clean\""));
+    assert_eq!(status_json("/status.json")["status"], "clean");
 
     // Publish a broken save with two diagnostics -> overlay highlights root cause & escapes HTML!
     server.publish_errors(
@@ -206,18 +225,28 @@ fn polyglot_dev_error_overlay_renders_root_cause_and_auto_clears_over_http() {
         ],
     );
 
-    let status1 = http_get("/status.json");
-    assert!(status1.contains("\"status\":\"error\""));
-    assert!(status1.contains("native/pricing/src/lib.rs:18:9"));
-    assert!(status1.contains("&lt;tag&gt;"));
+    let status1 = status_json("/status.json");
+    assert_eq!(status1["status"], "error");
+    let html = status1["html"].as_str().expect("overlay html");
+    assert!(html.contains("native/pricing/src/lib.rs:18:9"), "{html}");
+    assert!(html.contains("&lt;tag&gt;"), "{html}");
+    assert!(
+        !html.contains("<tag>"),
+        "diagnostic text must be HTML-escaped: {html}"
+    );
 
-    let js = http_get("/overlay.js");
+    let (js_status, _, js) = http_get("/overlay.js");
+    assert_eq!(js_status, "HTTP/1.1 200 OK");
     assert!(js.contains("EventListener") && js.contains("/status.json"));
 
     // Next save is clean -> overlay auto-clears!
     server.clear();
-    let status2 = http_get("/status.json");
-    assert!(status2.contains("\"status\":\"clean\""));
+    let status2 = status_json("/status.json");
+    assert_eq!(status2["status"], "clean");
+    assert!(
+        status2["revision"].as_u64() > status1["revision"].as_u64(),
+        "clearing must advance the revision: {status1} {status2}"
+    );
 
     let clean_html = render_dev_error_overlay_html(&DevOverlayState::default());
     assert!(clean_html.contains("data-status=\"clean\""));
