@@ -139,7 +139,9 @@ pub fn core_node_probe_wire_frame(frame_with_len: &[u8]) -> ScalarPair {
     }
 }
 
-/// Returns `true` if a peer with `queued_bytes` below `max_bytes` can admit another outbound send.
+/// Returns `true` while a connection's queued outbound bytes are below its
+/// `max_tx_queue_bytes` watermark. This is only the byte condition: a send
+/// also needs a free slot in the connection's command channel.
 #[inline(never)]
 pub fn core_node_can_admit_tx(queued_bytes: usize, max_bytes: usize) -> bool {
     queued_bytes < max_bytes
@@ -262,36 +264,9 @@ impl NodeTlsConfig {
 fn map_tls_config_err(err: erly_dist::tokio::tls::TlsDistTokioError) -> DistNodeError {
     match err {
         erly_dist::tokio::tls::TlsDistTokioError::TlsConfiguration(cfg_err) => {
-            map_erly_cfg_err(cfg_err)
+            DistNodeError::TlsConfig(cfg_err)
         }
-        other => DistNodeError::TlsConfig {
-            path: "<tls>".to_owned(),
-            reason: other.to_string(),
-        },
-    }
-}
-
-#[cfg(feature = "tls")]
-fn map_erly_cfg_err(cfg_err: erly_dist::tokio::tls::ConfigError) -> DistNodeError {
-    match cfg_err {
-        erly_dist::tokio::tls::ConfigError::Io { path, source } => DistNodeError::TlsConfig {
-            path: path.display().to_string(),
-            reason: source.to_string(),
-        },
-        erly_dist::tokio::tls::ConfigError::InvalidPem { path, reason } => {
-            DistNodeError::TlsConfig {
-                path: path.display().to_string(),
-                reason,
-            }
-        }
-        erly_dist::tokio::tls::ConfigError::NoCertsInChain { path } => DistNodeError::TlsConfig {
-            path: path.display().to_string(),
-            reason: "no certificate found in PEM".to_owned(),
-        },
-        other => DistNodeError::TlsConfig {
-            path: "<tls-config>".to_owned(),
-            reason: other.to_string(),
-        },
+        other => DistNodeError::HandshakeFailed(other.to_string()),
     }
 }
 
@@ -409,14 +384,16 @@ pub enum DistNodeError {
         peer: NodeName,
     },
 
-    /// Peer's bounded outbound queue reached `max_tx_queue_bytes`.
-    #[error("peer '{peer}' outbound queue full ({queued_bytes} >= {max_bytes} bytes)")]
+    /// Peer's outbound queue is busy: its queued bytes reached
+    /// `max_tx_queue_bytes`, or its command channel has no free slot.
+    #[error("peer '{peer}' outbound queue full ({queued_bytes} bytes queued, limit {max_bytes})")]
     TxQueueFull {
         /// Target peer node name.
         peer: NodeName,
-        /// Current queued bytes.
+        /// Estimated queued bytes observed when the send was refused; below
+        /// `max_bytes` when the command channel was the limit.
         queued_bytes: usize,
-        /// Configured ceiling.
+        /// Configured byte watermark.
         max_bytes: usize,
     },
 
@@ -435,9 +412,16 @@ pub enum DistNodeError {
     #[error("embedded EPMD error: {0}")]
     EpmdStart(#[from] EpmdStartError),
 
-    /// Target peer was not found in EPMD.
-    #[error("peer '{peer}' is not registered with EPMD")]
+    /// EPMD, or the configured [`CorePeerResolver`], has no address for the peer.
+    #[error("peer '{peer}' has no registered distribution address")]
     PeerNotRegistered {
+        /// Target peer node name.
+        peer: NodeName,
+    },
+
+    /// The configured [`CorePeerResolver`] did not answer within the connect timeout.
+    #[error("resolving the address of peer '{peer}' timed out")]
+    PeerResolveTimeout {
         /// Target peer node name.
         peer: NodeName,
     },
@@ -457,14 +441,11 @@ pub enum DistNodeError {
     #[error("socket I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// TLS configuration or handshake error.
-    #[error("TLS config error for '{path}': {reason}")]
-    TlsConfig {
-        /// PEM file path.
-        path: String,
-        /// Failure details.
-        reason: String,
-    },
+    /// TLS certificate, key, or CA material could not be loaded, or rustls
+    /// rejected the configuration built from it.
+    #[cfg(feature = "tls")]
+    #[error("TLS configuration error: {0}")]
+    TlsConfig(#[from] erly_dist::tokio::tls::ConfigError),
 
     /// Distribution handshake authentication failure.
     #[error("handshake authentication failed at stage {stage:?}")]
@@ -955,7 +936,7 @@ impl CorePeerHandle {
                 if check_backpressure {
                     Err(DistNodeError::TxQueueFull {
                         peer: self.peer_name.clone(),
-                        queued_bytes: queued.max(self.max_tx_queue_bytes),
+                        queued_bytes: queued,
                         max_bytes: self.max_tx_queue_bytes,
                     })
                 } else {
@@ -1028,6 +1009,8 @@ pub(crate) fn estimate_detached_term_bytes(term: &DetachedTerm) -> usize {
     }
 }
 
+/// Estimates the bytes a queued command retains, counting every owned term,
+/// for the `max_tx_queue_bytes` watermark. It is not an exact wire size.
 pub(crate) fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
     match cmd {
         CorePeerCmd::SendPid {
@@ -1056,11 +1039,27 @@ pub(crate) fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
             group_leader,
             opts_list,
             arg_list,
+            reply_tag,
+            monitor_tag,
+            trace_token,
             ..
-        } => estimate_detached_term_bytes(opts_list)
-            .saturating_add(estimate_detached_term_bytes(arg_list))
-            .saturating_add(estimate_detached_term_bytes(group_leader))
-            .saturating_add(64),
+        } => {
+            let tags = [reply_tag, monitor_tag, trace_token]
+                .into_iter()
+                .flatten()
+                .fold(0usize, |acc, term| {
+                    acc.saturating_add(estimate_detached_term_bytes(term))
+                });
+            estimate_detached_term_bytes(opts_list)
+                .saturating_add(estimate_detached_term_bytes(arg_list))
+                .saturating_add(estimate_detached_term_bytes(group_leader))
+                .saturating_add(tags)
+                .saturating_add(64)
+        }
+        CorePeerCmd::MonitorP { tag, .. } => tag
+            .as_ref()
+            .map_or(0, estimate_detached_term_bytes)
+            .saturating_add(32),
         CorePeerCmd::Exit { reason, .. }
         | CorePeerCmd::Exit2 { reason, .. }
         | CorePeerCmd::AliasExit { reason, .. }
@@ -1069,10 +1068,8 @@ pub(crate) fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
         }
         CorePeerCmd::Link { .. }
         | CorePeerCmd::UnlinkId { .. }
-        | CorePeerCmd::MonitorP { .. }
         | CorePeerCmd::DemonitorP { .. }
-        | CorePeerCmd::SpawnReply { .. }
-        | CorePeerCmd::UpdateTicktime { .. } => 32,
+        | CorePeerCmd::SpawnReply { .. } => 32,
         CorePeerCmd::RawRoutedFrame { body, .. } => body.len().saturating_add(16),
     }
 }
@@ -1163,10 +1160,6 @@ pub(crate) enum CorePeerCmd {
         reason: DetachedTerm,
         seq_token: Option<DetachedSeqTraceToken>,
     },
-    UpdateTicktime {
-        net_ticktime: Duration,
-        tick_intensity: u32,
-    },
     RawRoutedFrame {
         sender: SenderKey,
         body: Vec<u8>,
@@ -1240,12 +1233,18 @@ impl CoreWriteHalf {
         }
     }
 
+    /// Best-effort close of a retiring connection: the peer is already down, so
+    /// a failed or slow shutdown changes nothing and its outcome is ignored.
     async fn shutdown(&mut self) {
-        let _ = match self {
-            Self::Plain(wr) => time::timeout(Duration::from_millis(500), wr.shutdown()).await,
-            #[cfg(feature = "tls")]
-            Self::Tls(wr) => time::timeout(Duration::from_millis(500), wr.shutdown()).await,
+        const SHUTDOWN_DEADLINE: Duration = Duration::from_millis(500);
+        let close = async {
+            match self {
+                Self::Plain(wr) => wr.shutdown().await,
+                #[cfg(feature = "tls")]
+                Self::Tls(wr) => wr.shutdown().await,
+            }
         };
+        let _ = time::timeout(SHUTDOWN_DEADLINE, close).await;
     }
 }
 
@@ -1292,8 +1291,8 @@ struct CoreSharedState {
     subscribers: Mutex<CoreSubscriberRegistry>,
     events: Mutex<VecDeque<CoreNodeEvent>>,
     next_conn_id: AtomicU64,
-    net_ticktime: Mutex<Duration>,
-    tick_intensity: AtomicU64,
+    /// Live keepalive timing; every peer task follows its changes.
+    tick_config: watch::Sender<TickConfig>,
     max_tx_queue_bytes: AtomicUsize,
     auto_spawn_beam_actors: AtomicBool,
     /// The VM's local-closure resolver, handed to every connection's encoder.
@@ -1341,15 +1340,17 @@ impl CoreSharedState {
         young_cap: usize,
         old_cap: usize,
     ) -> dreamvm_core_heap::region::RegionOwner {
-        let lit = self
+        // Run the provider after releasing the lock, so a slow snapshot never
+        // holds back `set_literal_resolver`.
+        let resolve = self
             .literals
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map_or_else(
-                dreamvm_core_heap::literal_pool::LiteralSnapshot::empty,
-                |resolve| resolve(),
-            );
+            .clone();
+        let lit = resolve.map_or_else(
+            dreamvm_core_heap::literal_pool::LiteralSnapshot::empty,
+            |resolve| resolve(),
+        );
         dreamvm_core_heap::region::RegionOwner::with_literals(young_cap, old_cap, lit)
     }
 
@@ -1451,21 +1452,14 @@ impl CoreSharedState {
 
     /// Ends every `monitor_node` watch on `node` with its `{nodedown, Node}`.
     fn fire_node_watches(&self, node: &NodeName) {
-        let targets: Vec<(RawWord, usize)> = {
-            let mut guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<(u64, NodeName)> = guard
-                .monitor_node
-                .keys()
-                .filter(|(_, n)| n == node)
-                .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| {
-                    let count = guard.monitor_node.remove(&key)?;
-                    Some((RawWord(key.0), count))
-                })
-                .collect()
-        };
+        let targets: Vec<(RawWord, usize)> = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .monitor_node
+            .extract_if(.., |(_, n), _| n == node)
+            .map(|((pid, _), count)| (RawWord(pid), count))
+            .collect();
         for (pid, count) in targets {
             for _ in 0..count {
                 self.send_nodedown(pid, node);
@@ -2070,7 +2064,9 @@ pub struct CoreDreamNode {
     quic_listener:
         RwLock<Option<Arc<tokio::sync::Mutex<erly_dist::tokio::quic::QuicDistListenerNoEpmd>>>>,
     #[cfg(feature = "quic")]
-    quic_client_endpoint: Mutex<Option<erly_dist::tokio::quic::QuicClientEndpoint>>,
+    /// Reusable QUIC client endpoints, one per address family (`[IPv4, IPv6]`):
+    /// an endpoint bound to one family cannot reach the other.
+    quic_client_endpoint: Mutex<[Option<erly_dist::tokio::quic::QuicClientEndpoint>; 2]>,
     listen_addr: RwLock<Option<SocketAddr>>,
     epmd_reg: Mutex<Option<EpmdRegistration>>,
 }
@@ -2121,8 +2117,10 @@ impl CoreDreamNode {
             subscribers: Mutex::new(CoreSubscriberRegistry::default()),
             events: Mutex::new(VecDeque::new()),
             next_conn_id: AtomicU64::new(1),
-            net_ticktime: Mutex::new(DEFAULT_NET_TICKTIME),
-            tick_intensity: AtomicU64::new(u64::from(DEFAULT_TICK_INTENSITY)),
+            tick_config: watch::Sender::new(TickConfig {
+                net_ticktime: DEFAULT_NET_TICKTIME,
+                tick_intensity: DEFAULT_TICK_INTENSITY,
+            }),
             max_tx_queue_bytes: AtomicUsize::new(dist_buf_busy_limit),
             auto_spawn_beam_actors: AtomicBool::new(false),
             local_funs: std::sync::RwLock::new(None),
@@ -2148,7 +2146,7 @@ impl CoreDreamNode {
             #[cfg(feature = "quic")]
             quic_listener: RwLock::new(None),
             #[cfg(feature = "quic")]
-            quic_client_endpoint: Mutex::new(None),
+            quic_client_endpoint: Mutex::new([None, None]),
             listen_addr: RwLock::new(None),
             epmd_reg: Mutex::new(None),
         })
@@ -2201,24 +2199,23 @@ impl CoreDreamNode {
     /// Configures `net_ticktime` (default `60s`).
     #[must_use]
     pub fn with_net_ticktime(self, net_ticktime: Duration) -> Self {
-        *self
-            .shared
-            .net_ticktime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = net_ticktime;
+        self.set_net_ticktime(net_ticktime);
         self
     }
 
-    /// Configures `tick_intensity` (default `4`).
+    /// Configures `tick_intensity` (default `4`), the number of keepalive ticks
+    /// per `net_ticktime`. Values below `1` are raised to `1`.
     #[must_use]
     pub fn with_tick_intensity(self, tick_intensity: u32) -> Self {
         self.shared
-            .tick_intensity
-            .store(u64::from(tick_intensity.max(1)), Ordering::Release);
+            .tick_config
+            .send_modify(|tick| tick.tick_intensity = tick_intensity.max(1));
         self
     }
 
-    /// Configures bounded per-peer outbound backpressure (`max_tx_queue_bytes`).
+    /// Configures bounded per-peer outbound backpressure (`max_tx_queue_bytes`,
+    /// by default the directory's `dist_buf_busy_limit`). Values below `1024`
+    /// bytes are raised to `1024`.
     #[must_use]
     pub fn with_max_tx_queue_bytes(self, max_bytes: usize) -> Self {
         self.shared
@@ -2504,11 +2501,7 @@ impl CoreDreamNode {
     /// Returns the currently configured `net_ticktime`.
     #[must_use]
     pub fn net_ticktime(&self) -> Duration {
-        *self
-            .shared
-            .net_ticktime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.shared.tick_config.borrow().net_ticktime
     }
 
     /// Lets the node send emulator reports, such as a refused inbound spawn, to the
@@ -2831,25 +2824,11 @@ impl CoreDreamNode {
 
     /// Updates `net_ticktime` on future and live peer connections.
     pub fn set_net_ticktime(&self, net_ticktime: Duration) {
-        let tick_intensity = self.shared.tick_intensity.load(Ordering::Acquire) as u32;
-        *self
-            .shared
-            .net_ticktime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = net_ticktime;
-        let txs: Vec<mpsc::Sender<QueuedPeerCmd>> = {
-            let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-            guard.values().map(|e| e.handle.cmd_tx.clone()).collect()
-        };
-        for tx in txs {
-            let _ = tx.try_send(QueuedPeerCmd {
-                est_bytes: 0,
-                cmd: CorePeerCmd::UpdateTicktime {
-                    net_ticktime,
-                    tick_intensity,
-                },
-            });
-        }
+        self.shared.tick_config.send_if_modified(|tick| {
+            let changed = tick.net_ticktime != net_ticktime;
+            tick.net_ticktime = net_ticktime;
+            changed
+        });
     }
 
     /// Accepts on `listener`, which the caller bound, under `creation`, the creation
@@ -2964,13 +2943,13 @@ impl CoreDreamNode {
     ) -> Result<SocketAddr, DistNodeError> {
         let mut accept_opts =
             erly_dist::tokio::quic::QuicAcceptOptions::from_dist_tls(quic_cfg.tls.as_dist_tls())
-                .map_err(map_erly_cfg_err)?;
+                .map_err(DistNodeError::TlsConfig)?;
         accept_opts.transport = quic_cfg.tuning.clone();
         accept_opts.epmd_address = self.epmd_addr;
         accept_opts.handshake_timeout = self.handshake_timeout;
-        accept_opts.net_ticktime = self.net_ticktime();
-        accept_opts.tick_intensity =
-            (self.shared.tick_intensity.load(Ordering::Acquire) as u32).clamp(4, 1000);
+        let tick = *self.shared.tick_config.borrow();
+        accept_opts.net_ticktime = tick.net_ticktime;
+        accept_opts.tick_intensity = tick.quic_tick_intensity();
         accept_opts.max_pending_writes_bytes = usize::MAX / 2;
         let shared_cookie = Arc::clone(&self.shared);
         let hs_timeout = self.handshake_timeout;
@@ -3079,11 +3058,11 @@ impl CoreDreamNode {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(resolver) = resolver {
-            return time::timeout(self.connect_timeout, resolver.address_of(peer))
-                .await
-                .ok()
-                .flatten()
-                .ok_or_else(|| DistNodeError::PeerNotRegistered { peer: peer.clone() });
+            return match time::timeout(self.connect_timeout, resolver.address_of(peer)).await {
+                Ok(Some(addr)) => Ok(addr),
+                Ok(None) => Err(DistNodeError::PeerNotRegistered { peer: peer.clone() }),
+                Err(_) => Err(DistNodeError::PeerResolveTimeout { peer: peer.clone() }),
+            };
         }
         let peer_port = if let Some(fixed_port) = self.erl_dist_port {
             fixed_port
@@ -3108,6 +3087,10 @@ impl CoreDreamNode {
     ///
     /// Returns `Ok(true)` when connected (or connecting to self). Returns
     /// `Ok(false)` when admission is refused and there is no live connection to `peer`.
+    ///
+    /// Without a [`CorePeerResolver`], a host name in `peer` resolves to its
+    /// first IPv4 address, as OTP's default `inet_tcp_dist` does; an IP address
+    /// literal is used as written.
     ///
     /// # Errors
     /// Returns [`DistNodeError`] if address resolution, TCP/TLS connect, or handshake fails.
@@ -3160,30 +3143,14 @@ impl CoreDreamNode {
 
         let peer_addr = self.peer_address(peer).await?;
 
-        let dial_token = self.shared.next_dial_id.fetch_add(1, Ordering::Relaxed);
-        {
-            self.shared
-                .pending_outbound_dials
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(peer.clone(), dial_token);
-        }
+        let dial = PendingDial::register(&self.shared, peer);
 
         #[cfg(feature = "quic")]
         if let Some(ref quic_cfg) = self.quic {
             let quic_res = self
-                .dial_quic_and_handshake(peer, peer_addr, dial_token, quic_cfg)
+                .dial_quic_and_handshake(peer, peer_addr, dial.token, quic_cfg)
                 .await;
-            {
-                let mut pending = self
-                    .shared
-                    .pending_outbound_dials
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if pending.get(peer) == Some(&dial_token) {
-                    pending.remove(peer);
-                }
-            }
+            drop(dial);
             return match quic_res? {
                 QuicDialOutcome::Connected(conn) => {
                     let admitted =
@@ -3196,17 +3163,8 @@ impl CoreDreamNode {
             };
         }
 
-        let dial_res = self.dial_and_handshake(peer, peer_addr, dial_token).await;
-        {
-            let mut pending = self
-                .shared
-                .pending_outbound_dials
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if pending.get(peer) == Some(&dial_token) {
-                pending.remove(peer);
-            }
-        }
+        let dial_res = self.dial_and_handshake(peer, peer_addr, dial.token).await;
+        drop(dial);
 
         match dial_res? {
             InitiatorDialOutcome::Connected {
@@ -3269,7 +3227,8 @@ impl CoreDreamNode {
                 .quic_client_endpoint
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref ep) = *guard {
+            let slot = &mut guard[usize::from(peer_addr.is_ipv6())];
+            if let Some(ep) = slot {
                 ep.clone()
             } else {
                 let bind_ip = if peer_addr.is_ipv4() {
@@ -3280,21 +3239,21 @@ impl CoreDreamNode {
                 let ep =
                     erly_dist::tokio::quic::QuicClientEndpoint::bind(SocketAddr::new(bind_ip, 0))
                         .map_err(map_quic_err)?;
-                *guard = Some(ep.clone());
+                *slot = Some(ep.clone());
                 ep
             }
         };
 
         let mut connect_opts =
             erly_dist::tokio::quic::QuicConnectOptions::from_dist_tls(quic_cfg.tls.as_dist_tls())
-                .map_err(map_erly_cfg_err)?;
+                .map_err(DistNodeError::TlsConfig)?;
         connect_opts.transport = quic_cfg.tuning.clone();
         connect_opts.epmd_address = self.epmd_addr;
         connect_opts.connect_timeout = self.connect_timeout;
         connect_opts.handshake_timeout = self.handshake_timeout;
-        connect_opts.net_ticktime = self.net_ticktime();
-        connect_opts.tick_intensity =
-            (self.shared.tick_intensity.load(Ordering::Acquire) as u32).clamp(4, 1000);
+        let tick = *self.shared.tick_config.borrow();
+        connect_opts.net_ticktime = tick.net_ticktime;
+        connect_opts.tick_intensity = tick.quic_tick_intensity();
         connect_opts.max_pending_writes_bytes = usize::MAX / 2;
         let dial_still_pending = self
             .shared
@@ -3416,9 +3375,9 @@ impl CoreDreamNode {
 
     /// Takes `peer` out of this node's connections at once, as
     /// `erlang:disconnect_node/1` does before it returns; the returned
-    /// [`Disconnect`] then closes the connection and reports the `nodedown`.
-    /// `None` when `peer` is not connected.
-    pub fn begin_disconnect(&self, peer: &NodeName) -> Option<Disconnect> {
+    /// [`Disconnect`] then closes the connection and reports the `nodedown`, so
+    /// the caller must finish it. `None` when `peer` is not connected.
+    pub(crate) fn begin_disconnect(&self, peer: &NodeName) -> Option<Disconnect> {
         let entry = self
             .shared
             .peers
@@ -3432,16 +3391,54 @@ impl CoreDreamNode {
     }
 }
 
+/// An outbound dial in progress, as the acceptor's simultaneous-connect
+/// arbitration sees it. Dropping it retires the entry unless an inbound
+/// arbitration already took it, including when the dialing future is cancelled.
+struct PendingDial<'a> {
+    shared: &'a CoreSharedState,
+    peer: &'a NodeName,
+    token: u64,
+}
+
+impl<'a> PendingDial<'a> {
+    fn register(shared: &'a CoreSharedState, peer: &'a NodeName) -> Self {
+        let token = shared.next_dial_id.fetch_add(1, Ordering::Relaxed);
+        shared
+            .pending_outbound_dials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.clone(), token);
+        Self {
+            shared,
+            peer,
+            token,
+        }
+    }
+}
+
+impl Drop for PendingDial<'_> {
+    fn drop(&mut self) {
+        let mut pending = self
+            .shared
+            .pending_outbound_dials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.get(self.peer) == Some(&self.token) {
+            pending.remove(self.peer);
+        }
+    }
+}
+
 /// A connection taken out of its node by [`CoreDreamNode::begin_disconnect`].
 #[must_use = "a disconnect closes the connection only when finished"]
-pub struct Disconnect {
+pub(crate) struct Disconnect {
     peer: NodeName,
     entry: PeerPoolEntry,
 }
 
 impl Disconnect {
     /// Closes the connection and reports its `nodedown`.
-    pub async fn finish(self, node: &CoreDreamNode) {
+    pub(crate) async fn finish(self, node: &CoreDreamNode) {
         let Self { peer, entry } = self;
         let peer = &peer;
         let visible = entry.handle.visible;
@@ -3461,19 +3458,14 @@ impl CoreDreamNode {
     /// Shuts down the listener, EPMD registration, and all active peer tasks.
     pub async fn shutdown(&self) {
         self.shared.shutting_down.store(true, Ordering::Release);
-        *self.listener.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.stop_listening();
         #[cfg(feature = "quic")]
         {
             *self
-                .quic_listener
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            *self
                 .quic_client_endpoint
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+                .unwrap_or_else(|e| e.into_inner()) = [None, None];
         }
-        *self.epmd_reg.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let entries: Vec<(NodeName, PeerPoolEntry)> = {
             let mut guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -4688,7 +4680,7 @@ fn map_quic_err(err: erly_dist::tokio::quic::QuicDistError) -> DistNodeError {
                 |peer| DistNodeError::PeerNotRegistered { peer },
             ),
         erly_dist::tokio::quic::QuicDistError::TlsConfiguration(cfg_err) => {
-            map_erly_cfg_err(cfg_err)
+            DistNodeError::TlsConfig(cfg_err)
         }
         erly_dist::tokio::quic::QuicDistError::AuthFailed { stage } => {
             DistNodeError::AuthFailed { stage }
@@ -4784,6 +4776,7 @@ async fn accept_socket_and_admit(
     let (stream, framing) = match tls {
         None => (CoreStream::Plain(tcp), Framing::Packet2),
         Some(tls_cfg) => {
+            // Built per accept, so replaced certificate files apply to the next connection.
             let server_cfg = tls_cfg.build_server_config()?;
             let acceptor = TlsAcceptor::from(server_cfg);
             let tls_stream = time::timeout(handshake_timeout, acceptor.accept(tcp))
@@ -5227,11 +5220,6 @@ fn admit_connected_peer(
     let peer_name = peer_info.name.clone();
     let peer_creation = peer_info.creation;
     let visible = negotiated_dflags.contains(DFlag::Published);
-    let net_ticktime = *shared
-        .net_ticktime
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let tick_intensity = (shared.tick_intensity.load(Ordering::Acquire) as u32).max(1);
     let max_tx_queue_bytes = shared.max_tx_queue_bytes.load(Ordering::Acquire);
 
     enum AdmitDecision {
@@ -5326,8 +5314,6 @@ fn admit_connected_peer(
                     pending_cmd_bytes,
                     closed,
                     busy_senders,
-                    net_ticktime,
-                    tick_intensity,
                 )
                 .await;
             });
@@ -5408,8 +5394,6 @@ async fn run_core_peer_task(
     pending_cmd_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     busy_senders: Arc<Mutex<Vec<RawWord>>>,
-    mut net_ticktime: Duration,
-    mut tick_intensity: u32,
 ) {
     // Resumes the senders suspended on this connection once it is no longer busy,
     // or when it goes down (`erts_resume_processes` from the dist entry's queue).
@@ -5433,7 +5417,10 @@ async fn run_core_peer_task(
     let mut read_scratch = vec![0u8; 64 * 1024];
     let mut pending_tx = PendingTxBatch::new();
 
-    let mut tick_interval = compute_tick_interval(net_ticktime, tick_intensity);
+    let mut tick_rx = shared.tick_config.subscribe();
+    let tick = *tick_rx.borrow_and_update();
+    let mut net_ticktime = tick.net_ticktime;
+    let mut tick_interval = tick.interval();
     let mut last_write_at = Instant::now();
     let mut next_tick_at = last_write_at + tick_interval;
     let mut not_responding_at = Instant::now() + net_ticktime;
@@ -5456,6 +5443,7 @@ async fn run_core_peer_task(
             &mut core_peer,
             Some(cause),
             &closed,
+            &mut cmd_rx,
             &wire_tx_bytes,
             &pending_cmd_bytes,
             &mut wr,
@@ -5534,53 +5522,24 @@ async fn run_core_peer_task(
                 }
             }
 
+            Ok(()) = tick_rx.changed() => {
+                let tick = *tick_rx.borrow_and_update();
+                net_ticktime = tick.net_ticktime;
+                tick_interval = tick.interval();
+                let t_now = Instant::now();
+                next_tick_at = t_now + tick_interval;
+                not_responding_at = t_now + net_ticktime;
+                if write_stall_deadline.is_some() {
+                    write_stall_deadline = Some(t_now + net_ticktime);
+                }
+            }
+
             cmd_opt = cmd_rx.recv() => {
                 let Some(queued_cmd) = cmd_opt else {
                     exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
                     break;
                 };
-                let mut released_est = queued_cmd.est_bytes;
-                match queued_cmd.cmd {
-                    CorePeerCmd::UpdateTicktime {
-                        net_ticktime: next_nt,
-                        tick_intensity: next_ti,
-                    } => {
-                        net_ticktime = next_nt;
-                        tick_intensity = next_ti.max(1);
-                        tick_interval = compute_tick_interval(net_ticktime, tick_intensity);
-                        let t_now = Instant::now();
-                        next_tick_at = t_now + tick_interval;
-                        not_responding_at = t_now + net_ticktime;
-                        if write_stall_deadline.is_some() {
-                            write_stall_deadline = Some(t_now + net_ticktime);
-                        }
-                    }
-                    other => {
-                        let _ = apply_peer_cmd(&shared, &mut core_peer, other);
-                    }
-                }
-                while let Ok(next_q) = cmd_rx.try_recv() {
-                    released_est = released_est.saturating_add(next_q.est_bytes);
-                    match next_q.cmd {
-                        CorePeerCmd::UpdateTicktime {
-                            net_ticktime: next_nt,
-                            tick_intensity: next_ti,
-                        } => {
-                            net_ticktime = next_nt;
-                            tick_intensity = next_ti.max(1);
-                            tick_interval = compute_tick_interval(net_ticktime, tick_intensity);
-                            let t_now = Instant::now();
-                            next_tick_at = t_now + tick_interval;
-                            not_responding_at = t_now + net_ticktime;
-                            if write_stall_deadline.is_some() {
-                                write_stall_deadline = Some(t_now + net_ticktime);
-                            }
-                        }
-                        other => {
-                            let _ = apply_peer_cmd(&shared, &mut core_peer, other);
-                        }
-                    }
-                }
+                let released_est = apply_peer_cmd_quantum(&shared, &mut core_peer, queued_cmd, &mut cmd_rx);
                 // Publish framed `wire_tx_bytes` BEFORE releasing `pending_cmd_bytes` so
                 // concurrent `enqueue_cmd` callers never observe an artificial zero-byte dip.
                 update_tx_gauge(&core_peer, pending_tx.bytes, &wire_tx_bytes);
@@ -5655,6 +5614,7 @@ async fn run_core_peer_task(
         &mut core_peer,
         exit_cause,
         &closed,
+        &mut cmd_rx,
         &wire_tx_bytes,
         &pending_cmd_bytes,
         &mut wr,
@@ -5674,14 +5634,13 @@ async fn finalize_peer_exit(
     core_peer: &mut CoreDistPeer,
     exit_cause: Option<CoreNodeDownCause>,
     closed: &AtomicBool,
+    cmd_rx: &mut mpsc::Receiver<QueuedPeerCmd>,
     wire_tx_bytes: &AtomicUsize,
     pending_cmd_bytes: &AtomicUsize,
     wr: &mut CoreWriteHalf,
     shutdown_done: Option<oneshot::Sender<()>>,
 ) {
-    closed.store(true, Ordering::Release);
-    wire_tx_bytes.store(0, Ordering::Release);
-    pending_cmd_bytes.store(0, Ordering::Release);
+    retire_peer_queue(closed, cmd_rx, wire_tx_bytes, pending_cmd_bytes);
     wr.shutdown().await;
     let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
     let _ = core_peer.on_nodedown(&shared.dir, &shared.atoms, nd_reason);
@@ -5689,6 +5648,23 @@ async fn finalize_peer_exit(
     if let Some(tx) = shutdown_done {
         let _ = tx.send(());
     }
+}
+
+/// Closes a retiring connection's command queue. Later enqueues fail with
+/// `NotConnected` and roll back their own byte reservation, while the commands
+/// still queued release theirs here, so no reservation is released twice.
+fn retire_peer_queue(
+    closed: &AtomicBool,
+    cmd_rx: &mut mpsc::Receiver<QueuedPeerCmd>,
+    wire_tx_bytes: &AtomicUsize,
+    pending_cmd_bytes: &AtomicUsize,
+) {
+    closed.store(true, Ordering::Release);
+    cmd_rx.close();
+    while let Ok(queued) = cmd_rx.try_recv() {
+        pending_cmd_bytes.fetch_sub(queued.est_bytes, Ordering::AcqRel);
+    }
+    wire_tx_bytes.store(0, Ordering::Release);
 }
 
 #[cfg(feature = "quic")]
@@ -5930,6 +5906,10 @@ async fn run_quic_peer_task(
     let mut shutdown_done: Option<oneshot::Sender<()>> = None;
     let mut shutdown_rx_open = true;
     let exit_cause: Option<CoreNodeDownCause>;
+    // Apply the live tick configuration once at start, in case it changed
+    // after the handshake fixed the connection's timing.
+    let mut tick_rx = shared.tick_config.subscribe();
+    tick_rx.mark_changed();
 
     loop {
         let snap = conn.stats();
@@ -5951,21 +5931,17 @@ async fn run_quic_peer_task(
                 }
             }
 
+            Ok(()) = tick_rx.changed() => {
+                let tick = *tick_rx.borrow_and_update();
+                conn.set_net_ticktime(tick.net_ticktime, tick.quic_tick_intensity());
+            }
+
             cmd_opt = cmd_rx.recv() => {
                 let Some(queued_cmd) = cmd_opt else {
                     exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
                     break;
                 };
-                let mut released_est = queued_cmd.est_bytes;
-                if !matches!(queued_cmd.cmd, CorePeerCmd::UpdateTicktime { .. }) {
-                    let _ = apply_peer_cmd(&shared, &mut core_peer, queued_cmd.cmd);
-                }
-                while let Ok(next_q) = cmd_rx.try_recv() {
-                    released_est = released_est.saturating_add(next_q.est_bytes);
-                    if !matches!(next_q.cmd, CorePeerCmd::UpdateTicktime { .. }) {
-                        let _ = apply_peer_cmd(&shared, &mut core_peer, next_q.cmd);
-                    }
-                }
+                let released_est = apply_peer_cmd_quantum(&shared, &mut core_peer, queued_cmd, &mut cmd_rx);
                 if let Err(cause) = flush_outbound(&mut conn, &mut bridge, &mut core_peer, &wire_tx_bytes, &quic_stats) {
                     if released_est > 0 {
                         pending_cmd_bytes.fetch_sub(released_est, Ordering::AcqRel);
@@ -6029,9 +6005,7 @@ async fn run_quic_peer_task(
         }
     }
 
-    closed.store(true, Ordering::Release);
-    wire_tx_bytes.store(0, Ordering::Release);
-    pending_cmd_bytes.store(0, Ordering::Release);
+    retire_peer_queue(&closed, &mut cmd_rx, &wire_tx_bytes, &pending_cmd_bytes);
     *quic_stats.write().unwrap_or_else(|e| e.into_inner()) = conn.stats();
     let _ = time::timeout(Duration::from_millis(500), conn.close()).await;
     let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
@@ -6043,9 +6017,44 @@ async fn run_quic_peer_task(
     resume_senders(true);
 }
 
-fn compute_tick_interval(net_ticktime: Duration, tick_intensity: u32) -> Duration {
-    let div = tick_intensity.max(1);
-    (net_ticktime / div).max(Duration::from_millis(1))
+/// Live keepalive timing: `net_ticktime` and the ticks sent per `net_ticktime`.
+#[derive(Clone, Copy)]
+struct TickConfig {
+    net_ticktime: Duration,
+    tick_intensity: u32,
+}
+
+impl TickConfig {
+    fn interval(self) -> Duration {
+        (self.net_ticktime / self.tick_intensity.max(1)).max(Duration::from_millis(1))
+    }
+
+    /// QUIC connections take the intensity within the `4..=1000` range OTP's
+    /// `net_tickintensity` accepts.
+    fn quic_tick_intensity(self) -> u32 {
+        self.tick_intensity.clamp(4, 1000)
+    }
+}
+
+/// Most commands a peer task applies before it returns to its timers, reads,
+/// and writes, so a steady stream of commands cannot starve them.
+const PEER_CMD_QUANTUM: usize = 256;
+
+/// Applies `first` and then up to [`PEER_CMD_QUANTUM`] commands in all that are
+/// already queued, returning the byte estimates they held.
+fn apply_peer_cmd_quantum(
+    shared: &CoreSharedState,
+    core_peer: &mut CoreDistPeer,
+    first: QueuedPeerCmd,
+    cmd_rx: &mut mpsc::Receiver<QueuedPeerCmd>,
+) -> usize {
+    let mut released_est = 0usize;
+    let ready = std::iter::from_fn(|| cmd_rx.try_recv().ok());
+    for queued in std::iter::once(first).chain(ready).take(PEER_CMD_QUANTUM) {
+        released_est = released_est.saturating_add(queued.est_bytes);
+        let _ = apply_peer_cmd(shared, core_peer, queued.cmd);
+    }
+    released_est
 }
 
 struct PendingTxBatch {
@@ -7199,7 +7208,6 @@ fn apply_peer_cmd(
             }
             Ok(())
         }
-        CorePeerCmd::UpdateTicktime { .. } => Ok(()),
         CorePeerCmd::RawRoutedFrame { sender, body } => core_peer
             .tx_queue
             .push_raw_body_for_sender(body, false, sender),

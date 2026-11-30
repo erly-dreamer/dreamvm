@@ -772,6 +772,18 @@ impl QuicDistConnection {
         self.tick_intensity
     }
 
+    /// Changes the keepalive timing of this live connection, as
+    /// `net_kernel:set_net_ticktime/1` does for established connections: ticks
+    /// follow `net_ticktime / tick_intensity`, and the dead-peer window restarts
+    /// at the new `net_ticktime`. A `tick_intensity` of `0` counts as `1`.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration, tick_intensity: u32) {
+        let tick_intensity = tick_intensity.max(1);
+        self.net_ticktime = net_ticktime;
+        self.tick_intensity = tick_intensity;
+        self.tick_interval = net_ticktime / tick_intensity;
+        self.not_responding_at = saturating_deadline(Instant::now(), net_ticktime);
+    }
+
     /// Configured number of persistent unidirectional causal actor lanes (`L`).
     #[must_use]
     pub fn lane_count(&self) -> usize {

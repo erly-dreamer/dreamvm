@@ -70,7 +70,6 @@ pub mod core_cluster_reload;
 pub mod core_dist;
 pub mod core_node;
 pub mod epmd;
-pub mod error;
 /// Distributed virtual-actor arbiter hash ring, quorum leases, and live teleportation framing.
 #[cfg(feature = "grains")]
 pub mod grain_dist;
@@ -102,7 +101,6 @@ pub use core_cluster_reload::*;
 pub use core_dist::*;
 pub use core_node::*;
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
-pub use error::DistError;
 pub use link_fault::{LinkFaultController, LinkFaultMode};
 pub use stream_decode::{
     EtfStreamDecoder, PreFilterDecision, StreamCompletedFrame, StreamFragTable, StreamTermStep,
