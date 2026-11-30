@@ -597,7 +597,10 @@ deduplication history travels with the grain so post-move retries remain
 idempotent. A Rust grain's move completes only after the grain has restored
 its state and finished `on_activate` on the target node, and that wait counts
 toward the five-second limit on the target's confirmation: keep `on_activate`
-short on grains you migrate, or the move fails. See
+short on grains you migrate, or the move fails. A BEAM grain must also pause
+for the move within five seconds; if it does not, the move fails, its
+waiting calls get the error, and the next call reactivates it from storage.
+A BEAM grain with `durability => none` loses its in-memory state that way. See
 [examples/11-distributed-cluster-and-grains](../../examples/11-distributed-cluster-and-grains/README.md)
 for a runnable 3-node cluster demonstrating quorum leases, live migration, and
 partition-branch reconciliation.
