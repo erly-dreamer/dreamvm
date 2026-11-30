@@ -22,10 +22,11 @@ loop(N, Term, {_Crc, OkAcc}) ->
     loop(N - 1, Term, {erlang:crc32(Bin), Ok}).
 
 encode_only(Iters) ->
-    encode_loop(Iters, build_term(), 0, 0, true).
+    {_Size, _Done, true} = Result = encode_loop(Iters, build_term(), 0, 0, true),
+    Result.
 
-encode_loop(0, _Term, Size, Done, true) ->
-    {Size, Done, true};
+encode_loop(0, _Term, Size, Done, PrefixOk) ->
+    {Size, Done, PrefixOk};
 encode_loop(N, Term, _Size, Done, PrefixOkAcc) ->
     Bin = term_to_binary(Term),
     PrefixOk = case Bin of
@@ -38,10 +39,11 @@ encode_loop(N, Term, _Size, Done, PrefixOkAcc) ->
 decode_only(Iters) ->
     Term = build_term(),
     Bin = term_to_binary(Term),
-    decode_loop(Iters, Bin, 0, true).
+    {_Size, _Done, true} = Result = decode_loop(Iters, Bin, 0, true),
+    Result.
 
-decode_loop(0, Bin, Done, true) ->
-    {byte_size(Bin), Done, true};
+decode_loop(0, Bin, Done, ShapeOk) ->
+    {byte_size(Bin), Done, ShapeOk};
 decode_loop(N, Bin, Done, ShapeOkAcc) ->
     Decoded = binary_to_term(Bin),
     ShapeOk = case Decoded of

@@ -21,7 +21,7 @@
 %%     Size-byte binary, fold each to a value, discard them.  Returns the
 %%     accumulated checksum and the minor_gcs delta (before vs after).
 -module(soak_gc_churn).
--export([run/2]).
+-export([run/2, get_minor/1]).
 
 run(Rounds, Size) when Rounds > 0, Size > 0 ->
     Self = self(),

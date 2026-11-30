@@ -192,7 +192,9 @@ spawn_payload_ready(N, Mode, Seed) when N > 0 ->
         map_work ->
             ExpectedDigest = 4 * Seed + 484,
             receive
-                {dreamvm_process_density_payload, Pid, 0, ExpectedDigest} -> ok
+                {dreamvm_process_density_payload, Pid, 0, ExpectedDigest} -> ok;
+                {dreamvm_process_density_payload, Pid, Length, Digest} ->
+                    erlang:error({payload_probe_mismatch, Length, Digest})
             after 2000 -> erlang:error(payload_probe_timeout)
             end;
         _ ->
@@ -205,7 +207,9 @@ spawn_payload_ready(N, Mode, Seed) when N > 0 ->
             ExpectedLength = case Mode of floats -> 256; mixed -> 64 end,
             receive
                 {dreamvm_process_density_payload, Pid, ExpectedLength, Digest}
-                  when is_integer(Digest), Digest >= 0 -> ok
+                  when is_integer(Digest), Digest >= 0 -> ok;
+                {dreamvm_process_density_payload, Pid, Length, Digest} ->
+                    erlang:error({payload_probe_mismatch, Length, Digest})
             after 2000 -> erlang:error(payload_probe_timeout)
             end
     end,
