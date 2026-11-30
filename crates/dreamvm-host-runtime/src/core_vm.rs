@@ -2527,9 +2527,10 @@ impl VmIsolate {
     /// Spawns `module:function(args...)` on the cluster and drives it
     /// until completion or VM halt.
     ///
-    /// References keep their identity across this boundary in both
-    /// directions: one naming this VM's node and creation is a local
-    /// reference, any other stays foreign, and every number is preserved.
+    /// Pids, ports, and references keep their identity across this boundary
+    /// in both directions, including a fun's creator pid: one naming this
+    /// VM's node and creation is local, any other stays foreign, and every
+    /// number is preserved.
     ///
     /// # Errors
     ///
@@ -3327,7 +3328,8 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
         EtfTerm::NewFun(nf) => {
             let m = atoms.intern(nf.module.as_str());
             let uniq_bin = alloc_binary_raw(heap, &nf.uniq);
-            let cpid = RawWord::local_pid(0, (nf.pid.serial() & 0x3FFF) as u16, nf.pid.id());
+            // The creator imports as any other pid does, keeping its node.
+            let cpid = alloc_etf_in_heap(heap, atoms, &EtfTerm::Pid(nf.pid.clone()));
             let mut fvs = Vec::with_capacity(nf.free_vars.len());
             for fv in &nf.free_vars {
                 fvs.push(alloc_etf_in_heap(heap, atoms, fv));
@@ -3757,6 +3759,7 @@ pub(crate) fn raw_word_to_etf_with_code(
                     && let Some(lam) = tm.lambdas().get(lam_idx).copied()
                 {
                     let m_str = atoms.resolve(tm.module()).unwrap_or_default();
+                    let (node, creation) = local_node_atom(atoms);
                     let free_vars = (0..payload)
                         .map(|i| raw_word_to_etf_with_code(read, atoms, cs, s[idx + 2 + i]))
                         .collect();
@@ -3769,7 +3772,7 @@ pub(crate) fn raw_word_to_etf_with_code(
                             .unwrap_or_else(|_| Atom::known("erlang")),
                         old_index: lam.old_index as i32,
                         old_uniq: lam.old_uniq as i32,
-                        pid: EtfPid::new(Atom::known("nonode@nohost"), 1, 0, 0),
+                        pid: EtfPid::new(node, 1, 0, creation),
                         free_vars,
                     });
                 }
@@ -5526,7 +5529,8 @@ mod tests {
     /// On a named VM, a pid or port naming that node and creation imports as
     /// this VM's immediate and exports with that identity, while one naming
     /// any other node or creation stays foreign, so equal numbers on two
-    /// nodes never become the same VM term.
+    /// nodes never become the same VM term. A fun's creator pid crosses the
+    /// same way.
     #[test]
     fn named_vm_pids_and_ports_carry_its_node_identity() {
         let cs = CodeServer::new();
@@ -5580,6 +5584,27 @@ mod tests {
         ] {
             assert_eq!(import(&other), (false, true), "{other:?} stays foreign");
             assert_eq!(round_trip(&other), other);
+        }
+
+        // A fun's creator pid crosses as a standalone pid does.
+        for (node, creation) in [("vm@host", 7), ("peer@host", 9)] {
+            let creator = EtfPid::new(Atom::known(node), 5, 3 << 14 | 2, creation);
+            let fun = EtfTerm::new_fun(NewFun {
+                size: 0,
+                arity: 1,
+                uniq: [7; 16],
+                index: 2,
+                module: Atom::known("m"),
+                old_index: 2,
+                old_uniq: 3,
+                pid: creator.clone(),
+                free_vars: vec![EtfTerm::SmallInteger(1)],
+            });
+            let back = round_trip(&fun);
+            let EtfTerm::NewFun(back) = &back else {
+                panic!("a fun reads back as a fun");
+            };
+            assert_eq!(back.pid, creator, "the creator keeps {node}/{creation}");
         }
     }
 
