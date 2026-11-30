@@ -2314,8 +2314,8 @@ mod cluster_sdk_tests {
         }
 
         async fn on_activate(_ctx: &GrainCtx<Self>, restored: bool) -> Result<(), GrainError> {
-            // Refuse once: the target's activation refuses, the source's restore succeeds.
-            if restored && REFUSE_RESTORE.swap(false, Ordering::SeqCst) {
+            // Every restore is refused, so the source must resume its own frozen activation.
+            if restored && REFUSE_RESTORE.load(Ordering::SeqCst) {
                 return Err(GrainError::CorruptSnapshot("restore refused".into()));
             }
             Ok(())
@@ -2400,10 +2400,6 @@ mod cluster_sdk_tests {
         HOLD_FREEZE.store(false, Ordering::SeqCst);
         let moved = moving.await.expect("join");
         assert!(moved.is_err(), "{moved:?}");
-        assert!(
-            !REFUSE_RESTORE.load(Ordering::SeqCst),
-            "the target never activated"
-        );
         // The refused grain has no other copy, so it resumes on the source with its state and
         // the cast it accepted during the freeze.
         assert_eq!(grain.call(0).await, Ok(8));

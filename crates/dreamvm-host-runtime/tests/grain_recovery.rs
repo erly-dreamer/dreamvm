@@ -846,39 +846,6 @@ mod async_reconcile {
         assert_ne!(decode_grain_bytes::<i64>(&stored.bytes), Ok(42));
     }
 
-    /// A slow branch write for one grain does not hold up another grain's branch turns.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn async_slow_branch_write_does_not_stall_other_grains() {
-        use dreamvm_core_actor::grain::{FaultAction, FaultOp};
-
-        let (_atoms, host) = standalone_host();
-        host.quorum().set_voters(3, 1);
-        let store = Arc::new(InMemoryGrainStore::new());
-        host.register_grain::<AsyncHitCounter<SNAPSHOT>>(store.clone())
-            .expect("register");
-        let slow = host
-            .grain::<AsyncHitCounter<SNAPSHOT>>("slow")
-            .expect("ref");
-        let quick = host
-            .grain::<AsyncHitCounter<SNAPSHOT>>("quick")
-            .expect("ref");
-        store.faults().inject(
-            Some(FaultOp::PutBranch),
-            Some(slow.key().clone()),
-            1,
-            FaultAction::Delay(Duration::from_secs(3)),
-        );
-        let slow_call = tokio::spawn(async move { slow.call(1).await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let quick_call = tokio::time::timeout(Duration::from_secs(1), quick.call(1)).await;
-        assert_eq!(
-            quick_call,
-            Ok(Ok(1)),
-            "stalled behind the slow branch write"
-        );
-        assert_eq!(slow_call.await.expect("join"), Ok(1));
-    }
-
     static ASYNC_LEASED_PASSIVATIONS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 

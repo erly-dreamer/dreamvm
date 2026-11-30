@@ -221,6 +221,10 @@ The default `PartitionPolicy::Consistency` is the recommended policy. With
 - A call or cast that a cut-off node accepted just before the network healed
   runs on its branch. If it commits after the branch was already merged, it
   fails with `StorageError::BranchSealed` instead of being merged.
+- A Rust `GrainSpec` main copy cut off from the majority with
+  `ReentrancyPolicy::Interleave` can run a branch turn that suspends while
+  another branch turn fails to save the branch. The suspended turn can then
+  save the failed turn's change.
 
 ## Upgrades and acceptance
 

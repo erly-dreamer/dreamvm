@@ -664,10 +664,13 @@ fn wait_sync_reply(slot: &SyncReplySlot, timeout: Duration) -> Result<Vec<u8>, G
     guard.take().unwrap_or(Err(GrainError::GrainNotFound))
 }
 
+/// A frozen activation's state and mailbox, and the channel that thaws it: sending it a
+/// mailbox resumes the activation on that mailbox, and dropping it lets the activation exit.
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 type HandoffFreezeResult = (
     FrozenGrainPayload,
     tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
+    tokio::sync::oneshot::Sender<tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>>,
 );
 
 #[derive(Debug)]
@@ -2739,7 +2742,12 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
     fn passivate_now(&self) -> Result<(), GrainError> {
         // Passivation persists like a turn, so it needs the same admission: a consistency
         // grain that lost its quorum lease keeps its activation and writes nothing.
-        self.turn_mode(current_epoch_ms())?;
+        self.ctx.host.check_local_turn_mode(
+            &self.ctx.key,
+            self.ctx.options.partition,
+            self.ctx.options.schema,
+            current_epoch_ms(),
+        )?;
         if !self.alive.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
@@ -4699,8 +4707,19 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         // Keep `handle` in `async_residents` and `rx` OPEN while handing `rx`
                         // directly to `migrate_grain_to` so zero concurrent calls can trigger
                         // a duplicate local activation during chunked handoff!
-                        let _ = freeze_tx.send(Ok((frozen, rx)));
-                        return;
+                        let (thaw_tx, thaw_rx) = tokio::sync::oneshot::channel();
+                        if freeze_tx.send(Ok((frozen, rx, thaw_tx))).is_err() {
+                            return;
+                        }
+                        // The move went through, or failed with the grain's state elsewhere,
+                        // unless the migrator hands back a mailbox to resume on.
+                        match thaw_rx.await {
+                            Ok(thawed) => {
+                                rx = thawed;
+                                continue;
+                            }
+                            Err(_) => return,
+                        }
                     }
                     Err(err) => {
                         abort_actor_waiters(&err, &mut rx, &mut in_flight_turns);
@@ -10004,76 +10023,61 @@ impl GrainHost {
         Ok(count)
     }
 
-    /// After a handoff the target refused, or that never reached it, bring a grain without
-    /// durability back to life here from its frozen state: no other copy of that state exists.
-    /// Returns the new activation, which replaces `frozen_activation` as the resident once it
-    /// holds, in order, the casts forwarded to the target and the mail queued at the source.
-    /// The target answered the forwarded calls. Durable grains keep their state in storage
-    /// and need no restore.
+    /// After a handoff the target refused, or that never reached it, resume a frozen grain
+    /// without durability here: no other copy of its state exists. The activation resumes on
+    /// a new mailbox that holds, in order, the casts forwarded to the target and the mail
+    /// queued here, and that mailbox's handle becomes the resident. The target answered the
+    /// forwarded calls. Durable grains keep their state in storage and need no thaw.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    fn restore_volatile_grain(
-        self: &Arc<Self>,
+    fn thaw_volatile_grain(
+        &self,
         key: &GrainKey,
-        frozen: &FrozenGrainPayload,
-        frozen_activation: u64,
+        frozen: &AsyncGrainHandle,
         forwarded: &[Vec<u8>],
         queued: &mut tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
+        thaw: tokio::sync::oneshot::Sender<tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>>,
     ) -> Option<AsyncGrainHandle> {
-        let factory = self
+        let durability = self
             .async_types
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&key.grain_type)
-            .cloned()?;
-        if factory.options().durability != DurabilityMode::None {
+            .get(&key.grain_type)?
+            .options()
+            .durability;
+        if durability != DurabilityMode::None {
             return None;
         }
-        let loaded = LoadedGrainRecord {
-            epoch: frozen.from_epoch.as_u64(),
-            snapshot: Some(SnapshotRecord {
-                epoch: frozen.from_epoch.as_u64(),
-                last_turn_seq: frozen.last_turn_seq,
-                schema: frozen.schema,
-                payload_kind: SnapshotPayloadKind::PortableEtf,
-                bytes: frozen.state_bytes.clone(),
-                dedup_entries: frozen.dedup_entries.clone(),
-            }),
-            journal: Vec::new(),
-            reminders: Vec::new(),
-        };
         let mut residents = self
             .async_residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !residents
             .get(key)
-            .is_some_and(|h| h.activation == frozen_activation)
+            .is_some_and(|h| h.activation == frozen.activation)
         {
             return None;
         }
-        let restored = factory.spawn_async_actor(
-            Arc::clone(self),
-            key.clone(),
-            frozen.from_epoch,
-            Some(loaded),
-            None,
-            None,
-        );
+        let (tx, mailbox) = tokio::sync::mpsc::unbounded_channel();
         for env_bytes in forwarded {
             if let Ok(ForwardedGrainEnv::Cast { chain_id, payload }) =
                 ForwardedGrainEnv::decode_bytes(env_bytes)
             {
-                let _ = restored.tx.send(GrainEnvelope::Cast {
+                let _ = tx.send(GrainEnvelope::Cast {
                     chain_id: chain_id.map(ChainId),
                     payload: payload.into_vec(),
                 });
             }
         }
         while let Ok(env) = queued.try_recv() {
-            let _ = restored.tx.send(env);
+            let _ = tx.send(env);
         }
-        residents.insert(key.clone(), restored.clone());
-        Some(restored)
+        thaw.send(mailbox).ok()?;
+        let thawed = AsyncGrainHandle {
+            tx,
+            ..frozen.clone()
+        };
+        residents.insert(key.clone(), thawed.clone());
+        Some(thawed)
     }
 
     /// Live-teleport a resident grain to `target_node` in `<= 64 KiB` [`HandoffFrame`] chunks,
@@ -10154,7 +10158,7 @@ impl GrainHost {
             .tx
             .send(GrainEnvelope::FreezeForHandoff { reply: freeze_tx })
             .map_err(|_| GrainError::HandoffFailed("grain closed before handoff freeze".into()))?;
-        let (frozen, mut rx) = freeze_rx
+        let (frozen, mut rx, thaw) = freeze_rx
             .await
             .map_err(|_| GrainError::HandoffFailed("handoff freeze cancelled".into()))??;
 
@@ -10395,13 +10399,7 @@ impl GrainHost {
             Err(handoff_err) => {
                 let restored = (!flush_unanswered)
                     .then(|| {
-                        self.restore_volatile_grain(
-                            key,
-                            &frozen,
-                            handle.activation,
-                            &forwarded_prefix,
-                            &mut rx,
-                        )
+                        self.thaw_volatile_grain(key, &handle, &forwarded_prefix, &mut rx, thaw)
                     })
                     .flatten();
                 if restored.is_none() {
