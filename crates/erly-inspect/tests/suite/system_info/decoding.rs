@@ -1047,6 +1047,46 @@ fn statistics_io_rejects_wrong_labels() {
     ]);
     let err = parse_statistics_reply(unlabeled, StatisticsKey::Io, STATISTICS).unwrap_err();
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+    // Valid input label, wrong output label: exercises the second check.
+    let bad_output = Term::Tuple(vec![
+        Term::Tuple(vec![atom_term("input"), uint(1)]),
+        Term::Tuple(vec![atom_term("input"), uint(2)]),
+    ]);
+    let err = parse_statistics_reply(bad_output, StatisticsKey::Io, STATISTICS).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn statistics_scheduler_wall_time_rejects_active_above_total() {
+    for key in [
+        StatisticsKey::SchedulerWallTime,
+        StatisticsKey::SchedulerWallTimeAll,
+    ] {
+        let reply = Term::List {
+            elements: vec![Term::Tuple(vec![uint(1), uint(11), uint(10)])],
+            tail: Box::new(Term::Nil),
+        };
+        let err = parse_statistics_reply(reply, key, STATISTICS).unwrap_err();
+        assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+    }
+}
+
+#[test]
+fn statistics_reserved_zero_reports_the_rejected_value() {
+    // Larger than i64::MAX: must be reported as itself, not saturated.
+    let huge = Term::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: vec![0, 0, 0, 0, 0, 0, 0, 0x80],
+    });
+    let reply = Term::Tuple(vec![uint(1), huge.clone()]);
+    let err =
+        parse_statistics_reply(reply, StatisticsKey::ContextSwitches, STATISTICS).unwrap_err();
+    match err {
+        SystemInfoError::DecodeKey { got, .. } => {
+            assert_eq!(got, erly_etf::describe_term(&huge));
+        }
+        other => panic!("expected DecodeKey, got {other:?}"),
+    }
 }
 
 #[test]

@@ -950,7 +950,9 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: &SystemInfoKey, val: 
 ///
 /// Shapes OTP documents are checked, not just counted: the reserved zero in
 /// `context_switches` and `garbage_collection`, the `input` and `output`
-/// labels of `io`, one-based scheduler ids in `scheduler_wall_time`, and the
+/// labels of `io`, one-based scheduler ids and `active <= total` in
+/// `scheduler_wall_time` (OTP documents that active time never exceeds total
+/// time and clamps dirty-scheduler samples), and the
 /// list result of `microstate_accounting` are rejected with a decode error
 /// when they differ.
 pub fn parse_statistics_reply(
@@ -1051,6 +1053,13 @@ pub fn parse_statistics_reply(
                     }
                     let active = expect_nonneg_integer(&tup[1], ErrorKey::Statistics(key), call)?;
                     let total = expect_nonneg_integer(&tup[2], ErrorKey::Statistics(key), call)?;
+                    if active > total {
+                        return Err(SystemInfoError::DecodeKey {
+                            call,
+                            key: ErrorKey::Statistics(key),
+                            got: describe_term(&tup[1]),
+                        });
+                    }
                     v.push(SchedulerWallTime {
                         scheduler_id: id,
                         active_time: active,
@@ -1506,10 +1515,10 @@ fn expect_reserved_zero(
 ) -> Result<(), SystemInfoError> {
     match expect_nonneg_integer(t, key.clone(), call)? {
         0 => Ok(()),
-        other => Err(SystemInfoError::DecodeKey {
+        _ => Err(SystemInfoError::DecodeKey {
             call,
             key,
-            got: TermDescription::Integer(i64::try_from(other).unwrap_or(i64::MAX)),
+            got: describe_term(t),
         }),
     }
 }

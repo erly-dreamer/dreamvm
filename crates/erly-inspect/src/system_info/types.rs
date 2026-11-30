@@ -418,8 +418,9 @@ pub struct SchedulerWallTime {
 pub enum StatisticsValue {
     /// A single non-negative integer (e.g. `run_queue`, `total_active_tasks`).
     Integer(u64),
-    /// A `{Total, SinceLastCall}` pair (e.g. `runtime`, `wall_clock`,
-    /// `reductions`, `exact_reductions`, `context_switches`).
+    /// A `{Total, SinceLastCall}` pair (`runtime`, `wall_clock`,
+    /// `reductions`, `exact_reductions`). `context_switches` decodes to
+    /// `Pair(count, 0)`: its second slot is a reserved zero.
     Pair(u64, u64),
     /// Garbage collection statistics: `{NumberGCs, WordsReclaimed, 0}`.
     GarbageCollection {
