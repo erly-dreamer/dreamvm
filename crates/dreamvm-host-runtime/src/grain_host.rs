@@ -4461,7 +4461,9 @@ async fn run_async_grain_actor<G: GrainSpec>(
     let reentrant_commit_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     let active_live_turns: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let mut in_flight_turns: FuturesUnordered<TurnPollFuture> = FuturesUnordered::new();
-    let mut pending_passivate: Option<(bool, u64, Option<ReplyResponder>)> = None;
+    // Passivation requests that arrived since the last quiescence, merged: forced if any
+    // was, sampled at the latest time, and answered together.
+    let mut pending_passivate: Option<(bool, u64, Vec<ReplyResponder>)> = None;
     // Mail a passivation that turned into a local reactivation handed back; it runs before
     // anything that reached the mailbox later.
     let mut handed_back: VecDeque<GrainEnvelope> = VecDeque::new();
@@ -5312,7 +5314,13 @@ async fn run_async_grain_actor<G: GrainSpec>(
                 let (force, now_mono, done_resp) =
                     pending_passivate
                         .take()
-                        .unwrap_or((true, current_monotonic_ms(), None));
+                        .unwrap_or((true, current_monotonic_ms(), Vec::new()));
+                let resolve_all =
+                    |waiters: Vec<ReplyResponder>, res: Result<Vec<u8>, GrainError>| {
+                        for d in waiters {
+                            d.resolve(res.clone());
+                        }
+                    };
                 let should_passivate = coop
                     || force
                     || options.idle_timeout.is_some_and(|idle| {
@@ -5334,9 +5342,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     Ok(())
                 };
                 if let Err(refused) = admitted {
-                    if let Some(d) = done_resp {
-                        d.resolve(Err(refused));
-                    }
+                    resolve_all(done_resp, Err(refused));
                 } else if should_passivate {
                     let mut forwarder = ForwardingBuffer::new();
                     forwarder.begin_freeze();
@@ -5407,9 +5413,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         for env in forwarder.abort_freeze() {
                             abort_envelope(env, &err);
                         }
-                        if let Some(d) = done_resp {
-                            d.resolve(Err(err));
-                        }
+                        resolve_all(done_resp, Err(err));
                         return;
                     }
 
@@ -5430,20 +5434,16 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             while let Some(late) = rx.recv().await {
                                 host.reroute_late_envelope(&key, late);
                             }
-                            if let Some(d) = done_resp {
-                                d.resolve(Ok(Vec::new()));
-                            }
+                            resolve_all(done_resp, Ok(Vec::new()));
                             return;
                         }
                         PassivationOutcome::ReactivateLocal { drained } => {
                             handed_back.extend(drained);
-                            if let Some(d) = done_resp {
-                                d.resolve(Ok(Vec::new()));
-                            }
+                            resolve_all(done_resp, Ok(Vec::new()));
                         }
                     }
-                } else if let Some(d) = done_resp {
-                    d.resolve(Ok(Vec::new()));
+                } else {
+                    resolve_all(done_resp, Ok(Vec::new()));
                 }
             }
 
@@ -5586,7 +5586,10 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         now_mono_ms,
                         done,
                     } => {
-                        pending_passivate = Some((force, now_mono_ms, done));
+                        let (was_forced, _, mut waiters) =
+                            pending_passivate.take().unwrap_or((false, 0, Vec::new()));
+                        waiters.extend(done);
+                        pending_passivate = Some((was_forced || force, now_mono_ms, waiters));
                     }
                     GrainEnvelope::MergeBranches { branches, done } => {
                         pending_merges.push((branches, done));
@@ -12235,6 +12238,88 @@ mod merge_order_tests {
         assert_eq!(decode_grain_bytes::<u64>(&merged), Ok(1));
         let read = read.await.expect("read reply").expect("read");
         assert_eq!(decode_grain_bytes::<i64>(&read), Ok(41));
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod pending_passivation_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{GrainError, GrainOptions, InMemoryGrainStore};
+    use dreamvm_core_word::AtomTable;
+    use tokio::sync::Notify;
+
+    use super::{GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder};
+
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+    static RELEASE: Notify = Notify::const_new();
+
+    /// A grain whose call holds its turn until released.
+    struct Held;
+
+    impl GrainSpec for Held {
+        const GRAIN_TYPE: &'static str = "pending_passivation_held";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, _ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            HOLDING.store(true, Ordering::SeqCst);
+            RELEASE.notified().await;
+            Ok(delta)
+        }
+    }
+
+    /// A forced passivation request and a later idle check that finds the grain busy both
+    /// wait for the running turn; the forced request still passivates and is answered.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_later_idle_check_keeps_a_forced_request() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_grain::<Held>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let grain = Arc::new(host.grain::<Held>("k").expect("ref"));
+        let key = grain.key().clone();
+
+        let held = tokio::spawn({
+            let grain = Arc::clone(&grain);
+            async move { grain.call(7).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !HOLDING.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "turn never started");
+            tokio::task::yield_now().await;
+        }
+        let handle = host.resolve_or_activate_async(&key).expect("resident");
+        let (forced_done, forced) = ReplyResponder::new_async();
+        for (force, done) in [(true, Some(forced_done)), (false, None)] {
+            handle
+                .tx
+                .send(GrainEnvelope::PassivateIfIdle {
+                    force,
+                    now_mono_ms: 0,
+                    done,
+                })
+                .expect("send");
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        RELEASE.notify_one();
+
+        assert_eq!(held.await.expect("join"), Ok(7));
+        assert_eq!(forced.await.expect("forced reply"), Ok(Vec::new()));
+        assert!(!host.async_residents.lock().unwrap().contains_key(&key));
     }
 }
 
