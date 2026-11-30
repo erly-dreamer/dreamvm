@@ -19,17 +19,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, ColdSuspendedState,
-    DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel, MigrationError,
-    OriginMonitor, PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory, ProcessEffect,
-    ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadOutboundEffect,
-    TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, rust_panic_exit_reason,
+    ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, BoundaryOutcome,
+    ColdSuspendedState, DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel,
+    MigrationError, OriginMonitor, PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory,
+    ProcessEffect, ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnTarget,
+    ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner,
+    flush_monitor_down_from_mailbox, fold_signal_into_actor, rust_panic_exit_reason,
 };
 use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_NORMAL, ATOM_OK, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
-    SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    ATOM_DOWN, ATOM_ERROR, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, AtomTable,
+    HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwnerRegistry};
 use dreamvm_resources::native_panic::CaughtDispatch;
@@ -685,6 +685,7 @@ fn drive_home_turn(
             let poll_res = fh.poll_future();
             let cmds = fh.drain_commands();
             let mut pdict_answered = false;
+            let mut apply_answered = false;
             for cmd in cmds {
                 match cmd {
                     AsyncDriverCommand::Send { to, payload } => {
@@ -754,15 +755,12 @@ fn drive_home_turn(
                                 && let Some(val_det) = args.first()
                             {
                                 let prev = actor.hot.trap_exit;
-                                let enabled =
-                                    val_det.as_atom() == Some(dreamvm_core_word::ATOM_TRUE);
+                                let enabled = val_det.as_atom() == Some(ATOM_TRUE);
                                 actor.hot.trap_exit = enabled;
-                                let prev_w = RawWord::atom(if prev {
-                                    dreamvm_core_word::ATOM_TRUE
-                                } else {
-                                    dreamvm_core_word::ATOM_FALSE
-                                });
+                                let prev_w =
+                                    RawWord::atom(if prev { ATOM_TRUE } else { ATOM_FALSE });
                                 fh.deliver_apply_outcome(Ok(DetachedTerm::immediate(prev_w)));
+                                apply_answered = true;
                                 continue;
                             }
                             if fun_name == "raise_exit"
@@ -772,16 +770,15 @@ fn drive_home_turn(
                                 return TurnOutcome::fault(FAULT_EXIT);
                             }
                         }
-                        let undef_atom = atoms.intern("undef");
-                        let err_atom = atoms.intern("error");
                         if catch_exceptions {
                             fh.deliver_apply_outcome(Err((
-                                RawWord::atom(err_atom),
-                                DetachedTerm::immediate(RawWord::atom(undef_atom)),
+                                RawWord::atom(ATOM_ERROR),
+                                DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)),
                             )));
+                            apply_answered = true;
                         } else {
                             *self_term_out =
-                                Some(DetachedTerm::immediate(RawWord::atom(undef_atom)));
+                                Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
                             return TurnOutcome::fault(FAULT_EXIT);
                         }
                     }
@@ -806,7 +803,8 @@ fn drive_home_turn(
                 Poll::Pending => {
                     // A scheduler-polled body runs again for what this turn
                     // answered; an external one is woken instead.
-                    if (pdict_answered || slept || fh.has_buffered_inbound()) && !fh.is_external() {
+                    let answered = pdict_answered || apply_answered || slept;
+                    if (answered || fh.has_buffered_inbound()) && !fh.is_external() {
                         TurnOutcome::YIELD
                     } else {
                         TurnOutcome::WAITING_RECV
@@ -824,7 +822,7 @@ fn drive_home_turn(
             };
             let mut outbound = Vec::new();
             let mut alias_outbound = Vec::new();
-            let step = svc.step_message(
+            let mut step = svc.step_message(
                 pid,
                 msg,
                 atom_gen_call,
@@ -833,17 +831,41 @@ fn drive_home_turn(
                 &mut outbound,
                 &mut alias_outbound,
             );
-            dreamvm_core_actor::flush_monitors(
-                &mut actor.exec.cold_suspended,
-                svc.take_flushed_monitors(),
-            );
-            // A native VM traces nothing, so the sends' names are dropped.
-            let _ = svc.take_send_names();
-            for (target, payload) in outbound {
-                events.push(LocalTurnEvent::Send { target, payload });
-            }
-            for (alias_ref, payload) in alias_outbound {
-                events.push(LocalTurnEvent::AliasSend { alias_ref, payload });
+            // This pool runs no BEAM code: a caught apply resumes the service
+            // with `error:undef`, until the service asks for something else.
+            loop {
+                dreamvm_core_actor::flush_monitors(
+                    &mut actor.exec.cold_suspended,
+                    svc.take_flushed_monitors(),
+                );
+                // A native VM traces nothing, so the sends' names are dropped.
+                let _ = svc.take_send_names();
+                for (target, payload) in outbound.drain(..) {
+                    events.push(LocalTurnEvent::Send { target, payload });
+                }
+                for (alias_ref, payload) in alias_outbound.drain(..) {
+                    events.push(LocalTurnEvent::AliasSend { alias_ref, payload });
+                }
+                let ServiceTurnStep::ApplyBeam {
+                    catch_exceptions, ..
+                } = step
+                else {
+                    break;
+                };
+                if !catch_exceptions {
+                    *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
+                    return TurnOutcome::fault(FAULT_EXIT);
+                }
+                step = svc.resume_after_apply(
+                    pid,
+                    BoundaryOutcome::Caught {
+                        class: RawWord::atom(ATOM_ERROR),
+                        reason: RawWord::atom(ATOM_UNDEF),
+                    },
+                    &mut actor.exec.heap,
+                    &mut outbound,
+                    &mut alias_outbound,
+                );
             }
             match step {
                 ServiceTurnStep::WaitForMessage => TurnOutcome::WAITING_RECV,
@@ -854,17 +876,7 @@ fn drive_home_turn(
                         TurnOutcome::WAITING_RECV
                     }
                 }
-                ServiceTurnStep::ApplyBeam {
-                    catch_exceptions, ..
-                } => {
-                    let undef_atom = atoms.intern("undef");
-                    if catch_exceptions {
-                        TurnOutcome::YIELD
-                    } else {
-                        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(undef_atom)));
-                        TurnOutcome::fault(FAULT_EXIT)
-                    }
-                }
+                ServiceTurnStep::ApplyBeam { .. } => unreachable!("the loop answers every apply"),
                 // A native VM has no logger to report to.
                 ServiceTurnStep::Stop { reason } | ServiceTurnStep::StopReported { reason, .. } => {
                     if matches!(reason, DetachedTerm::Immediate(w) if w == RawWord::atom(ATOM_NORMAL))
@@ -878,26 +890,74 @@ fn drive_home_turn(
             }
         }
         ExecutionHome::RustFiber(fib) => {
-            let next_msg = actor
+            let mut next_message = actor
                 .exec
                 .mailbox
                 .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor);
+            let mut apply_outcome = None;
             let mut outbound = Vec::new();
-            let step = {
-                let mut fctx = FiberCtx {
-                    self_pid: pid,
-                    heap: &mut actor.exec.heap,
-                    cold: &mut actor.exec.cold_suspended,
-                    next_message: next_msg,
-                    apply_outcome: None,
-                    outbound: &mut outbound,
-                    traced_sends: None,
+            // This pool runs no BEAM code: it answers each apply the fiber asks
+            // for itself and resumes the fiber until it asks for something else.
+            let step = loop {
+                let step = {
+                    let mut fctx = FiberCtx {
+                        self_pid: pid,
+                        heap: &mut actor.exec.heap,
+                        cold: &mut actor.exec.cold_suspended,
+                        next_message: next_message.take(),
+                        apply_outcome: apply_outcome.take(),
+                        outbound: &mut outbound,
+                        traced_sends: None,
+                    };
+                    fib.resume(&mut fctx)
                 };
-                fib.resume(&mut fctx)
+                for (target, payload) in outbound.drain(..) {
+                    events.push(LocalTurnEvent::Send { target, payload });
+                }
+                let FiberStep::ApplyBeam {
+                    mod_name,
+                    fun_name,
+                    args,
+                    catch_exceptions,
+                    unread,
+                } = step
+                else {
+                    break step;
+                };
+                // The fiber's set-aside mail goes back to the mailbox for its
+                // next receive.
+                actor.exec.mailbox.return_unread(
+                    actor.hot.msg_head,
+                    actor.hot.prio_save_cursor,
+                    &mut actor.hot.save_cursor,
+                    &unread,
+                );
+                let host_call = mod_name == "__dreamvm_host";
+                apply_outcome = Some(match (fun_name.as_str(), args.first()) {
+                    ("set_trap_exit", Some(&enabled)) if host_call => {
+                        let prev = actor.hot.trap_exit;
+                        actor.hot.trap_exit = enabled == RawWord::atom(ATOM_TRUE);
+                        BoundaryOutcome::Returned(RawWord::atom(if prev {
+                            ATOM_TRUE
+                        } else {
+                            ATOM_FALSE
+                        }))
+                    }
+                    ("raise_exit", Some(&reason_w)) if host_call => {
+                        *self_term_out =
+                            Some(DetachedTerm::from_owner(&mut actor.exec.heap, reason_w));
+                        return TurnOutcome::fault(FAULT_EXIT);
+                    }
+                    _ if catch_exceptions => BoundaryOutcome::Caught {
+                        class: RawWord::atom(ATOM_ERROR),
+                        reason: RawWord::atom(ATOM_UNDEF),
+                    },
+                    _ => {
+                        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
+                        return TurnOutcome::fault(FAULT_EXIT);
+                    }
+                });
             };
-            for (target, payload) in outbound {
-                events.push(LocalTurnEvent::Send { target, payload });
-            }
             match step {
                 FiberStep::Yield => TurnOutcome::YIELD,
                 FiberStep::WaitRecv => {
@@ -907,91 +967,7 @@ fn drive_home_turn(
                         TurnOutcome::WAITING_RECV
                     }
                 }
-                FiberStep::ApplyBeam {
-                    mod_name,
-                    fun_name,
-                    args,
-                    catch_exceptions,
-                    unread,
-                } => {
-                    // No BEAM code runs here, so the fiber's set-aside mail goes
-                    // back to the mailbox for its next receive.
-                    actor.exec.mailbox.return_unread(
-                        actor.hot.msg_head,
-                        actor.hot.prio_save_cursor,
-                        &mut actor.hot.save_cursor,
-                        &unread,
-                    );
-                    if mod_name == "__dreamvm_host" {
-                        if fun_name == "set_trap_exit"
-                            && let Some(&val) = args.first()
-                        {
-                            let prev = actor.hot.trap_exit;
-                            actor.hot.trap_exit =
-                                val == RawWord::atom(dreamvm_core_word::ATOM_TRUE);
-                            let prev_w = RawWord::atom(if prev {
-                                dreamvm_core_word::ATOM_TRUE
-                            } else {
-                                dreamvm_core_word::ATOM_FALSE
-                            });
-                            let mut outbound2 = Vec::new();
-                            let mut fctx2 = FiberCtx {
-                                self_pid: pid,
-                                heap: &mut actor.exec.heap,
-                                cold: &mut actor.exec.cold_suspended,
-                                next_message: None,
-                                apply_outcome: Some(dreamvm_core_actor::BoundaryOutcome::Returned(
-                                    prev_w,
-                                )),
-                                outbound: &mut outbound2,
-                                traced_sends: None,
-                            };
-                            let next_step = fib.resume(&mut fctx2);
-                            for (target, payload) in outbound2 {
-                                events.push(LocalTurnEvent::Send { target, payload });
-                            }
-                            return match next_step {
-                                FiberStep::Done(val) => TurnOutcome::completed(val),
-                                _ => TurnOutcome::YIELD,
-                            };
-                        }
-                        if fun_name == "raise_exit"
-                            && let Some(&reason_w) = args.first()
-                        {
-                            *self_term_out =
-                                Some(DetachedTerm::from_owner(&mut actor.exec.heap, reason_w));
-                            return TurnOutcome::fault(FAULT_EXIT);
-                        }
-                    }
-                    if catch_exceptions {
-                        let undef_atom = atoms.intern("undef");
-                        let err_atom = atoms.intern("error");
-                        let mut outbound2 = Vec::new();
-                        let mut fctx2 = FiberCtx {
-                            self_pid: pid,
-                            heap: &mut actor.exec.heap,
-                            cold: &mut actor.exec.cold_suspended,
-                            next_message: None,
-                            apply_outcome: Some(dreamvm_core_actor::BoundaryOutcome::Caught {
-                                class: RawWord::atom(err_atom),
-                                reason: RawWord::atom(undef_atom),
-                            }),
-                            outbound: &mut outbound2,
-                            traced_sends: None,
-                        };
-                        let next_step = fib.resume(&mut fctx2);
-                        for (target, payload) in outbound2 {
-                            events.push(LocalTurnEvent::Send { target, payload });
-                        }
-                        return match next_step {
-                            FiberStep::Done(val) => TurnOutcome::completed(val),
-                            _ => TurnOutcome::YIELD,
-                        };
-                    }
-                    let undef_atom = atoms.intern("undef");
-                    *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(undef_atom)));
-                    TurnOutcome::fault(FAULT_EXIT)
-                }
+                FiberStep::ApplyBeam { .. } => unreachable!("the loop answers every apply"),
                 FiberStep::Done(val) => TurnOutcome::completed(val),
             }
         }
@@ -1047,8 +1023,8 @@ fn drive_home_turn(
                             &unread,
                         );
                         th.bridge.push_apply_outcome(Err((
-                            RawWord::atom(dreamvm_core_word::ATOM_ERROR),
-                            DetachedTerm::immediate(RawWord::atom(dreamvm_core_word::ATOM_UNDEF)),
+                            RawWord::atom(ATOM_ERROR),
+                            DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)),
                         )));
                     }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
@@ -1443,9 +1419,10 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use dreamvm_core_actor::{SignalEnvelope, SuspendSignal};
+    use dreamvm_core_actor::{BoundaryOutcome, GenCallFrom, SignalEnvelope, SuspendSignal};
     use dreamvm_nif::core_codec::OwnedTerm;
 
+    use crate::core_host::{CoreCallReply, CoreDeferredReply, CoreServiceCtx, CoreTypedService};
     use crate::{Delivery, ProcessHandle, ProcessSpec, Vm, VmConfig, atom};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1457,8 +1434,8 @@ mod tests {
         assert!(dir.send_signal(target.raw_pid(), SignalEnvelope::Suspend(step)));
     }
 
-    /// A suspended native process holds its mail until it is resumed, in every
-    /// home that the pool wakes on signals and timers.
+    /// A suspended thread, stackful fiber or async process holds the mail sent
+    /// while it is suspended, and receives it once resumed.
     #[test]
     fn a_suspended_native_process_stays_held_until_resumed() {
         let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM");
@@ -1525,5 +1502,95 @@ mod tests {
                 ("thread", Some(atom("held"))),
             ]
         );
+    }
+
+    /// An async process gets the answer to a host call this pool resolves
+    /// itself without waiting for unrelated mail.
+    #[test]
+    fn a_native_async_apply_answer_resumes_the_process() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM");
+        let (tx, rx) = mpsc::channel();
+        let _process = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
+                let answer = ctx
+                    .apply_caught::<i64, OwnedTerm>("__dreamvm_host", "no_such_host_call", &[])
+                    .await;
+                let _ = tx.send(answer.is_err());
+                Ok(())
+            }))
+            .expect("async home");
+        assert_eq!(rx.recv_timeout(TIMEOUT), Ok(true), "caught undef arrives");
+    }
+
+    /// A fiber whose acknowledged `trap_exit` change is followed by another
+    /// host call has that call answered too.
+    #[test]
+    fn a_native_fiber_apply_after_a_trap_exit_ack_is_answered() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM");
+        let (tx, rx) = mpsc::channel();
+        let _process = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                fiber.trap_exit(true);
+                fiber.trap_exit(false);
+                let caught = fiber
+                    .apply_caught::<i64, OwnedTerm>("__dreamvm_host", "no_such_host_call", &[])
+                    .is_err();
+                let _ = tx.send(caught);
+                Ok(())
+            }))
+            .expect("fiber home");
+        assert_eq!(
+            rx.recv_timeout(TIMEOUT),
+            Ok(true),
+            "the fiber runs to its end"
+        );
+    }
+
+    struct CaughtApplyService {
+        pending: Option<CoreDeferredReply>,
+    }
+
+    impl CoreTypedService for CaughtApplyService {
+        type CallReq = i64;
+        type CallReply = bool;
+        type CastMsg = ();
+
+        fn handle_call(
+            &mut self,
+            from: GenCallFrom,
+            _req: i64,
+            ctx: &mut CoreServiceCtx<'_>,
+        ) -> CoreCallReply<bool> {
+            self.pending = Some(ctx.defer(from));
+            ctx.request_apply_beam::<i64>("absent_module", "absent_function", &[], true)
+                .expect("schedule apply");
+            CoreCallReply::Defer
+        }
+
+        fn on_apply_complete(&mut self, outcome: BoundaryOutcome, ctx: &mut CoreServiceCtx<'_>) {
+            if let Some(waiter) = self.pending.take() {
+                let caught = matches!(outcome, BoundaryOutcome::Caught { .. });
+                let _ = ctx.reply_deferred(waiter, &caught);
+            }
+        }
+    }
+
+    /// A typed service's caught apply reaches its continuation, which can
+    /// still answer the deferred call.
+    #[test]
+    fn a_native_service_caught_apply_reaches_its_continuation() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM");
+        let service = vm
+            .node()
+            .core()
+            .spawn_service(CaughtApplyService { pending: None }, None)
+            .expect("service");
+        let caught: bool = service
+            .call_blocking(&1_i64, TIMEOUT)
+            .expect("deferred reply");
+        assert!(caught);
+        let _ = service.exit("kill");
     }
 }
