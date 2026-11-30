@@ -507,14 +507,23 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
         let miss_bytes = dir.path().join("nope.bin").as_os_str().as_bytes().to_vec();
         let atom_error = RawWord::atom(atoms.intern("error"));
 
-        // prim_file:open(Dir, [read]) -> {error, eisdir}
-        let dir_bytes = dir.path().as_os_str().as_bytes().to_vec();
-        let dir_err = call_file(&mut owner, &atoms, &ets, "prim_file", "open", 2, |ctx| {
-            vec![
-                alloc_binary_raw(&mut ctx.heap, &dir_bytes),
-                alloc_atom_list(ctx, &atoms, &["read"]),
-            ]
-        });
+        // prim_file:open_nif(Dir, [read]) -> {error, eisdir}
+        let mut dir_bytes = dir.path().as_os_str().as_bytes().to_vec();
+        dir_bytes.push(0);
+        let dir_err = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "open_nif",
+            2,
+            |ctx| {
+                vec![
+                    alloc_binary_raw(&mut ctx.heap, &dir_bytes),
+                    alloc_atom_list(ctx, &atoms, &["read"]),
+                ]
+            },
+        );
         assert_eq!(owner.young[dir_err.ptr_index() + 1], atom_error);
         assert_eq!(
             owner.young[dir_err.ptr_index() + 2],
