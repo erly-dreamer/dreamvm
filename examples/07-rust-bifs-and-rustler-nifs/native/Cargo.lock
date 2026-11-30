@@ -860,6 +860,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-etf",
+ "dreamvm-nif",
  "dreamvm-resources",
  "erly-etf",
  "erly-inspect",

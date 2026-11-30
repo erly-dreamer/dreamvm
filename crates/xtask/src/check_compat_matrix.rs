@@ -16,6 +16,9 @@ use crate::workspace::{rust_files_where, workspace_root};
 /// Internal modules excluded from the "missing matrix entry" check.
 const INTERNAL_MODULES: &[&str] = &[
     "__dreamvm_host",
+    // The dirty-call continuation `dreamvm-nif` traps into while a dirty
+    // worker runs (`typed_bif::DIRTY_TYPED_PARK_MOD`).
+    "__dreamvm_dirty_typed_park",
     "dreamvm_internal",
     "dreamvm_boot_driver",
     "erts_internal",
