@@ -149,21 +149,7 @@ impl<'a> Lexer<'a> {
                 if self.pos >= self.bytes.len() {
                     return Err(self.err(start, "unterminated escape in string literal"));
                 }
-                let esc = self.bytes[self.pos];
-                self.pos += 1;
-                match esc {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'\\' => out.push('\\'),
-                    b'"' => out.push('"'),
-                    b'\'' => out.push('\''),
-                    b'#' => out.push('#'),
-                    other => {
-                        out.push('\\');
-                        out.push(other as char);
-                    }
-                }
+                self.scan_escape(&mut out)?;
                 continue;
             }
             let ch = self.src[self.pos..]
@@ -174,6 +160,81 @@ impl<'a> Lexer<'a> {
             self.pos += ch.len_utf8();
         }
         Err(self.err(start, "unterminated string literal"))
+    }
+
+    /// Decode the escape after a `\` at `self.pos` into `out`, as Elixir's
+    /// string unescaping does (`elixir_interpolation:unescape_map/1`): the
+    /// named control escapes, `\xHH`, `\uHHHH` and `\u{H...}`, a removed
+    /// line continuation, and any other character standing for itself.
+    /// A `\x` escape above `7F` is a raw byte that is not UTF-8 text on its
+    /// own, so it is rejected.
+    fn scan_escape(&mut self, out: &mut String) -> Result<(), LockfileError> {
+        let start = self.pos - 1;
+        let hex = |digits: &[u8]| {
+            std::str::from_utf8(digits)
+                .ok()
+                .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|d| u32::from_str_radix(d, 16).ok())
+        };
+        let control = match self.bytes[self.pos] {
+            b'0' => Some('\0'),
+            b'a' => Some('\u{7}'),
+            b'b' => Some('\u{8}'),
+            b'd' => Some('\u{7f}'),
+            b'e' => Some('\u{1b}'),
+            b'f' => Some('\u{c}'),
+            b'n' => Some('\n'),
+            b'r' => Some('\r'),
+            b's' => Some(' '),
+            b't' => Some('\t'),
+            b'v' => Some('\u{b}'),
+            _ => None,
+        };
+        if let Some(c) = control {
+            self.pos += 1;
+            out.push(c);
+            return Ok(());
+        }
+        match self.bytes[self.pos] {
+            b'\n' => self.pos += 1,
+            b'\r' if self.bytes.get(self.pos + 1) == Some(&b'\n') => self.pos += 2,
+            b'x' => {
+                let value = self
+                    .bytes
+                    .get(self.pos + 1..self.pos + 3)
+                    .and_then(hex)
+                    .filter(|&v| v < 0x80)
+                    .ok_or_else(|| self.err(start, "invalid or non-ASCII \\x escape"))?;
+                self.pos += 3;
+                out.push(char::from(value as u8));
+            }
+            b'u' => {
+                let rest = &self.bytes[self.pos + 1..];
+                let (digits, width) = if rest.first() == Some(&b'{') {
+                    let close = rest.iter().take(8).position(|&b| b == b'}');
+                    match close {
+                        Some(close) if close <= 7 => (&rest[1..close], close + 1),
+                        _ => (&rest[..0], 0),
+                    }
+                } else {
+                    (rest.get(..4).unwrap_or(&rest[..0]), 4)
+                };
+                let c = hex(digits)
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| self.err(start, "invalid Unicode escape"))?;
+                self.pos += 1 + width;
+                out.push(c);
+            }
+            _ => {
+                let c = self.src[self.pos..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| self.err(self.pos, "unexpected end of UTF-8 input"))?;
+                self.pos += c.len_utf8();
+                out.push(c);
+            }
+        }
+        Ok(())
     }
 
     /// Scan an Elixir integer or float literal, with an optional leading
@@ -635,9 +696,10 @@ impl<'a> Parser<'a> {
             // A keyword item such as `branch: "main"` is the 2-tuple
             // `{:branch, "main"}`, as in Elixir.
             TokenKind::IdentKeyword(k) | TokenKind::QuotedKeyword(k) => {
+                self.enter_container(depth)?;
                 self.pos += 1;
                 let key_src = &self.src[tok.start..tok.end - 1];
-                let value = self.parse_spanned(depth)?;
+                let value = self.parse_spanned(depth + 1)?;
                 Ok(Expr::Tuple(vec![(Expr::Atom(k), key_src), value]))
             }
             _ => Err(self.syntax_err(tok.start, "unexpected token in expression")),
@@ -789,8 +851,15 @@ fn parse_source_tuple(
     }
 }
 
-/// An optional string field of a hex tuple: absent or `""` is `None`, a
-/// string is `Some`, and any other present value is a malformed entry.
+/// Whether `expr` is `nil` or `false`, the values Mix and Hex treat as an
+/// unset option.
+fn is_unset(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Atom("nil" | "false"))
+}
+
+/// An optional string field of a hex tuple: absent, unset or `""` is
+/// `None`, a string is `Some`, and any other present value is a malformed
+/// entry.
 fn optional_hex_string(
     elements: &[(Expr<'_>, &str)],
     index: usize,
@@ -799,6 +868,7 @@ fn optional_hex_string(
 ) -> Result<Option<String>, LockfileError> {
     match elements.get(index) {
         None | Some((Expr::String(""), _)) => Ok(None),
+        Some((expr, _)) if is_unset(expr) => Ok(None),
         Some((Expr::String(s), _)) => Ok(Some((*s).to_owned())),
         Some((other, _)) => Err(bad_entry(
             dep_name,
@@ -846,14 +916,18 @@ fn parse_hex_entry(
 
     let checksum_inner = optional_hex_string(elements, 3, "inner checksum", dep_name)?;
 
-    let Expr::List(tools) = &elements[4].0 else {
-        return Err(bad_entry(
-            dep_name,
-            format!(
-                "hex tuple[4] (build tools) is not a list; got {:?}",
-                expr_kind(&elements[4].0)
-            ),
-        ));
+    let tools = match &elements[4].0 {
+        Expr::List(tools) => tools.as_slice(),
+        unset if is_unset(unset) => &[],
+        other => {
+            return Err(bad_entry(
+                dep_name,
+                format!(
+                    "hex tuple[4] (build tools) is not a list; got {:?}",
+                    expr_kind(other)
+                ),
+            ));
+        }
     };
     let build_tools = tools
         .iter()
@@ -939,6 +1013,10 @@ fn parse_git_entry(
             continue;
         };
         if let [(Expr::Atom("subdir"), _), (value, _)] = pair.as_slice() {
+            if is_unset(value) {
+                sub_dir = None;
+                continue;
+            }
             let Expr::String(dir) = value else {
                 return Err(bad_entry(
                     dep_name,

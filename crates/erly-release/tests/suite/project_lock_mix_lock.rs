@@ -364,9 +364,10 @@ fn atom_arrow_key_is_the_same_package_as_the_keyword_form() {
 #[test]
 fn string_keyed_entries_are_skipped_as_mix_skips_them() {
     // `"decimal" => ...` is the string key "decimal", which Mix never looks
-    // up; `"telemetry": ...` is the atom key :telemetry.
+    // up; `"telemetry": ...` is the atom key :telemetry. Elixir requires the
+    // keyword entries to come last.
     let input = format!(
-        "%{{\n  \"decimal\" => {DECIMAL_HEX},\n  \"telemetry\": {{:hex, :telemetry, \"1.3.0\", \"112233\", [:rebar3], [], \"hexpm\", \"445566\"}},\n  \"bad\" => :not_a_tuple,\n}}"
+        "%{{\n  \"decimal\" => {DECIMAL_HEX},\n  \"bad\" => :not_a_tuple,\n  \"telemetry\": {{:hex, :telemetry, \"1.3.0\", \"112233\", [:rebar3], [], \"hexpm\", \"445566\"}},\n}}"
     );
     let lf = parse_mix_lock(input.as_bytes()).expect("mixed keys parse");
     let names: Vec<_> = lf.packages.iter().map(|p| p.name.as_str()).collect();
@@ -479,7 +480,7 @@ fn hex_fields_of_the_wrong_type_error() {
             "repository",
         ),
         (
-            r#"{:hex, :d, "1.0.0", "aa", [:mix], [], "hexpm", nil}"#,
+            r#"{:hex, :d, "1.0.0", "aa", [:mix], [], "hexpm", :bb}"#,
             "outer checksum",
         ),
     ] {
@@ -519,7 +520,8 @@ fn number_literals_follow_elixir_grammar() {
 
 #[test]
 fn nesting_limit_counts_each_container_once() {
-    // 128 containers in all, the top-level map included, is the limit.
+    // 128 containers in all, the top-level map included, is the limit. A
+    // keyword item is the 2-tuple it builds, so it counts as one too.
     let nested = |lists: usize| {
         format!(
             "%{{\"u\": {{:other, {}{}}}}}",
@@ -531,6 +533,81 @@ fn nesting_limit_counts_each_container_once() {
     assert!(parse_mix_lock(nested(126).as_bytes()).is_ok());
     let err = parse_mix_lock(nested(127).as_bytes()).expect_err("129 containers");
     assert!(matches!(err, LockfileError::MixSyntax { .. }), "{err:?}");
+
+    let keywords = |pairs: usize| format!("%{{p: {{:custom, [{}0]}}}}", "a: ".repeat(pairs));
+    // map + tuple + list + 125 keyword pairs = 128 containers.
+    assert!(parse_mix_lock(keywords(125).as_bytes()).is_ok());
+    for pairs in [126, 129, 100_000] {
+        let err = parse_mix_lock(keywords(pairs).as_bytes()).expect_err("too deep");
+        assert!(matches!(err, LockfileError::MixSyntax { .. }), "{err:?}");
+    }
+}
+
+#[test]
+fn unset_hex_and_git_fields_are_absent() {
+    // Mix and Hex read `nil` and `false` in these positions as unset.
+    let input = br#"%{
+  "d": {:hex, :d, "1.0.0", nil, nil, [], false, nil},
+  "e": {:hex, :e, "1.0.0", false, false, [], nil, false},
+  "g": {:git, "https://example.com/g.git", "abc", [subdir: nil]},
+  "h": {:git, "https://example.com/h.git", "abc", [subdir: false]},
+}"#;
+    let lf = parse_mix_lock(input).expect("unset fields parse");
+    for pkg in &lf.packages[..2] {
+        assert_eq!(pkg.checksum_inner, None);
+        assert_eq!(pkg.checksum_outer, None);
+        match &pkg.source {
+            PackageSource::Hex {
+                build_tools, repo, ..
+            } => {
+                assert!(build_tools.is_empty());
+                assert_eq!(*repo, None);
+            }
+            other => panic!("expected Hex, got {other:?}"),
+        }
+    }
+    for pkg in &lf.packages[2..] {
+        assert!(
+            matches!(&pkg.source, PackageSource::Git { sub_dir: None, .. }),
+            "{:?}",
+            pkg.source
+        );
+    }
+}
+
+#[test]
+fn quoted_atom_keys_are_compared_after_unescaping() {
+    // Elixir evaluates `%{:"\u0061" => x, a: y}` to `%{a: y}`.
+    let input = br#"%{:"\u0061" => {:first}, :"\x62\u{63}" => {:third}, a: {:second}}"#;
+    let lf = parse_mix_lock(input).expect("escaped keys parse");
+    let names: Vec<_> = lf
+        .packages
+        .iter()
+        .map(|p| match &p.source {
+            PackageSource::Unrecognised { tag, .. } => (p.name.as_str(), tag.as_str()),
+            other => panic!("expected Unrecognised, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(names, [("a", "second"), ("bc", "third")]);
+}
+
+#[test]
+fn string_escapes_follow_elixir() {
+    let input = b"%{\"p\": {:git, \"a\\sb\\tc\\q\\#d\\u{1F600}\\\n\\x41\", \"r\", []}}";
+    let lf = parse_mix_lock(input).expect("escapes parse");
+    match &lf.packages[0].source {
+        PackageSource::Git { url, .. } => assert_eq!(url, "a b\tcq#d\u{1F600}A"),
+        other => panic!("expected Git, got {other:?}"),
+    }
+    for bad in [
+        &br#"%{"p": {:path, "\xZZ"}}"#[..],
+        br#"%{"p": {:path, "\xE9"}}"#,
+        br#"%{"p": {:path, "\u{D800}"}}"#,
+        br#"%{"p": {:path, "\u12"}}"#,
+    ] {
+        let err = parse_mix_lock(bad).expect_err("bad escape");
+        assert!(matches!(err, LockfileError::MixSyntax { .. }), "{err:?}");
+    }
 }
 
 #[test]

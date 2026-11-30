@@ -149,7 +149,8 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 /// syntax, [`LockfileError::NotMixMap`] when the top-level expression is
 /// not a map literal, and [`LockfileError::BadMixEntry`] when an entry
 /// tuple is malformed, including a present hex or git field of the wrong
-/// type.
+/// type. `nil` and `false` in an optional field (checksums, build tools,
+/// repository, git `subdir:`) read as unset, as Mix and Hex read them.
 pub fn parse_mix_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
     mix::parse_mix_lock(bytes)
 }
