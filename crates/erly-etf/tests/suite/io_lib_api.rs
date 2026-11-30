@@ -436,6 +436,18 @@ fn write_vs_print() {
 }
 
 #[test]
+fn p_detects_a_string_by_element_value() {
+    // `[104,105]` with each element a one-digit SMALL_BIG_EXT, as a peer may
+    // encode it. OTP's `binary_to_term/1` reads the values, and
+    // `io_lib:format("~p", ...)` then prints "hi" on the pinned OTP.
+    let charlist = erly_etf::decode_with_prefix(&[
+        131, 108, 0, 0, 0, 2, 110, 1, 0, 104, 110, 2, 0, 105, 0, 106,
+    ])
+    .unwrap();
+    assert_eq!(format("~p", &[charlist]).unwrap(), "\"hi\"");
+}
+
+#[test]
 fn p_printable_range_is_latin1_by_default() {
     // OTP's `~p` uses the `printable_range` (`+pc`) flag, default `latin1`:
     // `io_lib_pretty::printable_list/4` -> `io_lib:printable_latin1_list/1`.

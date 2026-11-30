@@ -786,7 +786,7 @@ fn elements_are_printable(elements: &[Term], range: PrintableRange) -> bool {
     };
     elements
         .iter()
-        .all(|element| small_int_value(element).is_some_and(printable))
+        .all(|element| char_value(element).is_some_and(printable))
 }
 
 /// The payload prefix `io_lib_pretty:printable_bin0/5` selects for quoted
@@ -827,12 +827,10 @@ fn printable_binary_prefix(bytes: &[u8], depth: i32) -> Option<usize> {
     }
 }
 
-fn small_int_value(t: &Term) -> Option<u32> {
-    match t {
-        Term::SmallInteger(v) => Some(u32::from(*v)),
-        Term::Integer(v) if *v >= 0 => Some(*v as u32),
-        _ => None,
-    }
+/// The codepoint an integer element names, whichever integer variant
+/// stores it, or `None` for a non-integer or a value outside `u32`.
+fn char_value(t: &Term) -> Option<u32> {
+    crate::term_to_u64(t).and_then(|value| u32::try_from(value).ok())
 }
 
 /// `io_lib:printable_latin1_list/1` per-char predicate.
@@ -869,7 +867,7 @@ fn write_quoted_terms(out: &mut String, elements: &[Term]) {
         out,
         elements
             .iter()
-            .map(|element| small_int_value(element).expect("printability checked before writing")),
+            .map(|element| char_value(element).expect("printability checked before writing")),
     );
 }
 

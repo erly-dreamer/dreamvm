@@ -64,4 +64,5 @@ mod probe;
 mod roundtrip;
 #[cfg(feature = "serde")]
 mod serde_roundtrip;
+mod term_shape_values;
 mod term_stack_safety;

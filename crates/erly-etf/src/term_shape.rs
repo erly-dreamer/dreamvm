@@ -173,7 +173,7 @@ pub fn etf_map_get_atom_strict(
 /// Handles all three integer variants:
 /// - `SmallInteger(u8)` -- always non-negative.
 /// - `Integer(i32)` -- non-negative range only.
-/// - `BigInt` -- positive, fits in 8 digits (64-bit range).
+/// - `BigInt` -- a non-negative value up to `u64::MAX`.
 ///
 /// `None` is returned for negative `Integer`, negative `BigInt`, `BigInt`
 /// values that exceed `u64::MAX`, or any non-integer term shape.
@@ -188,25 +188,37 @@ pub fn term_to_u64(t: &Term) -> Option<u64> {
 
 /// Convert a [`BigInt`] to `u64` if it is non-negative and fits.
 ///
-/// `None` for a negative sign byte, for a digit list wider than eight
-/// bytes (the value exceeds `u64::MAX`), or both. Digits are little-endian
-/// base-256, matching `BIG_EXT` / `SMALL_BIG_EXT` on the wire.
+/// `None` for a negative value or one above `u64::MAX`. Digits are
+/// little-endian base-256, matching `BIG_EXT` / `SMALL_BIG_EXT` on the wire.
+/// The value decides, not the stored width: high zero digits and a negative
+/// zero, which a non-minimal encoder may write, read as the value they
+/// spell, as `binary_to_term/1` reads them.
 ///
 /// Prefer [`term_to_u64`] when you hold a whole [`Term`]; this entry point
 /// exists for decoders that have already matched the `BigInt` variant and
 /// want to attach their own typed error to the `None`.
 pub fn bigint_to_u64(b: &BigInt) -> Option<u64> {
-    if b.sign == Sign::Negative {
+    let magnitude = bigint_magnitude(b)?;
+    match b.sign {
+        Sign::Positive => Some(magnitude),
+        Sign::Negative => (magnitude == 0).then_some(0),
+    }
+}
+
+/// The magnitude of a [`BigInt`] if it fits in `u64`, ignoring high zero
+/// digits.
+fn bigint_magnitude(b: &BigInt) -> Option<u64> {
+    let significant = b.digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1);
+    let digits = &b.digits[..significant];
+    if digits.len() > 8 {
         return None;
     }
-    if b.digits.len() > 8 {
-        return None;
-    }
-    let mut val: u64 = 0;
-    for (i, &byte) in b.digits.iter().enumerate() {
-        val |= u64::from(byte) << (i * 8);
-    }
-    Some(val)
+    Some(
+        digits
+            .iter()
+            .enumerate()
+            .fold(0, |val, (i, &byte)| val | u64::from(byte) << (i * 8)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -235,14 +247,7 @@ pub fn term_to_i64(t: &Term) -> Option<i64> {
 
 /// Convert a [`BigInt`] to `i64` if the magnitude fits in the signed range.
 fn bigint_to_i64(b: &BigInt) -> Option<i64> {
-    // Reconstruct magnitude as u64 first; bail if it does not fit in 8 bytes.
-    if b.digits.len() > 8 {
-        return None;
-    }
-    let mut mag: u64 = 0;
-    for (i, &byte) in b.digits.iter().enumerate() {
-        mag |= u64::from(byte) << (i * 8);
-    }
+    let mag = bigint_magnitude(b)?;
     match b.sign {
         Sign::Positive => {
             // Positive BigInt fits in i64 iff magnitude <= i64::MAX.
@@ -382,9 +387,9 @@ pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
 ///   `Err(describe_term(t))` rather than silently replacing them with
 ///   U+FFFD replacement characters.
 /// - `Term::List` -- a charlist (list of Unicode codepoint integers).
-///   Each element must be a `SmallInteger` or a non-negative `Integer`
-///   whose value is a valid Unicode scalar value. Any element that fails
-///   the codepoint check surfaces as `Err(describe_term(element))` rather
+///   Each element must be an integer, stored in any of the three integer
+///   variants, whose value is a valid Unicode scalar value. Any element
+///   that fails the codepoint check surfaces as `Err(describe_term(element))` rather
 ///   than silently truncating the string.
 /// - `Term::Nil` -- the empty charlist; returns `Ok(String::new())`.
 ///
@@ -417,15 +422,11 @@ pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
             }
             let mut s = String::with_capacity(elements.len());
             for e in elements {
-                let codepoint: u32 = match e {
-                    Term::SmallInteger(n) => u32::from(*n),
-                    Term::Integer(n) if *n >= 0 => *n as u32,
-                    other => return Err(describe_term(other)),
-                };
-                match char::from_u32(codepoint) {
-                    Some(c) => s.push(c),
-                    None => return Err(describe_term(e)),
-                }
+                let c = term_to_u64(e)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| describe_term(e))?;
+                s.push(c);
             }
             Ok(s)
         }
