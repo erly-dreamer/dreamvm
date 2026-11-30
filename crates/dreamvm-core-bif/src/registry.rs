@@ -1451,6 +1451,7 @@ impl CoreBifRegistry {
         name: &str,
         arity: u8,
         include_private: bool,
+        include_dev: bool,
     ) -> Option<usize> {
         let idx_map = if include_private {
             &*ALL_CORE_BIF_INDEX
@@ -1460,7 +1461,7 @@ impl CoreBifRegistry {
         if let Some(&slot) = idx_map.get(&(module, name, arity)) {
             return Some(slot);
         }
-        if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
+        if include_dev && HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
             let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
             let dev_map = if include_private {
                 &table.all_index
@@ -1481,12 +1482,12 @@ impl CoreBifRegistry {
 
     #[inline]
     pub fn resolve_by_names(module: &str, name: &str, arity: u8) -> Option<usize> {
-        Self::resolve_internal(module, name, arity, false)
+        Self::resolve_internal(module, name, arity, false, true)
     }
 
     #[inline]
     pub fn resolve_nif_stub_by_names(module: &str, name: &str, arity: u8) -> Option<usize> {
-        Self::resolve_internal(module, name, arity, true)
+        Self::resolve_internal(module, name, arity, true, true)
     }
 
     pub fn resolve_atoms(
@@ -1515,15 +1516,19 @@ impl CoreBifRegistry {
         )
     }
 
+    /// Resolves the native entry behind a `.beam` NIF stub. Rows that a `dreamvm dev`
+    /// crate generation registered count only with `include_dev`, which a VM passes
+    /// when it runs in dev-reload mode.
     pub fn resolve_nif_stub_atoms(
         atoms: &AtomTable,
         mod_atom: u32,
         fun_atom: u32,
         arity: u8,
+        include_dev: bool,
     ) -> Option<usize> {
         atoms
             .with_pair_str(mod_atom, fun_atom, |m, f| {
-                Self::resolve_nif_stub_by_names(m, f, arity)
+                Self::resolve_internal(m, f, arity, true, include_dev)
             })
             .flatten()
     }
@@ -1562,13 +1567,18 @@ impl CoreBifRegistry {
         out
     }
 
+    /// Whether native code provides NIFs for `module`. Rows that a `dreamvm dev` crate
+    /// generation registered count only with `include_dev`, which a VM passes when it
+    /// runs in dev-reload mode.
     #[must_use]
-    pub fn has_module_nifs(module: &str) -> bool {
+    pub fn has_module_nifs(module: &str, include_dev: bool) -> bool {
         INVENTORY_CORE_BIFS.iter().any(|e| e.module == module)
-            || (HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) && {
-                let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
-                table.dynamic_entries.iter().any(|e| e.module == module)
-            })
+            || (include_dev
+                && HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire)
+                && {
+                    let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+                    table.dynamic_entries.iter().any(|e| e.module == module)
+                })
             || EXTERNAL_BIF_PROVIDER
                 .get()
                 .is_some_and(|ext| (ext.has_module)(module))

@@ -99,7 +99,8 @@ pub fn sandbox_allows_mfa(
     {
         return false;
     }
-    if let Some(slot) = CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity)
+    if let Some(slot) =
+        CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity, true)
         && !cs.is_bif_slot_allowed(slot)
     {
         return false;
@@ -5766,6 +5767,8 @@ pub fn eval_nif_start_with_kernel(
         )
         .map(Some);
     }
+    // Only a dev-reload VM calls NIFs that a `dreamvm dev` crate generation registered.
+    let dev_reload = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
     let bif_ic = env.module.bif_ics.get(bif_ic_idx);
     let slot_opt = if let Some(ic) = bif_ic {
         match ic.probe_slot() {
@@ -5780,9 +5783,10 @@ pub fn eval_nif_start_with_kernel(
                 }
             }
             Some(None) => {
-                if env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled()) {
-                    let resolved =
-                        CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity);
+                if dev_reload {
+                    let resolved = CoreBifRegistry::resolve_nif_stub_atoms(
+                        atoms, mod_atom, fun_atom, arity, true,
+                    );
                     if resolved.is_some() {
                         ic.populate_slot(resolved);
                     }
@@ -5792,14 +5796,15 @@ pub fn eval_nif_start_with_kernel(
                 }
             }
             None => {
-                let resolved =
-                    CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity);
+                let resolved = CoreBifRegistry::resolve_nif_stub_atoms(
+                    atoms, mod_atom, fun_atom, arity, dev_reload,
+                );
                 ic.populate_slot(resolved);
                 resolved
             }
         }
     } else {
-        CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity)
+        CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity, dev_reload)
     };
     let Some(slot) = slot_opt else {
         return Ok(Some(pc + 1));
@@ -10683,9 +10688,10 @@ fn eval_load_nif(
             | "net"
             | "prim_socket"
             | "erl_tracer"
-    ) || cur_mod_name
-        .as_deref()
-        .is_some_and(CoreBifRegistry::has_module_nifs);
+    ) || cur_mod_name.as_deref().is_some_and(|name| {
+        let dev_reload = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+        CoreBifRegistry::has_module_nifs(name, dev_reload)
+    });
     if intercepted {
         // The atoms a static NIF library creates as it loads are already in the boot atom
         // table, at OTP's indices.
