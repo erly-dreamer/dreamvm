@@ -1938,10 +1938,20 @@ impl RegionOwner {
 
     /// Grows `young` in place so at least `words` free slots are available past `young_top`.
     pub fn grow_young(&mut self, words: usize) {
+        let growth = self.young_growth(words);
+        if growth > 0 {
+            self.young.resize(self.young.len() + growth, RawWord(0));
+        }
+    }
+
+    /// The words [`Self::grow_young`] adds to `young` to make room for `words`.
+    #[must_use]
+    pub fn young_growth(&self, words: usize) -> usize {
         let needed = self.young_top.saturating_add(words);
         if needed > self.young.len() {
-            let next = needed.max(self.young.len().saturating_mul(2)).max(64);
-            self.young.resize(next, RawWord(0));
+            needed.max(self.young.len().saturating_mul(2)).max(64) - self.young.len()
+        } else {
+            0
         }
     }
 

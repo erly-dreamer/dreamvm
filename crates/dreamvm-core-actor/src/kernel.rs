@@ -797,22 +797,28 @@ struct SlabBuilder {
 
 impl SlabBuilder {
     /// Admits `words` more slab words and a binary prefix copy of `bin_words`
-    /// words before either is allocated, making room for the slab words. The
-    /// slab doubles as `Vec` does but never past the budget. Past the budget the
-    /// copy stops with [`DetachStop::TooLarge`] and this returns `false`.
+    /// words before either is allocated. The budget covers the slab's reserved
+    /// capacity, not just its length, plus every prefix copied so far: a prefix
+    /// that needs room the slab has reserved but not used shrinks the slab first.
+    /// The slab doubles as `Vec` does but never past what the prefixes leave.
+    /// Past the budget the copy stops with [`DetachStop::TooLarge`] and this
+    /// returns `false`.
     #[inline(always)]
     fn admit(&mut self, words: usize, bin_words: usize) -> bool {
         let len = self.words.len();
-        if len + self.bin_words + words + bin_words > self.max_words {
+        let need = len + words;
+        let bins = self.bin_words + bin_words;
+        if need + bins > self.max_words {
             self.stop = Some(DetachStop::TooLarge);
             return false;
         }
-        self.bin_words += bin_words;
-        let need = len + words;
+        self.bin_words = bins;
+        let room = self.max_words - bins;
+        if self.words.capacity() > room {
+            self.words.shrink_to(room);
+        }
         if need > self.words.capacity() {
-            let target = (self.words.capacity() * 2)
-                .min(self.max_words - self.bin_words)
-                .max(need);
+            let target = (self.words.capacity() * 2).min(room).max(need);
             self.words.reserve_exact(target - len);
         }
         true
@@ -7162,6 +7168,39 @@ mod kernel_tests {
         assert_eq!(
             DetachedTerm::from_owner_within(&mut owner, sixty, 4096).map(|_| ()),
             Err(TermTooLarge)
+        );
+    }
+
+    #[test]
+    fn budgeted_detach_counts_reserved_slab_words_with_binary_prefixes() {
+        // A 16-element tuple (17 words) grows the slab to 32 reserved words; its
+        // last element is a 168-byte prefix of a writable binary (2 header words
+        // and a 21-word copy). All 40 words fit only if the slab gives back the
+        // 13 words it reserved but did not use.
+        let mut owner = RegionOwner::with_capacity(32, 0);
+        let bytes = [7u8; 256];
+        let bin_id = owner
+            .bins
+            .alloc_writable(dreamvm_core_heap::region::alloc_tracked_bin_vec(&bytes, 0));
+        let idx = owner.alloc_young(19);
+        let binary = RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx);
+        owner.young[idx] = RawWord::refc_bin_header(168);
+        owner.young[idx + 1] = RawWord(u64::from(bin_id));
+        owner.young[idx + 2] = RawWord::tuple_header(16);
+        owner.young[idx + 3..idx + 18].fill(RawWord::small(1));
+        owner.young[idx + 18] = binary;
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx + 2);
+
+        let DetachedTerm::Slab(slab) =
+            DetachedTerm::from_owner_within(&mut owner, tuple, 40).expect("fits")
+        else {
+            panic!("a binary detaches into a slab");
+        };
+        assert_eq!(slab.words.len(), 19);
+        assert!(
+            slab.words.capacity() + 21 <= 40,
+            "{} reserved slab words and a 21-word prefix pass the 40-word budget",
+            slab.words.capacity()
         );
     }
 

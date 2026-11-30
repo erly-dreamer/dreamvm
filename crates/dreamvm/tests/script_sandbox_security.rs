@@ -971,10 +971,11 @@ fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
     assert_eq!(class, "error");
     assert_eq!(reason.display_limited(1024), "{{leaf,leaf},{leaf,leaf}}");
 
-    // 2^17 references to `leaf` fit: the copies out of the process stay within
-    // the quota on the way to the host.
+    // 2^16 references to `leaf` fit: the copies out of the process, including
+    // the one its completion record keeps, stay within the quota on the way to
+    // the host.
     let near = sandbox
-        .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (17_i64,), 100_000)
+        .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (16_i64,), 100_000)
         .expect_err("raise_shared raises");
     assert!(
         matches!(near, ScriptEvalError::Exception { .. }),

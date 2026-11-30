@@ -171,10 +171,12 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   process/VM boundary;
 - terms that leave a process inside an isolate are copied term by term, as
   in OTP, so a term built from many references to the same subterm is
-  expanded in full. When a script raises such a reason and the expanded copy
-  does not fit in what the memory quota has left, the copy stops at the quota:
-  the call fails with `MemoryQuotaExceeded`, and processes linked to or
-  monitoring the script see it exit with `killed`. Messages sent between
+  expanded in full. A raised reason is kept in a few expanded copies on its
+  way to the caller. When they do not fit in what the memory quota has left,
+  copying stops at the quota: the call fails with `MemoryQuotaExceeded`, and
+  processes linked to or monitoring the script see it exit with `killed`. A
+  raised reason can therefore use only about a third of the remaining quota.
+  Messages sent between
   processes inside the isolate, exit signals sent with `exit/2`, and a
   script's return value are still copied in full without that stop, and
   decoding a result into Rust values copies every reference to the same

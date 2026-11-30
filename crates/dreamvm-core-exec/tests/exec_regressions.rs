@@ -751,3 +751,51 @@ run() ->
     }
     assert_true(&sim, pid);
 }
+
+/// An exit hook finds the exiting process's completion record: the record is
+/// published before the process's exit is reported to anyone.
+#[test]
+fn exit_hooks_see_the_completion_record_of_the_exiting_process() {
+    use std::sync::Mutex;
+
+    use dreamvm_core_code::CodeServer;
+    use dreamvm_core_exec::MultiSchedulerPool;
+    use dreamvm_core_word::AtomTable;
+
+    #[derive(Default)]
+    struct RecordProbe {
+        pool: OnceLock<Arc<MultiSchedulerPool>>,
+        seen: Mutex<Vec<(RawWord, bool)>>,
+    }
+    impl dreamvm_core_actor::CoreSubsystemHooks for RecordProbe {
+        fn on_actor_exit(
+            &self,
+            dead_pid: RawWord,
+            _reason_atom: u32,
+            _reason: &DetachedTerm,
+            _seq_token: Option<&dreamvm_core_actor::DetachedSeqTraceToken>,
+        ) {
+            if let Some(pool) = self.pool.get() {
+                let found = pool.has_completed_record(dead_pid);
+                self.seen.lock().unwrap().push((dead_pid, found));
+            }
+        }
+    }
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut cs = CodeServer::new();
+    cs.register_module(load_beam_module(probe(), &atoms).unwrap());
+    let pool = Arc::new(MultiSchedulerPool::new(1, Arc::new(cs), atoms, 4_000));
+    let probe_hooks = Arc::new(RecordProbe::default());
+    let _ = probe_hooks.pool.set(Arc::clone(&pool));
+    pool.dir.set_subsystems(Some(Arc::clone(&probe_hooks) as _));
+
+    let pid = pool.spawn_beam_mfa(MODULE, "fault", &[]);
+    assert!(pool.wait_for_target_or_halt(pid, Duration::from_secs(5)));
+    pool.dir.set_subsystems(None);
+    let seen = probe_hooks.seen.lock().unwrap().clone();
+    assert!(
+        seen.contains(&(pid, true)),
+        "the exit hook ran without the record: {seen:?}"
+    );
+}

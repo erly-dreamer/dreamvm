@@ -8420,9 +8420,20 @@ impl CompletedRecords {
         self.watched.contains(&pid.0)
     }
 
-    fn record(&mut self, pid: RawWord, record: CompletedActorRecord) {
+    /// Keeps `record` if `pid` is watched, else hands it back so the caller can
+    /// drop it after releasing the lock: dropping a reason can release a resource
+    /// whose destructor reads these records.
+    #[must_use]
+    fn record(
+        &mut self,
+        pid: RawWord,
+        record: CompletedActorRecord,
+    ) -> Option<CompletedActorRecord> {
         if self.watched.remove(&pid.0) {
             self.done.insert(pid.0, record);
+            None
+        } else {
+            Some(record)
         }
     }
 
@@ -9381,7 +9392,7 @@ impl SchedulerShard {
             Err(undef_reason) => {
                 self.terminated_count = self.terminated_count.wrapping_add(1);
                 if let Some(rec) = &self.results {
-                    rec.lock().unwrap().record(
+                    let rejected = rec.lock().unwrap().record(
                         req.pid,
                         CompletedActorRecord {
                             normal_return: None,
@@ -9390,6 +9401,7 @@ impl SchedulerShard {
                             total_reds: 0,
                         },
                     );
+                    drop(rejected);
                 }
                 if let Some(lp) = req.initial_link {
                     self.route_signal(
@@ -10873,7 +10885,11 @@ impl SchedulerShard {
                             acct.remaining_total_bytes() / size_of::<RawWord>()
                         })
                     };
-                    match detach_fault_reasons(actor, &self.atoms, code, budget) {
+                    // A watched process's record keeps a second copy of the exit reason.
+                    let exit_copies = 1 + usize::from(self.results.as_ref().is_some_and(|r| {
+                        r.lock().unwrap_or_else(|e| e.into_inner()).is_watched(pid)
+                    }));
+                    match detach_fault_reasons(actor, &self.atoms, code, budget, exit_copies) {
                         Ok(reasons) => reasons,
                         Err(TermTooLarge) => {
                             if let Some(acct) = &quota {
@@ -12675,6 +12691,28 @@ impl SchedulerShard {
             core::mem::replace(&mut cold.outbound_monitors, Vec::new_in(OriginAlloc::new()))
         });
 
+        // The record is published before anyone hears of the exit, so an exit
+        // hook or a woken waiter finds it. Only a watched process keeps one,
+        // and only it pays for the copy of the reason the record holds.
+        if let Some(results) = &self.results {
+            let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
+            let rejected = if results.is_watched(pid) {
+                results.record(
+                    pid,
+                    CompletedActorRecord {
+                        normal_return,
+                        uncaught_exception,
+                        exit_reason: reason.clone(),
+                        total_reds,
+                    },
+                )
+            } else {
+                None
+            };
+            drop(results);
+            drop(rejected);
+        }
+
         if (actor.hot.gates & gate_bits::TRACE_PROCS) != 0
             && let Some(cold) = actor.exec.cold_suspended.as_ref()
         {
@@ -12830,19 +12868,6 @@ impl SchedulerShard {
             let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
             subs.on_actor_exit(pid, reason_atom, &reason, seq_token.as_ref());
         }
-        // Hosts poll for the record rather than inferring it from liveness, so it
-        // can come last and take the reason instead of a copy.
-        if let Some(rec) = &self.results {
-            rec.lock().unwrap().record(
-                pid,
-                CompletedActorRecord {
-                    normal_return,
-                    uncaught_exception,
-                    exit_reason: reason,
-                    total_reds,
-                },
-            );
-        }
     }
 
     pub fn advance_timers_to(&mut self, target_ms: u64) {
@@ -12949,11 +12974,13 @@ fn is_normal_like_exit(reason: &DetachedTerm, atoms: &AtomTable) -> bool {
 /// The uncaught exception and the exit reason of an actor that faulted with
 /// `code`, copied out of its heap. Each copy takes at most `budget()` words,
 /// asked for again before the second copy so that it sees what the first used.
+/// The exit reason leaves room for `exit_copies` copies of itself.
 fn detach_fault_reasons(
     actor: &mut Actor,
     atoms: &AtomTable,
     code: u32,
     budget: impl Fn() -> usize,
+    exit_copies: usize,
 ) -> Result<(Option<(u32, DetachedTerm)>, DetachedTerm), TermTooLarge> {
     let uncaught = if code == FAULT_UNCAUGHT_EXCEPTION {
         let class = actor.reg(0).as_atom().unwrap_or(ATOM_ERROR);
@@ -12963,7 +12990,7 @@ fn detach_fault_reasons(
     } else {
         None
     };
-    let exit_reason = extract_actor_fault_reason(actor, atoms, code, budget())?;
+    let exit_reason = extract_actor_fault_reason(actor, atoms, code, budget() / exit_copies)?;
     Ok((uncaught, exit_reason))
 }
 
@@ -12982,9 +13009,18 @@ pub(crate) fn extract_actor_fault_reason(
         if class == RawWord::atom(ATOM_EXIT) {
             return DetachedTerm::from_owner_within(&mut actor.exec.heap, reason, max_words);
         }
+        // The wrapper tuple's heap growth comes out of the same budget.
+        let wrapper = if class == RawWord::atom(ATOM_THROW) {
+            6
+        } else {
+            3
+        };
+        let max_words = max_words
+            .checked_sub(actor.exec.heap.young_growth(wrapper))
+            .ok_or(TermTooLarge)?;
         if class == RawWord::atom(ATOM_THROW) {
             let nocatch = atoms.intern("nocatch");
-            actor.exec.heap.reserve_young(6);
+            actor.exec.heap.reserve_young(wrapper);
             let idx0 = actor.exec.heap.young_top;
             actor.exec.heap.young[idx0] = RawWord::tuple_header(2);
             actor.exec.heap.young[idx0 + 1] = RawWord::atom(nocatch);
@@ -12998,7 +13034,7 @@ pub(crate) fn extract_actor_fault_reason(
             let outer = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx1);
             return DetachedTerm::from_owner_within(&mut actor.exec.heap, outer, max_words);
         }
-        actor.exec.heap.reserve_young(3);
+        actor.exec.heap.reserve_young(wrapper);
         let idx = actor.exec.heap.young_top;
         actor.exec.heap.young[idx] = RawWord::tuple_header(2);
         actor.exec.heap.young[idx + 1] = reason;
