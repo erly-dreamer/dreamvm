@@ -62,24 +62,22 @@ impl RollingFile {
     /// the non-rolling target and OTP's `[raw,append]` modes); its current
     /// length seeds the byte accounting.
     ///
-    /// Archives above the cap, left behind by an earlier run with a larger
-    /// `max_no_files`, are deleted from the first suffix past the cap up to
-    /// the first missing suffix, as `logger_std_h` does when its archive count
-    /// shrinks.
+    /// Archives at or above the cap, left behind by an earlier run with a
+    /// larger `max_no_files`, are deleted, as `logger_std_h` does when its
+    /// archive count shrinks. Only regular files named `<file>.<N>`, with `N`
+    /// written as a plain decimal number, count as this log's archives.
     ///
     /// # Errors
     ///
     /// Returns an [`io::Error`] if the path cannot be opened, its length cannot
-    /// be read, or a stale archive cannot be deleted, so the caller can surface
+    /// be read, or its directory cannot be listed, or a stale archive cannot
+    /// be deleted, so the caller can surface
     /// a clear failure rather than silently dropping logs.
     pub fn new(path: &Path, max_no_bytes: u64, max_no_files: u32) -> io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         let written = file.metadata()?.len();
         let max_no_files = max_no_files.max(1);
-        let mut stale = max_no_files;
-        while remove_if_present(&archive_path(path, stale))? {
-            stale += 1;
-        }
+        remove_archives_from(path, max_no_files)?;
         Ok(RollingFile {
             inner: Mutex::new(Inner {
                 path: path.to_path_buf(),
@@ -92,12 +90,41 @@ impl RollingFile {
     }
 }
 
-/// Delete `path`, reporting whether it existed. Absence is not an error.
-fn remove_if_present(path: &Path) -> io::Result<bool> {
+/// Delete every archive of `path` whose suffix is `first` or higher.
+fn remove_archives_from(path: &Path, first: u32) -> io::Result<()> {
+    let Some(name) = path.file_name() else {
+        return Ok(());
+    };
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(suffix) = file_name
+            .as_encoded_bytes()
+            .strip_prefix(name.as_encoded_bytes())
+            .and_then(|rest| rest.strip_prefix(b"."))
+            .and_then(|suffix| std::str::from_utf8(suffix).ok())
+        else {
+            continue;
+        };
+        let is_archive = suffix
+            .parse::<u32>()
+            .is_ok_and(|n| n >= first && n.to_string() == suffix);
+        if is_archive && entry.file_type()?.is_file() {
+            remove_if_present(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete `path`. Absence is not an error.
+fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -120,6 +147,11 @@ impl Inner {
     /// the next attempt is one cap away. Every step is a delete of the oldest
     /// archive or a rename onto a slot already vacated, and the first failing
     /// step ends the roll, so a failure never overwrites a kept archive.
+    ///
+    /// If the active path is missing, an earlier roll already moved the file
+    /// this writer holds to `vm.log.1` (or an operator moved it away); the
+    /// roll then only opens a fresh active file, so the archive still being
+    /// written is not shifted or deleted.
     fn roll(&mut self) {
         if self.try_roll().is_err() {
             self.written = 0;
@@ -138,6 +170,19 @@ impl Inner {
                 .open(&self.path)?;
             self.written = 0;
             return Ok(());
+        }
+
+        match fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?;
+                self.written = 0;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {}
         }
 
         // Drop the oldest archive that would fall off the end.
@@ -330,6 +375,9 @@ mod tests {
         for n in [1, 2, 3, 4, 6] {
             fs::write(archive_path(&path, n), b"old\n").expect("seed archive");
         }
+        for unrelated in ["vm.log.05", "vm.log.old", "other.log.9"] {
+            fs::write(dir.join(unrelated), b"keep\n").expect("seed unrelated file");
+        }
         let _roller = RollingFile::new(&path, 10, 3).expect("open");
         for n in [1, 2] {
             assert!(
@@ -337,16 +385,52 @@ mod tests {
                 "vm.log.{n} is within the cap"
             );
         }
-        for n in [3, 4] {
+        for n in [3, 4, 6] {
             assert!(
                 !archive_path(&path, n).exists(),
                 "vm.log.{n} is above the cap"
             );
         }
-        assert!(
-            archive_path(&path, 6).exists(),
-            "removal stops at the first missing suffix, as logger_std_h does"
+        for unrelated in ["vm.log.05", "vm.log.old", "other.log.9"] {
+            assert!(
+                dir.join(unrelated).exists(),
+                "{unrelated} is not an archive"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_largest_cap_removes_only_the_last_suffix() {
+        let dir = temp_dir("maxcap");
+        let path = dir.join("vm.log");
+        fs::write(archive_path(&path, 1), b"kept\n").expect("seed vm.log.1");
+        fs::write(archive_path(&path, u32::MAX), b"old\n").expect("seed last suffix");
+        let _roller = RollingFile::new(&path, 10, u32::MAX).expect("open");
+        assert!(archive_path(&path, 1).exists());
+        assert!(!archive_path(&path, u32::MAX).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_roll_after_a_failed_reopen_keeps_the_file_being_written() {
+        let dir = temp_dir("reopen");
+        let path = dir.join("vm.log");
+        let roller = RollingFile::new(&path, 10, 2).expect("open");
+        roller.make_writer().write_all(b"first\n").expect("write");
+        // The state a roll leaves when it renamed the active file to
+        // `vm.log.1` but could not reopen `vm.log` (for example EMFILE): the
+        // writer still holds the file now named `vm.log.1`.
+        fs::rename(&path, archive_path(&path, 1)).expect("simulate the rename");
+        // This write crosses the cap and retries the roll.
+        roller.make_writer().write_all(b"second\n").expect("write");
+
+        assert_eq!(
+            fs::read(archive_path(&path, 1)).expect("vm.log.1 kept"),
+            b"first\n",
+            "the next roll must not delete the archive the writer still held"
         );
+        assert_eq!(fs::read(&path).expect("fresh active file"), b"second\n");
         let _ = fs::remove_dir_all(&dir);
     }
 
