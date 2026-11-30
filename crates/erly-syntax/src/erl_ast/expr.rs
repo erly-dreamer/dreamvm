@@ -486,7 +486,9 @@ pub struct ReceiveAfter {
     pub timeout: Box<Expr>,
     /// Timeout body expressions.
     pub body: Vec<Expr>,
-    /// Source position.
+    /// Source position of the enclosing `receive`. The abstract format
+    /// records no separate position for `after`, so the parser copies the
+    /// `receive` annotation here.
     pub anno: Anno,
 }
 
