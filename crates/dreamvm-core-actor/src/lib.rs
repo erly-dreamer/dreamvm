@@ -235,11 +235,11 @@ impl XRegFile {
     }
 
     /// [`XRegFile::load`] for an engine that keeps `X0..X5` in `ActorHot::x` while it runs.
+    ///
+    /// `ext` comes from [`XRegFile::save_ext`], which never saves more than the file holds.
     #[inline]
     pub fn load_ext(&mut self, ext: &[RawWord]) -> usize {
-        if let Some(dst) = self.0[INLINE_X_REGS..].get_mut(..ext.len()) {
-            dst.copy_from_slice(ext);
-        }
+        self.0[INLINE_X_REGS..][..ext.len()].copy_from_slice(ext);
         INLINE_X_REGS + ext.len()
     }
 
@@ -1203,27 +1203,46 @@ impl MailboxQueue {
         save_cursor: &mut u32,
         prio_count: &mut u16,
     ) -> Option<RawWord> {
-        if self.unread_count == 0 {
-            *prio_count = 0;
-            *msg_head = self.entries.len() as u32;
-            self.reclaim_if_drained(msg_head);
-            return None;
-        }
-        let mut idx = *msg_head as usize;
-        while let Some(&w) = self.entries.get(idx) {
-            idx += 1;
-            if w != MAILBOX_TOMBSTONE {
-                self.unread_count = self.unread_count.saturating_sub(1);
-                self.note_shrunk();
-                *prio_count = prio_count.saturating_sub(1);
-                *msg_head = idx as u32;
-                *save_cursor = 0;
-                self.reclaim_if_drained(msg_head);
-                return Some(w);
+        let popped = self.take_front(msg_head, save_cursor);
+        *prio_count = if popped.is_some() {
+            prio_count.saturating_sub(1)
+        } else {
+            0
+        };
+        popped.map(|(w, _)| w)
+    }
+
+    /// Removes the oldest unread message with the side tokens queued for it,
+    /// returning the message and its causal token. Every front pop goes through
+    /// here, so no token outlives its message.
+    #[inline(always)]
+    fn take_front(
+        &mut self,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+    ) -> Option<(RawWord, MessageCausalToken)> {
+        if self.unread_count != 0 {
+            let mut idx = *msg_head as usize;
+            while let Some(&w) = self.entries.get(idx) {
+                let abs = idx as u32;
+                idx += 1;
+                if w != MAILBOX_TOMBSTONE {
+                    let ctok = if self.side.is_some() {
+                        let _ = self.take_seq_token_at(abs);
+                        self.take_causal_token_at(abs)
+                    } else {
+                        MessageCausalToken::Reset
+                    };
+                    self.unread_count = self.unread_count.saturating_sub(1);
+                    self.note_shrunk();
+                    *msg_head = idx as u32;
+                    *save_cursor = 0;
+                    self.reclaim_if_drained(msg_head);
+                    return Some((w, ctok));
+                }
             }
         }
         self.unread_count = 0;
-        *prio_count = 0;
         *msg_head = self.entries.len() as u32;
         self.reclaim_if_drained(msg_head);
         None
@@ -1270,6 +1289,11 @@ impl MailboxQueue {
 
     /// OTP 29 `recv_marker_use`: jumps `save_cursor` directly to `ref_id`'s reserved position
     /// (unless priority messages are queued ahead of it!).
+    ///
+    /// Slots keep only the low 16 bits of a reference, so two live markers can
+    /// share a tag. Starting from the earliest match is always safe: a receive
+    /// that starts too early only scans messages its pattern cannot match, while
+    /// one that starts too late could skip its reply.
     #[inline]
     pub fn use_marker_by_ref(
         &self,
@@ -1283,11 +1307,14 @@ impl MailboxQueue {
             return;
         }
         let tag = (ref_id & 0xFFFF) as u16;
-        for m in &self.markers {
-            if m.active && m.ref_tag16 == tag {
-                *save_cursor = m.abs_idx.saturating_sub(msg_head);
-                return;
-            }
+        if let Some(abs_idx) = self
+            .markers
+            .iter()
+            .filter(|m| m.active && m.ref_tag16 == tag)
+            .map(|m| m.abs_idx)
+            .min()
+        {
+            *save_cursor = abs_idx.saturating_sub(msg_head);
         }
     }
 
@@ -1340,29 +1367,7 @@ impl MailboxQueue {
         msg_head: &mut u32,
         save_cursor: &mut u32,
     ) -> Option<(RawWord, MessageCausalToken)> {
-        if self.unread_count == 0 {
-            *msg_head = self.entries.len() as u32;
-            self.reclaim_if_drained(msg_head);
-            return None;
-        }
-        let mut idx = *msg_head as usize;
-        while let Some(&w) = self.entries.get(idx) {
-            let cur_abs = idx as u32;
-            idx += 1;
-            if w != MAILBOX_TOMBSTONE {
-                let ctok = self.take_causal_token_at(cur_abs);
-                self.unread_count = self.unread_count.saturating_sub(1);
-                self.note_shrunk();
-                *msg_head = idx as u32;
-                *save_cursor = 0;
-                self.reclaim_if_drained(msg_head);
-                return Some((w, ctok));
-            }
-        }
-        self.unread_count = 0;
-        *msg_head = self.entries.len() as u32;
-        self.reclaim_if_drained(msg_head);
-        None
+        self.take_front(msg_head, save_cursor)
     }
 
     #[inline]
@@ -1475,12 +1480,16 @@ impl MailboxQueue {
                 }
             }
             if let Some(side) = self.side.as_mut() {
-                for (idx, _) in &mut side.seq_tokens {
-                    *idx = idx.saturating_sub(drained);
-                }
-                for (idx, _) in &mut side.causal_tokens {
-                    *idx = idx.saturating_sub(drained);
-                }
+                // Tokens of consumed messages are gone already; any left below
+                // the head would otherwise land on the new front message.
+                side.seq_tokens.retain_mut(|(idx, _)| {
+                    *idx = idx.wrapping_sub(drained);
+                    *idx < new_len as u32
+                });
+                side.causal_tokens.retain_mut(|(idx, _)| {
+                    *idx = idx.wrapping_sub(drained);
+                    *idx < new_len as u32
+                });
             }
             *msg_head = 0;
         }
@@ -5192,6 +5201,57 @@ mod tests {
         mailbox.remove_at_cursor_with_prio_seq_and_causal(&mut head, &mut cursor, &mut priority);
         assert_eq!((head, cursor, priority), (0, 2, 1));
         assert_eq!(mailbox.unread_len(head), 1);
+    }
+
+    #[test]
+    fn colliding_receive_markers_start_from_the_earliest() {
+        let mut mailbox = MailboxQueue::new();
+        let mut cursor = 0;
+        mailbox.push_back(RawWord::small(1));
+        let outer = mailbox.reserve_marker();
+        mailbox.bind_marker(outer, 0x1_0007);
+        mailbox.push_back(RawWord::small(2));
+        mailbox.push_back(RawWord::small(3));
+        // A later marker whose reference shares the low 16 bits, left behind
+        // in a lower slot.
+        let inner = mailbox.reserve_marker();
+        mailbox.bind_marker(inner, 0x2_0007);
+        mailbox.markers.swap(outer, inner);
+
+        mailbox.use_marker_by_ref(0x1_0007, 0, 0, &mut cursor);
+        assert_eq!(cursor, 1, "the reply may sit right after the outer marker");
+    }
+
+    #[test]
+    fn front_pops_retire_the_seq_token_of_the_message_they_take() {
+        let mut mailbox = MailboxQueue::new();
+        let (mut head, mut cursor, mut priority) = (0, 0, 0);
+        // Only the first message carries a sequential trace mark; enough follow
+        // it that popping past the first 1024 compacts the queue.
+        mailbox.push_back_preserving(RawWord::small(0), true);
+        for n in 1..1100 {
+            mailbox.push_back(RawWord::small(n));
+        }
+        assert!(
+            mailbox
+                .pop_front_with_causal(&mut head, &mut cursor)
+                .is_some()
+        );
+        for _ in 1..1024 {
+            assert!(
+                mailbox
+                    .pop_front_with_prio(&mut head, &mut cursor, &mut priority)
+                    .is_some()
+            );
+        }
+        assert_eq!(head, 0, "the drained prefix was compacted away");
+        assert!(!mailbox.has_seq_tokens());
+        let (seq, _) = mailbox.remove_at_cursor_with_prio_seq_and_causal(
+            &mut head,
+            &mut cursor,
+            &mut priority,
+        );
+        assert!(seq.is_none(), "message 1024 was sent without a mark");
     }
 
     #[test]
