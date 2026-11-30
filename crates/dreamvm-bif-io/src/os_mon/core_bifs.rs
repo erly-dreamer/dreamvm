@@ -79,13 +79,8 @@ fn cbif_os_mon_init_1<'call>(
         let fc = RawWord::atom(env.atoms.intern("function_clause"));
         return raise_cold_raw(ExcClass::Error, fc);
     }
-    let enabled = dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-        (
-            state.start_disksup(),
-            state.start_memsup(),
-            state.start_cpu_sup(),
-        )
-    });
+    let enabled =
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| state.start_workers());
     let one_for_one = RawWord::atom(env.atoms.intern("one_for_one"));
     let flags = alloc_tuple(
         env,

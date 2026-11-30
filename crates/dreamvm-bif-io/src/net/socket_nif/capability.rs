@@ -10,16 +10,40 @@ use crate::net::sctp_sys::IPPROTO_SCTP;
 pub(crate) type ProtocolEntry = (Vec<String>, i32);
 
 /// Whether this host can create an SCTP socket.
+///
+/// A refusal that says the host lacks SCTP is remembered. A transient failure
+/// such as descriptor exhaustion answers `false` for this call only, so a later
+/// call can observe the real capability.
 pub(crate) fn host_supports_sctp_for_core() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::SEQPACKET,
-            Some(socket2::Protocol::from(IPPROTO_SCTP)),
+    if let Some(known) = SUPPORTED.get() {
+        return *known;
+    }
+    let probe = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::SEQPACKET,
+        Some(socket2::Protocol::from(IPPROTO_SCTP)),
+    );
+    match probe {
+        Ok(_) => *SUPPORTED.get_or_init(|| true),
+        Err(error) if sctp_is_unavailable(&error) => *SUPPORTED.get_or_init(|| false),
+        Err(_) => false,
+    }
+}
+
+/// Whether a failed SCTP socket creation means this host will never offer it.
+fn sctp_is_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EPROTONOSUPPORT
+                | libc::ESOCKTNOSUPPORT
+                | libc::EAFNOSUPPORT
+                | libc::EPROTOTYPE
+                | libc::EACCES
+                | libc::EPERM
         )
-        .is_ok()
-    })
+    )
 }
 
 /// Protocols the host knows, as OTP's `esock_supports_protocols` reports them.
@@ -98,19 +122,6 @@ pub(crate) fn selected_nif_option_number(level: &str, name: &str) -> Option<i32>
             ("ipv6", "mtu_discover") => Some(libc::IPV6_MTU_DISCOVER),
             ("ipv6", "multicast_hops") => Some(libc::IPV6_MULTICAST_HOPS),
             ("ipv6", "unicast_hops") => Some(libc::IPV6_UNICAST_HOPS),
-            ("sctp", "adaptation_layer") => Some(crate::net::sctp_sys::SCTP_ADAPTATION_LAYER),
-            ("sctp", "associnfo") => Some(crate::net::sctp_sys::SCTP_ASSOCINFO),
-            ("sctp", "default_send_param") => Some(crate::net::sctp_sys::SCTP_DEFAULT_SEND_PARAM),
-            ("sctp", "events") => Some(crate::net::sctp_sys::SCTP_EVENTS),
-            ("sctp", "get_assoc_stats") => Some(crate::net::sctp_sys::SCTP_GET_ASSOC_STATS),
-            ("sctp", "get_peer_addr_info") => Some(crate::net::sctp_sys::SCTP_GET_PEER_ADDR_INFO),
-            ("sctp", "initmsg") => Some(crate::net::sctp_sys::SCTP_INITMSG),
-            ("sctp", "primary_addr") => Some(crate::net::sctp_sys::SCTP_PRIMARY_ADDR),
-            ("sctp", "rtoinfo") => Some(crate::net::sctp_sys::SCTP_RTOINFO),
-            ("sctp", "set_peer_primary_addr") => {
-                Some(crate::net::sctp_sys::SCTP_SET_PEER_PRIMARY_ADDR)
-            }
-            ("sctp", "status") => Some(crate::net::sctp_sys::SCTP_STATUS),
             _ => None,
         }
     }
@@ -123,6 +134,27 @@ pub(crate) fn selected_nif_option_number(level: &str, name: &str) -> Option<i32>
 #[cfg(test)]
 mod protocol_order_tests {
     use super::*;
+
+    #[test]
+    fn structured_sctp_options_are_listed_without_a_number() {
+        assert_eq!(selected_nif_option_number("sctp", "initmsg"), None);
+        assert_eq!(selected_nif_option_number("sctp", "status"), None);
+        assert!(selected_nif_option_number("sctp", "nodelay").is_some());
+    }
+
+    #[test]
+    fn only_a_definite_refusal_makes_sctp_unavailable() {
+        for errno in [libc::EPROTONOSUPPORT, libc::ESOCKTNOSUPPORT, libc::EACCES] {
+            assert!(sctp_is_unavailable(&std::io::Error::from_raw_os_error(
+                errno
+            )));
+        }
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOBUFS] {
+            assert!(!sctp_is_unavailable(&std::io::Error::from_raw_os_error(
+                errno
+            )));
+        }
+    }
 
     #[test]
     fn missing_database_keeps_builtin_protocol_numbers() {

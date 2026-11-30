@@ -141,22 +141,17 @@ impl OsMonitorState {
         self.config_state().running
     }
 
-    /// Whether the `cpu_sup` worker is enabled for this application start.
+    /// Which workers this application start enables, read from one
+    /// configuration version: `(disksup, memsup, cpu_sup)`.
     #[must_use]
-    pub fn start_cpu_sup(&self) -> bool {
-        self.config_state().values.start_cpu_sup
-    }
-
-    /// Whether the `memsup` worker is enabled for this application start.
-    #[must_use]
-    pub fn start_memsup(&self) -> bool {
-        self.config_state().values.start_memsup
-    }
-
-    /// Whether the `disksup` worker is enabled for this application start.
-    #[must_use]
-    pub fn start_disksup(&self) -> bool {
-        self.config_state().values.start_disksup
+    pub fn start_workers(&self) -> (bool, bool, bool) {
+        let state = self.config_state();
+        let values = &state.values;
+        (
+            values.start_disksup,
+            values.start_memsup,
+            values.start_cpu_sup,
+        )
     }
 
     /// Current memsup check interval, in milliseconds.
@@ -290,6 +285,19 @@ mod tests {
             user,
             ..CpuCounters::default()
         }])
+    }
+
+    #[test]
+    fn start_workers_reads_one_configuration() {
+        let state = OsMonitorState::default();
+        let config = OsMonitorConfig {
+            start_disksup: false,
+            start_memsup: true,
+            start_cpu_sup: false,
+            ..OsMonitorConfig::default()
+        };
+        state.start_config(config);
+        assert_eq!(state.start_workers(), (false, true, false));
     }
 
     #[test]

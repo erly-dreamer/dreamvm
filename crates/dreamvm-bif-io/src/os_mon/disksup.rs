@@ -260,6 +260,9 @@ pub fn enumerate_local_disks() -> Vec<DiskUsage> {
 /// The `/proc/mounts` read and each `statvfs` call are individually bounded
 /// kernel operations. Callers offload this function and cancellation limits
 /// abandoned work to the current syscall rather than the remaining mount set.
+///
+/// A cancelled scan returns the rows completed before cancellation, in the same
+/// shape as a finished scan; callers that cancel discard the result.
 #[doc(hidden)]
 pub fn enumerate_local_disks_cancellable(cancel: &CancelToken) -> Vec<DiskUsage> {
     if !cfg!(target_os = "linux") {

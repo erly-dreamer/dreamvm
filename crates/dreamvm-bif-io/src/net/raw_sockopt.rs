@@ -97,11 +97,38 @@ pub(crate) fn local_sun_path(address: &socket2::SockAddr) -> &[u8] {
     unsafe { std::slice::from_raw_parts(address.as_ptr().cast::<u8>().add(offset), length) }
 }
 
+/// Moves the calling thread back to the namespace it left. Dropping it
+/// restores the namespace, so an unwinding closure cannot leave the thread
+/// behind; the normal path calls [`NamespaceRestore::finish`] to see the error.
+struct NamespaceRestore(Option<std::os::fd::OwnedFd>);
+
+impl NamespaceRestore {
+    fn finish(mut self) -> io::Result<()> {
+        self.0
+            .take()
+            .map_or(Ok(()), |original| restore_namespace(&original))
+    }
+}
+
+impl Drop for NamespaceRestore {
+    fn drop(&mut self) {
+        if let Some(original) = self.0.take() {
+            let _ = restore_namespace(&original);
+        }
+    }
+}
+
+fn restore_namespace(original: &std::os::fd::OwnedFd) -> io::Result<()> {
+    use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
+    move_into_link_name_space(original.as_fd(), Some(LinkNameSpaceType::Network))
+        .map_err(io::Error::from)
+}
+
 /// Runs `f` on the calling thread inside the network namespace the file at `path`
-/// names, then moves the thread back to the namespace of `/proc/self/ns/net`.
-/// This is how `inet_drv.c` brackets a socket's creation and `getifaddrs(3)`
-/// (`setns(2)` with `CLONE_NEWNET`). Only the calling thread changes namespace,
-/// and only `f` runs on it meanwhile.
+/// names, then moves the thread back to the namespace it was in before. This is
+/// how `inet_drv.c` brackets a socket's creation and `getifaddrs(3)` (`setns(2)`
+/// with `CLONE_NEWNET`). Only the calling thread changes namespace, and only `f`
+/// runs on it meanwhile. If `f` panics the thread is still moved back.
 ///
 /// # Errors
 /// The error opening either namespace file or entering `path`'s, otherwise
@@ -114,14 +141,17 @@ pub fn in_network_namespace<T>(path: &[u8], f: impl FnOnce() -> io::Result<T>) -
     use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
 
     let flags = OFlags::RDONLY | OFlags::CLOEXEC;
-    let current = open("/proc/self/ns/net", flags, Mode::empty())?;
+    // `setns(2)` moves the calling thread, so the namespace to return to is the
+    // thread's own, not the process's.
+    let current = open("/proc/thread-self/ns/net", flags, Mode::empty())?;
     let target = open(std::ffi::OsStr::from_bytes(path), flags, Mode::empty())?;
     move_into_link_name_space(target.as_fd(), Some(LinkNameSpaceType::Network))?;
     drop(target);
+    let back = NamespaceRestore(Some(current));
     let result = f();
-    match move_into_link_name_space(current.as_fd(), Some(LinkNameSpaceType::Network)) {
+    match back.finish() {
         Ok(()) => result,
-        Err(e) => result.and(Err(e.into())),
+        Err(e) => result.and(Err(e)),
     }
 }
 
@@ -599,6 +629,10 @@ pub(crate) fn sendmsg_control(controls: &[SendControl], capacity: usize) -> Opti
         let length = header.checked_add(control.data.len())?;
         // SAFETY: a pure layout computation on a representable length.
         let space = unsafe { libc::CMSG_SPACE(data_length) } as usize;
+        // `CMSG_SPACE` is a `c_uint` and wraps for a near-4 GiB payload.
+        if space < length {
+            return None;
+        }
         let offset = bytes.len();
         let end = offset.checked_add(space).filter(|end| *end <= capacity)?;
         bytes.resize(end, 0);
@@ -780,6 +814,9 @@ struct IfConf {
     buf: *mut libc::c_char,
 }
 
+/// The largest `SIOCGIFCONF` buffer requested, about 25,000 interfaces.
+const MAX_IFCONF_BYTES: usize = 1 << 20;
+
 /// The kernel's interface list as `(name, sockaddr)` records, growing the
 /// buffer until it stops filling, as OTP's `essio_ioctl_gifconf` does.
 pub(crate) fn ioctl_ifconf(fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
@@ -788,10 +825,16 @@ pub(crate) fn ioctl_ifconf(fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
     let mut filled = 0usize;
     let mut buffer;
     loop {
+        // Bound growth before allocating: a host that keeps answering `EINVAL`
+        // must not drive the buffer toward the `int` limit.
+        if buflen > MAX_IFCONF_BYTES {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let len = libc::c_int::try_from(buflen)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         buffer = vec![0u8; buflen];
         let mut conf = IfConf {
-            len: libc::c_int::try_from(buflen)
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+            len,
             buf: buffer.as_mut_ptr().cast(),
         };
         // SAFETY: `IfConf` has `struct ifconf`'s layout and `buf` points to
@@ -827,7 +870,10 @@ pub(crate) fn ioctl_ifconf(fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
 /// Read an `int` socket option from a caller-supplied descriptor number.
 pub(crate) fn raw_getsockopt_int_ordinal(fd: i32, level: i32, optname: i32) -> io::Result<i32> {
     let mut bytes = [0u8; std::mem::size_of::<libc::c_int>()];
-    raw_getsockopt_into_ordinal(fd, level, optname, &mut bytes)?;
+    let len = raw_getsockopt_into_ordinal(fd, level, optname, &mut bytes)?;
+    if len != bytes.len() {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
     Ok(i32::from_ne_bytes(bytes))
 }
 
