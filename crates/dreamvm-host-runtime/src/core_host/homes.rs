@@ -9578,6 +9578,7 @@ impl CoreVm {
                     nodes: Arc::clone(&inner.nodes),
                     identity: crate::distribution::VmIdentityCell::new(
                         Arc::clone(&inner.dir),
+                        Arc::clone(&inner.nodes),
                         code.clone(),
                         Arc::clone(&inner.creation_cell),
                         Arc::clone(&inner.owners),
@@ -9615,6 +9616,7 @@ impl CoreVm {
                     nodes: Arc::clone(&inner.nodes),
                     identity: crate::distribution::VmIdentityCell::new_native(
                         Arc::clone(&inner.dir),
+                        Arc::clone(&inner.nodes),
                         initial,
                         Arc::clone(&inner.creation_cell),
                         Arc::clone(&inner.owners),
@@ -10159,6 +10161,23 @@ mod custody_unit_tests {
             .expect("first decode error must not be retried");
         assert!(matches!(err, EvalError::ResultDecode(_)), "{err:?}");
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        let _ = vm.stop();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn adopting_an_identity_records_it_in_the_native_vm_node_table() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let parts = vm.distribution_parts().expect("a native VM can distribute");
+        parts
+            .identity
+            .adopt(dreamvm_core_heap::etf_wire::VmIdentity::new(
+                &parts.atoms,
+                "renamed@host",
+                7,
+            ));
+        assert_eq!(parts.nodes.local(), Some(("renamed@host".to_owned(), 7)));
+        assert_eq!(parts.identity.current().node_name, "renamed@host");
         let _ = vm.stop();
     }
 

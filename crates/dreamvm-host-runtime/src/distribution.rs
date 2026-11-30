@@ -63,6 +63,7 @@ enum IdentityStore {
 #[derive(Clone)]
 pub struct VmIdentityCell {
     dir: Arc<PidSlotDirectory>,
+    nodes: Arc<NodeIdentityTable>,
     store: IdentityStore,
     creation: Arc<AtomicU32>,
     owners: Arc<CoreResourceOwnerRegistry>,
@@ -72,12 +73,14 @@ impl VmIdentityCell {
     #[cfg(feature = "beam-core")]
     pub(crate) const fn new(
         dir: Arc<PidSlotDirectory>,
+        nodes: Arc<NodeIdentityTable>,
         code: CodeServerView,
         creation: Arc<AtomicU32>,
         owners: Arc<CoreResourceOwnerRegistry>,
     ) -> Self {
         Self {
             dir,
+            nodes,
             store: IdentityStore::Beam(code),
             creation,
             owners,
@@ -86,12 +89,14 @@ impl VmIdentityCell {
 
     pub(crate) fn new_native(
         dir: Arc<PidSlotDirectory>,
+        nodes: Arc<NodeIdentityTable>,
         initial: VmIdentity,
         creation: Arc<AtomicU32>,
         owners: Arc<CoreResourceOwnerRegistry>,
     ) -> Self {
         Self {
             dir,
+            nodes,
             store: IdentityStore::Native(Arc::new(RwLock::new(initial))),
             creation,
             owners,
@@ -112,9 +117,11 @@ impl VmIdentityCell {
     }
 
     /// Makes BEAM and Rust code run under `identity`: pids, ports, and
-    /// references created afterwards carry its creation.
+    /// references created afterwards carry its creation, and the node table
+    /// records it as the local node.
     pub fn adopt(&self, identity: VmIdentity) {
         self.dir.set_local_node_atom(identity.node_atom_id);
+        self.nodes.set_local(&identity.node_name, identity.creation);
         self.creation.store(identity.creation, Ordering::Release);
         if let Ok(node_atom) = erly_symbols::Atom::from_utf8(identity.node_name.as_bytes()) {
             self.owners.set_node_identity(node_atom, identity.creation);
