@@ -2683,25 +2683,7 @@ fn cbif_binary_copy_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    billed_binary_copy(env, args[0].raw(), 1)
-}
-
-/// `binary:copy`: completes inline and charges `out_bytes >> 10` reductions.
-fn billed_binary_copy<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    subject: RawWord,
-    count: u64,
-) -> BifRet<'call> {
-    match binary_copy_impl(env, subject, count) {
-        Ok((result, out_bytes)) => {
-            let extra = u32::try_from(out_bytes >> 10).unwrap_or(u32::MAX);
-            if extra > 0 {
-                env.ctx.charge_work(extra);
-            }
-            BifRet::ok(result)
-        }
-        Err(err) => BifRet::err(err),
-    }
+    binary_copy(env, args[0].raw(), 1)
 }
 
 fn cbif_binary_copy_2<'call>(
@@ -2714,95 +2696,145 @@ fn cbif_binary_copy_2<'call>(
     let Some(count) = count else {
         return BifRet::err(BifErr::BadArg);
     };
-    billed_binary_copy(env, args[0].raw(), count)
+    binary_copy(env, args[0].raw(), count)
 }
+
+/// Output bytes `binary:copy` writes per reduction.
+const COPY_BYTES_PER_RED: usize = 1024;
+
+/// Largest `binary:copy` output written within the call; a longer one is
+/// filled over bounded slices ([`BinaryCopyFill`]), as OTP's copy traps.
+const COPY_INLINE_BYTES: usize = 64 * 1024;
 
 /// Repeats a whole-byte binary, which may start at a bit offset in its parent.
 ///
 /// Pinned OTP `erl_bif_binary.c::do_binary_copy` reads `N` through
 /// `term_to_Uint`, so a negative or wider value raises `badarg`. A count at or
 /// past `ERTS_UINT_MAX / bit_size` raises `system_limit` before allocation, as
-/// does a result past the per-binary construction cap.
-fn binary_copy_impl<'call>(
+/// does a result past the per-binary construction cap. The subject's shape and
+/// the output size come from its descriptor, so no bytes are read for an
+/// empty result or a refused size.
+fn binary_copy<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     subject: RawWord,
     count: u64,
-) -> Result<(BifVal<'call>, usize), BifErr> {
-    use dreamvm_core_heap::binary::{ON_HEAP_BIN_LIMIT, alloc_shared_refc_bin_raw};
-    use dreamvm_core_heap::origin_alloc::OriginAlloc;
-    use dreamvm_core_heap::region::{TrackedBinBox, TrackedBinVec};
-    use std::sync::Arc;
+) -> BifRet<'call> {
+    use dreamvm_core_heap::binary::unwrap_bit_window_in_heap;
 
-    enum CopyOut {
-        Empty,
-        Inline([u8; ON_HEAP_BIN_LIMIT], usize),
-        Shared(Arc<TrackedBinBox>, usize),
+    let Some((_, _, bit_len)) = unwrap_bit_window_in_heap(&env.ctx.heap, subject) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if bit_len % 8 != 0 {
+        return BifRet::err(BifErr::BadArg);
     }
-
-    let plan = {
+    let unit_len = bit_len / 8;
+    if count == 0 || unit_len == 0 {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(alloc_binary_raw(
+            &mut env.ctx.heap,
+            &[],
+        )));
+    }
+    if count >= u64::MAX / (bit_len as u64) {
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    let total_len = match usize::try_from(count)
+        .ok()
+        .and_then(|c| unit_len.checked_mul(c))
+    {
+        Some(len) if len <= MAX_BS_CREATE_BYTES => len,
+        _ => return BifRet::err(BifErr::SystemLimit),
+    };
+    let unit = {
         let read = env.turn_read();
-        let bword = read.brand(subject);
-        let owned_unaligned;
-        let aligned_view = read_binary(&read, bword);
-        let unit: &[u8] = if let Some(ref view) = aligned_view {
-            view.as_slice()
-        } else if let Some(v) = read_binary_bytes_any_offset(&read, bword) {
-            owned_unaligned = v;
-            owned_unaligned.as_slice()
-        } else {
-            return Err(BifErr::BadArg);
-        };
-
-        if count == 0 || unit.is_empty() {
-            CopyOut::Empty
-        } else {
-            let unit_bits = (unit.len() as u64).saturating_mul(8);
-            if count >= u64::MAX / unit_bits {
-                return Err(BifErr::SystemLimit);
-            }
-            let total_len = match usize::try_from(count)
-                .ok()
-                .and_then(|c| unit.len().checked_mul(c))
-            {
-                Some(len) if len <= MAX_BS_CREATE_BYTES => len,
-                _ => return Err(BifErr::SystemLimit),
-            };
-            if total_len <= ON_HEAP_BIN_LIMIT {
-                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
-                let ulen = unit.len();
-                for i in 0..(count as usize) {
-                    buf[i * ulen..(i + 1) * ulen].copy_from_slice(unit);
-                }
-                CopyOut::Inline(buf, total_len)
-            } else {
-                dreamvm_core_heap::binary::check_offheap_binary_quota(total_len)
-                    .map_err(|_| BifErr::SystemLimit)?;
-                let mut out: TrackedBinVec = Vec::new_in(OriginAlloc::new());
-                if out.try_reserve_exact(total_len).is_err() {
-                    return Err(BifErr::SystemLimit);
-                }
-                out.extend_from_slice(unit);
-                while out.len() < total_len {
-                    let take = out.len().min(total_len - out.len());
-                    out.extend_from_within(..take);
-                }
-                CopyOut::Shared(Arc::new(TrackedBinBox::from(out)), total_len)
-            }
+        let word = read.brand(subject);
+        match read_binary(&read, word) {
+            Some(view) => view.as_slice().to_vec(),
+            None => match read_binary_bytes_any_offset(&read, word) {
+                Some(bytes) => bytes,
+                None => return BifRet::err(BifErr::BadArg),
+            },
         }
     };
+    if total_len <= COPY_INLINE_BYTES {
+        let out = unit.repeat(total_len / unit_len);
+        env.ctx
+            .charge_work(u32::try_from(total_len / COPY_BYTES_PER_RED).unwrap_or(u32::MAX));
+        return match dreamvm_core_heap::binary::try_alloc_binary_raw(&mut env.ctx.heap, &out) {
+            Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+            Err(_) => BifRet::err(BifErr::SystemLimit),
+        };
+    }
+    if dreamvm_core_heap::binary::check_offheap_binary_quota(total_len).is_err() {
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    let mut out: dreamvm_core_heap::region::TrackedBinVec =
+        Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
+    if out.try_reserve_exact(total_len).is_err() {
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    crate::yielding::yield_core_bif(
+        Box::new(BinaryCopyFill {
+            unit,
+            out,
+            total_len,
+        }),
+        dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new()),
+    )
+}
 
-    match plan {
-        CopyOut::Empty => {
-            let empty = alloc_binary_raw(&mut env.ctx.heap, &[]);
-            Ok((BifVal::from_raw_unchecked_call(empty), 0))
+/// A `binary:copy` output too long to write in one call: each slice appends
+/// up to its budget of repeated `unit` bytes, and the last publishes the
+/// binary. It holds no heap words between slices.
+struct BinaryCopyFill {
+    unit: Vec<u8>,
+    out: dreamvm_core_heap::region::TrackedBinVec,
+    total_len: usize,
+}
+
+impl crate::yielding::CoreYieldingBif for BinaryCopyFill {
+    fn step(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        _atoms: &AtomTable,
+        _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
+        _roots: &mut dreamvm_core_heap::ProcWordVec,
+        reductions_budget: u32,
+    ) -> crate::yielding::CoreYieldStep {
+        use crate::yielding::CoreYieldStep;
+
+        let start = self.out.len();
+        let end = (reductions_budget.max(1) as usize)
+            .saturating_mul(COPY_BYTES_PER_RED)
+            .saturating_add(start)
+            .min(self.total_len);
+        let unit_len = self.unit.len();
+        while self.out.len() < end {
+            let have = self.out.len();
+            if have < unit_len {
+                let take = (unit_len - have).min(end - have);
+                self.out.extend_from_slice(&self.unit[have..have + take]);
+            } else {
+                // The bytes so far repeat `unit`, so the next ones are a copy
+                // of an earlier run at the same phase.
+                let from = have % unit_len;
+                let take = (have - from).min(end - have);
+                self.out.extend_from_within(from..from + take);
+            }
         }
-        CopyOut::Inline(buf, len) => {
-            let w = alloc_binary_raw(&mut env.ctx.heap, &buf[..len]);
-            Ok((BifVal::from_raw_unchecked_call(w), len))
+        let reductions = u32::try_from((end - start).div_ceil(COPY_BYTES_PER_RED))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        if end < self.total_len {
+            return CoreYieldStep::BudgetExhausted { reductions };
         }
-        CopyOut::Shared(shared, len) => {
-            let w = alloc_shared_refc_bin_raw(&mut env.ctx.heap, shared);
-            Ok((BifVal::from_raw_unchecked_call(w), len))
+        let filled = core::mem::replace(
+            &mut self.out,
+            Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new()),
+        );
+        let shared = Arc::new(dreamvm_core_heap::region::TrackedBinBox::from(filled));
+        CoreYieldStep::Complete {
+            result: dreamvm_core_heap::binary::alloc_shared_refc_bin_raw(&mut ctx.heap, shared),
+            reductions,
         }
     }
 }
@@ -3565,5 +3597,80 @@ mod adaptive_cost_tests {
             CoreBifRegistry::resolve_by_names(m, "dropped", 1),
             Some(dropped)
         );
+    }
+}
+
+#[cfg(test)]
+mod binary_copy_tests {
+    use super::*;
+    use crate::RegionOwnerBifExt;
+    use crate::yielding::{BifColdOutcome, CoreYieldStep, take_pending_cold_outcome};
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_heap::binary::sub_bitstring_slice_raw;
+    use dreamvm_core_heap::cold_resources::ColdResourceTable;
+
+    /// A long `binary:copy` output fills over bounded slices instead of in
+    /// the call, and holds the subject's bytes, here three bytes starting
+    /// three bits into their parent, repeated.
+    #[test]
+    fn long_copy_fills_in_bounded_slices() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                let parent = alloc_binary_raw(&mut env.ctx.heap, &[0x0A, 0x2B, 0x4C, 0x6D]);
+                let subject = sub_bitstring_slice_raw(&mut env.ctx.heap, parent, 3, 24).unwrap();
+                let unit = [0x51, 0x5A, 0x63];
+                let count = 100_000usize;
+
+                let small = BifVal::small(2);
+                let ret = cbif_binary_copy_2(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(subject), small],
+                );
+                let short = ret.into_result().unwrap().raw();
+                let read = env.turn_read();
+                assert_eq!(
+                    read_binary(&read, read.brand(short)).unwrap().as_slice(),
+                    unit.repeat(2)
+                );
+
+                let ret = cbif_binary_copy_2(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(subject),
+                        BifVal::small(count as i64),
+                    ],
+                );
+                assert_eq!(ret, BifRet::cold_outcome());
+                let Some(BifColdOutcome::Yield {
+                    work: mut fill,
+                    mut roots,
+                }) = take_pending_cold_outcome().map(|b| *b)
+                else {
+                    panic!("a long copy yields");
+                };
+                let mut resources = ColdResourceTable::new();
+                let mut slices = 0;
+                let result = loop {
+                    slices += 1;
+                    match fill.step(env.ctx, &atoms, &mut resources, &mut roots, 16) {
+                        CoreYieldStep::BudgetExhausted { reductions } => {
+                            assert_eq!(reductions, 16);
+                        }
+                        CoreYieldStep::Complete { result, .. } => break result,
+                        _ => panic!("binary:copy fill only pauses or completes"),
+                    }
+                };
+                assert_eq!(slices, (3 * count).div_ceil(16 * COPY_BYTES_PER_RED));
+                let read = env.turn_read();
+                assert_eq!(
+                    read_binary(&read, read.brand(result)).unwrap().as_slice(),
+                    unit.repeat(count)
+                );
+            })
+            .unwrap();
     }
 }
