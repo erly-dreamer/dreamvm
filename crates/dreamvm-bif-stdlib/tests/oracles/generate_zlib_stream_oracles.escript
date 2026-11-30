@@ -3,7 +3,7 @@
 -mode(compile).
 
 main([]) ->
-    Base = "crates/dreamvm-bif-erlang/tests/oracles/",
+    Base = "crates/dreamvm-bif-stdlib/tests/oracles/",
     ok = file:write_file(
         Base ++ "zlib_inflate_boundary.txt",
         [boundary_header(), boundary_rows()]
@@ -11,13 +11,13 @@ main([]) ->
     ok = file:write_file(
         Base ++ "zlib_inflate_reuse.txt",
         ["# Reused-stream inflate oracle (pinned OTP, raw -15)\n",
-         "# Regenerate from the workspace root with: mise exec -- escript crates/dreamvm-bif-erlang/tests/oracles/generate_zlib_stream_oracles.escript\n",
+         "# Regenerate from the workspace root with: mise exec -- escript crates/dreamvm-bif-stdlib/tests/oracles/generate_zlib_stream_oracles.escript\n",
          inflate_reuse_rows()]
     ),
     ok = file:write_file(
         Base ++ "zlib_deflate_reuse.txt",
         ["# Reused-stream deflate input oracle (pinned OTP, raw -15, sync chunks)\n",
-         "# Regenerate from the workspace root with: mise exec -- escript crates/dreamvm-bif-erlang/tests/oracles/generate_zlib_stream_oracles.escript\n",
+         "# Regenerate from the workspace root with: mise exec -- escript crates/dreamvm-bif-stdlib/tests/oracles/generate_zlib_stream_oracles.escript\n",
          deflate_reuse_rows()]
     ),
     ok = file:write_file(
@@ -41,7 +41,7 @@ memlevel_header() ->
     "# caller's MemLevel rather than substituting the default 8.\n"
     "#\n"
     "# Regenerate from the workspace root with:\n"
-    "#   mise exec -- escript crates/dreamvm-bif-erlang/tests/oracles/generate_zlib_stream_oracles.escript\n".
+    "#   mise exec -- escript crates/dreamvm-bif-stdlib/tests/oracles/generate_zlib_stream_oracles.escript\n".
 
 memlevel_rows() ->
     Input = memlevel_input(),
@@ -80,7 +80,7 @@ boundary_header() ->
     "# output-truncation bug.\n"
     "#\n"
     "# Regenerate from the workspace root with:\n"
-    "#   mise exec -- escript crates/dreamvm-bif-erlang/tests/oracles/generate_zlib_stream_oracles.escript\n".
+    "#   mise exec -- escript crates/dreamvm-bif-stdlib/tests/oracles/generate_zlib_stream_oracles.escript\n".
 
 boundary_rows() ->
     [begin
