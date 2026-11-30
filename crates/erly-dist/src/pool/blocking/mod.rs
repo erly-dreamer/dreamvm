@@ -98,7 +98,10 @@
 //! - [`Pool::poll_events`] - drain lifecycle events (`PeerUp`, `PeerDown`,
 //!   reconnect transitions, queue overflow).
 //! - [`Pool::peers`] / [`Pool::healthy_count`] - snapshot current state.
-//! - [`Pool::shutdown`] - explicit teardown; also runs on `Drop`.
+//! - [`Pool::shutdown`] - explicit teardown; also runs on `Drop`. Each worker
+//!   gets a bounded grace period, and the returned [`ShutdownResult`] lists
+//!   peers as joined, panicked, or abandoned (detached after the deadline).
+//!   `Drop` discards that result, so call `shutdown` to inspect it.
 //!
 //! The shared configuration, event, snapshot, and fan-out types live in
 //! [`crate::pool`] and are re-exported here, so most callers do

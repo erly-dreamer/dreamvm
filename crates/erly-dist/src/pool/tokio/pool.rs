@@ -1136,7 +1136,11 @@ where
 
         joined.sort();
         abandoned.sort();
-        ShutdownResult { joined, abandoned }
+        ShutdownResult {
+            joined,
+            panicked: Vec::new(),
+            abandoned,
+        }
     }
 }
 
@@ -1822,7 +1826,7 @@ fn compute_next_state(
                 return NextState::Failed;
             }
 
-            let n = current_attempt.saturating_sub(1) as i32;
+            let n = i32::try_from(current_attempt.saturating_sub(1)).unwrap_or(i32::MAX);
             let base_nanos = initial.as_nanos() as f64 * (*multiplier as f64).powi(n);
             let max_nanos = max.as_nanos() as f64;
             let capped_nanos = base_nanos.min(max_nanos);

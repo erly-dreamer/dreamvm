@@ -266,6 +266,18 @@ pub struct BlockingDistState {
     pub(crate) instance: u64,
 }
 
+/// `now + window` for the dead-peer deadline.
+///
+/// `Instant` addition panics when the sum is not representable, and
+/// `net_ticktime` is caller configuration. An unrepresentable window
+/// saturates to a ten-year horizon (the same cap `deadline_after` uses), then
+/// to `now`, so the constructor and `poll` stay infallible.
+fn dead_peer_deadline(now: Instant, window: Duration) -> Instant {
+    now.checked_add(window)
+        .or_else(|| now.checked_add(Duration::from_secs(60 * 60 * 24 * 365 * 10)))
+        .unwrap_or(now)
+}
+
 impl BlockingDistState {
     /// Construct a fresh `BlockingDistState` from handshake outputs.
     ///
@@ -295,7 +307,7 @@ impl BlockingDistState {
             negotiated_flags,
             read_buf: vec![0u8; 4096],
             write_buf: BytesMut::new(),
-            not_responding_at: now + tick.net_ticktime,
+            not_responding_at: dead_peer_deadline(now, tick.net_ticktime),
             tick,
             last_write_at: now,
             last_read_at: now,
@@ -415,7 +427,10 @@ impl BlockingDistState {
 
         let now = self.tick.clock_now();
         let remaining = self.not_responding_at.saturating_duration_since(now);
-        self.not_responding_at = now + rescale(remaining, self.tick.net_ticktime, net_ticktime);
+        self.not_responding_at = dead_peer_deadline(
+            now,
+            rescale(remaining, self.tick.net_ticktime, net_ticktime),
+        );
         self.tick.net_ticktime = net_ticktime;
         Ok(())
     }
@@ -744,8 +759,10 @@ pub fn poll<T: BlockingTransport>(
         // The socket is non-blocking, so this is a plain write: bytes the
         // socket refuses stay queued and `write_buf` is simply still
         // non-empty afterwards. No timeout arm -- an `Err` here is the
-        // socket's own failure.
-        if !state.write_buf.is_empty() {
+        // socket's own failure. Once closure has been published the
+        // connection owes the transport no further writes (steps 3 and 4);
+        // later polls only drain events and observe the terminal read result.
+        if !state.closed_signaled && !state.write_buf.is_empty() {
             match try_flush_write_buf(&mut state.write_buf, transport) {
                 Ok(()) => {
                     if state.write_buf.is_empty() {
@@ -794,7 +811,8 @@ pub fn poll<T: BlockingTransport>(
         let peer_is_hidden = !state.negotiated_flags.contains(DFlag::Published);
         let nothing_read_since_last_tick =
             state.bytes_received == state.bytes_received_at_last_tick;
-        let should_tick = tick_due
+        let should_tick = !state.closed_signaled
+            && tick_due
             && (state.write_buf.is_empty() || (peer_is_hidden && nothing_read_since_last_tick));
         if should_tick {
             let tick_bytes = state
@@ -1018,7 +1036,7 @@ pub fn poll<T: BlockingTransport>(
         let clock_now = state.tick.clock_now();
         state.bytes_received += n as u64;
         state.last_read_at = clock_now;
-        state.not_responding_at = clock_now + state.tick.net_ticktime;
+        state.not_responding_at = dead_peer_deadline(clock_now, state.tick.net_ticktime);
 
         let events = state
             .connection
@@ -1806,7 +1824,8 @@ mod tests {
 
     /// Create a `WakeupPipe` to pass as `wakeup_rx` in test poll/send_blocking
     /// calls. The rx end is what the driver watches; the tx end is dropped here
-    /// because tests that exercise wakeup semantics live in tests/waker.rs.
+    /// because the wakeup semantics tests live in
+    /// tests/suite/blocking_waker.rs and tests/suite/tls_blocking_waker.rs.
     fn test_wakeup_pipe() -> crate::blocking::waker::WakeupPipe {
         crate::blocking::waker::WakeupPipe::new().expect("wakeup pipe allocation")
     }
@@ -1878,6 +1897,9 @@ mod tests {
         write_would_block_all: bool,
         /// When set, accept at most this many bytes before one `WouldBlock`.
         max_write_len: Option<usize>,
+        /// Once this many bytes have been accepted in total, every further
+        /// write fails hard with `BrokenPipe`.
+        fail_after_bytes: Option<usize>,
         write_ready: bool,
         /// Pre-signaled pipe so the readiness wait immediately sees the socket as ready.
         fake_fd: FakeSocketFd,
@@ -1892,6 +1914,7 @@ mod tests {
                 write_fail: false,
                 write_would_block_all: false,
                 max_write_len: None,
+                fail_after_bytes: None,
                 write_ready: true,
                 fake_fd: FakeSocketFd::new(),
             }
@@ -1908,6 +1931,7 @@ mod tests {
                 write_fail: false,
                 write_would_block_all: false,
                 max_write_len: None,
+                fail_after_bytes: None,
                 write_ready: true,
                 fake_fd: FakeSocketFd::new(),
             }
@@ -1955,6 +1979,12 @@ mod tests {
     impl io::Write for ScriptedTransport {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if self.write_fail {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            if self
+                .fail_after_bytes
+                .is_some_and(|limit| self.written.borrow().len() >= limit)
+            {
                 return Err(io::Error::from(io::ErrorKind::BrokenPipe));
             }
             if self.write_would_block_all {
@@ -2044,6 +2074,100 @@ mod tests {
         assert_eq!(&*transport.written.borrow(), &payload);
     }
 
+    /// A hard write error after partial progress reports the failure and
+    /// leaves exactly the bytes the transport never accepted queued.
+    #[test]
+    fn hard_write_error_after_progress_keeps_the_unwritten_suffix() {
+        let payload = (0_u8..17).collect::<Vec<_>>();
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&payload);
+        let mut transport = ScriptedTransport::partial_writes(3);
+        transport.fail_after_bytes = Some(6);
+
+        try_flush_write_buf(&mut buf, &mut transport).expect("first short write");
+        // The second flush accepts three more bytes, then the next write in
+        // the same flush fails hard.
+        let err = try_flush_write_buf(&mut buf, &mut transport)
+            .expect_err("the second flush hits the hard error");
+
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(&buf[..], &payload[6..]);
+        assert_eq!(&*transport.written.borrow(), &payload[..6]);
+    }
+
+    /// Once closure is published, `poll` writes nothing more: neither the
+    /// queued bytes nor a due tick reach the transport.
+    #[test]
+    fn poll_after_closure_does_not_write_to_the_transport() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        let mut state = make_state(DFlags::default(), clock, t0);
+        let mut transport = ScriptedTransport::idle();
+        let wakeup = test_wakeup_pipe();
+        state.write_buf.extend_from_slice(&[1, 2, 3]);
+        state.mark_closed(crate::NodeDownReason::ConnectionClosed);
+        // Past the tick interval, so a tick would be due on a live connection.
+        FakeClock::advance(&shared, Duration::from_millis(60));
+
+        use std::os::unix::io::AsFd;
+        let first = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(10),
+        )
+        .expect("the first poll delivers the Closed event");
+        assert!(
+            first.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
+            "got {first:?}"
+        );
+        let _ = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(10),
+        );
+
+        assert_eq!(
+            &*transport.written.borrow(),
+            &Vec::<u8>::new(),
+            "a closed connection must not write queued bytes or ticks"
+        );
+        assert_eq!(&state.write_buf[..], &[1, 2, 3]);
+    }
+
+    /// An unrepresentable `net_ticktime` saturates the dead-peer deadline
+    /// instead of panicking in `Instant` arithmetic.
+    #[test]
+    fn unrepresentable_net_ticktime_does_not_panic_the_constructor() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let mut state = make_state(DFlags::default(), clock, t0);
+        state
+            .set_net_ticktime(Duration::MAX)
+            .expect("the tick ratio is valid");
+        assert!(state.not_responding_at >= t0);
+
+        let tick = TickConfig {
+            net_ticktime: Duration::MAX,
+            tick_intensity: 4,
+            ..Default::default()
+        };
+        let fresh = BlockingDistState::new(
+            Connection::establish(DFlags::default(), 1, 7),
+            PeerInfo {
+                name: NodeName::parse("peer@127.0.0.1").expect("valid"),
+                creation: 7,
+            },
+            DFlags::default(),
+            tick,
+            t0,
+            NodeName::parse("local@127.0.0.1").expect("valid"),
+            1,
+        );
+        assert!(fresh.not_responding_at > t0);
+    }
+
     // -----------------------------------------------------------------------
     // Outbound watermark vs. the outbound atom cache
     //
@@ -2062,7 +2186,9 @@ mod tests {
     ///
     /// `to_name` is the lever the atom-cache assertions pull: a name the
     /// connection has not sent before is a cache *miss*, so encoding it
-    /// allocates a slot and bumps `outbound_entries` / `outbound_misses`.
+    /// bumps `outbound_misses`, and also `outbound_entries` when the name's
+    /// slot is empty (a colliding occupied slot counts a miss but installs
+    /// nothing).
     fn watermark_reg_send(to_name: &str, payload_len: usize) -> DistMessage {
         DistMessage::RegSend {
             from: Pid::new(local(), 0, 0, 1),
@@ -2253,11 +2379,19 @@ mod tests {
         // Run one poll iteration with a short timeout. The scripted read
         // returns the 3 partial bytes, then times out (no more data).
         use std::os::unix::io::AsFd;
-        let _ = poll(
+        let events = poll(
             &mut state,
             &mut transport,
             wakeup.rx.as_fd(),
             Duration::from_millis(20),
+        )
+        .expect("a partial read is not a failure");
+        assert!(events.is_empty(), "no complete frame decoded: {events:?}");
+
+        // The dead-peer deadline restarts from the (fake) read time.
+        assert_eq!(
+            state.not_responding_at,
+            t0 + Duration::from_millis(10) + Duration::from_millis(200)
         );
 
         // After receiving ANY bytes, `last_read_at` must have advanced past
@@ -2283,9 +2417,10 @@ mod tests {
     // is old), send a tick even when write_buf is non-empty.
     // -----------------------------------------------------------------------
 
-    /// A hidden peer under sustained writes still receives ticks.
+    /// A hidden peer under sustained writes still queues ticks.
     ///
-    /// The tick-send attempt may itself timeout (the transport is
+    /// Only queue admission is asserted here (the transport never accepts a
+    /// byte, so nothing is delivered). The tick-send attempt may itself time out (the transport is
     /// write-stalled), in which case the tick bytes are queued into write_buf
     /// rather than sent immediately -- but crucially, the tick path IS entered
     /// for a hidden peer even when write_buf was already non-empty.  The test

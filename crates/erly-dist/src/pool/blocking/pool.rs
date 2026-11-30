@@ -844,7 +844,7 @@ fn make_reconnect_state(
     error: PeerFailure,
     now: Instant,
 ) -> WorkerState {
-    let jitter = sample_jitter_rand(config.jitter_seed);
+    let jitter = sample_jitter_rand(config.jitter_seed, attempt);
     match compute_next_state(&config.reconnect, attempt, error.clone(), now, jitter) {
         NextReconnect::Reconnecting {
             attempt: a,
@@ -1661,7 +1661,8 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// is detached and reported in [`ShutdownResult::abandoned`] instead of
     /// joined. A caught worker-loop panic publishes a `PeerDown { Panicked }`
     /// notice and the thread then exits normally, so it joins whenever it
-    /// exits inside the deadline.
+    /// exits inside the deadline. A thread that finishes by unwinding (a
+    /// panic that escaped the catch) is listed in [`ShutdownResult::panicked`].
     ///
     /// Also runs in `Drop`.
     pub fn shutdown(mut self) -> ShutdownResult {
@@ -1716,16 +1717,21 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         // `JoinHandle::join` after `is_finished()` reports completion.
         let deadline = Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
         let mut joined = Vec::new();
+        let mut panicked = Vec::new();
         let mut abandoned = Vec::new();
         for (node, worker) in workers {
-            if join_worker_until(worker, deadline) {
-                joined.push(node);
-            } else {
-                abandoned.push(node);
+            match join_worker_until(worker, deadline) {
+                WorkerJoin::Joined => joined.push(node),
+                WorkerJoin::Panicked => panicked.push(node),
+                WorkerJoin::TimedOut => abandoned.push(node),
             }
         }
 
-        ShutdownResult { joined, abandoned }
+        ShutdownResult {
+            joined,
+            panicked,
+            abandoned,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1991,7 +1997,9 @@ fn compute_next_state(
             {
                 return NextReconnect::Failed;
             }
-            let n = current_attempt.saturating_sub(1) as i32;
+            // Saturate rather than wrap: an exponent past `i32::MAX` must keep
+            // growing (then hit `max`), not flip sign and shrink the delay.
+            let n = i32::try_from(current_attempt.saturating_sub(1)).unwrap_or(i32::MAX);
             let base_nanos = initial.as_nanos() as f64 * (*multiplier as f64).powi(n);
             let max_nanos = max.as_nanos() as f64;
             let capped = base_nanos.min(max_nanos);
@@ -2010,25 +2018,46 @@ fn compute_next_state(
     }
 }
 
-fn sample_jitter_rand(seed: Option<u64>) -> f32 {
+/// Uniform sample in `[0, 1)` for the reconnect delay.
+///
+/// Without a seed each call draws from the OS-seeded thread RNG. With a seed
+/// the sample is a pure function of `(seed, attempt)`: a reproducible
+/// sequence over a peer's attempts that does not depend on how worker
+/// threads interleave. (A single shared generator would reorder under
+/// thread scheduling and defeat the seed's purpose.)
+fn sample_jitter_rand(seed: Option<u64>, attempt: u32) -> f32 {
     match seed {
         Some(s) => {
-            let mut rng = rand::rngs::SmallRng::seed_from_u64(s);
+            let mut rng = rand::rngs::SmallRng::seed_from_u64(s.wrapping_add(u64::from(attempt)));
             rng.random()
         }
         None => rand::rng().random(),
     }
 }
 
-fn join_worker_until(worker: JoinHandle<()>, deadline: Instant) -> bool {
+/// How a bounded worker join ended.
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerJoin {
+    /// The worker finished and joined without panicking.
+    Joined,
+    /// The worker finished but its thread had panicked.
+    Panicked,
+    /// The deadline passed first; the worker is detached.
+    TimedOut,
+}
+
+fn join_worker_until(worker: JoinHandle<()>, deadline: Instant) -> WorkerJoin {
     while !worker.is_finished() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return false;
+            return WorkerJoin::TimedOut;
         }
         thread::sleep(remaining.min(Duration::from_millis(1)));
     }
-    worker.join().is_ok()
+    match worker.join() {
+        Ok(()) => WorkerJoin::Joined,
+        Err(_) => WorkerJoin::Panicked,
+    }
 }
 
 fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
@@ -2704,6 +2733,7 @@ mod tests {
 
     #[test]
     fn exponential_reconnect_attempt_saturates_at_u32_max() {
+        let now = Instant::now();
         let state = compute_next_state(
             &ReconnectPolicy::ExponentialBackoff {
                 initial: Duration::from_millis(1),
@@ -2714,37 +2744,70 @@ mod tests {
             },
             u32::MAX,
             PeerFailure::Connect(ConnectError::message("still down")),
-            Instant::now(),
+            now,
             0.0,
         );
 
         match state {
-            NextReconnect::Reconnecting { attempt, .. } => assert_eq!(attempt, u32::MAX),
+            NextReconnect::Reconnecting {
+                attempt,
+                next_try_at,
+                ..
+            } => {
+                assert_eq!(attempt, u32::MAX);
+                // An exponent past `i32::MAX` must stay at the cap, not wrap
+                // negative and collapse the delay to the initial value.
+                assert_eq!(next_try_at - now, Duration::from_secs(1));
+            }
             NextReconnect::Failed => panic!("unlimited retries should keep reconnecting"),
         }
     }
 
     #[test]
-    fn join_worker_until_does_not_block_past_deadline() {
-        let worker = thread::spawn(|| thread::sleep(Duration::from_millis(500)));
-        let started = Instant::now();
-
-        assert!(!join_worker_until(
-            worker,
-            Instant::now() + Duration::from_millis(20)
-        ));
-        assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "timed join must detach a stuck worker promptly"
+    fn seeded_jitter_is_reproducible_and_varies_by_attempt() {
+        assert_eq!(
+            sample_jitter_rand(Some(7), 3),
+            sample_jitter_rand(Some(7), 3)
         );
+        let samples: Vec<f32> = (1..=8).map(|a| sample_jitter_rand(Some(7), a)).collect();
+        assert!(
+            samples.windows(2).any(|w| w[0] != w[1]),
+            "a seeded sequence must advance across attempts: {samples:?}"
+        );
+        assert!(samples.iter().all(|s| (0.0..1.0).contains(s)));
+    }
+
+    #[test]
+    fn join_worker_until_times_out_on_held_worker() {
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let worker = thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+
+        // The worker blocks on the channel until released, so the deadline
+        // is the only thing that can end the join.
+        assert_eq!(
+            join_worker_until(worker, Instant::now() + Duration::from_millis(20)),
+            WorkerJoin::TimedOut
+        );
+        drop(release_tx);
     }
 
     #[test]
     fn join_worker_until_joins_completed_worker() {
         let worker = thread::spawn(|| {});
-        assert!(join_worker_until(
-            worker,
-            Instant::now() + Duration::from_secs(1)
-        ));
+        assert_eq!(
+            join_worker_until(worker, Instant::now() + Duration::from_secs(10)),
+            WorkerJoin::Joined
+        );
+    }
+
+    #[test]
+    fn join_worker_until_reports_panicked_worker() {
+        let worker = thread::spawn(|| std::panic::resume_unwind(Box::new("worker panic")));
+        assert_eq!(
+            join_worker_until(worker, Instant::now() + Duration::from_secs(10)),
+            WorkerJoin::Panicked
+        );
     }
 }

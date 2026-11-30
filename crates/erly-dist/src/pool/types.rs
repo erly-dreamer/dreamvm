@@ -518,8 +518,9 @@ pub enum SkipReason {
 /// Reports which per-peer workers completed cleanly and which did not.
 ///
 /// For the blocking pool: `joined` holds peers whose threads
-/// joined before the 10-second deadline; `abandoned` holds peers whose
-/// threads did not join in time. Callers on resource-constrained
+/// joined before the 10-second deadline; `panicked` holds peers whose
+/// threads finished by panicking; `abandoned` holds peers whose
+/// threads did not finish in time. Callers on resource-constrained
 /// hardware care about the abandoned set.
 ///
 /// For the tokio pool: all peer actors share one 10-second
@@ -530,6 +531,9 @@ pub enum SkipReason {
 pub struct ShutdownResult {
     /// Peers whose workers completed cleanly.
     pub joined: Vec<NodeName>,
+    /// Peers whose worker thread finished but had panicked (blocking pool
+    /// only; the tokio pool reports such peers in `abandoned`).
+    pub panicked: Vec<NodeName>,
     /// Peers whose workers did not complete cleanly before the deadline.
     pub abandoned: Vec<NodeName>,
 }
@@ -563,6 +567,7 @@ mod tests {
     fn shutdown_result_supports_clone_and_structural_equality() {
         let result = ShutdownResult {
             joined: vec![node("joined@localhost")],
+            panicked: vec![node("panicked@localhost")],
             abandoned: vec![node("abandoned@localhost")],
         };
 
