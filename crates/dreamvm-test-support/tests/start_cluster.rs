@@ -58,27 +58,47 @@ fn erlang_nodes(fixture: &OtpFixture) -> Vec<String> {
     }
 }
 
-/// Parse an `erlang:nodes()` reply (a list of atoms, each the full
-/// node name as a string like `cluster_n0@127.0.0.1`) into a
-/// `Vec<String>`.
+/// Parse an `erlang:nodes()` reply: a proper list of node-name atoms.
+/// Panics on any other shape so a malformed reply never reads as a
+/// shorter or empty membership.
 fn parse_nodes_list(reply: &Term) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut cur = reply;
-    loop {
-        match cur {
-            Term::List { elements, tail } => {
-                for el in elements {
-                    if let Term::Atom(a) = el {
-                        result.push(a.as_str().to_string());
-                    }
-                }
-                cur = tail;
-            }
-            Term::Nil => break,
-            _ => break,
+    match reply {
+        Term::Nil => Vec::new(),
+        Term::List { elements, tail } => {
+            assert!(
+                matches!(**tail, Term::Nil),
+                "erlang:nodes() must be a proper list; got tail {tail:?}"
+            );
+            elements
+                .iter()
+                .map(|el| match el {
+                    Term::Atom(a) => a.as_str().to_string(),
+                    other => panic!("erlang:nodes() element must be an atom; got {other:?}"),
+                })
+                .collect()
         }
+        other => panic!("erlang:nodes() must reply with a list; got {other:?}"),
     }
-    result
+}
+
+/// Assert `nodes[index]` sees exactly the other members of `nodes`,
+/// each once.
+fn assert_sees_exactly_the_others(nodes: &[OtpFixture], index: usize) {
+    let mut seen = erlang_nodes(&nodes[index]);
+    seen.sort();
+    let mut expected: Vec<String> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != index)
+        .map(|(_, n)| n.node_name().to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(
+        seen,
+        expected,
+        "nodes[{index}] ({}) must see exactly the other nodes in erlang:nodes()",
+        nodes[index].node_name(),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -96,27 +116,8 @@ fn two_node_cluster_each_sees_the_other() {
     let nodes = cluster.nodes();
     assert_eq!(nodes.len(), 2);
 
-    // nodes[0] must see nodes[1].
-    let n0_sees = erlang_nodes(&nodes[0]);
-    let n1_name = nodes[1].node_name().to_string();
-    assert!(
-        n0_sees.contains(&n1_name),
-        "nodes[0] ({}) should see nodes[1] ({}) in erlang:nodes(); got: {:?}",
-        nodes[0].node_name(),
-        n1_name,
-        n0_sees,
-    );
-
-    // nodes[1] must see nodes[0].
-    let n1_sees = erlang_nodes(&nodes[1]);
-    let n0_name = nodes[0].node_name().to_string();
-    assert!(
-        n1_sees.contains(&n0_name),
-        "nodes[1] ({}) should see nodes[0] ({}) in erlang:nodes(); got: {:?}",
-        nodes[1].node_name(),
-        n0_name,
-        n1_sees,
-    );
+    assert_sees_exactly_the_others(nodes, 0);
+    assert_sees_exactly_the_others(nodes, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -134,22 +135,9 @@ fn three_node_cluster_full_mesh() {
     let nodes = cluster.nodes();
     assert_eq!(nodes.len(), 3);
 
-    // Each node must see the other two.
+    // Each node must see exactly the other two.
     for i in 0..3 {
-        let seen = erlang_nodes(&nodes[i]);
-        for j in 0..3 {
-            if i == j {
-                continue;
-            }
-            let expected = nodes[j].node_name().to_string();
-            assert!(
-                seen.contains(&expected),
-                "nodes[{i}] ({}) should see nodes[{j}] ({}) in erlang:nodes(); got: {:?}",
-                nodes[i].node_name(),
-                expected,
-                seen,
-            );
-        }
+        assert_sees_exactly_the_others(nodes, i);
     }
 }
 
@@ -181,22 +169,9 @@ fn from_specs_heterogeneous_three_node_cluster() {
     assert_eq!(nodes[1].node_name(), "hetero_beta@127.0.0.1");
     assert_eq!(nodes[2].node_name(), "hetero_gamma@127.0.0.1");
 
-    // Full mesh: each node sees the other two via erlang:nodes().
+    // Full mesh: each node sees exactly the other two via erlang:nodes().
     for i in 0..3 {
-        let seen = erlang_nodes(&nodes[i]);
-        for j in 0..3 {
-            if i == j {
-                continue;
-            }
-            let expected = nodes[j].node_name().to_string();
-            assert!(
-                seen.contains(&expected),
-                "nodes[{i}] ({}) should see nodes[{j}] ({}); got: {:?}",
-                nodes[i].node_name(),
-                expected,
-                seen,
-            );
-        }
+        assert_sees_exactly_the_others(nodes, i);
     }
 }
 
@@ -217,11 +192,7 @@ fn from_specs_one_node_cluster() {
     assert_eq!(nodes[0].node_name(), "solo@127.0.0.1");
 
     // A single-node cluster has no peers; erlang:nodes() returns [].
-    let seen = erlang_nodes(&nodes[0]);
-    assert!(
-        seen.is_empty(),
-        "single-node cluster: erlang:nodes() must be empty; got: {seen:?}"
-    );
+    assert_sees_exactly_the_others(nodes, 0);
 }
 
 /// Boundary: a cluster size above the pre-v2 cap (5) -- exercises the
@@ -244,17 +215,10 @@ fn from_specs_seven_node_cluster_above_v1_cap() {
     let nodes = cluster.nodes();
     assert_eq!(nodes.len(), 7);
 
-    // Sanity: node[0] sees the other six in erlang:nodes(). The cluster's
-    // own mesh-verification phase already polled this on every node; this
-    // assertion is an end-to-end sanity check after the fixture returns.
-    let seen = erlang_nodes(&nodes[0]);
-    for (j, node) in nodes.iter().enumerate().skip(1) {
-        let expected = node.node_name().to_string();
-        assert!(
-            seen.contains(&expected),
-            "node[0] should see node[{j}] ({expected}); got: {seen:?}"
-        );
-    }
+    // Sanity: node[0] sees exactly the other six in erlang:nodes(). The
+    // cluster's own mesh-verification phase already polled this on every
+    // node; this is an end-to-end check after the fixture returns.
+    assert_sees_exactly_the_others(nodes, 0);
 }
 
 /// `from_specs` promises each node boots from its own spec verbatim.
@@ -281,10 +245,11 @@ fn from_specs_honours_per_node_companion_library() {
     let nodes = cluster.nodes();
     assert_eq!(nodes.len(), 2);
 
+    let path = charlist_to_string(&code_which(&nodes[0], "erly_companion"));
     assert!(
-        matches!(code_which(&nodes[0], "erly_companion"), Term::List { .. }),
+        path.ends_with("/erly_companion.beam"),
         "nodes[0] asked for the companion library; code:which/1 must \
-         answer with the staged .beam path"
+         answer with the staged .beam path; got: {path}"
     );
     match &code_which(&nodes[1], "erly_companion") {
         Term::Atom(a) if a.as_str() == "non_existing" => {}
@@ -293,6 +258,28 @@ fn from_specs_honours_per_node_companion_library() {
              code:which/1 must answer `non_existing`, got: {other:?}"
         ),
     }
+}
+
+/// Decode a proper list of code points (an Erlang string) into a `String`.
+fn charlist_to_string(term: &Term) -> String {
+    let Term::List { elements, tail } = term else {
+        panic!("expected a charlist, got {term:?}");
+    };
+    assert!(
+        matches!(**tail, Term::Nil),
+        "charlist must be a proper list; got tail {tail:?}"
+    );
+    elements
+        .iter()
+        .map(|el| match el {
+            Term::SmallInteger(b) => char::from(*b),
+            Term::Integer(c) => u32::try_from(*c)
+                .ok()
+                .and_then(char::from_u32)
+                .unwrap_or_else(|| panic!("invalid code point {c}")),
+            other => panic!("charlist element must be an integer; got {other:?}"),
+        })
+        .collect()
 }
 
 /// Call `code:which(Module)` on `fixture` and return the raw reply.

@@ -2,15 +2,14 @@
 //!
 //! Boots an OTP node with `inet_tls_dist` enabled via
 //! `OtpNodeSpec::with_tls(OtpTlsConfig { ... })`, connects via
-//! `erly-erldist-tls-blocking`, and verifies one
+//! `erly-dist`'s blocking TLS client, and verifies one
 //! `rpc:call(erlang, node, [])` round trip returns the booted node's
 //! name.
 //!
-//! Self-skips when:
-//! - The committed cert fixtures are absent (regenerate via the
-//!   `gen_certs` module; see `crates/erly-erldist-tls-blocking/
-//!   tests/fixtures/tls/README.md`).
-//! - `epmd` / `erl` are absent (`OtpFixture::start` returns `None`).
+//! The committed cert fixtures must be present (regenerate via the
+//! `gen_certs` module; see `crates/erly-dist/tests/fixtures/tls/README.md`);
+//! their absence fails the test. It self-skips when `epmd` / `erl` are
+//! absent (`OtpFixture::start` returns `None`).
 //!
 //! Run directly:
 //!   cargo test -p erly-otp-harness --test with_tls
@@ -46,7 +45,7 @@ fn fixtures_dir() -> std::path::PathBuf {
         .parent()
         .expect("workspace root")
         .join("crates")
-        .join("erly-erldist-tls-blocking")
+        .join("erly-dist")
         .join("tests")
         .join("fixtures")
         .join("tls")
@@ -56,16 +55,12 @@ fn fixtures_dir() -> std::path::PathBuf {
 fn with_tls_boots_node_and_rpc_returns_node_name() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let fixtures = fixtures_dir();
-    if !fixtures.join("ca.pem").exists() {
-        eprintln!(
-            "hint: TLS fixture certs not found under {}; \
-             regenerate via the gen_certs module (see \
-             crates/erly-erldist-tls-blocking/tests/fixtures/tls/README.md); \
-             skipping",
-            fixtures.display()
-        );
-        return;
-    }
+    assert!(
+        fixtures.join("ca.pem").exists(),
+        "committed TLS fixture certs are missing under {}; regenerate via the \
+         gen_certs module (see crates/erly-dist/tests/fixtures/tls/README.md)",
+        fixtures.display()
+    );
 
     let tls_cfg = OtpTlsConfig {
         cacert_path: fixtures.join("ca.pem"),

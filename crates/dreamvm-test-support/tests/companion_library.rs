@@ -94,8 +94,23 @@ fn companion_loaded_on_code_path_at_boot() {
                  with_companion_library did not work"
             );
         }
-        Term::List { .. } => {
-            // Charlist path -- the module is on the code path. Pass.
+        Term::List { elements, tail } => {
+            // Charlist path -- the module is on the code path.
+            assert!(
+                matches!(**tail, Term::Nil),
+                "code:which(erly_companion) must be a proper charlist; got tail {tail:?}"
+            );
+            let path: String = elements
+                .iter()
+                .map(|el| match el {
+                    Term::SmallInteger(b) => char::from(*b),
+                    other => panic!("charlist element must be a byte; got {other:?}"),
+                })
+                .collect();
+            assert!(
+                path.ends_with("/erly_companion.beam"),
+                "code:which(erly_companion) must name the staged .beam; got: {path}"
+            );
         }
         other => panic!("code:which(erly_companion) returned unexpected reply: {other:?}"),
     }
