@@ -2213,8 +2213,13 @@ fn sim_case(sim: &mut SimVm) {
 
     #[test]
     fn crlf_sources_find_the_same_bodies() {
-        let source = "#[test]\r\nfn café() {\r\n    wait(Duration::from_secs(7));\r\n}\r\n";
-        let found = budgets_of(source);
+        // Twelve earlier lines: an offset that counts one byte per line ending
+        // lands inside them and would read an earlier, empty block.
+        let source = format!(
+            "{}#[test]\r\nfn café() {{\r\n    wait(Duration::from_secs(7));\r\n}}\r\n",
+            "fn pad() {}\r\n".repeat(12)
+        );
+        let found = budgets_of(&source);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(7));
     }
@@ -2252,7 +2257,7 @@ fn sim_case(sim: &mut SimVm) {
 
     #[test]
     fn a_commented_const_supplies_no_bound() {
-        let source = "// const LIMIT: Duration = Duration::from_secs(500);\n#[test]\nfn uses() {\n    let _ = LIMIT;\n}\n";
+        let source = "// const LIMIT: Duration = Duration::from_secs(500);\n#[test]\nfn uses() {\n    wait(LIMIT);\n}\n";
         assert!(budgets_of(source).is_empty());
     }
 
@@ -2266,7 +2271,7 @@ fn sim_case(sim: &mut SimVm) {
 
     #[test]
     fn a_trailing_comma_keeps_the_bounded_wall() {
-        let source = "#[test]\nfn bounded() {\n    let _ = run_bounded(\n        cmd,\n        Duration::from_secs(30),\n    );\n}\n";
+        let source = "fn helper(cmd: Cmd) {\n    run_bounded(\n        cmd,\n        Duration::from_secs(30),\n    );\n}\n\n#[test]\nfn caller() {\n    helper(cmd);\n}\n";
         let found = budgets_of(source);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(30));
