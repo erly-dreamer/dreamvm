@@ -996,27 +996,38 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
         load_info_raw: RawWord,
         predecessor_has_nif: bool,
     ) -> Option<Result<(), RawWord>> {
-        let dev_entry = if HAS_DEV_RUSTLER_INITS.load(Ordering::Acquire) {
-            DEV_RUSTLER_REGISTRY
+        let dev_reload = (self.state.callbacks.dev_reload_enabled)();
+        // Outside dev-reload mode the VM calls the statically linked NIFs, so
+        // it loads their rows too. A dev row and its resources are read from
+        // one registry snapshot and one `cdylib` generation.
+        let dev = if dev_reload && HAS_DEV_RUSTLER_INITS.load(Ordering::Acquire) {
+            let reg = DEV_RUSTLER_REGISTRY
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .modules
-                .get(module_name)
-                .copied()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.modules.get(module_name).map(|&entry| {
+                let resources: Vec<DevRustlerResourceEntry> = reg
+                    .resources
+                    .iter()
+                    .filter(|r| {
+                        r.module == module_name
+                            && r.native_impl == entry.native_impl
+                            && r.dylib_gen == entry.dylib_gen
+                    })
+                    .cloned()
+                    .collect();
+                (entry, resources)
+            })
         } else {
             None
         };
-        let (native_impl, load_cb, dylib_gen) = if let Some(dev) = dev_entry {
-            let _ = dev.module;
-            (dev.native_impl, dev.load, dev.dylib_gen)
+        let (native_impl, load_cb, dylib_gen) = if let Some((entry, _)) = &dev {
+            (entry.native_impl, entry.load, entry.dylib_gen)
         } else {
             let init_row = ::inventory::iter::<CoreRustlerModuleInit>
                 .into_iter()
                 .find(|entry| entry.module == module_name)?;
             (init_row.native_impl, init_row.load, 0)
         };
-
-        let dev_reload = (self.state.callbacks.dev_reload_enabled)();
 
         // Rustler's `init!` declares no `upgrade` callback (`erl_nif.c` `erts_load_nif`).
         // In standard/release mode we preserve exact OTP refusal; in `dreamvm dev` mode
@@ -1044,15 +1055,7 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
         let mut seen_names = HashSet::new();
         let mut loader =
             CoreModuleNifLoader::new(module_name).with_dev_reload(dev_reload, dylib_gen);
-        if dev_entry.is_some() {
-            let dev_resources: Vec<DevRustlerResourceEntry> = DEV_RUSTLER_REGISTRY
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .resources
-                .iter()
-                .filter(|r| r.module == module_name && r.native_impl == native_impl)
-                .cloned()
-                .collect();
+        if let Some((_, dev_resources)) = dev {
             for res_decl in dev_resources {
                 if !seen_names.insert(res_decl.name) {
                     return Some(Err(load_vetoed(owner)));
@@ -1070,22 +1073,29 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
             }
         }
 
-        let load_info_slab = owner
+        // The callback must see the caller's term. If it cannot be moved into
+        // the load `Env`, the load is refused rather than run on a substitute.
+        let Some(load_info_slab) = owner
             .with_bif_ctx(|ctx| DetachedTermSlab::from_heap(&ctx.heap, load_info_raw))
-            .and_then(|(res, _)| res.ok());
+            .and_then(|(res, _)| res.ok())
+        else {
+            return Some(Err(load_vetoed(owner)));
+        };
 
+        let import_failed = Cell::new(false);
         let mut host = VmProcessHost::new(&self.state, caller_pid, 4_000);
         let outcome = loader.run_on_load(
             &self.state.domain,
             &mut host,
-            |env| match load_info_slab {
-                Some(ref slab) => match env.0.bridge.import_slab(slab) {
-                    Ok(raw) => Term { env, raw },
-                    Err(_) => Term::list_new_empty(env),
-                },
-                None => Term::list_new_empty(env),
+            |env| match env.0.bridge.import_slab(&load_info_slab) {
+                Ok(raw) => Term { env, raw },
+                Err(_) => {
+                    import_failed.set(true);
+                    Term::list_new_empty(env)
+                }
             },
             |env, info| match load_cb {
+                _ if import_failed.get() => false,
                 Some(cb) => cb(env, info),
                 None => true,
             },
@@ -1519,6 +1529,84 @@ mod tests {
 
         drop(vm_state);
         drop(lease);
+    }
+
+    fn attach_for_load(dev_reload: bool) -> Box<dyn CoreVmRustlerLease> {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = SharedColdResourceTable::new();
+        let mut callbacks = test_callbacks(atoms, resources.clone());
+        callbacks.dev_reload_enabled = Arc::new(move || dev_reload);
+        attach_core_rustler_vm_impl(resources.table_id(), callbacks)
+    }
+
+    #[test]
+    fn vm_outside_dev_reload_mode_ignores_dev_module_rows() {
+        fn refuse(_: Env<'_>, _: Term<'_>) -> bool {
+            false
+        }
+        const MODULE: &str = "Elixir.DevRowModeOffProbe";
+        register_dev_rustler_module_init(MODULE, "dev_row_mode_off", Some(refuse), 7);
+
+        let lease = attach_for_load(false);
+        let mut owner = RegionOwner::with_capacity(256, 16);
+        // Only a dev row names this module; a VM that does not call dev NIFs
+        // has no Rustler module to load for it.
+        let outcome = lease.on_module_load(
+            MODULE,
+            RawWord::pid(1, 0),
+            &mut owner,
+            RawWord::nil(),
+            false,
+        );
+        assert!(outcome.is_none());
+    }
+
+    #[test]
+    fn dev_load_registers_only_the_selected_generation_resources() {
+        static STALE_REGISTERED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        fn stale_register(_: &mut CoreModuleNifLoader) {
+            STALE_REGISTERED.store(true, Ordering::SeqCst);
+        }
+        const MODULE: &str = "Elixir.DevGenerationProbe";
+        const IMPL: &str = "dev_generation_probe";
+        register_dev_rustler_module_init(MODULE, IMPL, None, 2);
+        register_dev_rustler_resource_init(MODULE, IMPL, "StaleResource", stale_register, 1);
+
+        let lease = attach_for_load(true);
+        let mut owner = RegionOwner::with_capacity(256, 16);
+        let outcome = lease.on_module_load(
+            MODULE,
+            RawWord::pid(1, 0),
+            &mut owner,
+            RawWord::nil(),
+            false,
+        );
+        assert!(matches!(outcome, Some(Ok(()))));
+        assert!(!STALE_REGISTERED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn load_info_that_cannot_be_transferred_vetoes_instead_of_substituting() {
+        static CALLBACK_RAN: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        fn accept(_: Env<'_>, _: Term<'_>) -> bool {
+            CALLBACK_RAN.store(true, Ordering::SeqCst);
+            true
+        }
+        const MODULE: &str = "Elixir.LoadInfoTransferProbe";
+        register_dev_rustler_module_init(MODULE, "load_info_transfer", Some(accept), 1);
+
+        let lease = attach_for_load(true);
+        let mut owner = RegionOwner::with_capacity(256, 16);
+        let (tuple, _) = owner
+            .with_heap_mut(|hm| hm.alloc_tuple2(RawWord::small(1), RawWord::small(2)))
+            .expect("allocate tuple");
+        // A tuple pointer past the end of the heap cannot be detached.
+        let dangling = RawWord::direct(tuple.tag(), tuple.ptr_space(), 1 << 40);
+        let outcome = lease.on_module_load(MODULE, RawWord::pid(1, 0), &mut owner, dangling, false);
+        assert!(matches!(outcome, Some(Err(_))));
+        assert!(!CALLBACK_RAN.load(Ordering::SeqCst));
     }
 
     #[test]
