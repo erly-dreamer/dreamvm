@@ -367,13 +367,14 @@ pub enum AuditEvent {
     },
 }
 
-/// Envelope stamping an [`AuditEvent`] with its [`IsolateId`] and monotonic sequence number.
+/// Envelope stamping an [`AuditEvent`] with the [`IsolateId`] that raised it.
+///
+/// A sink receives records in the order they are raised; [`CborVecAuditSink`]
+/// keeps that order in its stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecord {
     /// Owning isolate ID.
     pub isolate_id: u64,
-    /// Per-sink monotonic sequence number (`1..`).
-    pub seq: u64,
     /// Structured event payload.
     pub event: AuditEvent,
 }
@@ -389,7 +390,6 @@ pub trait AuditSink: Send + Sync {
 /// Append-only CBOR (RFC 8949) byte-stream [`AuditSink`] backed by `ciborium`.
 #[derive(Default)]
 pub struct CborVecAuditSink {
-    next_seq: AtomicU64,
     cbor_stream: Mutex<Vec<u8>>,
 }
 
@@ -410,10 +410,7 @@ impl CborVecAuditSink {
     /// Creates an empty append-only CBOR audit sink.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            next_seq: AtomicU64::new(1),
-            cbor_stream: Mutex::new(Vec::new()),
-        })
+        Arc::new(Self::default())
     }
 
     /// Returns a snapshot of the raw concatenated RFC 8949 CBOR byte stream.
@@ -425,7 +422,8 @@ impl CborVecAuditSink {
             .clone()
     }
 
-    /// Decodes all appended [`AuditRecord`] frames from the CBOR byte stream.
+    /// Decodes all appended [`AuditRecord`] frames from the CBOR byte stream, in
+    /// the order they were recorded.
     ///
     /// # Errors
     /// Returns a diagnostic string if any CBOR frame is malformed.
@@ -443,10 +441,7 @@ impl CborVecAuditSink {
 }
 
 impl AuditSink for CborVecAuditSink {
-    fn record(&self, mut record: AuditRecord) {
-        if record.seq == 0 {
-            record.seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        }
+    fn record(&self, record: AuditRecord) {
         let mut guard = self
             .cbor_stream
             .lock()
@@ -476,7 +471,8 @@ pub enum VfsProvider {
     },
     /// Confine host filesystem access strictly inside `root` (`..` and symlink escape rejected with `eacces`).
     PreopenDir {
-        /// Host root directory (canonicalized when installed).
+        /// Host root directory, canonicalized when the isolate is built; a root
+        /// that cannot be resolved fails the build.
         root: PathBuf,
         /// Disallow all mutations when `true`.
         read_only: bool,
@@ -516,18 +512,7 @@ impl VirtualDuplexPipe {
     /// Writes bytes from the Rust host to the isolate's readable side (`false` if full or closed).
     #[must_use]
     pub fn host_write(&self, data: &[u8]) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let mut q = self
-            .host_to_guest
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if q.len().saturating_add(data.len()) > self.max_buffer_bytes {
-            return false;
-        }
-        q.extend(data);
-        true
+        self.enqueue(&self.host_to_guest, data)
     }
 
     /// Drains up to `max_bytes` written by the isolate to the Rust host.
@@ -544,18 +529,7 @@ impl VirtualDuplexPipe {
     /// Writes bytes from inside the isolate to the host (`false` if full or closed).
     #[must_use]
     pub fn guest_write(&self, data: &[u8]) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let mut q = self
-            .guest_to_host
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if q.len().saturating_add(data.len()) > self.max_buffer_bytes {
-            return false;
-        }
-        q.extend(data);
-        true
+        self.enqueue(&self.guest_to_host, data)
     }
 
     /// Drains up to `max_bytes` sent by the host to the isolate.
@@ -569,9 +543,34 @@ impl VirtualDuplexPipe {
         q.drain(..n).collect()
     }
 
-    /// Closes both directions of the pipe.
+    /// Closes both directions of the pipe. Bytes already queued stay
+    /// readable; every write that starts after `close` returns is refused.
     pub fn close(&self) {
+        // Holding both queues orders the close after any write in progress.
+        let _host_to_guest = self
+            .host_to_guest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guest_to_host = self
+            .guest_to_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Release);
+    }
+
+    /// Appends `data` to `queue` unless the pipe is closed or `data` does not
+    /// fit, checking closure under the queue lock that [`Self::close`] takes.
+    fn enqueue(&self, queue: &Mutex<VecDeque<u8>>, data: &[u8]) -> bool {
+        let mut q = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire)
+            || q.len().saturating_add(data.len()) > self.max_buffer_bytes
+        {
+            return false;
+        }
+        q.extend(data);
+        true
     }
 }
 
@@ -645,6 +644,8 @@ impl PortDriver for VirtualRustPortDriver {
     }
 
     fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
+        // A pipe has no writable notification, so a full pipe ends the port
+        // as a closed one does. Without a pipe, data is discarded.
         if let Some(ref pipe) = self.pipe {
             return if pipe.guest_write(data) {
                 SyncWriteOutcome::Completed
@@ -721,6 +722,9 @@ impl VirtualPortRegistry {
     }
 
     /// Registers a stateless synchronous request/response handler invoked via `erlang:port_control(Port, Cmd, Data)`.
+    ///
+    /// The port has no output destination: `port_command/2` data is accepted
+    /// and discarded, as for an OTP driver without an output callback.
     pub fn register_control_fn(
         &self,
         spawn_name: impl Into<String>,
@@ -743,6 +747,12 @@ impl VirtualPortRegistry {
 
     /// Binds `{spawn, spawn_name}` directly onto a [`VirtualDuplexPipe`] (`port_command` writes to host;
     /// `port_control(Port, 2, <<>>)` reads from host).
+    ///
+    /// A `port_command` that does not fit in the pipe's free buffer, or that
+    /// reaches a closed pipe, ends the port with reason `closed`; drain the
+    /// guest's output with [`VirtualDuplexPipe::host_read`] to keep room.
+    /// Every port opened on `spawn_name` shares this one pipe, so closing any
+    /// of them closes the pipe for the host and for the other ports.
     pub fn register_pipe(&self, spawn_name: impl Into<String>, pipe: Arc<VirtualDuplexPipe>) {
         self.handlers
             .write()
@@ -1090,17 +1100,14 @@ pub(crate) struct ActiveIsolateState {
     pub(crate) config: IsolateConfig,
     pub(crate) quota_account: Arc<IsolateQuotaAccount>,
     pub(crate) clock_realm: Arc<ClockEntropyRealm>,
-    audit_seq: AtomicU64,
     pending_call_pid: Mutex<Option<RawWord>>,
 }
 
 impl ActiveIsolateState {
     fn emit_audit(&self, event: AuditEvent) {
         if let Some(ref sink) = self.config.audit_sink {
-            let seq = self.audit_seq.fetch_add(1, Ordering::Relaxed);
             sink.record(AuditRecord {
                 isolate_id: self.config.id.0,
-                seq,
                 event,
             });
         }
@@ -1118,7 +1125,16 @@ impl ActiveIsolateState {
         })
     }
 
-    pub(crate) fn apply_realm_policies(self: &Arc<Self>, vm: &mut VmIsolate) {
+    /// Installs the isolate's filesystem, socket, port, and code-load policies
+    /// on `vm`.
+    ///
+    /// # Errors
+    /// Returns [`IsolateBootError::InvalidConfig`] when a preopened directory
+    /// root cannot be resolved.
+    pub(crate) fn apply_realm_policies(
+        self: &Arc<Self>,
+        vm: &mut VmIsolate,
+    ) -> Result<(), IsolateBootError> {
         // Registries and code views can outlive the isolate that installed them.
         let this = Arc::downgrade(self);
 
@@ -1147,8 +1163,12 @@ impl ActiveIsolateState {
                     audit: vfs_audit,
                 },
                 VfsProvider::PreopenDir { root, read_only } => {
-                    let canonical_root =
-                        std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                    let canonical_root = std::fs::canonicalize(root).map_err(|error| {
+                        IsolateBootError::InvalidConfig(format!(
+                            "preopened directory {}: {error}",
+                            root.display()
+                        ))
+                    })?;
                     CoreVfsPolicy::PreopenDir {
                         canonical_root,
                         read_only: *read_only,
@@ -1270,6 +1290,7 @@ impl ActiveIsolateState {
                 }
             },
         )));
+        Ok(())
     }
 }
 
@@ -1307,7 +1328,6 @@ pub(crate) fn build_isolate_atoms_and_state(
         config: config.clone(),
         quota_account: Arc::clone(&quota_account),
         clock_realm,
-        audit_seq: AtomicU64::new(1),
         pending_call_pid: Mutex::new(None),
     });
 
@@ -1391,6 +1411,65 @@ mod tests {
         assert!(weak_sink.upgrade().is_none());
         assert!(!quota.try_charge_atom_bytes(usize::MAX));
     }
+
+    /// A pool holding one isolate whose call `erlang:function(args)` is
+    /// spawned but not yet run, granting `reds_per_slice` per slice.
+    fn pool_with_pending_call(
+        function: &str,
+        args: &[EtfTerm],
+        reds_per_slice: u32,
+    ) -> IsolateSchedulerPool {
+        let config = IsolateConfig::default().with_fuel(IsolateFuelBudget {
+            reds_per_slice,
+            ..IsolateFuelBudget::default()
+        });
+        let mut vm = VmIsolate::new_sandboxed_isolate(config).unwrap();
+        let first = vm.call_with_fuel("erlang", function, args, 0).unwrap();
+        assert_eq!(first, IsolateOutcome::FuelExhausted { consumed_reds: 0 });
+        let mut pool = IsolateSchedulerPool::new();
+        pool.add_isolate(vm);
+        pool
+    }
+
+    fn window_spent(pool: &IsolateSchedulerPool) -> u64 {
+        IsolateFuelBudget::default().max_reds_per_window - pool.slots[0].remaining_window_reds
+    }
+
+    #[test]
+    fn the_pool_charges_and_counts_a_completing_slice() {
+        let mut pool = pool_with_pending_call("abs", &[EtfTerm::Integer(-7)], 4_000);
+        assert_eq!(pool.step_round().unwrap(), 1);
+        assert_eq!(
+            pool.last_outcome(0),
+            Some(&IsolateOutcome::Completed(ExecOutcome::Value(
+                EtfTerm::SmallInteger(7)
+            )))
+        );
+        assert!(window_spent(&pool) > 0, "the completing slice is charged");
+    }
+
+    #[test]
+    fn the_pool_charges_and_counts_a_terminating_slice() {
+        let mut pool = pool_with_pending_call("halt", &[EtfTerm::SmallInteger(0)], 4_000);
+        assert_eq!(pool.step_round().unwrap(), 1);
+        assert_eq!(
+            pool.last_outcome(0),
+            Some(&IsolateOutcome::Terminated(IsolateExitReason::Halted(0)))
+        );
+        assert!(window_spent(&pool) > 0, "the terminating slice is charged");
+        assert_eq!(pool.step_round().unwrap(), 0, "a halted isolate sits out");
+    }
+
+    #[test]
+    fn the_pool_does_not_count_a_slice_that_ran_nothing() {
+        let mut pool = pool_with_pending_call("abs", &[EtfTerm::Integer(-7)], 0);
+        assert_eq!(pool.step_round().unwrap(), 0);
+        assert_eq!(
+            pool.last_outcome(0),
+            Some(&IsolateOutcome::FuelExhausted { consumed_reds: 0 })
+        );
+        assert_eq!(window_spent(&pool), 0);
+    }
 }
 
 // ============================================================================
@@ -1402,7 +1481,8 @@ impl VmIsolate {
     /// a `FrozenAtomBase` and enforcing `SplitAtomTable`, `IsolateMemoryQuota`, and `VirtualIoRealm`).
     ///
     /// # Errors
-    /// Returns [`crate::IsolateBootError`] if slice policy validation or boot support module loading fails.
+    /// Returns [`crate::IsolateBootError`] if slice policy validation or boot support module
+    /// loading fails, or if a [`VfsProvider::PreopenDir`] root cannot be resolved.
     pub fn new_sandboxed_isolate(config: IsolateConfig) -> Result<Self, IsolateBootError> {
         if config.slice_policy.is_cooperative() {
             return Err(IsolateBootError::SlicePolicy(
@@ -1473,7 +1553,7 @@ impl VmIsolate {
         }
         // Apply realm policies AFTER preloaded support and builder-supplied host `.beam` modules
         // are registered so all host modules are non-shadowable in `boot_atoms`.
-        st.apply_realm_policies(&mut vm);
+        st.apply_realm_policies(&mut vm)?;
         Ok(vm)
     }
 
@@ -1558,6 +1638,7 @@ impl VmIsolate {
             sim.set_target_actor(Some(pid));
         }
         self.step_fuel_internal(max_reds, Some(pid))
+            .map(|(outcome, _)| outcome)
     }
 
     /// Resumes a previously preempted [`Self::call_with_fuel`] invocation (or steps runnable
@@ -1566,15 +1647,7 @@ impl VmIsolate {
     /// # Errors
     /// Returns [`IsolateBootError`] if cluster execution fails.
     pub fn resume_with_fuel(&mut self, max_reds: u64) -> Result<IsolateOutcome, IsolateBootError> {
-        let target_pid = self.isolate_state().and_then(|st| {
-            *st.pending_call_pid
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        if let Some(sim) = self.sim_cluster_mut() {
-            sim.set_target_actor(target_pid);
-        }
-        self.step_fuel_internal(max_reds, target_pid)
+        self.run_with_fuel(max_reds)
     }
 
     /// Steps all runnable processes in this VM/isolate for up to `max_reds` reductions.
@@ -1582,6 +1655,16 @@ impl VmIsolate {
     /// # Errors
     /// Returns [`IsolateBootError`] if cluster execution fails.
     pub fn run_with_fuel(&mut self, max_reds: u64) -> Result<IsolateOutcome, IsolateBootError> {
+        self.run_with_fuel_counted(max_reds)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::run_with_fuel`], also returning the reductions the step consumed,
+    /// whatever its outcome.
+    pub(crate) fn run_with_fuel_counted(
+        &mut self,
+        max_reds: u64,
+    ) -> Result<(IsolateOutcome, u64), IsolateBootError> {
         let target_pid = self.isolate_state().and_then(|st| {
             *st.pending_call_pid
                 .lock()
@@ -1597,7 +1680,7 @@ impl VmIsolate {
         &mut self,
         max_reds: u64,
         target_pid: Option<RawWord>,
-    ) -> Result<IsolateOutcome, IsolateBootError> {
+    ) -> Result<(IsolateOutcome, u64), IsolateBootError> {
         let step = self.drive_cluster_with_fuel(max_reds)?;
         let clear_pending = || {
             if let Some(st) = self.isolate_state() {
@@ -1606,8 +1689,8 @@ impl VmIsolate {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
         };
-        match step {
-            ClusterFuelStep::QuotaTerminated { .. } => {
+        let outcome = match step {
+            ClusterFuelStep::QuotaTerminated { consumed_reds } => {
                 clear_pending();
                 if let Some(sim) = self.sim_cluster_mut() {
                     sim.set_target_actor(None);
@@ -1615,32 +1698,39 @@ impl VmIsolate {
                 let kind = self
                     .isolate_state()
                     .and_then(|st| st.quota_account.last_refusal_kind());
-                Ok(IsolateOutcome::Terminated(
-                    IsolateExitReason::MemoryQuotaExceeded(kind),
-                ))
+                (
+                    IsolateOutcome::Terminated(IsolateExitReason::MemoryQuotaExceeded(kind)),
+                    consumed_reds,
+                )
             }
-            ClusterFuelStep::Halted { status, .. } => {
+            ClusterFuelStep::Halted {
+                status,
+                consumed_reds,
+            } => {
                 clear_pending();
                 if let Some(sim) = self.sim_cluster_mut() {
                     sim.set_target_actor(None);
                 }
-                Ok(IsolateOutcome::Terminated(IsolateExitReason::Halted(
-                    status,
-                )))
+                (
+                    IsolateOutcome::Terminated(IsolateExitReason::Halted(status)),
+                    consumed_reds,
+                )
             }
-            ClusterFuelStep::TargetCompleted { .. } => {
+            ClusterFuelStep::TargetCompleted { consumed_reds } => {
                 clear_pending();
                 if let Some(sim) = self.sim_cluster_mut() {
                     sim.set_target_actor(None);
                 }
                 let pid = target_pid.unwrap_or(RawWord::NIL);
-                Ok(IsolateOutcome::Completed(
-                    self.project_completed_actor_pub(pid),
-                ))
+                (
+                    IsolateOutcome::Completed(self.project_completed_actor_pub(pid)),
+                    consumed_reds,
+                )
             }
-            ClusterFuelStep::FuelExhausted { consumed_reds } => {
-                Ok(IsolateOutcome::FuelExhausted { consumed_reds })
-            }
+            ClusterFuelStep::FuelExhausted { consumed_reds } => (
+                IsolateOutcome::FuelExhausted { consumed_reds },
+                consumed_reds,
+            ),
             ClusterFuelStep::Quiescent { consumed_reds } => {
                 if let Some(pid) = target_pid
                     && self
@@ -1651,13 +1741,16 @@ impl VmIsolate {
                     if let Some(sim) = self.sim_cluster_mut() {
                         sim.set_target_actor(None);
                     }
-                    return Ok(IsolateOutcome::Completed(
-                        self.project_completed_actor_pub(pid),
-                    ));
+                    (
+                        IsolateOutcome::Completed(self.project_completed_actor_pub(pid)),
+                        consumed_reds,
+                    )
+                } else {
+                    (IsolateOutcome::Idle { consumed_reds }, consumed_reds)
                 }
-                Ok(IsolateOutcome::Idle { consumed_reds })
             }
-        }
+        };
+        Ok(outcome)
     }
 
     /// Captures a forensic [`CrashDump`] strictly partitioned to this VM/isolate's own processes,
@@ -1982,7 +2075,6 @@ struct BridgeQueue {
     messages: Mutex<VecDeque<(IsolateId, Vec<u8>)>>,
     closed: AtomicBool,
     audit: Option<Arc<dyn AuditSink>>,
-    audit_seq: Arc<AtomicU64>,
 }
 
 /// Explicit capability-granted cross-isolate channel endpoint alias.
@@ -2023,20 +2115,17 @@ impl IsolateBridge {
         max_message_bytes: usize,
         audit: Option<Arc<dyn AuditSink>>,
     ) -> (IsolateEndpoint, IsolateEndpoint) {
-        let seq = Arc::new(AtomicU64::new(1));
         let q_a_to_b = Arc::new(BridgeQueue {
             max_message_bytes,
             messages: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
             audit: audit.clone(),
-            audit_seq: Arc::clone(&seq),
         });
         let q_b_to_a = Arc::new(BridgeQueue {
             max_message_bytes,
             messages: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
             audit,
-            audit_seq: seq,
         });
         (
             IsolateEndpoint {
@@ -2145,10 +2234,8 @@ impl IsolateEndpoint {
 
     fn record_audit(&self, from: IsolateId, to: IsolateId, encoded_bytes: usize, accepted: bool) {
         if let Some(ref sink) = self.tx.audit {
-            let seq = self.tx.audit_seq.fetch_add(1, Ordering::Relaxed);
             sink.record(AuditRecord {
                 isolate_id: from.0,
-                seq,
                 event: AuditEvent::BridgeTransfer {
                     from_isolate: from.0,
                     to_isolate: to.0,
@@ -2309,26 +2396,15 @@ impl IsolateSchedulerPool {
                     .map_or(4_000, |st| st.config.fuel.reds_per_slice),
             )
             .min(slot.remaining_window_reds);
-            let outcome = slot.vm.run_with_fuel(slice_reds)?;
-            match &outcome {
-                IsolateOutcome::Completed(_) => {
-                    active_count += 1;
-                }
-                IsolateOutcome::Idle { consumed_reds } => {
-                    slot.remaining_window_reds =
-                        slot.remaining_window_reds.saturating_sub(*consumed_reds);
-                    if *consumed_reds > 0 {
-                        active_count += 1;
-                    }
-                }
-                IsolateOutcome::FuelExhausted { consumed_reds } => {
-                    slot.remaining_window_reds =
-                        slot.remaining_window_reds.saturating_sub(*consumed_reds);
-                    active_count += 1;
-                }
-                IsolateOutcome::Terminated(reason) => {
-                    slot.terminated = Some(reason.clone());
-                }
+            let (outcome, consumed_reds) = slot.vm.run_with_fuel_counted(slice_reds)?;
+            // Work done in this slice counts whatever the outcome, including the
+            // slice that ends the isolate; a terminated isolate sits out later rounds.
+            slot.remaining_window_reds = slot.remaining_window_reds.saturating_sub(consumed_reds);
+            if consumed_reds > 0 {
+                active_count += 1;
+            }
+            if let IsolateOutcome::Terminated(reason) = &outcome {
+                slot.terminated = Some(reason.clone());
             }
             slot.last_outcome = Some(outcome);
         }

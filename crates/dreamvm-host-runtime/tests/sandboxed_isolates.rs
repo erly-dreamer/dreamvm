@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::core_vm::{
     AuditEvent, BoundedMemFs, CborVecAuditSink, ClockEntropyProvider, CodeLoadPolicy, CodePath,
-    CoreJitBackend, ExecOutcome, ExhaustionPolicy, IpCidr, IsolateBridge, IsolateBridgeError,
-    IsolateConfig, IsolateExitReason, IsolateFuelBudget, IsolateId, IsolateMemoryQuota,
-    IsolateOutcome, IsolateQuotaKind, IsolateSchedulerPool, PortCapability, PrevalidatedBootImage,
-    SignedCodeVerifier, SocketProvider, VfsProvider, VirtualDuplexPipe, VirtualIoRealm,
-    VirtualPortRegistry, VmIsolate, attach_signed_beam_envelope, sign_beam_ed25519,
+    CoreJitBackend, ExecOutcome, ExhaustionPolicy, IpCidr, IsolateBootError, IsolateBridge,
+    IsolateBridgeError, IsolateConfig, IsolateExitReason, IsolateFuelBudget, IsolateId,
+    IsolateMemoryQuota, IsolateOutcome, IsolateQuotaKind, IsolateSchedulerPool, PortCapability,
+    PrevalidatedBootImage, SignedCodeVerifier, SocketProvider, VfsProvider, VirtualDuplexPipe,
+    VirtualIoRealm, VirtualPortRegistry, VmIsolate, attach_signed_beam_envelope, sign_beam_ed25519,
 };
 use dreamvm_host_runtime::logging::crashdump::{crashdump_to_json, write_crashdump};
 use dreamvm_test::toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
@@ -939,12 +939,14 @@ fn fuel_budget_preemption_resumption_and_scheduler_pool_fairness() {
             );
 
             // 3. `IsolateSchedulerPool` steps runaway Tenant 1 alongside healthy Tenant 2 without starvation!
+            //    The healthy call is spawned with no fuel, so only the pool's round runs it.
             let mut healthy =
                 VmIsolate::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(403))).unwrap();
-            let _ = healthy.spawn_background_beam_mfa(
-                "iso_probe",
-                "sum_seq",
-                &[etf_int(500)],
+            assert_eq!(
+                healthy
+                    .call_with_fuel("iso_probe", "sum_seq", &[etf_int(500)], 0)
+                    .unwrap(),
+                IsolateOutcome::FuelExhausted { consumed_reds: 0 }
             );
             let mut pool = IsolateSchedulerPool::new();
             let idx_runaway = pool.add_isolate(runaway);
@@ -955,10 +957,13 @@ fn fuel_budget_preemption_resumption_and_scheduler_pool_fairness() {
                 pool.last_outcome(idx_runaway),
                 Some(IsolateOutcome::FuelExhausted { .. })
             ));
-            assert!(matches!(
+            assert_eq!(
                 pool.last_outcome(idx_healthy),
-                Some(IsolateOutcome::Idle { .. } | IsolateOutcome::Completed(_))
-            ));
+                Some(&IsolateOutcome::Completed(ExecOutcome::Value(etf_int(
+                    500 * 501 / 2
+                )))),
+                "the healthy tenant finishes its sum beside the runaway"
+            );
         })
         .unwrap()
         .join()
@@ -1481,17 +1486,50 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                 };
                 let mut sim_a = make_sim(506);
                 let mut sim_b = make_sim(507);
-                let sample_a = sim_a
+                let sample = |sim: &mut VmIsolate| match sim
                     .call_with_fuel("iso_probe", "sample_clock_and_entropy", &[], 100_000)
-                    .unwrap();
-                let sample_b = sim_b
-                    .call_with_fuel("iso_probe", "sample_clock_and_entropy", &[], 100_000)
-                    .unwrap();
+                    .unwrap()
+                {
+                    IsolateOutcome::Completed(ExecOutcome::Value(value))
+                        if matches!(&value, Term::Tuple(fields) if fields.len() == 4) =>
+                    {
+                        value
+                    }
+                    other => panic!("expected {{T1, T2, Sys, Rand}}, got {other:?}"),
+                };
+                let sample_a = sample(&mut sim_a);
+                let sample_b = sample(&mut sim_b);
                 assert_eq!(
                     sample_a, sample_b,
                     "DeterministicSim isolates with identical seed must produce byte-identical time & entropy"
                 );
             }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn an_unresolvable_preopened_root_fails_the_isolate_build() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let missing = tmp.path().join("missing_root");
+            let mut realm = VirtualIoRealm::strict_pure();
+            realm.vfs = VfsProvider::PreopenDir {
+                root: missing,
+                read_only: true,
+            };
+            let built = VmIsolate::new_sandboxed_isolate(
+                IsolateConfig::new(IsolateId(510)).with_io_realm(realm),
+            );
+            assert!(
+                matches!(&built, Err(IsolateBootError::InvalidConfig(detail)) if detail.contains("missing_root")),
+                "a missing preopened root must fail the build, got {:?}",
+                built.err()
+            );
         })
         .unwrap()
         .join()

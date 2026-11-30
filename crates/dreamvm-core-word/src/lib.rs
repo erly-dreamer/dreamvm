@@ -997,7 +997,7 @@ static NEXT_ATOM_TABLE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 pub type AtomQuotaChargeFn = std::sync::Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 /// Optional audit hook invoked outside internal locks when a [`SplitAtomTable`] refuses a new
-/// delta atom (`(delta_cap, rejected_name)`).
+/// delta atom because the delta is full (`(delta_cap, rejected_name)`).
 pub type AtomDeltaExhaustedFn = std::sync::Arc<dyn Fn(u32, &str) + Send + Sync>;
 
 /// Per-isolate delta configuration partitioning atom indices into shared immutable
@@ -1009,7 +1009,8 @@ pub struct IsolateAtomDeltaPolicy {
     pub max_delta_atoms: u32,
     /// Optional per-isolate byte quota gate charged on each newly admitted delta atom.
     pub charge_bytes: Option<AtomQuotaChargeFn>,
-    /// Optional audit callback invoked when delta interning is refused.
+    /// Optional audit callback invoked when delta interning is refused because
+    /// the table reached its atom count cap (not when `charge_bytes` refuses).
     pub on_exhausted: Option<AtomDeltaExhaustedFn>,
 }
 
@@ -1367,7 +1368,9 @@ impl AtomTable {
                 })
         {
             drop(guard);
-            if let Some(on_exhausted) = policy.and_then(|p| p.on_exhausted.as_ref()) {
+            // A refused byte charge reports through its own quota account; this
+            // callback reports only the count cap.
+            if full && let Some(on_exhausted) = policy.and_then(|p| p.on_exhausted.as_ref()) {
                 on_exhausted(self.limit.reported() - self.base.len() as u32, name);
             }
             return Err(AtomTableFull {
@@ -1617,6 +1620,30 @@ mod tests {
         assert_eq!(charges.load(Ordering::Relaxed), 1);
         assert_eq!(refusals.load(Ordering::Relaxed), 1);
         assert_eq!(table.delta_len(), 1);
+    }
+
+    #[test]
+    fn a_refused_byte_charge_is_not_reported_as_a_full_delta() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let full_reports = Arc::new(AtomicUsize::new(0));
+        let table = AtomTable::with_split_isolate(
+            Arc::clone(FrozenAtomBase::bootstrap()),
+            IsolateAtomDeltaPolicy {
+                max_delta_atoms: 16,
+                charge_bytes: Some(Arc::new(|_| false)),
+                on_exhausted: Some(Arc::new({
+                    let full_reports = Arc::clone(&full_reports);
+                    move |_, _| {
+                        full_reports.fetch_add(1, Ordering::Relaxed);
+                    }
+                })),
+            },
+        );
+        assert!(table.try_intern("refused_by_bytes").is_err());
+        assert_eq!(table.delta_len(), 0);
+        assert_eq!(full_reports.load(Ordering::Relaxed), 0);
     }
 
     #[test]

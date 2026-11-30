@@ -479,7 +479,7 @@ impl ScriptSandboxBuilder {
             if self.policy.surface >= SandboxSurface::VirtualNode {
                 st.enter_scope(|| vm.preload_boot_support_modules())?;
             }
-            st.apply_realm_policies(&mut vm);
+            st.apply_realm_policies(&mut vm)?;
             vm
         };
 

@@ -2084,7 +2084,7 @@ impl VmIsolate {
                 vm.load_bytes(bytes, label)?;
             }
             if let Some(ref st) = isolate_state {
-                st.apply_realm_policies(&mut vm);
+                st.apply_realm_policies(&mut vm)?;
             }
             Ok(vm)
         })
