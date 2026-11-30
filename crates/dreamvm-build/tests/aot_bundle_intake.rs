@@ -6,6 +6,7 @@
 use std::io::{Cursor, Write};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dreamvm_build::{
     AotBuildError, AotBuildMode, AotObjectArtifact, build_bundle_aot_frozen_atoms,
@@ -14,6 +15,7 @@ use dreamvm_build::{
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
 use dreamvm_core_jit::AotModuleMeta;
 use dreamvm_core_word::FrozenAtomBase;
+use dreamvm_test::toolchain::output_bounded;
 
 fn otp_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Cursor::new(Vec::new());
@@ -84,18 +86,21 @@ fn gzip_wrapped_modules_contribute_their_atoms() {
         "-module(aot_gz_mod).\n-export([tag/0]).\ntag() -> aot_gz_only_atom.\n",
     )
     .unwrap();
-    let status = Command::new(&erlc)
-        .args([
-            "+compressed",
-            "-o",
-            ebin.to_str().unwrap(),
-            src.to_str().unwrap(),
-        ])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .expect("erlc must execute");
-    assert!(status.success());
+    let mut cmd = Command::new(&erlc);
+    cmd.args([
+        "+compressed",
+        "-o",
+        ebin.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ])
+    .env("ERL_CRASH_DUMP", "/dev/null")
+    .stdin(std::process::Stdio::null());
+    let out = output_bounded(&mut cmd, Duration::from_secs(30));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let beam = std::fs::read(ebin.join("aot_gz_mod.beam")).unwrap();
     assert_eq!(&beam[..2], b"\x1f\x8b", "erlc +compressed writes gzip");
     std::fs::write(

@@ -7,11 +7,13 @@
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_build::{
     AppArchiveInput, ShakeError, ShakeMode, ShakeRoots, pack_application, shake_bundle_archives,
 };
 use dreamvm_core_code::RuntimeProfile;
+use dreamvm_test::toolchain::output_bounded;
 
 fn erlc() -> PathBuf {
     let otp = dreamvm_test::toolchain::OtpInstallation::discover()
@@ -26,13 +28,16 @@ fn compile_erl(erlc: &Path, ebin: &Path, module: &str, src: &str) {
     std::fs::create_dir_all(ebin).unwrap();
     let erl = src_dir.join(format!("{module}.erl"));
     std::fs::write(&erl, src).unwrap();
-    let status = Command::new(erlc)
-        .args(["-o", ebin.to_str().unwrap(), erl.to_str().unwrap()])
+    let mut cmd = Command::new(erlc);
+    cmd.args(["-o", ebin.to_str().unwrap(), erl.to_str().unwrap()])
         .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .expect("erlc must execute");
-    assert!(status.success(), "erlc failed on {module}.erl");
+        .stdin(std::process::Stdio::null());
+    let out = output_bounded(&mut cmd, Duration::from_secs(30));
+    assert!(
+        out.status.success(),
+        "erlc failed on {module}.erl: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn zip_names(zip_bytes: &[u8]) -> Vec<String> {
