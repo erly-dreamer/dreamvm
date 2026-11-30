@@ -201,10 +201,7 @@ impl BinaryToTerm {
             Ok(DecodeSlice::Done { root, used }) => (root, used),
             Err(err) => return Self::fail(&err.into(), reductions.max(1)),
         };
-        let decoded = match self.prepared.finish(root, 1 + used_body) {
-            Ok(decoded) => decoded,
-            Err(err) => return Self::fail(&err, reductions.max(1)),
-        };
+        let decoded = self.prepared.finish(root, 1 + used_body);
         let used = if self.used {
             match used_word(decoded.bytes_consumed) {
                 Ok(w) => Some(w),

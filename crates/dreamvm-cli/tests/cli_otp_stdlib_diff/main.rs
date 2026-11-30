@@ -40,6 +40,7 @@ mod dream_eldap_bind_diff;
 mod dream_erlang_otp_application_diff;
 mod dream_error_info_enumeration_diff;
 mod dream_erts_internal_beamfile_md5_diff;
+mod dream_etf_framing_binary_copy_diff;
 mod dream_etf_reductions_diff;
 mod dream_ets_raw_navigation_diff;
 mod dream_ets_slot_continuation_diff;

@@ -1067,7 +1067,7 @@ pub fn decode_prepared_to_heap(
         exports,
         local_funs,
     )?;
-    let mut decoded = prepared.finish(raw.root, raw.bytes_consumed)?;
+    let mut decoded = prepared.finish(raw.root, raw.bytes_consumed);
     if used {
         decoded.root = heap.alloc_tuple2(decoded.root, used_word(decoded.bytes_consumed)?);
     }
@@ -1144,16 +1144,17 @@ pub fn binary_to_term_to_detached_with_exports(
         prepared.opts,
         exports,
     )?;
-    let decoded = prepared.finish(raw.root, raw.bytes_consumed)?;
+    let decoded = prepared.finish(raw.root, raw.bytes_consumed);
     slab.root = decoded.root;
     Ok((slab, decoded.bytes_consumed))
 }
 
 /// A `binary_to_term` input made ready to decode: the v131 bytes to decode,
-/// with their options, and what the decoded term must satisfy.
+/// with their options, and the input bytes the term spans.
 ///
-/// Preparing inflates a compressed binary, unwraps a `LOCAL_EXT` (`121`) term
-/// and, for `safe`, checks every atom the term names, all before decoding.
+/// Preparing inflates a compressed binary, unwraps and hash-checks a
+/// `LOCAL_EXT` (`121`) term and, for `safe`, checks every atom the term names,
+/// all before anything is decoded.
 pub struct PreparedBinaryToTerm<'a> {
     /// The bytes to decode, with their version byte.
     pub v131: Cow<'a, [u8]>,
@@ -1162,28 +1163,19 @@ pub struct PreparedBinaryToTerm<'a> {
     /// OTP's `binary_to_term` work units (`external.c`) the preparation cost:
     /// a unit an inflated or hashed byte.
     pub units: u64,
-    check: PreparedCheck,
-}
-
-enum PreparedCheck {
-    /// The decoded span is the input's.
-    Plain,
-    /// The inflated term must fill its body; the input spans `total` bytes.
-    Compressed { total: usize },
-    /// A `LOCAL_EXT` term whose bytes must hash to `expected`; inside a
-    /// compressed binary it must fill the body, which spans `compressed`.
-    Local {
-        seed: u32,
-        expected: u32,
-        compressed: Option<usize>,
-    },
+    /// The input bytes the term spans, when preparing already knows them: a
+    /// compressed frame, or a `LOCAL_EXT` term. `None` takes the decoder's count.
+    span: Option<usize>,
 }
 
 /// Prepares `bytes` for `binary_to_term` under `opts`.
 ///
+/// Bytes after the term are ignored, inside a compressed frame as after it.
+///
 /// # Errors
 /// Returns [`CoreEtfErr`] for a malformed header or compressed stream, a
-/// `LOCAL_EXT` term without a seed, or an unknown atom under `safe`.
+/// `LOCAL_EXT` term without a seed or with a mismatched hash, or an unknown
+/// atom under `safe`.
 pub fn prepare_binary_to_term<'a>(
     bytes: &'a [u8],
     atoms: &AtomTable,
@@ -1199,11 +1191,11 @@ pub fn prepare_binary_to_term<'a>(
         return Err(CoreEtfErr::BadArg);
     };
 
-    // With `opts.safe`, every atom in the wire prefix (including `ATOM_UTF8_EXT`,
+    // With `opts.safe`, every atom in the term (including `ATOM_UTF8_EXT`,
     // `SMALL_ATOM_UTF8_EXT`, `ATOM_EXT`, `SMALL_ATOM_EXT`, `EXPORT_EXT`, `NEW_FUN_EXT`,
     // `RECORD_EXT`, and external PID/Port/Ref node atoms) is checked before decoding with
     // `safe: false`, so known node atoms with previously unseen creations decode identically
-    // to OTP 29.0.5 `erlang:binary_to_term(Bin, [safe])`.
+    // to `erlang:binary_to_term(Bin, [safe])`.
     let decode_opts = EtfDecodeOpts {
         safe: false,
         used: opts.used,
@@ -1211,8 +1203,9 @@ pub fn prepare_binary_to_term<'a>(
         max_containers: opts.max_containers,
         local: false,
     };
+    let safe_atoms = opts.safe.then_some(atoms);
 
-    let prepared = if tag == TAG_COMPRESSED {
+    if tag == TAG_COMPRESSED {
         let Some((len_bytes, zlib_stream)) = rest.get(1..).and_then(|s| s.split_first_chunk::<4>())
         else {
             return Err(CoreEtfErr::BadArg);
@@ -1226,70 +1219,98 @@ pub fn prepare_binary_to_term<'a>(
         }
         let (inflated_v131, compressed_used) =
             decompress_etf_body_bounded(zlib_stream, declared_len, opts.max_decompressed_bytes)?;
-        let total = 6usize.saturating_add(compressed_used);
-        // Compressed payload must decode completely; inner trailing bytes inside the inflated
-        // stream are always `badarg`, even when `[used]` is passed for outer trailing bytes.
-        let inner_opts = EtfDecodeOpts {
-            used: false,
-            ..decode_opts
-        };
+        // `[used]` counts the whole compressed frame; the term need not fill
+        // the inflated bytes.
+        let span = Some(6usize.saturating_add(compressed_used));
         let body = inflated_v131.get(1..).ok_or(CoreEtfErr::BadArg)?;
         if body.first() == Some(&TAG_LOCAL_EXT) {
-            let (wrapped, seed, expected) = unwrap_local_ext(body, opts.local_hash_seed)?;
-            PreparedBinaryToTerm {
-                units: (declared_len + wrapped.len()) as u64,
-                v131: Cow::Owned(wrapped),
-                opts: EtfDecodeOpts {
-                    local: true,
-                    ..inner_opts
-                },
-                check: PreparedCheck::Local {
-                    seed,
-                    expected,
-                    compressed: Some(total),
-                },
-            }
-        } else {
-            PreparedBinaryToTerm {
-                v131: Cow::Owned(inflated_v131),
-                opts: inner_opts,
-                units: declared_len as u64,
-                check: PreparedCheck::Compressed { total },
-            }
+            let local = prepare_local(body, opts.local_hash_seed, decode_opts, safe_atoms)?;
+            return Ok(PreparedBinaryToTerm {
+                units: declared_len as u64 + local.units,
+                span,
+                ..local
+            });
         }
-    } else if tag == TAG_LOCAL_EXT {
-        let (wrapped, seed, expected) = unwrap_local_ext(rest, opts.local_hash_seed)?;
-        PreparedBinaryToTerm {
-            units: wrapped.len() as u64,
-            v131: Cow::Owned(wrapped),
-            opts: EtfDecodeOpts {
-                local: true,
-                ..decode_opts
-            },
-            check: PreparedCheck::Local {
-                seed,
-                expected,
-                compressed: None,
-            },
+        if safe_atoms.is_some() {
+            term_extent(
+                body,
+                safe_atoms,
+                decode_opts.max_bytes,
+                decode_opts.max_containers,
+                false,
+            )?;
         }
-    } else {
-        PreparedBinaryToTerm {
-            v131: Cow::Borrowed(bytes),
+        return Ok(PreparedBinaryToTerm {
+            v131: Cow::Owned(inflated_v131),
             opts: decode_opts,
-            units: 0,
-            check: PreparedCheck::Plain,
-        }
-    };
-    if opts.safe {
-        validate_safe_etf_v131_prefix(
-            &prepared.v131,
-            atoms,
-            prepared.opts.max_bytes,
-            prepared.opts.max_containers,
-            prepared.opts.local,
-        )?;
+            units: declared_len as u64,
+            span,
+        });
     }
-    Ok(prepared)
+    if tag == TAG_LOCAL_EXT {
+        return prepare_local(rest, opts.local_hash_seed, decode_opts, safe_atoms);
+    }
+    // The term decodes from the front of the input. When `safe` walks it
+    // anyway, or the input is longer than the decoder accepts, only the
+    // term's own bytes are kept.
+    let v131 = if safe_atoms.is_some() || rest.len() > decode_opts.max_bytes {
+        let extent = term_extent(
+            rest,
+            safe_atoms,
+            decode_opts.max_bytes,
+            decode_opts.max_containers,
+            false,
+        )?;
+        &bytes[..1 + extent]
+    } else {
+        bytes
+    };
+    Ok(PreparedBinaryToTerm {
+        v131: Cow::Borrowed(v131),
+        opts: decode_opts,
+        units: 0,
+        span: None,
+    })
+}
+
+/// Prepares the `LOCAL_EXT` term at the front of `local_body`: its hash must
+/// match the term's own bytes before anything is decoded, as `decoded_size`
+/// checks it in `external.c`.
+fn prepare_local<'a>(
+    local_body: &[u8],
+    local_hash_seed: Option<u32>,
+    opts: EtfDecodeOpts,
+    safe_atoms: Option<&AtomTable>,
+) -> Result<PreparedBinaryToTerm<'a>, CoreEtfErr> {
+    let seed = local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
+    let Some((hdr, inner)) = local_body.split_first_chunk::<5>() else {
+        return Err(CoreEtfErr::BadArg);
+    };
+    if hdr[0] != TAG_LOCAL_EXT {
+        return Err(CoreEtfErr::BadArg);
+    }
+    let expected = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+    let opts = EtfDecodeOpts {
+        local: true,
+        ..opts
+    };
+    let extent = term_extent(inner, safe_atoms, opts.max_bytes, opts.max_containers, true)?;
+    let term = &inner[..extent];
+    let mut hasher = SelectedBlockHash::new(seed, term.len());
+    hasher.push(term);
+    if hasher.finish().ok_or(CoreEtfErr::BadArg)? != expected {
+        return Err(CoreEtfErr::BadArg);
+    }
+    let mut v131 = Vec::with_capacity(1 + term.len());
+    v131.push(ETF_VERSION_MAGIC);
+    v131.extend_from_slice(term);
+    Ok(PreparedBinaryToTerm {
+        units: v131.len() as u64,
+        v131: Cow::Owned(v131),
+        opts,
+        // The version byte, the `LOCAL_EXT` header and the term.
+        span: Some(1 + 5 + term.len()),
+    })
 }
 
 impl PreparedBinaryToTerm<'_> {
@@ -1301,73 +1322,19 @@ impl PreparedBinaryToTerm<'_> {
             v131: Cow::Owned(self.v131.into_owned()),
             opts: self.opts,
             units: self.units,
-            check: self.check,
+            span: self.span,
         }
     }
 
-    /// Checks the term decoded at `root` from the first `used` bytes of
-    /// [`Self::v131`], and reports the input bytes it spans.
-    ///
-    /// # Errors
-    /// [`CoreEtfErr::BadArg`] when a compressed term leaves inflated bytes over
-    /// or a `LOCAL_EXT` term's hash does not match.
-    pub fn finish(&self, root: RawWord, used: usize) -> Result<CoreDecodedTerm, CoreEtfErr> {
-        let bytes_consumed = match self.check {
-            PreparedCheck::Plain => used,
-            PreparedCheck::Compressed { total } => {
-                if used != self.v131.len() {
-                    return Err(CoreEtfErr::BadArg);
-                }
-                total
-            }
-            PreparedCheck::Local {
-                seed,
-                expected,
-                compressed,
-            } => {
-                let actual_slice = self.v131.get(1..used).ok_or(CoreEtfErr::BadArg)?;
-                let mut hasher = SelectedBlockHash::new(seed, actual_slice.len());
-                hasher.push(actual_slice);
-                if hasher.finish().ok_or(CoreEtfErr::BadArg)? != expected {
-                    return Err(CoreEtfErr::BadArg);
-                }
-                match compressed {
-                    // The version byte, the `LOCAL_EXT` header and the term.
-                    None => 1 + 5 + actual_slice.len(),
-                    Some(total) => {
-                        if used != self.v131.len() {
-                            return Err(CoreEtfErr::BadArg);
-                        }
-                        total
-                    }
-                }
-            }
-        };
-        Ok(CoreDecodedTerm {
+    /// The term decoded at `root` from the first `used` bytes of
+    /// [`Self::v131`], with the input bytes it spans.
+    #[must_use]
+    pub fn finish(&self, root: RawWord, used: usize) -> CoreDecodedTerm {
+        CoreDecodedTerm {
             root,
-            bytes_consumed,
-        })
+            bytes_consumed: self.span.unwrap_or(used),
+        }
     }
-}
-
-/// The v131 bytes inside a `LOCAL_EXT` (`121`) body, with the hash seed and
-/// the hash they must match.
-fn unwrap_local_ext(
-    local_body: &[u8],
-    local_hash_seed: Option<u32>,
-) -> Result<(Vec<u8>, u32, u32), CoreEtfErr> {
-    let seed = local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
-    let Some((hdr, inner)) = local_body.split_first_chunk::<5>() else {
-        return Err(CoreEtfErr::BadArg);
-    };
-    if hdr[0] != TAG_LOCAL_EXT {
-        return Err(CoreEtfErr::BadArg);
-    }
-    let expected = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
-    let mut wrapped = Vec::with_capacity(1 + inner.len());
-    wrapped.push(ETF_VERSION_MAGIC);
-    wrapped.extend_from_slice(inner);
-    Ok((wrapped, seed, expected))
 }
 
 struct ZlibStreamReader<'a> {
@@ -1501,15 +1468,15 @@ fn safe_read_i32_be(bytes: &[u8], pos: &mut usize) -> Result<i32, CoreEtfErr> {
 }
 
 #[inline]
-fn atom_is_interned(atoms: &AtomTable, target: &str) -> bool {
-    atoms.lookup(target).is_some()
+fn atom_is_interned(atoms: Option<&AtomTable>, target: &str) -> bool {
+    atoms.is_none_or(|atoms| atoms.lookup(target).is_some())
 }
 
 fn check_safe_atom_with_tag(
     tag: u8,
     bytes: &[u8],
     pos: &mut usize,
-    atoms: &AtomTable,
+    atoms: Option<&AtomTable>,
 ) -> Result<(), CoreEtfErr> {
     match tag {
         TAG_SMALL_ATOM_UTF8_EXT | TAG_ATOM_UTF8_EXT => {
@@ -1563,7 +1530,11 @@ fn check_safe_atom_with_tag(
 }
 
 #[inline]
-fn check_safe_atom(bytes: &[u8], pos: &mut usize, atoms: &AtomTable) -> Result<(), CoreEtfErr> {
+fn check_safe_atom(
+    bytes: &[u8],
+    pos: &mut usize,
+    atoms: Option<&AtomTable>,
+) -> Result<(), CoreEtfErr> {
     let tag = safe_read_u8(bytes, pos)?;
     check_safe_atom_with_tag(tag, bytes, pos, atoms)
 }
@@ -1573,7 +1544,7 @@ fn check_safe_atom(bytes: &[u8], pos: &mut usize, atoms: &AtomTable) -> Result<(
 fn check_safe_node(
     bytes: &[u8],
     pos: &mut usize,
-    atoms: &AtomTable,
+    atoms: Option<&AtomTable>,
     local: bool,
 ) -> Result<(), CoreEtfErr> {
     if local && bytes.get(*pos) == Some(&TAG_NIL_EXT) {
@@ -1583,24 +1554,19 @@ fn check_safe_node(
     check_safe_atom(bytes, pos, atoms)
 }
 
-fn validate_safe_etf_v131_prefix(
-    v131_bytes: &[u8],
-    atoms: &AtomTable,
+/// The byte length of the first term in `body` (after the version byte),
+/// walked without decoding it. With `safe_atoms`, every atom the term names
+/// must already exist, as `binary_to_term(Bin, [safe])` requires. A term
+/// longer than `max_bytes` is `system_limit`.
+fn term_extent(
+    body: &[u8],
+    safe_atoms: Option<&AtomTable>,
     max_bytes: usize,
     max_containers: usize,
     local: bool,
-) -> Result<(), CoreEtfErr> {
-    let Some((&ver, body)) = v131_bytes.split_first() else {
-        return Err(CoreEtfErr::BadArg);
-    };
-    if ver != ETF_VERSION_MAGIC {
-        return Err(CoreEtfErr::BadArg);
-    }
+) -> Result<usize, CoreEtfErr> {
+    let atoms = safe_atoms;
     let eff_max_bytes = max_bytes.min(MAX_ETF_BYTES);
-    if body.len() > eff_max_bytes {
-        return Err(CoreEtfErr::SystemLimit);
-    }
-
     let mut pos = 0usize;
     let mut pending_terms = 1usize;
     let max_pending = max_containers.saturating_add(1);
@@ -1820,7 +1786,10 @@ fn validate_safe_etf_v131_prefix(
             _ => return Err(CoreEtfErr::BadArg),
         }
     }
-    Ok(())
+    if pos > eff_max_bytes {
+        return Err(CoreEtfErr::SystemLimit);
+    }
+    Ok(pos)
 }
 
 // ============================================================================

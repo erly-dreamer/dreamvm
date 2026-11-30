@@ -102,6 +102,21 @@ pub fn sandbox_allows_mfa(
     true
 }
 
+/// The `erlang` BIFs the interpreter answers through its own owners instead
+/// of a `CoreBifRegistry` row.
+fn special_erlang_bif_slot(fname: &str, arity: u8) -> Option<usize> {
+    match (fname, arity) {
+        ("term_to_binary", 1 | 2) => Some(BIF_SLOT_ERL_T2B),
+        ("display", 1) => Some(BIF_SLOT_ERL_DISPLAY),
+        ("external_size", 1 | 2) => Some(BIF_SLOT_ERL_EXTSIZE),
+        ("term_to_iovec", 1 | 2) => Some(BIF_SLOT_ERL_T2IOV),
+        ("binary_to_term", 1 | 2) => Some(BIF_SLOT_ERL_B2T),
+        ("binary_to_atom" | "binary_to_existing_atom", 1) => Some(BIF_SLOT_ERL_BIN2ATOM),
+        ("pid_to_list" | "port_to_list" | "ref_to_list", 1) => Some(BIF_SLOT_ERL_ID_TO_LIST),
+        _ => None,
+    }
+}
+
 #[inline]
 fn resolve_special_bif_slot(
     code_server: Option<&CodeServer>,
@@ -126,18 +141,8 @@ fn resolve_special_bif_slot(
             return None;
         }
         if (arity == 1 || arity == 2)
-            && let Some(Some(special)) = atoms.with_str(fun_atom, |fname| match (fname, arity) {
-                ("term_to_binary", 1 | 2) => Some(BIF_SLOT_ERL_T2B),
-                ("display", 1) => Some(BIF_SLOT_ERL_DISPLAY),
-                ("external_size", 1 | 2) => Some(BIF_SLOT_ERL_EXTSIZE),
-                ("term_to_iovec", 1 | 2) => Some(BIF_SLOT_ERL_T2IOV),
-                ("binary_to_term", 1 | 2) => Some(BIF_SLOT_ERL_B2T),
-                ("binary_to_atom" | "binary_to_existing_atom", 1) => Some(BIF_SLOT_ERL_BIN2ATOM),
-                ("pid_to_list" | "port_to_list" | "ref_to_list", 1) => {
-                    Some(BIF_SLOT_ERL_ID_TO_LIST)
-                }
-                _ => None,
-            })
+            && let Some(Some(special)) =
+                atoms.with_str(fun_atom, |fname| special_erlang_bif_slot(fname, arity))
         {
             return Some(special);
         }
@@ -10521,13 +10526,24 @@ fn eval_binary_to_term_core(
             }
         }
     }
-    let Some(bytes) = read_binary_bytes_turn(env.heap, bin_w) else {
-        return Err(bad_arg());
-    };
     let fail = |err: &dreamvm_etf::core_wire::CoreEtfErr| {
         CoreBifFailure::Fast(yielding_b2t::decode_failure(err), RawWord::nil())
     };
-    let prepared = dreamvm_etf::core_wire::prepare_binary_to_term(&bytes, atoms, opts)
+    // Preparing reads the binary in place and keeps only the bytes the decode
+    // needs, never a suffix after a term longer than the decoder accepts.
+    let prepared = env
+        .heap
+        .with_turn_read(bin_w, |read, bw| {
+            use dreamvm_core_heap::binary::{BinView, read_binary, read_binary_bytes_any_offset};
+            let view = read_binary(read, bw)
+                .or_else(|| read_binary_bytes_any_offset(read, bw).map(BinView::Owned))?;
+            Some(
+                dreamvm_etf::core_wire::prepare_binary_to_term(view.as_slice(), atoms, opts)
+                    .map(dreamvm_etf::core_wire::PreparedBinaryToTerm::into_owned),
+            )
+        })
+        .flatten()
+        .ok_or_else(bad_arg)?
         .map_err(|e| fail(&e))?;
     if prepared.v131.len() > yielding_b2t::INLINE_DECODE_BYTES {
         let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
@@ -10861,144 +10877,145 @@ pub(crate) fn is_bif_export(atoms: &AtomTable, m: u32, f: u32, arity: u8) -> boo
 }
 
 fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
-    matches!(
-        (fname, arity),
-        ("apply", 2 | 3)
-            | ("error", 1..=3)
-            | ("nif_error", 1 | 2)
-            | ("raise", 3)
-            | ("throw", 1)
-            | ("exit", 1..=3)
-            | ("exit_signal", 2 | 3)
-            | ("put", 2)
-            | ("get", 0 | 1)
-            | ("get_keys", 0 | 1)
-            | ("erase", 0 | 1)
-            | ("garbage_collect", 0 | 1)
-            | ("load_nif", 2)
-            | ("system_info", 1)
-            | ("statistics", 1)
-            | ("memory", 0 | 1)
-            | ("fun_info", 1 | 2)
-            | ("fun_to_list" | "fun_info_mfa", 1)
-            | (
-                "dt_spread_tag"
-                    | "dt_restore_tag"
-                    | "dt_put_tag"
-                    | "dt_prepend_vm_tag_data"
-                    | "dt_append_vm_tag_data",
-                1
-            )
-            | ("dt_get_tag" | "dt_get_tag_data", 0)
-            | ("bump_reductions", 1)
-            | ("loaded", 0)
-            | ("pre_loaded", 0)
-            | ("module_loaded", 1)
-            | ("function_exported", 3)
-            | ("get_module_info", 1 | 2)
-            | ("self", 0)
-            | ("node", 0 | 1)
-            | ("nodes", 0..=2)
-            | ("spawn", 1 | 3)
-            | ("spawn_link", 1 | 3)
-            | ("spawn_monitor", 1 | 3)
-            | ("spawn_opt", 2 | 4)
-            | ("link", 1 | 2)
-            | ("unlink", 1)
-            | ("resume_process", 1)
-            | ("trace_delivered", 1)
-            | ("system_profile", 0 | 2)
-            | ("monitor", 2 | 3)
-            | ("demonitor", 1 | 2)
-            | ("alias", 0 | 1)
-            | ("unalias", 1)
-            | ("register", 2)
-            | ("unregister", 1)
-            | ("whereis", 1)
-            | ("registered", 0)
-            | ("processes", 0)
-            | ("is_process_alive", 1)
-            | ("process_info", 1 | 2)
-            | ("process_flag", 2 | 3)
-            | ("group_leader", 0 | 2)
-            | ("send", 2 | 3)
-            | ("send_after", 3 | 4)
-            | ("start_timer", 3 | 4)
-            | ("cancel_timer", 1 | 2)
-            | ("read_timer", 1 | 2)
-            | ("make_ref", 0)
-            | ("yield", 0)
-            | ("hibernate", 3)
-            | ("halt", 0..=2)
-            | ("is_integer", 1 | 3)
-            | ("is_float", 1)
-            | ("is_number", 1)
-            | ("is_atom", 1)
-            | ("is_boolean", 1)
-            | ("is_binary", 1)
-            | ("is_bitstring", 1)
-            | ("is_list", 1)
-            | ("is_tuple", 1)
-            | ("is_map", 1)
-            | ("is_pid", 1)
-            | ("is_port", 1)
-            | ("is_reference", 1)
-            | ("is_function", 1 | 2)
-            | ("is_record", 1..=3)
-            | ("abs", 1)
-            | ("trunc", 1)
-            | ("round", 1)
-            | ("floor", 1)
-            | ("ceil", 1)
-            | ("float", 1)
-            | ("hd", 1)
-            | ("tl", 1)
-            | ("length", 1)
-            | ("size", 1)
-            | ("tuple_size", 1)
-            | ("byte_size", 1)
-            | ("bit_size", 1)
-            | ("map_size", 1)
-            | ("map_get", 2)
-            | ("is_map_key", 2)
-            | ("element", 2)
-            | ("setelement", 3)
-            | ("make_tuple", 2 | 3)
-            | ("append_element", 2)
-            | ("insert_element", 3)
-            | ("delete_element", 2)
-            | ("tuple_to_list", 1)
-            | ("list_to_tuple", 1)
-            | ("max", 2)
-            | ("min", 2)
-            | ("not", 1)
-            | ("and", 2)
-            | ("or", 2)
-            | ("xor", 2)
-            | ("+", 1 | 2)
-            | ("-", 1 | 2)
-            | ("*", 2)
-            | ("/", 2)
-            | ("div", 2)
-            | ("rem", 2)
-            | ("band", 2)
-            | ("bor", 2)
-            | ("bxor", 2)
-            | ("bsl", 2)
-            | ("bsr", 2)
-            | ("bnot", 1)
-            | ("==", 2)
-            | ("/=", 2)
-            | ("=:=", 2)
-            | ("=/=", 2)
-            | ("<", 2)
-            | ("=<", 2)
-            | (">", 2)
-            | (">=", 2)
-            | ("++", 2)
-            | ("--", 2)
-            | ("!", 2)
-    )
+    special_erlang_bif_slot(fname, arity).is_some()
+        || matches!(
+            (fname, arity),
+            ("apply", 2 | 3)
+                | ("error", 1..=3)
+                | ("nif_error", 1 | 2)
+                | ("raise", 3)
+                | ("throw", 1)
+                | ("exit", 1..=3)
+                | ("exit_signal", 2 | 3)
+                | ("put", 2)
+                | ("get", 0 | 1)
+                | ("get_keys", 0 | 1)
+                | ("erase", 0 | 1)
+                | ("garbage_collect", 0 | 1)
+                | ("load_nif", 2)
+                | ("system_info", 1)
+                | ("statistics", 1)
+                | ("memory", 0 | 1)
+                | ("fun_info", 1 | 2)
+                | ("fun_to_list" | "fun_info_mfa", 1)
+                | (
+                    "dt_spread_tag"
+                        | "dt_restore_tag"
+                        | "dt_put_tag"
+                        | "dt_prepend_vm_tag_data"
+                        | "dt_append_vm_tag_data",
+                    1
+                )
+                | ("dt_get_tag" | "dt_get_tag_data", 0)
+                | ("bump_reductions", 1)
+                | ("loaded", 0)
+                | ("pre_loaded", 0)
+                | ("module_loaded", 1)
+                | ("function_exported", 3)
+                | ("get_module_info", 1 | 2)
+                | ("self", 0)
+                | ("node", 0 | 1)
+                | ("nodes", 0..=2)
+                | ("spawn", 1 | 3)
+                | ("spawn_link", 1 | 3)
+                | ("spawn_monitor", 1 | 3)
+                | ("spawn_opt", 2 | 4)
+                | ("link", 1 | 2)
+                | ("unlink", 1)
+                | ("resume_process", 1)
+                | ("trace_delivered", 1)
+                | ("system_profile", 0 | 2)
+                | ("monitor", 2 | 3)
+                | ("demonitor", 1 | 2)
+                | ("alias", 0 | 1)
+                | ("unalias", 1)
+                | ("register", 2)
+                | ("unregister", 1)
+                | ("whereis", 1)
+                | ("registered", 0)
+                | ("processes", 0)
+                | ("is_process_alive", 1)
+                | ("process_info", 1 | 2)
+                | ("process_flag", 2 | 3)
+                | ("group_leader", 0 | 2)
+                | ("send", 2 | 3)
+                | ("send_after", 3 | 4)
+                | ("start_timer", 3 | 4)
+                | ("cancel_timer", 1 | 2)
+                | ("read_timer", 1 | 2)
+                | ("make_ref", 0)
+                | ("yield", 0)
+                | ("hibernate", 3)
+                | ("halt", 0..=2)
+                | ("is_integer", 1 | 3)
+                | ("is_float", 1)
+                | ("is_number", 1)
+                | ("is_atom", 1)
+                | ("is_boolean", 1)
+                | ("is_binary", 1)
+                | ("is_bitstring", 1)
+                | ("is_list", 1)
+                | ("is_tuple", 1)
+                | ("is_map", 1)
+                | ("is_pid", 1)
+                | ("is_port", 1)
+                | ("is_reference", 1)
+                | ("is_function", 1 | 2)
+                | ("is_record", 1..=3)
+                | ("abs", 1)
+                | ("trunc", 1)
+                | ("round", 1)
+                | ("floor", 1)
+                | ("ceil", 1)
+                | ("float", 1)
+                | ("hd", 1)
+                | ("tl", 1)
+                | ("length", 1)
+                | ("size", 1)
+                | ("tuple_size", 1)
+                | ("byte_size", 1)
+                | ("bit_size", 1)
+                | ("map_size", 1)
+                | ("map_get", 2)
+                | ("is_map_key", 2)
+                | ("element", 2)
+                | ("setelement", 3)
+                | ("make_tuple", 2 | 3)
+                | ("append_element", 2)
+                | ("insert_element", 3)
+                | ("delete_element", 2)
+                | ("tuple_to_list", 1)
+                | ("list_to_tuple", 1)
+                | ("max", 2)
+                | ("min", 2)
+                | ("not", 1)
+                | ("and", 2)
+                | ("or", 2)
+                | ("xor", 2)
+                | ("+", 1 | 2)
+                | ("-", 1 | 2)
+                | ("*", 2)
+                | ("/", 2)
+                | ("div", 2)
+                | ("rem", 2)
+                | ("band", 2)
+                | ("bor", 2)
+                | ("bxor", 2)
+                | ("bsl", 2)
+                | ("bsr", 2)
+                | ("bnot", 1)
+                | ("==", 2)
+                | ("/=", 2)
+                | ("=:=", 2)
+                | ("=/=", 2)
+                | ("<", 2)
+                | ("=<", 2)
+                | (">", 2)
+                | (">=", 2)
+                | ("++", 2)
+                | ("--", 2)
+                | ("!", 2)
+        )
 }
 
 fn is_pure_native_bif_module(cs: Option<&CodeServer>, m_atom: u32, m_name: &str) -> bool {
