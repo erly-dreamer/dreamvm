@@ -501,8 +501,10 @@ pub fn decode_core_reload_msg_safe(
 /// Decodes ETF v131 wire bytes into a [`CoreClusterReloadMsg`], selecting
 /// `[safe]` atom-table lookup when `safe` is `true`.
 ///
-/// `bytes` must hold exactly one term; trailing bytes are rejected as
-/// `EtfDecode(BadArg)`, as `binary_to_term/1` rejects them.
+/// `bytes` must hold exactly one term, and trailing bytes are rejected as
+/// `EtfDecode(BadArg)`. This is the reload protocol's own framing rule: each
+/// control message is one whole frame. OTP's `binary_to_term/1` ignores
+/// trailing bytes.
 ///
 /// # Errors
 ///
@@ -1317,6 +1319,13 @@ impl CoreClusterReload {
         if !matches {
             return None;
         }
+        // A replayed prepare re-staged an operation this node had abandoned;
+        // handing off its decision settles that earlier self-abort.
+        self.aborted_locally.retain(|aborted| {
+            aborted.update_id != update_id
+                || aborted.kind != want
+                || aborted.coordinator != coordinator_node
+        });
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Prepared { staged, .. } => Some(staged),
             _ => None,
@@ -2005,8 +2014,9 @@ impl CoreClusterNode {
     ///
     /// On `RollbackCommit`, purges `old` and reloads its saved bytecode as a fresh
     /// generation. A successful reload retires the rolled-back generation too.
-    /// If reloading fails, the current generation stays active and the old slot
-    /// has already been purged.
+    /// Canary pins on `old` move to the restored generation. If reloading fails,
+    /// the current generation stays active and the old slot has already been
+    /// purged, together with its saved bytes and canary pins.
     ///
     /// The coordinator does not learn the result: this call is the only place a
     /// failed apply is reported.
@@ -2052,9 +2062,15 @@ impl CoreClusterNode {
                 if self.has_curr_epoch_pin(module) {
                     return Err(CoreCodeLoadError::PurgeBlockedByCanary(module.clone()));
                 }
-                let prev_curr_epoch = self.code_server.module_epoch_of(mod_atom);
-                // The code server loads the saved bytes as a fresh generation.
+                // Purging `old` retires its saved bytes and its canary pins (no pin
+                // remains on `curr`, checked above); the pins move to the
+                // restored generation only if the reload succeeds.
                 let _ = self.code_server.purge(mod_atom, |_| 0);
+                if let Some(entry) = self.generations.get_mut(module) {
+                    entry.1 = None;
+                }
+                let old_pins = self.canary_pins.remove(module);
+                // The code server loads the saved bytes as a fresh generation.
                 let restored = load_beam(
                     &mut self.code_server,
                     &self.atoms,
@@ -2063,12 +2079,9 @@ impl CoreClusterNode {
                 )?;
                 let _ = self.code_server.purge(mod_atom, |_| 0);
                 let restored_epoch = self.code_server.module_epoch_of(mod_atom);
-                if let Some(pins) = self.canary_pins.get_mut(module) {
-                    for ep in pins.values_mut() {
-                        if *ep < prev_curr_epoch {
-                            *ep = restored_epoch;
-                        }
-                    }
+                if let Some(mut pins) = old_pins {
+                    pins.values_mut().for_each(|ep| *ep = restored_epoch);
+                    self.canary_pins.insert(module.clone(), pins);
                 }
                 self.generations
                     .insert(module.clone(), (Some(old_bytes), None));
@@ -2886,6 +2899,22 @@ mod tests {
     }
 
     #[test]
+    fn prepare_decoder_checks_migration_before_copying_bytecode() {
+        let atoms = AtomTable::with_bootstrap();
+        // {hot_reload_prepare, 1, m, 42, 42}: both bytecode and migration are wrong.
+        let mut bytes = vec![131, 104, 5, 119, 18];
+        bytes.extend_from_slice(b"hot_reload_prepare");
+        bytes.extend_from_slice(&[97, 1, 119, 1, b'm', 97, 42, 97, 42]);
+        assert_eq!(
+            decode_core_reload_msg(&bytes, &atoms),
+            Err(CoreReloadCodecError::Malformed {
+                tag: TAG_PREPARE,
+                detail: "migration_fn",
+            })
+        );
+    }
+
+    #[test]
     fn late_decision_reports_divergence_only_for_the_abandoned_direction() {
         let now = Instant::now();
         let timeout = CoreClusterReloadConfig::default().prepare_timeout;
@@ -2910,6 +2939,27 @@ mod tests {
             node.on_message(commit, "n1@host", now),
             [CoreClusterReloadAction::Divergence { update_id: 5 }]
         );
+
+        // A replayed prepare re-stages the abandoned update; once its commit is
+        // handed off, a duplicate commit is a stray message, not a divergence.
+        let prepare = CoreClusterReloadMsg::Prepare {
+            update_id: 6,
+            module: "delete_reload_target".to_owned(),
+            bytecode: v2_bytes(),
+            migration_fn: None,
+        };
+        assert_eq!(node.on_message(prepare.clone(), "n1@host", now).len(), 1);
+        assert_eq!(node.machine.tick(now + timeout).len(), 1);
+        assert_eq!(node.on_message(prepare, "n1@host", now).len(), 1);
+        let commit = CoreClusterReloadMsg::Commit { update_id: 6 };
+        assert!(matches!(
+            node.on_message(commit.clone(), "n1@host", now).as_slice(),
+            [
+                CoreClusterReloadAction::Commit { .. },
+                CoreClusterReloadAction::DriveCodeChange { .. }
+            ]
+        ));
+        assert!(node.on_message(commit, "n1@host", now).is_empty());
     }
 
     #[test]
@@ -2953,8 +3003,12 @@ mod tests {
 
         // With a runner, the same module loads twice; rolling back without a
         // runner is refused before the old generation is purged.
-        node.load_local_beam_with_on_load(on_load_ok, |_| Ok(()))
-            .unwrap();
+        let load = |node: &mut CoreClusterNode| {
+            node.load_local_beam_with_on_load(on_load_ok, |_| Ok(()))
+                .unwrap();
+        };
+        load(&mut node);
+        assert!(node.pin_canary("on_load_ok", "first").is_some());
         node.apply_action_with_on_load(&commit, |_| Ok(())).unwrap();
         let rollback = CoreClusterReloadAction::RollbackCommit {
             module: "on_load_ok".to_owned(),
@@ -2962,6 +3016,27 @@ mod tests {
         };
         assert_eq!(node.apply_action(&rollback).err(), refused);
         assert!(node.code_server.get_old(mod_atom).is_some());
+
+        // A rejected rollback has purged `old`; its saved bytes and canary pin
+        // go with it, so they cannot block purging a later generation.
+        assert!(matches!(
+            node.apply_action_with_on_load(&rollback, |_| Err("refused".to_owned())),
+            Err(CoreCodeLoadError::OnLoadRejected { .. })
+        ));
+        assert!(node.code_server.get_old(mod_atom).is_none());
+        assert!(
+            node.canary_epoch_snapshot("on_load_ok")
+                .pinned_epochs
+                .is_empty()
+        );
+        assert_eq!(node.generations["on_load_ok"].1, None);
+        load(&mut node);
+        assert!(node.soft_purge_module("on_load_ok"));
+
+        // A successful rollback runs the runner and moves `old`'s pins onto the
+        // restored generation.
+        assert!(node.pin_canary("on_load_ok", "second").is_some());
+        load(&mut node);
         let mut ran = false;
         node.apply_action_with_on_load(&rollback, |_| {
             ran = true;
@@ -2972,5 +3047,7 @@ mod tests {
             ran,
             "rollback runs the on_load runner for the restored module"
         );
+        let snap = node.canary_epoch_snapshot("on_load_ok");
+        assert_eq!(snap.pinned_epochs["second"], snap.curr_epoch);
     }
 }
