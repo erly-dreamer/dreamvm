@@ -24,14 +24,20 @@ run(N) ->
                                     _Remaining -> Acc + 1
                                 end
                             end, 0, ToCancel),
-    Fired = collect(length(ToFire), 0),
+    Fired = collect(sets:from_list(ToFire), 0),
     {N, Fired, Cancelled}.
 
-collect(0, Acc) ->
-    Acc;
-collect(Remaining, Acc) ->
-    receive
-        {timeout, _Ref, ok} -> collect(Remaining - 1, Acc + 1)
-    after 60000 ->
-        Acc
+collect(Pending, Acc) ->
+    case sets:size(Pending) of
+        0 -> Acc;
+        Remaining ->
+            receive
+                {timeout, Ref, ok} ->
+                    case sets:is_element(Ref, Pending) of
+                        true -> collect(sets:del_element(Ref, Pending), Acc + 1);
+                        false -> error({unexpected_timer, Ref})
+                    end
+            after 60000 ->
+                error({timers_incomplete, Remaining})
+            end
     end.

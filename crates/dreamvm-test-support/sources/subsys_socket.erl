@@ -65,7 +65,7 @@ active_loop(Sock, Remaining, Bytes, Crc) ->
             active_loop(Sock, Remaining - 1, Bytes + iolist_size(Data),
                         erlang:crc32(Crc, Data));
         {tcp_closed, Sock} ->
-            {Bytes, Crc}
+            error({short_receive, Remaining, Bytes})
     end.
 
 client(Port, Repr, PktN, PktSize, Count) ->

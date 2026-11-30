@@ -66,7 +66,13 @@ read_probe(Count, TraceMode) when is_integer(Count), Count >= 0,
         1 -> 1 = erlang:trace(Port, true, [send, {tracer, self()}]);
         0 -> ok
     end,
-    read_probe_loop(Port, Count, Count, TraceMode),
+    try read_probe_loop(Port, Count, Count, TraceMode)
+    catch Class:Reason:Stack ->
+        %% Keep the original failure; a failed disable or close adds nothing.
+        _ = catch erlang:trace(Port, false, [send]),
+        _ = catch erlang:port_close(Port),
+        erlang:raise(Class, Reason, Stack)
+    end,
     case TraceMode of
         1 -> 1 = erlang:trace(Port, false, [send]);
         0 -> ok
@@ -81,12 +87,21 @@ read_probe_loop(Port, Remaining, Sequence, TraceMode) ->
     Output = {Port, {data, Payload}},
     case TraceMode of
         1 ->
+            %% Only this port's events are consumed, so unrelated mail stays
+            %% in the mailbox; its echo may not overtake its trace.
             ExpectedTrace = {trace, Port, send, {Port, {data, Payload}}, self()},
-            ActualTrace = receive TraceEvent -> TraceEvent after 1000 -> timeout end,
+            ActualTrace = receive
+                {trace, Port, _, _, _} = TraceEvent -> TraceEvent;
+                {Port, {data, _}} = Early -> error({output_before_trace, Early})
+            after 1000 -> error(missing_trace)
+            end,
             ExpectedTrace = ActualTrace;
         0 -> ok
     end,
-    ActualOutput = receive OutputEvent -> OutputEvent after 1000 -> timeout end,
+    ActualOutput = receive
+        {Port, {data, _}} = OutputEvent -> OutputEvent
+    after 1000 -> error(missing_output)
+    end,
     Output = ActualOutput,
     read_probe_loop(Port, Remaining - 1, Sequence - 1, TraceMode).
 

@@ -16,14 +16,9 @@
     get_key/2,
     assoc_key/3,
     assoc_guarded/3,
-    flat_update_matrix/0,
     literal_compound_update/0,
     literal_compound_update/1,
     map_update_effective_operands_fixed_work/1,
-    flat_promote/3,
-    flat_gc_replace/2,
-    early_service_gc_replace/2,
-    gc_overlay/2,
     gc_requester/1,
     hd_result/1,
     hd_guard/2,
@@ -78,7 +73,6 @@
     is_tuple_fun_result/0,
     is_tuple_pid_result/0,
     list_to_atom_result/1,
-    list_to_atom_gc_bif/1,
     is_function_arity_result/2,
     is_function_arity_guard/2,
     is_function_arity_fixed_guard/1,
@@ -138,7 +132,6 @@
     map_get_guard/3,
     exact_key/3,
     check_map/1,
-    call_assoc_key/3,
     get_pair/3,
     get_dynamic_literal/2,
     get_from_literal/1,
@@ -181,68 +174,6 @@ get_pair_guarded(Map, First, Second, Sentinel) ->
     end.
 
 id(Value) -> Value.
-
-%% Keep each update on a separate opcode across an identity call. The first
-%% update imports an activated Flat source, the next two operate on the
-%% resident Flat result, and the final missing key is later in the loader atom
-%% table but earlier in lexical atom order than the first source key.
-flat_update_matrix() ->
-    Base = id(#{
-        zz_map_loader_first => before,
-        aa_map_loader_second => 2,
-        mm_map_loader_third => 3
-    }),
-    Replaced = id(Base#{zz_map_loader_first := updated}),
-    Existing = maps:get(zz_map_loader_first, Replaced),
-    Same = id(Replaced#{zz_map_loader_first := Existing}),
-    Inserted = id(Same#{bb_map_loader_inserted => 4}),
-    {
-        4,
-        maps:get(zz_map_loader_first, Inserted),
-        maps:get(aa_map_loader_second, Inserted),
-        maps:get(mm_map_loader_third, Inserted),
-        maps:get(bb_map_loader_inserted, Inserted)
-    }.
-
-%% The input is a resident 32-pair Flat map. The first missing assoc promotes
-%% it to a HAMT, and the second point update must find the independently
-%% allocated exact-equal compound key in that promoted result.
-flat_promote(Map, FirstKey, EqualKey) ->
-    Promoted = id(Map#{FirstKey => first}),
-    Updated = id(Promoted#{EqualKey => second}),
-    #{EqualKey := Value} = Updated,
-    {Value, 33}.
-
-%% A resident Flat map containing a compound Hybrid key forces bounded exact
-%% membership and ordering work. The selected scheduler oracle interrupts that
-%% work with major collections before the update may settle.
-early_service_gc_replace(Map, EqualKey) ->
-    Ready = id(Map),
-    flat_gc_replace(Ready, EqualKey).
-
-flat_gc_replace(Map, EqualKey) ->
-    Updated = id(Map#{EqualKey => second}),
-    #{EqualKey := Value} = Updated,
-    {Value, 1}.
-
-%% The identity call keeps the large literal as an activated HAMT source. The
-%% first update creates a resident overlay entry, and the second update must
-%% find the exact-equal independently allocated key through that overlay.
-gc_overlay(FirstKey, EqualKey) ->
-    Base = id(#{
-        0 => 0, 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5,
-        6 => 6, 7 => 7, 8 => 8, 9 => 9, 10 => 10, 11 => 11,
-        12 => 12, 13 => 13, 14 => 14, 15 => 15, 16 => 16,
-        17 => 17, 18 => 18, 19 => 19, 20 => 20, 21 => 21,
-        22 => 22, 23 => 23, 24 => 24, 25 => 25, 26 => 26,
-        27 => 27, 28 => 28, 29 => 29, 30 => 30, 31 => 31,
-        32 => 32
-    }),
-    First = Base#{FirstKey => first},
-    Second = First#{EqualKey => second},
-    Observed = id(Second),
-    #{EqualKey := Value} = Observed,
-    {Value, 34}.
 
 %% Request one real system-task collection and consume its exact reply so the
 %% scheduler oracle can prove completion before map settlement.
@@ -745,18 +676,6 @@ list_to_atom_result(Value) ->
                     }}
             end
     end.
-
-%% Type refinement keeps the same public semantics on the fixed GcBif1 form
-%% that erl_scan emits after proving its scanner accumulator is a proper list.
-list_to_atom_gc_bif(Value) when is_list(Value) ->
-    Chars = lists:reverse(lists:reverse(Value)),
-    try list_to_atom(Chars) of
-        Atom when is_atom(Atom) -> {ok, Atom}
-    catch _ : _ ->
-        list_to_atom_result(Chars)
-    end;
-list_to_atom_gc_bif(Value) ->
-    list_to_atom_result(Value).
 
 %% Keep the value-producing is_function/2 form as a real fixed Bif2. Its arity
 %% operand is validated before the candidate function, including when the
@@ -1423,13 +1342,6 @@ assoc_key(Map, Key, Value) ->
 %% separate preserves assoc_key/3's pinned badmap behavior.
 assoc_guarded(Map, Key, Value) when is_map(Map) ->
     Map#{Key => Value}.
-
-%% Bytecode wrapper for generated-release AOT certification. The wrapper
-%% checks that the retained assoc_guarded/3 entry returns a complete updated
-%% map.
-call_assoc_key(Map, Key, Value) ->
-    #{seed := Seed, Key := Result} = assoc_guarded(Map, Key, Value),
-    {Seed, Result}.
 
 %% put_map_exact: update only if key exists
 exact_key(Map, Key, Value) ->

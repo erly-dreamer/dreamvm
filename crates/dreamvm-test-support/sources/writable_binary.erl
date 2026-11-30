@@ -34,7 +34,7 @@
 %%   bs_init_writable.
 %%   ...
 %%   {bs_create_bin,{f,0},...,{list,[{atom,private_append},...]}}.
-build(N) ->
+build(N) when is_integer(N), N >= 0 ->
     build(N, 0, <<>>).
 
 build(Max, Max, Acc) ->

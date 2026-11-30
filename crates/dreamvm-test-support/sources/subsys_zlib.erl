@@ -3,10 +3,10 @@
 %% Each of `Iters` passes runs both the one-shot API (zlib:gzip/1) and the
 %% streaming API (zlib:open + deflateInit/deflate/deflateEnd over `ChunkSize`
 %% iodata chunks) over the same deterministic `Bytes`-long payload, then
-%% gunzips the one-shot output back and folds a crc32 over the recovered
-%% plaintext.
+%% gunzips the one-shot output back and uncompresses the streamed output,
+%% folding a crc32 over each recovered plaintext.
 %%
-%% The gated answer is the SEMANTIC differential -- {Size, RoundTripCrc} --
+%% The gated answer is the SEMANTIC differential -- {Size, RoundTripCrc, StreamRoundTripCrc} --
 %% which any conforming zlib reproduces byte-for-byte on the decompressed
 %% side. The compressed byte lengths (OneShotSize, StreamSize) are returned
 %% too but are advisory: two different libz builds can emit different
@@ -18,8 +18,9 @@
 run(Bytes, ChunkSize, Iters) ->
     Data = payload(Bytes),
     Chunks = chunkify(Data, ChunkSize),
-    {RtCrc, OneShotSize, StreamSize} = loop(Iters, Data, Chunks, {0, 0, 0}),
-    {byte_size(Data), RtCrc, OneShotSize, StreamSize}.
+    {RtCrc, StreamRtCrc, OneShotSize, StreamSize} =
+        loop(Iters, Data, Chunks, {0, 0, 0, 0}),
+    {byte_size(Data), RtCrc, StreamRtCrc, OneShotSize, StreamSize}.
 
 loop(0, _Data, _Chunks, Acc) ->
     Acc;
@@ -27,7 +28,9 @@ loop(N, Data, Chunks, _Acc) ->
     One = zlib:gzip(Data),
     Stream = stream_deflate(Chunks),
     RtCrc = erlang:crc32(zlib:gunzip(One)),
-    loop(N - 1, Data, Chunks, {RtCrc, byte_size(One), byte_size(Stream)}).
+    StreamRtCrc = erlang:crc32(zlib:uncompress(Stream)),
+    loop(N - 1, Data, Chunks,
+         {RtCrc, StreamRtCrc, byte_size(One), byte_size(Stream)}).
 
 stream_deflate(Chunks) ->
     Z = zlib:open(),

@@ -75,12 +75,18 @@ suspended_parent_shutdown(Start) ->
 
 parent_shutdown(Start, Mode) ->
     Self = self(),
-    Parent = spawn(fun() ->
+    {Parent, ParentRef} = spawn_monitor(fun() ->
                            {ok, Pid} = Start(Self),
                            Self ! {server, self(), Pid},
                            receive stop -> exit(shutdown) end
                    end),
-    Pid = receive {server, Parent, P} -> P end,
+    Pid = receive
+        {server, Parent, P} -> P;
+        {'DOWN', ParentRef, process, Parent, StartFailure} ->
+            error({parent_start_failed, StartFailure})
+    after 10000 -> error(parent_start_timeout)
+    end,
+    erlang:demonitor(ParentRef, [flush]),
     Ref = erlang:monitor(process, Pid),
     case Mode of
         suspended -> ok = sys:suspend(Pid);

@@ -93,7 +93,7 @@ bind_type() ->
     Events = collect(6),
     ok = logger:remove_handler(system_flag_probe),
     ok = logger:set_handler_config(default, level, DefaultLevel),
-    Rows ++ [length(Events) | [event_shape(E) || E <- lists:sublist(Events, 1)]].
+    Rows ++ [length(Events) | [event_shape(E) || E <- Events]].
 
 collect(0) -> [];
 collect(N) ->

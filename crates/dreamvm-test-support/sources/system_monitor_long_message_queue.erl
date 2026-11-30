@@ -35,24 +35,33 @@ run() ->
     [Victim ! {msg, N} || N <- lists:seq(1, 8)],
 
     %% Wait for the `true` edge.
-    Victim2True = await_edge(true),
-    true = (Victim2True =:= Victim),
+    Victim = await_edge(true),
 
     %% Tell the victim to drain its mailbox down to <= Off (2). The low
     %% watermark crossing fires {monitor, Victim, long_message_queue, false}.
     Victim ! drain,
-    Victim2False = await_edge(false),
-    true = (Victim2False =:= Victim),
+    Victim = await_edge(false),
 
+    %% The pair is exact: no further edge may follow.
+    receive
+        {monitor, _, long_message_queue, Extra} ->
+            erlang:system_monitor(undefined),
+            error({extra_long_message_queue_edge, Extra})
+    after 200 -> ok
+    end,
     erlang:system_monitor(undefined),
     pass.
 
-%% Block for the next {monitor, Pid, long_message_queue, Bool} with the given
-%% Bool; return Pid. Fail loudly on timeout so a missing edge is an exception.
+%% Take the next {monitor, Pid, long_message_queue, _} edge whatever its
+%% Boolean, so an out-of-order edge fails; return Pid. Fail loudly on timeout
+%% so a missing edge is an exception.
 await_edge(Bool) ->
     receive
         {monitor, Pid, long_message_queue, Bool} ->
-            Pid
+            Pid;
+        {monitor, _Pid, long_message_queue, Other} ->
+            erlang:system_monitor(undefined),
+            error({unexpected_long_message_queue_edge, Bool, Other})
     after 3000 ->
         erlang:system_monitor(undefined),
         error({missing_long_message_queue_edge, Bool})

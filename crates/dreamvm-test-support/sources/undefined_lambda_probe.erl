@@ -40,8 +40,14 @@ target_fun_binary() ->
     {Pid, Ref} = spawn_monitor(fun() ->
                                        Self ! {bin, term_to_binary(undefined_lambda_target:make(7))}
                                end),
-    Bin = receive {bin, B} -> B end,
-    receive {'DOWN', Ref, process, Pid, _} -> ok end,
+    Bin = receive
+        {bin, B} -> B;
+        {'DOWN', Ref, process, Pid, Early} -> error({worker_exited_early, Early})
+    after 10000 -> error(worker_timeout)
+    end,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok
+    after 10000 -> error(worker_exit_timeout)
+    end,
     unload_target(),
     Bin.
 
@@ -55,8 +61,14 @@ unload_target() ->
 scratch(Thunk) ->
     Self = self(),
     {Pid, Ref} = spawn_monitor(fun() -> Self ! {scratch, Thunk()} end),
-    receive {scratch, Result} -> ok end,
-    receive {'DOWN', Ref, process, Pid, _} -> ok end,
+    Result = receive
+        {scratch, R} -> R;
+        {'DOWN', Ref, process, Pid, Early} -> error({worker_exited_early, Early})
+    after 10000 -> error(worker_timeout)
+    end,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok
+    after 10000 -> error(worker_exit_timeout)
+    end,
     Result.
 
 rename(Bin, Name) ->
@@ -85,6 +97,12 @@ no_handler(Fun) ->
                                        process_flag(error_handler, undefined_lambda_no_handler),
                                        Self ! {no_handler, outcome(fun() -> Fun() end)}
                                end),
-    receive {no_handler, Outcome} -> Outcome end,
-    receive {'DOWN', Ref, process, Pid, _} -> ok end,
+    Outcome = receive
+        {no_handler, O} -> O;
+        {'DOWN', Ref, process, Pid, Early} -> error({worker_exited_early, Early})
+    after 10000 -> error(worker_timeout)
+    end,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok
+    after 10000 -> error(worker_exit_timeout)
+    end,
     Outcome.

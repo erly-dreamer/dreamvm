@@ -64,7 +64,7 @@ active_loop(Sock, Expected, Bytes, Crc) ->
             active_loop(Sock, Expected, Bytes + byte_size(Data),
                         erlang:crc32(Crc, Data));
         {ssl_closed, Sock} ->
-            {Bytes, Crc}
+            error({short_receive, Expected, Bytes})
     end.
 
 client(Port, PktSize, Count) ->

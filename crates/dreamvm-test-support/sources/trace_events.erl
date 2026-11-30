@@ -165,16 +165,19 @@ message_process_dump() ->
     NonemptyDump = {'andalso',{is_binary,{process_dump}},
         {'>',{byte_size,{process_dump}},0}},
     Spec = [{['_','$1'],[{'=:=','$1',hit}],[{message,NonemptyDump}]}],
-    1 = erlang:trace_pattern(send, Spec, []),
-    1 = erlang:trace(P, true, [send]),
-    P ! send,
-    receive {done,P} -> ok after 10000 -> error(worker_timeout) end,
-    Ref = erlang:trace_delivered(P),
-    receive {trace_delivered,P,Ref} -> ok after 10000 -> error(trace_timeout) end,
-    Events = message_dump_events(P, Parent),
-    1 = erlang:trace(P, false, [send]),
-    1 = erlang:trace_pattern(send, true, []),
-    P ! stop,
+    Events = try
+        1 = erlang:trace_pattern(send, Spec, []),
+        1 = erlang:trace(P, true, [send]),
+        P ! send,
+        receive {done,P} -> ok after 10000 -> error(worker_timeout) end,
+        Ref = erlang:trace_delivered(P),
+        receive {trace_delivered,P,Ref} -> ok after 10000 -> error(trace_timeout) end,
+        message_dump_events(P, Parent)
+    after
+        erlang:trace(P, false, [all]),
+        1 = erlang:trace_pattern(send, true, []),
+        P ! stop
+    end,
     receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
     io:format("PROCESS_DUMP=~0p~n", [Events]).
 
@@ -238,11 +241,14 @@ message_trace_actions() ->
             default -> default;
             named -> trace:session_create(message_actions, self(), [])
         end,
-        lists:foreach(fun(Mode) -> message_trace_action(Session, Named, Mode) end,
-                      [enable, enable_for, disable, disable_for, trace, trace_for]),
-        case Session of
-            default -> ok;
-            _ -> true = trace:session_destroy(Session)
+        try
+            lists:foreach(fun(Mode) -> message_trace_action(Session, Named, Mode) end,
+                          [enable, enable_for, disable, disable_for, trace, trace_for])
+        after
+            case Session of
+                default -> ok;
+                _ -> true = trace:session_destroy(Session)
+            end
         end
     end, [default, named]),
     ok.
@@ -316,44 +322,49 @@ message_trace_tracer(Named, Kind) ->
         invalid -> {tracer, 42}
     end,
     Spec = [{['_',hit],[],[{message,{trace,[],{const,[Tracer]}}}]}],
-    case Session of
-        default ->
-            1 = erlang:trace_pattern(send, Spec, []),
-            1 = erlang:trace(P, true, [send]);
-        _ ->
-            1 = trace:send(Session, Spec, []),
-            1 = trace:process(Session, P, true, [send])
+    Result = try
+        case Session of
+            default ->
+                1 = erlang:trace_pattern(send, Spec, []),
+                1 = erlang:trace(P, true, [send]);
+            _ ->
+                1 = trace:send(Session, Spec, []),
+                1 = trace:process(Session, P, true, [send])
+        end,
+        P ! send,
+        receive {done,P} -> ok after 10000 -> error(worker_timeout) end,
+        receive hit -> ok after 10000 -> error(payload_timeout) end,
+        Ref = erlang:trace_delivered(P),
+        receive {trace_delivered,P,Ref} -> ok after 10000 -> error(trace_timeout) end,
+        OldEvents = message_dump_events(P, Parent),
+        Info = case Session of
+            default -> erlang:trace_info(P, tracer);
+            _ -> trace:info(Session, P, tracer)
+        end,
+        Other ! {finish, Parent},
+        Raw = receive {events, Messages} -> Messages
+              after 5000 -> error(collector_timeout)
+              end,
+        NewEvents = lists:map(fun
+            ({trace, Tracee, send, Message, Target})
+              when Tracee =:= P, Target =:= Parent -> {send,Message};
+            ({trace, Tracee, send, Message, Target, Res})
+              when Tracee =:= P, Target =:= Parent -> {send,Message,Res}
+        end, Raw),
+        {Info =:= {tracer,Other}, OldEvents, NewEvents}
+    after
+        case Session of
+            default ->
+                erlang:trace(P, false, [all]),
+                1 = erlang:trace_pattern(send, true, []);
+            _ -> true = trace:session_destroy(Session)
+        end,
+        P ! stop,
+        exit(Other, kill)
     end,
-    P ! send,
-    receive {done,P} -> ok after 10000 -> error(worker_timeout) end,
-    receive hit -> ok after 10000 -> error(payload_timeout) end,
-    Ref = erlang:trace_delivered(P),
-    receive {trace_delivered,P,Ref} -> ok after 10000 -> error(trace_timeout) end,
-    OldEvents = message_dump_events(P, Parent),
-    Info = case Session of
-        default -> erlang:trace_info(P, tracer);
-        _ -> trace:info(Session, P, tracer)
-    end,
-    Other ! {finish, Parent},
-    Raw = receive {events, Messages} -> Messages
-          after 5000 -> error(collector_timeout)
-          end,
-    NewEvents = lists:map(fun
-        ({trace, Tracee, send, Message, Target})
-          when Tracee =:= P, Target =:= Parent -> {send,Message};
-        ({trace, Tracee, send, Message, Target, Result})
-          when Tracee =:= P, Target =:= Parent -> {send,Message,Result}
-    end, Raw),
-    case Session of
-        default ->
-            1 = erlang:trace(P, false, [all]),
-            1 = erlang:trace_pattern(send, true, []);
-        _ -> true = trace:session_destroy(Session)
-    end,
-    P ! stop,
     receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
-    io:format("TRACE_TRACER=~w~n",
-              [{Named,Kind,Info =:= {tracer,Other},OldEvents,NewEvents}]).
+    {InfoMatches, Old, New} = Result,
+    io:format("TRACE_TRACER=~w~n", [{Named,Kind,InfoMatches,Old,New}]).
 
 %% Receive TRACE programs have no current process for trace-changing actions.
 receive_trace_tracers() ->
