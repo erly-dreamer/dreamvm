@@ -18,7 +18,8 @@ use dreamvm_core_word::{AtomTable, RawWord, SMALL_MAX, SMALL_MIN};
 use dreamvm_nif::{
     BeamDecode, BeamEncode, BigInt, Bytes, CoreDecodeError, FlatMapFieldCache, HeapMutSink,
     NifResource, OwnedTerm, Resource, TermSink, TurnByteScratch, TurnDecoder,
-    beam_decode_struct_ic_probe, beam_encode_tuple_probe, encode_to_bif_ctx, encode_to_detached_slab,
+    beam_decode_struct_ic_probe, beam_encode_tuple_probe, encode_to_bif_ctx,
+    encode_to_detached_slab,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResource};
 use erly_symbols::Atom;
@@ -564,3 +565,71 @@ fn unit_encodes_as_empty_tuple_matching_sdk_contract() {
         .unwrap();
 }
 
+/// What a failed placement must leave untouched in the destination heap.
+fn placement_state(owner: &RegionOwner) -> (usize, usize, usize, usize) {
+    (
+        owner.young_top,
+        owner.bins.slots.len(),
+        owner.bin_vheap_young,
+        owner.cold.len(),
+    )
+}
+
+#[test]
+fn malformed_detached_slab_leaves_destination_heap_unchanged() {
+    use dreamvm_core_word::{HDR_REFC_BIN, HDR_SUBTAG_MASK, TAG_HEADER, TAG_MASK};
+    use dreamvm_nif::copy_detached_slab_into_heap;
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let shared_res = Arc::new(SharedColdResourceTable::new());
+    let value = (
+        CoreResource::new(SessionState(7)),
+        Bytes::from(vec![0x5A_u8; 100]),
+    );
+    let encode = || {
+        encode_to_detached_slab(&value, Arc::clone(&atoms), Some(Arc::clone(&shared_res)))
+            .expect("encode slab")
+    };
+    let refc_header = |words: &[RawWord]| {
+        words
+            .iter()
+            .position(|w| (w.0 & TAG_MASK) == TAG_HEADER && (w.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN)
+            .expect("slab holds a refc binary")
+    };
+
+    // An unknown binary slot is found only after every word is placed.
+    let mut bad_slot = encode();
+    assert!(!bad_slot.cold_refs.is_empty(), "slab carries the resource");
+    let at = refc_header(&bad_slot.words);
+    bad_slot.words[at + 1] = RawWord(9_999);
+
+    // A trailing float header whose body word is missing: its traced range
+    // is empty, so only the whole-extent check catches it.
+    let mut truncated = encode();
+    truncated.words.push(RawWord::float_header());
+
+    // Young capacity 1024 places into young space; capacity 2 into overflow.
+    for capacity in [1024, 2] {
+        for slab in [&bad_slot, &truncated] {
+            let mut owner = RegionOwner::with_capacity(capacity, 0);
+            let before = placement_state(&owner);
+            let (res, overflow) = owner
+                .with_heap_mut(|h| copy_detached_slab_into_heap(slab, h))
+                .expect("heap scope");
+            assert!(res.is_err(), "malformed slab is refused");
+            assert!(overflow.is_none(), "refused placement leaves no overflow");
+            assert_eq!(placement_state(&owner), before);
+        }
+
+        let mut owner = RegionOwner::with_capacity(capacity, 0);
+        let before = placement_state(&owner);
+        let (res, _) = owner
+            .with_heap_mut(|h| copy_detached_slab_into_heap(&encode(), h))
+            .expect("heap scope");
+        res.expect("well-formed slab is placed");
+        let after = placement_state(&owner);
+        assert_eq!(after.1, before.1 + 1, "binary backing registered");
+        assert!(after.2 > before.2, "binary bytes accounted");
+        assert!(after.3 > before.3, "resource custody taken");
+    }
+}

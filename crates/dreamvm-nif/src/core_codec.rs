@@ -2163,30 +2163,7 @@ pub fn owner_into_detached_slab(
     let used = owner.young_top;
     owner.young.truncate(used);
     owner.young_top = 0;
-    {
-        let words = &mut owner.young[..];
-        let mut at = 0;
-        while at < words.len() {
-            let first = words[at];
-            if (first.0 & TAG_MASK) != TAG_HEADER {
-                let pair = words
-                    .get_mut(at..at + 2)
-                    .ok_or(CoreEncodeError::SystemLimit)?;
-                pair[0] = swizzle(pair[0]);
-                pair[1] = swizzle(pair[1]);
-                at += 2;
-            } else {
-                let layout = decode_header_layout(first.0).ok_or(CoreEncodeError::SystemLimit)?;
-                let traced = words
-                    .get_mut(at + layout.traced_start..at + layout.traced_end)
-                    .ok_or(CoreEncodeError::SystemLimit)?;
-                for slot in traced {
-                    *slot = swizzle(*slot);
-                }
-                at += layout.total_words;
-            }
-        }
-    }
+    relocate_slab_slice(&mut owner.young, swizzle)?;
     slab.cold_refs = owner.cold.iter_carriers().cloned().collect();
     slab.bins = std::mem::replace(&mut owner.bins, OffHeapBinTable::new());
     slab.words = std::mem::replace(&mut owner.young, ProcWordVec::new_in(OriginAlloc::new()));
@@ -2197,72 +2174,32 @@ pub fn owner_into_detached_slab(
 /// Copy a `SPACE_DETACHED` [`DetachedTermSlab`] into a target [`HeapMut`] (`SPACE_YOUNG`
 /// or `OverflowScratch`) in a single linear pass, supporting all OTP 29 boxed layouts.
 ///
+/// Every word is placed and checked before anything is published, so an error
+/// leaves `dst`'s allocation top, overflow, binaries, byte accounting and cold
+/// custody unchanged.
+///
 /// # Errors
 ///
-/// Returns [`CoreEncodeError::SystemLimit`] if a slab object header or binary slot is invalid.
+/// Returns [`CoreEncodeError::SystemLimit`] if a slab object header, extent or binary slot is
+/// invalid.
 pub fn copy_detached_slab_into_heap(
     slab: &DetachedTermSlab,
     dst: &mut HeapMut<'_>,
 ) -> Result<RawWord, CoreEncodeError> {
-    for cold in &slab.cold_refs {
-        dst.cold.insert_clone(cold);
-    }
     if !slab.root.is_direct_ptr() || slab.words.is_empty() {
         return Ok(slab.root);
     }
-    let mut refc_patches: Vec<(usize, u32)> = Vec::new();
-    if !slab.bins.slots.is_empty() {
-        let mut at = 0;
-        while at < slab.words.len() {
-            let first = slab.words[at];
-            if (first.0 & TAG_MASK) != TAG_HEADER {
-                at += 2;
-            } else {
-                let layout = decode_header_layout(first.0).ok_or(CoreEncodeError::SystemLimit)?;
-                if (first.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN {
-                    let byte_len = RawWord::header_payload(first.0);
-                    let src_id = slab
-                        .words
-                        .get(at + 1)
-                        .ok_or(CoreEncodeError::SystemLimit)?
-                        .0 as usize;
-                    let backing = slab
-                        .bins
-                        .slots
-                        .get(src_id)
-                        .and_then(|s| s.backing.as_ref())
-                        .ok_or(CoreEncodeError::SystemLimit)?;
-                    let shared = match backing {
-                        BinBacking::Shared(arc) => {
-                            if byte_len == arc.len() {
-                                Arc::clone(arc)
-                            } else {
-                                Arc::new(arc.prefix(byte_len).ok_or(CoreEncodeError::SystemLimit)?)
-                            }
-                        }
-                        BinBacking::Writable(vec) => Arc::new(alloc_tracked_bin_box(
-                            vec.get(..byte_len).ok_or(CoreEncodeError::SystemLimit)?,
-                        )),
-                    };
-                    let new_id = dst.bins.alloc_shared_arc(shared);
-                    dst.note_refc_bin_young(byte_len);
-                    refc_patches.push((at + 1, new_id));
-                }
-                at += layout.total_words;
-            }
-        }
-    }
-
     let len = slab.words.len();
     let top = dst.young_top;
-    if let Some(end) = top.checked_add(len)
-        && let Some(target) = dst.young.get_mut(top..end)
-    {
+    let young_end = top.checked_add(len).filter(|&end| end <= dst.young.len());
+
+    // Place into young free space (above `young_top`, so still unpublished) or
+    // into a local buffer bound for the overflow scratch.
+    let mut overflow_words = Vec::new();
+    let overflow_base = dst.overflow.as_ref().map_or(0, |ov| ov.words.len());
+    let (root, refc_headers) = if let Some(end) = young_end {
+        let target = &mut dst.young[top..end];
         target.copy_from_slice(&slab.words);
-        dst.young_top = end;
-        for (off, new_id) in refc_patches {
-            target[off] = RawWord(u64::from(new_id));
-        }
         let relocate = |w: RawWord| -> RawWord {
             if w.is_direct_ptr() && w.ptr_space() == SPACE_DETACHED {
                 RawWord::direct(w.tag(), SPACE_YOUNG, top + w.ptr_index())
@@ -2270,37 +2207,87 @@ pub fn copy_detached_slab_into_heap(
                 w
             }
         };
-        relocate_slab_slice(target, relocate)?;
-        return Ok(relocate(slab.root));
-    }
-
-    let ov = dst.overflow_mut();
-    let base = ov.words.len();
-    ov.words.extend_from_slice(&slab.words);
-    let target = &mut ov.words[base..base + len];
-    for (off, new_id) in refc_patches {
-        target[off] = RawWord(u64::from(new_id));
-    }
-    let relocate = |w: RawWord| -> RawWord {
-        if w.is_direct_ptr() && w.ptr_space() == SPACE_DETACHED {
-            RawWord::overflow_ref(w.tag(), base + w.ptr_index())
-        } else {
-            w
-        }
+        let refc_headers = relocate_slab_slice(target, relocate)?;
+        (relocate(slab.root), refc_headers)
+    } else {
+        overflow_words.extend_from_slice(&slab.words);
+        let relocate = |w: RawWord| -> RawWord {
+            if w.is_direct_ptr() && w.ptr_space() == SPACE_DETACHED {
+                RawWord::overflow_ref(w.tag(), overflow_base + w.ptr_index())
+            } else {
+                w
+            }
+        };
+        let refc_headers = relocate_slab_slice(&mut overflow_words, relocate)?;
+        (relocate(slab.root), refc_headers)
     };
-    relocate_slab_slice(target, relocate)?;
-    Ok(relocate(slab.root))
+    let backings = refc_headers
+        .iter()
+        .map(|&at| slab_refc_backing(slab, at))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Publish.
+    for cold in &slab.cold_refs {
+        dst.cold.insert_clone(cold);
+    }
+    for (&at, (shared, byte_len)) in refc_headers.iter().zip(backings) {
+        let id = RawWord(u64::from(dst.bins.alloc_shared_arc(shared)));
+        dst.note_refc_bin_young(byte_len);
+        match young_end {
+            Some(_) => dst.young[top + at + 1] = id,
+            None => overflow_words[at + 1] = id,
+        }
+    }
+    match young_end {
+        Some(end) => dst.young_top = end,
+        None => dst.overflow_mut().words.extend_from_slice(&overflow_words),
+    }
+    Ok(root)
 }
 
+/// The shared backing and byte length of the refc binary whose header is
+/// `slab.words[at]`.
+fn slab_refc_backing(
+    slab: &DetachedTermSlab,
+    at: usize,
+) -> Result<(Arc<TrackedBinBox>, usize), CoreEncodeError> {
+    let byte_len = RawWord::header_payload(slab.words[at].0);
+    let src_id = slab
+        .words
+        .get(at + 1)
+        .ok_or(CoreEncodeError::SystemLimit)?
+        .0 as usize;
+    let backing = slab
+        .bins
+        .slots
+        .get(src_id)
+        .and_then(|s| s.backing.as_ref())
+        .ok_or(CoreEncodeError::SystemLimit)?;
+    let shared = match backing {
+        BinBacking::Shared(arc) if byte_len == arc.len() => Arc::clone(arc),
+        BinBacking::Shared(arc) => {
+            Arc::new(arc.prefix(byte_len).ok_or(CoreEncodeError::SystemLimit)?)
+        }
+        BinBacking::Writable(vec) => Arc::new(alloc_tracked_bin_box(
+            vec.get(..byte_len).ok_or(CoreEncodeError::SystemLimit)?,
+        )),
+    };
+    Ok((shared, byte_len))
+}
+
+/// Relocate every traced slot of the heap objects laid out in `words`, checking
+/// that each object lies wholly inside `words`, and return the offsets of the
+/// refc-binary headers.
 fn relocate_slab_slice(
-    target: &mut [RawWord],
+    words: &mut [RawWord],
     relocate: impl Fn(RawWord) -> RawWord,
-) -> Result<(), CoreEncodeError> {
+) -> Result<Vec<usize>, CoreEncodeError> {
+    let mut refc_headers = Vec::new();
     let mut at = 0;
-    while at < target.len() {
-        let first = target[at];
+    while at < words.len() {
+        let first = words[at];
         if (first.0 & TAG_MASK) != TAG_HEADER {
-            let pair = target
+            let pair = words
                 .get_mut(at..at + 2)
                 .ok_or(CoreEncodeError::SystemLimit)?;
             pair[0] = relocate(pair[0]);
@@ -2308,16 +2295,23 @@ fn relocate_slab_slice(
             at += 2;
         } else {
             let layout = decode_header_layout(first.0).ok_or(CoreEncodeError::SystemLimit)?;
-            let traced = target
-                .get_mut(at + layout.traced_start..at + layout.traced_end)
+            let object = at
+                .checked_add(layout.total_words)
+                .and_then(|end| words.get_mut(at..end))
+                .ok_or(CoreEncodeError::SystemLimit)?;
+            let traced = object
+                .get_mut(layout.traced_start..layout.traced_end)
                 .ok_or(CoreEncodeError::SystemLimit)?;
             for slot in traced {
                 *slot = relocate(*slot);
             }
+            if (first.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN {
+                refc_headers.push(at);
+            }
             at += layout.total_words;
         }
     }
-    Ok(())
+    Ok(refc_headers)
 }
 
 /// Encode `value` directly into a self-contained `SPACE_DETACHED` [`DetachedTermSlab`]
