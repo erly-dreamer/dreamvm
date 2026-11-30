@@ -201,3 +201,28 @@ fn the_last_handle_dropped_after_vm_stop_runs_the_destructor_once() {
     drop(term_from_vm);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
+
+/// Stopping the VM releases the terms it still holds, such as a persistent
+/// term naming the resource, so the last Rust handle then ends the resource.
+#[test]
+fn a_stopped_vm_releases_the_resource_terms_it_held() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resource = Resource::new_unregistered(CountsDrops(Arc::clone(&drops)));
+    let vm = Vm::start_blocking(VmConfig::new().with_beam_bytes(
+        dreamvm_test_support::fixtures::fixture_bytes("resource_identity_probe").to_vec(),
+    ))
+    .expect("VM boots");
+    let kept: bool = vm
+        .node()
+        .eval_blocking(
+            "resource_identity_probe",
+            "keep",
+            std::slice::from_ref(&resource),
+            TIMEOUT,
+        )
+        .expect("resource_identity_probe:keep/1");
+    assert!(kept);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    drop(resource);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}

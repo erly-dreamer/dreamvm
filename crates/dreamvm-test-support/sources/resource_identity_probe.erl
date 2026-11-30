@@ -10,7 +10,7 @@
 %% lives until the service collects that message, so the release check never
 %% sends its resource to the service.
 -module(resource_identity_probe).
--export([check/3, check_revival/2, check_close/1, check_release/1]).
+-export([check/3, check_revival/2, check_close/1, check_release/1, keep/1]).
 
 -compile({no_inline, [id/1]}).
 
@@ -70,6 +70,11 @@ check_release(Server) ->
     Stale = binary_to_term(Bin),
     [{released_is_reference, is_reference(Stale)},
      {released_read, gen_server:call(Server, {read, Stale}) =:= stale}].
+
+%% Keeps a resource term in a persistent term, which lives until the VM stops.
+keep(Resource) ->
+    persistent_term:put({?MODULE, kept}, Resource),
+    true.
 
 %% A short-lived process fetches the reply and hands back only its bytes, so
 %% no BEAM copy of the resource outlives it.

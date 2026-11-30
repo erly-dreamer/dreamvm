@@ -2245,6 +2245,8 @@ impl CoreNodeInner {
             }
         }
         if !self.attached {
+            #[cfg(feature = "grains")]
+            crate::grain_beam::unregister_beam_vm_attachment(&self.atoms);
             self.resources.fence_all_native_callables();
             let _ = self.resources.close();
         }

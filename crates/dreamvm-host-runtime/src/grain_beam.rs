@@ -97,6 +97,18 @@ pub(crate) fn register_beam_vm_attachment(
     );
 }
 
+/// Forgets the attachment of a VM that is shutting down. The attachment holds the VM's
+/// code server strongly, so leaving it would keep every table the code server owns (the
+/// shared resource table, literals, ETS, persistent terms) alive after the VM stops.
+pub(crate) fn unregister_beam_vm_attachment(atoms: &AtomTable) {
+    let key = core::ptr::from_ref(atoms) as usize;
+    let removed = BEAM_VM_ATTACHMENTS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&key);
+    drop(removed);
+}
+
 pub(crate) type BeamVmHandles = (
     Arc<AtomTable>,
     Arc<PidSlotDirectory>,
