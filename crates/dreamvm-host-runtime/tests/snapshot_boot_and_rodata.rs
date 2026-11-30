@@ -653,12 +653,24 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
             // 7. Verify resident `snap_server` (which called `rand:uniform/1` pre-snapshot!)
             //    had its cached `'rand_seed'` stripped at snapshot capture so two restored VMs
             //    reseed independent PRNG state inside the resident process!
-            let res_rand1 = vm1
-                .run_scheduled_etf("snap_resident_probe", "sample_resident_rand", &[])
-                .expect("resident rand 1");
-            let res_rand2 = vm2
-                .run_scheduled_etf("snap_resident_probe", "sample_resident_rand", &[])
-                .expect("resident rand 2");
+            let resident_rand = |vm: &mut VmIsolate| -> Vec<Term> {
+                let out = vm
+                    .run_scheduled_etf("snap_resident_probe", "sample_resident_rand", &[])
+                    .expect("sample_resident_rand");
+                match &out {
+                    ExecOutcome::Value(Term::Tuple(draws))
+                        if draws.len() == 4
+                            && draws
+                                .iter()
+                                .all(|d| matches!(d, Term::SmallInteger(_) | Term::Integer(_))) =>
+                    {
+                        draws.clone()
+                    }
+                    _ => panic!("sample_resident_rand must return four integers: {out:?}"),
+                }
+            };
+            let res_rand1 = resident_rand(&mut vm1);
+            let res_rand2 = resident_rand(&mut vm2);
             assert_ne!(
                 res_rand1, res_rand2,
                 "resident process that called rand:uniform/1 pre-snapshot must NOT replay identical rand sequence across clones"

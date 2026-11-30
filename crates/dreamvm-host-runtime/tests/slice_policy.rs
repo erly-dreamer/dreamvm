@@ -24,6 +24,28 @@ sum_to(0, Acc) -> Acc;
 sum_to(N, Acc) -> sum_to(N - 1, Acc + N).
 "#;
 
+/// Preempted scheduler turns recorded after `seen`, and the newest flight-event
+/// sequence number per scheduler. Sequence numbers count per scheduler.
+fn preemptions_since(vm: &VmIsolate, seen: &[u64]) -> (usize, Vec<u64>) {
+    let events = vm.dir().snapshot_all_flight_rings(usize::MAX);
+    let mut newest = seen.to_vec();
+    let mut count = 0;
+    for ev in &events {
+        let sched = usize::from(ev.sched_id);
+        if newest.len() <= sched {
+            newest.resize(sched + 1, 0);
+        }
+        if ev.seq > seen.get(sched).copied().unwrap_or(0)
+            && ev.kind == dreamvm_core_actor::FlightKind::SchedOut
+            && ev.deschedule_reason() == dreamvm_core_actor::DescheduleReason::Preempt
+        {
+            count += 1;
+        }
+        newest[sched] = newest[sched].max(ev.seq);
+    }
+    (count, newest)
+}
+
 fn compile_slice_probe() -> Vec<u8> {
     let oracle = OtpOraclePool::global().expect("pinned OTP toolchain required");
     oracle
@@ -86,10 +108,17 @@ fn core_vm_multi_scheduler_live_slice_budget_update_succeeds() {
     vm.load_bytes(&beam, "slice_probe.beam")
         .expect("load probe");
 
+    let (_, seen) = preemptions_since(&vm, &[]);
     let out1 = vm
         .run_scheduled_etf("slice_probe", "sum_to", &[Term::Integer(500)])
         .expect("run multi 100");
     assert_eq!(out1, ExecOutcome::Value(Term::Integer(125_250)));
+    // About 500 reductions do not fit one 100-reduction slice.
+    let (preempted, seen) = preemptions_since(&vm, &seen);
+    assert!(
+        preempted > 0,
+        "sum_to(500) must be preempted at a 100-reduction budget"
+    );
 
     vm.set_slice_reductions(NonZeroU32::new(5_000).unwrap())
         .expect("live update on multi pool");
@@ -104,6 +133,13 @@ fn core_vm_multi_scheduler_live_slice_budget_update_succeeds() {
         .run_scheduled_etf("slice_probe", "sum_to", &[Term::Integer(500)])
         .expect("run multi 5000");
     assert_eq!(updated, ExecOutcome::Value(Term::Integer(125_250)));
+    // The scheduler worker applies the new budget: the same call now fits one
+    // slice.
+    let (preempted, _) = preemptions_since(&vm, &seen);
+    assert_eq!(
+        preempted, 0,
+        "a 5,000-reduction budget must not preempt sum_to(500)"
+    );
 
     vm.set_slice_policy(SlicePolicy::Cooperative)
         .expect("cooperative on multi pool");

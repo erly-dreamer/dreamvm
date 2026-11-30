@@ -3060,6 +3060,19 @@ mod tests {
         let unaligned = decode_with_watermark(watermark + 1).unwrap();
         assert_eq!(unaligned.min_next_ref_id(), watermark + 1);
         assert!(VmIsolate::from_snapshot(&unaligned).is_ok());
+
+        // Restoring an image whose floor lies past this thread's cached
+        // allocator block moves the next reference past the floor.
+        let primed = dreamvm_core_word::alloc_ref_id();
+        let floor = current_ref_id_watermark() + 1;
+        assert!(primed < floor);
+        let raised = decode_with_watermark(floor).unwrap();
+        assert!(VmIsolate::from_snapshot(&raised).is_ok());
+        let next = dreamvm_core_word::alloc_ref_id();
+        assert!(
+            next >= floor,
+            "reference {next} is below the restored floor {floor}"
+        );
         for watermark in [0, REF_ID_LIMIT / 2 + 1, REF_ID_LIMIT, u64::MAX] {
             let result = decode_with_watermark(watermark);
             assert!(
