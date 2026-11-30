@@ -1381,8 +1381,7 @@ expected_value = "integer"
 # on an otherwise-idle single process whose only wakeup is a timer (the known
 # limitation of the scheduler in `dreamvm-core-exec` -- a timer aimed at an idle system
 # does not fire because nothing keeps the scheduler spinning). poll/0 (message
-# already present) is exercised above; this blocking path is the gap F-0005
-# names. See the surfaced-gap note in the implementation report.
+# already present) is exercised above; this blocking path is the open gap.
 #
 # OTP source: erts/emulator/beam/emu/msg_instrs.tab:329-384 (wait_timeout_*).
 # ---------------------------------------------------------------------------

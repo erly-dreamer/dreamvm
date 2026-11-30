@@ -8167,7 +8167,7 @@ pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
 // Static CoreBifEntry table, CoreInetBifRegistry & CoreBifRegistration
 // ---------------------------------------------------------------------------
 
-/// Retains `dreamvm-bif-inet`'s `CoreBifRegistration` inventory slice across static linking.
+/// Retains this module's `CoreBifRegistration` inventory slice across static linking.
 #[doc(hidden)]
 #[must_use]
 pub const fn core_bif_link_anchor() -> usize {

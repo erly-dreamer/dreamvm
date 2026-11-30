@@ -108,8 +108,9 @@ $ dreamvm debug dap --listen 127.0.0.1:4711
   When passing a custom `--command`, run `dreamvm test --sim --replay` (which
   exits `1` when the failure recurs and `0` when fixed; add `--json` and check
   `failure_reason` alongside `reproduced` if you need to match one specific
-  failure mode) and map compile errors to exit `125` so unbuildable commits are
-  skipped. Omit `--command` and pass `--pa` to use `bisect`'s built-in trace
+  failure mode; the reason is the Erlang term as `~p` prints it, for example
+  `uncaught_exception:{{boom,"x"},[...]}`) and map compile errors to exit `125`
+  so unbuildable commits are skipped. Omit `--command` and pass `--pa` to use `bisect`'s built-in trace
   replay probe directly:
 
 ```console

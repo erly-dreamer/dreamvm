@@ -69,7 +69,7 @@ loop_state(Acc) ->
         {trigger_crash, Why} ->
             %% Optional timer so counterfactual drop-timers / partition branches exercise SimDriver:
             _T = erlang:send_after(50, self(), late_tick),
-            erlang:error({replay_boom, Why, Acc})
+            erlang:error({replay_boom, Why, Acc, [233]})
     end.
 
 dap_stepping_entry() ->
@@ -190,8 +190,8 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
     assert!(
         incident
             .exit_reason
-            .starts_with("{{replay_boom,bad_payload,30},"),
-        "the root must crash with error:{{replay_boom,bad_payload,30}}: {}",
+            .starts_with("{{replay_boom,bad_payload,30,"),
+        "the root must crash with error:{{replay_boom,bad_payload,30,_}}: {}",
         incident.exit_reason
     );
     let root_lineage: Vec<&Value> = lin_json["lineage_incidents"]
@@ -331,7 +331,7 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
         assert_eq!(branch["failure_observed"], true, "{branch}");
         assert!(
             branch["failure_reason"].as_str().is_some_and(|reason| {
-                reason.starts_with("uncaught_exception:") && !reason.contains("Slab(")
+                reason.starts_with("uncaught_exception:{{replay_boom,bad_payload,30,\"\u{e9}\"},")
             }) && branch["turns_executed"].as_u64().is_some()
                 && branch["trace_digest"]
                     .as_str()

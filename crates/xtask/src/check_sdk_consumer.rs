@@ -996,3 +996,41 @@ fn check_profile_closure(
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::locked_metadata;
+    use cargo_metadata::camino::Utf8PathBuf;
+
+    #[test]
+    fn locked_metadata_rejects_a_stale_lockfile_without_rewriting_it() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf-8 temp dir");
+        std::fs::create_dir(root.join("src")).expect("src dir");
+        std::fs::write(root.join("src/lib.rs"), "").expect("lib.rs");
+        let manifest = root.join("Cargo.toml");
+        let lock = root.join("Cargo.lock");
+        let package = |version: &str| {
+            format!("[package]\nname = \"scratch\"\nversion = \"{version}\"\nedition = \"2021\"\n")
+        };
+        std::fs::write(&manifest, package("0.1.0")).expect("manifest");
+        std::fs::write(
+            &lock,
+            "version = 4\n\n[[package]]\nname = \"scratch\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("lockfile");
+        locked_metadata(&manifest).expect("a fresh lockfile resolves");
+
+        std::fs::write(&manifest, package("0.2.0")).expect("stale manifest");
+        let before = std::fs::read(&lock).expect("read lockfile");
+        assert!(
+            locked_metadata(&manifest).is_err(),
+            "a stale lockfile must be rejected"
+        );
+        assert_eq!(
+            std::fs::read(&lock).expect("reread lockfile"),
+            before,
+            "the rejected resolution must leave the lockfile untouched"
+        );
+    }
+}

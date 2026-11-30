@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Seeding the application-environment table (`ac_tab`) from parsed config.
 //!
-//! ## Ownership boundary (boot path vs `dreamvm-config`)
+//! ## Ownership boundary (boot path vs config parsing)
 //!
 //! This module owns *ingestion*: turning parsed `sys.config` and `.app`
 //! resources into `(app_name, key_name, val)` tuples ([`EnvTuple`]) that the
@@ -15,7 +15,7 @@
 //! (`ets:new(ac_tab, [set, public, named_table, {read_concurrency,true}])`).
 //! Pre-creating the table before the AC starts causes the AC's `ets:new` to
 //! `badarg` on an already-present named table. Returning raw tuples from this
-//! module keeps `dreamvm-config` free of ETS writes; the boot wiring in
+//! module keeps config parsing free of ETS writes; the boot wiring in
 //! `daemon_cmd.rs` emits one
 //! `BootInstruction::Apply(ets:insert(ac_tab, Object))` per tuple, placed
 //! after the `kernelProcess(application_controller, ...)` instruction so the

@@ -3136,20 +3136,17 @@ pub enum SimFailureKind {
     },
 }
 
-/// Renders a detached term as Erlang term text, as `io:format("~p")` would
-/// print it on one line; falls back to Rust debug text only if rendering fails.
+/// Renders a detached term as Erlang term text on one line, as `~p` prints it.
+/// The printer emits Latin-1 bytes, so `{boom,[233]}` renders as `{boom,"é"}`.
+/// Falls back to Rust debug text only if rendering fails.
 #[must_use]
 pub fn erlang_text(term: &DetachedTerm, atoms: &AtomTable) -> String {
-    let mut scratch = RegionOwner::with_capacity(64, 8);
-    let root = term.materialize_into(&mut scratch);
-    scratch
-        .with_turn_read(root, |read, _| {
-            dreamvm_core_heap::term_printer::render_term(read, atoms, None, root, i64::MAX, None)
-                .ok()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        })
-        .flatten()
-        .unwrap_or_else(|| format!("{term:?}"))
+    term.with_read(|read, root| {
+        dreamvm_core_heap::term_printer::render_term(read, atoms, None, root.raw(), i64::MAX, None)
+            .ok()
+            .map(|bytes| bytes.iter().map(|&b| char::from(b)).collect())
+    })
+    .unwrap_or_else(|| format!("{term:?}"))
 }
 
 impl SimFailureKind {
