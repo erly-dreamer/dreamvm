@@ -316,16 +316,7 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => self.parse_list(),
             TokenKind::LtLt => self.parse_binary(),
             TokenKind::Hash => self.parse_map(),
-            TokenKind::Fun => {
-                let (line, col) = (t.line, t.col);
-                Err(ParseError {
-                    line,
-                    col,
-                    kind: ParseErrorKind::UnsupportedSyntax {
-                        shape: "fun M:F/A export expression",
-                    },
-                })
-            }
+            TokenKind::Fun => self.parse_fun_export().map(ParseStep::Complete),
             TokenKind::Atom(_) | TokenKind::QuotedAtom(_) => {
                 self.parse_atom_term().map(ParseStep::Complete)
             }
@@ -379,27 +370,48 @@ impl<'a> Parser<'a> {
 
     fn parse_atom_term(&mut self) -> Result<Term, ParseError> {
         let t = self.advance().unwrap();
-        let name = match &t.kind {
-            TokenKind::Atom(s) | TokenKind::QuotedAtom(s) => s.as_str(),
-            _ => unreachable!(),
-        };
-        // Reached by the unquoted-atom path: `lex_atom` does not apply the
-        // 255-character cap (only `lex_quoted_atom` does), so an over-long
-        // bare atom arrives here and `Atom::from_utf8` rejects it. The cap is
-        // on Unicode characters, not bytes (MAX_ATOM_CHARACTERS,
-        // erts/emulator/beam/atom.h); the detail matches `lex_quoted_atom`'s
-        // so the two spellings of the same error read alike.
-        let atom = Atom::from_utf8(name.as_bytes()).map_err(|_| ParseError {
-            line: t.line,
-            col: t.col,
-            kind: ParseErrorKind::AtomTooLong {
-                detail: format!(
-                    "atom '{name}' is {} characters, max 255",
-                    name.chars().count()
-                ),
+        atom_from_token(t).map(Term::Atom)
+    }
+
+    // -----------------------------------------------------------------------
+    // External funs
+    // -----------------------------------------------------------------------
+
+    /// `fun M:F/A` with atom `M` and `F` and an integer arity, which
+    /// `erl_parse:normalise/1` turns into the external fun itself
+    /// (erl_parse.yrl `normalise({'fun',_,{function,...}})`). Any other
+    /// `fun` form, such as a local `fun F/A`, is not a term; neither is an
+    /// arity outside `0..=255`, which `erlang:make_fun/3` rejects.
+    fn parse_fun_export(&mut self) -> Result<Term, ParseError> {
+        let fun = self.advance().unwrap();
+        let not_a_term = || ParseError {
+            line: fun.line,
+            col: fun.col,
+            kind: ParseErrorKind::UnsupportedSyntax {
+                shape: "fun expression other than fun M:F/A",
             },
-        })?;
-        Ok(Term::Atom(atom))
+        };
+        let is_atom = |k: &TokenKind| matches!(k, TokenKind::Atom(_) | TokenKind::QuotedAtom(_));
+        let module = atom_from_token(self.expect_kind("module atom", is_atom)?)?;
+        if self.peek().map(|t| &t.kind) != Some(&TokenKind::Colon) {
+            return Err(not_a_term());
+        }
+        self.pos += 1;
+        let function = atom_from_token(self.expect_kind("function atom", is_atom)?)?;
+        self.expect_kind("`/`", |k| matches!(k, TokenKind::Slash))?;
+        let arity = self.expect_kind("arity", |k| matches!(k, TokenKind::Integer(_)))?;
+        let TokenKind::Integer(raw) = &arity.kind else {
+            unreachable!("expect_kind matched an integer")
+        };
+        let arity = parse_integer_str(raw, arity.line, arity.col)?;
+        let arity = crate::term_to_u64(&arity)
+            .and_then(|a| u8::try_from(a).ok())
+            .ok_or_else(not_a_term)?;
+        Ok(Term::Export(crate::Export {
+            module,
+            function,
+            arity,
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -1304,6 +1316,31 @@ fn cons_list(mut elements: Vec<Term>, mut tail: Term) -> Term {
 /// OTP source integers are arbitrary precision: common values accumulate
 /// directly into `i128`, while validated overflow falls back to
 /// [`num_bigint::BigInt`].
+/// The atom an `Atom` or `QuotedAtom` token spells.
+fn atom_from_token(t: &Token) -> Result<Atom, ParseError> {
+    let name = match &t.kind {
+        TokenKind::Atom(s) | TokenKind::QuotedAtom(s) => s.as_str(),
+        _ => unreachable!(),
+    };
+    // Reached by the unquoted-atom path: `lex_atom` does not apply the
+    // 255-character cap (only `lex_quoted_atom` does), so an over-long
+    // bare atom arrives here and `Atom::from_utf8` rejects it. The cap is
+    // on Unicode characters, not bytes (MAX_ATOM_CHARACTERS,
+    // erts/emulator/beam/atom.h); the detail matches `lex_quoted_atom`'s
+    // so the two spellings of the same error read alike.
+    let atom = Atom::from_utf8(name.as_bytes()).map_err(|_| ParseError {
+        line: t.line,
+        col: t.col,
+        kind: ParseErrorKind::AtomTooLong {
+            detail: format!(
+                "atom '{name}' is {} characters, max 255",
+                name.chars().count()
+            ),
+        },
+    })?;
+    Ok(atom)
+}
+
 fn parse_integer_str(raw: &str, line: u32, col: u32) -> Result<Term, ParseError> {
     let parsed = split_integer_text(raw, line, col)?;
     match parse_integer_i128(parsed) {

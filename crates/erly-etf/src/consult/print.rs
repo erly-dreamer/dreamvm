@@ -130,7 +130,6 @@ fn write_term(term: &Term, out: &mut String) {
                     }
                 }
             }
-            // Runtime-only variants should not be produced by this parser.
             PrintFrame::Term(Term::Export(export)) => {
                 out.push_str("fun ");
                 write_atom(export.module.as_str(), out);
@@ -139,6 +138,7 @@ fn write_term(term: &Term, out: &mut String) {
                 out.push('/');
                 let _ = write!(out, "{}", export.arity);
             }
+            // Runtime-only variants should not be produced by this parser.
             PrintFrame::Term(
                 Term::Pid(_) | Term::Port(_) | Term::Reference(_) | Term::NewFun(_),
             ) => {

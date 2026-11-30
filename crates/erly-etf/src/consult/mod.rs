@@ -42,9 +42,10 @@
 //! Erlang's `file:consult/1` reads a file as a sequence of Erlang
 //! terms, each terminated by a period. The accepted surface is a
 //! subset of full Erlang source: atoms, integers, floats, strings,
-//! char literals, tuples, lists, maps, and binaries. Variables,
-//! records, macros, and expression-level syntax are rejected because
-//! term files do not use them.
+//! char literals, tuples, lists, maps, binaries, and external funs
+//! (`fun M:F/A`, read as [`Term::Export`]). Variables, records, macros,
+//! local funs, and expression-level syntax are rejected because term
+//! files do not use them.
 //!
 //! If you are coming from Rust and have not worked with Erlang before:
 //! a `.appup` or `.rel` file is text in this format, similar in role

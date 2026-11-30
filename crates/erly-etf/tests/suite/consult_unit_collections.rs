@@ -322,3 +322,64 @@ fn native_record_fields_keep_their_source_shape() {
         "records:create(m, r, [{x, 1}, {y, {ok}}], #{is_exported => false})"
     );
 }
+
+// ---------------------------------------------------------------------------
+// External funs
+//
+// OTP 29.1.2 `file:consult/1` reads `fun M:F/A` with literal atoms and an
+// arity in 0..=255 as the external fun (`erl_parse:normalise/1`), and
+// refuses every other `fun` form.
+// ---------------------------------------------------------------------------
+
+fn export(module: &str, function: &str, arity: u8) -> Term {
+    Term::Export(erly_etf::Export {
+        module: Atom::from_utf8(module.as_bytes()).unwrap(),
+        function: Atom::from_utf8(function.as_bytes()).unwrap(),
+        arity,
+    })
+}
+
+#[test]
+fn external_fun_is_an_export() {
+    assert_eq!(
+        parse_term(b"{custom, fun erlang:length/1}."),
+        Ok(Term::Tuple(vec![
+            atom("custom"),
+            export("erlang", "length", 1)
+        ]))
+    );
+    assert_eq!(
+        parse_term(b"fun 'my mod':'f-x'/0."),
+        Ok(export("my mod", "f-x", 0))
+    );
+    assert_eq!(parse_term(b"fun m : f / 255."), Ok(export("m", "f", 255)));
+}
+
+#[test]
+fn external_fun_round_trips_through_the_printer() {
+    let term = export("my mod", "f-x", 2);
+    assert_eq!(
+        parse_term(format!("{}.", print_term(&term)).as_bytes()),
+        Ok(term)
+    );
+}
+
+#[test]
+fn other_fun_forms_are_not_terms() {
+    for source in [
+        &b"fun m:f/256."[..],
+        b"fun f/2.",
+        b"fun M:f/2.",
+        b"fun m:f/-1.",
+        b"fun m:f/$a.",
+        b"fun m:f/+2.",
+        b"fun m:f.",
+        b"fun.",
+    ] {
+        assert!(
+            parse_term(source).is_err(),
+            "{:?} parsed",
+            String::from_utf8_lossy(source)
+        );
+    }
+}
