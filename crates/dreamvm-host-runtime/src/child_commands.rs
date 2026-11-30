@@ -313,11 +313,22 @@ pub fn install_child_commands(
         }
     })?;
 
+    install_for_executable(environment, policy, executable, reuse_adjacent)
+}
+
+fn install_for_executable(
+    environment: &EnvStore,
+    policy: &ChildCommandPolicy,
+    executable: PathBuf,
+    reuse_adjacent: bool,
+) -> Result<Option<ChildCommandGuard>, ChildCommandInstallError> {
+    // An adjacent directory that cannot be joined into PATH (its name holds the
+    // PATH separator) is skipped in favor of the private directory.
     if reuse_adjacent
         && let Some(parent) = executable.parent()
         && command_directory_targets(parent, &executable, policy)
+        && prepend_path(environment, parent).is_ok()
     {
-        prepend_path(environment, parent)?;
         if environment.get("HOME").is_none() {
             let root = ChildCommandRoot::create()?;
             install_private_home(environment, &root.path)?;
@@ -494,6 +505,31 @@ mod tests {
                     .len()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adjacent_directory_that_cannot_join_path_falls_back_to_a_private_one() {
+        let root = tempfile::TempDir::new().unwrap().keep();
+        let adjacent = root.canonicalize().unwrap().join("with:separator");
+        std::fs::create_dir(&adjacent).unwrap();
+        let executable = adjacent.join("tool");
+        std::fs::write(&executable, b"").unwrap();
+        std::os::unix::fs::symlink(&executable, adjacent.join("mix")).unwrap();
+        let policy = ChildCommandPolicy::new()
+            .with_current_executable("mix")
+            .unwrap();
+        let environment = EnvStore::from_pairs([("HOME", "/nonexistent-home")]);
+
+        let guard = install_for_executable(&environment, &policy, executable, true)
+            .unwrap()
+            .expect("a private command directory");
+        let first = std::env::split_paths(&environment.get("PATH").unwrap())
+            .next()
+            .unwrap();
+        assert_eq!(first, guard.path().join("bin"));
+        drop(guard);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

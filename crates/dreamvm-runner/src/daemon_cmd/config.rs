@@ -1179,8 +1179,9 @@ fn install_cached_unix_self_tool_shims(
         && policy
             .command_names()
             .all(|name| std::fs::canonicalize(exe_dir.join(name)).is_ok_and(|target| target == exe))
+        && prepend_env_path(environment, exe_dir)
     {
-        return prepend_env_path(environment, exe_dir);
+        return true;
     }
 
     let xdg = std::env::var_os("XDG_CACHE_HOME")
@@ -1295,6 +1296,49 @@ fn verify_cached_shim_tree(
     })
 }
 
+/// Hold an exclusive lock on the shim cache until the returned file drops.
+#[cfg(unix)]
+fn lock_shim_cache(shims_base: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(shims_base.join(".lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Build a complete shim tree at `stage_dir`. The directory is created
+/// exclusively and removed on failure only when this call created it.
+#[cfg(unix)]
+fn stage_shim_tree(
+    stage_dir: &Path,
+    exe: &Path,
+    policy: &dreamvm_host_runtime::ChildCommandPolicy,
+    expected_uid: u32,
+) -> bool {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut dir_builder = std::fs::DirBuilder::new();
+    dir_builder.mode(0o700);
+    if dir_builder.create(stage_dir).is_err() {
+        return false;
+    }
+    let stage_bin = stage_dir.join("bin");
+    let staged = dir_builder.create(&stage_bin).is_ok()
+        && verify_private_owned_dir(stage_dir, expected_uid)
+        && verify_private_owned_dir(&stage_bin, expected_uid)
+        && policy
+            .command_names()
+            .all(|name| std::os::unix::fs::symlink(exe, stage_bin.join(name)).is_ok())
+        && std::fs::write(stage_dir.join(".complete"), b"ok\n").is_ok();
+    if !staged {
+        let _ = std::fs::remove_dir_all(stage_dir);
+    }
+    staged
+}
+
 #[cfg(unix)]
 fn install_cached_unix_self_tool_shims_at(
     environment: &dreamvm_resources::env_store::EnvStore,
@@ -1304,17 +1348,21 @@ fn install_cached_unix_self_tool_shims_at(
     expected_uid: u32,
 ) -> bool {
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::DirBuilderExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SHIM_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
     let shims_base = dreamvm_cache_dir.join("shims");
+    // Another user must not be able to swap entries of the verified path, so a
+    // symlinked or group/world-writable non-sticky parent is not trusted.
     if let Some(cache_parent) = dreamvm_cache_dir.parent()
         && let Ok(parent_meta) = std::fs::symlink_metadata(cache_parent)
-        && parent_meta.file_type().is_symlink()
     {
-        return false;
+        use std::os::unix::fs::MetadataExt as _;
+        let mode = parent_meta.mode();
+        if parent_meta.file_type().is_symlink() || (mode & 0o022 != 0 && mode & 0o1000 == 0) {
+            return false;
+        }
     }
     if !ensure_private_owned_dir(dreamvm_cache_dir, expected_uid)
         || !ensure_private_owned_dir(&shims_base, expected_uid)
@@ -1344,6 +1392,15 @@ fn install_cached_unix_self_tool_shims_at(
         return prepend_env_path(environment, &bin_dir);
     }
 
+    // Repair and publication are serialized across launchers; another launcher
+    // may have published while this one waited.
+    let Ok(_lock) = lock_shim_cache(&shims_base) else {
+        return false;
+    };
+    if verify_cached_shim_tree(&root_dir, &bin_dir, &marker, exe, policy, expected_uid) {
+        return prepend_env_path(environment, &bin_dir);
+    }
+
     // Remove a stale/incomplete non-symlink directory owned by us before re-staging.
     if let Ok(existing_meta) = std::fs::symlink_metadata(&root_dir) {
         use std::os::unix::fs::MetadataExt as _;
@@ -1358,29 +1415,7 @@ fn install_cached_unix_self_tool_shims_at(
         "u{expected_uid}-{hex16}-stage-{}-{seq}",
         std::process::id()
     ));
-    let stage_bin = stage_dir.join("bin");
-    // Exclusive creation: only a stage this call made is ever cleaned up.
-    let mut dir_builder = std::fs::DirBuilder::new();
-    dir_builder.mode(0o700);
-    if dir_builder.create(&stage_dir).is_err() {
-        return false;
-    }
-    if dir_builder.create(&stage_bin).is_err()
-        || !verify_private_owned_dir(&stage_dir, expected_uid)
-        || !verify_private_owned_dir(&stage_bin, expected_uid)
-    {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return false;
-    }
-
-    for name in policy.command_names() {
-        if std::os::unix::fs::symlink(exe, stage_bin.join(name)).is_err() {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            return false;
-        }
-    }
-    if std::fs::write(stage_dir.join(".complete"), b"ok\n").is_err() {
-        let _ = std::fs::remove_dir_all(&stage_dir);
+    if !stage_shim_tree(&stage_dir, exe, policy, expected_uid) {
         return false;
     }
     if std::fs::rename(&stage_dir, &root_dir).is_err() {
@@ -1412,9 +1447,9 @@ pub(super) fn validate_beam_environment_assignments(
 ) -> Result<(), DaemonError> {
     for assignment in assignments {
         let Some((key, value)) = assignment.split_once('=') else {
-            return Err(DaemonError::usage(format!(
-                "--beam-env-set expects NAME=VALUE (for example --beam-env-set LANG=C.UTF-8), got {assignment:?}"
-            )));
+            return Err(DaemonError::usage(
+                "--beam-env-set expects NAME=VALUE (for example --beam-env-set LANG=C.UTF-8)",
+            ));
         };
         if key.is_empty() {
             return Err(DaemonError::usage(
@@ -1516,5 +1551,95 @@ mod shim_cache_tests {
         assert!(env.get("PATH").is_none());
         assert!(prepend_env_path(&env, Path::new("/tmp/plain/bin")));
         assert!(env.get("PATH").is_some());
+    }
+
+    #[test]
+    fn shim_stage_collision_leaves_the_incumbent_and_fails() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .expect("current_exe");
+        let uid = current_process_uid_fallback(Some(temp.path())).expect("uid");
+        let policy = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
+        let stage = temp.path().join("stage");
+        std::fs::create_dir(&stage).expect("incumbent stage");
+        std::fs::write(stage.join("keep"), b"incumbent").expect("incumbent file");
+        assert!(!stage_shim_tree(&stage, &exe, &policy, uid));
+        assert_eq!(std::fs::read(stage.join("keep")).unwrap(), b"incumbent");
+    }
+
+    #[test]
+    fn shim_cache_refuses_a_writable_non_sticky_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .expect("current_exe");
+        let uid = current_process_uid_fallback(Some(temp.path())).expect("uid");
+        let policy = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
+        let parent = temp.path().join("shared");
+        std::fs::create_dir(&parent).expect("parent");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let env =
+            dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(&str, &str)>());
+        assert!(!install_cached_unix_self_tool_shims_at(
+            &env,
+            &policy,
+            &exe,
+            &parent.join("dreamvm"),
+            uid
+        ));
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
+        assert!(install_cached_unix_self_tool_shims_at(
+            &env,
+            &policy,
+            &exe,
+            &parent.join("dreamvm"),
+            uid
+        ));
+    }
+
+    #[test]
+    fn malformed_environment_assignment_diagnostic_omits_the_supplied_text() {
+        let err = validate_beam_environment_assignments(&["sample-token".to_owned()])
+            .expect_err("missing separator");
+        assert!(err.message.contains("NAME=VALUE"));
+        assert!(err.message.contains("for example"));
+        assert!(!err.message.contains("sample-token"));
+    }
+
+    #[test]
+    fn shim_repair_waits_for_the_cache_lock() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .expect("current_exe");
+        let uid = current_process_uid_fallback(Some(temp.path())).expect("uid");
+        let policy = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
+        let cache_dir = temp.path().join(".cache/dreamvm");
+        let env =
+            dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(&str, &str)>());
+        assert!(install_cached_unix_self_tool_shims_at(
+            &env, &policy, &exe, &cache_dir, uid
+        ));
+        let bin_dir = std::env::split_paths(&env.get("PATH").unwrap())
+            .next()
+            .unwrap();
+        std::fs::remove_file(bin_dir.join("elixir")).expect("break the published tree");
+
+        let lock = lock_shim_cache(&cache_dir.join("shims")).expect("lock");
+        std::thread::scope(|scope| {
+            let repair = scope.spawn(|| {
+                let env = dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(
+                    &str,
+                    &str,
+                )>());
+                install_cached_unix_self_tool_shims_at(&env, &policy, &exe, &cache_dir, uid)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!repair.is_finished(), "repair ran without the lock");
+            drop(lock);
+            assert!(repair.join().expect("join"));
+        });
     }
 }
