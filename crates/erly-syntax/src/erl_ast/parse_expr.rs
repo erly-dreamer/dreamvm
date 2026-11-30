@@ -19,6 +19,7 @@ use crate::erl_ast::decode_helpers::{
     parse_record_name_term, tuple_tag,
 };
 use crate::erl_ast::error::ParseError;
+use crate::nesting::{MAX_NESTING_DEPTH, Nesting};
 use crate::erl_ast::expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, Qualifier,
     ReceiveAfter, RecordFieldInit, UnaryOpKind,
@@ -29,8 +30,14 @@ use crate::erl_ast::expr::{
 // ---------------------------------------------------------------------------
 
 /// Parse a single absform expression / pattern term into an [`Expr`].
+///
+/// Each call is one level of [`MAX_NESTING_DEPTH`]; a deeper input returns
+/// [`ParseError::NestingTooDeep`].
 #[doc(hidden)]
 pub fn parse_expr(term: Term) -> Result<Expr, ParseError> {
+    let _level = Nesting::enter().ok_or(ParseError::NestingTooDeep {
+        limit: MAX_NESTING_DEPTH,
+    })?;
     // Dispatch on the tuple tag atom.  Every expression form is a tagged
     // tuple; anything else is a shape error.  Borrow the tag as &str to
     // avoid allocating a String on every expression dispatch.

@@ -9,6 +9,7 @@ use erly_etf::Term;
 use erly_symbols::Atom;
 
 use crate::core_erlang::error::CoreErlangError;
+use crate::nesting::{MAX_NESTING_DEPTH, Nesting};
 use crate::core_erlang::types::{
     Anno, CAlias, CApply, CBinary, CBitstr, CCall, CCase, CCatch, CClause, CCons, CFun, CLet,
     CLetrec, CLiteral, CMap, CMapPair, COpaque, CPrimop, CReceive, CRecord, CRecordPair, CSeq,
@@ -39,7 +40,7 @@ pub(crate) fn from_term(term: &Term) -> Result<Module> {
         _ => return Err(CoreErlangError::NotCoreModule),
     }
 
-    let anno = decode_anno(&tuple[1])?;
+    let anno = decode_anno(&tuple[1], "c_module")?;
 
     // Name is a c_literal wrapping an atom.
     let name = decode_module_name(&tuple[2])?;
@@ -71,7 +72,9 @@ fn decode_module_name(term: &Term) -> Result<Atom> {
         Term::Atom(a) if a.as_str() == "c_literal" => {}
         _ => return Err(CoreErlangError::NotLiteralAtom),
     }
-    // c_literal: {c_literal, Anno, Val} -- val is element 2 (0-indexed)
+    // c_literal: {c_literal, Anno, Val}. The annotation is checked and
+    // dropped: the typed tree keeps only the name atom.
+    decode_anno(&tuple[1], "c_literal")?;
     match &tuple[2] {
         Term::Atom(a) => Ok(a.clone()),
         _ => Err(CoreErlangError::NotLiteralAtom),
@@ -111,6 +114,9 @@ fn decode_fname_var(term: &Term) -> Result<FunctionName> {
             });
         }
     }
+    // The annotation is checked and dropped: `FunctionName` keeps only
+    // the name and arity.
+    decode_anno(&tuple[1], "c_var(fname)")?;
 
     decode_fname_from_var_name(&tuple[2])
 }
@@ -168,7 +174,7 @@ fn decode_attrs(term: &Term) -> Result<Vec<(Atom, Cerl)>> {
                 });
             }
             let key = decode_module_name(&pair[0])?;
-            let val = decode_cerl(&pair[1])?;
+            let val = decode_role(&pair[1], "c_module.attrs value", "c_literal", is_literal)?;
             Ok((key, val))
         })
         .collect()
@@ -195,7 +201,7 @@ fn decode_defs(term: &Term) -> Result<Vec<(FunctionName, Cerl)>> {
                 });
             }
             let fname = decode_fname_var(&pair[0])?;
-            let fun = decode_cerl(&pair[1])?;
+            let fun = decode_role(&pair[1], "c_module.defs value", "c_fun", is_fun)?;
             Ok((fname, fun))
         })
         .collect()
@@ -209,7 +215,13 @@ fn decode_defs(term: &Term) -> Result<Vec<(FunctionName, Cerl)>> {
 ///
 /// Every cerl record encodes as `{Tag, Anno, Field1, ...}` where `Tag` is
 /// the record-name atom and fields appear in the HRL definition order.
+///
+/// Each call is one level of [`MAX_NESTING_DEPTH`]; a deeper input returns
+/// [`CoreErlangError::NestingTooDeep`].
 pub(crate) fn decode_cerl(term: &Term) -> Result<Cerl> {
+    let _level = Nesting::enter().ok_or(CoreErlangError::NestingTooDeep {
+        limit: MAX_NESTING_DEPTH,
+    })?;
     let tuple = as_tuple(term).ok_or_else(|| CoreErlangError::BadShape {
         node: "cerl",
         detail: "expected a tuple".to_string(),
@@ -223,7 +235,7 @@ pub(crate) fn decode_cerl(term: &Term) -> Result<Cerl> {
     }
 
     let tag = match &tuple[0] {
-        Term::Atom(a) => a.as_str().to_owned(),
+        Term::Atom(a) => a.as_str(),
         _ => {
             return Err(CoreErlangError::BadShape {
                 node: "cerl",
@@ -232,7 +244,7 @@ pub(crate) fn decode_cerl(term: &Term) -> Result<Cerl> {
         }
     };
 
-    match tag.as_str() {
+    match tag {
         "c_alias" => decode_c_alias(tuple),
         "c_apply" => decode_c_apply(tuple),
         "c_binary" => decode_c_binary(tuple),
@@ -269,8 +281,9 @@ pub(crate) fn decode_cerl(term: &Term) -> Result<Cerl> {
 // Per-record decoders
 // ---------------------------------------------------------------------------
 
-// Helper: check tuple arity and extract anno.
-// Returns (anno, rest_fields) where rest_fields starts at index 2.
+/// Check that a `tag` record tuple has `expected_len` elements and decode
+/// its annotation (element 1). Callers read the remaining fields from
+/// `tuple` directly.
 fn check_and_anno(tuple: &[Term], tag: &'static str, expected_len: usize) -> Result<Anno> {
     if tuple.len() != expected_len {
         return Err(CoreErlangError::BadShape {
@@ -278,7 +291,47 @@ fn check_and_anno(tuple: &[Term], tag: &'static str, expected_len: usize) -> Res
             detail: format!("expected {expected_len}-tuple, got {}-tuple", tuple.len()),
         });
     }
-    decode_anno(&tuple[1])
+    decode_anno(&tuple[1], tag)
+}
+
+/// Decode a child whose field `core_parse.hrl` types as one record kind
+/// (`expected`), rejecting a well-formed node of any other kind.
+fn decode_role(
+    term: &Term,
+    field: &'static str,
+    expected: &str,
+    is_role: fn(&Cerl) -> bool,
+) -> Result<Cerl> {
+    let node = decode_cerl(term)?;
+    if is_role(&node) {
+        Ok(node)
+    } else {
+        Err(CoreErlangError::BadShape {
+            node: field,
+            detail: format!("expected a {expected} node"),
+        })
+    }
+}
+
+fn is_fun(node: &Cerl) -> bool {
+    matches!(node, Cerl::Fun(_))
+}
+
+fn is_literal(node: &Cerl) -> bool {
+    matches!(node, Cerl::Literal(_))
+}
+
+/// Decode a proper list of `c_clause` nodes (the clauses of a `case` or
+/// `receive`).
+fn decode_clause_list(term: &Term, field: &'static str) -> Result<Vec<Cerl>> {
+    let items = as_proper_list(term).ok_or_else(|| CoreErlangError::BadShape {
+        node: field,
+        detail: "expected a proper list".to_string(),
+    })?;
+    items
+        .into_iter()
+        .map(|item| decode_role(item, field, "c_clause", |node| matches!(node, Cerl::Clause(_))))
+        .collect()
 }
 
 /// `#c_alias{anno, var, pat}` -> 4-tuple {c_alias, Anno, Var, Pat}
@@ -315,7 +368,7 @@ fn decode_c_bitstr(tuple: &[Term]) -> Result<CBitstr> {
             detail: format!("expected 7-tuple, got {}-tuple", tuple.len()),
         });
     }
-    let anno = decode_anno(&tuple[1])?;
+    let anno = decode_anno(&tuple[1], "c_bitstr")?;
     let val = decode_cerl(&tuple[2]).map(Box::new)?;
     let size = decode_cerl(&tuple[3]).map(Box::new)?;
     let unit = decode_cerl(&tuple[4]).map(Box::new)?;
@@ -349,7 +402,7 @@ fn decode_c_call(tuple: &[Term]) -> Result<Cerl> {
 fn decode_c_case(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_case", 4)?;
     let arg = decode_cerl(&tuple[2]).map(Box::new)?;
-    let clauses = decode_cerl_list(&tuple[3], "c_case.clauses")?;
+    let clauses = decode_clause_list(&tuple[3], "c_case.clauses")?;
     Ok(Cerl::Case(CCase { anno, arg, clauses }))
 }
 
@@ -460,7 +513,7 @@ fn decode_c_primop(tuple: &[Term]) -> Result<Cerl> {
 /// `#c_receive{anno, clauses, timeout, action}` -> 5-tuple
 fn decode_c_receive(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_receive", 5)?;
-    let clauses = decode_cerl_list(&tuple[2], "c_receive.clauses")?;
+    let clauses = decode_clause_list(&tuple[2], "c_receive.clauses")?;
     let timeout = decode_cerl(&tuple[3]).map(Box::new)?;
     let action = decode_cerl(&tuple[4]).map(Box::new)?;
     Ok(Cerl::Receive(CReceive {
@@ -472,40 +525,18 @@ fn decode_c_receive(tuple: &[Term]) -> Result<Cerl> {
 }
 
 /// `#c_record{anno, arg, id, es}` -> 5-tuple {c_record, Anno, Arg, Id, Es}
-///
-/// `c_record.id` is typed `c_literal()` in OTP. We validate that the
-/// decoded node is [`Cerl::Literal`]; any other variant surfaces a
-/// `BadShape` error rather than silently accepting the wrong type.
 fn decode_c_record(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_record", 5)?;
     let arg = decode_cerl(&tuple[2]).map(Box::new)?;
-    let id = decode_cerl(&tuple[3]).map(Box::new)?;
-    if !matches!(id.as_ref(), Cerl::Literal(_)) {
-        return Err(CoreErlangError::BadShape {
-            node: "c_record.id",
-            detail: "expected c_literal (per core_parse.hrl:88-89), got a different cerl variant"
-                .to_string(),
-        });
-    }
+    let id = decode_role(&tuple[3], "c_record.id", "c_literal", is_literal).map(Box::new)?;
     let es = decode_cerl_list(&tuple[4], "c_record.es")?;
     Ok(Cerl::Record(CRecord { anno, arg, id, es }))
 }
 
 /// `#c_record_pair{anno, key, val}` -> 4-tuple {c_record_pair, Anno, Key, Val}
-///
-/// `c_record_pair.key` is typed `c_literal()` in OTP. We validate that the
-/// decoded node is [`Cerl::Literal`]; any other variant surfaces a
-/// `BadShape` error rather than silently accepting the wrong type.
 fn decode_c_record_pair(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_record_pair", 4)?;
-    let key = decode_cerl(&tuple[2]).map(Box::new)?;
-    if !matches!(key.as_ref(), Cerl::Literal(_)) {
-        return Err(CoreErlangError::BadShape {
-            node: "c_record_pair.key",
-            detail: "expected c_literal (per core_parse.hrl:92-94), got a different cerl variant"
-                .to_string(),
-        });
-    }
+    let key = decode_role(&tuple[2], "c_record_pair.key", "c_literal", is_literal).map(Box::new)?;
     let val = decode_cerl(&tuple[3]).map(Box::new)?;
     Ok(Cerl::RecordPair(CRecordPair { anno, key, val }))
 }
@@ -583,21 +614,22 @@ fn decode_var_name(term: &Term) -> Result<VarName> {
 // Annotation decoder
 // ---------------------------------------------------------------------------
 
-/// Decode an annotation list. cerl annotations are always proper lists.
-fn decode_anno(term: &Term) -> Result<Anno> {
+/// Decode the annotation list of a `node` record. cerl annotations are
+/// always proper lists.
+fn decode_anno(term: &Term, node: &'static str) -> Result<Anno> {
     match term {
         Term::Nil => Ok(Vec::new()),
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
                 return Err(CoreErlangError::BadShape {
-                    node: "anno",
+                    node,
                     detail: "annotation list is improper".to_string(),
                 });
             }
             Ok(elements.clone())
         }
         _ => Err(CoreErlangError::BadShape {
-            node: "anno",
+            node,
             detail: "annotation is not a list".to_string(),
         }),
     }
@@ -653,8 +685,16 @@ fn decode_letrec_defs(term: &Term) -> Result<Vec<(Cerl, Cerl)>> {
                     detail: format!("expected 2-tuple, got {}-tuple", pair.len()),
                 });
             }
-            let key = decode_cerl(&pair[0])?;
-            let val = decode_cerl(&pair[1])?;
+            let key = decode_role(&pair[0], "c_letrec.defs name", "c_var(fname)", |node| {
+                matches!(
+                    node,
+                    Cerl::Var(CVar {
+                        name: VarName::FunctionName(_),
+                        ..
+                    })
+                )
+            })?;
+            let val = decode_role(&pair[1], "c_letrec.defs value", "c_fun", is_fun)?;
             Ok((key, val))
         })
         .collect()

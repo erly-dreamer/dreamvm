@@ -48,9 +48,13 @@ use crate::erl_ast::parse_type::{parse_function_type, parse_type_expr};
 /// has no `-module/1` attribute, and
 /// [`ParseError::DuplicateModuleAttribute`] when more than one is
 /// present. Any malformed form surfaces a typed [`ParseError`]
-/// variant; the parser never panics on user input.
+/// variant; the parser never panics on user input. Expressions or types
+/// nested deeper than [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH)
+/// return [`ParseError::NestingTooDeep`], so a parsed [`Module`] is safe
+/// to print and drop.
 ///
 /// [`Module`]: crate::erl_ast::Module
+/// [`ParseError::NestingTooDeep`]: crate::erl_ast::ParseError::NestingTooDeep
 /// [`ParseError::ModuleAttributeMissing`]: crate::erl_ast::ParseError::ModuleAttributeMissing
 /// [`ParseError::DuplicateModuleAttribute`]: crate::erl_ast::ParseError::DuplicateModuleAttribute
 /// [`ParseError`]: crate::erl_ast::ParseError

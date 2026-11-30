@@ -26,6 +26,14 @@ pub enum CoreErlangError {
     #[error("expected a literal atom in this position")]
     NotLiteralAtom,
 
+    /// The input nests cerl nodes deeper than
+    /// [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH).
+    #[error("cerl nodes nest deeper than the reader limit of {limit}")]
+    NestingTooDeep {
+        /// The nesting limit that was exceeded.
+        limit: usize,
+    },
+
     /// A boolean field (e.g. `c_map.is_pat`) carried a non-boolean value.
     /// Surfacing this explicitly preserves whether a `c_map` is a pattern
     /// (`:=`) or an expression (`=>`), which downstream analysis depends on.

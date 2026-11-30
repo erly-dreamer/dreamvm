@@ -50,8 +50,12 @@ pub mod erl_rewrite;
 #[cfg(feature = "gleam")]
 pub mod gleam_cache;
 #[cfg(feature = "erlang")]
+mod nesting;
+#[cfg(feature = "erlang")]
 pub mod spec;
 
 pub use dialect::Dialect;
 #[cfg(feature = "erlang")]
 pub use erl_ast::{Form, Module, parse_form, parse_forms, print_form, print_module};
+#[cfg(feature = "erlang")]
+pub use nesting::MAX_NESTING_DEPTH;

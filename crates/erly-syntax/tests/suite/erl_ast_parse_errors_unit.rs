@@ -9,6 +9,7 @@
 //   - BadAtomInForm (Display + Error::source coverage; triggering via parsing
 //     requires a term whose tag atom string exceeds 255 chars, which the Atom
 //     type rejects at construction -- so we verify the Display impl directly)
+//   - NestingTooDeep
 //
 // Variants already directly tested elsewhere are *not* duplicated:
 //   ExpectedTuple       -- parse_forms_unit / parse_complex_forms_unit
@@ -24,7 +25,7 @@
 
 use erly_etf::Term;
 use erly_symbols::Atom;
-use erly_syntax::erl_ast::{ParseError, TermDescription, parse_form};
+use erly_syntax::erl_ast::{ParseError, TermDescription, parse_form, print_form};
 
 // ---------------------------------------------------------------------------
 // Construction helpers
@@ -427,3 +428,75 @@ fn anno_default_is_line_zero() {
 // that test coverage at the unit level is not load-bearing; the oracle
 // exercises the surrounding type-parser machinery on real curated
 // sources.
+
+// ---------------------------------------------------------------------------
+// NestingTooDeep
+// ---------------------------------------------------------------------------
+
+/// `f() -> [1, 1, ..., 1].` with `elements` list elements: the body nests
+/// one `cons` per element plus the closing `nil`.
+fn function_returning_list(elements: usize) -> Term {
+    let one = || small_int(1);
+    let mut body = tuple(vec![term_atom("nil"), one()]);
+    for _ in 0..elements {
+        let head = tuple(vec![term_atom("integer"), one(), one()]);
+        body = tuple(vec![term_atom("cons"), one(), head, body]);
+    }
+    let clause = tuple(vec![
+        term_atom("clause"),
+        one(),
+        Term::Nil,
+        Term::Nil,
+        list(vec![body]),
+    ]);
+    tuple(vec![
+        term_atom("function"),
+        one(),
+        term_atom("f"),
+        small_int(0),
+        list(vec![clause]),
+    ])
+}
+
+/// `-type t() :: [[...[integer()]...]].` with `levels` list types.
+fn nested_list_type(levels: usize) -> Term {
+    let one = || small_int(1);
+    let mut ty = tuple(vec![term_atom("type"), one(), term_atom("integer"), Term::Nil]);
+    for _ in 0..levels {
+        ty = tuple(vec![term_atom("type"), one(), term_atom("list"), list(vec![ty])]);
+    }
+    attribute(
+        one(),
+        "type",
+        tuple(vec![term_atom("t"), ty, Term::Nil]),
+    )
+}
+
+#[test]
+fn nesting_up_to_the_limit_parses_and_past_it_is_an_error() {
+    let limit = erly_syntax::MAX_NESTING_DEPTH;
+    // An unoptimized build needs several times the stack per level that an
+    // optimized one does, so give the reader room under any profile.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let form = parse_form(function_returning_list(limit - 1)).unwrap();
+            assert!(print_form(&form).starts_with("f() ->"));
+
+            let err = parse_form(function_returning_list(limit)).unwrap_err();
+            assert!(
+                matches!(err, ParseError::NestingTooDeep { limit: l } if l == limit),
+                "{err:?}"
+            );
+
+            parse_form(nested_list_type(limit - 1)).unwrap();
+            let err = parse_form(nested_list_type(limit)).unwrap_err();
+            assert!(
+                matches!(err, ParseError::NestingTooDeep { limit: l } if l == limit),
+                "{err:?}"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

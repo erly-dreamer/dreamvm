@@ -86,6 +86,11 @@
 //! pre-OTP-19 negative-line convention for generated forms) are not
 //! accepted. Malformed input surfaces a typed [`ParseError`] rather
 //! than panicking; no value is fabricated to keep the decoder going.
+//!
+//! The parser recurses once per nested expression or type and rejects
+//! input nested past [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH), so
+//! a parsed AST is safe to print, rewrite, and drop. An AST built by
+//! hand is not checked; keep it within the same depth.
 
 mod anno;
 mod decode_helpers;

@@ -107,6 +107,12 @@ pub enum ParseError {
         /// The offending codepoint value.
         value: u32,
     },
+    /// Expressions or types nest deeper than
+    /// [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH).
+    NestingTooDeep {
+        /// The nesting limit that was exceeded.
+        limit: usize,
+    },
     /// `-module/1` not present in the form list. Treated as fatal:
     /// every Erlang module is required to carry exactly one
     /// `-module/1` attribute.
@@ -264,6 +270,9 @@ impl fmt::Display for ParseError {
             }
             ParseError::InvalidCodepoint { value } => {
                 write!(f, "invalid Unicode codepoint 0x{value:x} in string")
+            }
+            ParseError::NestingTooDeep { limit } => {
+                write!(f, "expressions or types nest deeper than the reader limit of {limit}")
             }
             ParseError::ModuleAttributeMissing => f.write_str("-module attribute missing"),
             ParseError::DuplicateModuleAttribute => f.write_str("duplicate -module attribute"),

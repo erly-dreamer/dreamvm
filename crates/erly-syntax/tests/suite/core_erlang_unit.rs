@@ -1140,3 +1140,165 @@ fn c_record_pair_non_literal_key_rejected() {
         "expected BadShape for non-literal c_record_pair.key; got: {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Fields typed as one record kind reject every other kind
+// ---------------------------------------------------------------------------
+
+fn module_with(attrs: Vec<Term>, defs: Vec<Term>) -> Term {
+    Term::Tuple(vec![
+        atom_term("c_module"),
+        nil(),
+        c_literal_atom("m"),
+        nil(),
+        proper_list(attrs),
+        proper_list(defs),
+    ])
+}
+
+fn c_clause(body: Term) -> Term {
+    Term::Tuple(vec![
+        atom_term("c_clause"),
+        nil(),
+        proper_list(vec![c_var_atom("X")]),
+        c_literal_atom("true"),
+        body,
+    ])
+}
+
+fn assert_bad_shape(term: &Term, node: &str) {
+    match from_term(term) {
+        Err(CoreErlangError::BadShape { node: got, .. }) if got == node => {}
+        other => panic!("expected BadShape at {node}, got {other:?}"),
+    }
+}
+
+#[test]
+fn attribute_value_must_be_a_literal() {
+    let attr = Term::Tuple(vec![c_literal_atom("vsn"), c_var_atom("X")]);
+    assert_bad_shape(&module_with(vec![attr], vec![]), "c_module.attrs value");
+}
+
+#[test]
+fn definition_value_must_be_a_fun() {
+    let def = def_pair("f", 0, c_literal_atom("ok"));
+    assert_bad_shape(&module_with(vec![], vec![def]), "c_module.defs value");
+}
+
+fn letrec(name: Term, value: Term) -> Term {
+    Term::Tuple(vec![
+        atom_term("c_letrec"),
+        nil(),
+        proper_list(vec![Term::Tuple(vec![name, value])]),
+        c_literal_atom("ok"),
+    ])
+}
+
+#[test]
+fn letrec_definitions_need_a_function_name_and_a_fun() {
+    let ok = letrec(c_var_fname("g", 0), c_fun_0(c_literal_atom("ok")));
+    assert!(from_term(&module_with_body("m", "f", ok)).is_ok());
+
+    let plain_var = letrec(c_var_atom("G"), c_fun_0(c_literal_atom("ok")));
+    assert_bad_shape(&module_with_body("m", "f", plain_var), "c_letrec.defs name");
+
+    let not_fun = letrec(c_var_fname("g", 0), c_literal_atom("ok"));
+    assert_bad_shape(&module_with_body("m", "f", not_fun), "c_letrec.defs value");
+}
+
+#[test]
+fn case_and_receive_clauses_must_be_clause_nodes() {
+    let case = |clause| {
+        Term::Tuple(vec![
+            atom_term("c_case"),
+            nil(),
+            c_literal_atom("x"),
+            proper_list(vec![clause]),
+        ])
+    };
+    let good = case(c_clause(c_literal_atom("ok")));
+    assert!(from_term(&module_with_body("m", "f", good)).is_ok());
+    let bad = case(c_literal_atom("ok"));
+    assert_bad_shape(&module_with_body("m", "f", bad), "c_case.clauses");
+
+    let receive = Term::Tuple(vec![
+        atom_term("c_receive"),
+        nil(),
+        proper_list(vec![c_literal_atom("ok")]),
+        c_literal_atom("infinity"),
+        c_literal_atom("true"),
+    ]);
+    assert_bad_shape(&module_with_body("m", "f", receive), "c_receive.clauses");
+}
+
+// ---------------------------------------------------------------------------
+// Annotations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn name_wrapper_annotations_are_checked() {
+    let bad_name = Term::Tuple(vec![
+        atom_term("c_literal"),
+        atom_term("not_a_list"),
+        atom_term("m"),
+    ]);
+    let module = Term::Tuple(vec![
+        atom_term("c_module"),
+        nil(),
+        bad_name,
+        nil(),
+        nil(),
+        nil(),
+    ]);
+    assert_bad_shape(&module, "c_literal");
+
+    let bad_fname = Term::Tuple(vec![
+        atom_term("c_var"),
+        atom_term("not_a_list"),
+        Term::Tuple(vec![atom_term("f"), Term::SmallInteger(0)]),
+    ]);
+    let def = Term::Tuple(vec![bad_fname, c_fun_0(c_literal_atom("ok"))]);
+    assert_bad_shape(&module_with(vec![], vec![def]), "c_var(fname)");
+}
+
+#[test]
+fn annotation_errors_name_the_enclosing_node() {
+    let tuple = Term::Tuple(vec![atom_term("c_tuple"), atom_term("not_a_list"), nil()]);
+    assert_bad_shape(&module_with_body("m", "f", tuple), "c_tuple");
+}
+
+// ---------------------------------------------------------------------------
+// Nesting bound
+// ---------------------------------------------------------------------------
+
+/// A definition whose `fun` body is `cons_levels` nested `c_cons` nodes
+/// ending in a literal: `1 + cons_levels + 1` levels of cerl nodes.
+fn module_nesting(cons_levels: usize) -> Term {
+    let mut node = c_literal_atom("end");
+    for _ in 0..cons_levels {
+        node = Term::Tuple(vec![atom_term("c_cons"), nil(), c_literal_atom("x"), node]);
+    }
+    module_with_body("m", "f", node)
+}
+
+#[test]
+fn nesting_up_to_the_limit_decodes_and_past_it_is_an_error() {
+    let limit = erly_syntax::MAX_NESTING_DEPTH;
+    let at_limit = module_nesting(limit - 2);
+    let past_limit = module_nesting(limit - 1);
+    // An unoptimized build needs several times the stack per level that an
+    // optimized one does, so give the reader room under any profile.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let module = from_term(&at_limit).unwrap();
+            render(&module).unwrap();
+            assert_eq!(
+                from_term(&past_limit),
+                Err(CoreErlangError::NestingTooDeep { limit })
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

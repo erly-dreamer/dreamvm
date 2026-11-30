@@ -65,7 +65,11 @@
 //! ## Runtime stance and limitations
 //!
 //! Decoding and rendering run in memory and return [`CoreErlangError`]
-//! for unsupported shapes they encounter.
+//! for unsupported shapes they encounter. Decoding recurses once per
+//! nested node and rejects input nested past
+//! [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH), so a decoded
+//! [`Module`] is safe to render and drop. A tree built by hand is not
+//! checked; keep it within the same depth.
 //!
 //! The crate decodes the ETF representation of Core Erlang; it does
 //! not parse Core Erlang source text. [`render`]'s layout matches
@@ -103,12 +107,21 @@ pub use types::{
 /// `term_to_binary/1`. See the crate-root documentation for a worked
 /// example.
 ///
+/// Decoding checks each node's shape and the record kind its field
+/// requires (a definition is a `c_fun`, a `case` clause is a `c_clause`,
+/// an attribute value is a `c_literal`). It does not check the module as
+/// a program: that exports name defined functions, that a definition's
+/// arity matches its `fun`, or that variables are bound. OTP's `core_lint`
+/// performs those checks.
+///
 /// # Errors
 ///
 /// - [`CoreErlangError::NotCoreModule`]: the top-level term is not a
 ///   valid `c_module` 6-tuple.
 /// - [`CoreErlangError::BadShape`]: a cerl node has the wrong tag,
-///   arity, or field shape.
+///   arity, field shape, or record kind for its field.
+/// - [`CoreErlangError::NestingTooDeep`]: cerl nodes nest deeper than
+///   [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH).
 /// - [`CoreErlangError::NotLiteralAtom`]: a slot that must carry a
 ///   literal atom (e.g. the module name) carried a different term.
 /// - [`CoreErlangError::NotBoolean`]: a boolean field carried a

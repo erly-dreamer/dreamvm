@@ -25,14 +25,21 @@ use crate::erl_ast::form::FunctionType;
 use crate::erl_ast::type_expr::{
     FunctionTypeShape, ListKind, TypeConstraint, TypeExpr, TypeRecordName,
 };
+use crate::nesting::{MAX_NESTING_DEPTH, Nesting};
 
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
 
 /// Parse a single absform type-expression term into a [`TypeExpr`].
+///
+/// Each call is one level of [`MAX_NESTING_DEPTH`]; a deeper input returns
+/// [`ParseError::NestingTooDeep`].
 #[doc(hidden)]
 pub fn parse_type_expr(term: &Term) -> Result<TypeExpr, ParseError> {
+    let _level = Nesting::enter().ok_or(ParseError::NestingTooDeep {
+        limit: MAX_NESTING_DEPTH,
+    })?;
     let tag = match tuple_tag(term) {
         Some(t) => t.as_str(),
         None => {
