@@ -79,10 +79,11 @@
 //! take `&mut self`, so share it via `Arc<Mutex<DistConnection>>` when more
 //! than one caller needs access.
 //!
-//! Unix-only: the wakeup mechanism uses `eventfd` (Linux / Android /
-//! FreeBSD) or `socketpair` plus a readiness wait elsewhere, so interrupting a
-//! blocked poll from another thread is cheap. For an async runtime, build on
-//! a tokio-based adapter instead.
+//! Unix-only: [`DistConnection::poll`] waits with `poll(2)` on the socket
+//! and a wakeup descriptor together, so interrupting a blocked poll from
+//! another thread is one cheap write. The wakeup descriptor is an `eventfd`
+//! on Linux, Android, and FreeBSD and a `socketpair` elsewhere. For an async
+//! runtime, build on a tokio-based adapter instead.
 
 pub use crate::check_ip;
 mod clock;

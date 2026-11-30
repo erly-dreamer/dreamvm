@@ -5000,6 +5000,53 @@ fn connect_at_accepts_latin1_cookie() {
     );
 }
 
+/// A listener whose cookie can never produce an OTP digest must fail at
+/// `bind`, before it publishes an EPMD registration that would attract
+/// peers it can only refuse. The EPMD port points at a closed loopback port,
+/// so registering first would surface `EpmdRegister` instead.
+#[test]
+fn bind_rejects_non_latin1_cookie_before_epmd_registration() {
+    let closed = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let closed_port = closed.local_addr().expect("local_addr").port();
+    drop(closed);
+
+    let mut opts = AcceptOptions::default();
+    opts.epmd.port = closed_port;
+    opts.epmd.connect_timeout = Duration::from_millis(200);
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+
+    let err = erly_dist::blocking::bind(bind_addr, local.clone(), "ba\u{0100}d".to_owned(), opts)
+        .expect_err("non-Latin-1 cookie must be rejected at bind");
+    assert!(
+        matches!(
+            err,
+            DistBlockingError::CookieNotLatin1 { codepoint: 0x0100 }
+        ),
+        "expected CookieNotLatin1 before EPMD registration, got {err:?}"
+    );
+
+    let err = bind_without_epmd(
+        bind_addr,
+        local,
+        "ba\u{0100}d".to_owned(),
+        AcceptOptions::default(),
+    )
+    .expect_err("non-Latin-1 cookie must be rejected at bind_without_epmd");
+    assert!(
+        matches!(
+            err,
+            DistBlockingError::CookieNotLatin1 { codepoint: 0x0100 }
+        ),
+        "expected CookieNotLatin1, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // malformed send_name surfaces HandshakeFrameMalformed, not fabrication
 // ---------------------------------------------------------------------------

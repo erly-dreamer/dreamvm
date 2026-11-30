@@ -9,7 +9,9 @@ use crate::blocking::connection::DistConnection;
 use crate::blocking::error::DistBlockingError;
 use crate::blocking::events::TimeoutStage;
 use crate::blocking::handshake::run_acceptor_handshake_inner;
-use crate::blocking::internal::{accept_before_deadline, deadline_after, is_timeout_error};
+use crate::blocking::internal::{
+    accept_before_deadline, deadline_after, is_timeout_error, validate_cookie,
+};
 use crate::blocking::options::{AcceptDecision, AcceptOptions};
 use crate::check_ip::check_ip_for_peer_with_provider;
 
@@ -145,7 +147,9 @@ impl DistListener {
 /// The `DistListener` keeps the EPMD registration alive; dropping it
 /// deregisters the node.
 ///
-/// Validates `options.tick` before any I/O.
+/// Validates `options` and the cookie's Latin-1 representation before any
+/// I/O, so a listener that could never complete a handshake is neither bound
+/// nor registered with EPMD.
 pub fn bind(
     addr: SocketAddr,
     local: HandshakeIdentity,
@@ -153,6 +157,7 @@ pub fn bind(
     options: AcceptOptions,
 ) -> Result<DistListener, DistBlockingError> {
     options.validate()?;
+    validate_cookie(&cookie)?;
 
     let listener =
         TcpListener::bind(addr).map_err(|source| DistBlockingError::Bind { addr, source })?;
@@ -191,6 +196,7 @@ pub fn bind_without_epmd(
     options: AcceptOptions,
 ) -> Result<DistListenerNoEpmd, DistBlockingError> {
     options.validate()?;
+    validate_cookie(&cookie)?;
 
     let listener =
         TcpListener::bind(addr).map_err(|source| DistBlockingError::Bind { addr, source })?;

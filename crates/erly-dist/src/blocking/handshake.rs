@@ -396,6 +396,8 @@ fn run_handshake(
 
 /// Acceptor handshake logic shared between [`crate::blocking::DistListener`] and
 /// [`crate::blocking::DistListenerNoEpmd`].
+///
+/// `cookie` was validated as Latin-1 when the listener was bound.
 pub(crate) fn run_acceptor_handshake_inner(
     mut stream: TcpStream,
     local: &HandshakeIdentity,
@@ -403,7 +405,6 @@ pub(crate) fn run_acceptor_handshake_inner(
     options: &AcceptOptions,
     accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
 ) -> Result<DistConnection, DistBlockingError> {
-    validate_cookie(cookie)?;
     // See `connect` for why a `set_nodelay` failure is fatal rather than
     // best-effort. It is fatal to *this connection* only: the error leaves
     // `accept_with_timeout` the same way `AuthFailed` or
@@ -435,16 +436,20 @@ pub(crate) fn run_acceptor_handshake_inner(
             source,
         })?;
 
-    // Read the send_name frame: 2-byte length prefix + body.
+    // Read the send_name frame (2-byte length prefix + body) into one buffer:
+    // the predicate parses the body, and the state machine replays the whole
+    // frame.
     let mut len_buf = [0u8; 2];
     stream
         .read_exact(&mut len_buf)
         .map_err(acceptor_pre_read_err)?;
     let frame_len = u16::from_be_bytes(len_buf) as usize;
-    let mut frame_body = vec![0u8; frame_len];
+    let mut full_frame = vec![0u8; 2 + frame_len];
+    full_frame[..2].copy_from_slice(&len_buf);
     stream
-        .read_exact(&mut frame_body)
+        .read_exact(&mut full_frame[2..])
         .map_err(acceptor_pre_read_err)?;
+    let frame_body = &full_frame[2..];
 
     // Parse peer NodeName for the accept predicate.
     let peer_name_parsed = if frame_body.len() >= 15 && frame_body[0] == b'N' {
@@ -467,43 +472,33 @@ pub(crate) fn run_acceptor_handshake_inner(
     };
 
     match decision {
-        AcceptDecision::Accept => {
-            let mut full_frame = Vec::with_capacity(2 + frame_len);
-            full_frame.extend_from_slice(&len_buf);
-            full_frame.extend_from_slice(&frame_body);
-            run_acceptor_state_machine_inner(
-                stream,
-                local,
-                cookie,
-                options,
-                accept_predicate,
-                &full_frame,
-            )
-        }
+        AcceptDecision::Accept => run_acceptor_state_machine_inner(
+            stream,
+            local,
+            cookie,
+            options,
+            accept_predicate,
+            &full_frame,
+        ),
         AcceptDecision::AllowSimultaneous => run_manual_acceptor_handshake_inner(
             stream,
             local,
             cookie,
             options,
-            &frame_body,
+            frame_body,
             b"ok_simultaneous",
         ),
-        AcceptDecision::UpPending => {
-            // Reconstruct the full framed send_name so the state machine can
-            // parse the peer's flags and name, then route through the
-            // up_pending path via mark_up_pending().
-            let mut full_frame = Vec::with_capacity(2 + frame_len);
-            full_frame.extend_from_slice(&len_buf);
-            full_frame.extend_from_slice(&frame_body);
-            run_up_pending_acceptor_handshake_inner(
-                stream,
-                local,
-                cookie,
-                options,
-                accept_predicate,
-                &full_frame,
-            )
-        }
+        // The state machine parses the peer's flags and name from the full
+        // framed send_name, then routes through the up_pending path via
+        // mark_up_pending().
+        AcceptDecision::UpPending => run_up_pending_acceptor_handshake_inner(
+            stream,
+            local,
+            cookie,
+            options,
+            accept_predicate,
+            &full_frame,
+        ),
         AcceptDecision::Refuse => {
             let status_frame = encode_status_frame(b"nok").expect("static status 'nok' fits u16");
             let status_write_error = stream.write_all(&status_frame).err();
