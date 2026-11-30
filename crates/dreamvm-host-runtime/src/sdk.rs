@@ -9429,9 +9429,16 @@ impl Node {
 
     /// Loads raw `.beam` module bytes into the running VM (`feature = "beam-core"`).
     ///
+    /// The module is current when this returns `Ok`, after its `on_load`
+    /// function, if it has one, returned `ok`.
+    ///
     /// # Errors
     ///
-    /// Returns [`EvalError`] if BEAM execution is unavailable or `.beam` validation fails.
+    /// Returns [`EvalError::Unavailable`] without BEAM execution,
+    /// [`EvalError::Raised`] with reason `badfile` for invalid bytes or
+    /// `on_load_failure` when the module's `on_load` function refused the load
+    /// (the image is discarded, as `code:load_binary/3` does), and
+    /// [`EvalError::Timeout`] if the load does not finish within five seconds.
     #[cfg(feature = "beam-core")]
     pub fn load_beam_bytes(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
         let Some(cs) = self.core.current_code_server() else {
@@ -9462,17 +9469,28 @@ impl Node {
             shard.doorbell.notify();
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while self
-            .core
-            .current_code_server()
-            .and_then(|cur| cur.take_code_op_outcome(caller_token))
-            .is_none()
-            && std::time::Instant::now() < deadline
-        {
+        let outcome = loop {
+            if let Some(outcome) = self
+                .core
+                .current_code_server()
+                .and_then(|cur| cur.take_code_op_outcome(caller_token))
+            {
+                break outcome;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(EvalError::Timeout);
+            }
             for shard in &self.core.inner.dir.shards {
                 shard.doorbell.notify();
             }
             std::thread::sleep(Duration::from_millis(1));
+        };
+        if outcome == dreamvm_core_code::CodeOpOutcome::OnLoadFailed {
+            // `code:load_binary/3` answers `{error, on_load_failure}`.
+            return Err(EvalError::Raised {
+                class: ExceptionClass::Error,
+                reason: OwnedTerm::from_atom(Atom::known("on_load_failure")),
+            });
         }
         if let Some(ref lease) = *self
             .core
