@@ -25,7 +25,8 @@ use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot}
 ///
 /// Returns `Ok(Some(project))` when `mix.exs` is present.
 /// Returns `Ok(None)` when `mix.exs` is absent (not a Mix project).
-/// Returns `Err(_)` when `mix.exs` is present but cannot be read.
+/// Returns `Err(_)` when `mix.exs` is present but cannot be read, or when an
+/// umbrella child declares an `app:` other than its directory name.
 ///
 /// # What the scan reads
 ///
@@ -42,7 +43,8 @@ use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot}
 /// - `apps:` - a literal list of atoms selects the umbrella's child apps.
 ///   Without one, every subdirectory of the apps directory that contains a
 ///   `mix.exs` is a child app, as in Mix. Each child app is named after
-///   its directory, which Mix requires to match the child's `app:`.
+///   its directory; a child whose literal `app:` names another app is a
+///   [`ProjectError::MixUmbrellaAppMismatch`], as Mix refuses to load it.
 /// - `elixirc_paths:` and `erlc_paths:` - literal lists of strings name the
 ///   app's source roots. Without them, `lib` is one, and so is `src` when
 ///   that directory exists (Mix's defaults).
@@ -264,8 +266,8 @@ fn load_umbrella(
         }
 
         // The directory names the child app and its build directory
-        // (`Mix.Project.apps_paths/1`, `Mix.Dep.Umbrella.unloaded/0`); Mix
-        // refuses to load a child whose `app:` differs from it
+        // (`Mix.Project.apps_paths/1`, `Mix.Dep.Umbrella.unloaded/0`), and
+        // Mix refuses to load a child whose `app:` differs from it
         // (`Mix.Dep.Loader`). The child's own project keywords supply its
         // source paths; a child mix.exs that cannot be read uses the
         // defaults.
@@ -273,6 +275,13 @@ fn load_umbrella(
             .map(|content| strip_comments(&content))
             .unwrap_or_default();
         let child_keywords = project_keywords(project_module(&child_code));
+        let child_app = child_keywords
+            .as_deref()
+            .and_then(|k| keyword(k, "app"))
+            .and_then(atom_literal);
+        if let Some(app) = child_app.filter(|app| *app != child_name) {
+            return Err(ProjectError::MixUmbrellaAppMismatch { dir: app_root, app });
+        }
         source_roots.extend(source_roots_of(
             &app_root,
             &child_name,
@@ -483,22 +492,24 @@ fn dep_from_entry(entry: &str) -> Option<Dep> {
     let mut options: Vec<Keyword<'_>> = Vec::new();
     for part in rest {
         let part = part.trim();
-        if part.starts_with('"') {
+        if let Some(option) = keyword_entry(part) {
+            options.push(option);
+        } else if part.starts_with('"') {
             // The version requirement.
             requirement = string_literal(part);
         } else if let Some(list) = list_literal(part) {
-            // `{:dep, "~> 1.0", [only: :dev]}` spells the options list out.
-            options.extend(
-                split_top_level(list)
-                    .into_iter()
-                    .filter_map(|option| split_keyword(option.trim())),
-            );
-        } else if let Some(option) = split_keyword(part) {
-            options.push(option);
+            // `{:dep, "~> 1.0", [only: :dev]}` spells the options list out,
+            // where an entry may also be the tuple `{:only, :dev}`.
+            options.extend(split_top_level(list).into_iter().filter_map(|option| {
+                let option = option.trim();
+                keyword_entry(option).or_else(|| keyword_tuple(option))
+            }));
         }
     }
 
-    let option = |key| keyword(&options, key);
+    // Mix reads an SCM option only when it is set: `nil` and `false` fall
+    // through to the next SCM, as `opts[:github]` does in `Mix.SCM.Git`.
+    let option = |key| keyword(&options, key).filter(|v| !matches!(*v, "nil" | "false"));
     let git = [("github", option("github")), ("git", option("git"))]
         .into_iter()
         .find_map(|(key, value)| Some((key, value?)));
@@ -524,7 +535,7 @@ fn dep_from_entry(entry: &str) -> Option<Dep> {
             Some(path) => DepSource::Path(PathBuf::from(path)),
             None => DepSource::Unknown("path".to_string()),
         }
-    } else if let Some(value) = option("in_umbrella").filter(|v| !matches!(*v, "false" | "nil")) {
+    } else if let Some(value) = option("in_umbrella") {
         // `Mix.SCM.Path` resolves an in-umbrella dep to its sibling directory.
         match value {
             "true" => DepSource::Path(PathBuf::from(format!("../{name}"))),
@@ -554,6 +565,38 @@ fn split_keyword(part: &str) -> Option<Keyword<'_>> {
     let key_ok = !ident.is_empty() && ident.bytes().all(is_ident_byte);
     let spaced = value.starts_with(|c: char| c.is_whitespace());
     (key_ok && spaced).then(|| (key, value.trim()))
+}
+
+/// A keyword entry in either label spelling: `key: value` or
+/// `"key": value`. A quoted label with an escape is not read.
+fn keyword_entry(part: &str) -> Option<Keyword<'_>> {
+    if let Some(entry) = split_keyword(part) {
+        return Some(entry);
+    }
+    let end = quoted_end(part.as_bytes(), 1, b'"').filter(|_| part.starts_with('"'))?;
+    let key = &part[1..end - 1];
+    let value = part[end..].strip_prefix(':')?;
+    let spaced = value.starts_with(|c: char| c.is_whitespace());
+    (spaced && !key.contains('\\')).then(|| (key, value.trim()))
+}
+
+/// A keyword list entry written as its tuple: `{:key, value}` or
+/// `{:"key", value}`.
+fn keyword_tuple(part: &str) -> Option<Keyword<'_>> {
+    let inner = part.strip_prefix('{')?.strip_suffix('}')?;
+    let [key, value] = split_top_level(inner)[..] else {
+        return None;
+    };
+    let key = key.trim().strip_prefix(':')?;
+    let key = match key.strip_prefix('"') {
+        Some(quoted) => quoted
+            .strip_suffix('"')
+            .filter(|k| !k.contains(['"', '\\']))?,
+        None => key,
+    };
+    let ident = key.strip_suffix(['?', '!']).unwrap_or(key);
+    let ok = !ident.is_empty() && ident.bytes().all(is_ident_byte);
+    ok.then(|| (key, value.trim()))
 }
 
 /// The atom named by `s` when all of `s` is an atom literal: `:name` (with
@@ -1013,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_mix_umbrella_child_is_named_after_its_directory() {
+    fn detect_mix_umbrella_child_app_must_match_its_directory() {
         // Mix names an umbrella child, and its build directory, after the
         // directory, and refuses to load a child whose `app:` differs.
         let dir = tempfile::tempdir().unwrap();
@@ -1023,9 +1066,20 @@ mod tests {
             "def project, do: [apps_path: \"apps\"]\n",
         );
         write(dir.path(), "apps/alpha/mix.exs", &child_mix_exs("other"));
+        let err = detect_mix(dir.path()).unwrap_err();
+        assert!(
+            matches!(&err, ProjectError::MixUmbrellaAppMismatch { dir: d, app } if *d == dir.path().join("apps/alpha") && app == "other"),
+            "{err:?}"
+        );
+
+        // A child whose `app:` the scan cannot read keeps the directory name.
+        write(
+            dir.path(),
+            "apps/alpha/mix.exs",
+            "def project, do: [app: @app]\n",
+        );
         let project = detect_mix(dir.path()).unwrap().unwrap();
         assert_eq!(app_names(&project), ["alpha"]);
-        assert_eq!(project.source_roots[0].app.as_deref(), Some("alpha"));
         assert_eq!(
             project.beam_dirs,
             [BeamDir {
@@ -1248,6 +1302,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_deps_unset_scm_option_falls_through() {
+        // `opts[:github]` is falsy for `nil` and `false`, so Mix moves on to
+        // `git:`, then to the Path and Hex SCMs.
+        let deps = parse_deps(&deps_src(
+            "[{:a, git: \"https://x/a.git\", github: nil},\n     \
+             {:b, github: false, path: \"../b\"},\n     \
+             {:c, \"~> 1.0\", git: nil, path: nil}]",
+        ));
+        assert_eq!(
+            dep(&deps, "a").source,
+            DepSource::Git {
+                url: "https://x/a.git".to_string(),
+                reference: None,
+            }
+        );
+        assert_eq!(
+            dep(&deps, "b").source,
+            DepSource::Path(PathBuf::from("../b"))
+        );
+        assert_eq!(dep(&deps, "c").source, DepSource::Registry);
+    }
+
+    #[test]
     fn parse_deps_git_selector_mix_rejects_is_unknown() {
         // Mix accepts one of branch/ref/tag, given once, with a string value.
         let deps = parse_deps(&deps_src(
@@ -1267,6 +1344,27 @@ mod tests {
         assert_eq!(
             dep(&deps, "c").source,
             DepSource::Unknown("git".to_string())
+        );
+        // The tuple and quoted-label spellings of a keyword entry count too.
+        let spelled = parse_deps(&deps_src(
+            "[{:e, [{:branch, \"one\"}, git: \"https://x/e.git\", tag: \"two\"]},\n     \
+             {:f, git: \"https://x/f.git\", \"tag\": \"v1\", ref: \"abc\"},\n     \
+             {:g, [{:git, \"https://x/g.git\"}, {:\"tag\", \"v2\"}]}]",
+        ));
+        assert_eq!(
+            dep(&spelled, "e").source,
+            DepSource::Unknown("git".to_string())
+        );
+        assert_eq!(
+            dep(&spelled, "f").source,
+            DepSource::Unknown("git".to_string())
+        );
+        assert_eq!(
+            dep(&spelled, "g").source,
+            DepSource::Git {
+                url: "https://x/g.git".to_string(),
+                reference: Some("v2".to_string()),
+            }
         );
         assert_eq!(
             dep(&deps, "d").source,

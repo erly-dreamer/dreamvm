@@ -39,6 +39,14 @@ pub enum ProjectError {
     #[error("could not determine Mix app name at `{root}`")]
     MixAppNameUnknown { root: PathBuf },
 
+    /// An umbrella child's `mix.exs` declares an `app:` other than its
+    /// directory name. Mix names umbrella children after their directory
+    /// and refuses to load such a child.
+    #[error(
+        "umbrella app at `{dir}` declares app `{app}`; Mix requires the directory name to match"
+    )]
+    MixUmbrellaAppMismatch { dir: PathBuf, app: String },
+
     /// No `.app.src` file declares an application AND the directory name was
     /// non-UTF-8 (so neither the config nor the directory-name fallback can
     /// supply a name).
