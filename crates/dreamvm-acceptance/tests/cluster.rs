@@ -230,13 +230,16 @@ fn crash_kill9_drops_dead_node_survivors_stay_up() {
             "survivor {} must still be running after the crash",
             daemon.node
         );
-        assert!(
-            after.contains(short_name(&daemon.node)),
-            "survivor {} must remain EPMD-registered after the crash; observed {after:?}",
+        let registered_port = after.port(short_name(&daemon.node));
+        assert_eq!(
+            registered_port,
+            Some(daemon.dist_port),
+            "survivor {} must remain EPMD-registered under its listener port after the \
+             crash; observed {after:?}",
             daemon.node
         );
         assert!(
-            harness::tcp_connectable(daemon.dist_port, Duration::from_secs(5)),
+            harness::tcp_connectable(registered_port.unwrap_or_default(), Duration::from_secs(5)),
             "survivor {}'s dist port {} must keep accepting connections after the crash",
             daemon.node,
             daemon.dist_port
@@ -256,21 +259,29 @@ fn plaintext_prober_against_tls_daemon_is_pang() {
     let Some(cluster) = start_cluster() else {
         return;
     };
-    let _ =
+    let registered =
         epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
     let bin = dream_cli_bin();
 
-    // A plaintext `cluster ping` cannot reach a TLS-only daemon registered with a
-    // PRIVATE epmd: the prober uses `DreamNode::start` (plaintext, default epmd
-    // at 4369), so its `port_please` does not even find the node on the private
-    // port -- and even if it did, a plaintext dial cannot complete the TLS
-    // handshake. Either way the answer is a definite `pang` (not a hang). The
-    // real TLS-dist proof is `tls_dist_handshake_into_daemon`.
-    let result = probe::ping(&bin, cluster.node(0), harness::COOKIE);
+    // The prober is given the private EPMD, so it finds the target's
+    // registration and reaches the dial: the plaintext handshake against a
+    // TLS-only listener is what must fail, not a registry miss. The real
+    // TLS-dist proof is `tls_dist_handshake_into_daemon`.
+    let target = cluster.node(0);
+    assert!(
+        registered.contains(short_name(target)),
+        "{target} must be registered before it is probed; observed {registered:?}"
+    );
+    let result = probe::ping(
+        &bin,
+        target,
+        harness::COOKIE,
+        &format!("127.0.0.1:{}", cluster.epmd_port),
+    );
     assert_eq!(
         result,
         probe::Pong::Unreachable,
-        "a plaintext `cluster ping` against a private-epmd TLS-only daemon is expected to be pang"
+        "a plaintext `cluster ping` against a TLS-only daemon must print `pang` and exit 1"
     );
 }
 

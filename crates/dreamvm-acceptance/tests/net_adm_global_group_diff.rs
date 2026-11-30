@@ -199,25 +199,30 @@ fn net_adm_names_returns_epmd_registry_on_live_daemon() {
     // EPMD bind-all-interfaces fix, it would fail with {error, address} because
     // the embedded EPMD only bound to 127.0.0.1 but net_adm:names/0 connects
     // to the hostname's IP address (which may be non-loopback).
-    assert!(
-        names_reply.starts_with("{ok,["),
-        "net_adm:names/0 on n1 must return {{ok, ...}} (not an error). \
-         Got: {names_reply:?}"
-    );
+    let rows = harness::names_rows(&names_reply)
+        .unwrap_or_else(|e| panic!("net_adm:names/0 on n1 must return {{ok, Rows}}: {e}"));
 
-    // n1 itself must be registered: its row is the short name `nan1` as character
-    // codes (n=110, a=97, n=110, 1=49) followed by a nonzero listener port.
-    let row = "{[110,97,110,49],";
-    let port: Option<u16> = names_reply.split_once(row).and_then(|(_, rest)| {
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        (rest[digits.len()..].starts_with('}'))
-            .then(|| digits.parse().ok())
-            .flatten()
-    });
-    assert!(
-        port.is_some_and(|p| p != 0),
-        "net_adm:names/0 must include n1's own row {{\"nan1\", Port}} (charlist codes \
-         110,97,110,49) with its listener port in the registry. Got: {names_reply:?}"
+    // The rows are exactly the registry's: each short name with the listener
+    // port its daemon registered (read independently over the EPMD wire).
+    let registry = harness::epmd_names::wait_all_registered(
+        &[n1, n2],
+        lab.epmd_port(),
+        Duration::from_secs(15),
+    );
+    let mut expected = Vec::new();
+    for node in [n1, n2] {
+        let short = harness::epmd_names::short_name(node);
+        let port = registry
+            .port(short)
+            .unwrap_or_else(|| panic!("{short} must be registered; registry {registry:?}"));
+        expected.push((short.to_owned(), port));
+    }
+    let mut rows_sorted = rows.clone();
+    rows_sorted.sort();
+    expected.sort();
+    assert_eq!(
+        rows_sorted, expected,
+        "net_adm:names/0 on n1 must list nan1 and nan2 with their listener ports; got {names_reply:?}"
     );
 
     println!("net_adm:names/0 on n1: {names_reply:?}");

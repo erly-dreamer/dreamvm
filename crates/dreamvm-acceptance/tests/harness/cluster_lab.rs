@@ -60,15 +60,18 @@ const RPC_BUDGET: Duration = Duration::from_secs(60);
 /// Why a `cluster rpc` child returned no reply.
 #[derive(Debug)]
 pub enum RpcFailure {
-    /// The prober timed out or could not connect to the node.
-    Transport(String),
+    /// The prober could not connect to the node: it failed before issuing the call,
+    /// so retrying with a fresh prober cannot repeat an effect.
+    Dial(String),
+    /// The prober outlived its bound. The call may or may not have run.
+    TimedOut(String),
     /// The call, its arguments or the prober's output failed.
     Call(String),
 }
 
 impl std::fmt::Display for RpcFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Transport(e) | Self::Call(e)) = self;
+        let (Self::Dial(e) | Self::TimedOut(e) | Self::Call(e)) = self;
         f.write_str(e)
     }
 }
@@ -589,12 +592,20 @@ impl ClusterLab {
                         .pop_front()
                         .expect("every DREAM spec has a port reservation");
                     let dist_port = dist_reservation.port();
+                    // The first DREAM daemon hosts the shared EPMD itself. In `auto` mode
+                    // it would borrow any listener that took the port after its
+                    // reservation was released; `embedded` fails instead.
+                    let epmd_mode = if daemons.is_empty() {
+                        "embedded"
+                    } else {
+                        spec.epmd_mode.as_str()
+                    };
                     let toml = write_dream_toml(
                         dir.path(),
                         &spec.name,
                         dist_port,
                         &epmd_addr,
-                        &spec.epmd_mode,
+                        epmd_mode,
                         &code_paths,
                         &seeds,
                         &spec.start_apps,
@@ -856,8 +867,8 @@ impl ClusterLab {
     }
 
     /// [`rpc_within`](Self::rpc_within) that keeps apart a prober that could not
-    /// reach the node (worth retrying with a fresh prober) from every other
-    /// failure.
+    /// reach the node (safe to retry), one that timed out (outcome unknown), and
+    /// every other failure.
     pub fn rpc_classified(
         &self,
         node: &str,
@@ -884,7 +895,7 @@ impl ClusterLab {
         }
         let out = dreamvm_test::toolchain::run_bounded(cmd, budget);
         if out.timed_out {
-            return Err(RpcFailure::Transport(format!(
+            return Err(RpcFailure::TimedOut(format!(
                 "cluster rpc {m}:{f} on {node} outlived {budget:?}: {}",
                 out.stderr.trim()
             )));
@@ -895,10 +906,11 @@ impl ClusterLab {
                 out.status.code(),
                 out.stderr.trim()
             );
-            // The CLI prints this when the dial or handshake fails; any other
-            // nonzero exit is the call or its arguments failing.
+            // The CLI prints this when the dial or handshake fails, before any
+            // call is issued; any other nonzero exit is the call or its
+            // arguments failing.
             return Err(if out.stderr.contains("could not connect to") {
-                RpcFailure::Transport(detail)
+                RpcFailure::Dial(detail)
             } else {
                 RpcFailure::Call(detail)
             });
@@ -968,6 +980,15 @@ impl ClusterLab {
         (a, b)
     }
 
+    /// The port of the lab's shared EPMD.
+    pub fn epmd_port(&self) -> u16 {
+        self.epmd_addr
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse().ok())
+            .expect("the lab's EPMD address ends in a port")
+    }
+
     /// `node`'s own `erlang:nodes()` (over `cluster rpc`) as complete node names.
     ///
     /// This is the node's own vantage. `cluster nodes` reports the TRANSIENT
@@ -979,15 +1000,7 @@ impl ClusterLab {
     /// a statement about connectivity.
     pub fn nodes_within(&self, node: &str, budget: Duration) -> Result<Vec<String>, String> {
         let reply = self.rpc_within(node, "erlang", "nodes", &[], budget)?;
-        let inner = reply
-            .strip_prefix('[')
-            .and_then(|r| r.strip_suffix(']'))
-            .ok_or_else(|| format!("erlang:nodes() on {node} is not a list: {reply:?}"))?;
-        Ok(inner
-            .split(',')
-            .map(|n| n.trim().trim_matches('\'').to_owned())
-            .filter(|n| !n.is_empty())
-            .collect())
+        super::atom_list(&reply).map_err(|e| format!("erlang:nodes() on {node}: {e}"))
     }
 
     /// Poll `node`'s `erlang:nodes()` until it lists exactly `peer`, or the

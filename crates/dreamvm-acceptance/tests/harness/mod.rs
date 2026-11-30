@@ -1382,6 +1382,79 @@ pub fn decode_charlist(rendered: &str) -> Option<String> {
         .collect()
 }
 
+/// Decode a term that `cluster rpc` printed (`io_lib:write/1` syntax).
+pub fn parse_reply(reply: &str) -> Result<erly_etf::Term, String> {
+    dreamvm_test::harness::parse_term_notation(reply)
+        .map_err(|e| format!("unparseable reply {reply:?}: {e:?}"))
+}
+
+/// A proper list of atoms, as the names of an `erlang:nodes()` reply. Quoted
+/// names stay whole; anything else is rejected.
+pub fn atom_list(reply: &str) -> Result<Vec<String>, String> {
+    use erly_etf::Term;
+    let term = parse_reply(reply)?;
+    match &term {
+        Term::Nil => Ok(Vec::new()),
+        Term::List { elements, tail } if **tail == Term::Nil => elements
+            .iter()
+            .map(|e| match e {
+                Term::Atom(a) => Ok(a.as_str().to_owned()),
+                other => Err(format!("not an atom in {reply:?}: {other:?}")),
+            })
+            .collect(),
+        other => Err(format!("not a proper list in {reply:?}: {other:?}")),
+    }
+}
+
+/// The rows of a `net_adm:names/0` reply, exactly `{ok, [{Name, Port}]}` with
+/// each name a charlist, as `(name, port)`.
+pub fn names_rows(reply: &str) -> Result<Vec<(String, u16)>, String> {
+    use erly_etf::Term;
+    let int = |t: &Term| match t {
+        Term::SmallInteger(n) => Some(i64::from(*n)),
+        Term::Integer(n) => Some(i64::from(*n)),
+        _ => None,
+    };
+    let term = parse_reply(reply)?;
+    let Term::Tuple(outer) = &term else {
+        return Err(format!("not a tuple: {reply:?}"));
+    };
+    let [Term::Atom(ok), rows] = outer.as_slice() else {
+        return Err(format!("not a two-element {{ok, Rows}} tuple: {reply:?}"));
+    };
+    if ok.as_str() != "ok" {
+        return Err(format!("not an ok reply: {reply:?}"));
+    }
+    let elements = match rows {
+        Term::Nil => &[][..],
+        Term::List { elements, tail } if **tail == Term::Nil => elements,
+        _ => return Err(format!("rows are not a proper list: {reply:?}")),
+    };
+    elements
+        .iter()
+        .map(|row| {
+            let Term::Tuple(pair) = row else {
+                return Err(format!("row is not a tuple: {row:?}"));
+            };
+            let [name, port] = pair.as_slice() else {
+                return Err(format!("row is not a pair: {row:?}"));
+            };
+            let name: String = match name {
+                Term::List { elements, tail } if **tail == Term::Nil => elements
+                    .iter()
+                    .map(|c| int(c).and_then(|c| u8::try_from(c).ok()).map(char::from))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| format!("name is not a charlist: {name:?}"))?,
+                _ => return Err(format!("name is not a charlist: {name:?}")),
+            };
+            let port = int(port)
+                .and_then(|p| u16::try_from(p).ok())
+                .ok_or_else(|| format!("port is not a u16: {port:?}"))?;
+            Ok((name, port))
+        })
+        .collect()
+}
+
 /// Whether a term that `cluster rpc` printed contains the
 /// atom `atom`, bare or quoted, as a whole token, so `connected` does not
 /// match `send_never_connected`.

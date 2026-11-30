@@ -63,25 +63,40 @@ const DRIVE_BUDGET: Duration = Duration::from_secs(360);
 /// Wall-clock bound on a single prober attempt.
 const DRIVE_ATTEMPT: Duration = Duration::from_secs(60);
 
-/// Drive `mnesia_dist_driver:Fun(Args)` on `node` and return the printed reply.
-///
-/// Each `rpc()` spawns a fresh transient hidden prober node that dials the
-/// daemon over the real dist wire. Under heavy parallel load that one-shot dial
-/// can stall or fail its handshake although the cluster is healthy, so a
-/// transport failure (the prober could not connect, or outlived its bound) is
-/// retried with a fresh prober on a growing backoff. Every other failure (the
-/// remote call itself failed, or the prober printed nothing) is a verdict, not
-/// a dial problem, and aborts at once with its own diagnostic. A genuinely hung
-/// daemon fails every attempt and aborts after the allowance.
-fn drive(lab: &ClusterLab, node: &str, fun: &str, args: &[&str]) -> String {
-    drive_by(lab, node, fun, args, Instant::now() + DRIVE_BUDGET)
+/// How a bounded drive ended without a usable reply.
+enum DriveEnd {
+    /// The call failed for a reason a retry would not change.
+    Failed(String),
+    /// The allowance ran out (or a reply came after it), so no reply counts.
+    Expired(String),
 }
 
-/// [`drive`] bounded by `deadline`: neither the attempts nor the backoff sleeps
-/// run past it, so a caller's phase budget holds.
-fn drive_by(lab: &ClusterLab, node: &str, fun: &str, args: &[&str], deadline: Instant) -> String {
+/// Drive `mnesia_dist_driver:Fun(Args)` on `node` once and return the printed
+/// reply, retrying only a prober that could not connect: that fails before the
+/// call is issued, so a fresh prober cannot repeat an effect. A prober that
+/// outlives its bound leaves the outcome unknown (a mutation may have
+/// committed), so it is reported, never replayed.
+fn drive(lab: &ClusterLab, node: &str, fun: &str, args: &[&str]) -> String {
+    match drive_by(lab, node, fun, args, Instant::now() + DRIVE_BUDGET, false) {
+        Ok(reply) => reply,
+        Err(DriveEnd::Failed(e) | DriveEnd::Expired(e)) => {
+            panic!("mnesia_dist_driver:{fun} on {node}: {e}")
+        }
+    }
+}
+
+/// [`drive`] bounded by `deadline`: no attempt, backoff or reply runs past it.
+/// `idempotent` also retries a prober timeout, for reads that can safely repeat.
+fn drive_by(
+    lab: &ClusterLab,
+    node: &str,
+    fun: &str,
+    args: &[&str],
+    deadline: Instant,
+    idempotent: bool,
+) -> Result<String, DriveEnd> {
     const MAX_ATTEMPTS: u32 = 6;
-    let mut last_err = String::new();
+    let mut last_err = String::from("no attempt was made");
     for attempt in 1..=MAX_ATTEMPTS {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -94,30 +109,33 @@ fn drive_by(lab: &ClusterLab, node: &str, fun: &str, args: &[&str], deadline: In
             args,
             left.min(DRIVE_ATTEMPT),
         ) {
-            Ok(reply) => return reply,
-            Err(RpcFailure::Transport(e)) => {
-                last_err = e;
-                if attempt < MAX_ATTEMPTS {
-                    let backoff = Duration::from_millis(500 * u64::from(attempt));
-                    std::thread::sleep(
-                        backoff.min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                }
+            // The child may finish after the allowance; such a reply is late.
+            Ok(_) if Instant::now() > deadline => {
+                return Err(DriveEnd::Expired(
+                    "the reply arrived after the deadline".into(),
+                ));
             }
-            Err(RpcFailure::Call(e)) => {
-                panic!("mnesia_dist_driver:{fun} on {node} failed: {e}")
+            Ok(reply) => return Ok(reply),
+            Err(RpcFailure::Call(e)) => return Err(DriveEnd::Failed(e)),
+            Err(RpcFailure::TimedOut(e)) if !idempotent => {
+                return Err(DriveEnd::Failed(format!(
+                    "the prober timed out, so the call's outcome is unknown: {e}"
+                )));
+            }
+            Err(RpcFailure::Dial(e) | RpcFailure::TimedOut(e)) => {
+                last_err = e;
+                let backoff = Duration::from_millis(500 * u64::from(attempt));
+                std::thread::sleep(backoff.min(deadline.saturating_duration_since(Instant::now())));
             }
         }
     }
-    panic!(
-        "mnesia_dist_driver:{fun} on {node} had no answer within its allowance \
-         (up to {MAX_ATTEMPTS} prober attempts); last transport error: {last_err:?}"
-    )
+    Err(DriveEnd::Expired(format!(
+        "no answer within the allowance (up to {MAX_ATTEMPTS} attempts); last error: {last_err}"
+    )))
 }
 
-/// Re-`drive` `Fun(Args)` on `node` while `pending(reply)` holds, until
-/// `timeout`, returning the LAST reply either way so the caller's assertion
-/// renders it.
+/// Re-`drive` the read `Fun(Args)` on `node` while `pending(reply)` holds, until
+/// `timeout`, returning the last reply seen so the caller's assertion renders it.
 ///
 /// `pending` names the replies that mean "not there yet", never a wrong value:
 /// a reply that is present but wrong ends the poll at once and fails the
@@ -126,7 +144,13 @@ fn drive_by(lab: &ClusterLab, node: &str, fun: &str, args: &[&str], deadline: In
 /// asynchronously (OTP `mnesia_chap4`: "they are updated asynchronously"), so an
 /// immediate remote `dirty_read` can legitimately find the row absent, on C BEAM
 /// too. Transactional reads commit synchronously to every replica and stay
-/// single-shot. The whole poll, nested retries included, ends at the deadline.
+/// single-shot. The whole poll, nested retries included, ends at the deadline;
+/// a reply that arrives after it is discarded.
+///
+/// # Panics
+///
+/// Panics when the call fails outright, or when the deadline passes before any
+/// reply was seen.
 fn drive_until(
     lab: &ClusterLab,
     node: &str,
@@ -136,19 +160,35 @@ fn drive_until(
     timeout: Duration,
 ) -> String {
     let deadline = Instant::now() + timeout;
+    let mut last: Option<String> = None;
     loop {
-        let reply = drive_by(lab, node, fun, args, deadline);
-        if !pending(&reply) || Instant::now() >= deadline {
-            return reply;
+        match drive_by(lab, node, fun, args, deadline, true) {
+            Ok(reply) if !pending(&reply) => return reply,
+            Ok(reply) => last = Some(reply),
+            Err(DriveEnd::Failed(e)) => panic!("mnesia_dist_driver:{fun} on {node}: {e}"),
+            Err(DriveEnd::Expired(e)) => {
+                return last.unwrap_or_else(|| {
+                    panic!("mnesia_dist_driver:{fun} on {node}: no reply in time: {e}")
+                });
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return last.expect("a reply was seen");
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
     }
 }
 
-/// A row read that found nothing yet (or aborted mid-rejoin): replication has
-/// not arrived. A present value, right or wrong, is not absent.
+/// A row read that found nothing yet (`not_found`) or aborted mid-rejoin:
+/// replication has not arrived. A present `{ok, Value}`, right or wrong, is not.
 fn row_absent(reply: &str) -> bool {
-    reply.contains("not_found") || reply.contains("aborted")
+    reply == "not_found" || reply.starts_with("{aborted,")
+}
+
+/// The reply of a successful read of `value`.
+fn row_ok(value: &str) -> String {
+    format!("{{ok,{value}}}")
 }
 
 /// Read `{mnesia_dist_oracle, [{scenario, [{step, Observable}, ...]}]}` and return the
@@ -354,7 +394,7 @@ fn two_node_mnesia_replicates_matching_otp() {
         Duration::from_secs(30),
     );
     assert!(
-        r.contains("ok") && r.contains(&exp_dirty),
+        r == row_ok(&exp_dirty),
         "dirty_write on n1 must replicate to n2 (async_dirty) -- OTP oracle: {exp_dirty}. \
          got {r:?}"
     );
@@ -750,7 +790,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         Duration::from_secs(30),
     );
     assert!(
-        r.contains("ok") && r.contains(&exp_cread_healed),
+        r == row_ok(&exp_cread_healed),
         "after heal N4 must re-replicate c -- OTP oracle: {exp_cread_healed}. got {r:?}"
     );
     // And a fresh post-heal write flows to the re-merged N4. OTP: {ok, post_heal}.
@@ -768,7 +808,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         Duration::from_secs(30),
     );
     assert!(
-        r.contains("ok") && r.contains(&exp_post_heal),
+        r == row_ok(&exp_post_heal),
         "post-heal write on n3 must replicate to the re-merged n4 -- OTP oracle: {exp_post_heal}. got {r:?}"
     );
 

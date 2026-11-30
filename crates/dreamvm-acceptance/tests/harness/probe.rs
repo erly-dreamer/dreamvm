@@ -23,36 +23,40 @@ use std::process::{Command, Stdio};
 /// The outcome of a `cluster ping`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pong {
-    /// `pong` -- the prober reached the peer (handshake completed).
+    /// `pong`: the prober reached the peer (handshake completed).
     Reachable,
-    /// `pang` -- the prober ran and reported the peer unreachable.
+    /// `pang` with the runtime-exception exit class: the prober ran and
+    /// reported the peer unreachable.
     Unreachable,
     /// The prober could not be run, or printed neither `pong` nor `pang`.
     Failed(String),
 }
 
-/// Run `dreamvm-cli cluster ping <peer> --cookie <c>` and classify the result
-/// by the printed `pong`/`pang` token. A prober that cannot run, or prints
-/// neither, is `Failed`: it says nothing about the peer.
-pub fn ping(bin: &Path, peer: &str, cookie: &str) -> Pong {
+/// Run `dreamvm-cli cluster ping <peer> --cookie <c> --epmd-address <a>` and
+/// classify the result. `pong` with a successful exit is `Reachable`; `pang`
+/// with the runtime-exception exit class (1) is `Unreachable`. A prober that
+/// cannot run, a usage error that still prints `pang`, or output of neither
+/// kind is `Failed`: it says nothing about the peer.
+pub fn ping(bin: &Path, peer: &str, cookie: &str, epmd_address: &str) -> Pong {
     let out = Command::new(bin)
         .arg("cluster")
         .arg("ping")
         .arg(peer)
         .arg("--cookie")
         .arg(cookie)
+        .arg("--epmd-address")
+        .arg(epmd_address)
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output();
     match out {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
-            if stdout.lines().any(|l| l.trim() == "pong") {
-                Pong::Reachable
-            } else if stdout.lines().any(|l| l.trim() == "pang") {
-                Pong::Unreachable
-            } else {
-                Pong::Failed(format!("exit {:?}, stdout {stdout:?}", o.status.code()))
+            let says = |token: &str| stdout.lines().any(|l| l.trim() == token);
+            match (says("pong"), says("pang"), o.status.code()) {
+                (true, false, Some(0)) => Pong::Reachable,
+                (false, true, Some(1)) => Pong::Unreachable,
+                _ => Pong::Failed(format!("exit {:?}, stdout {stdout:?}", o.status.code())),
             }
         }
         Err(e) => Pong::Failed(format!("could not run the prober: {e}")),
