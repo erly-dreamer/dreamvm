@@ -656,16 +656,18 @@ mod raw_pipe {
         assert_eq!(rustix::io::write(fd, bytes), Ok(bytes.len()));
     }
 
-    /// Read until `done` accepts the received bytes or the writer closes.
-    pub fn read_while(fd: &OwnedFd, done: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    /// Read until `done` accepts the received bytes. A FIFO also reports
+    /// end-of-file before the supervisor first opens its write end, so that
+    /// ends the read only when `writer_seen` says the writer was open.
+    pub fn read_while(fd: &OwnedFd, writer_seen: bool, done: impl Fn(&[u8]) -> bool) -> Vec<u8> {
         let deadline = Instant::now() + BUDGET;
         let mut received = Vec::new();
         let mut buffer = [0_u8; 65536];
         while !done(&received) {
             match rustix::io::read(fd, &mut buffer) {
-                Ok(0) => break,
-                Ok(count) => received.extend_from_slice(&buffer[..count]),
-                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                Ok(0) if writer_seen => break,
+                Ok(count) if count > 0 => received.extend_from_slice(&buffer[..count]),
+                Ok(_) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => panic!("read run_erl output FIFO: {error}"),
@@ -714,7 +716,7 @@ fn run_erl_keeps_the_vm_when_an_attach_cannot_open_the_output_fifo() {
 
     let output = daemon.output();
     write_all(&input, b"\x1bl");
-    let banner = read_while(&output, |seen| {
+    let banner = read_while(&output, false, |seen| {
         seen.windows(14).any(|window| window == b"[run_erl v1-0]")
     });
     assert!(
@@ -736,7 +738,7 @@ fn run_erl_delivers_queued_client_output_after_the_vm_exits() {
     let output = daemon.output();
     let input = daemon.input();
     write_all(&input, b"\x1bl");
-    read_while(&output, |seen| {
+    read_while(&output, false, |seen| {
         seen.windows(14).any(|window| window == b"[run_erl v1-0]")
     });
 
@@ -745,7 +747,7 @@ fn run_erl_delivers_queued_client_output_after_the_vm_exits() {
     wait_for_text(&daemon.log.join("erlang.log.1"), &["FINAL_MARKER"]);
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    let rest = read_while(&output, |_| false);
+    let rest = read_while(&output, true, |_| false);
     let text = String::from_utf8_lossy(&rest);
     assert!(
         text.contains("FINAL_MARKER"),
