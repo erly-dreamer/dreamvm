@@ -1840,6 +1840,27 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         recorded.inspect_err(|e| self.note_local_error(e))
     }
 
+    /// The destination and request bytes of a live outbound call. A call that fails before
+    /// it is sent is recorded like any other outcome, so replay returns the same error.
+    fn prepared_call(
+        &self,
+        prepared: Result<(GrainKey, Vec<u8>), GrainError>,
+    ) -> Result<(GrainKey, Vec<u8>), GrainError> {
+        prepared.or_else(|err| {
+            self.record_call_outcome(Err(err.clone()))?;
+            Err(err)
+        })
+    }
+
+    /// A [`RequestId`] unique to one outbound call from this activation.
+    fn mint_call_id(&self, dest_key: &GrainKey) -> RequestId {
+        RequestId(mint_128_token(
+            self.key.stable_hash() ^ self.epoch.as_u64(),
+            dest_key.stable_hash(),
+            self.host.bump_seq(),
+        ))
+    }
+
     /// The recorded outcome of an outbound call during committed replay, or `None` live.
     fn replayed_call_outcome(&self) -> Option<Result<Vec<u8>, GrainError>> {
         let TurnJournalMode::Cursor(cursor) = &self.journal else {
@@ -1958,32 +1979,12 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         self.ensure_not_fenced()?;
 
         let owned_target_id = <Target::Key as GrainId>::from_lookup(target_key);
-        let dest_key =
+        let prepared =
             GrainKey::from_type_str(Target::GRAIN_TYPE, owned_target_id.encode_grain_id())
-                .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
-
-        let turn_seq = match &self.journal {
-            TurnJournalMode::Cursor(c) => c
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .active_turn_seq()
-                .unwrap_or(0),
-            TurnJournalMode::ConcurrentLive { shared_cursor, .. } => shared_cursor
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last_turn_seq(),
-            TurnJournalMode::MinorityBranch { .. } => 0,
-        };
-        let req_id = RequestId(mint_128_token(
-            self.key.stable_hash() ^ self.epoch.as_u64(),
-            dest_key.stable_hash(),
-            turn_seq
-                .wrapping_mul(65_537)
-                .wrapping_add(self.host.bump_seq()),
-        ));
-
-        let call_val = req.into_grain_call();
-        let req_bytes = encode_grain_bytes(&call_val)?;
+                .map_err(|e| GrainError::InvalidKey(e.to_string()))
+                .and_then(|dest_key| Ok((dest_key, encode_grain_bytes(&req.into_grain_call())?)));
+        let (dest_key, req_bytes) = self.prepared_call(prepared)?;
+        let req_id = self.mint_call_id(&dest_key);
 
         let live_reply_bytes = {
             let _suspend_guard = SuspendGuard::enter(
@@ -2032,29 +2033,11 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         self.ensure_not_fenced()?;
 
         let owned_id = K::from_lookup(id);
-        let dest_key = GrainKey::from_type_str(grain_type, owned_id.encode_grain_id())
-            .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
-
-        let turn_seq = match &self.journal {
-            TurnJournalMode::Cursor(c) => c
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last_turn_seq(),
-            TurnJournalMode::ConcurrentLive { shared_cursor, .. } => shared_cursor
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last_turn_seq(),
-            TurnJournalMode::MinorityBranch { .. } => 0,
-        };
-        let req_id = RequestId(mint_128_token(
-            self.key.stable_hash(),
-            dest_key.stable_hash(),
-            turn_seq
-                .wrapping_mul(65_537)
-                .wrapping_add(self.host.bump_seq()),
-        ));
-
-        let req_bytes = encode_grain_bytes(req)?;
+        let prepared = GrainKey::from_type_str(grain_type, owned_id.encode_grain_id())
+            .map_err(|e| GrainError::InvalidKey(e.to_string()))
+            .and_then(|dest_key| Ok((dest_key, encode_grain_bytes(req)?)));
+        let (dest_key, req_bytes) = self.prepared_call(prepared)?;
+        let req_id = self.mint_call_id(&dest_key);
 
         let live_reply_bytes = {
             let _suspend_guard = SuspendGuard::enter(

@@ -2862,7 +2862,8 @@ mod async_outbound_outcomes {
 
     /// Call `1` forwards to [`CutOffTarget`] and returns its error. Call `2` handles a
     /// failed effect and a failed call, then a later effect, and keeps what it saw. Call
-    /// `3` returns the state.
+    /// `3` returns the state. Call `4` handles a call that fails before it is sent, then a
+    /// later effect, and keeps what it saw.
     struct Caller;
 
     impl GrainSpec for Caller {
@@ -2886,6 +2887,16 @@ mod async_outbound_outcomes {
                     return Ok(String::new());
                 }
                 3 => return Ok(ctx.state(Clone::clone)),
+                4 => {
+                    // A grain type name longer than an atom is an invalid key.
+                    let bad_key = ctx
+                        .call_dynamic_grain::<String, (), ()>(&"t".repeat(256), "x", &())
+                        .await;
+                    let later = ctx.effect(|| Ok(7_u64))?;
+                    let seen = format!("{bad_key:?} {later}");
+                    ctx.update(|s| s.clone_from(&seen));
+                    return Ok(seen);
+                }
                 _ => {}
             }
             let failed_effect =
@@ -3048,6 +3059,31 @@ mod async_outbound_outcomes {
         // A fresh activation replays the committed turn before it serves this call.
         let replayed = caller.call(3).await.expect("replayed turn");
         assert_eq!(replayed, seen);
+    }
+
+    /// A call that fails before it is sent, here on an invalid key, is recorded like any
+    /// other outcome, so a later effect replays as itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unsent_call_replays_as_it_happened() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<Caller>(store)
+            .expect("register caller");
+        let caller = host.grain::<Caller>("unsent").expect("ref");
+        let seen = caller.call(4).await.expect("live turn");
+        assert!(seen.starts_with("Err(InvalidKey("), "{seen}");
+        assert!(seen.ends_with(" 7"), "{seen}");
+
+        let evict_host = Arc::clone(&host);
+        tokio::task::spawn_blocking(move || {
+            evict_host.evict_without_passivate_blocking(
+                &GrainKey::from_static("async_outbound_caller", "unsent"),
+                Duration::from_secs(2),
+            );
+        })
+        .await
+        .expect("evict");
+        assert_eq!(caller.call(3).await.expect("replayed turn"), seen);
     }
 }
 
