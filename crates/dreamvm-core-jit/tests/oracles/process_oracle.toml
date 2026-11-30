@@ -1,6 +1,7 @@
-# Differential oracle for process lifecycle (dreamvm-core-actor).
+# Differential oracle for process lifecycle, replayed on the interpreter and
+# the Cranelift JIT by `crates/dreamvm-core-jit/tests/process_oracle_otp29.rs`.
 #
-# PARTIALLY REGENERATED from the pinned OTP 29.0.5 by
+# PARTIALLY REGENERATED from the pinned OTP by
 # `cargo xtask gen-process-oracle` via the `oracle_tag` -> `otp_expr` harness.
 # Each driveable entry carries an `otp_expr`: a complete Erlang expression that
 # spins up an ISOLATED subject process, runs the exact lifecycle the consuming
@@ -29,9 +30,6 @@
 # These oracle entries cover BEAM-observable process lifecycle behaviour:
 # spawn, link/monitor signals, trap_exit, and the demonitor-with-flush path.
 #
-# Signal-level entries use DREAM's synchronous dispatch API (v0.2).
-# The full OTP signal queue (async, per-process FIFO) defers to v0.3+.
-#
 # OTP citation for each behaviour:
 # - spawn: bif.c `spawn_3` -> `erl_create_process`.
 # - linked exit: erl_proc_sig_queue.c `handle_exit_signal` (line 4633).
@@ -52,9 +50,8 @@ xtask_command = "cargo xtask gen-process-oracle"
 #   is_process_alive(Pid).
 #   -> true
 #
-# DREAM: ProcessTable::spawn allocates a fresh Pid and registers a Process
-# in Created status. The spawned process exists (is_process_alive equivalent:
-# table contains the pid).
+# DREAM replay: `proc_oracle_suite:spawn_alive_probe/0` spawns a parked process
+# and returns is_process_alive/1 of it.
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -63,8 +60,7 @@ description = "spawn allocates a fresh Pid; process exists in table after spawn"
 expected_kind = "pid_in_table"
 expected_value = "true"
 oracle_tag = "spawn_alive"
-# Spawn a long-lived process and project is_process_alive/1; mirrors DREAM's
-# ProcessTable::contains check on the spawned pid.
+# Spawn a long-lived process and project is_process_alive/1.
 otp_expr = "is_process_alive(spawn(fun() -> receive after infinity -> ok end end))"
 
 # ---------------------------------------------------------------------------
@@ -105,10 +101,12 @@ description = "trap_exit=true converts abnormal exit signal into {'EXIT', From, 
 expected_kind = "mailbox_len"
 expected_value = "1"
 oracle_tag = "mailbox_len"
-# Subject process: trap_exit, link a child that exits abnormally, then report
-# its own message_queue_len. Isolated in a fresh process so the count is
-# deterministic (mirrors DREAM's b.mailbox.len()).
-otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> process_flag(trap_exit, true), spawn_link(fun() -> exit(boom) end), timer:sleep(30), {message_queue_len, N} = process_info(self(), message_queue_len), Ctrl ! {len, N} end), receive {len, M} -> M after 2000 -> timeout end end)()"
+# Subject process: trap_exit, link and monitor a child that exits abnormally,
+# wait for its DOWN, then report its own message_queue_len. Isolated in a fresh
+# process. A process sends its link exit signals before its monitor DOWNs
+# (erl_process.c, ERTS_CONTINUE_EXIT_LINKS before ERTS_CONTINUE_EXIT_MONITORS),
+# so the EXIT message is queued once the DOWN has arrived.
+otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> process_flag(trap_exit, true), {P, R} = spawn_opt(fun() -> exit(boom) end, [link, monitor]), receive {'DOWN', R, process, P, boom} -> ok end, {message_queue_len, N} = process_info(self(), message_queue_len), Ctrl ! {len, N} end), receive {len, M} -> M after 2000 -> timeout end end)()"
 
 # ---------------------------------------------------------------------------
 # normal exit silently consumed (trap_exit=false)
@@ -127,9 +125,10 @@ description = "normal exit from linked process is silently consumed when target 
 expected_kind = "mailbox_len"
 expected_value = "0"
 oracle_tag = "mailbox_len"
-# Subject process: link a child that exits normally (no trap_exit); the normal
-# exit is silently consumed, so the subject's mailbox stays empty.
-otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> spawn_link(fun() -> ok end), timer:sleep(30), {message_queue_len, N} = process_info(self(), message_queue_len), Ctrl ! {len, N} end), receive {len, M} -> M after 2000 -> timeout end end)()"
+# Subject process: link and monitor a child that exits normally (no
+# trap_exit) and wait for its DOWN; the normal exit signal, sent before the
+# DOWN, is silently consumed, so the subject's mailbox stays empty.
+otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> {P, R} = spawn_opt(fun() -> ok end, [link, monitor]), receive {'DOWN', R, process, P, normal} -> ok end, {message_queue_len, N} = process_info(self(), message_queue_len), Ctrl ! {len, N} end), receive {len, M} -> M after 2000 -> timeout end end)()"
 
 # ---------------------------------------------------------------------------
 # monitor receives DOWN on target exit
@@ -141,19 +140,13 @@ otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> spawn_link(fun() -> ok end),
 # BEAM: erl_proc_sig_queue.c line 1767:
 #   TUPLE5(hp, am_DOWN, s_ref, from_type, s_from, s_reason)
 #
-# DREAM (this crate's boundary): ProcessTable::exit_process enqueues ONE
-# Signal::Down into the observer's signal queue. The Signal::Down ->
-# {'DOWN', Ref, process, Pid, Reason} mailbox conversion is dreamvm-interp's
-# drain_signals (layer 7), pinned by the interp/sched signal-drain suites.
-# This entry asserts the queued-Signal::Down count the live exit path emits.
-#
-# OTP projection: the observer counts the DOWN messages OTP delivers to its
-# mailbox (the BEAM-observable form of DREAM's queued Signal::Down).
+# Projection (OTP and the DREAM replay alike): after a short sleep that lets
+# the DOWN arrive, the observer counts the DOWN messages in its mailbox.
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "monitor_receives_down_on_target_exit"
-description = "a monitored process exit enqueues one Signal::Down (ref+pid) on the observer"
+description = "a monitored process exit delivers one DOWN message to the observer"
 expected_kind = "signal_down_count"
 expected_value = "1"
 oracle_tag = "down_count"
@@ -169,18 +162,14 @@ otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> T = spawn(fun() -> ok end), 
 #
 # BEAM: demonitor/2 with [flush] removes any already-queued DOWN for Ref.
 #
-# DREAM (this crate's boundary): demonitor(Ref, [flush]) calls
-# SignalQueue::flush_down_signal, scrubbing the in-flight Signal::Down from
-# the observer's signal queue. This entry asserts the queued-Signal::Down
-# count drops to zero after the flush.
-#
-# OTP projection: after demonitor(Ref, [flush]) the observer's mailbox holds
-# zero DOWN messages.
+# Projection (OTP and the DREAM replay alike): after a short sleep that lets
+# the DOWN arrive, demonitor(Ref, [flush]) and count the DOWN messages left in
+# the observer's mailbox: zero.
 # ---------------------------------------------------------------------------
 
 [[entries]]
 name = "demonitor_flush_removes_pending_down"
-description = "demonitor(Ref, [flush]) scrubs the pending Signal::Down from the signal queue"
+description = "demonitor(Ref, [flush]) removes the already-delivered DOWN message"
 expected_kind = "signal_down_count"
 expected_value = "0"
 oracle_tag = "down_count"
@@ -233,6 +222,7 @@ description = "a normal-reason exit to a trap_exit=true process becomes an {'EXI
 expected_kind = "mailbox_len"
 expected_value = "1"
 oracle_tag = "mailbox_len"
-# Subject process: trap_exit, link a child that exits normally; the normal exit
-# is converted to an {'EXIT', From, normal} message, so the mailbox holds one.
-otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> process_flag(trap_exit, true), spawn_link(fun() -> ok end), timer:sleep(30), {message_queue_len, N} = process_info(self(), message_queue_len), Ctrl ! {len, N} end), receive {len, M} -> M after 2000 -> timeout end end)()"
+# Subject process: trap_exit, link and monitor a child that exits normally and
+# wait for its DOWN; the normal exit signal, sent before the DOWN, is converted
+# to an {'EXIT', From, normal} message, so the mailbox holds one.
+otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> process_flag(trap_exit, true), {P, R} = spawn_opt(fun() -> ok end, [link, monitor]), receive {'DOWN', R, process, P, normal} -> ok end, {message_queue_len, N} = process_info(self(), message_queue_len), Ctrl ! {len, N} end), receive {len, M} -> M after 2000 -> timeout end end)()"

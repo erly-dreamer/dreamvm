@@ -4,13 +4,16 @@
 #[path = "common/micro_oracle_harness.rs"]
 mod micro_oracle_harness;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dreamvm_core_actor::{DetachedTerm, SignalEnvelope};
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_word::{ATOM_NORMAL, RawWord};
+use dreamvm_test::toolchain::output_bounded;
 use micro_oracle_harness::{
     DualExecOutcome, MicroCoreHarness, detached_to_etf, parse_term_notation,
 };
@@ -43,10 +46,15 @@ fn all_8_process_oracle_entries_match_otp29_across_interp_and_cranelift_jit() {
         toml::from_str(&oracle_text).expect("parse process_oracle.toml");
     assert_eq!(oracle.provenance.otp_version, "29.1.2");
     assert_eq!(oracle.entries.len(), 8);
+    let names: BTreeSet<&str> = oracle.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names.len(),
+        8,
+        "process_oracle.toml entry names must be unique"
+    );
 
-    let scratch_dir =
-        std::env::temp_dir().join(format!("dreamvm_proc_oracle_jit_{}", std::process::id()));
-    std::fs::create_dir_all(&scratch_dir).unwrap();
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let scratch_dir = scratch.path();
 
     let erl_src = r#"-module(proc_oracle_suite).
 -export([
@@ -77,15 +85,13 @@ linked_abnormal_non_trapping_victim() ->
 
 trap_exit_abnormal_mailbox_len() ->
     process_flag(trap_exit, true),
-    Pid = spawn_link(fun() -> exit(boom) end),
-    Ref = monitor(process, Pid),
+    {Pid, Ref} = spawn_opt(fun() -> exit(boom) end, [link, monitor]),
     receive {'DOWN', Ref, process, Pid, boom} -> ok end,
     {message_queue_len, N} = process_info(self(), message_queue_len),
     N.
 
 normal_exit_non_trapping_mailbox_len() ->
-    Pid = spawn_link(fun() -> ok end),
-    Ref = monitor(process, Pid),
+    {Pid, Ref} = spawn_opt(fun() -> ok end, [link, monitor]),
     receive {'DOWN', Ref, process, Pid, normal} -> ok end,
     {message_queue_len, N} = process_info(self(), message_queue_len),
     N.
@@ -119,8 +125,7 @@ trapping_park_victim(Ctrl) ->
 
 normal_exit_trapping_mailbox_len() ->
     process_flag(trap_exit, true),
-    Pid = spawn_link(fun() -> ok end),
-    Ref = monitor(process, Pid),
+    {Pid, Ref} = spawn_opt(fun() -> ok end, [link, monitor]),
     receive {'DOWN', Ref, process, Pid, normal} -> ok end,
     {message_queue_len, N} = process_info(self(), message_queue_len),
     N.
@@ -133,21 +138,21 @@ normal_exit_trapping_mailbox_len() ->
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erlc = otp.executable("erlc").expect("erlc executable");
-    let status = Command::new(erlc)
-        .args([
+    let status = output_bounded(
+        Command::new(erlc).args([
             "-o",
             scratch_dir.to_str().unwrap(),
             erl_path.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc must compile proc_oracle_suite.erl");
 
     let mut harness = MicroCoreHarness::new();
     harness.load_otp_stdlib_module("timer");
     let beam_bytes = std::fs::read(scratch_dir.join("proc_oracle_suite.beam")).unwrap();
     harness.load_beam_bytes(&beam_bytes, "proc_oracle_suite");
-    let _ = std::fs::remove_dir_all(&scratch_dir);
 
     let mut verified = 0usize;
 
@@ -172,11 +177,8 @@ normal_exit_trapping_mailbox_len() ->
                 );
                 assert_eq!(
                     out,
-                    DualExecOutcome::Exception {
-                        class: "error".to_string(),
-                        reason: boom,
-                    },
-                    "{}: non-trapping linked partner must transition to Exiting with reason boom",
+                    DualExecOutcome::Exited(boom),
+                    "{}: a non-trapping linked partner must be killed by the exit signal with reason boom",
                     entry.name
                 );
                 verified += 1;
@@ -316,6 +318,7 @@ normal_exit_trapping_mailbox_len() ->
         "all 8 process_oracle.toml entries must be verified"
     );
     eprintln!(
-        "process_oracle_otp29: {verified}/8 entries matched Interp == Cranelift JIT == OTP 29.0.5"
+        "process_oracle_otp29: {verified}/8 entries matched on Interp and Cranelift JIT \
+         (6 generated from the pinned OTP, 2 curated)"
     );
 }
