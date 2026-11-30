@@ -1306,6 +1306,8 @@ where
             let id = CoordinatorId(inner_g.next_coordinator_id);
             inner_g.next_coordinator_id += 1;
             let live_count = Arc::new(AtomicUsize::new(0));
+            // Unbounded, yet never holds more than `peers_per_task` bodies:
+            // each send follows a `live_count` reservation below that cap.
             let (new_peer_tx, new_peer_rx) = mpsc::unbounded_channel::<BoxFuture<'static, ()>>();
             let join = ::tokio::spawn(run_coordinator(new_peer_rx, live_count.clone()));
             inner_g.coordinators.insert(
