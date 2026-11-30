@@ -11,12 +11,12 @@
 //!    counterfactual verification, stamping agent annotations with `{agent, session_id, client_id}`.
 //! 3. **Surface 3 (`dreamvm://session/summary` / `dreamvm_session_summary`):** Compaction-resilient
 //!    session card (`<= 2 KiB`) tracking `sections_already_read`, `pinned_findings`, active
-//!    grants, and armed actor counts across context compactions.
+//!    grants, and planned shadow-recording counts across context compactions.
 //! 4. **Surface 4 (`dreamvm_incident_info` / `dreamvm_snapshot_query`):** Bounded
 //!    `summary | section | full` evidence queries keeping end-to-end incident triage `<= 7` calls
 //!    and `<= 32 KiB` cumulative payload.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ use clap::Args;
 use dreamvm_core_actor::{DetachedTerm, FreezeScope};
 use dreamvm_core_code::{CodeServer, beam_loader};
 use dreamvm_core_exec::SimCluster;
-use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_core_word::{AtomTable, RawWord, SMALL_MAX, SMALL_MIN};
 use dreamvm_host_runtime::logging::crashdump::{
     CrashDump, SnapshotTier, query_crashdump_value, read_crashdump, write_crashdump,
 };
@@ -175,7 +175,7 @@ pub(crate) struct McpSession {
     beam_paths: Vec<PathBuf>,
     sections_already_read: BTreeSet<String>,
     pinned_findings: Vec<String>,
-    armed_shadow_targets: BTreeSet<String>,
+    planned_shadow_targets: BTreeSet<String>,
 }
 
 impl McpSession {
@@ -199,7 +199,7 @@ impl McpSession {
             beam_paths: args.beam_paths.clone(),
             sections_already_read: BTreeSet::new(),
             pinned_findings: Vec::new(),
-            armed_shadow_targets: BTreeSet::new(),
+            planned_shadow_targets: BTreeSet::new(),
         })
     }
 
@@ -243,7 +243,7 @@ impl McpSession {
             "active_grants": grants,
             "dump_loaded": self.dump.is_some(),
             "known_incident_ids": incident_ids,
-            "armed_shadow_count": self.armed_shadow_targets.len(),
+            "planned_shadow_count": self.planned_shadow_targets.len(),
             "sections_already_read": read_vec,
             "pinned_findings": findings,
         })
@@ -399,11 +399,28 @@ impl McpSession {
                     .and_then(Value::as_str)
                     .ok_or_else(|| json!({ "error": "missing_function" }))?;
                 let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(42);
-                let int_args: Vec<i64> = args
+                let mut int_args: Vec<i64> = Vec::new();
+                for (i, v) in args
                     .get("args")
                     .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_i64).collect())
-                    .unwrap_or_default();
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    match v.as_i64() {
+                        Some(n) if RawWord::try_from_i64(n).is_some() => int_args.push(n),
+                        _ => {
+                            return Err(json!({
+                                "error": "invalid_argument",
+                                "index": i,
+                                "reason": format!(
+                                    "args[{i}] must be an integer in the small-integer range \
+                                     [{SMALL_MIN}, {SMALL_MAX}], got {v}"
+                                ),
+                            }));
+                        }
+                    }
+                }
                 let mut extra_paths = self.beam_paths.clone();
                 if let Some(bp) = args.get("beam_path").and_then(Value::as_str) {
                     extra_paths.push(PathBuf::from(bp));
@@ -424,7 +441,28 @@ impl McpSession {
                         "next_verbs": ["dreamvm_incident_annotate", "dreamvm_session_summary"]
                     }));
                 }
-                let inc_id = args.get("incident_id").and_then(Value::as_u64).unwrap_or(1);
+                let Some(ref mut dump) = self.dump else {
+                    return Err(json!({
+                        "error": "no_snapshot_loaded",
+                        "reason": "there is no incident to annotate; start the server with --dump FILE",
+                        "next_verbs": ["dreamvm_snapshot_query"]
+                    }));
+                };
+                let inc_id = args
+                    .get("incident_id")
+                    .and_then(Value::as_u64)
+                    .or_else(|| dump.incidents.first().map(|i| i.incident_id))
+                    .unwrap_or(1);
+                let known_incident_ids: Vec<u64> =
+                    dump.incidents.iter().map(|i| i.incident_id).collect();
+                let Some(inc) = dump.incidents.iter_mut().find(|i| i.incident_id == inc_id) else {
+                    return Err(json!({
+                        "error": "incident_not_found",
+                        "incident_id": inc_id,
+                        "known_incident_ids": known_incident_ids,
+                        "next_verbs": ["dreamvm_snapshot_query(tier: 'summary')"]
+                    }));
+                };
                 let summary = args
                     .get("summary")
                     .and_then(Value::as_str)
@@ -442,36 +480,49 @@ impl McpSession {
                     })
                     .unwrap_or_default();
                 let principal = format!("{{agent, {:?}, {:?}}}", self.session_id, self.client_id);
+                let should_persist = self.allow_mutating && want_persist != Some(false);
+
+                let previous_annotations = inc.annotations.clone();
+                if inc.annotations.len() >= 64 {
+                    inc.annotations.remove(0);
+                }
+                inc.annotations.push(
+                    dreamvm_host_runtime::logging::crashdump::IncidentAnnotationEntry {
+                        principal: principal.clone(),
+                        summary: summary.clone(),
+                        proposed_next_steps: next_steps,
+                        timestamp_ns: unix_time_ns(),
+                    },
+                );
+                let mut persisted = false;
+                if should_persist && let Some(ref path) = self.dump_path {
+                    let mut bytes = Vec::new();
+                    let saved = write_crashdump(dump, &mut bytes)
+                        .map_err(|e| format!("cannot encode the dump: {e}"))
+                        .and_then(|()| {
+                            replace_file_atomically(path, &bytes)
+                                .map_err(|e| format!("cannot write {}: {e}", path.display()))
+                        });
+                    if let Err(reason) = saved {
+                        // Keep memory and disk in agreement: the annotation is not recorded.
+                        if let Some(inc) =
+                            dump.incidents.iter_mut().find(|i| i.incident_id == inc_id)
+                        {
+                            inc.annotations = previous_annotations;
+                        }
+                        return Err(json!({
+                            "error": "persist_failed",
+                            "reason": reason,
+                            "next_verbs": ["dreamvm_incident_annotate(persist: false)"]
+                        }));
+                    }
+                    persisted = true;
+                }
                 if self.pinned_findings.len() >= 64 {
                     self.pinned_findings.remove(0);
                 }
                 self.pinned_findings
                     .push(format!("incident #{inc_id}: {summary}"));
-                let should_persist = self.allow_mutating && want_persist != Some(false);
-                let mut persisted = false;
-                if let Some(ref mut dump) = self.dump
-                    && let Some(inc) = dump.incidents.iter_mut().find(|i| i.incident_id == inc_id)
-                {
-                    if inc.annotations.len() >= 64 {
-                        inc.annotations.remove(0);
-                    }
-                    inc.annotations.push(
-                        dreamvm_host_runtime::logging::crashdump::IncidentAnnotationEntry {
-                            principal: principal.clone(),
-                            summary: summary.clone(),
-                            proposed_next_steps: next_steps.clone(),
-                            timestamp_ns: 0,
-                        },
-                    );
-                    if should_persist && let Some(ref p) = self.dump_path {
-                        let mut bytes = Vec::new();
-                        if write_crashdump(dump, &mut bytes).is_ok()
-                            && std::fs::write(p, bytes).is_ok()
-                        {
-                            persisted = true;
-                        }
-                    }
-                }
                 if self.sections_already_read.len() < 128 {
                     self.sections_already_read
                         .insert(format!("annotated:{inc_id}"));
@@ -503,7 +554,7 @@ impl McpSession {
                     .unwrap_or("<0.1.0>");
                 let head = args.get("head").and_then(Value::as_u64).unwrap_or(16) as usize;
                 let tail = args.get("tail").and_then(Value::as_u64).unwrap_or(48) as usize;
-                self.armed_shadow_targets.insert(target.to_owned());
+                self.planned_shadow_targets.insert(target.to_owned());
                 Ok(verb_arm_shadow_plan(target, head, tail))
             }
             "dreamvm_debug_freeze" => {
@@ -522,14 +573,17 @@ impl McpSession {
                     .get("target")
                     .and_then(Value::as_str)
                     .unwrap_or("<0.1.0>");
-                let scope = match args
-                    .get("scope")
-                    .and_then(Value::as_str)
-                    .unwrap_or("process")
-                {
-                    "tree" => FreezeScope::Tree,
-                    "node" => FreezeScope::Node,
-                    _ => FreezeScope::Process,
+                let scope = match args.get("scope").and_then(Value::as_str) {
+                    None | Some("process") => FreezeScope::Process,
+                    Some("tree") => FreezeScope::Tree,
+                    Some("node") => FreezeScope::Node,
+                    Some(other) => {
+                        return Err(json!({
+                            "error": "invalid_scope",
+                            "scope": other,
+                            "reason": "scope must be one of: process, tree, node",
+                        }));
+                    }
                 };
                 let lease_ms = args
                     .get("lease_ms")
@@ -547,7 +601,22 @@ impl McpSession {
 
     pub(crate) fn handle_rpc(&mut self, req: &Value) -> Option<Value> {
         let id = req.get("id").cloned();
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let method = req.get("method").and_then(Value::as_str);
+        let id_is_valid = matches!(id, None | Some(Value::String(_) | Value::Number(_)));
+        let (true, true, Some(method)) = (
+            req.get("jsonrpc").and_then(Value::as_str) == Some("2.0"),
+            id_is_valid,
+            method,
+        ) else {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": if id_is_valid { id.unwrap_or(Value::Null) } else { Value::Null },
+                "error": {
+                    "code": -32600,
+                    "message": "invalid request: expected a JSON object with \"jsonrpc\": \"2.0\", a string \"method\", and a string or number \"id\" (omit \"id\" for a notification)"
+                }
+            }));
+        };
         let params = req.get("params").unwrap_or(&Value::Null);
 
         if method == "notifications/initialized" || id.is_none() {
@@ -703,7 +772,12 @@ fn run_counterfactual_sim(
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let mut cs = CodeServer::new();
     for p in beam_paths {
-        preload_sim_beams(&atoms, &mut cs, p);
+        preload_sim_beams(&atoms, &mut cs, p).map_err(|reason| {
+            json!({
+                "error": "invalid_beam_path",
+                "reason": reason,
+            })
+        })?;
     }
     let cs_arc = Arc::new(cs);
     let mut sim = SimCluster::with_code_and_atoms(2, seed, Arc::clone(&cs_arc), Arc::clone(&atoms));
@@ -712,7 +786,7 @@ fn run_counterfactual_sim(
         .map(|&v| DetachedTerm::immediate(RawWord::small(v)))
         .collect();
     let root_pid = sim.spawn_beam_mfa(mod_name, fun_name, &det_args);
-    let turns = sim.run_until_quiescent(1_000, 20_000);
+    let turns = sim.run_until_quiescent(1_000, SIM_TURN_LIMIT);
     let outcome = sim
         .completed_record(root_pid)
         .map(|r| {
@@ -722,7 +796,13 @@ fn run_counterfactual_sim(
                 format!("completed:{:?}", r.normal_return)
             }
         })
-        .unwrap_or_else(|| String::from("quiescent_waiting"));
+        .unwrap_or_else(|| {
+            String::from(if turns >= SIM_TURN_LIMIT {
+                "turn_limit_reached"
+            } else {
+                "quiescent_waiting"
+            })
+        });
     Ok(json!({
         "seed": seed,
         "module": mod_name,
@@ -734,24 +814,70 @@ fn run_counterfactual_sim(
     }))
 }
 
-fn preload_sim_beams(atoms: &AtomTable, cs: &mut CodeServer, path: &Path) {
-    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("beam") {
-        if let Ok(bytes) = std::fs::read(path)
-            && let Ok(m) = beam_loader::load_beam_module(&bytes, atoms)
-        {
-            let _ = cs.register_module(m);
-        }
-    } else if let Ok(rd) = std::fs::read_dir(path) {
-        for entry in rd.flatten() {
-            let ep = entry.path();
-            if ep.extension().and_then(|s| s.to_str()) == Some("beam")
-                && let Ok(bytes) = std::fs::read(&ep)
-                && let Ok(m) = beam_loader::load_beam_module(&bytes, atoms)
-            {
-                let _ = cs.register_module(m);
+/// Upper bound on scheduler turns for one `dreamvm_sim_check` run.
+const SIM_TURN_LIMIT: usize = 20_000;
+
+/// Registers every `.beam` file under `path` (a file, or a directory read in
+/// name order) and names the first path that cannot be read or loaded.
+fn preload_sim_beams(atoms: &AtomTable, cs: &mut CodeServer, path: &Path) -> Result<(), String> {
+    let mut files = Vec::new();
+    if path.is_dir() {
+        let entries = std::fs::read_dir(path)
+            .map_err(|e| format!("cannot read directory {}: {e}", path.display()))?;
+        for entry in entries {
+            let ep = entry
+                .map_err(|e| format!("cannot list directory {}: {e}", path.display()))?
+                .path();
+            if ep.extension().and_then(|s| s.to_str()) == Some("beam") {
+                files.push(ep);
             }
         }
+        files.sort();
+    } else if path.extension().and_then(|s| s.to_str()) == Some("beam") {
+        files.push(path.to_path_buf());
+    } else {
+        return Err(format!(
+            "{} is neither a directory nor a .beam file; pass a .beam file or a directory of them",
+            path.display()
+        ));
     }
+    let mut loaded: BTreeMap<u32, PathBuf> = BTreeMap::new();
+    for file in files {
+        let bytes = std::fs::read(&file)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        let module = beam_loader::load_beam_module(&bytes, atoms)
+            .map_err(|e| format!("cannot load {} as a BEAM module: {e:?}", file.display()))?;
+        if let Some(first) = loaded.insert(module.name_atom, file.clone()) {
+            return Err(format!(
+                "{} and {} define the same module; remove one of them",
+                first.display(),
+                file.display()
+            ));
+        }
+        let _ = cs.register_module(module);
+    }
+    Ok(())
+}
+
+/// Replaces `path` with `bytes` through a sibling temporary file and a rename,
+/// so a failed write leaves the existing file untouched.
+fn replace_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn unix_time_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 const MAX_MCP_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -896,4 +1022,157 @@ pub(crate) fn dispatch(args: McpArgs) -> ExitCode {
         }
     }
     ExitCode::from(crate::EXIT_SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_host_runtime::logging::crashdump::IncidentEntry;
+
+    fn incident(id: u64) -> IncidentEntry {
+        IncidentEntry {
+            incident_id: id,
+            timestamp_ns: 1,
+            crashed_pid: "<0.1.0>".to_owned(),
+            sched_id: 0,
+            exit_reason: "boom".to_owned(),
+            fingerprint: 1,
+            occurrence: 1,
+            recent_senders: Vec::new(),
+            events: Vec::new(),
+            wait_profile: None,
+            native_backtrace: None,
+            inspected_state: None,
+            stitched_stack: Vec::new(),
+            shadow_frames: Vec::new(),
+            shadow_dropped: 0,
+            annotations: Vec::new(),
+        }
+    }
+
+    fn session(dir: &Path, allow_mutating: bool) -> (McpSession, PathBuf) {
+        let mut dump = CrashDump::new("boom", "2026-11-23T00:00:00Z", "DREAM test");
+        dump.incidents.push(incident(7));
+        let path = dir.join("incident.dump");
+        let mut bytes = Vec::new();
+        write_crashdump(&dump, &mut bytes).expect("encode");
+        std::fs::write(&path, bytes).expect("write dump");
+        let args = McpArgs {
+            stdio: true,
+            listen: None,
+            allow_remote: false,
+            dump: Some(path.clone()),
+            beam_paths: Vec::new(),
+            allow_mutating,
+            dev_mode: false,
+            session_id: "s".to_owned(),
+        };
+        (McpSession::new(&args).expect("session"), path)
+    }
+
+    fn annotate(s: &mut McpSession, id: u64) -> Result<Value, Value> {
+        s.call_tool(
+            "dreamvm_incident_annotate",
+            &json!({ "incident_id": id, "summary": "note" }),
+        )
+    }
+
+    #[test]
+    fn failed_persist_keeps_the_original_dump_and_the_session_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, path) = session(tmp.path(), true);
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let denied = std::fs::write(tmp.path().join("probe"), b"x").is_err();
+        let res = annotate(&mut s, 7);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !denied {
+            return; // privileged user: the directory stays writable
+        }
+        assert_eq!(res.unwrap_err()["error"], "persist_failed");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(s.dump.as_ref().unwrap().incidents[0].annotations.is_empty());
+        assert!(s.pinned_findings.is_empty());
+    }
+
+    #[test]
+    fn persisted_annotation_replaces_the_dump_with_a_timestamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, path) = session(tmp.path(), true);
+        let res = annotate(&mut s, 7).unwrap();
+        assert_eq!(res["persisted"], true);
+        let disk = read_crashdump(std::fs::read(&path).unwrap().as_slice()).unwrap();
+        assert_eq!(disk.incidents[0].annotations.len(), 1);
+        assert!(disk.incidents[0].annotations[0].timestamp_ns > 0);
+        let leftovers = std::fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(leftovers, 1, "temporary file must not remain");
+    }
+
+    #[test]
+    fn annotating_an_unknown_incident_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), false);
+        let err = annotate(&mut s, 99).unwrap_err();
+        assert_eq!(err["error"], "incident_not_found");
+        assert!(s.pinned_findings.is_empty());
+    }
+
+    #[test]
+    fn freeze_rejects_an_unknown_scope_and_shadow_count_is_a_plan_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), true);
+        let err = s
+            .call_tool("dreamvm_debug_freeze", &json!({ "scope": "cluster" }))
+            .unwrap_err();
+        assert_eq!(err["error"], "invalid_scope");
+        s.call_tool("dreamvm_debug_arm_shadow", &json!({})).unwrap();
+        assert_eq!(s.build_session_summary()["planned_shadow_count"], 1);
+    }
+
+    #[test]
+    fn sim_check_rejects_integers_outside_the_small_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), false);
+        let err = s
+            .call_tool(
+                "dreamvm_sim_check",
+                &json!({ "module": "m", "function": "f", "args": [i64::MAX] }),
+            )
+            .unwrap_err();
+        assert_eq!(err["error"], "invalid_argument");
+    }
+
+    #[test]
+    fn sim_check_names_an_unreadable_beam_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad = tmp.path().join("broken.beam");
+        std::fs::write(&bad, b"not a beam").unwrap();
+        let err = run_counterfactual_sim("m", "f", &[], 1, &[bad]).unwrap_err();
+        assert_eq!(err["error"], "invalid_beam_path");
+        assert!(err["reason"].as_str().unwrap().contains("broken.beam"));
+    }
+
+    #[test]
+    fn rpc_envelope_is_validated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), false);
+        let bad = s
+            .handle_rpc(&json!({ "id": 1, "method": "tools/list" }))
+            .unwrap();
+        assert_eq!(bad["error"]["code"], -32600);
+        let no_method = s.handle_rpc(&json!({ "jsonrpc": "2.0", "id": 2 })).unwrap();
+        assert_eq!(no_method["error"]["code"], -32600);
+        assert_eq!(no_method["id"], 2);
+        let not_object = s.handle_rpc(&json!([1, 2])).unwrap();
+        assert_eq!(not_object["error"]["code"], -32600);
+        assert!(
+            s.handle_rpc(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+                .is_none()
+        );
+        assert!(
+            s.handle_rpc(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
+                .is_some()
+        );
+    }
 }
