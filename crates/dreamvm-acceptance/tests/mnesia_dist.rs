@@ -52,86 +52,103 @@ mod harness;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use harness::cluster_lab::{self, ClusterLab, NodeSpec};
+use harness::cluster_lab::{self, ClusterLab, NodeSpec, RpcFailure};
 
 const N1: &str = "mddn1@127.0.0.1";
 const N2: &str = "mddn2@127.0.0.1";
 
-/// Drive `mnesia_dist_driver:Fun(Args)` on `node` and return the printed reply,
-/// asserting the call succeeded (no hang / no dial failure). A timeout here is
-/// the recorded blocker surfacing -- the assertion message names it.
+/// Wall-clock allowance for one [`drive`] call, covering every attempt.
+const DRIVE_BUDGET: Duration = Duration::from_secs(360);
+
+/// Wall-clock bound on a single prober attempt.
+const DRIVE_ATTEMPT: Duration = Duration::from_secs(60);
+
+/// Drive `mnesia_dist_driver:Fun(Args)` on `node` and return the printed reply.
 ///
 /// Each `rpc()` spawns a fresh transient hidden prober node that dials the
-/// daemon over the real dist wire (epmd resolve + dist handshake). Under
-/// full-workspace parallel load -- a dozen sibling daemon tests booting at once
-/// -- that one-shot dial can transiently stall or fail the handshake and return
-/// `Err`, aborting the whole single-shot sequence even though the cluster is
-/// healthy. That is the same load-induced boot-race class the iex/mix SIGTERM
-/// and file_streaming probes were de-flaked for, not a correctness bug: a fresh
-/// prober on the next attempt connects cleanly.
-///
-/// So a transport `Err` (failed dial / stalled handshake) is retried with a
-/// fresh prober on a scaled-up backoff, NOT masked: a genuinely hung daemon (the
-/// recorded `spawn_request`/`erpc:multicall` blocker) fails every attempt and
-/// still aborts loud after the budget. The returned reply is then asserted by
-/// the caller exactly as before -- a wrong/stale value is never retried away,
-/// only an unreachable peer is.
+/// daemon over the real dist wire. Under heavy parallel load that one-shot dial
+/// can stall or fail its handshake although the cluster is healthy, so a
+/// transport failure (the prober could not connect, or outlived its bound) is
+/// retried with a fresh prober on a growing backoff. Every other failure (the
+/// remote call itself failed, or the prober printed nothing) is a verdict, not
+/// a dial problem, and aborts at once with its own diagnostic. A genuinely hung
+/// daemon fails every attempt and aborts after the allowance.
 fn drive(lab: &ClusterLab, node: &str, fun: &str, args: &[&str]) -> String {
-    // ~6 attempts over a scaled backoff (0.5s + 1s + ... = ~10.5s of retry
-    // headroom) absorbs a handshake stall under contention while still failing
-    // promptly when the daemon is genuinely wedged.
+    drive_by(lab, node, fun, args, Instant::now() + DRIVE_BUDGET)
+}
+
+/// [`drive`] bounded by `deadline`: neither the attempts nor the backoff sleeps
+/// run past it, so a caller's phase budget holds.
+fn drive_by(lab: &ClusterLab, node: &str, fun: &str, args: &[&str], deadline: Instant) -> String {
     const MAX_ATTEMPTS: u32 = 6;
     let mut last_err = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
-        match lab.rpc(node, "mnesia_dist_driver", fun, args) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match lab.rpc_classified(
+            node,
+            "mnesia_dist_driver",
+            fun,
+            args,
+            left.min(DRIVE_ATTEMPT),
+        ) {
             Ok(reply) => return reply,
-            Err(e) => {
+            Err(RpcFailure::Transport(e)) => {
                 last_err = e;
                 if attempt < MAX_ATTEMPTS {
-                    std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+                    let backoff = Duration::from_millis(500 * u64::from(attempt));
+                    std::thread::sleep(
+                        backoff.min(deadline.saturating_duration_since(Instant::now())),
+                    );
                 }
+            }
+            Err(RpcFailure::Call(e)) => {
+                panic!("mnesia_dist_driver:{fun} on {node} failed: {e}")
             }
         }
     }
     panic!(
-        "mnesia_dist_driver:{fun} on {node} did not return after {MAX_ATTEMPTS} prober \
-         attempts (the distributed-mnesia blocker: spawn_request/erpc:multicall hang, a \
-         wrong-tag reply, or a wedged daemon -- NOT a transient dial stall, which would \
-         have cleared on retry). last err: {last_err}"
+        "mnesia_dist_driver:{fun} on {node} had no answer within its allowance \
+         (up to {MAX_ATTEMPTS} prober attempts); last transport error: {last_err:?}"
     )
 }
 
-/// Re-`drive` `Fun(Args)` on `node` until the reply satisfies `ok` or a deadline
-/// passes, returning the LAST reply either way (so the caller's assertion still
-/// renders a genuine mismatch).
+/// Re-`drive` `Fun(Args)` on `node` while `pending(reply)` holds, until
+/// `timeout`, returning the LAST reply either way so the caller's assertion
+/// renders it.
 ///
-/// This is for the ONE replication surface that is asynchronous in OTP itself:
-/// `mnesia:dirty_write` runs the `async_dirty` protocol, which waits for the
-/// LOCAL apply only and replicates to remote nodes asynchronously (OTP
-/// `mnesia_chap4`: "they are updated asynchronously. The functions wait for the
-/// operation to be performed on one node but not the others"). So an immediate
-/// remote `dirty_read` racing that replication can legitimately return
-/// `not_found` -- on C BEAM too (measured: 41/200 misses under load against OTP
-/// 29.0.5). The value, once it arrives, MUST still match; a poll absorbs only the
-/// async-replication window, never a wrong value. Transactional reads are NOT
-/// driven through this: `mnesia:transaction` / `sync_transaction` commit
-/// synchronously to every replica, so those single-shot reads stay single-shot.
+/// `pending` names the replies that mean "not there yet", never a wrong value:
+/// a reply that is present but wrong ends the poll at once and fails the
+/// caller's assertion. `mnesia:dirty_write` runs the `async_dirty` protocol,
+/// which waits for the LOCAL apply only and replicates remotely
+/// asynchronously (OTP `mnesia_chap4`: "they are updated asynchronously"), so an
+/// immediate remote `dirty_read` can legitimately find the row absent, on C BEAM
+/// too. Transactional reads commit synchronously to every replica and stay
+/// single-shot. The whole poll, nested retries included, ends at the deadline.
 fn drive_until(
     lab: &ClusterLab,
     node: &str,
     fun: &str,
     args: &[&str],
-    ok: impl Fn(&str) -> bool,
+    pending: impl Fn(&str) -> bool,
     timeout: Duration,
 ) -> String {
     let deadline = Instant::now() + timeout;
     loop {
-        let reply = drive(lab, node, fun, args);
-        if ok(&reply) || Instant::now() >= deadline {
+        let reply = drive_by(lab, node, fun, args, deadline);
+        if !pending(&reply) || Instant::now() >= deadline {
             return reply;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// A row read that found nothing yet (or aborted mid-rejoin): replication has
+/// not arrived. A present value, right or wrong, is not absent.
+fn row_absent(reply: &str) -> bool {
+    reply.contains("not_found") || reply.contains("aborted")
 }
 
 /// Read `{mnesia_dist_oracle, [{scenario, [{step, Observable}, ...]}]}` and return the
@@ -164,9 +181,14 @@ fn two_node_mnesia_replicates_matching_otp() {
     // Materialise the driver onto a temp ebin via the pinned erlc.
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mnesia_dist/mnesia_dist_driver.erl");
-    let scratch = std::env::temp_dir().join(format!("mnesia-dist-{}", std::process::id()));
-    let ebin = scratch.join("ebin");
-    let schema_base = scratch.join("schema");
+    // Owned for the whole test: declared before the lab, so it is removed after
+    // the daemons stop on every exit path, assertion unwinds included.
+    let scratch = tempfile::Builder::new()
+        .prefix("mnesia-dist-")
+        .tempdir()
+        .expect("create scratch dir");
+    let ebin = scratch.path().join("ebin");
+    let schema_base = scratch.path().join("schema");
     std::fs::create_dir_all(&schema_base).expect("create schema base");
 
     let Some(driver_ebin) = cluster_lab::compile_fixture(&src, &ebin) else {
@@ -176,7 +198,12 @@ fn two_node_mnesia_replicates_matching_otp() {
 
     // Both nodes get the driver ebin on their code path + a per-node schema dir
     // base (the driver derives node-specific subdirs so the two never collide).
-    let base_str = schema_base.to_string_lossy().to_string();
+    // The daemon environment is textual: a path that cannot round-trip is rejected
+    // instead of silently naming a different directory.
+    let base_str = schema_base
+        .to_str()
+        .expect("schema base path must be UTF-8")
+        .to_owned();
     let spec = |name: &str| {
         NodeSpec::dream(name)
             .extra_ebins([driver_ebin.clone()])
@@ -185,7 +212,6 @@ fn two_node_mnesia_replicates_matching_otp() {
 
     let Some(lab) = ClusterLab::boot(&[spec(N1), spec(N2)]) else {
         // boot() printed the skip reason (no mise OTP / no cli binary).
-        let _ = std::fs::remove_dir_all(&scratch);
         return;
     };
 
@@ -324,7 +350,7 @@ fn two_node_mnesia_replicates_matching_otp() {
         N2,
         "dread",
         &["t", "k3"],
-        |s| s.contains("ok") && s.contains(&exp_dirty),
+        row_absent,
         Duration::from_secs(30),
     );
     assert!(
@@ -417,7 +443,6 @@ fn two_node_mnesia_replicates_matching_otp() {
         "mnesia_dist: 2-node cluster formed + replicated (ram + disc) matching the pinned OTP"
     );
     drop(lab);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 // A second node pair so this test can run alongside the first without an EPMD /
@@ -460,16 +485,26 @@ const N4: &str = "mddn4@127.0.0.1";
 fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mnesia_dist/mnesia_dist_driver.erl");
-    let scratch = std::env::temp_dir().join(format!("mnesia-dist-atc-{}", std::process::id()));
-    let ebin = scratch.join("ebin");
-    let schema_base = scratch.join("schema");
+    // Owned for the whole test: declared before the lab, so it is removed after
+    // the daemons stop on every exit path, assertion unwinds included.
+    let scratch = tempfile::Builder::new()
+        .prefix("mnesia-dist-atc-")
+        .tempdir()
+        .expect("create scratch dir");
+    let ebin = scratch.path().join("ebin");
+    let schema_base = scratch.path().join("schema");
     std::fs::create_dir_all(&schema_base).expect("create schema base");
 
     let Some(driver_ebin) = cluster_lab::compile_fixture(&src, &ebin) else {
         return;
     };
 
-    let base_str = schema_base.to_string_lossy().to_string();
+    // The daemon environment is textual: a path that cannot round-trip is rejected
+    // instead of silently naming a different directory.
+    let base_str = schema_base
+        .to_str()
+        .expect("schema base path must be UTF-8")
+        .to_owned();
     let spec = |name: &str| {
         NodeSpec::dream(name)
             .extra_ebins([driver_ebin.clone()])
@@ -485,7 +520,6 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         spec(N3).with_embedded_epmd(),
         spec(N4).after(Duration::from_millis(750)),
     ]) else {
-        let _ = std::fs::remove_dir_all(&scratch);
         return;
     };
 
@@ -641,7 +675,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         N3,
         "running_nodes",
         &[],
-        |s| s.contains(N3) && !s.contains(N4),
+        |s| !(s.contains(N3) && !s.contains(N4)),
         Duration::from_secs(60),
     );
     assert!(
@@ -684,7 +718,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         N3,
         "running_nodes",
         &[],
-        |s| s.contains(N3) && s.contains(N4),
+        |s| !(s.contains(N3) && s.contains(N4)),
         Duration::from_secs(60),
     );
     assert!(
@@ -712,7 +746,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         N4,
         "cread",
         &["k1"],
-        |s| s.contains("ok") && s.contains(&exp_cread_healed),
+        row_absent,
         Duration::from_secs(30),
     );
     assert!(
@@ -730,7 +764,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         N4,
         "cread",
         &["k3"],
-        |s| s.contains("ok") && s.contains(&exp_post_heal),
+        row_absent,
         Duration::from_secs(30),
     );
     assert!(
@@ -742,7 +776,6 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         "mnesia_dist: add_table_copy + set_master_nodes + partition/heal converge matching the pinned OTP"
     );
     drop(lab);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 // A fifth/sixth node pair for the multi-node fragmented-table probe (distinct
@@ -794,16 +827,26 @@ const N6: &str = "mfdn2@127.0.0.1";
 fn two_node_mnesia_frag_distributes_matching_otp() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mnesia_dist/mnesia_dist_driver.erl");
-    let scratch = std::env::temp_dir().join(format!("mnesia-dist-frag-{}", std::process::id()));
-    let ebin = scratch.join("ebin");
-    let schema_base = scratch.join("schema");
+    // Owned for the whole test: declared before the lab, so it is removed after
+    // the daemons stop on every exit path, assertion unwinds included.
+    let scratch = tempfile::Builder::new()
+        .prefix("mnesia-dist-frag-")
+        .tempdir()
+        .expect("create scratch dir");
+    let ebin = scratch.path().join("ebin");
+    let schema_base = scratch.path().join("schema");
     std::fs::create_dir_all(&schema_base).expect("create schema base");
 
     let Some(driver_ebin) = cluster_lab::compile_fixture(&src, &ebin) else {
         return;
     };
 
-    let base_str = schema_base.to_string_lossy().to_string();
+    // The daemon environment is textual: a path that cannot round-trip is rejected
+    // instead of silently naming a different directory.
+    let base_str = schema_base
+        .to_str()
+        .expect("schema base path must be UTF-8")
+        .to_owned();
     let spec = |name: &str| {
         NodeSpec::dream(name)
             .extra_ebins([driver_ebin.clone()])
@@ -816,7 +859,6 @@ fn two_node_mnesia_frag_distributes_matching_otp() {
     // needed here because this probe never kill9s a node (no partition), so the
     // name registry never has to survive an owner going down.
     let Some(lab) = ClusterLab::boot(&[spec(N5), spec(N6)]) else {
-        let _ = std::fs::remove_dir_all(&scratch);
         return;
     };
 
@@ -937,5 +979,4 @@ fn two_node_mnesia_frag_distributes_matching_otp() {
          cluster + cross-node frag read/write matching the pinned OTP"
     );
     drop(lab);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
