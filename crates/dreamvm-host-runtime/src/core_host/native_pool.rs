@@ -511,6 +511,20 @@ impl NativeShardState {
         true
     }
 
+    /// Retires the processes still resident when the pool stops: a thread
+    /// home's host thread learns its process is gone, and each pid leaves the
+    /// directory, so nothing can deliver to it any more.
+    fn retire_residents(&mut self) {
+        for actor in self.slots.drain(..).flatten() {
+            if let ExecutionHome::RustThread(th) = &actor.exec.home {
+                th.bridge.notify_actor_terminated();
+            }
+            let pid = actor.hot.pid;
+            drop(actor);
+            self.dir.release_pid(pid);
+        }
+    }
+
     fn terminate_slot(
         &mut self,
         slot_idx: usize,
@@ -1277,13 +1291,22 @@ impl NativeActorPool {
         let results = Arc::new(Mutex::new(HashMap::new()));
         let boot = Instant::now();
 
-        let mut workers = Vec::with_capacity(count);
+        // The pool owns each worker as soon as it starts, so a failed start
+        // unwinds through `Drop`, which stops and joins those already running.
+        let mut pool = Self {
+            atoms,
+            dir,
+            owners,
+            shutdown,
+            results,
+            workers: Vec::with_capacity(count),
+        };
         for i in 0..count {
-            let dir_c = Arc::clone(&dir);
-            let atoms_c = Arc::clone(&atoms);
-            let owners_c = Arc::clone(&owners);
-            let shutdown_c = Arc::clone(&shutdown);
-            let results_c = Arc::clone(&results);
+            let dir_c = Arc::clone(&pool.dir);
+            let atoms_c = Arc::clone(&pool.atoms);
+            let owners_c = Arc::clone(&pool.owners);
+            let shutdown_c = Arc::clone(&pool.shutdown);
+            let results_c = Arc::clone(&pool.results);
             let handle = thread::Builder::new()
                 .name(format!("dream-native-sched-{i}"))
                 .spawn(move || {
@@ -1314,20 +1337,12 @@ impl NativeActorPool {
                             dir_c.statistics.msacc_enabled(),
                         );
                     }
-                    shard.slots.clear();
+                    shard.retire_residents();
                 })
                 .expect("spawn native scheduler thread");
-            workers.push(handle);
+            pool.workers.push(handle);
         }
-
-        Self {
-            atoms,
-            dir,
-            owners,
-            shutdown,
-            results,
-            workers,
-        }
+        pool
     }
 
     /// Sends a `DetachedTerm` message or alias reply into the pool.
@@ -1592,5 +1607,35 @@ mod tests {
             .expect("deferred reply");
         assert!(caught);
         let _ = service.exit("kill");
+    }
+
+    /// Stopping the pool retires the processes still resident in it: a thread
+    /// home waiting for mail is released at once, and the directory no longer
+    /// delivers to its pid.
+    #[test]
+    fn a_stopped_pool_retires_its_resident_processes() {
+        use crate::core_host::{CoreProcessSpec, CoreVm, CoreVmConfig};
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().drain_timeout(Duration::from_millis(50)))
+            .expect("native core VM");
+        let dir = std::sync::Arc::clone(&vm.node().inner.dir);
+        let (tx, rx) = mpsc::channel();
+        let waiting = vm
+            .node()
+            .spawn_process(CoreProcessSpec::thread(move |ctx| {
+                let _ = tx.send(());
+                let _ = ctx.recv_raw(Duration::from_secs(20));
+                Ok(())
+            }))
+            .expect("thread home");
+        rx.recv_timeout(TIMEOUT).expect("thread home runs");
+        let pid = waiting.raw_pid();
+        let started = std::time::Instant::now();
+        let _ = vm.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "stop waited for the thread home's receive to time out"
+        );
+        assert!(!dir.is_alive(pid), "a resident of a stopped pool is gone");
     }
 }

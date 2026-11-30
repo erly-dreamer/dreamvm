@@ -315,7 +315,7 @@ pub enum CoreBootError {
 pub enum CoreShutdownOutcome {
     /// All live actors finished within the shutdown drain timeout.
     Drained,
-    /// Drain deadline elapsed before all actors exited; workers were joined cleanly.
+    /// Drain deadline elapsed before all actors exited.
     TimedOut,
     /// BEAM code stopped the VM with `init:stop/1` (or `halt/1` through it);
     /// processes stopped at once, as OTP's halt does.
