@@ -661,3 +661,203 @@ fn binary_float_literals_use_the_requested_size_and_endianness() {
         ));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Segment normalization: each expected value below is what `file:consult/1`
+// returned on the pinned OTP 29.1.2 for the same source text.
+// ---------------------------------------------------------------------------
+
+fn bitstring(bytes: &[u8], bits_in_last_byte: u8) -> Term {
+    Term::BitBinary(erly_etf::BitBinary::new(bytes.to_vec(), bits_in_last_byte).unwrap())
+}
+
+fn assert_consults(cases: &[(&str, Term)]) {
+    for (source, expected) in cases {
+        assert_eq!(
+            parse_term(source.as_bytes()).as_ref(),
+            Ok(expected),
+            "{source}"
+        );
+    }
+}
+
+fn assert_refuses(sources: &[&str]) {
+    for source in sources {
+        let err = parse_term(source.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+            "{source}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn an_integer_wider_than_i128_keeps_the_low_bits_of_its_field() {
+    let mut wide = vec![1];
+    wide.extend([0; 15]);
+    wide.push(1);
+    assert_consults(&[
+        (
+            "<<340282366920938463463374607431768211457:8>>.",
+            Term::Binary(vec![1]),
+        ),
+        (
+            "<<-340282366920938463463374607431768211457:8>>.",
+            Term::Binary(vec![255]),
+        ),
+        (
+            "<<340282366920938463463374607431768211457:136>>.",
+            Term::Binary(wide),
+        ),
+    ]);
+    // A float or utf field cannot take a value that wide.
+    assert_refuses(&[
+        "<<340282366920938463463374607431768211457/float>>.",
+        "<<340282366920938463463374607431768211457/utf8>>.",
+    ]);
+}
+
+#[test]
+fn a_nested_binary_is_a_bitstring_segment_value() {
+    assert_consults(&[
+        ("<<<<1,2>>/binary>>.", Term::Binary(vec![1, 2])),
+        ("<<<<1:3>>/bits>>.", bitstring(&[0b0010_0000], 3)),
+        ("<<<<1:3>>/bits-binary>>.", bitstring(&[0b0010_0000], 3)),
+        ("<<<<1,2>>:1/binary>>.", Term::Binary(vec![1])),
+        ("<<<<1,2>>:16/bits>>.", Term::Binary(vec![1, 2])),
+        ("<<<<1>>/bytes-unit:8>>.", Term::Binary(vec![1])),
+        ("<<<<1,2>>:2/binary-unit:4>>.", Term::Binary(vec![1])),
+        ("<<<<1:4>>/binary-unit:4>>.", bitstring(&[0b0001_0000], 4)),
+        ("<<<<1,2,3>>:3/binary-unit:3>>.", bitstring(&[1, 0], 1)),
+        (
+            "<<<<\"ab\">>/binary,<<1:1>>/bits>>.",
+            bitstring(&[97, 98, 0b1000_0000], 1),
+        ),
+        ("<<<<1,2>>/binary, 3>>.", Term::Binary(vec![1, 2, 3])),
+        ("<<0, <<>>/binary, 1>>.", Term::Binary(vec![0, 1])),
+        ("<<<<<<1>>/binary>>/binary>>.", Term::Binary(vec![1])),
+        (
+            "{<<<<1>>/binary>>, [<<<<2>>/binary>>]}.",
+            Term::Tuple(vec![
+                Term::Binary(vec![1]),
+                Term::List {
+                    elements: vec![Term::Binary(vec![2])],
+                    tail: Box::new(Term::Nil),
+                },
+            ]),
+        ),
+    ]);
+    assert_refuses(&[
+        "<<<<1,2>>>>.",
+        "<<<<1:3>>/binary>>.",
+        "<<<<1>>:2/binary>>.",
+        "<<<<1,2>>:17/bits>>.",
+        "<<<<1:4>>/binary-unit:3>>.",
+        "<<<<1>>/bits-bytes>>.",
+        "<<<<1>>/integer>>.",
+        "<<<<1>>/utf8>>.",
+        "<<1/binary>>.",
+        "<<\"a\"/binary>>.",
+    ]);
+}
+
+#[test]
+fn deeply_nested_binaries_do_not_use_the_native_stack() {
+    let depth = 100_000;
+    let mut source = "<<".repeat(depth);
+    source.push_str("7>>");
+    source.push_str(&"/binary>>".repeat(depth - 1));
+    source.push('.');
+    assert_eq!(parse_term(source.as_bytes()), Ok(Term::Binary(vec![7])));
+}
+
+#[test]
+fn specifiers_may_be_quoted_and_may_repeat_an_equal_value() {
+    assert_consults(&[
+        ("<<1:8/'integer'>>.", Term::Binary(vec![1])),
+        ("<<1:8/'little'-'unit':1>>.", Term::Binary(vec![1])),
+        ("<<1:8/'unit':2>>.", Term::Binary(vec![0, 1])),
+        ("<<15:4/unit:2-unit:2>>.", Term::Binary(vec![15])),
+        ("<<1:8/unit:1-unit:1>>.", Term::Binary(vec![1])),
+        ("<<1:8/unit:16#2>>.", Term::Binary(vec![0, 1])),
+        ("<<1:8/big-big>>.", Term::Binary(vec![1])),
+        ("<<1:8/signed-signed>>.", Term::Binary(vec![1])),
+        ("<<1:8/integer-integer>>.", Term::Binary(vec![1])),
+        ("<<-1:8/'signed'>>.", Term::Binary(vec![255])),
+    ]);
+    assert_refuses(&["<<15:4/unit:2-unit:3>>.", "<<$a:8/'utf8'>>."]);
+}
+
+#[test]
+fn a_size_is_any_literal_integer_expression() {
+    let mut ninety_seven_bits = vec![0; 12];
+    ninety_seven_bits.push(0b1000_0000);
+    assert_consults(&[
+        ("<<1:(8)>>.", Term::Binary(vec![1])),
+        ("<<1:((8))>>.", Term::Binary(vec![1])),
+        ("<<1:(+8)>>.", Term::Binary(vec![1])),
+        ("<<1:(+ 8)>>.", Term::Binary(vec![1])),
+        ("<<1:(8)/unit:2>>.", Term::Binary(vec![0, 1])),
+        ("<<1:16#10>>.", Term::Binary(vec![0, 1])),
+        ("<<1:2#1000>>.", Term::Binary(vec![1])),
+        ("<<1:(16#8)>>.", Term::Binary(vec![1])),
+        ("<<1:$\\b>>.", Term::Binary(vec![1])),
+        ("<<1:$a>>.", bitstring(&ninety_seven_bits, 1)),
+    ]);
+    assert_refuses(&["<<1:(-8)>>.", "<<1:(- 8)>>.", "<<1:-8>>.", "<<1:+8>>."]);
+    // Arithmetic is not a literal; the parser stops at the operator.
+    assert!(parse_term(b"<<1:(8 + 0)>>.").is_err());
+}
+
+#[test]
+fn undefined_is_the_explicit_size_of_a_utf_segment() {
+    assert_consults(&[
+        (
+            "<<65:undefined/utf8,65:undefined/utf16,65:undefined/utf32>>.",
+            Term::Binary(vec![65, 0, 65, 0, 0, 0, 65]),
+        ),
+        (
+            "<<65:undefined/utf16-little,65:undefined/utf32-signed-little>>.",
+            Term::Binary(vec![65, 0, 65, 0, 0, 0]),
+        ),
+        ("<<$a:undefined/utf8>>.", Term::Binary(b"a".to_vec())),
+        ("<<\"a\":undefined/utf8>>.", Term::Binary(b"a".to_vec())),
+        ("<<65:(undefined)/utf8>>.", Term::Binary(b"A".to_vec())),
+        ("<<65:'undefined'/utf8>>.", Term::Binary(b"A".to_vec())),
+    ]);
+    assert_refuses(&["<<65:8/utf8>>.", "<<1:undefined>>.", "<<\"a\":undefined>>."]);
+}
+
+#[test]
+fn a_string_is_one_field_per_character() {
+    assert_consults(&[
+        ("<<\"AB\"/integer>>.", Term::Binary(vec![65, 66])),
+        ("<<\"AB\":16/integer>>.", Term::Binary(vec![0, 65, 0, 66])),
+        ("<<\"AB\":16/float>>.", Term::Binary(vec![84, 16, 84, 32])),
+        ("<<\"AB\":4>>.", Term::Binary(vec![18])),
+        (
+            "<<\"AB\"/float>>.",
+            Term::Binary(vec![64, 80, 64, 0, 0, 0, 0, 0, 64, 80, 128, 0, 0, 0, 0, 0]),
+        ),
+        (
+            "<<\"AB\":32/float>>.",
+            Term::Binary(vec![66, 130, 0, 0, 66, 132, 0, 0]),
+        ),
+        ("<<\"AB\"/utf16-little>>.", Term::Binary(vec![65, 0, 66, 0])),
+        ("<<\"AB\":8/unit:2>>.", Term::Binary(vec![0, 65, 0, 66])),
+        ("<<\"\\x{100}a\">>.", Term::Binary(vec![0, 97])),
+        ("<<\"\\x{100}a\":16>>.", Term::Binary(vec![1, 0, 0, 97])),
+        ("<<\"\":16/integer>>.", Term::Binary(vec![])),
+        ("<<\"\"/float>>.", Term::Binary(vec![])),
+        ("<<\"\":7/integer>>.", Term::Binary(vec![])),
+    ]);
+    // An empty string still validates its field.
+    assert_refuses(&[
+        "<<\"AB\"/binary>>.",
+        "<<\"AB\"/bits>>.",
+        "<<\"\"/binary>>.",
+        "<<\"\":7/float>>.",
+        "<<\"a\":7/float>>.",
+        "<<\"a\"/utf8-unit:8>>.",
+    ]);
+}

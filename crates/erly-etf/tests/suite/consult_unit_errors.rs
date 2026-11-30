@@ -510,7 +510,7 @@ fn empty_and_single_element_forms_still_parse() {
 // `erl_parse:parse_term/1` on the pinned OTP 29):
 //
 //   `1 + 2`      1:1 bad term          (erly 1:3, at the operator)
-//   `foo()`      1:1 bad term          (erly 1:5, at the paren)
+//   `foo()`      1:1 bad term          (erly 1:4, at the paren)
 //   `#{a := 1}`  1:1 bad term          (erly 1:5, at the `:=`)
 //   `a,`         1:3 syntax error      (erly 1:2, at the comma)
 //
@@ -540,7 +540,7 @@ fn error_function_call_is_not_a_term() {
         matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
         "expected UnexpectedToken, got {err:?}"
     );
-    assert_eq!((err.line, err.col), (1, 5), "position drifted: {err:?}");
+    assert_eq!((err.line, err.col), (1, 4), "position drifted: {err:?}");
 }
 
 #[test]

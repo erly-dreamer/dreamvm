@@ -87,12 +87,15 @@
 //! declaration. Map literals keep the last association for each exact
 //! key, so integer `1` and float `1.0` remain distinct keys.
 //!
-//! Binary literals support integer, float, string, and character segments.
-//! Float values require `/float` and accept 16-, 32-, and 64-bit sizes. The
-//! 1,048,576-bit cap on each explicitly sized segment is stricter than OTP's
-//! limit. Little-endian integers wider than eight bits must be byte-aligned.
-//! Explicit sizing or units on string segments are unsupported. Unsupported
-//! segment forms return [`ParseErrorKind::BadBinarySegment`].
+//! Binary literals support integer, float, string, character, and nested
+//! binary segment values, such as `<<<<1,2>>/binary, "ab":16>>`. A segment
+//! size is a literal integer, a character, or `undefined`, optionally in
+//! parentheses. Float values require `/float` and accept 16-, 32-, and
+//! 64-bit sizes. A float or utf segment rejects an integer outside the
+//! signed 128-bit range. The 1,048,576-bit cap on each explicitly sized
+//! segment is stricter than OTP's limit. Little-endian integers wider than
+//! eight bits must be byte-aligned. Unsupported segment forms return
+//! [`ParseErrorKind::BadBinarySegment`].
 
 mod error;
 mod parse;

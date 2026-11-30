@@ -66,6 +66,10 @@ pub(crate) enum TokenKind {
     LtLt,
     /// `>>`
     GtGt,
+    /// `(` (only in a parenthesized binary segment size, `<<1:(8)>>`)
+    LParen,
+    /// `)`
+    RParen,
     /// `#`
     Hash,
     /// `=>`
@@ -302,6 +306,14 @@ impl<'a> Lexer<'a> {
             '#' => {
                 self.advance();
                 Ok(TokenKind::Hash)
+            }
+            '(' => {
+                self.advance();
+                Ok(TokenKind::LParen)
+            }
+            ')' => {
+                self.advance();
+                Ok(TokenKind::RParen)
             }
             ',' => {
                 self.advance();

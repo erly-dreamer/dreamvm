@@ -99,12 +99,26 @@ pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError> {
 /// while its next child is parsed.
 ///
 /// One variant per production that recursed into `parse_term_expr`:
-/// `parse_tuple`, `parse_list`, `parse_map`. Each carries exactly the locals
-/// that production held across its recursive call.
+/// `parse_tuple`, `parse_list`, `parse_map`, and `parse_binary` (whose only
+/// recursive child is a nested binary segment value). Each carries exactly
+/// the locals that production held across its recursive call.
 enum Frame {
     Tuple(Vec<Term>),
     List(ListFrame),
     Map(MapFrame),
+    Binary(BinaryFrame),
+}
+
+/// `parse_binary`'s state while a nested binary segment value is parsed:
+/// the bits of the segments before it, the opener's position for an
+/// unterminated-binary error, and the nested value's position for errors in
+/// the segment it belongs to.
+struct BinaryFrame {
+    buf: BitBuf,
+    open_line: u32,
+    open_col: u32,
+    value_line: u32,
+    value_col: u32,
 }
 
 /// `parse_list`'s state across its two `parse_term_expr` calls.
@@ -276,7 +290,8 @@ impl<'a> Parser<'a> {
     }
 
     /// The `term` production's dispatch. Leaf productions finish here; the
-    /// three compound openers hand a [`Frame`] back to the driver.
+    /// compound openers hand a [`Frame`] back to the driver when they need a
+    /// child term.
     fn parse_one(&mut self) -> Result<ParseStep, ParseError> {
         let t = match self.peek() {
             Some(t) => t,
@@ -297,9 +312,7 @@ impl<'a> Parser<'a> {
         match &t.kind {
             TokenKind::LBrace => self.parse_tuple(),
             TokenKind::LBracket => self.parse_list(),
-            // Binary segments hold literal values only, so `<<...>>` never
-            // recurses into `term` and stays a leaf production.
-            TokenKind::LtLt => self.parse_binary().map(ParseStep::Complete),
+            TokenKind::LtLt => self.parse_binary(),
             TokenKind::Hash => self.parse_map(),
             TokenKind::Fun => {
                 let (line, col) = (t.line, t.col);
@@ -354,6 +367,7 @@ impl<'a> Parser<'a> {
             Frame::Tuple(elements) => self.tuple_accept(elements, term),
             Frame::List(f) => self.list_accept(f, term),
             Frame::Map(f) => self.map_accept(f, term),
+            Frame::Binary(f) => self.binary_accept(f, term),
         }
     }
 
@@ -750,78 +764,75 @@ impl<'a> Parser<'a> {
     // Binaries: <<seg, seg, ...>>
     // -----------------------------------------------------------------------
 
-    fn parse_binary(&mut self) -> Result<Term, ParseError> {
+    /// The `<<` production, run up to its first recursion point.
+    ///
+    /// `<<>>` and a binary of literal segments close here. A segment whose
+    /// value is itself a binary (`<<<<1,2>>/binary>>`) is the recursion
+    /// point: the open binary parks in a [`Frame::Binary`] while the driver
+    /// parses the inner one from its `<<`, and [`Self::binary_accept`]
+    /// resumes the segment afterwards.
+    fn parse_binary(&mut self) -> Result<ParseStep, ParseError> {
         let open = self.advance().unwrap(); // consume '<<'
-        let (open_line, open_col) = (open.line, open.col);
-
-        // Empty binary <<>>
         if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::GtGt)) {
             self.advance();
-            return Ok(Term::Binary(Vec::new()));
+            return Ok(ParseStep::Complete(Term::Binary(Vec::new())));
         }
-
-        // Segments accumulate into a bit buffer, not a byte buffer: a sub-byte
-        // segment (`<<5:3>>`) or a run of them (`<<1:1, 0:1, 1:1>>`) leaves the
-        // buffer non-byte-aligned, and the final term is a `Term::BitBinary`.
-        // A byte-aligned total collapses to `Term::Binary`.
-        let mut buf = BitBuf::new();
-
-        loop {
-            // Parse one segment.
-            self.parse_binary_segment(&mut buf, open_line, open_col)?;
-
-            match self.peek() {
-                Some(t) if matches!(t.kind, TokenKind::Comma) => {
-                    self.advance();
-                }
-                Some(t) if matches!(t.kind, TokenKind::GtGt) => {
-                    self.advance();
-                    break;
-                }
-                Some(t) => {
-                    let (l, c) = (t.line, t.col);
-                    let found = format!("{:?}", t.kind);
-                    return Err(ParseError {
-                        line: l,
-                        col: c,
-                        kind: ParseErrorKind::BadBinarySegment {
-                            detail: format!("unexpected token in binary: {found}"),
-                        },
-                    });
-                }
-                None => {
-                    return Err(ParseError {
-                        line: open_line,
-                        col: open_col,
-                        kind: ParseErrorKind::UnterminatedBinary,
-                    });
-                }
-            }
-        }
-
-        Ok(buf.into_term())
+        let mut frame = BinaryFrame {
+            buf: BitBuf::default(),
+            open_line: open.line,
+            open_col: open.col,
+            value_line: open.line,
+            value_col: open.col,
+        };
+        Ok(match self.binary_segments(&mut frame)? {
+            Some(binary) => ParseStep::Complete(binary),
+            None => ParseStep::Descend(Frame::Binary(frame)),
+        })
     }
 
-    /// Parse one binary segment (`Value`, `Value:Size`, or
-    /// `Value:Size/TypeSpecifierList`) and append its bits to `buf`.
-    ///
-    /// Construction semantics follow OTP's `eval_bits:expr_grp/3` (the
-    /// evaluator `erl_parse:parse_term/1` runs over a `<<...>>` literal).
-    /// Signedness (`signed` / `unsigned`) is parsed and validated but does
-    /// not change the constructed bytes: a literal value is emitted as its
-    /// two's-complement bit pattern regardless, so `<<-1:8>>` and
-    /// `<<-1:8/signed>>` produce the same `0xFF`. Sign only matters when a
-    /// segment is a *pattern* (extraction), which this construction parser
-    /// never does. Endianness (`big` / `little` / `native`) and non-byte
-    /// sizes are honoured; `native` resolves to the host byte order, exactly
-    /// as the BEAM resolves it at compile time.
-    fn parse_binary_segment(
+    /// Take a finished nested binary as the value of the segment that opened
+    /// it, then continue with the rest of the segment list.
+    fn binary_accept(&mut self, f: &mut BinaryFrame, term: Term) -> Result<FrameStep, ParseError> {
+        let value = SegValue::Bits {
+            term,
+            line: f.value_line,
+            col: f.value_col,
+        };
+        let closed = match self.finish_segment(f, value)? {
+            Some(binary) => Some(binary),
+            None => self.binary_segments(f)?,
+        };
+        Ok(match closed {
+            Some(binary) => FrameStep::Complete(binary),
+            None => FrameStep::Descend,
+        })
+    }
+
+    /// Parse segments from the cursor until the binary closes, returning the
+    /// finished binary, or until a segment value opens a nested binary,
+    /// returning `None` with the cursor on that value's `<<`.
+    fn binary_segments(&mut self, f: &mut BinaryFrame) -> Result<Option<Term>, ParseError> {
+        loop {
+            if let Some(t) = self.peek()
+                && matches!(t.kind, TokenKind::LtLt)
+            {
+                (f.value_line, f.value_col) = (t.line, t.col);
+                return Ok(None);
+            }
+            let value = self.parse_segment_value(f.open_line, f.open_col)?;
+            if let Some(binary) = self.finish_segment(f, value)? {
+                return Ok(Some(binary));
+            }
+        }
+    }
+
+    /// Parse a literal segment value (an integer, character, float, or
+    /// string).
+    fn parse_segment_value(
         &mut self,
-        buf: &mut BitBuf,
         open_line: u32,
         open_col: u32,
-    ) -> Result<(), ParseError> {
-        // ----- 1. Parse the segment value. -----
+    ) -> Result<SegValue<'a>, ParseError> {
         let value = match self.peek().map(|t| &t.kind) {
             Some(TokenKind::StringLit(_)) => {
                 let t = self.advance().unwrap();
@@ -839,8 +850,16 @@ impl<'a> Parser<'a> {
                     TokenKind::Integer(s) | TokenKind::NegativeInteger(s) => s.as_str(),
                     _ => unreachable!(),
                 };
-                let value = parse_integer_value_i128(raw, line, col)?;
-                SegValue::Int { value, line, col }
+                let parsed = split_integer_text(raw, line, col)?;
+                match parse_integer_i128(parsed) {
+                    Ok(Some(value)) => SegValue::Int { value, line, col },
+                    Ok(None) => SegValue::WideInt {
+                        value: parse_integer_value_bigint_from_parts(raw, parsed, line, col)?,
+                        line,
+                        col,
+                    },
+                    Err(()) => return Err(invalid_integer_digits(raw, parsed, line, col)),
+                }
             }
             Some(TokenKind::Float(_) | TokenKind::NegativeFloat(_)) => {
                 let t = self.advance().unwrap();
@@ -882,7 +901,7 @@ impl<'a> Parser<'a> {
                     _ => unreachable!(),
                 };
                 SegValue::Int {
-                    value: cp as i128,
+                    value: i128::from(cp),
                     line,
                     col,
                 }
@@ -896,26 +915,16 @@ impl<'a> Parser<'a> {
                 // `erl_parse:parse_term/1` answers `{error,{1,erl_parse,
                 // ["syntax error before: ","'>>'"]}}` (verified on OTP 29).
                 let t = self.peek().unwrap();
-                let (l, c) = (t.line, t.col);
-                return Err(ParseError {
-                    line: l,
-                    col: c,
-                    kind: ParseErrorKind::BadBinarySegment {
-                        detail: "trailing ',' before '>>'".to_string(),
-                    },
-                });
+                return Err(bad_seg(
+                    t.line,
+                    t.col,
+                    "trailing ',' before '>>'".to_string(),
+                ));
             }
             Some(other) => {
                 let t = self.peek().unwrap();
-                let (l, c) = (t.line, t.col);
-                let found = format!("{other:?}");
-                return Err(ParseError {
-                    line: l,
-                    col: c,
-                    kind: ParseErrorKind::BadBinarySegment {
-                        detail: format!("unsupported binary segment: {found}"),
-                    },
-                });
+                let detail = format!("unsupported binary segment: {other:?}");
+                return Err(bad_seg(t.line, t.col, detail));
             }
             None => {
                 return Err(ParseError {
@@ -925,62 +934,143 @@ impl<'a> Parser<'a> {
                 });
             }
         };
+        Ok(value)
+    }
 
-        // ----- 2. Optional explicit size: `Value:Size`. -----
-        let size: Option<usize> = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Colon))
-        {
+    /// Parse the rest of one segment (`Value:Size/TypeSpecifierList`) and
+    /// append its bits, then consume the `,` after it, returning `None`, or
+    /// the closing `>>`, returning the finished binary.
+    fn finish_segment(
+        &mut self,
+        f: &mut BinaryFrame,
+        value: SegValue<'a>,
+    ) -> Result<Option<Term>, ParseError> {
+        let size = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Colon)) {
             self.advance(); // consume ':'
-            let size_tok = self.expect("size after ':'")?;
-            let (sl, sc) = (size_tok.line, size_tok.col);
-            let size_raw = match &size_tok.kind {
-                TokenKind::Integer(s) => s.as_str(),
-                other => {
-                    return Err(ParseError {
-                        line: sl,
-                        col: sc,
-                        kind: ParseErrorKind::BadBinarySegment {
-                            detail: format!("expected integer size, got {other:?}"),
-                        },
-                    });
-                }
-            };
-            Some(parse_integer_value_usize(size_raw, sl, sc)?)
+            self.parse_segment_size()?
         } else {
-            None
+            SegSize::Default
         };
-
-        // ----- 3. Optional type-specifier list: `/spec-spec-...`. -----
         let specs = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Slash)) {
             self.advance(); // consume '/'
             self.parse_segment_specs()?
         } else {
             SegSpecs::default()
         };
+        emit_segment(&mut f.buf, value, size, specs)?;
 
-        // ----- 4. Resolve defaults, validate, and emit. -----
-        emit_segment(buf, value, size, specs)
+        match self.peek() {
+            Some(t) if matches!(t.kind, TokenKind::Comma) => {
+                self.advance();
+                Ok(None)
+            }
+            Some(t) if matches!(t.kind, TokenKind::GtGt) => {
+                self.advance();
+                Ok(Some(std::mem::take(&mut f.buf).into_term()))
+            }
+            Some(t) => {
+                let detail = format!("unexpected token in binary: {:?}", t.kind);
+                Err(bad_seg(t.line, t.col, detail))
+            }
+            None => Err(ParseError {
+                line: f.open_line,
+                col: f.open_col,
+                kind: ParseErrorKind::UnterminatedBinary,
+            }),
+        }
+    }
+
+    /// Parse the size after a segment's `:`.
+    ///
+    /// OTP reads any `expr_max` here and normalises it to a literal
+    /// (`bit_size_expr` and `normalise/1` in `erl_parse.yrl`): an integer in
+    /// any base, a character, the atom `undefined`, or one of those in
+    /// parentheses, where a unary `+` or `-` may precede the number.
+    /// Arithmetic such as `(8 + 0)` is not a literal and is rejected, as OTP
+    /// rejects it.
+    fn parse_segment_size(&mut self) -> Result<SegSize, ParseError> {
+        let mut parens = 0usize;
+        while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+            self.advance();
+            parens += 1;
+        }
+        let mut sign = None;
+        if parens > 0 {
+            match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::Plus) => sign = Some(1),
+                Some(TokenKind::Minus) => sign = Some(-1),
+                _ => {}
+            }
+            if sign.is_some() {
+                self.advance();
+            }
+        }
+
+        let tok = self.expect("size after ':'")?;
+        let (line, col) = (tok.line, tok.col);
+        let size = match (&tok.kind, sign) {
+            (TokenKind::Atom(name) | TokenKind::QuotedAtom(name), None) if name == "undefined" => {
+                None
+            }
+            (TokenKind::Integer(raw), _) => {
+                Some(parse_integer_value_i128(raw, line, col)? * sign.unwrap_or(1))
+            }
+            (TokenKind::NegativeInteger(raw), None) => {
+                Some(parse_integer_value_i128(raw, line, col)?)
+            }
+            (TokenKind::CharLit(cp), _) => Some(i128::from(*cp) * sign.unwrap_or(1)),
+            (other, _) => {
+                return Err(bad_seg(
+                    line,
+                    col,
+                    format!("expected integer size, got {other:?}"),
+                ));
+            }
+        };
+        for _ in 0..parens {
+            self.expect_kind("')' after segment size", |k| matches!(k, TokenKind::RParen))?;
+        }
+
+        let Some(size) = size else {
+            return Ok(SegSize::Undefined);
+        };
+        if size < 0 {
+            return Err(bad_seg(
+                line,
+                col,
+                format!("segment size must not be negative, got {size}"),
+            ));
+        }
+        let size = usize::try_from(size).map_err(|_| ParseError {
+            line,
+            col,
+            kind: ParseErrorKind::BadInteger {
+                detail: format!("segment size {size} is out of range"),
+            },
+        })?;
+        Ok(SegSize::Explicit(size))
     }
 
     /// Parse the dash-separated `TypeSpecifierList` after a segment's `/`.
     ///
     /// The tokenizer emits each dash between specifiers as a standalone
     /// `Minus` token (`little-signed` -> `little`, `-`, `signed`), so the
-    /// list is a `Minus`-separated run of specifier atoms plus the
-    /// `unit:N` form. Conflicting specifiers (`big-little`,
-    /// `signed-unsigned`, two type atoms) are rejected.
+    /// list is a `Minus`-separated run of specifier atoms, bare or quoted,
+    /// plus the `unit:N` form. As in `erl_bits:set_bit/1`, a field may repeat
+    /// with the same value (`big-big`, `unit:2-unit:2`, `bits-binary`) but
+    /// not with a different one (`big-little`, `unit:2-unit:3`,
+    /// `bits-bytes`). `bytes` and `bits` are `binary` with a unit of 8 and 1.
     fn parse_segment_specs(&mut self) -> Result<SegSpecs, ParseError> {
-        let mut ty: Option<SegType> = None;
-        let mut endian: Option<Endian> = None;
-        // Signedness is parsed for validation only; it does not affect the
-        // constructed bytes (see `parse_binary_segment` doc comment).
-        let mut sign: Option<bool> = None;
-        let mut unit: Option<usize> = None;
+        let mut specs = SegSpecs::default();
+        // Signedness is merged for validation only; it does not affect the
+        // constructed bytes (see `emit_segment`).
+        let mut signed: Option<bool> = None;
 
         loop {
             let tok = self.expect("binary type specifier")?;
             let (l, c) = (tok.line, tok.col);
             let name = match &tok.kind {
-                TokenKind::Atom(s) => s.as_str(),
+                TokenKind::Atom(s) | TokenKind::QuotedAtom(s) => s.as_str(),
                 other => {
                     return Err(bad_seg(
                         l,
@@ -989,97 +1079,44 @@ impl<'a> Parser<'a> {
                     ));
                 }
             };
+            let mut ty = |ty| merge_spec(&mut specs.ty, ty, "type", l, c);
             match name {
-                "integer" | "float" | "binary" | "bytes" | "bitstring" | "bits" | "utf8"
-                | "utf16" | "utf32" => {
-                    let new_ty = match name {
-                        "integer" => SegType::Integer,
-                        "float" => SegType::Float,
-                        "binary" | "bytes" => SegType::Binary,
-                        "bitstring" | "bits" => SegType::Bitstring,
-                        "utf8" => SegType::Utf8,
-                        "utf16" => SegType::Utf16,
-                        "utf32" => SegType::Utf32,
-                        _ => unreachable!(),
-                    };
-                    if ty.is_some_and(|t| t != new_ty) {
-                        return Err(bad_seg(l, c, "conflicting type specifiers".to_string()));
-                    }
-                    ty = Some(new_ty);
+                "integer" => ty(SegType::Integer)?,
+                "float" => ty(SegType::Float)?,
+                "binary" => ty(SegType::Binary)?,
+                "utf8" => ty(SegType::Utf8)?,
+                "utf16" => ty(SegType::Utf16)?,
+                "utf32" => ty(SegType::Utf32)?,
+                "bytes" => {
+                    ty(SegType::Binary)?;
+                    merge_spec(&mut specs.unit, 8, "unit", l, c)?;
                 }
-                "signed" => {
-                    if sign == Some(false) {
-                        return Err(bad_seg(
-                            l,
-                            c,
-                            "conflicting signed/unsigned specifiers".to_string(),
-                        ));
-                    }
-                    sign = Some(true);
+                "bitstring" | "bits" => {
+                    ty(SegType::Binary)?;
+                    merge_spec(&mut specs.unit, 1, "unit", l, c)?;
                 }
-                "unsigned" => {
-                    if sign == Some(true) {
-                        return Err(bad_seg(
-                            l,
-                            c,
-                            "conflicting signed/unsigned specifiers".to_string(),
-                        ));
-                    }
-                    sign = Some(false);
-                }
-                "big" => {
-                    if endian.is_some_and(|e| e != Endian::Big) {
-                        return Err(bad_seg(
-                            l,
-                            c,
-                            "conflicting endianness specifiers".to_string(),
-                        ));
-                    }
-                    endian = Some(Endian::Big);
-                }
-                "little" => {
-                    if endian.is_some_and(|e| e != Endian::Little) {
-                        return Err(bad_seg(
-                            l,
-                            c,
-                            "conflicting endianness specifiers".to_string(),
-                        ));
-                    }
-                    endian = Some(Endian::Little);
-                }
-                "native" => {
-                    if endian.is_some_and(|e| e != Endian::Native) {
-                        return Err(bad_seg(
-                            l,
-                            c,
-                            "conflicting endianness specifiers".to_string(),
-                        ));
-                    }
-                    endian = Some(Endian::Native);
-                }
+                "signed" => merge_spec(&mut signed, true, "signedness", l, c)?,
+                "unsigned" => merge_spec(&mut signed, false, "signedness", l, c)?,
+                "big" => merge_spec(&mut specs.endian, Endian::Big, "endianness", l, c)?,
+                "little" => merge_spec(&mut specs.endian, Endian::Little, "endianness", l, c)?,
+                "native" => merge_spec(&mut specs.endian, Endian::Native, "endianness", l, c)?,
                 "unit" => {
                     self.expect_kind("':' after 'unit'", |k| matches!(k, TokenKind::Colon))?;
                     let n_tok = self.expect("integer after 'unit:'")?;
                     let (nl, nc) = (n_tok.line, n_tok.col);
-                    let n_raw = match &n_tok.kind {
-                        TokenKind::Integer(s) => s.as_str(),
-                        other => {
-                            return Err(bad_seg(
-                                nl,
-                                nc,
-                                format!("expected integer after 'unit:', got {other:?}"),
-                            ));
-                        }
+                    let TokenKind::Integer(n_raw) = &n_tok.kind else {
+                        return Err(bad_seg(
+                            nl,
+                            nc,
+                            format!("expected integer after 'unit:', got {:?}", n_tok.kind),
+                        ));
                     };
-                    let n = parse_integer_value_usize(n_raw, nl, nc)?;
+                    let n = parse_integer_value_i128(n_raw, nl, nc)?;
                     // OTP erl_bits.erl: unit must be in 1..=256.
                     if !(1..=256).contains(&n) {
                         return Err(bad_seg(nl, nc, format!("unit must be in 1..=256, got {n}")));
                     }
-                    if unit.is_some() {
-                        return Err(bad_seg(l, c, "duplicate 'unit' specifier".to_string()));
-                    }
-                    unit = Some(n);
+                    merge_spec(&mut specs.unit, n as usize, "unit", l, c)?;
                 }
                 other => {
                     return Err(bad_seg(
@@ -1097,7 +1134,7 @@ impl<'a> Parser<'a> {
             break;
         }
 
-        Ok(SegSpecs { ty, endian, unit })
+        Ok(specs)
     }
 
     // -----------------------------------------------------------------------
@@ -1391,13 +1428,13 @@ fn invalid_integer_digits(raw: &str, parsed: IntegerText<'_>, line: u32, col: u3
 // Binary-segment construction
 // ---------------------------------------------------------------------------
 
-/// The `Type` field of a binary segment's specifier list.
+/// The `Type` field of a binary segment's specifier list. As in `erl_bits`,
+/// `bytes` and `bits` are `Binary` with a unit rather than types of their own.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SegType {
     Integer,
     Float,
     Binary,
-    Bitstring,
     Utf8,
     Utf16,
     Utf32,
@@ -1419,11 +1456,61 @@ struct SegSpecs {
     unit: Option<usize>,
 }
 
+/// A binary segment's size, as written after its `:`.
+#[derive(Clone, Copy)]
+enum SegSize {
+    /// No `:Size`; the segment type supplies the default.
+    Default,
+    /// A literal size, counted in units.
+    Explicit(usize),
+    /// `undefined`, which OTP accepts as the size of a utf segment.
+    Undefined,
+}
+
 /// A binary segment's value, before size/type resolution.
 enum SegValue<'a> {
-    Int { value: i128, line: u32, col: u32 },
-    Float { value: f64, line: u32, col: u32 },
-    Str { cps: &'a [u32], line: u32, col: u32 },
+    Int {
+        value: i128,
+        line: u32,
+        col: u32,
+    },
+    /// An integer beyond `i128`. Only an integer field takes one, keeping the
+    /// low `Size * Unit` bits of its two's complement as OTP does. A float or
+    /// utf field rejects it as out of range.
+    WideInt {
+        value: NumBigInt,
+        line: u32,
+        col: u32,
+    },
+    Float {
+        value: f64,
+        line: u32,
+        col: u32,
+    },
+    Str {
+        cps: &'a [u32],
+        line: u32,
+        col: u32,
+    },
+    /// A nested binary (`<<<<1,2>>/binary>>`), which only a binary field
+    /// takes.
+    Bits {
+        term: Term,
+        line: u32,
+        col: u32,
+    },
+}
+
+impl SegValue<'_> {
+    fn position(&self) -> (u32, u32) {
+        match self {
+            SegValue::Int { line, col, .. }
+            | SegValue::WideInt { line, col, .. }
+            | SegValue::Float { line, col, .. }
+            | SegValue::Str { line, col, .. }
+            | SegValue::Bits { line, col, .. } => (*line, *col),
+        }
+    }
 }
 
 /// A bit-granular accumulator for binary construction.
@@ -1432,19 +1519,13 @@ enum SegValue<'a> {
 /// bit 7 of byte 0, matching OTP's bitstring bit order. A non-byte-aligned
 /// total therefore leaves `bits_in_last_byte` significant bits in the top of
 /// the final byte -- exactly the [`BitBinary`] shape.
+#[derive(Default)]
 struct BitBuf {
     bytes: Vec<u8>,
     bit_len: usize,
 }
 
 impl BitBuf {
-    fn new() -> Self {
-        BitBuf {
-            bytes: Vec::new(),
-            bit_len: 0,
-        }
-    }
-
     /// Append a single bit (only bit 0 of `bit` is used).
     fn push_bit(&mut self, bit: u8) {
         let bit_in_byte = self.bit_len % 8;
@@ -1475,19 +1556,22 @@ impl BitBuf {
         self.bit_len += 8;
     }
 
-    /// Append the low `nbits` bits of `value` (two's complement), MSB-first.
-    ///
-    /// For `nbits` beyond 128 the high bits are the sign extension of `value`.
-    fn push_int_be(&mut self, value: i128, nbits: usize) {
-        let uval = value as u128; // two's-complement low 128 bits
-        let sign_bit = if value < 0 { 1u8 } else { 0u8 };
+    /// Append the first `nbits` bits of the MSB-first bitstring `bytes`.
+    fn push_bits(&mut self, bytes: &[u8], nbits: usize) {
+        for &b in &bytes[..nbits / 8] {
+            self.push_byte(b);
+        }
+        for k in 0..nbits % 8 {
+            self.push_bit(bytes[nbits / 8] >> (7 - k));
+        }
+    }
+
+    /// Append the low `nbits` bits of an integer, MSB-first. `le` is the
+    /// integer's two's complement, least significant byte first; bits past
+    /// its end repeat its sign.
+    fn push_int_be(&mut self, le: &[u8], nbits: usize) {
         for i in (0..nbits).rev() {
-            let bit = if i < 128 {
-                ((uval >> i) & 1) as u8
-            } else {
-                sign_bit
-            };
-            self.push_bit(bit);
+            self.push_bit(twos_complement_byte(le, i / 8) >> (i % 8));
         }
     }
 
@@ -1504,6 +1588,16 @@ impl BitBuf {
     }
 }
 
+/// The `i`-th least-significant byte of the two's-complement integer `le`
+/// (least significant byte first), sign-extended past its end.
+fn twos_complement_byte(le: &[u8], i: usize) -> u8 {
+    match le.get(i) {
+        Some(&b) => b,
+        None if le.last().is_some_and(|b| b & 0x80 != 0) => 0xFF,
+        None => 0x00,
+    }
+}
+
 /// Build a `BadBinarySegment` error.
 fn bad_seg(line: u32, col: u32, detail: String) -> ParseError {
     ParseError {
@@ -1513,13 +1607,28 @@ fn bad_seg(line: u32, col: u32, detail: String) -> ParseError {
     }
 }
 
+/// Record one specifier field, rejecting a different value for a field the
+/// list already set (`erl_bits:merge_field/3`).
+fn merge_spec<T: Copy + PartialEq>(
+    field: &mut Option<T>,
+    value: T,
+    what: &str,
+    line: u32,
+    col: u32,
+) -> Result<(), ParseError> {
+    if field.is_some_and(|old| old != value) {
+        return Err(bad_seg(line, col, format!("conflicting {what} specifiers")));
+    }
+    *field = Some(value);
+    Ok(())
+}
+
 /// Name a `SegType` for error messages.
 fn ty_name(ty: SegType) -> &'static str {
     match ty {
         SegType::Integer => "integer",
         SegType::Float => "float",
         SegType::Binary => "binary",
-        SegType::Bitstring => "bitstring",
         SegType::Utf8 => "utf8",
         SegType::Utf16 => "utf16",
         SegType::Utf32 => "utf32",
@@ -1540,18 +1649,6 @@ fn resolve_little(endian: Option<Endian>) -> bool {
     }
 }
 
-/// The `i`-th least-significant byte of `value` in two's complement, sign-
-/// extended past the sixteen bytes an `i128` actually has.
-fn int_byte_le(value: i128, i: usize) -> u8 {
-    if i < 16 {
-        ((value as u128) >> (i * 8)) as u8
-    } else if value < 0 {
-        0xFF
-    } else {
-        0x00
-    }
-}
-
 /// Push big-endian `bytes`, reversed when `little`.
 fn push_be_bytes(buf: &mut BitBuf, bytes: &[u8], little: bool) {
     if little {
@@ -1565,32 +1662,213 @@ fn push_be_bytes(buf: &mut BitBuf, bytes: &[u8], little: bool) {
     }
 }
 
-/// Resolve defaults and emit one segment's bits into `buf`.
+/// Resolve defaults, validate, and emit one segment's bits into `buf`.
+///
+/// Construction follows OTP's `eval_bits:eval_field/5`, the evaluator
+/// `erl_parse:parse_term/1` runs over a `<<...>>` literal, with the defaults
+/// of `erl_bits:set_bit_type/2`. A string is one field per character: each
+/// character is emitted as its integer value under the segment's size and
+/// type, so `<<"AB":16>>` is `<<0,65,0,66>>` and `<<"AB"/binary>>` is an
+/// error. An empty string still validates its field with the value `0`, so
+/// `<<""/binary>>` is an error too.
+///
+/// Signedness (`signed` / `unsigned`) is parsed and validated but does not
+/// change the constructed bytes: a literal value is emitted as its
+/// two's-complement bit pattern regardless, so `<<-1:8>>` and
+/// `<<-1:8/signed>>` produce the same `0xFF`. Sign only matters when a
+/// segment is a *pattern* (extraction), which this construction parser
+/// never does. Endianness (`big` / `little` / `native`) and non-byte sizes
+/// are honoured; `native` resolves to the host byte order, exactly as the
+/// BEAM resolves it at compile time.
 fn emit_segment(
     buf: &mut BitBuf,
     value: SegValue<'_>,
-    size: Option<usize>,
+    size: SegSize,
     specs: SegSpecs,
 ) -> Result<(), ParseError> {
-    let SegSpecs { ty, endian, unit } = specs;
-    match value {
-        SegValue::Str { cps, line, col } => {
-            emit_string_segment(buf, cps, size, ty, unit, endian, line, col)
-        }
-        SegValue::Int { value, line, col } => {
-            emit_int_segment(buf, value, size, ty, unit, endian, line, col)
-        }
-        SegValue::Float { value, line, col } => {
-            if ty != Some(SegType::Float) {
-                return Err(bad_seg(
+    let SegValue::Str { cps, line, col } = value else {
+        return emit_field(buf, value, size, &specs);
+    };
+    if cps.is_empty() {
+        let probe = SegValue::Int {
+            value: 0,
+            line,
+            col,
+        };
+        return emit_field(&mut BitBuf::default(), probe, size, &specs);
+    }
+    for &cp in cps {
+        let value = SegValue::Int {
+            value: i128::from(cp),
+            line,
+            col,
+        };
+        emit_field(buf, value, size, &specs)?;
+    }
+    Ok(())
+}
+
+/// Emit one non-string field.
+fn emit_field(
+    buf: &mut BitBuf,
+    value: SegValue<'_>,
+    size: SegSize,
+    specs: &SegSpecs,
+) -> Result<(), ParseError> {
+    let (line, col) = value.position();
+    let little = resolve_little(specs.endian);
+    let ty = specs.ty.unwrap_or(SegType::Integer);
+    match ty {
+        SegType::Integer => {
+            let bits = sized_bits(size, specs.unit, 8, ty, line, col)?;
+            match value {
+                SegValue::Int { value, .. } => {
+                    emit_int_bits(buf, &value.to_le_bytes(), bits, little, line, col)
+                }
+                SegValue::WideInt { value, .. } => {
+                    emit_int_bits(buf, &value.to_signed_bytes_le(), bits, little, line, col)
+                }
+                SegValue::Float { .. } => Err(bad_seg(
                     line,
                     col,
                     "a float value requires the /float type".to_string(),
+                )),
+                _ => Err(bad_seg(
+                    line,
+                    col,
+                    "an integer segment requires an integer value".to_string(),
+                )),
+            }
+        }
+        SegType::Float => {
+            let bits = sized_bits(size, specs.unit, 64, ty, line, col)?;
+            let value = match value {
+                SegValue::Int { value, .. } => value as f64,
+                SegValue::Float { value, .. } => value,
+                SegValue::WideInt { value, .. } => {
+                    return Err(bad_seg(
+                        line,
+                        col,
+                        format!("integer {value} is out of range for a /float segment"),
+                    ));
+                }
+                _ => {
+                    return Err(bad_seg(
+                        line,
+                        col,
+                        "a /float segment requires a number".to_string(),
+                    ));
+                }
+            };
+            emit_float_bits(buf, value, bits, little, line, col)
+        }
+        SegType::Binary => {
+            // OTP eval_bits.erl: `bit_size(Val)` on a non-bitstring raises
+            // badarg. Emitting anything here would fabricate a value.
+            let SegValue::Bits { term, .. } = value else {
+                return Err(bad_seg(
+                    line,
+                    col,
+                    "/binary requires a bitstring value; OTP eval_bits.erl raises badarg here"
+                        .to_string(),
+                ));
+            };
+            let (bytes, bit_len) = match &term {
+                Term::Binary(bytes) => (bytes.as_slice(), bytes.len() * 8),
+                Term::BitBinary(bb) => (
+                    bb.bytes(),
+                    (bb.bytes().len() - 1) * 8 + usize::from(bb.bits_in_last_byte()),
+                ),
+                _ => unreachable!("a nested segment value is parsed from its `<<`"),
+            };
+            let unit = specs.unit.unwrap_or(8);
+            let bits = match size {
+                SegSize::Default if bit_len % unit != 0 => {
+                    return Err(bad_seg(
+                        line,
+                        col,
+                        format!("a {bit_len}-bit value is not a whole number of {unit}-bit units"),
+                    ));
+                }
+                SegSize::Default => bit_len,
+                SegSize::Explicit(n) => {
+                    let bits = effective_bits(n, unit, line, col)?;
+                    if bits > bit_len {
+                        return Err(bad_seg(
+                            line,
+                            col,
+                            format!("the segment takes {bits} bits of a {bit_len}-bit value"),
+                        ));
+                    }
+                    bits
+                }
+                SegSize::Undefined => return Err(undefined_size(line, col)),
+            };
+            buf.push_bits(bytes, bits);
+            Ok(())
+        }
+        SegType::Utf8 | SegType::Utf16 | SegType::Utf32 => {
+            // OTP erl_bits.erl check_size_unit: utf types accept no size or
+            // unit, except an explicit `undefined` size.
+            if matches!(size, SegSize::Explicit(_)) || specs.unit.is_some() {
+                return Err(bad_seg(
+                    line,
+                    col,
+                    format!("/{} does not accept a size or unit", ty_name(ty)),
                 ));
             }
-            emit_float_segment(buf, value, size, unit, endian, line, col)
+            match value {
+                SegValue::Int { value, .. } => emit_utf(buf, value, ty, little, line, col),
+                SegValue::WideInt { value, .. } => Err(bad_seg(
+                    line,
+                    col,
+                    format!(
+                        "value {value} is not a valid Unicode codepoint for /{}",
+                        ty_name(ty)
+                    ),
+                )),
+                _ => Err(bad_seg(
+                    line,
+                    col,
+                    format!("/{} requires an integer value", ty_name(ty)),
+                )),
+            }
         }
     }
+}
+
+/// The bit length of an integer or float field: `Size * Unit`, or the type's
+/// default size when none is written. As in `erl_bits:apply_defaults/5`, a
+/// unit needs an explicit size.
+fn sized_bits(
+    size: SegSize,
+    unit: Option<usize>,
+    default_bits: usize,
+    ty: SegType,
+    line: u32,
+    col: u32,
+) -> Result<usize, ParseError> {
+    match size {
+        SegSize::Default if unit.is_some() => Err(bad_seg(
+            line,
+            col,
+            format!(
+                "unit specifier requires an explicit size for a /{} segment",
+                ty_name(ty)
+            ),
+        )),
+        SegSize::Default => Ok(default_bits),
+        SegSize::Explicit(n) => effective_bits(n, unit.unwrap_or(1), line, col),
+        SegSize::Undefined => Err(undefined_size(line, col)),
+    }
+}
+
+fn undefined_size(line: u32, col: u32) -> ParseError {
+    bad_seg(
+        line,
+        col,
+        "size 'undefined' is only valid for a utf segment".to_string(),
+    )
 }
 
 /// Resolve `Size * Unit` into the segment's effective bit length, bounded by
@@ -1613,107 +1891,26 @@ fn effective_bits(sz: usize, unit: usize, line: u32, col: u32) -> Result<usize, 
     Ok(effective as usize)
 }
 
-/// Emit an integer-valued segment (`<<300:16/little>>`, `<<5:3>>`,
-/// `<<$A/utf16>>`, `<<1/float>>`, ...).
-#[allow(clippy::too_many_arguments)]
-fn emit_int_segment(
-    buf: &mut BitBuf,
-    value: i128,
-    size: Option<usize>,
-    ty: Option<SegType>,
-    unit: Option<usize>,
-    endian: Option<Endian>,
-    line: u32,
-    col: u32,
-) -> Result<(), ParseError> {
-    let ty = ty.unwrap_or(SegType::Integer);
-    match ty {
-        SegType::Integer => {
-            // OTP erl_bits.erl check_unit: a unit with no explicit size is an
-            // error for integer/float segments.
-            if unit.is_some() && size.is_none() {
-                return Err(bad_seg(
-                    line,
-                    col,
-                    "unit specifier requires an explicit size for an integer segment".to_string(),
-                ));
-            }
-            let sz = size.unwrap_or(8); // OTP default integer size: 8 bits.
-            let unit = unit.unwrap_or(1); // OTP default integer unit: 1.
-            let effective = effective_bits(sz, unit, line, col)?;
-            emit_int_bits(buf, value, effective, resolve_little(endian), line, col)
-        }
-        SegType::Float => emit_float_segment(buf, value as f64, size, unit, endian, line, col),
-        SegType::Binary | SegType::Bitstring => {
-            // OTP eval_bits.erl: `bit_size(Val)` on an integer raises badarg.
-            // Emitting anything here would fabricate a value from bad input.
-            Err(bad_seg(
-                line,
-                col,
-                format!(
-                    "/{} requires a bitstring value, not an integer; \
-                     OTP eval_bits.erl raises badarg here",
-                    ty_name(ty)
-                ),
-            ))
-        }
-        SegType::Utf8 | SegType::Utf16 | SegType::Utf32 => {
-            // OTP erl_bits.erl check_size_unit: utf types accept no size or unit.
-            if size.is_some() || unit.is_some() {
-                return Err(bad_seg(
-                    line,
-                    col,
-                    format!("/{} does not accept a size or unit", ty_name(ty)),
-                ));
-            }
-            emit_utf(buf, value, ty, resolve_little(endian), line, col)
-        }
-    }
-}
-
-fn emit_float_segment(
-    buf: &mut BitBuf,
-    value: f64,
-    size: Option<usize>,
-    unit: Option<usize>,
-    endian: Option<Endian>,
-    line: u32,
-    col: u32,
-) -> Result<(), ParseError> {
-    if unit.is_some() && size.is_none() {
-        return Err(bad_seg(
-            line,
-            col,
-            "unit specifier requires an explicit size for a float segment".to_string(),
-        ));
-    }
-    let bits = effective_bits(size.unwrap_or(64), unit.unwrap_or(1), line, col)?;
-    emit_float_bits(buf, value, bits, resolve_little(endian), line, col)
-}
-
-/// Emit the low `nbits` bits of an integer value in the requested byte order.
+/// Emit the low `nbits` bits of an integer in the requested byte order. `le`
+/// is the integer's two's complement, least significant byte first.
 fn emit_int_bits(
     buf: &mut BitBuf,
-    value: i128,
+    le: &[u8],
     nbits: usize,
     little: bool,
     line: u32,
     col: u32,
 ) -> Result<(), ParseError> {
-    if nbits == 0 {
-        // `<<X:0>>` contributes no bits.
-        return Ok(());
-    }
     if !little || nbits <= 8 {
         // Big-endian is natural MSB-first packing. Little-endian for a field
         // of 8 bits or fewer is bit-identical to big-endian (OTP places the
         // low `nbits` bits contiguously in both cases).
-        buf.push_int_be(value, nbits);
+        buf.push_int_be(le, nbits);
     } else if nbits.is_multiple_of(8) {
-        // Little-endian byte-multiple: reverse the big-endian bytes, then pack
-        // them contiguously MSB-first (OTP `erts_bs_put_integer_le`).
+        // Little-endian byte-multiple: the least significant byte first,
+        // each packed MSB-first (OTP `erts_bs_put_integer_le`).
         for i in 0..nbits / 8 {
-            buf.push_byte(int_byte_le(value, i));
+            buf.push_byte(twos_complement_byte(le, i));
         }
     } else {
         // Little/native endianness with a non-byte-multiple size greater than
@@ -1887,72 +2084,8 @@ fn emit_utf(
     Ok(())
 }
 
-/// Emit a charlist-string segment (`<<"text">>`, `<<"text"/utf8>>`, ...).
-#[allow(clippy::too_many_arguments)]
-fn emit_string_segment(
-    buf: &mut BitBuf,
-    cps: &[u32],
-    size: Option<usize>,
-    ty: Option<SegType>,
-    unit: Option<usize>,
-    endian: Option<Endian>,
-    line: u32,
-    col: u32,
-) -> Result<(), ParseError> {
-    if size.is_some() {
-        return Err(bad_seg(
-            line,
-            col,
-            "explicit size on a string segment in a binary is not supported".to_string(),
-        ));
-    }
-    if unit.is_some() {
-        return Err(bad_seg(
-            line,
-            col,
-            "unit specifier on a string segment is not supported".to_string(),
-        ));
-    }
-    let little = resolve_little(endian);
-    match ty {
-        // Default / binary / bitstring: each codepoint's low 8 bits (Erlang's
-        // latin-1 binary rule for string literals).
-        None | Some(SegType::Binary) | Some(SegType::Bitstring) => {
-            for &cp in cps {
-                buf.push_byte((cp & 0xFF) as u8);
-            }
-        }
-        Some(SegType::Utf8) => {
-            for &cp in cps {
-                emit_utf(buf, cp as i128, SegType::Utf8, little, line, col)?;
-            }
-        }
-        Some(SegType::Utf16) => {
-            for &cp in cps {
-                emit_utf(buf, cp as i128, SegType::Utf16, little, line, col)?;
-            }
-        }
-        Some(SegType::Utf32) => {
-            for &cp in cps {
-                emit_utf(buf, cp as i128, SegType::Utf32, little, line, col)?;
-            }
-        }
-        Some(SegType::Integer) | Some(SegType::Float) => {
-            return Err(bad_seg(
-                line,
-                col,
-                "integer/float type specifier on a string segment is not supported".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Parse a source integer into `i128` for the fixed-width binary-segment
-/// packing path, which packs the value into a bounded byte field and so does
-/// not need arbitrary precision. A magnitude beyond `i128` in that context is
-/// a genuinely out-of-range binary segment value and surfaces as
-/// `BadInteger`.
+/// Parse a source integer (in any base) into `i128` for a segment size or
+/// unit. A magnitude beyond `i128` surfaces as `BadInteger`.
 fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, ParseError> {
     let parsed = split_integer_text(raw, line, col)?;
     parse_integer_i128(parsed)
@@ -1964,16 +2097,6 @@ fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, Pars
                 detail: format!("integer magnitude out of i128 range in '{raw}'"),
             },
         })
-}
-
-fn parse_integer_value_usize(raw: &str, line: u32, col: u32) -> Result<usize, ParseError> {
-    raw.parse::<usize>().map_err(|_| ParseError {
-        line,
-        col,
-        kind: ParseErrorKind::BadInteger {
-            detail: format!("cannot parse size '{raw}'"),
-        },
-    })
 }
 
 /// Convert an `i128` value into the appropriate `Term` variant.
