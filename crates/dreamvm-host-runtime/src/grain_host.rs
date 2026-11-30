@@ -2736,6 +2736,13 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             return Ok(());
         }
         self.swap_state_for(LocalTurnMode::Primary)?;
+        // The hook sees the state it persists: the main copy, or this activation's branch.
+        *self
+            .ctx
+            .turn_mode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            activation_turn_mode(LocalTurnMode::Primary, self.branch);
         G::on_passivate(&self.ctx)?;
         if matches!(
             self.ctx.options.durability,
@@ -4257,13 +4264,8 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .clone();
-                        if let Some(req_id) = dedup_req_id {
-                            dedup_ring
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .record(req_id, Arc::from(reply_bytes));
-                        }
                         let _ = live_guard.release();
+                        // The turn's completion caches the reply once the branch write succeeds.
                         host.commit_minority_branch_turn(
                             store.as_ref(),
                             &key,
@@ -4739,7 +4741,14 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         store: Arc::clone(&store),
                         state: Arc::clone(&state),
                         state_rev: Arc::clone(&state_rev),
-                        journal: TurnJournalMode::Cursor(Arc::clone(&cursor)),
+                        // A branch activation's hook persists to its branch, never the main copy.
+                        journal: match branch {
+                            Some(branch_id) => TurnJournalMode::MinorityBranch {
+                                branch_id,
+                                effects: Mutex::new(Vec::new()),
+                            },
+                            None => TurnJournalMode::Cursor(Arc::clone(&cursor)),
+                        },
                         dedup_ring: Arc::clone(&dedup_ring),
                         snapshot_on_commit: Arc::clone(&snapshot_on_commit),
                         deactivate_requested: Arc::clone(&deactivate_requested),

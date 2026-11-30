@@ -424,6 +424,82 @@ fn sync_main_copy_cut_off_with_a_journal() {
     sync_main_copy_cut_off::<JOURNAL>();
 }
 
+/// An `Availability` snapshot counter that saves itself as it passivates.
+struct PersistOnPassivate;
+
+impl SyncGrainSpec for PersistOnPassivate {
+    const GRAIN_TYPE: &'static str = "persist_on_passivate";
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(DurabilityMode::Snapshot)
+        .partition(PartitionPolicy::Availability);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+
+    fn on_passivate(ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        ctx.persist()
+    }
+}
+
+/// A passivation hook's `persist` writes the state the hook sees: a cut-off main copy
+/// saves the main copy, and a branch activation saves its branch.
+#[test]
+fn sync_passivation_hook_persists_where_the_activation_lives() {
+    let timeout = Duration::from_secs(1);
+    let (_atoms, host) = standalone_host();
+    host.quorum().set_voters(3, 2);
+    host.register_sync_grain::<PersistOnPassivate>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+
+    let main_copy = host.sync_grain::<PersistOnPassivate>("main").expect("ref");
+    assert_eq!(main_copy.call_blocking(100, timeout), Ok(100));
+    host.quorum().set_voters(3, 1);
+    assert_eq!(main_copy.call_blocking(40, timeout), Ok(40), "branch turn");
+    host.passivate_grain_blocking(main_copy.key(), timeout)
+        .expect("passivate");
+    host.quorum().set_voters(3, 2);
+    assert_eq!(host.reconcile_sync_branches(main_copy.key()), Ok(1));
+    assert_eq!(main_copy.call_blocking(0, timeout), Ok(140), "main copy");
+
+    let branch = host
+        .sync_grain::<PersistOnPassivate>("branch")
+        .expect("ref");
+    assert_eq!(branch.call_blocking(100, timeout), Ok(100));
+    host.passivate_grain_blocking(branch.key(), timeout)
+        .expect("passivate");
+    host.quorum().set_voters(3, 1);
+    assert_eq!(
+        branch.call_blocking(40, timeout),
+        Ok(40),
+        "branch activation"
+    );
+    host.passivate_grain_blocking(branch.key(), timeout)
+        .expect("passivate");
+    host.quorum().set_voters(3, 2);
+    assert_eq!(host.reconcile_sync_branches(branch.key()), Ok(1));
+    assert_eq!(
+        branch.call_blocking(0, timeout),
+        Ok(140),
+        "branch activation"
+    );
+}
+
 #[cfg(feature = "tokio")]
 mod async_reconcile {
     use std::sync::Arc;
@@ -588,6 +664,96 @@ mod async_reconcile {
         host.quorum().set_voters(3, 2);
         assert_eq!(host.reconcile_branches(grain.key()).await, Ok(1));
         assert_eq!(grain.call(0).await, Ok(145));
+    }
+
+    /// The async twin of [`super::PersistOnPassivate`].
+    struct AsyncPersistOnPassivate;
+
+    impl GrainSpec for AsyncPersistOnPassivate {
+        const GRAIN_TYPE: &'static str = "async_persist_on_passivate";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(dreamvm_core_actor::grain::DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+
+        async fn on_passivate(ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            ctx.persist()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_passivation_hook_persists_where_the_activation_lives() {
+        let timeout = Duration::from_secs(1);
+        let (_atoms, host) = standalone_host();
+        host.quorum().set_voters(3, 2);
+        host.register_grain::<AsyncPersistOnPassivate>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+
+        let main_copy = host.grain::<AsyncPersistOnPassivate>("main").expect("ref");
+        assert_eq!(main_copy.call(100).await, Ok(100));
+        host.quorum().set_voters(3, 1);
+        assert_eq!(main_copy.call(40).await, Ok(40), "branch turn");
+        host.passivate_grain_blocking(main_copy.key(), timeout)
+            .expect("passivate");
+        host.quorum().set_voters(3, 2);
+        assert_eq!(host.reconcile_branches(main_copy.key()).await, Ok(1));
+        assert_eq!(main_copy.call(0).await, Ok(140), "main copy");
+
+        let branch = host
+            .grain::<AsyncPersistOnPassivate>("branch")
+            .expect("ref");
+        assert_eq!(branch.call(100).await, Ok(100));
+        host.passivate_grain_blocking(branch.key(), timeout)
+            .expect("passivate");
+        host.quorum().set_voters(3, 1);
+        assert_eq!(branch.call(40).await, Ok(40), "branch activation");
+        host.passivate_grain_blocking(branch.key(), timeout)
+            .expect("passivate");
+        host.quorum().set_voters(3, 2);
+        assert_eq!(host.reconcile_branches(branch.key()).await, Ok(1));
+        assert_eq!(branch.call(0).await, Ok(140), "branch activation");
+    }
+
+    /// A branch turn whose write fails caches nothing, so its retry runs and writes the branch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_branch_turn_caches_its_reply_only_after_the_branch_write() {
+        use dreamvm_core_actor::grain::{FaultAction, FaultOp, GrainStorageAdapter, RequestId};
+
+        let (_atoms, host) = standalone_host();
+        host.quorum().set_voters(3, 1);
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncHitCounter<SNAPSHOT>>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncHitCounter<SNAPSHOT>>("api").expect("ref");
+        store.faults().inject(
+            Some(FaultOp::PutBranch),
+            Some(grain.key().clone()),
+            1,
+            FaultAction::FailIo("branch write failed".into()),
+        );
+        let id = RequestId(7);
+        assert!(grain.call_with_id(id, 40).await.is_err());
+        assert!(store.list_branches(grain.key()).expect("list").is_empty());
+        assert!(grain.call_with_id(id, 40).await.is_ok(), "retry");
+        assert_eq!(store.list_branches(grain.key()).expect("list").len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
