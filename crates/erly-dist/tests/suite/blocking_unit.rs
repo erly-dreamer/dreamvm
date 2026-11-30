@@ -125,15 +125,18 @@ const HARNESS_CREATION: u32 = 7;
 /// verify the initiator sent the right digest. After this function the
 /// harness has completed the handshake.
 ///
-/// `stream` is the accepted TCP connection. `recv_buf` accumulates any
-/// post-handshake bytes the harness reads.
+/// `stream` is the accepted TCP connection.
 ///
 /// The harness sends:
 ///   status "ok" -> send_challenge -> (reads challenge_reply) -> challenge_ack
 fn do_harness_handshake(stream: &mut std::net::TcpStream, peer_name_str: &str) -> Vec<u8> {
     // Read send_name from initiator (drain the handshake frame).
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set write timeout");
 
     // Drain the send_name frame (we don't verify it in all tests).
     let mut len_buf = [0u8; 2];
@@ -164,6 +167,19 @@ fn do_harness_handshake(stream: &mut std::net::TcpStream, peer_name_str: &str) -
     let reply_len = u16::from_be_bytes(len_buf2) as usize;
     let mut reply_frame = vec![0u8; reply_len];
     stream.read_exact(&mut reply_frame).expect("read reply");
+    // challenge_reply body: [r][challenge:4][digest:16], with a digest over
+    // the challenge this harness sent.
+    assert_eq!(
+        reply_frame.len(),
+        21,
+        "challenge_reply shape: {reply_frame:?}"
+    );
+    assert_eq!(reply_frame[0], b'r', "challenge_reply tag: {reply_frame:?}");
+    assert_eq!(
+        reply_frame[5..],
+        test_digest(COOKIE, HARNESS_CHALLENGE),
+        "initiator digest must cover the harness challenge with the shared cookie"
+    );
 
     // Send challenge_ack.
     // The initiator sent us their challenge; we need to compute the ack.
@@ -200,24 +216,47 @@ where
     (addr, handle)
 }
 
+/// Read until the peer closes or the stream's read timeout expires.
+///
+/// Both are ordinary ends of a drain; any other read error is a harness
+/// failure and panics so a joined harness reports it.
+fn drain_until_closed_or_idle(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(e) => panic!("harness read failed: {e}"),
+        }
+    }
+    buf
+}
+
+/// Join a scripted harness thread, surfacing any panic or failed assertion
+/// it hit, and return the bytes it collected.
+fn join_harness(handle: JoinHandle<Vec<u8>>) -> Vec<u8> {
+    handle.join().expect("scripted harness thread panicked")
+}
+
 /// Standard successful-handshake harness. Completes the handshake, then
 /// reads any post-handshake bytes until the connection closes.
 fn spawn_success_harness() -> (SocketAddr, JoinHandle<Vec<u8>>) {
     spawn_harness(|mut stream| {
         do_harness_handshake(&mut stream, "peer@127.0.0.1");
         // Drain post-handshake bytes.
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
         stream
             .set_read_timeout(Some(Duration::from_millis(200)))
-            .ok();
-        loop {
-            match stream.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            }
-        }
-        buf
+            .expect("set read timeout");
+        drain_until_closed_or_idle(&mut stream)
     })
 }
 
@@ -236,16 +275,10 @@ fn spawn_success_harness() -> (SocketAddr, JoinHandle<Vec<u8>>) {
 fn spawn_idle_peer_harness() -> (SocketAddr, JoinHandle<Vec<u8>>) {
     spawn_harness(|mut stream| {
         do_harness_handshake(&mut stream, "peer@127.0.0.1");
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-        loop {
-            match stream.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            }
-        }
-        buf
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set read timeout");
+        drain_until_closed_or_idle(&mut stream)
     })
 }
 
@@ -288,7 +321,9 @@ fn health_check_test_opts(addr: SocketAddr) -> ConnectOptions {
 
 #[test]
 fn successful_initiator_handshake() {
-    let (addr, _handle) = spawn_success_harness();
+    // The harness verifies the initiator's challenge_reply digest itself, so
+    // joining it proves the initiator's side of the transcript was correct.
+    let (addr, handle) = spawn_success_harness();
 
     let opts = ConnectOptions {
         address: Some(addr.ip()),
@@ -302,6 +337,13 @@ fn successful_initiator_handshake() {
 
     assert_eq!(conn.peer().name, peer_name());
     assert_eq!(conn.peer().creation, HARNESS_CREATION);
+
+    drop(conn);
+    assert_eq!(
+        join_harness(handle),
+        Vec::<u8>::new(),
+        "nothing follows the handshake on an idle connection"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -314,21 +356,19 @@ fn epmd_port_please_not_found() {
     // We use erly-epmd-blocking's scripted harness approach: bind a listener,
     // accept one connection, send a PORT2_RESP with result=1 (not found).
     let (listener, epmd_addr) = bind_loopback();
-    let _epmd_handle = thread::spawn(move || {
+    let epmd_handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        // Drain the request.
         stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .ok();
-        let mut buf = [0u8; 256];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        // Read the whole PORT_PLEASE2_REQ: [len:2][122][node name].
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read request len");
+        let mut request = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+        stream.read_exact(&mut request).expect("read request");
         // PORT2_RESP: not found (tag=119, result=1)
-        stream.write_all(&[119u8, 1]).ok();
+        stream.write_all(&[119u8, 1]).expect("write response");
+        request
     });
 
     let opts = ConnectOptions {
@@ -349,10 +389,13 @@ fn epmd_port_please_not_found() {
     let err = connect(&local_identity(), &peer_name(), COOKIE, &opts)
         .expect_err("should return PeerNotRegistered");
 
-    assert!(
-        matches!(err, DistBlockingError::PeerNotRegistered { .. }),
-        "expected PeerNotRegistered, got: {err}"
-    );
+    // EPMD is asked for the node's registered name (the part before `@`).
+    let request = epmd_handle.join().expect("EPMD stub panicked");
+    assert_eq!(request, [&[122u8][..], b"peer"].concat());
+    match err {
+        DistBlockingError::PeerNotRegistered { name } => assert_eq!(name, "peer@127.0.0.1"),
+        other => panic!("expected PeerNotRegistered, got: {other}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -361,7 +404,11 @@ fn epmd_port_please_not_found() {
 
 #[test]
 fn tcp_connect_failure() {
-    // Bind and immediately drop to release the port.
+    // Bind and immediately drop to release the port. The fixture does not
+    // own the port afterwards: another process could in principle bind it
+    // before the connect, but an ephemeral port that was just released is
+    // refused unless that happens, and no transport seam exists to inject a
+    // refusal instead.
     let l = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = l.local_addr().expect("local_addr").port();
     drop(l);
@@ -391,7 +438,13 @@ fn tcp_connect_failure() {
 #[test]
 fn bad_cookie_at_ack() {
     // Harness sends a wrong digest in challenge_ack.
-    let (addr, _handle) = spawn_harness(|mut stream| {
+    let (addr, handle) = spawn_harness(|mut stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
         // Drain send_name.
         let mut len_buf = [0u8; 2];
         stream.read_exact(&mut len_buf).expect("read len");
@@ -399,8 +452,6 @@ fn bad_cookie_at_ack() {
         let mut fbuf = vec![0u8; flen];
         stream.read_exact(&mut fbuf).expect("read frame");
 
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         stream
             .write_all(&build_status(b"ok"))
             .expect("write status");
@@ -446,6 +497,7 @@ fn bad_cookie_at_ack() {
         ),
         "expected AuthFailed(ChallengeAck), got: {err}"
     );
+    join_harness(handle);
 }
 
 // ---------------------------------------------------------------------------
@@ -456,7 +508,13 @@ fn bad_cookie_at_ack() {
 fn closed_during_handshake() {
     // Harness accepts and immediately closes after sending status "ok"
     // (mid-handshake: no send_challenge).
-    let (addr, _handle) = spawn_harness(|mut stream| {
+    let (addr, handle) = spawn_harness(|mut stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
         // Drain send_name.
         let mut len_buf = [0u8; 2];
         stream.read_exact(&mut len_buf).expect("read len");
@@ -464,7 +522,6 @@ fn closed_during_handshake() {
         let mut fbuf = vec![0u8; flen];
         stream.read_exact(&mut fbuf).expect("read frame");
 
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         stream
             .write_all(&build_status(b"ok"))
             .expect("write status");
@@ -495,6 +552,7 @@ fn closed_during_handshake() {
         ),
         "expected ClosedDuringHandshake {{ reason: Eof }}, got: {err}"
     );
+    join_harness(handle);
 }
 
 // ---------------------------------------------------------------------------
@@ -503,29 +561,20 @@ fn closed_during_handshake() {
 
 #[test]
 fn tick_fires_after_interval() {
-    // Harness completes the handshake, then reads silently into a shared buffer.
-    let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let received_clone = received.clone();
-
-    let (addr, _handle) = spawn_harness(move |mut stream| {
+    // Harness completes the handshake, then reads exactly one 4-byte frame
+    // header. A tick is the empty frame: a zero length prefix and no body.
+    let (addr, handle) = spawn_harness(|mut stream| {
         do_harness_handshake(&mut stream, "peer@127.0.0.1");
-        // Read post-handshake bytes.
         stream
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .ok();
-        let mut tmp = [0u8; 256];
-        loop {
-            match stream.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    received_clone
-                        .lock()
-                        .expect("lock")
-                        .extend_from_slice(&tmp[..n]);
-                }
-            }
-        }
-        Vec::new()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut first_frame = [0u8; 4];
+        stream
+            .read_exact(&mut first_frame)
+            .expect("the first post-handshake bytes are a 4-byte frame header");
+        // Stay connected until the initiator hangs up.
+        drain_until_closed_or_idle(&mut stream);
+        first_frame.to_vec()
     });
 
     // tick_interval = 200ms / 4 = 50ms.
@@ -533,18 +582,17 @@ fn tick_fires_after_interval() {
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    // Poll for 200ms; this should trigger at least one tick.
-    let _ = conn.poll(Duration::from_millis(200));
-
-    // Give the harness a moment to read the tick.
-    thread::sleep(Duration::from_millis(50));
-
-    let buf = received.lock().expect("lock").clone();
-    // A tick frame is 4 bytes of zero: [0, 0, 0, 0].
+    // Poll past one tick interval but short of the 200ms dead-peer deadline.
+    let events = conn
+        .poll(Duration::from_millis(120))
+        .expect("poll while the peer is alive");
     assert!(
-        buf.windows(4).any(|w| w == [0u8, 0, 0, 0]),
-        "expected a tick frame [0,0,0,0] in harness buffer; got: {buf:?}"
+        events.is_empty(),
+        "an idle peer produces no events: {events:?}"
     );
+
+    drop(conn);
+    assert_eq!(join_harness(handle), [0u8, 0, 0, 0], "tick frame");
 }
 
 // ---------------------------------------------------------------------------
@@ -557,12 +605,8 @@ fn dead_peer_detection() {
     // After net_ticktime (200ms) poll() should emit `DistEvent::Closed`
     // exactly once, then return `Err(PeerNotResponding)` on subsequent
     // polls.
-    let (addr, _handle) = spawn_harness(|mut stream| {
-        do_harness_handshake(&mut stream, "peer@127.0.0.1");
-        // Hold the connection open but never send anything.
-        thread::sleep(Duration::from_secs(5));
-        Vec::new()
-    });
+    // The peer holds the connection open but never sends anything.
+    let (addr, handle) = spawn_idle_peer_harness();
 
     let opts = fast_tick_opts(addr);
     let mut conn =
@@ -572,14 +616,18 @@ fn dead_peer_detection() {
     let events = conn
         .poll(Duration::from_secs(2))
         .expect("first poll should emit Closed event");
+    let closed: Vec<&DistEvent> = events
+        .iter()
+        .filter(|e| matches!(e, DistEvent::Closed { .. }))
+        .collect();
     assert!(
-        events.iter().any(|e| matches!(
-            e,
-            DistEvent::Closed {
+        matches!(
+            closed.as_slice(),
+            [DistEvent::Closed {
                 reason: NodeDownReason::NetTickTimeout
-            }
-        )),
-        "expected DistEvent::Closed {{ NetTickTimeout }} (dead-peer path); got: {events:?}"
+            }]
+        ),
+        "expected exactly one DistEvent::Closed {{ NetTickTimeout }} (dead-peer path); got: {events:?}"
     );
 
     // Second poll returns the canonical PeerNotResponding error.
@@ -590,6 +638,9 @@ fn dead_peer_detection() {
         matches!(err, DistBlockingError::PeerNotResponding),
         "expected PeerNotResponding, got: {err}"
     );
+
+    drop(conn);
+    join_harness(handle);
 }
 
 // ---------------------------------------------------------------------------
@@ -598,12 +649,18 @@ fn dead_peer_detection() {
 
 #[test]
 fn write_buffer_full() {
-    // Harness completes the handshake, then never reads post-handshake bytes.
-    let (addr, _handle) = spawn_harness(|mut stream| {
+    // Harness completes the handshake, then does not read post-handshake
+    // bytes until released, then reads everything up to the connection's end.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (addr, handle) = spawn_harness(move |mut stream| {
         do_harness_handshake(&mut stream, "peer@127.0.0.1");
-        // Hold open but do not read.
-        thread::sleep(Duration::from_secs(5));
-        Vec::new()
+        release_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the test releases the harness");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set read timeout");
+        drain_until_closed_or_idle(&mut stream)
     });
 
     let opts = ConnectOptions {
@@ -643,11 +700,15 @@ fn write_buffer_full() {
         trace_token: None,
     };
 
+    let mut accepted = 0_usize;
     let mut refusal = None;
     for _ in 0..512 {
-        if let Err(e) = conn.send(make_msg()) {
-            refusal = Some(e);
-            break;
+        match conn.send(make_msg()) {
+            Ok(()) => accepted += 1,
+            Err(e) => {
+                refusal = Some(e);
+                break;
+            }
         }
     }
     let err = refusal.expect("a peer that never reads must eventually fill the write buffer");
@@ -656,13 +717,30 @@ fn write_buffer_full() {
         "expected WriteBufferFull, got: {err}"
     );
 
-    // The rejection must not corrupt the buffer: the connection stays usable
-    // and any further send either fails the same way or succeeds once the
-    // socket has drained -- never with a different error.
-    match conn.send(make_msg()) {
-        Ok(()) => { /* the socket drained and the buffer had room again */ }
-        Err(DistBlockingError::WriteBufferFull { .. }) => { /* same error, ok */ }
-        Err(other) => panic!("buffer state was corrupted; got unexpected error {other}"),
+    // The refusal must not corrupt what is already queued: once the peer
+    // reads, it receives exactly the accepted messages, each as one whole
+    // frame, and nothing from the refused one.
+    release_tx.send(()).expect("release the harness");
+    conn.close().expect("close flushes the queued frames");
+    let received = join_harness(handle);
+
+    // Decode the received stream with the sans-io codec on the peer's side.
+    let mut peer_codec = erly_dist::Connection::establish(DFlags::default(), HARNESS_CREATION, 1);
+    let events = peer_codec.feed_bytes(&received);
+    assert_eq!(events.len(), accepted, "events: {} decoded", events.len());
+    for event in &events {
+        let DistEvent::Message(msg) = event else {
+            panic!("unexpected decoded event: {event:?}");
+        };
+        match &**msg {
+            DistMessage::RegSend {
+                to_name, message, ..
+            } => {
+                assert_eq!(to_name.as_str(), "rex");
+                assert_eq!(*message, Term::Binary(vec![0u8; 256 * 1024]));
+            }
+            other => panic!("unexpected decoded message: {other:?}"),
+        }
     }
 }
 
