@@ -3,7 +3,7 @@
 //! Auto-persisted private (`0o700`) `PrevalidatedBootImage` disk cache for
 //! standard embedded OTP and Elixir CLI launches.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +24,8 @@ use crate::core_engine::{
 use crate::release_layout::ReleaseLayout;
 
 const MAX_BOOT_CACHE_ENTRIES: usize = 8;
+/// Largest snapshot persisted or admitted for reading; real images are a few MiB.
+const MAX_BOOT_SNAPSHOT_BYTES: u64 = 256 << 20;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,6 +151,11 @@ pub(super) fn write_bytes_atomic(
         .and_then(|n| n.to_str())
         .unwrap_or("cache");
     let tmp_path = next_unique_tmp_path(dir, stem);
+    write_bytes_atomic_via(final_path, &tmp_path, bytes)
+}
+
+/// Create `tmp_path` exclusively, fill it and rename it onto `final_path`.
+fn write_bytes_atomic_via(final_path: &Path, tmp_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -157,15 +164,15 @@ pub(super) fn write_bytes_atomic(
         opts.mode(0o600);
     }
     // A failed exclusive create means the path is not ours: leave it alone.
-    let mut file = opts.open(&tmp_path)?;
+    let mut file = opts.open(tmp_path)?;
     let write_res = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
-        fs::rename(&tmp_path, final_path)?;
+        fs::rename(tmp_path, final_path)?;
         Ok(())
     })();
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_path);
     }
     write_res
 }
@@ -546,7 +553,8 @@ pub(super) fn select_boot_cache(
                 let [val] = vals.as_slice() else {
                     return None;
                 };
-                match boot_script_name(val, root_flag) {
+                let shadowed = Path::new(&format!("{val}.boot")).is_file();
+                match boot_script_name(val, root_flag, shadowed) {
                     Some("no_dot_erlang") => has_no_dot_erlang = true,
                     Some("start_clean") => {}
                     _ => return None,
@@ -638,7 +646,7 @@ pub(super) fn try_load_cached_snapshot(
     snap_path: &Path,
 ) -> Option<PrevalidatedBootImage> {
     ensure_private_dir(cache_dir).ok()?;
-    let bytes = fs::read(snap_path).ok()?;
+    let bytes = read_snapshot_bounded(snap_path)?;
     match PrevalidatedBootImage::from_bytes(&bytes) {
         Ok(image) => Some(image),
         Err(err) => {
@@ -653,9 +661,31 @@ pub(super) fn try_load_cached_snapshot(
     }
 }
 
+/// Read a regular snapshot file through one handle, never past the size limit.
+fn read_snapshot_bounded(snap_path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = File::open(snap_path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_BOOT_SNAPSHOT_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).ok()?);
+    file.take(MAX_BOOT_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_BOOT_SNAPSHOT_BYTES).then_some(bytes)
+}
+
 /// Persist encoded snapshot `bytes`. Pruning deletes files, so the directory
 /// must pass the private-directory check before either step.
 pub(super) fn store_cached_snapshot(cache_dir: &Path, snap_path: &Path, bytes: &[u8]) {
+    if bytes.len() as u64 > MAX_BOOT_SNAPSHOT_BYTES {
+        tracing::debug!(
+            len = bytes.len(),
+            "not persisting an oversized boot snapshot"
+        );
+        return;
+    }
     if let Err(err) = ensure_private_dir(cache_dir) {
         tracing::debug!(
             path = %cache_dir.display(),
@@ -676,15 +706,22 @@ pub(super) fn store_cached_snapshot(cache_dir: &Path, snap_path: &Path, bytes: &
 }
 
 /// Name of the stock boot script `-boot` selects, or `None` for any other
-/// file. A bare name is how the launcher spells the stock scripts; a path
-/// counts only when it is that script under the runtime root's `bin`.
-fn boot_script_name<'a>(value: &'a str, root: Option<&str>) -> Option<&'a str> {
-    let name = match root {
-        Some(root) => value
-            .strip_prefix(root)
-            .and_then(|rest| rest.strip_prefix("/bin/"))
-            .unwrap_or(value),
-        None => value,
+/// file. Init reads `<operand>.boot` as given first (relative to the working
+/// directory) and only then falls back to `<root>/bin/`, so a bare name is the
+/// stock script only when no such local file exists (`shadowed`). A `$ROOT/`
+/// operand or a path under the runtime root's `bin` names the script directly.
+fn boot_script_name<'a>(value: &'a str, root: Option<&str>, shadowed: bool) -> Option<&'a str> {
+    let name = if let Some(name) = value.strip_prefix("$ROOT/") {
+        name
+    } else if let Some(name) = root
+        .and_then(|root| value.strip_prefix(root))
+        .and_then(|rest| rest.strip_prefix("/bin/"))
+    {
+        name
+    } else if shadowed {
+        return None;
+    } else {
+        value
     };
     matches!(name, "no_dot_erlang" | "start_clean").then_some(name)
 }
@@ -940,16 +977,27 @@ mod tests {
     #[test]
     fn boot_script_name_accepts_only_the_stock_scripts_under_the_root() {
         assert_eq!(
-            boot_script_name("no_dot_erlang", None),
+            boot_script_name("no_dot_erlang", None, false),
             Some("no_dot_erlang")
         );
+        assert_eq!(boot_script_name("no_dot_erlang", None, true), None);
         assert_eq!(
-            boot_script_name("/otp/bin/start_clean", Some("/otp")),
+            boot_script_name("$ROOT/start_clean", None, true),
             Some("start_clean")
         );
-        assert_eq!(boot_script_name("/evil/start_clean", Some("/otp")), None);
-        assert_eq!(boot_script_name("./start_clean", None), None);
-        assert_eq!(boot_script_name("/otp/bin/other", Some("/otp")), None);
+        assert_eq!(
+            boot_script_name("/otp/bin/start_clean", Some("/otp"), false),
+            Some("start_clean")
+        );
+        assert_eq!(
+            boot_script_name("/evil/start_clean", Some("/otp"), false),
+            None
+        );
+        assert_eq!(boot_script_name("./start_clean", None, false), None);
+        assert_eq!(
+            boot_script_name("/otp/bin/other", Some("/otp"), false),
+            None
+        );
     }
 
     #[test]
@@ -967,5 +1015,32 @@ mod tests {
         for i in 0..MAX_BOOT_CACHE_ENTRIES {
             assert!(dir.join(format!("e{i}.snap")).exists(), "entry {i} evicted");
         }
+    }
+
+    #[test]
+    fn oversized_snapshot_entry_is_not_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("u1000");
+        ensure_private_dir(&dir).expect("create private dir");
+        let snap = dir.join("big.snap");
+        let file = File::create(&snap).expect("create sparse entry");
+        file.set_len(MAX_BOOT_SNAPSHOT_BYTES + 1).expect("extend");
+        assert!(read_snapshot_bounded(&snap).is_none());
+        assert!(try_load_cached_snapshot(&dir, &snap).is_none());
+        let sub = dir.join("dir.snap");
+        fs::create_dir(&sub).expect("dir entry");
+        assert!(read_snapshot_bounded(&sub).is_none());
+    }
+
+    #[test]
+    fn snapshot_temporary_name_collision_leaves_the_incumbent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("u1000");
+        ensure_private_dir(&dir).expect("create private dir");
+        let occupied = dir.join("x.snap.tmp.occupied");
+        fs::write(&occupied, b"incumbent").expect("incumbent");
+        let result = write_bytes_atomic_via(&dir.join("x.snap"), &occupied, b"payload");
+        assert!(result.is_err(), "exclusive create must refuse");
+        assert_eq!(fs::read(&occupied).expect("incumbent kept"), b"incumbent");
     }
 }

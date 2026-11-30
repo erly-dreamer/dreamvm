@@ -1988,6 +1988,7 @@ fn boot_uses_standard_clean_script(boot_args: &[String]) -> bool {
         .iter()
         .map(String::as_str)
         .take_while(|&a| a != "-extra");
+    // Init boots from the first `-boot`.
     while let Some(tok) = it.next() {
         if tok == "-boot"
             && let Some(val) = it.next()
@@ -1996,9 +1997,7 @@ fn boot_uses_standard_clean_script(boot_args: &[String]) -> bool {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or(val);
-            if !matches!(stem, "no_dot_erlang" | "start_clean") {
-                return false;
-            }
+            return matches!(stem, "no_dot_erlang" | "start_clean");
         }
     }
     true
@@ -2199,7 +2198,9 @@ fn capture_standard_boot_snapshot(
         "-noshell".to_owned(),
         "-noinput".to_owned(),
         "-boot".to_owned(),
-        "no_dot_erlang".to_owned(),
+        // Qualified so a `no_dot_erlang.boot` in the working directory cannot
+        // shadow the embedded script.
+        "$ROOT/no_dot_erlang".to_owned(),
     ]);
     if profile == boot_cache::BootCacheProfile::Elixir {
         let elixir_lib = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT)

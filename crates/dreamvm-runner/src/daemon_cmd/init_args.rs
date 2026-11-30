@@ -2,22 +2,19 @@
 
 use super::*;
 
-/// Return the value of the last `-boot <value>` flag in the token stream, or
-/// `None` when no `-boot` appears. Scanning stops at `-extra` or `++S`.
+/// Return the value of the first `-boot <value>` flag in the token stream, or
+/// `None` when no `-boot` appears. Init uses the first occurrence
+/// (`lists:keyfind`). Scanning stops at `-extra` or `++S`.
 pub(crate) fn extract_boot_flag(tokens: &[String]) -> Option<String> {
-    let mut value = None;
     let mut i = 0;
     while i < tokens.len() {
         match tokens[i].as_str() {
             "-extra" | "++S" => break,
-            "-boot" => {
-                value = tokens.get(i + 1).cloned();
-                i += 2;
-            }
+            "-boot" => return tokens.get(i + 1).cloned(),
             _ => i += 1,
         }
     }
-    value
+    None
 }
 
 /// Collect every `-boot_var Var Dir` binding in the token stream as a flat
@@ -125,4 +122,18 @@ pub(super) fn invoked_program_name() -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "dreamvm".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_boot_flags_use_the_first_operand_like_init() {
+        let tokens: Vec<String> = ["-noshell", "-boot", "start_clean", "-boot", "missing"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(extract_boot_flag(&tokens).as_deref(), Some("start_clean"));
+    }
 }

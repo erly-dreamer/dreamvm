@@ -563,3 +563,46 @@ fn warm_boot_cache_bypasses_embedded_snapshot_when_toolchain_otp_root_configured
         printed_root.display()
     );
 }
+
+#[test]
+fn boot_cache_never_hides_a_local_boot_script_or_a_later_boot_flag() {
+    let cache_home = tempfile::tempdir().expect("temp cache");
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let erl = |dir: &Path, extra: &[&str]| {
+        Command::new(DREAMVM_BIN)
+            .arg("erl")
+            .args(extra)
+            .args(["-eval", "halt(3)."])
+            .current_dir(dir)
+            .env("XDG_CACHE_HOME", cache_home.path())
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .env_remove("DREAMVM_NO_BOOT_CACHE")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run erl")
+    };
+
+    // Warm the cache with the stock script.
+    let warm = erl(cwd.path(), &["-noshell", "-boot", "no_dot_erlang"]);
+    assert_eq!(warm.status.code(), Some(3), "{warm:?}");
+
+    // Init reads a local `no_dot_erlang.boot` before the root fallback, so a
+    // malformed one must fail the boot instead of being skipped by the cache.
+    fs::write(cwd.path().join("no_dot_erlang.boot"), b"not a boot script").expect("shadow");
+    let shadowed = erl(cwd.path(), &["-noshell", "-boot", "no_dot_erlang"]);
+    assert_ne!(shadowed.status.code(), Some(3), "{shadowed:?}");
+    fs::remove_file(cwd.path().join("no_dot_erlang.boot")).expect("unshadow");
+
+    // Init boots from the first `-boot`; a later missing script is ignored.
+    let repeated = erl(
+        cwd.path(),
+        &[
+            "-noshell",
+            "-boot",
+            "start_clean",
+            "-boot",
+            "missing_script",
+        ],
+    );
+    assert_eq!(repeated.status.code(), Some(3), "{repeated:?}");
+}
