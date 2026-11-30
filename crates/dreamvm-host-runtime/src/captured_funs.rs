@@ -1368,6 +1368,21 @@ enum ScopeSlotCustody<'scope> {
     Closed,
 }
 
+/// Why a scoped call was refused before a worker started.
+enum Refused {
+    Busy,
+    Closed,
+}
+
+impl From<Refused> for ScopeReply {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Busy => Self::Busy,
+            Refused::Closed => Self::Closed,
+        }
+    }
+}
+
 struct ScopeSlotTable<'scope> {
     slots: Mutex<Vec<ScopeSlotCustody<'scope>>>,
 }
@@ -1398,7 +1413,7 @@ impl<'scope> ScopeSlotTable<'scope> {
 
     /// Claims the slot's handler for one call before a worker starts, or says
     /// why the call cannot run: its previous call is still running, or it is closed.
-    fn dispatch(&self, slot_idx: usize) -> Result<(), ScopeReply> {
+    fn dispatch(&self, slot_idx: usize) -> Result<(), Refused> {
         let mut guard = self.lock();
         match guard.get_mut(slot_idx) {
             Some(slot @ ScopeSlotCustody::Idle(_)) => {
@@ -1409,8 +1424,8 @@ impl<'scope> ScopeSlotTable<'scope> {
                 *slot = ScopeSlotCustody::Dispatched(h);
                 Ok(())
             }
-            Some(ScopeSlotCustody::Dispatched(_) | ScopeSlotCustody::Busy) => Err(ScopeReply::Busy),
-            None | Some(ScopeSlotCustody::Closed) => Err(ScopeReply::Closed),
+            Some(ScopeSlotCustody::Dispatched(_) | ScopeSlotCustody::Busy) => Err(Refused::Busy),
+            None | Some(ScopeSlotCustody::Closed) => Err(Refused::Closed),
         }
     }
 
@@ -2013,8 +2028,8 @@ impl Node {
                 while let Ok(ev) = event_rx.recv() {
                     match ev {
                         ScopeEvent::Invoke(req) => {
-                            if let Err(reply) = table_ref.dispatch(req.slot_idx) {
-                                let _ = req.reply_tx.send(reply);
+                            if let Err(refused) = table_ref.dispatch(req.slot_idx) {
+                                let _ = req.reply_tx.send(refused.into());
                                 continue;
                             }
                             let slot_idx = req.slot_idx;

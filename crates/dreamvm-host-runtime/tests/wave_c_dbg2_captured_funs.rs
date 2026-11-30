@@ -239,6 +239,8 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     .expect("VM boots");
     let node = vm.node();
     let timeout = Duration::from_secs(10);
+    // The probes added for single cases answer within milliseconds.
+    let short = Duration::from_secs(3);
 
     // 1. Mode 1 (`node.fun` & `cx.fun`): `lists:map/2`, reflection, equality/ordering, & arity 255!
     let add7: Fun<(i64,), i64> = node.fun(|(x,): (i64,)| x + 7).expect("node.fun");
@@ -430,7 +432,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
             "fun_probe",
             "test_fun_mut_close_precedence",
             vec![closes_then_panics, closed, closes_then_calls],
-            timeout,
+            short,
         )
         .await
         .expect("test_fun_mut_close_precedence");
@@ -617,7 +619,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         .expect("echo pid fun");
     let same_pid: bool = vm2
         .node()
-        .eval("fun_probe", "pid_roundtrip", vec![echo_pid], timeout)
+        .eval("fun_probe", "pid_roundtrip", vec![echo_pid], short)
         .await
         .expect("pid_roundtrip");
     assert!(same_pid, "a returned local pid must equal the original");
@@ -653,7 +655,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
             "fun_probe",
             "verify_young_roots_across_large_sync_return",
             vec![counted_fun],
-            timeout,
+            short,
         )
         .await
         .expect("spilled result");
@@ -670,7 +672,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         .fun(|(_n,): (i64,)| AllocThenFail)
         .expect("failing fun");
     let failed_ok: Atom = node
-        .eval("fun_probe", "alloc_then_fail", vec![failing_fun], timeout)
+        .eval("fun_probe", "alloc_then_fail", vec![failing_fun], short)
         .await
         .expect("alloc_then_fail");
     assert_eq!(failed_ok.as_str(), "ok");

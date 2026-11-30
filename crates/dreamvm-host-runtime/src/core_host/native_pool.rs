@@ -1779,7 +1779,7 @@ mod tests {
                 fiber_started.store(true, Ordering::SeqCst);
                 let mut rounds = 0_u32;
                 while !fiber_seen.load(Ordering::SeqCst) && rounds < 100_000 {
-                    fiber.trap_exit(rounds % 2 == 0);
+                    fiber.trap_exit(rounds.is_multiple_of(2));
                     rounds += 1;
                 }
                 let _ = tx.send(fiber_seen.load(Ordering::SeqCst));
