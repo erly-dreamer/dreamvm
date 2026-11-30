@@ -29,10 +29,12 @@
 //! `argv[0]` into every usage line, and the two binaries necessarily live at
 //! different paths, so each program's own path becomes `PROG`. Nothing else is
 //! rewritten -- the diagnostics, the rendered terms, and the statuses are
-//! compared byte for byte.
+//! compared as text. Output is decoded as lossy UTF-8 first, so this lane does
+//! not distinguish byte sequences that decode to the same replacement text.
 //!
-//! A probe that hangs is recorded as `TIMEOUT` rather than being allowed to
-//! wedge the run, so a hang shows up as an ordinary difference.
+//! A probe that hangs is killed with its whole process group and recorded as a
+//! distinct `Observed::TimedOut` outcome, so a hang can never equal, or be
+//! mistaken for, output that happens to contain the word.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -43,12 +45,38 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// What one probe observed: its rendered result, or the fact that it hung.
+#[derive(Debug, PartialEq, Eq)]
+enum Observed {
+    Done(String),
+    TimedOut,
+}
+
+impl From<String> for Observed {
+    fn from(text: String) -> Self {
+        Self::Done(text)
+    }
+}
+
 /// The shared cookie for every node and client in this file.
 const COOKIE: &str = "dreamerlcalldiffcookie";
 
-/// How long any one `erl_call` invocation may take before it is killed and
-/// recorded as a hang.
+/// How long any one `erl_call` invocation may take, stdin included, before its
+/// process group is killed and it is recorded as a hang.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// What all probes of one test may spend together, kept under the nextest cap so
+/// a wedge reports which probe hung instead of "test timed out".
+const TEST_BUDGET: Duration = Duration::from_secs(150);
+
+/// The wall for the next probe: its own cap, or what is left of the test budget.
+fn probe_wall() -> Duration {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let started = *STARTED.get_or_init(Instant::now);
+    TEST_BUDGET
+        .saturating_sub(started.elapsed())
+        .min(PROBE_TIMEOUT)
+}
 
 /// How long to wait for a freshly started node to register with EPMD.
 const NODE_SETTLE: Duration = Duration::from_secs(30);
@@ -106,7 +134,7 @@ fn probe_matrix(
     node: &str,
     port: u16,
     module: &str,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, Observed> {
     let mut seen = BTreeMap::new();
     let run = |args: &[&str]| Probe::new(erl_call, otp_root, home).args(args).run();
     let run_stdin = |args: &[&str], stdin: &str| {
@@ -416,20 +444,28 @@ fn probe_lifecycle(
     otp_root: &Path,
     home: &Path,
     tag: &str,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, Observed> {
     let mut seen = BTreeMap::new();
     let run = |args: &[&str]| Probe::new(erl_call, otp_root, home).args(args).run();
+    // Names of the nodes this probe may create: the only text the engine tag is
+    // folded out of afterwards.
+    let absent = format!("dreamecq{tag}absent");
+    let live = format!("dreamecq{tag}live");
+    let started = format!("dreamecs{tag}start");
+    let via_script = format!("dreamecx{tag}");
+    // Nodes `-s` starts are not children of this process; quit them on every
+    // exit path, including a failed assertion above.
+    let _started_guard = QuitOnDrop::new(erl_call, otp_root, home, &started);
+    let _script_guard = QuitOnDrop::new(erl_call, otp_root, home, &via_script);
 
     // `-q` against a node that was never there is a success: the node is gone,
     // which is what was asked for.
-    let absent = format!("dreamecq{tag}absent");
     seen.insert(
         "halt/absent-node".into(),
         run(&["-sname", &absent, "-c", COOKIE, "-q"]),
     );
 
     // `-q` against a live node halts it.
-    let live = format!("dreamecq{tag}live");
     let node = Node::start(otp_root, &live, home);
     seen.insert(
         "halt/live-node".into(),
@@ -437,12 +473,11 @@ fn probe_lifecycle(
     );
     seen.insert(
         "halt/node-is-gone".into(),
-        format!("registered={}", node_registered(otp_root, &live)),
+        format!("registered={}", node_registered(otp_root, &live)).into(),
     );
     drop(node);
 
     // `-s` starts a node that is not running, then the call succeeds on it.
-    let started = format!("dreamecs{tag}start");
     seen.insert(
         "start/creates-node".into(),
         run(&[
@@ -457,7 +492,7 @@ fn probe_lifecycle(
     );
     seen.insert(
         "start/node-is-registered".into(),
-        format!("registered={}", node_registered(otp_root, &started)),
+        format!("registered={}", node_registered(otp_root, &started)).into(),
     );
     // `-q` overrides `-s`: with both, the node is halted, never started.
     seen.insert(
@@ -466,24 +501,25 @@ fn probe_lifecycle(
     );
     seen.insert(
         "start/gone-after-halt".into(),
-        format!("registered={}", node_registered(otp_root, &started)),
+        format!("registered={}", node_registered(otp_root, &started)).into(),
     );
 
     // `-x` runs a named program instead of `erl`. The wrapper records the
     // command line it was handed, which is the observable that matters.
     let log = home.join(format!("wrapper-{tag}.log"));
     let script = home.join(format!("myerl-{tag}.sh"));
+    // One argument per line, so argument boundaries survive the capture.
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho \"$@\" >> {}\nexec {} \"$@\"\n",
-            log.display(),
-            otp_root.join("bin").join("erl").display()
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\necho -- >> {}\nexec {} \"$@\"\n",
+            sh_quote(&log),
+            sh_quote(&log),
+            sh_quote(&otp_root.join("bin").join("erl"))
         ),
     )
     .expect("write the -x wrapper");
     make_executable(&script);
-    let via_script = format!("dreamecx{tag}");
     seen.insert(
         "script/starts-through-x".into(),
         run(&[
@@ -500,44 +536,104 @@ fn probe_lifecycle(
     );
     // The wrapper's arguments are normalised: the reply address and the nonce
     // differ per run by construction, and the node name carries the engine tag.
-    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    let logged = std::fs::read_to_string(&log)
+        .unwrap_or_else(|e| panic!("the -x wrapper left no record at {}: {e}", log.display()));
+    assert!(
+        !logged.trim().is_empty(),
+        "the -x wrapper was never run for {tag}"
+    );
     seen.insert(
         "script/wrapper-command".into(),
-        normalise_wrapper(&logged, tag),
+        normalise_wrapper(&logged, &via_script, tag).into(),
     );
-    let _ = run(&["-sname", &via_script, "-c", COOKIE, "-q"]);
+    seen.insert(
+        "script/halt".into(),
+        run(&["-sname", &via_script, "-c", COOKIE, "-q"]),
+    );
+    seen.insert(
+        "script/gone-after-halt".into(),
+        format!("registered={}", node_registered(otp_root, &via_script)).into(),
+    );
 
     // Each engine has to own the nodes it starts and halts, so the names carry
     // its tag. That is a property of the harness, not of erl_call: fold the tag
-    // out so the two engines' observations are comparable.
+    // out of those names, and only those, so the engines' observations compare.
+    let names = [&absent, &live, &started, &via_script];
     seen.into_iter()
-        .map(|(key, value)| (key, value.replace(tag, "<engine>")))
+        .map(|(key, value)| {
+            let value = match value {
+                Observed::Done(text) => Observed::Done(names.iter().fold(text, |text, name| {
+                    text.replace(name.as_str(), &name.replace(tag, "<engine>"))
+                })),
+                hung => hung,
+            };
+            (key, value)
+        })
         .collect()
 }
 
-/// Reduce a recorded `-x` command line to the parts both engines must agree on.
-fn normalise_wrapper(logged: &str, tag: &str) -> String {
-    let mut out = Vec::new();
-    for line in logged.lines() {
-        let mut fields: Vec<String> = Vec::new();
-        let mut tokens = line.split_whitespace().peekable();
-        while let Some(token) = tokens.next() {
-            match token {
-                // `-s erl_reply reply ADDR PORT NONCE`: keep the shape, drop
-                // the three values that are different on every run.
-                "reply" => {
-                    fields.push("reply".into());
-                    for _ in 0..3 {
-                        if tokens.next().is_some() {
-                            fields.push("<varies>".into());
-                        }
-                    }
-                }
-                other if other.contains(tag) => fields.push("<node>".into()),
-                other => fields.push(other.to_owned()),
-            }
+/// Single-quote a path for the generated `sh` wrapper.
+fn sh_quote(path: &Path) -> String {
+    let text = path.to_str().expect("utf-8 path");
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Quits a node by name on drop, so a node `erl_call -s` started never outlives
+/// the test whatever path left it.
+struct QuitOnDrop<'a> {
+    erl_call: &'a Path,
+    otp_root: &'a Path,
+    home: &'a Path,
+    name: &'a str,
+}
+
+impl<'a> QuitOnDrop<'a> {
+    fn new(erl_call: &'a Path, otp_root: &'a Path, home: &'a Path, name: &'a str) -> Self {
+        Self {
+            erl_call,
+            otp_root,
+            home,
+            name,
         }
-        out.push(fields.join(" "));
+    }
+}
+
+impl Drop for QuitOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = Probe::new(self.erl_call, self.otp_root, self.home)
+            .args(&["-sname", self.name, "-c", COOKIE, "-q"])
+            .run();
+        if !std::thread::panicking() {
+            assert!(
+                !node_registered(self.otp_root, self.name),
+                "node {} is still registered after -q",
+                self.name
+            );
+        }
+    }
+}
+
+/// Reduce a recorded `-x` command line (one argument per line, invocations
+/// separated by `--`) to the parts both engines must agree on.
+fn normalise_wrapper(logged: &str, node: &str, tag: &str) -> String {
+    let mut out = Vec::new();
+    let mut lines = logged.lines();
+    while let Some(line) = lines.next() {
+        if line == "reply" {
+            // `-s erl_reply reply ADDR PORT NONCE`: keep the shape, drop the
+            // three values that are different on every run.
+            out.push("reply".to_owned());
+            for _ in 0..3 {
+                let value = lines.next();
+                assert!(
+                    value.is_some_and(|v| v != "--"),
+                    "the wrapper's reply marker lacks its address, port and nonce:\n{logged}"
+                );
+                out.push("<varies>".to_owned());
+            }
+        } else {
+            out.push(line.replace(node, &node.replace(tag, "<engine>")));
+        }
     }
     out.join("\n")
 }
@@ -548,13 +644,13 @@ fn normalise_wrapper(logged: &str, tag: &str) -> String {
 
 /// Fail on any probe that had to be killed.
 ///
-/// A hang records as `TIMEOUT`, and two hangs compare equal -- so the equality
-/// assertion alone would pass while both engines were wedged. This is the check
-/// that keeps that from reading as agreement.
-fn assert_no_hangs(label: &str, observations: &BTreeMap<String, String>) {
+/// Two hangs compare equal -- so the equality assertion alone would pass while
+/// both engines were wedged. This is the check that keeps that from reading as
+/// agreement.
+fn assert_no_hangs(label: &str, observations: &BTreeMap<String, Observed>) {
     let hung: Vec<&str> = observations
         .iter()
-        .filter(|(_, value)| value.contains("TIMEOUT"))
+        .filter(|(_, value)| **value == Observed::TimedOut)
         .map(|(key, _)| key.as_str())
         .collect();
     assert!(
@@ -593,60 +689,56 @@ impl<'a> Probe<'a> {
         self
     }
 
-    /// Run it and render stdout, stderr, and the exit status as one comparable
-    /// string with the program's own path replaced by `PROG`.
-    fn run(self) -> String {
-        let mut command = Command::new(self.erl_call);
+    /// Run it under the bounded child helper and render stdout, stderr, and the
+    /// exit status as one comparable string with the program's own path replaced
+    /// by `PROG`. Stdin comes from a file, so no write can block ahead of the
+    /// deadline, and a hang kills the child's whole process group.
+    fn run(self) -> Observed {
+        // The bounded helper owns the child's stdin and sets it to null, so
+        // input reaches `erl_call` through a file the shell redirects in
+        // before `exec`, which leaves argv[0] as the program path.
+        let stdin_file = self.stdin.as_ref().map(|text| {
+            let mut file =
+                tempfile::NamedTempFile::new_in(self.home).expect("create probe stdin file");
+            file.write_all(text.as_bytes()).expect("write probe stdin");
+            file
+        });
+        let mut command = if let Some(file) = &stdin_file {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", "exec \"$0\" \"$@\" < \"$PROBE_STDIN\""])
+                .arg(self.erl_call)
+                .env("PROBE_STDIN", file.path());
+            sh
+        } else {
+            Command::new(self.erl_call)
+        };
         command
             .args(&self.args)
             .env("HOME", self.home)
             // `-s` finds `erl` through PATH, so the pinned installation leads.
-            .env("PATH", support::toolchain_path(self.otp_root))
-            .stdin(if self.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env("PATH", support::toolchain_path(self.otp_root));
 
-        let mut child = command.spawn().expect("spawn erl_call");
-        if let Some(text) = &self.stdin {
-            let mut pipe = child.stdin.take().expect("stdin was requested");
-            pipe.write_all(text.as_bytes()).expect("write probe stdin");
-            drop(pipe);
+        let run = support::run_bounded(command, probe_wall());
+        if run.timed_out {
+            return Observed::TimedOut;
         }
-
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        loop {
-            match child.try_wait().expect("poll erl_call") {
-                Some(_) => break,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return "TIMEOUT".to_owned();
-                }
-                None => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
-        let output = child.wait_with_output().expect("collect erl_call output");
 
         let program = self.erl_call.display().to_string();
-        let clean = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&program, "PROG");
-        let status = match output.status.code() {
+        let clean = |text: &str| text.replace(&program, "PROG");
+        let status = match run.status.code() {
             Some(code) => format!("exit={code}"),
             // `-timeout` kills the process with SIGALRM; the signal number is
             // the observable, and there is no exit code at all.
             None => {
                 use std::os::unix::process::ExitStatusExt;
-                format!("signal={}", output.status.signal().unwrap_or(0))
+                format!("signal={}", run.status.signal().unwrap_or(0))
             }
         };
-        format!(
+        Observed::Done(format!(
             "{status}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            clean(&output.stdout),
-            clean(&output.stderr)
-        )
+            clean(&run.stdout),
+            clean(&run.stderr)
+        ))
     }
 }
 
@@ -796,4 +888,25 @@ fn short_hostname(otp_root: &Path) -> String {
         .output()
         .expect("ask OTP for the short hostname");
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[test]
+fn wrapper_normalisation_keeps_argument_boundaries() {
+    let logged = "-sname\ndreamecxotp\n-s\nerl_reply\nreply\n127.0.0.1\n4000\nnonce\n--\n";
+    assert_eq!(
+        normalise_wrapper(logged, "dreamecxotp", "otp"),
+        "-sname\ndreamecx<engine>\n-s\nerl_reply\nreply\n<varies>\n<varies>\n<varies>\n--"
+    );
+}
+
+#[test]
+#[should_panic(expected = "lacks its address, port and nonce")]
+fn wrapper_normalisation_rejects_a_truncated_reply_marker() {
+    normalise_wrapper("reply\n127.0.0.1\n--\n", "n", "t");
+}
+
+#[test]
+fn a_hang_is_not_output_that_mentions_timeouts() {
+    let echoed = BTreeMap::from([("k".to_owned(), Observed::Done("TIMEOUT".into()))]);
+    assert_no_hangs("echo", &echoed);
 }
