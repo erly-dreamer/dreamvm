@@ -88,7 +88,8 @@ pub struct GrainProbeResp {
     pub residence: Option<ClusterGrainResidence>,
 }
 
-/// Majority-quorum lease renewal ping sent across connected voters.
+/// Majority-quorum lease renewal ping a node sends to every connected cluster member. Each
+/// receiver compares its durable stores before deciding whether, as a voter, to answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseHeartbeatReq {
     /// Requesting node name.
@@ -513,6 +514,17 @@ fn decode_stores_term(t: &Term) -> Result<Vec<(Atom, StoreId)>, GrainError> {
         .collect()
 }
 
+/// Decode a peer's pid word, refusing one that does not carry the pid tag.
+fn decode_pid_term(t: &Term, field: &str) -> Result<RawWord, GrainError> {
+    let word = RawWord(decode_u64_term(t)?);
+    if word.as_pid().is_none() {
+        return Err(GrainError::HandoffFailed(format!(
+            "grain wire field {field} is not a pid"
+        )));
+    }
+    Ok(word)
+}
+
 /// Decode a wire integer that must fit `T`: a peer's out-of-range value is refused, never
 /// truncated.
 fn decode_narrow_term<T: TryFrom<u64>>(t: &Term, field: &str) -> Result<T, GrainError> {
@@ -748,7 +760,7 @@ impl GrainWireMessage {
                         node: decode_node_term(&r_elems[0])?,
                         node_slot: decode_narrow_term::<u32>(&r_elems[1], "node_slot")?,
                         creation: decode_narrow_term::<u32>(&r_elems[2], "creation")?,
-                        pid: RawWord(decode_u64_term(&r_elems[3])?),
+                        pid: decode_pid_term(&r_elems[3], "pid")?,
                         epoch: GrainEpoch(decode_u64_term(&r_elems[4])?),
                         schema: decode_narrow_term::<u32>(&r_elems[5], "schema")?,
                     })
@@ -786,7 +798,7 @@ impl GrainWireMessage {
             "grain_moved" if elems.len() == 8 => {
                 let schema = decode_narrow_term::<u32>(&elems[7], "schema")?;
                 let new_epoch = GrainEpoch(decode_u64_term(&elems[6])?);
-                let new_pid = RawWord(decode_u64_term(&elems[5])?);
+                let new_pid = decode_pid_term(&elems[5], "new_pid")?;
                 let new_creation = decode_narrow_term::<u32>(&elems[4], "new_creation")?;
                 let new_node_slot = decode_narrow_term::<u32>(&elems[3], "new_node_slot")?;
                 let new_node = decode_node_term(&elems[2])?;
@@ -910,15 +922,45 @@ mod tests {
     }
 
     /// A stream shorter than its declared size is refused before anything is reserved for
-    /// the declared size.
+    /// the declared size. The check runs again in a child whose address space is capped
+    /// below that size, where reserving it would abort instead of being granted lazily.
+    #[cfg(unix)]
     #[test]
     fn a_short_stream_is_refused_before_reserving_its_declared_size() {
+        const CAPPED: &str = "DREAMVM_CAPPED_RESERVATION_PROBE";
         let mut reasm = TeleportReassembler::begin(&begin(u32::MAX, 1)).unwrap();
         assert_eq!(reasm.push_chunk(1, 0, vec![7]), Ok(true));
         assert!(matches!(
             reasm.finish_state(),
             Err(GrainError::CorruptSnapshot(_))
         ));
+        if std::env::var_os(CAPPED).is_some() {
+            return;
+        }
+
+        let out = dreamvm_test::toolchain::output_bounded(
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg("ulimit -v 3145728 && exec \"$0\" \"$@\"")
+                .arg(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "grain_dist::protocol::tests::a_short_stream_is_refused_before_reserving_its_declared_size",
+                    "--test-threads=1",
+                ])
+                .env(CAPPED, "1"),
+            std::time::Duration::from_secs(30),
+        );
+        assert!(
+            out.status.success(),
+            "the capped run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "the capped run did not run the check: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 
     /// A heartbeat carries the sender's durable stores across the wire unchanged.
@@ -956,6 +998,26 @@ mod tests {
             GrainWireMessage::decode_etf(&wire).unwrap(),
             GrainWireMessage::LeaseAck(ack)
         );
+    }
+
+    /// A peer's pid word must carry the pid tag.
+    #[test]
+    fn a_moved_hint_without_a_pid_is_refused() {
+        let hint = |new_pid: RawWord| {
+            GrainWireMessage::CacheHint(GrainCacheHint::GrainMoved {
+                key: GrainKey::from_static("room", "r"),
+                new_node: NodeName::parse("b@host").unwrap(),
+                new_node_slot: 1,
+                new_creation: 1,
+                new_pid,
+                new_epoch: GrainEpoch(2),
+                schema: 1,
+            })
+            .encode_etf()
+            .unwrap()
+        };
+        assert!(GrainWireMessage::decode_etf(&hint(RawWord::pid(9, 0))).is_ok());
+        assert!(GrainWireMessage::decode_etf(&hint(RawWord::small(9))).is_err());
     }
 
     /// A wire integer too wide for its field is refused instead of truncated.
