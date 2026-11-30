@@ -42,8 +42,7 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_FLOAT, HDR_SUBTAG_MASK, HDR_TUPLE,
-    NIL_RAW, RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_MASK, TAG_OVERFLOW, TAG_SMALL,
-    TAG_TUPLE,
+    NIL_RAW, RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 use dreamvm_nif::typed_bif::{TypedDirtySchedule, run_dirty_job};
 use erly_inspect::file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
@@ -1256,20 +1255,6 @@ fn is_immediate_word(w: RawWord) -> bool {
     (w.0 & TAG_MASK) == TAG_SMALL || (w.0 & 0b110) == 0
 }
 
-#[inline(always)]
-fn unwrap_object_word(heap: &HeapMut<'_>, w: RawWord) -> RawWord {
-    if (w.0 & TAG_MASK) == TAG_OVERFLOW
-        && let Some(actual) = heap
-            .overflow
-            .as_ref()
-            .and_then(|o| o.words.get(w.ptr_index()))
-            .copied()
-    {
-        return actual;
-    }
-    w
-}
-
 fn atom_eq(atoms: &AtomTable, w: RawWord, expected: &str) -> bool {
     let Some(idx) = (if is_immediate_word(w) {
         w.as_atom()
@@ -1418,16 +1403,50 @@ fn alloc_charlist(ctx: &mut BifCtx<'_>, bytes: &[u8]) -> Result<RawWord, BifErr>
 
 fn alloc_utf8_charlist(ctx: &mut BifCtx<'_>, s: &str) -> Result<RawWord, BifErr> {
     let chars: Vec<u32> = s.chars().map(u32::from).collect();
+    alloc_codepoint_list(ctx, &chars)
+}
+
+fn alloc_codepoint_list(ctx: &mut BifCtx<'_>, chars: &[u32]) -> Result<RawWord, BifErr> {
     if chars.len() > MAX_FILE_LIST_ELEMS {
         return Err(BifErr::SystemLimit);
     }
     let mut list = RawWord::NIL;
-    for ch in chars.into_iter().rev() {
+    for &ch in chars.iter().rev() {
         let cw = ctx.brand_raw(RawWord::small(i64::from(ch)));
         let tail = ctx.brand_raw(list);
         list = ctx.cons(cw, tail).raw();
     }
     Ok(list)
+}
+
+/// Decodes native filename bytes as `prim_file:internal_native2name/1` does:
+/// a charlist, or, when names are UTF-8 and `bytes` is not, the tuple
+/// `{error, warning | ignore | error}` naming the configured `+fnu` warning
+/// mode. OTP's `prim_file` wrappers pass that tuple through unchanged.
+fn native_name_term(
+    ctx: &mut BifCtx<'_>,
+    atoms: &AtomTable,
+    bytes: &[u8],
+) -> Result<RawWord, BifErr> {
+    match crate::fs::encoding::resolve_native_name_encoding() {
+        crate::fs::NativeNameEncoding::Latin1 => alloc_charlist(ctx, bytes),
+        crate::fs::NativeNameEncoding::Utf8 => match core::str::from_utf8(bytes) {
+            Ok(s) => alloc_utf8_charlist(ctx, s),
+            Err(_) => {
+                let mode = match crate::fs::encoding::resolve_filename_warning_mode() {
+                    FilenameWarningMode::Warning => "warning",
+                    FilenameWarningMode::Ignore => "ignore",
+                    FilenameWarningMode::Error => "error",
+                };
+                let err = RawWord::atom(atoms.intern("error"));
+                Ok(alloc_tuple2_raw(
+                    ctx,
+                    err,
+                    RawWord::atom(atoms.intern(mode)),
+                ))
+            }
+        },
+    }
 }
 
 fn alloc_i64_word(heap: &mut HeapMut<'_>, v: i64) -> RawWord {
@@ -1499,9 +1518,6 @@ fn bin_view_slice<'a>(view: &'a dreamvm_core_heap::binary::BinView<'a>) -> &'a [
 }
 
 fn read_bin_bytes(heap: &HeapMut<'_>, w: RawWord) -> Option<Vec<u8>> {
-    // Check via binary headers or read_binary
-    let w_unwrapped = unwrap_object_word(heap, w);
-    let _ = w_unwrapped;
     let owner_read = heap.as_turn_read();
     let view = read_binary(&owner_read, owner_read.brand(w))?;
     let bytes = bin_view_slice(&view);
@@ -5281,12 +5297,17 @@ pub fn cbif_prim_file_get_cwd_0<'ctx, 'call, 'vm>(
     };
     match dir_res {
         Ok(dir) => {
-            let s = dir.to_string_lossy();
-            let cl = match alloc_utf8_charlist(env.ctx, &s) {
-                Ok(w) => w,
-                Err(e) => return BifRet::err(e),
-            };
-            alloc_ok_tuple(env.ctx, cl)
+            // `prim_file:get_cwd/0` decodes `get_cwd_nif/0`'s bytes with
+            // `internal_native2name/1`, so an undecodable directory yields
+            // `{ok, {error, Mode}}` just as it does on OTP.
+            #[cfg(unix)]
+            let bytes = dir.into_os_string().into_vec();
+            #[cfg(not(unix))]
+            let bytes = dir.to_string_lossy().into_owned().into_bytes();
+            match native_name_term(env.ctx, env.atoms, &bytes) {
+                Ok(name) => alloc_ok_tuple(env.ctx, name),
+                Err(e) => BifRet::err(e),
+            }
         }
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
@@ -5482,28 +5503,15 @@ pub fn cbif_prim_file_internal_native2name_1<'ctx, 'call, 'vm>(
     let Some(bytes) = read_bin_bytes(&env.ctx.heap, bin_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let enc = crate::fs::encoding::resolve_native_name_encoding();
-    let res = match enc {
-        crate::fs::NativeNameEncoding::Utf8 => match core::str::from_utf8(&bytes) {
-            Ok(s) => alloc_utf8_charlist(env.ctx, s),
-            Err(_) => {
-                if crate::fs::encoding::resolve_filename_warning_mode()
-                    == FilenameWarningMode::Error
-                {
-                    return alloc_error_atom(env.ctx, env.atoms, "einval");
-                }
-                alloc_charlist(env.ctx, &bytes)
-            }
-        },
-        crate::fs::NativeNameEncoding::Latin1 => alloc_charlist(env.ctx, &bytes),
-    };
-    match res {
+    match native_name_term(env.ctx, env.atoms, &bytes) {
         Ok(w) => BifRet::ok(env.ctx.brand_raw(w)),
         Err(e) => BifRet::err(e),
     }
 }
 
-/// `prim_file:internal_normalize_utf8/1`
+/// `prim_file:internal_normalize_utf8/1`: composes a decomposed UTF-8 name
+/// with OTP's filename composition table, raising `badarg` for anything but a
+/// UTF-8 binary.
 pub fn cbif_prim_file_internal_normalize_utf8_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -5514,12 +5522,13 @@ pub fn cbif_prim_file_internal_normalize_utf8_1<'ctx, 'call, 'vm>(
     let Some(bytes) = read_bin_bytes(&env.ctx.heap, arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match core::str::from_utf8(&bytes) {
-        Ok(s) => match alloc_utf8_charlist(env.ctx, s) {
-            Ok(w) => BifRet::ok(env.ctx.brand_raw(w)),
-            Err(e) => BifRet::err(e),
-        },
-        Err(_) => alloc_error_atom(env.ctx, env.atoms, "einval"),
+    let Ok(s) = core::str::from_utf8(&bytes) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let chars: Vec<u32> = s.chars().map(u32::from).collect();
+    match alloc_codepoint_list(env.ctx, &crate::fs::utf8_compose::compose(&chars)) {
+        Ok(w) => BifRet::ok(env.ctx.brand_raw(w)),
+        Err(e) => BifRet::err(e),
     }
 }
 
@@ -5532,11 +5541,12 @@ pub fn cbif_prim_file_is_translatable_1<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     // `prim_file_is_translatable_1`: a binary only, valid UTF-8 unless names are latin1.
-    let Some(bytes) = read_bin_bytes(&env.ctx.heap, arg.raw()) else {
+    let read = env.ctx.heap.as_turn_read();
+    let Some(view) = read_binary(&read, read.brand(arg.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
     let ok = match crate::fs::encoding::resolve_native_name_encoding() {
-        crate::fs::NativeNameEncoding::Utf8 => core::str::from_utf8(&bytes).is_ok(),
+        crate::fs::NativeNameEncoding::Utf8 => core::str::from_utf8(bin_view_slice(&view)).is_ok(),
         crate::fs::NativeNameEncoding::Latin1 => true,
     };
     let atom = if ok { ATOM_TRUE } else { ATOM_FALSE };

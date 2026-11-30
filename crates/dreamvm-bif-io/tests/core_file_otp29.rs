@@ -13,7 +13,7 @@ use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::region::{RegionOwner, TurnRead};
-use dreamvm_core_word::{ATOM_OK, ATOM_TRUE, AtomTable, RawWord, TAG_CONS};
+use dreamvm_core_word::{ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, RawWord, TAG_CONS};
 use dreamvm_test::toolchain::OtpInstallation;
 
 fn run_erl_eval(otp: &OtpInstallation, expr: &str) -> String {
@@ -804,4 +804,262 @@ fn core_file_otp29_file_desc_to_ref_and_handle_access_parity() {
             assert_eq!(close_res, RawWord::atom(ATOM_OK));
         }
     });
+}
+
+/// Runs `expr` on the pinned OTP with extra emulator flags and returns stdout.
+fn run_erl_flags(otp: &OtpInstallation, flags: &[&str], expr: &str) -> String {
+    let erl = otp.executable("erl").expect("erl executable");
+    let out = Command::new(erl)
+        .stdin(Stdio::null())
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .args(flags)
+        .args(["-noshell", "-eval", expr])
+        .output()
+        .expect("run erl");
+    assert!(
+        out.status.success(),
+        "erl failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf8 stdout")
+}
+
+/// Renders a filename-decoding result the way `io:format("~w", [R])` does:
+/// a code-point list or `{error, Atom}`.
+fn render_name_result(owner: &RegionOwner, atoms: &AtomTable, w: RawWord) -> String {
+    if w.tag() == TAG_CONS || w == RawWord::NIL {
+        let mut cps = Vec::new();
+        let mut cur = w;
+        while cur.tag() == TAG_CONS {
+            cps.push(owner.young[cur.ptr_index()].as_small().unwrap().to_string());
+            cur = owner.young[cur.ptr_index() + 1];
+        }
+        return format!("[{}]", cps.join(","));
+    }
+    assert_eq!(
+        owner.young[w.ptr_index() + 1],
+        RawWord::atom(atoms.intern("error"))
+    );
+    let reason = owner.young[w.ptr_index() + 2];
+    let name = ["warning", "ignore", "error"]
+        .into_iter()
+        .find(|n| reason == RawWord::atom(atoms.intern(n)))
+        .expect("warning-mode atom");
+    format!("{{error,{name}}}")
+}
+
+/// Decomposed names covering every shape OTP's filename composition handles:
+/// base plus one, two, or three marks, Hangul jamo and singleton
+/// decompositions it leaves alone, and code points beyond the BMP.
+fn decomposed_names() -> Vec<Vec<u32>> {
+    let mut bases: Vec<u32> = "aeiouyAEIOUYcnszCNSZ".chars().map(u32::from).collect();
+    bases.extend([
+        0x3B1, 0x3B5, 0x3B7, 0x3B9, 0x3BF, 0x3C5, 0x3C9, 0x391, 0x397, 0x3A9, 0x418, 0x438, 0x415,
+        0x435, 0x304B, 0x30CF, 0x3046, 0x1100, 0x0F40, 0x0B47, 0x0DD9, 0x1025, 0xE9, 0xC5, 0x1F00,
+    ]);
+    let mut marks: Vec<u32> = (0x300..=0x36F).collect();
+    marks.extend([
+        0x3099, 0x309A, 0x0F71, 0x0F72, 0x0F74, 0x0F80, 0x0FB5, 0x0FB7, 0x0B3E, 0x0B56, 0x0DCA,
+        0x0DCF, 0x102E, 0x1161,
+    ]);
+    let common = [
+        0x300, 0x301, 0x302, 0x303, 0x304, 0x306, 0x307, 0x308, 0x30A, 0x313, 0x314, 0x323, 0x327,
+        0x328, 0x342, 0x345, 0x3099,
+    ];
+    let greek = [0x3B1, 0x3B7, 0x3C9, 0x391, 0x397, 0x3A9];
+    let greek_marks = [0x313, 0x314, 0x300, 0x301, 0x342, 0x345];
+    let mut names = Vec::new();
+    for &b in &bases {
+        names.extend(marks.iter().map(|&m| vec![b, m]));
+        for &m1 in &common {
+            names.extend(common.iter().map(|&m2| vec![b, m1, m2]));
+        }
+    }
+    for &b in &greek {
+        for &m1 in &greek_marks {
+            for &m2 in &greek_marks {
+                names.extend(greek_marks.iter().map(|&m3| vec![b, m1, m2, m3]));
+            }
+        }
+    }
+    names.extend([
+        vec![0x212B],
+        vec![0x1100, 0x1161],
+        vec![0x1D15E],
+        vec![0x61, 0x1F600, 0x301],
+        vec![0x65, 0x301, 0x10000, 0x301],
+        vec![0x3B1, 0x313, 0x1F600],
+        vec![0x2F, 0x61, 0x301, 0x2F, 0x6F, 0x308],
+    ]);
+    names
+}
+
+#[cfg(unix)]
+#[test]
+fn core_file_otp29_native_name_decoding_and_normalization_match_otp() {
+    use dreamvm_bif_io::{
+        FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode,
+        set_native_name_encoding,
+    };
+
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP");
+    let dir = tempfile::tempdir().unwrap();
+    let names = decomposed_names();
+    let input = dir.path().join("names.txt");
+    let output = dir.path().join("normalized.txt");
+    let lines: Vec<String> = names
+        .iter()
+        .map(|n| n.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
+        .collect();
+    std::fs::write(&input, lines.join("\n")).unwrap();
+
+    // OTP: composition of every name, `badarg` on invalid UTF-8, the
+    // translatability predicate, and the decoding `get_cwd/0` applies to its
+    // native bytes (`prim_file:get_cwd/0` is `get_cwd_nif/0` followed by
+    // `internal_native2name/1`; OTP itself cannot boot inside such a
+    // directory, so the oracle decodes the directory's bytes directly).
+    let bad_dir = dir.path().join(std::ffi::OsStr::from_bytes(b"bad\xffdir"));
+    std::fs::create_dir(&bad_dir).unwrap();
+    let bad_dir_bytes: Vec<String> = bad_dir
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(u8::to_string)
+        .collect();
+    let otp_out = run_erl_flags(
+        &otp,
+        &["+fnu"],
+        &format!(
+            concat!(
+                "{{ok, B}} = file:read_file(\"{input}\"), ",
+                "Ls = binary:split(B, <<\"\\n\">>, [global, trim_all]), ",
+                "Norm = [io_lib:format(\"~w~n\", [prim_file:internal_normalize_utf8(",
+                "unicode:characters_to_binary([binary_to_integer(X) ",
+                "|| X <- binary:split(L, <<\",\">>, [global])]))]) || L <- Ls], ",
+                "ok = file:write_file(\"{output}\", Norm), ",
+                "Bad = try prim_file:internal_normalize_utf8(<<97,255>>) ",
+                "catch error:badarg -> badarg end, ",
+                "Cwd = prim_file:internal_native2name(<<{bad_dir}>>), ",
+                "io:format(\"~w ~w ~w ~w~n\", [Bad, prim_file:is_translatable(<<97,255>>), ",
+                "prim_file:is_translatable(<<\"ok\">>), Cwd]), ",
+                "halt()."
+            ),
+            input = input.display(),
+            output = output.display(),
+            bad_dir = bad_dir_bytes.join(","),
+        ),
+    );
+    assert_eq!(otp_out.trim(), "badarg false true {error,warning}");
+    let otp_norm = std::fs::read_to_string(&output).unwrap();
+    let otp_norm: Vec<&str> = otp_norm.lines().collect();
+    assert_eq!(otp_norm.len(), names.len());
+
+    // OTP: `internal_native2name/1` names the configured warning mode.
+    let modes = [
+        ("+fnu", FilenameWarningMode::Warning),
+        ("+fnui", FilenameWarningMode::Ignore),
+        ("+fnue", FilenameWarningMode::Error),
+    ];
+    let otp_native: Vec<String> = modes
+        .iter()
+        .map(|(flag, _)| {
+            run_erl_flags(
+                &otp,
+                &[flag],
+                "io:format(\"~w~n\", [prim_file:internal_native2name(<<97,255>>)]), halt().",
+            )
+            .trim()
+            .to_owned()
+        })
+        .collect();
+
+    let reg = Arc::new(CoreFileRegistry::new());
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    set_native_name_encoding(Some(NativeNameEncoding::Utf8));
+    with_core_file_registry(Arc::clone(&reg), || {
+        let mut mismatches = Vec::new();
+        for (name, want) in names.iter().zip(&otp_norm) {
+            let utf8: String = name.iter().map(|&c| char::from_u32(c).unwrap()).collect();
+            let mut owner = RegionOwner::with_capacity(256, 16);
+            let got = call_file(
+                &mut owner,
+                &atoms,
+                &ets,
+                "prim_file",
+                "internal_normalize_utf8",
+                1,
+                |ctx| vec![alloc_binary_raw(&mut ctx.heap, utf8.as_bytes())],
+            );
+            let got = render_name_result(&owner, &atoms, got);
+            if got != *want {
+                mismatches.push(format!("{name:?}: dream {got}, otp {want}"));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} of {} names differ, first: {:?}",
+            mismatches.len(),
+            names.len(),
+            mismatches.iter().take(5).collect::<Vec<_>>()
+        );
+
+        let mut owner = RegionOwner::with_capacity(256, 16);
+        let pid = RawWord::local_pid(0, 1, 7);
+        assert_eq!(
+            call_file_ret(
+                &mut owner,
+                &atoms,
+                &ets,
+                pid,
+                ("prim_file", "internal_normalize_utf8", 1),
+                |ctx| vec![alloc_binary_raw(&mut ctx.heap, &[97, 255])],
+            )
+            .into_result()
+            .unwrap_err(),
+            BifErr::BadArg
+        );
+        for (word, want) in [(&b"a\xff"[..], ATOM_FALSE), (&b"ok"[..], ATOM_TRUE)] {
+            let got = call_file(
+                &mut owner,
+                &atoms,
+                &ets,
+                "prim_file",
+                "is_translatable",
+                1,
+                |ctx| vec![alloc_binary_raw(&mut ctx.heap, word)],
+            );
+            assert_eq!(got, RawWord::atom(want));
+        }
+
+        for ((_, mode), want) in modes.iter().zip(&otp_native) {
+            set_filename_warning_mode(Some(*mode));
+            let mut owner = RegionOwner::with_capacity(256, 16);
+            let got = call_file(
+                &mut owner,
+                &atoms,
+                &ets,
+                "prim_file",
+                "internal_native2name",
+                1,
+                |ctx| vec![alloc_binary_raw(&mut ctx.heap, b"a\xff")],
+            );
+            assert_eq!(render_name_result(&owner, &atoms, got), *want);
+        }
+        set_filename_warning_mode(None);
+
+        // `get_cwd/0` passes the undecodable directory through the same decoder.
+        let original = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&bad_dir).unwrap();
+        let mut owner = RegionOwner::with_capacity(256, 16);
+        let cwd = call_file(&mut owner, &atoms, &ets, "prim_file", "get_cwd", 0, |_| {
+            Vec::new()
+        });
+        std::env::set_current_dir(original).unwrap();
+        assert_eq!(owner.young[cwd.ptr_index() + 1], RawWord::atom(ATOM_OK));
+        let inner = owner.young[cwd.ptr_index() + 2];
+        assert_eq!(render_name_result(&owner, &atoms, inner), "{error,warning}");
+    });
+    set_native_name_encoding(None);
 }

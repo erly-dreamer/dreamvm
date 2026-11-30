@@ -8,6 +8,7 @@ mod encoding;
 mod errno;
 pub(crate) mod fs_ops;
 pub(crate) mod posix;
+mod utf8_compose;
 
 pub use core_file::*;
 pub use encoding::{

@@ -222,6 +222,7 @@ mod companion_beams;
 mod corpus;
 mod ecosystem;
 mod fixtures;
+mod gen_utf8_compose;
 mod install;
 mod mfa_set;
 mod normalize_fixture_paths;
@@ -310,6 +311,10 @@ pub(crate) fn main() {
         Some("check-types-stdlib") => exit_on_err(types_stdlib::check_types_stdlib()),
         Some("check-types-stdlib-coverage") => {
             exit_on_err(types_stdlib::check_types_stdlib_coverage())
+        }
+        Some("gen-utf8-compose") => {
+            let remaining: Vec<String> = args.collect();
+            exit_on_err(gen_utf8_compose::gen_utf8_compose(&remaining))
         }
         Some("gen-companion-beams") => exit_on_err(companion_beams::gen_companion_beams()),
         Some("check-companion-beams") => exit_on_err(companion_beams::check_companion_beams()),
@@ -475,6 +480,9 @@ pub(crate) fn usage() {
     eprintln!("  gen-types-stdlib   regenerate erly-types-stdlib from pinned OTP Dbgi specs");
     eprintln!("  check-types-stdlib verify erly-types-stdlib matches pinned OTP Dbgi specs");
     eprintln!("  check-types-stdlib-coverage verify erly-types-stdlib module coverage");
+    eprintln!(
+        "  gen-utf8-compose <otp-src> regenerate the filename composition table from OTP source"
+    );
     eprintln!("  gen-companion-beams compile erly_companion.erl across supported OTP majors");
     eprintln!("  check-companion-beams verify committed erly_companion .beam matrix");
     eprintln!("  test-companion-beams run EUnit tests on erly_companion.erl");
