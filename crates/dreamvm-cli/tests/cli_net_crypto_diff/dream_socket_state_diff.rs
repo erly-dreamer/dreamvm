@@ -63,6 +63,7 @@ main(_) ->
         R
       end),
     p("traffic_counters", fun traffic/0),
+    p("split_read", fun split_read/0),
     p("native_sizes", fun() ->
         {ok, T} = socket:open(inet, stream, tcp),
         R = [size_of(socket:getopt_native(T, {socket, 7}, N)) || N <- [0, 2, 8]],
@@ -99,6 +100,22 @@ main(_) ->
         close([S]),
         R
       end),
+    %% A receive's handle cancelled as a send leaves the receive armed.
+    p("wrong_class_cancel", fun() ->
+        {ok, S} = socket:open(local, dgram, default),
+        {select, {select_info, recv, Handle}} = socket:recv(S, 0, nowait),
+        R = {socket:cancel(S, {select_info, send, Handle}),
+             socket:cancel(S, {select_info, recv, Handle})},
+        close([S]),
+        R
+      end),
+    %% Finalizing a connect that was never started is a bad call sequence.
+    p("connect_without_pending", fun() ->
+        {ok, T} = socket:open(inet, stream, tcp),
+        R = catch_all(fun() -> socket:connect(T) end),
+        close([T]),
+        R
+      end),
     p("cancel", fun() ->
         {ok, T} = socket:open(inet, stream, tcp),
         R = [catch_all(fun() -> socket:cancel(T, {select_info, Op, make_ref()}) end)
@@ -108,7 +125,7 @@ main(_) ->
       end),
     halt(0).
 
-traffic() ->
+tcp_pair() ->
     {ok, LS} = socket:open(inet, stream, tcp),
     ok = socket:bind(LS, loopback(0)),
     ok = socket:listen(LS),
@@ -116,6 +133,41 @@ traffic() ->
     {ok, C} = socket:open(inet, stream, tcp),
     ok = socket:connect(C, loopback(Port)),
     {ok, A} = socket:accept(LS),
+    {LS, C, A}.
+
+%% Three bytes, a five-byte receive that waits for the rest, then two more.
+%% Another process samples the counters while the receive waits.
+split_read() ->
+    {LS, C, A} = tcp_pair(),
+    ok = socket:send(C, <<"abc">>),
+    {ok, <<"abc">>} = socket:recv(A, 3, [peek], 5000),
+    Me = self(),
+    spawn(fun() ->
+        Me ! {pending, await_reader(A, 500)},
+        ok = socket:send(C, <<"de">>)
+    end),
+    {ok, <<"abcde">>} = socket:recv(A, 5, 5000),
+    Pending = receive {pending, P} -> P after 5000 -> no_sample end,
+    Keys = [read_byte, read_pkg, read_pkg_max, read_waits],
+    R = {Pending, maps:with(Keys, maps:get(counters, socket:info(A)))},
+    close([A, C, LS]),
+    R.
+
+await_reader(_A, 0) ->
+    no_waiting_reader;
+await_reader(A, Tries) ->
+    Info = socket:info(A),
+    case maps:get(num_readers, Info) of
+        1 ->
+            Keys = [read_pkg, read_pkg_max, read_waits],
+            {waiting, maps:with(Keys, maps:get(counters, Info))};
+        _ ->
+            timer:sleep(10),
+            await_reader(A, Tries - 1)
+    end.
+
+traffic() ->
+    {LS, C, A} = tcp_pair(),
     [ok = socket:send(C, binary:copy(<<7>>, N)) || N <- [3, 10, 1]],
     {ok, <<_:3/binary>>} = socket:recv(A, 3),
     {ok, <<_:11/binary>>} = socket:recv(A, 11),
@@ -194,7 +246,7 @@ fn dream_socket_state_matches_otp() {
     };
     let script = support::executable_tempfile("socket-state", ".escript", DRIVER);
     let stock = run(false, &script, &otp);
-    assert_eq!(stock.len(), 13, "OTP driver output:\n{}", stock.join("\n"));
+    assert_eq!(stock.len(), 16, "OTP driver output:\n{}", stock.join("\n"));
     assert!(
         !stock.iter().any(|l| l.contains("|setup_failed|")),
         "a probe could not set up its sockets on OTP:\n{}",
