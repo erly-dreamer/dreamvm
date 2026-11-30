@@ -258,8 +258,9 @@ fn effect_outcome(record: Vec<u8>) -> Result<Vec<u8>, GrainError> {
     }
 }
 
-/// The byte form of a recorded effect's [`GrainError`]: a variant tag followed by its
-/// fields, integers little-endian and text length-prefixed.
+/// The byte form of a [`GrainError`], for a recorded effect's error and an error a cluster
+/// peer relays: a variant tag followed by its fields, integers little-endian and text
+/// length-prefixed.
 mod effect_error {
     use dreamvm_core_actor::grain::{
         GrainError, ReconcileRefusal, ReminderId, StaleEpoch, StorageError,
@@ -5864,7 +5865,7 @@ enum ClusterGrainRpcResp {
     },
     Hint(Bytes),
     CastOk,
-    Err(u8, u64, u64, String),
+    Err(GrainError),
 }
 
 #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -5913,7 +5914,11 @@ impl ClusterGrainRpcResp {
             ),
             Self::Hint(b) => (4, 0, 0, 0, 0, 0, String::new(), Some(b.clone())),
             Self::CastOk => (5, 0, 0, 0, 0, 0, String::new(), None),
-            Self::Err(code, a, b, msg) => (6, u32::from(*code), 0, 0, *a, *b, msg.clone(), None),
+            Self::Err(err) => {
+                let mut bytes = Vec::new();
+                effect_error::encode(err, &mut bytes);
+                (6, 0, 0, 0, 0, 0, String::new(), Some(Bytes::from(bytes)))
+            }
         };
         encode_grain_bytes(&tup)
     }
@@ -5921,6 +5926,8 @@ impl ClusterGrainRpcResp {
     fn decode_bytes(raw: &[u8]) -> Result<Self, GrainError> {
         let (tag, u_a, u_b, u_c, w_a, w_b, text, opt_bytes): RpcRespWireTuple =
             decode_grain_bytes(raw)?;
+        let malformed =
+            |what: &str| GrainError::HandoffFailed(format!("cluster grain reply {tag} {what}"));
         match tag {
             0 => Ok(Self::Hello {
                 creation: u_a,
@@ -5936,7 +5943,7 @@ impl ClusterGrainRpcResp {
                 schema: u_c,
             }),
             3 => Ok(Self::CallOk {
-                reply: opt_bytes.unwrap_or_default(),
+                reply: opt_bytes.ok_or_else(|| malformed("has no reply"))?,
                 node: text,
                 node_slot: u_a,
                 creation: u_b,
@@ -5944,9 +5951,16 @@ impl ClusterGrainRpcResp {
                 epoch: w_b,
                 schema: u_c,
             }),
-            4 => Ok(Self::Hint(opt_bytes.unwrap_or_default())),
+            4 => Ok(Self::Hint(
+                opt_bytes.ok_or_else(|| malformed("has no hint"))?,
+            )),
             5 => Ok(Self::CastOk),
-            6 => Ok(Self::Err(u_a as u8, w_a, w_b, text)),
+            6 => Ok(Self::Err(
+                opt_bytes
+                    .as_ref()
+                    .and_then(|bytes| effect_error::decode(bytes.as_slice()))
+                    .ok_or_else(|| malformed("has no readable error"))?,
+            )),
             other => Err(GrainError::HandoffFailed(format!(
                 "unknown ClusterGrainRpcResp tag {other}"
             ))),
@@ -6015,93 +6029,6 @@ fn dedup_from_teleport(raw: TeleportDedup) -> Result<Vec<DedupEntry>, GrainError
             })
         })
         .collect()
-}
-
-#[cfg(all(feature = "cluster", feature = "tokio"))]
-fn encode_rpc_err(err: &GrainError) -> ClusterGrainRpcResp {
-    match err {
-        GrainError::StaleEpoch(s) => {
-            ClusterGrainRpcResp::Err(1, s.attempted_epoch, s.current_epoch, String::new())
-        }
-        GrainError::MinorityPartition => ClusterGrainRpcResp::Err(2, 0, 0, String::new()),
-        GrainError::LeaseExpired => ClusterGrainRpcResp::Err(3, 0, 0, String::new()),
-        GrainError::GrainNotFound => ClusterGrainRpcResp::Err(4, 0, 0, String::new()),
-        GrainError::MissingMergeHandler => ClusterGrainRpcResp::Err(5, 0, 0, String::new()),
-        GrainError::ActivationQueueFull => ClusterGrainRpcResp::Err(6, 0, 0, String::new()),
-        GrainError::ReentrantStateConflict {
-            start_rev,
-            current_rev,
-        } => ClusterGrainRpcResp::Err(7, *start_rev, *current_rev, String::new()),
-        GrainError::NewerSchema { stored, code } => {
-            ClusterGrainRpcResp::Err(8, u64::from(*stored), u64::from(*code), String::new())
-        }
-        GrainError::MissingUpcast {
-            from_schema,
-            target_schema,
-        } => ClusterGrainRpcResp::Err(
-            9,
-            u64::from(*from_schema),
-            u64::from(*target_schema),
-            String::new(),
-        ),
-        GrainError::MissingJournalUpcast {
-            from_schema,
-            target_schema,
-        } => ClusterGrainRpcResp::Err(
-            10,
-            u64::from(*from_schema),
-            u64::from(*target_schema),
-            String::new(),
-        ),
-        GrainError::CorruptSnapshot(detail) => ClusterGrainRpcResp::Err(11, 0, 0, detail.clone()),
-        GrainError::ReminderNotFound(id) => ClusterGrainRpcResp::Err(
-            12,
-            (id.as_u128() >> 64) as u64,
-            id.as_u128() as u64,
-            String::new(),
-        ),
-        GrainError::InvalidKey(detail) => ClusterGrainRpcResp::Err(13, 0, 0, detail.clone()),
-        GrainError::ReplayDiverged { turn_seq } => {
-            ClusterGrainRpcResp::Err(14, *turn_seq, 0, String::new())
-        }
-        other => ClusterGrainRpcResp::Err(99, 0, 0, other.to_string()),
-    }
-}
-
-#[cfg(all(feature = "cluster", feature = "tokio"))]
-fn decode_rpc_err(code: u8, a: u64, b: u64, msg: String) -> GrainError {
-    match code {
-        1 => GrainError::StaleEpoch(StaleEpoch {
-            attempted_epoch: a,
-            current_epoch: b,
-        }),
-        2 => GrainError::MinorityPartition,
-        3 => GrainError::LeaseExpired,
-        4 => GrainError::GrainNotFound,
-        5 => GrainError::MissingMergeHandler,
-        6 => GrainError::ActivationQueueFull,
-        7 => GrainError::ReentrantStateConflict {
-            start_rev: a,
-            current_rev: b,
-        },
-        8 => GrainError::NewerSchema {
-            stored: a as u32,
-            code: b as u32,
-        },
-        9 => GrainError::MissingUpcast {
-            from_schema: a as u32,
-            target_schema: b as u32,
-        },
-        10 => GrainError::MissingJournalUpcast {
-            from_schema: a as u32,
-            target_schema: b as u32,
-        },
-        11 => GrainError::CorruptSnapshot(msg),
-        12 => GrainError::ReminderNotFound(ReminderId((u128::from(a) << 64) | u128::from(b))),
-        13 => GrainError::InvalidKey(msg),
-        14 => GrainError::ReplayDiverged { turn_seq: a },
-        _ => GrainError::HandoffFailed(msg),
-    }
 }
 
 #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -9098,9 +9025,7 @@ impl GrainHost {
                                     Ok(ClusterGrainRpcResp::CallOk { reply, .. }) => {
                                         Ok(reply.into_vec())
                                     }
-                                    Ok(ClusterGrainRpcResp::Err(c, a, b, m)) => {
-                                        Err(decode_rpc_err(c, a, b, m))
-                                    }
+                                    Ok(ClusterGrainRpcResp::Err(e)) => Err(e),
                                     Ok(other) => Err(GrainError::HandoffFailed(format!(
                                         "unexpected forwarded call reply {other:?}"
                                     ))),
@@ -9147,7 +9072,7 @@ impl GrainHost {
                                     }
                                 }
                                 Ok(_) => None,
-                                Err(e) => Some(encode_rpc_err(&e)),
+                                Err(e) => Some(ClusterGrainRpcResp::Err(e)),
                             };
                             if let Some(resp) = inline_resp {
                                 cs_for_proc.reply_rpc(&from_node_str, rpc_id, &resp).await;
@@ -9486,14 +9411,14 @@ impl GrainHost {
                 let resp = cs.coord.handle_residence_probe(&probe);
                 match GrainWireMessage::ProbeResp(resp).encode_etf() {
                     Ok(b) => ClusterGrainRpcResp::Wire(Some(Bytes::from(b))),
-                    Err(e) => encode_rpc_err(&e),
+                    Err(e) => ClusterGrainRpcResp::Err(e),
                 }
             }
             Ok(GrainWireMessage::LeaseReq(hb)) => {
                 if let Some(ack) = cs.coord.handle_lease_heartbeat(&hb) {
                     match GrainWireMessage::LeaseAck(ack).encode_etf() {
                         Ok(b) => ClusterGrainRpcResp::Wire(Some(Bytes::from(b))),
-                        Err(e) => encode_rpc_err(&e),
+                        Err(e) => ClusterGrainRpcResp::Err(e),
                     }
                 } else {
                     ClusterGrainRpcResp::Wire(None)
@@ -9516,16 +9441,16 @@ impl GrainHost {
                                     epoch: res.epoch.as_u64(),
                                     schema: res.schema,
                                 },
-                                Err(e) => encode_rpc_err(&e),
+                                Err(e) => ClusterGrainRpcResp::Err(e),
                             }
                         }));
                     }
                     Ok(None) => ClusterGrainRpcResp::Wire(None),
-                    Err(e) => encode_rpc_err(&e),
+                    Err(e) => ClusterGrainRpcResp::Err(e),
                 }
             }
             Ok(_) => ClusterGrainRpcResp::Wire(None),
-            Err(e) => encode_rpc_err(&e),
+            Err(e) => ClusterGrainRpcResp::Err(e),
         };
         WireReply::Now(resp)
     }
@@ -9538,7 +9463,7 @@ impl GrainHost {
     ) -> ClusterGrainRpcResp {
         let req = match ClusterGrainRpcReq::decode_bytes(raw_req) {
             Ok(r) => r,
-            Err(e) => return encode_rpc_err(&e),
+            Err(e) => return ClusterGrainRpcResp::Err(e),
         };
         match req {
             ClusterGrainRpcReq::Hello => {
@@ -9565,7 +9490,9 @@ impl GrainHost {
             } => {
                 let key = match GrainKey::from_type_str(&grain_type, grain_id.as_slice()) {
                     Ok(k) => k,
-                    Err(e) => return encode_rpc_err(&GrainError::InvalidKey(e.to_string())),
+                    Err(e) => {
+                        return ClusterGrainRpcResp::Err(GrainError::InvalidKey(e.to_string()));
+                    }
                 };
                 let cid = ChainId(chain_id);
                 let req_id = request_id.map(RequestId);
@@ -9622,8 +9549,8 @@ impl GrainHost {
                                         schema,
                                     }
                                 }
-                                Ok(Err(e)) => encode_rpc_err(&e),
-                                Err(_) => encode_rpc_err(&GrainError::GrainNotFound),
+                                Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
+                                Err(_) => ClusterGrainRpcResp::Err(GrainError::GrainNotFound),
                             };
                         }
                     }
@@ -9654,7 +9581,7 @@ impl GrainHost {
                         };
                         return match GrainWireMessage::CacheHint(passivated).encode_etf() {
                             Ok(b) => ClusterGrainRpcResp::Hint(Bytes::from(b)),
-                            Err(e) => encode_rpc_err(&e),
+                            Err(e) => ClusterGrainRpcResp::Err(e),
                         };
                     };
                     let schema = self
@@ -9684,7 +9611,7 @@ impl GrainHost {
                         };
                         return match GrainWireMessage::CacheHint(passivated).encode_etf() {
                             Ok(b) => ClusterGrainRpcResp::Hint(Bytes::from(b)),
-                            Err(e) => encode_rpc_err(&e),
+                            Err(e) => ClusterGrainRpcResp::Err(e),
                         };
                     }
                     return match rx.await {
@@ -9705,8 +9632,8 @@ impl GrainHost {
                                 schema: res.schema,
                             }
                         }
-                        Ok(Err(e)) => encode_rpc_err(&e),
-                        Err(_) => encode_rpc_err(&GrainError::GrainNotFound),
+                        Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
+                        Err(_) => ClusterGrainRpcResp::Err(GrainError::GrainNotFound),
                     };
                 }
 
@@ -9723,7 +9650,7 @@ impl GrainHost {
                         epoch: res.epoch.as_u64(),
                         schema: res.schema,
                     },
-                    Err(e) => encode_rpc_err(&e),
+                    Err(e) => ClusterGrainRpcResp::Err(e),
                 }
             }
             ClusterGrainRpcReq::Cast {
@@ -9917,8 +9844,10 @@ impl GrainHost {
                                             epoch: ep_u64,
                                             schema,
                                         },
-                                        Ok(Err(e)) => encode_rpc_err(&e),
-                                        Err(_) => encode_rpc_err(&GrainError::GrainNotFound),
+                                        Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
+                                        Err(_) => {
+                                            ClusterGrainRpcResp::Err(GrainError::GrainNotFound)
+                                        }
                                     };
                                     if let Ok(origin) = NodeName::parse(&origin_node)
                                         && let Ok(resp_bytes) = resp.encode_bytes()
@@ -10059,8 +9988,8 @@ impl GrainHost {
                                         epoch: ep_u64,
                                         schema,
                                     },
-                                    Ok(Err(e)) => encode_rpc_err(&e),
-                                    Err(_) => encode_rpc_err(&GrainError::GrainNotFound),
+                                    Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
+                                    Err(_) => ClusterGrainRpcResp::Err(GrainError::GrainNotFound),
                                 };
                                 if let Ok(origin) = NodeName::parse(&origin_node)
                                     && let Ok(resp_bytes) = resp.encode_bytes()
@@ -10380,7 +10309,7 @@ impl GrainHost {
                     }
                     return Ok(None);
                 }
-                ClusterGrainRpcResp::Err(c, a, b, m) => return Err(decode_rpc_err(c, a, b, m)),
+                ClusterGrainRpcResp::Err(e) => return Err(e),
                 _ => return Ok(None),
             }
         }
@@ -10628,7 +10557,7 @@ impl GrainHost {
                     .insert_or_adopt(key.clone(), res.to_local_residence());
                 Ok(reply.into_vec())
             }
-            ClusterGrainRpcResp::Err(c, a, b, m) => Err(decode_rpc_err(c, a, b, m)),
+            ClusterGrainRpcResp::Err(e) => Err(e),
             other => Err(GrainError::HandoffFailed(format!(
                 "unexpected arbiter RPC response: {other:?}"
             ))),
@@ -10887,7 +10816,7 @@ impl GrainHost {
                 code_blake3_hash: None,
             };
             let begin_wire = GrainWireMessage::Handoff(begin_frame).encode_etf()?;
-            if let ClusterGrainRpcResp::Err(c, a, b, m) = self
+            if let ClusterGrainRpcResp::Err(e) = self
                 .send_cluster_rpc(
                     &cs,
                     target_node,
@@ -10896,7 +10825,7 @@ impl GrainHost {
                 )
                 .await?
             {
-                return Err(decode_rpc_err(c, a, b, m));
+                return Err(e);
             }
 
             for (idx, slice) in state_chunks.into_iter().enumerate() {
@@ -10906,7 +10835,7 @@ impl GrainHost {
                     data: slice.to_vec(),
                 };
                 let chunk_wire = GrainWireMessage::Handoff(chunk_frame).encode_etf()?;
-                if let ClusterGrainRpcResp::Err(c, a, b, m) = self
+                if let ClusterGrainRpcResp::Err(e) = self
                     .send_cluster_rpc(
                         &cs,
                         target_node,
@@ -10915,7 +10844,7 @@ impl GrainHost {
                     )
                     .await?
                 {
-                    return Err(decode_rpc_err(c, a, b, m));
+                    return Err(e);
                 }
             }
 
@@ -10986,7 +10915,7 @@ impl GrainHost {
                     envelope_bytes: env_bytes.clone(),
                 };
                 let fwd_wire = GrainWireMessage::Handoff(fwd_frame).encode_etf()?;
-                if let ClusterGrainRpcResp::Err(c, a, b, m) = self
+                if let ClusterGrainRpcResp::Err(e) = self
                     .send_cluster_rpc(
                         &cs,
                         target_node,
@@ -10995,7 +10924,7 @@ impl GrainHost {
                     )
                     .await?
                 {
-                    return Err(decode_rpc_err(c, a, b, m));
+                    return Err(e);
                 }
             }
 
@@ -11037,7 +10966,7 @@ impl GrainHost {
                         schema,
                     })
                 }
-                ClusterGrainRpcResp::Err(c, a, b, m) => Err(decode_rpc_err(c, a, b, m)),
+                ClusterGrainRpcResp::Err(e) => Err(e),
                 other => Err(GrainError::HandoffFailed(format!(
                     "target did not confirm HandoffInstalled, got {other:?}"
                 ))),
@@ -11246,7 +11175,7 @@ impl GrainHost {
                 code_blake3_hash: Some(frozen.code_blake3_hash),
             };
             let begin_wire = GrainWireMessage::Handoff(begin_frame).encode_etf()?;
-            if let ClusterGrainRpcResp::Err(c, a, b, m) = self
+            if let ClusterGrainRpcResp::Err(e) = self
                 .send_cluster_rpc(
                     cs,
                     target_node,
@@ -11255,7 +11184,7 @@ impl GrainHost {
                 )
                 .await?
             {
-                return Err(decode_rpc_err(c, a, b, m));
+                return Err(e);
             }
 
             for (idx, slice) in state_chunks.into_iter().enumerate() {
@@ -11265,7 +11194,7 @@ impl GrainHost {
                     data: slice.to_vec(),
                 };
                 let chunk_wire = GrainWireMessage::Handoff(chunk_frame).encode_etf()?;
-                if let ClusterGrainRpcResp::Err(c, a, b, m) = self
+                if let ClusterGrainRpcResp::Err(e) = self
                     .send_cluster_rpc(
                         cs,
                         target_node,
@@ -11274,7 +11203,7 @@ impl GrainHost {
                     )
                     .await?
                 {
-                    return Err(decode_rpc_err(c, a, b, m));
+                    return Err(e);
                 }
             }
 
@@ -11342,7 +11271,7 @@ impl GrainHost {
                     envelope_bytes: env_bytes.clone(),
                 };
                 let fwd_wire = GrainWireMessage::Handoff(fwd_frame).encode_etf()?;
-                if let ClusterGrainRpcResp::Err(c, a, b, m) = self
+                if let ClusterGrainRpcResp::Err(e) = self
                     .send_cluster_rpc(
                         cs,
                         target_node,
@@ -11351,7 +11280,7 @@ impl GrainHost {
                     )
                     .await?
                 {
-                    return Err(decode_rpc_err(c, a, b, m));
+                    return Err(e);
                 }
             }
 
@@ -11390,7 +11319,7 @@ impl GrainHost {
                         schema,
                     })
                 }
-                ClusterGrainRpcResp::Err(c, a, b, m) => Err(decode_rpc_err(c, a, b, m)),
+                ClusterGrainRpcResp::Err(e) => Err(e),
                 other => Err(GrainError::HandoffFailed(format!(
                     "target did not confirm BEAM HandoffInstalled, got {other:?}"
                 ))),
@@ -11436,7 +11365,7 @@ impl GrainHost {
 }
 
 #[cfg(all(test, feature = "cluster", feature = "tokio"))]
-mod teleport_bundle_tests {
+mod cluster_wire_tests {
     use super::*;
 
     #[test]
@@ -11454,6 +11383,49 @@ mod teleport_bundle_tests {
             decode_teleport_bundle::<(u64, Bytes)>(&other),
             Err(GrainError::HandoffFailed(msg)) if msg.contains("version")
         ));
+    }
+
+    #[test]
+    fn a_relayed_error_keeps_its_variant() {
+        for err in [
+            GrainError::Storage(StorageError::Io("disk full".into())),
+            GrainError::Storage(StorageError::RecordTooLarge { len: 9, max: 8 }),
+            GrainError::HandoffFailed("peer gone".into()),
+            GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal),
+            GrainError::NewerSchema { stored: 3, code: 2 },
+        ] {
+            let bytes = ClusterGrainRpcResp::Err(err.clone())
+                .encode_bytes()
+                .expect("encode");
+            match ClusterGrainRpcResp::decode_bytes(&bytes) {
+                Ok(ClusterGrainRpcResp::Err(relayed)) => assert_eq!(relayed, err),
+                other => panic!("{err:?} came back as {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_without_its_payload_is_refused() {
+        for tag in [3_u8, 4, 6] {
+            let bytes = encode_grain_bytes(&(
+                tag,
+                0_u32,
+                0_u32,
+                0_u32,
+                0_u64,
+                0_u64,
+                String::new(),
+                None::<Bytes>,
+            ))
+            .expect("encode");
+            assert!(
+                matches!(
+                    ClusterGrainRpcResp::decode_bytes(&bytes),
+                    Err(GrainError::HandoffFailed(_))
+                ),
+                "reply {tag} without a payload decoded"
+            );
+        }
     }
 }
 
