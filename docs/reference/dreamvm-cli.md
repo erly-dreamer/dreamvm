@@ -595,8 +595,11 @@ $ dreamvm inspect crashdump query --tier section --section incidents --max-items
 - **`crashdump` / `crashdump query`:** Decodes DREAM CBOR crashdumps or OTP
   `erl_crash.dump` text files to JSON (available in both `dreamvm` and
   assembled production binaries). `query` projects CBOR snapshots at three
-  tiers (`summary`, `section`, or `full`) with `--max-items N` bounds and
-  explicit truncation receipts. Atom-table JSON values carry decoded atom
+  tiers. `summary` previews at most five processes and incidents beside the
+  full section counts. `section` and `full` keep at most `--max-items N`
+  entries per list section (`section` defaults to 100, `full` to all) and add
+  a `section_<name>_max_items` entry to `truncations` for each list they cut.
+  `--section ets` is the same as `--section ets_tables`. Atom-table JSON values carry decoded atom
   identities without OTP display quotes or escapes. See
   [Operator observability](operations/observability.md).
 

@@ -150,10 +150,13 @@ fn render_otp_text(dump: &CrashDump) -> String {
         slogan: dump.slogan.clone(),
         system_version: dump.system_version.clone(),
         // The header carries a u32 count; DREAM's optional u64 saturates.
+        // Without a captured count, the emitted atom rows are the best
+        // known count; with neither, the `Atoms:` line is omitted, which
+        // `crashdump_viewer` reads as an unknown count.
         atom_count: dump
             .atom_count
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-            .unwrap_or(0),
+            .or_else(|| (!dump.atoms.is_empty()).then_some(dump.atoms.len() as u64))
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         // OTP writes the scheduler number when capture begins on a scheduler
         // and the host thread name otherwise. Preserve the observed value;
         // `unknown` is honest for older or context-free CBOR dumps.
@@ -179,11 +182,15 @@ fn render_otp_text(dump: &CrashDump) -> String {
             })
         })
         .collect();
+    // OTP's `Current code:` and `Old code:` totals (break.c:494-495, both
+    // always written). DREAM has no separate aggregate, so sum the per-module
+    // sizes, saturating rather than wrapping on an implausible model.
+    let total = |size: fn(&LoadedModuleEntry) -> u64| {
+        modules.iter().map(size).fold(0u64, u64::saturating_add)
+    };
     let loaded_modules = LoadedModulesSummary {
-        // OTP's `Current code:` total; DREAM has no separate aggregate, so
-        // sum the per-module current sizes.
-        total_bytes: modules.iter().map(|m| m.current_code_size).sum(),
-        old_total_bytes: None,
+        total_bytes: total(|m| m.current_code_size),
+        old_total_bytes: Some(total(|m| m.old_code_size.unwrap_or(0))),
         modules,
     };
 
@@ -194,10 +201,11 @@ fn render_otp_text(dump: &CrashDump) -> String {
             owner: Pid::from_str(&t.owner).ok(),
             registered_name: Atom::from_str(&t.name).ok(),
             table_type: t.table_type.as_str(),
-            size: t.object_count.unwrap_or(0),
+            // Unknown statistics stay absent; the encoder omits their lines.
+            size: t.object_count,
             // DREAM stores word count; the reader stores `Words * 8` and the
             // encoder divides back, so feed words*8 to round-trip the count.
-            memory_bytes: t.words.unwrap_or(0).saturating_mul(8),
+            memory_bytes: t.words.map(|words| words.saturating_mul(8)),
             // DREAM does not capture protection; the encoder omits an empty
             // `Protection:` line.
             protection: "",
@@ -400,10 +408,17 @@ fn map_process_state(state: &str) -> ProcessState {
 /// `current_function` shape) into [`MfaArgs`]. Returns `None` when the string
 /// is not in that canonical form, so a non-conforming value is dropped rather
 /// than emitted as a malformed `Spawned as:` line.
+///
+/// The capture writes raw atom names, so a colon inside the module or
+/// function name makes the split ambiguous. Such a value is dropped too,
+/// rather than guessing which colon separates the two atoms.
 fn parse_mfa(s: &str) -> Option<MfaArgs<'static>> {
     let (mf, arity_str) = s.rsplit_once('/')?;
     let arity: u8 = arity_str.trim().parse().ok()?;
     let (module, function) = mf.split_once(':')?;
+    if function.contains(':') {
+        return None;
+    }
     Some(MfaArgs {
         module: Atom::from_str(module).ok()?,
         function: Atom::from_str(function).ok()?,
@@ -480,8 +495,12 @@ pub fn query_crashdump_value(
         SnapshotTier::Section => 100,
         SnapshotTier::Full => usize::MAX,
     });
+    // `ets` is the documented short name for the `ets_tables` section.
     let wants = |name: &str| -> bool {
-        sections.is_empty() || sections.iter().any(|s| s == name || s == "all")
+        sections.is_empty()
+            || sections
+                .iter()
+                .any(|s| s == name || s == "all" || (s == "ets" && name == "ets_tables"))
     };
 
     if tier == SnapshotTier::Summary && sections.is_empty() {
@@ -539,69 +558,82 @@ pub fn query_crashdump_value(
         });
     }
 
-    if tier == SnapshotTier::Full && sections.is_empty() {
-        return serde_json::to_value(dump).unwrap_or(serde_json::Value::Null);
-    }
+    let serde_json::Value::Object(mut full) =
+        serde_json::to_value(dump).unwrap_or(serde_json::Value::Null)
+    else {
+        return serde_json::Value::Null;
+    };
+    let mut truncations: Vec<TruncationMarker> = dump.truncations.clone();
+    let mut bound = |map: &mut serde_json::Map<String, serde_json::Value>, key: &str| {
+        if let Some(serde_json::Value::Array(items)) = map.get_mut(key)
+            && items.len() > limit
+        {
+            truncations.push(TruncationMarker {
+                reason: format!("section_{key}_max_items"),
+                omitted_bytes: (items.len() - limit) as u64,
+            });
+            items.truncate(limit);
+        }
+    };
 
-    let mut map = serde_json::Map::new();
-    map.insert("magic".into(), serde_json::json!(dump.magic));
-    map.insert("version".into(), serde_json::json!(dump.version));
-    map.insert("tier".into(), serde_json::json!(tier.as_str()));
-    if wants("summary") || wants("header") {
-        map.insert("slogan".into(), serde_json::json!(dump.slogan));
-        map.insert("created".into(), serde_json::json!(dump.created));
-        map.insert(
-            "system_version".into(),
-            serde_json::json!(dump.system_version),
-        );
-        map.insert("preface".into(), serde_json::json!(dump.preface));
-    }
-    let mut extra_truncations: Vec<TruncationMarker> = dump.truncations.clone();
-    macro_rules! insert_bounded_vec {
-        ($key:literal, $vec:expr) => {
-            if wants($key) {
-                let total = $vec.len();
-                let take_n = total.min(limit);
-                if total > take_n {
-                    extra_truncations.push(TruncationMarker {
-                        reason: concat!("section_", $key, "_max_items").to_string(),
-                        omitted_bytes: (total - take_n) as u64,
-                    });
-                }
-                let slice: Vec<_> = $vec.iter().take(take_n).collect();
-                map.insert($key.into(), serde_json::json!(slice));
+    let mut map = if tier == SnapshotTier::Full && sections.is_empty() {
+        for key in BOUNDED_SECTIONS {
+            bound(&mut full, key);
+        }
+        full
+    } else {
+        let mut map = serde_json::Map::new();
+        map.insert("magic".into(), serde_json::json!(dump.magic));
+        map.insert("version".into(), serde_json::json!(dump.version));
+        map.insert("tier".into(), serde_json::json!(tier.as_str()));
+        if wants("summary") || wants("header") {
+            map.insert("slogan".into(), serde_json::json!(dump.slogan));
+            map.insert("created".into(), serde_json::json!(dump.created));
+            map.insert(
+                "system_version".into(),
+                serde_json::json!(dump.system_version),
+            );
+            map.insert("preface".into(), serde_json::json!(dump.preface));
+        }
+        for key in BOUNDED_SECTIONS {
+            if wants(key) {
+                // Empty sections are skipped by serde; project them as `[]`.
+                let items = full.remove(key).unwrap_or_else(|| serde_json::json!([]));
+                map.insert(key.into(), items);
+                bound(&mut map, key);
             }
-        };
-    }
-    insert_bounded_vec!("schedulers", dump.schedulers);
-    insert_bounded_vec!("processes", dump.processes);
-    insert_bounded_vec!("modules", dump.modules);
-    insert_bounded_vec!("ets_tables", dump.ets_tables);
-    if wants("ets") && !map.contains_key("ets_tables") {
-        let slice: Vec<_> = dump.ets_tables.iter().take(limit).collect();
-        map.insert("ets_tables".into(), serde_json::json!(slice));
-    }
-    insert_bounded_vec!("ports", dump.ports);
-    if wants("memory") {
-        map.insert("memory".into(), serde_json::json!(dump.memory));
-    }
-    if wants("node") || wants("distribution") {
-        map.insert("node".into(), serde_json::json!(dump.node));
-    }
-    if wants("build_info") {
-        map.insert("build_info".into(), serde_json::json!(dump.build_info));
-    }
-    insert_bounded_vec!("recent_log", dump.recent_log);
-    insert_bounded_vec!("flight_ring", dump.flight_ring);
-    insert_bounded_vec!("wait_profiles", dump.wait_profiles);
-    insert_bounded_vec!("incidents", dump.incidents);
-    insert_bounded_vec!("native_actors", dump.native_actors);
-    insert_bounded_vec!("shadow_stacks", dump.shadow_stacks);
-    if !extra_truncations.is_empty() {
-        map.insert("truncations".into(), serde_json::json!(extra_truncations));
+        }
+        if wants("memory") {
+            map.insert("memory".into(), serde_json::json!(dump.memory));
+        }
+        if wants("node") || wants("distribution") {
+            map.insert("node".into(), serde_json::json!(dump.node));
+        }
+        if wants("build_info") {
+            map.insert("build_info".into(), serde_json::json!(dump.build_info));
+        }
+        map
+    };
+    if !truncations.is_empty() {
+        map.insert("truncations".into(), serde_json::json!(truncations));
     }
     serde_json::Value::Object(map)
 }
+
+/// List sections that `--max-items` bounds, by their JSON key.
+const BOUNDED_SECTIONS: [&str; 11] = [
+    "schedulers",
+    "processes",
+    "modules",
+    "ets_tables",
+    "ports",
+    "recent_log",
+    "flight_ring",
+    "wait_profiles",
+    "incidents",
+    "native_actors",
+    "shadow_stacks",
+];
 
 #[cfg(test)]
 mod tests {
@@ -1099,6 +1131,51 @@ mod tests {
             old_size_count, 1,
             "exactly one Old size line (for mymod); got {old_size_count}"
         );
+        // Both totals are written, as OTP always does.
+        assert!(text.contains("Current code: 8192\n"), "{text}");
+        assert!(text.contains("Old code: 4096\n"), "{text}");
+    }
+
+    /// Code-size totals saturate instead of overflowing on an implausible
+    /// model, in every build profile.
+    #[test]
+    fn text_format_code_totals_saturate() {
+        let mut dump = CrashDump::new("test", "now", "DREAM test");
+        dump.modules = ["a", "b"]
+            .into_iter()
+            .map(|name| ModuleInfo {
+                name: name.to_string(),
+                current_size_bytes: Some(u64::MAX),
+                old_size_bytes: Some(u64::MAX),
+            })
+            .collect();
+        let text = crashdump_to_text(&dump);
+        assert!(
+            text.contains(&format!("Current code: {}\n", u64::MAX)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Old code: {}\n", u64::MAX)),
+            "{text}"
+        );
+    }
+
+    /// ETS statistics a capture did not measure are omitted from the text,
+    /// not written as zero.
+    #[test]
+    fn text_format_omits_unknown_ets_statistics() {
+        let mut dump = CrashDump::new("test", "now", "DREAM test");
+        dump.ets_tables = vec![EtsTableInfo {
+            owner: "<0.42.0>".to_string(),
+            name: "unmeasured".to_string(),
+            table_type: "set".to_string(),
+            object_count: None,
+            words: None,
+        }];
+        let text = crashdump_to_text(&dump);
+        assert!(text.contains("Name: unmeasured"), "{text}");
+        assert!(!text.contains("Objects:"), "{text}");
+        assert!(!text.contains("Words:"), "{text}");
     }
 
     /// `crashdump_to_text` on a minimal dump (no processes, no modules)
@@ -1227,7 +1304,8 @@ mod tests {
                 cd.header.system_version
             );
             assert_eq!(
-                cd.header.atom_count, 42,
+                cd.header.atom_count,
+                Some(42),
                 "atom_count must round-trip through Atoms: field"
             );
 
@@ -1241,11 +1319,11 @@ mod tests {
         /// A minimal dump (no atom_count, no processes, no modules) still
         /// round-trips through erly-crashdump.
         ///
-        /// When `atom_count` is `None`, `emit_text` emits `Atoms: 0` so the
-        /// reader is satisfied.
+        /// When `atom_count` is `None` and no atoms were captured, the
+        /// `Atoms:` line is omitted, which readers treat as an unknown count.
         #[test]
         fn emit_text_minimal_round_trips_through_erly_crashdump() {
-            // Minimal: no atom_count set -> emits Atoms: 0.
+            // Minimal: no atom_count set -> no Atoms: line.
             let dump = CrashDump::new(
                 "minimal crash",
                 "2026-06-07T00:00:00Z",
@@ -1265,10 +1343,10 @@ mod tests {
                 "minimal dump slogan must round-trip; got: {:?}",
                 cd.header.slogan
             );
+            assert!(!text.contains("\nAtoms:"), "{text}");
             assert_eq!(
-                cd.header.atom_count, 0,
-                "atom_count=None maps to Atoms: 0; got: {}",
-                cd.header.atom_count
+                cd.header.atom_count, None,
+                "an unknown atom count must not be written as Atoms: 0"
             );
             assert!(!cd.is_truncated(), "minimal dump must not be truncated");
         }
@@ -1371,7 +1449,7 @@ mod tests {
             assert_eq!(cd.header.dump_version, "0.5");
             assert_eq!(cd.header.slogan, dump.slogan);
             assert_eq!(cd.header.system_version, dump.system_version);
-            assert_eq!(cd.header.atom_count as u64, dump.atom_count.unwrap());
+            assert_eq!(cd.header.atom_count.map(u64::from), dump.atom_count);
             assert_eq!(cd.header.triggering_thread, "scheduler:1");
             assert!(!cd.is_truncated());
 
@@ -1417,8 +1495,8 @@ mod tests {
                 Some(src_ets.name.as_str())
             );
             assert_eq!(t.table_type, src_ets.table_type);
-            assert_eq!(t.size, src_ets.object_count.unwrap());
-            assert_eq!(t.memory_bytes, src_ets.words.unwrap() * 8);
+            assert_eq!(t.size, src_ets.object_count);
+            assert_eq!(t.memory_bytes, src_ets.words.map(|words| words * 8));
 
             // Distribution: the local node name survives; the visible peer is
             // bucketed by its visibility string.
@@ -1602,6 +1680,16 @@ mod tests {
             assert!(cd.distribution.no_distribution);
         }
 
+        /// An MFA whose atoms contain a colon cannot be split reliably, so it
+        /// is omitted instead of being reported under the wrong module.
+        #[test]
+        fn ambiguous_mfa_is_dropped() {
+            assert!(parse_mfa("a:b:c/1").is_none());
+            let mfa = parse_mfa("lists:map/2").expect("plain mfa parses");
+            assert_eq!(mfa.module.as_str(), "lists");
+            assert_eq!(mfa.function.as_str(), "map");
+        }
+
         /// A process whose pid string is malformed is dropped rather than
         /// emitted as a broken `=proc:` section (no fabrication).
         #[test]
@@ -1623,6 +1711,64 @@ mod tests {
             assert!(
                 cd.processes.processes.is_empty(),
                 "a process with an unparseable pid must not be emitted"
+            );
+        }
+    }
+
+    fn dump_with_tables(count: usize) -> CrashDump {
+        let mut dump = CrashDump::new("x", "now", "DREAM test");
+        dump.ets_tables = (0..count)
+            .map(|i| EtsTableInfo {
+                owner: "<0.42.0>".to_string(),
+                name: format!("t{i}"),
+                table_type: "set".to_string(),
+                object_count: Some(1),
+                words: Some(8),
+            })
+            .collect();
+        dump
+    }
+
+    fn truncation_reasons(value: &serde_json::Value) -> Vec<&str> {
+        value["truncations"]
+            .as_array()
+            .map(|markers| {
+                markers
+                    .iter()
+                    .filter_map(|m| m["reason"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn full_query_honours_an_explicit_item_limit() {
+        let dump = dump_with_tables(3);
+        let value = query_crashdump_value(&dump, SnapshotTier::Full, &[], Some(1));
+        assert_eq!(value["ets_tables"].as_array().map(Vec::len), Some(1));
+        assert_eq!(truncation_reasons(&value), ["section_ets_tables_max_items"]);
+        // The rest of the full dump is still present.
+        assert_eq!(value["system_version"], "DREAM test");
+
+        let unbounded = query_crashdump_value(&dump, SnapshotTier::Full, &[], None);
+        assert_eq!(unbounded, serde_json::to_value(&dump).unwrap());
+    }
+
+    #[test]
+    fn ets_section_alias_reports_its_truncation() {
+        let dump = dump_with_tables(3);
+        for name in ["ets", "ets_tables"] {
+            let value =
+                query_crashdump_value(&dump, SnapshotTier::Section, &[name.to_string()], Some(2));
+            assert_eq!(
+                value["ets_tables"].as_array().map(Vec::len),
+                Some(2),
+                "{name}"
+            );
+            assert_eq!(
+                truncation_reasons(&value),
+                ["section_ets_tables_max_items"],
+                "{name}"
             );
         }
     }

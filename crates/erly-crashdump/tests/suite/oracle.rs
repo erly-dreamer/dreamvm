@@ -171,7 +171,8 @@ fn check_entry(entry: &OracleEntry) {
 
     if entry.atom_count >= 0 {
         assert_eq!(
-            cd.header.atom_count as i64, entry.atom_count,
+            cd.header.atom_count.map(i64::from),
+            Some(entry.atom_count),
             "fixture {:?}: atom_count mismatch",
             entry.fixture
         );

@@ -90,22 +90,17 @@ pub fn parse_header(
         }
     })?;
 
-    let atom_count = match atom_count_str {
-        Some(ref s) => s.parse::<u32>().map_err(|_| CrashDumpError::SectionShape {
-            tag: "erl_crash_dump",
-            line: 0,
-            detail: format!("Atoms field is not a valid u32: {}", s),
-        })?,
-        None => {
-            return Err(if truncated {
-                CrashDumpError::TruncatedAtRequiredField { tag: "atom_count" }
-            } else {
-                CrashDumpError::MissingHeaderField {
-                    field: "atom_count",
-                }
-            });
-        }
-    };
+    // `crashdump_viewer` reads a dump without `Atoms:` as an unknown count,
+    // so absence is not an error here either.
+    let atom_count = atom_count_str
+        .map(|s| {
+            s.parse::<u32>().map_err(|_| CrashDumpError::SectionShape {
+                tag: "erl_crash_dump",
+                line: 0,
+                detail: format!("Atoms field is not a valid u32: {s}"),
+            })
+        })
+        .transpose()?;
 
     let triggering_thread = triggering_thread.ok_or(if truncated {
         CrashDumpError::TruncatedAtRequiredField {

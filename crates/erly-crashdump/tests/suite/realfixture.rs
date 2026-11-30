@@ -25,7 +25,10 @@ fn minimal_dump_parses_without_error() {
         cd.header.system_version.contains("OTP"),
         "system_version should mention OTP"
     );
-    assert!(cd.header.atom_count > 0, "atom_count should be positive");
+    assert!(
+        cd.header.atom_count.is_some_and(|n| n > 0),
+        "atom_count should be positive"
+    );
     assert!(
         !cd.header.triggering_thread.is_empty(),
         "triggering_thread should be non-empty"

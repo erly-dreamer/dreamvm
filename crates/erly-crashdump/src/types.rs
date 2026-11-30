@@ -797,8 +797,10 @@ pub struct CrashDumpHeader {
     pub slogan: String,
     /// System version string, e.g. "Erlang/OTP 28 [erts-15.0]".
     pub system_version: String,
-    /// Atom count at crash time.
-    pub atom_count: u32,
+    /// Atom count at crash time (`Atoms:`). `None` when the dump has no
+    /// `Atoms:` line; OTP always writes one, and `crashdump_viewer` reads a
+    /// dump without it as an unknown count.
+    pub atom_count: Option<u32>,
     /// Thread that triggered the dump (e.g. "scheduler:1" or
     /// "ERTS_INTERNAL_THREAD").
     pub triggering_thread: String,
@@ -1032,12 +1034,14 @@ pub struct EtsTableEntry<'a> {
     /// Table type: "set", "ordered_set", "bag", "duplicate_bag", or
     /// others surfaced verbatim.
     pub table_type: &'a str,
-    /// Number of objects in the table.
-    pub size: u64,
-    /// Bytes consumed by the table. The dump emits this as `Words: <N>`;
-    /// we multiply by 8 (the BEAM's word size on every supported
-    /// platform) so callers do not have to know the conversion.
-    pub memory_bytes: u64,
+    /// Number of objects in the table (`Objects:`), or `None` when the
+    /// line is absent or malformed.
+    pub size: Option<u64>,
+    /// Bytes consumed by the table, or `None` when unknown. The dump emits
+    /// this as `Words: <N>`; we multiply by 8 (the BEAM's word size on
+    /// every supported platform) so callers do not have to know the
+    /// conversion.
+    pub memory_bytes: Option<u64>,
     /// Protection level: "public", "protected", "private".
     pub protection: &'a str,
     /// Table identifier, verbatim from the `Table:` line. Either an

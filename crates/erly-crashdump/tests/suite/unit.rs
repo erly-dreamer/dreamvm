@@ -128,23 +128,38 @@ fn missing_system_version_returns_error() {
     }
 }
 
+/// `crashdump_viewer` reads a dump without `Atoms:` as an unknown atom
+/// count, so the reader keeps the count absent instead of failing.
 #[test]
-fn missing_atom_count_returns_error() {
+fn missing_atom_count_reads_as_unknown() {
     let dump = b"=erl_crash_dump:0.5\n\
                  Mon Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Calling Thread: scheduler:1\n\
                  =end\n";
-    match from_bytes(dump) {
-        Err(CrashDumpError::MissingHeaderField {
-            field: "atom_count",
-        }) => {}
-        other => panic!(
-            "expected MissingHeaderField{{atom_count}}, got: {:?}",
-            other
-        ),
-    }
+    let cd = from_bytes(dump).expect("a dump without Atoms: parses");
+    assert_eq!(cd.header.atom_count, None);
+}
+
+/// An ETS section without `Objects:` or `Words:` leaves both statistics
+/// absent rather than reading them as zero.
+#[test]
+fn ets_section_without_statistics_reads_as_unknown() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 0\n\
+                 Calling Thread: scheduler:1\n\
+                 =ets:<0.1.0>\n\
+                 Name: tab\n\
+                 Type: set\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("dump parses");
+    let table = &cd.ets_tables.tables[0];
+    assert_eq!(table.size, None);
+    assert_eq!(table.memory_bytes, None);
 }
 
 #[test]
@@ -490,7 +505,7 @@ fn minimal_dump_parses_header() {
     let cd = from_bytes(&dump).expect("minimal dump should parse");
     assert_eq!(cd.header.slogan, "test crash");
     assert!(cd.header.system_version.contains("Erlang/OTP 28"));
-    assert_eq!(cd.header.atom_count, 5);
+    assert_eq!(cd.header.atom_count, Some(5));
     assert_eq!(cd.header.triggering_thread, "scheduler:1");
     assert!(!cd.header.created.is_empty());
 }
@@ -850,8 +865,8 @@ fn ets_table_parses() {
     let cd = from_bytes(dump).expect("ETS dump should parse");
     assert_eq!(cd.ets_tables.tables.len(), 1);
     let tbl = &cd.ets_tables.tables[0];
-    assert_eq!(tbl.size, 42);
-    assert_eq!(tbl.memory_bytes, 8000); // 1000 words * 8
+    assert_eq!(tbl.size, Some(42));
+    assert_eq!(tbl.memory_bytes, Some(8000)); // 1000 words * 8
     assert_eq!(tbl.table_type, "set");
     assert_eq!(tbl.protection, "public");
 }

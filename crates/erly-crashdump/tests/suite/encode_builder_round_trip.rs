@@ -67,7 +67,7 @@ fn header() -> CrashDumpHeader {
         created: "Tue Jun 10 12:34:56 2026".to_string(),
         slogan: "init terminating in do_boot".to_string(),
         system_version: "Erlang/OTP 29 [erts-16.2] [64-bit]".to_string(),
-        atom_count: 2,
+        atom_count: Some(2),
         triggering_thread: "scheduler:1".to_string(),
         taints: Some("my_nif".to_string()),
     }
@@ -115,7 +115,7 @@ fn builder_dump_encodes_and_reparses() {
         reparsed.header.system_version,
         "Erlang/OTP 29 [erts-16.2] [64-bit]"
     );
-    assert_eq!(reparsed.header.atom_count, 2);
+    assert_eq!(reparsed.header.atom_count, Some(2));
     assert_eq!(reparsed.header.taints.as_deref(), Some("my_nif"));
 
     // Memory: the keys we set survive; the ones we left None stay None.

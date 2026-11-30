@@ -23,8 +23,8 @@ pub enum CrashDumpError {
         max_supported: &'static str,
     },
 
-    /// A required header field (created, slogan, system_version,
-    /// atom_count, or triggering_thread) was absent and the dump is
+    /// A required header field (created, slogan, system_version, or
+    /// triggering_thread) was absent and the dump is
     /// complete (has an `=end` marker). If the dump is truncated and
     /// the field was not reached before truncation, use
     /// `TruncatedAtRequiredField` instead.

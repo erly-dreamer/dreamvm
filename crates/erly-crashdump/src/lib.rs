@@ -235,7 +235,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         .unwrap_or(b"");
     let atoms = parse::atoms::parse_atoms(
         std::str::from_utf8(atoms_body).unwrap_or(""),
-        header.atom_count,
+        header.atom_count.unwrap_or(0),
         &mut parse_warnings,
     )?;
 

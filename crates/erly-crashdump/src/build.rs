@@ -29,7 +29,7 @@
 //!     created: "Tue Jun 10 12:34:56 2026".to_string(),
 //!     slogan: "init terminating".to_string(),
 //!     system_version: "Erlang/OTP 29".to_string(),
-//!     atom_count: 0,
+//!     atom_count: Some(0),
 //!     triggering_thread: "scheduler:1".to_string(),
 //!     taints: None,
 //! };

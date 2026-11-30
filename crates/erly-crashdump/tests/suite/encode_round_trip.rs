@@ -208,7 +208,7 @@ fn header_round_trips() {
         second.header.triggering_thread
     );
     assert_eq!(first.header.taints, second.header.taints);
-    assert_eq!(first.header.atom_count, 8);
+    assert_eq!(first.header.atom_count, Some(8));
 }
 
 #[test]
@@ -451,11 +451,11 @@ fn ets_round_trips() {
         b.owner.as_ref().map(|p| p.id())
     );
     assert_eq!(a.size, b.size);
-    assert_eq!(a.size, 17);
+    assert_eq!(a.size, Some(17));
     // Words -> *8 on read; the encoder divides back, so memory_bytes
     // must survive exactly.
     assert_eq!(a.memory_bytes, b.memory_bytes);
-    assert_eq!(a.memory_bytes, 512 * 8);
+    assert_eq!(a.memory_bytes, Some(512 * 8));
     assert_eq!(a.table_type, b.table_type);
     assert_eq!(a.table_type, "set");
     assert_eq!(a.protection, b.protection);
@@ -471,7 +471,7 @@ fn ets_round_trips() {
 #[test]
 fn ets_non_word_aligned_memory_rounds_up_to_words() {
     let mut first = baseline();
-    first.ets_tables.tables[0].memory_bytes = 13;
+    first.ets_tables.tables[0].memory_bytes = Some(13);
 
     let text = encode(&first);
     assert!(
@@ -480,7 +480,7 @@ fn ets_non_word_aligned_memory_rounds_up_to_words() {
     );
 
     let second = from_bytes(text.as_bytes()).unwrap();
-    assert_eq!(second.ets_tables.tables[0].memory_bytes, 16);
+    assert_eq!(second.ets_tables.tables[0].memory_bytes, Some(16));
 }
 
 #[test]
@@ -834,8 +834,8 @@ fn synthetic_ets_optional_fields_round_trip() {
         owner: None,
         registered_name: None,
         table_type: "ordered_set",
-        size: 0,
-        memory_bytes: 0,
+        size: None,
+        memory_bytes: None,
         protection: "private",
         table_id: Some("#Ref<0.0.0.42>"),
         buckets: Some(3),
@@ -851,6 +851,15 @@ fn synthetic_ets_optional_fields_round_trip() {
     });
 
     let text = encode(&first);
+    let section = text
+        .split("Table: #Ref<0.0.0.42>")
+        .nth(1)
+        .and_then(|rest| rest.split("\n=").next())
+        .expect("synthetic ETS section is emitted");
+    assert!(
+        !section.contains("Objects:") && !section.contains("Words:"),
+        "unknown ETS statistics are omitted, not written as zero: {section}"
+    );
     let second = from_bytes(text.as_bytes()).unwrap();
     let encoded = second
         .ets_tables
@@ -861,6 +870,8 @@ fn synthetic_ets_optional_fields_round_trip() {
     // Absence of an owner survives the round trip (the tag-only `=ets`
     // heading), instead of coming back as a fabricated `<0.0.0>` pid.
     assert_eq!(encoded.owner, None);
+    assert_eq!(encoded.size, None);
+    assert_eq!(encoded.memory_bytes, None);
     assert_eq!(encoded.table_type, "ordered_set");
     assert_eq!(encoded.protection, "private");
     assert_eq!(encoded.buckets, Some(3));

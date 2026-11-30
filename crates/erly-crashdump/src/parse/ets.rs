@@ -3,7 +3,7 @@
 use erly_symbols::Atom;
 
 use super::pid_port::parse_pid;
-use super::{atoms::parse_display_atom, parse_num_or_warn};
+use super::{atoms::parse_display_atom, parse_optional_num_or_warn};
 use crate::types::{EtsTableEntry, EtsTableSummary, ParseWarning, WarningTag};
 
 /// Build an `EtsTableSummary` from the section list.
@@ -39,8 +39,8 @@ fn parse_ets_body<'a>(
 ) -> EtsTableEntry<'a> {
     let mut registered_name: Option<Atom> = None;
     let mut table_type: &'a str = "";
-    let mut size: u64 = 0;
-    let mut memory_bytes: u64 = 0;
+    let mut size: Option<u64> = None;
+    let mut memory_bytes: Option<u64> = None;
     let mut protection: &'a str = "";
     let mut table_id: Option<&'a str> = None;
     let mut buckets: Option<u64> = None;
@@ -80,16 +80,27 @@ fn parse_ets_body<'a>(
             "Name" => registered_name = parse_display_atom(val.trim_end()).ok(),
             "Type" => table_type = val.trim_end(),
             "Objects" => {
-                size = parse_num_or_warn(val.trim_end(), WarningTag::Ets, line_idx, key, warnings);
+                size = parse_optional_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Ets,
+                    line_idx,
+                    key,
+                    warnings,
+                );
             }
             "Words" => {
-                let words: u64 =
-                    parse_num_or_warn(val.trim_end(), WarningTag::Ets, line_idx, key, warnings);
+                let words: Option<u64> = parse_optional_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Ets,
+                    line_idx,
+                    key,
+                    warnings,
+                );
                 // Multiply by the BEAM word size (8 bytes on all supported
                 // platforms). Overflow is physically impossible for any real
                 // table (u64::MAX / 8 = ~2 EB), so saturate rather than wrap
                 // silently on a corrupted dump.
-                memory_bytes = words.saturating_mul(8);
+                memory_bytes = words.map(|words| words.saturating_mul(8));
             }
             "Protection" => protection = val.trim_end(),
             "Table" => table_id = Some(val.trim_end()),

@@ -164,7 +164,9 @@ fn encode_header(out: &mut String, dump: &CrashDump<'_>) {
     if let Some(taints) = &h.taints {
         let _ = writeln!(out, "Taints: {taints}");
     }
-    let _ = writeln!(out, "Atoms: {}", h.atom_count);
+    if let Some(atom_count) = h.atom_count {
+        let _ = writeln!(out, "Atoms: {atom_count}");
+    }
     let _ = writeln!(out, "Calling Thread: {}", h.triggering_thread);
 }
 
@@ -456,11 +458,17 @@ fn encode_ets(out: &mut String, table: &EtsTableEntry<'_>) {
     if let Some(name) = &table.registered_name {
         write_atom_line(out, "Name: ", name.as_str());
     }
-    let _ = writeln!(out, "Objects: {}", table.size);
+    // Unknown statistics are omitted rather than written as zero;
+    // `crashdump_viewer` leaves an absent field unset.
+    if let Some(size) = table.size {
+        let _ = writeln!(out, "Objects: {size}");
+    }
     // The reader multiplies `Words:` by 8 (BEAM word size). Real BEAM
     // dumps are word-aligned; synthetic inputs that are not aligned are
     // rounded up so the encoded word count does not under-report memory.
-    let _ = writeln!(out, "Words: {}", table.memory_bytes.div_ceil(8));
+    if let Some(memory_bytes) = table.memory_bytes {
+        let _ = writeln!(out, "Words: {}", memory_bytes.div_ceil(8));
+    }
     if !table.table_type.is_empty() {
         let _ = writeln!(out, "Type: {}", table.table_type);
     }
