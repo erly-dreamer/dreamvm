@@ -144,6 +144,11 @@ fn trace_all_and_timestamp_flags_update_like_otp() {
 }
 
 #[test]
+fn session_destroy_answers_each_handle_like_otp() {
+    assert_holds("session_destroy_handles");
+}
+
+#[test]
 fn system_architecture_names_the_build_target() {
     let otp = run_on_otp("system_architecture");
     let (sim, result) = run_on_dream("system_architecture");

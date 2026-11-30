@@ -5,7 +5,8 @@
 -export([error_args/0, backtrace_depth_cap/0, ets_count/0, system_version/0,
          system_architecture/0, system_logger_readback/0,
          trace_modifiers_keep_tracer/0, seq_trace_timestamps/0,
-         receive_trace_large_message/0, trace_flag_updates/0]).
+         receive_trace_large_message/0, trace_flag_updates/0,
+         session_destroy_handles/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -212,3 +213,23 @@ flags_after(Steps) ->
      || {How, Flags} <- Steps],
     {flags, Flags} = erlang:trace_info(P, flags),
     {usort(Flags), erlang:trace_info(P, tracer) =:= {tracer, Tracer}}.
+
+%% `trace_session_destroy/1` destroys only the session a handle names: a
+%% strong handle with another reference or a weak one with another name is a
+%% `badarg`, a strong handle of a destroyed session answers `false`, and a
+%% weak handle of one is a `badarg`.
+session_destroy_handles() ->
+    S = erts_internal:trace_session_create(destroy_probe, self(), []),
+    {_, {Name, Weak}} = S,
+    {badarg, badarg, true, false} =
+        {destroy_result({make_ref(), element(2, S)}), destroy_result({other_name, Weak}),
+         destroy_result(S), destroy_result(S)},
+    W = erts_internal:trace_session_create(destroy_weak, self(), []),
+    {_, WeakHandle} = W,
+    {true, badarg, false} =
+        {destroy_result(WeakHandle), destroy_result(WeakHandle), destroy_result(W)},
+    _ = Name,
+    true.
+
+destroy_result(Handle) ->
+    try erts_internal:trace_session_destroy(Handle) catch error:R -> R end.

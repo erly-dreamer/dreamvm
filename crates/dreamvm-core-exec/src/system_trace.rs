@@ -9,8 +9,8 @@
 use dreamvm_core_actor::kernel::PidSlotDirectory;
 use dreamvm_core_actor::system_monitor::{GcEvent, MsgqCrossing};
 use dreamvm_core_actor::trace_registry::{
-    ProfileTimestamp, SessionTracer, ShardControl, SystemMonitorSpec, SystemProfileSpec,
-    TraceDeliveredBarrier,
+    DestroyOutcome, ProfileTimestamp, SessionTracer, ShardControl, SystemMonitorSpec,
+    SystemProfileSpec, TraceDeliveredBarrier,
 };
 use dreamvm_core_actor::{
     DetachedTerm, MailboxQueue, SignalEnvelope, TurnOutcome, alloc_kernel_ref_id, read_local_ref_id,
@@ -887,8 +887,10 @@ fn session_create(
     Ok(alloc_tuple_gc(env, &[ref_w, weak]))
 }
 
-/// `erts_internal:trace_session_destroy/1`: `true` if the session was alive,
-/// `false` if it was already destroyed, `badarg` (cause `badopt`) for a non-handle.
+/// `erts_internal:trace_session_destroy/1`: `true` if the handle named a live
+/// session, `false` for a strong handle of a session already destroyed, and
+/// `badarg` (cause `badopt`) for anything else, a weak handle of a destroyed
+/// session or one whose name or reference does not match included.
 fn session_destroy(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -899,16 +901,16 @@ fn session_destroy(
     let arg = env.regs[0];
     let handle = tuple2(env.heap, arg).and_then(|[first, second]| {
         match (first.as_atom(), second.as_small()) {
-            (Some(name), Some(weak)) => Some((name, weak)),
+            (Some(name), Some(weak)) => Some((None, name, weak)),
             _ => {
-                read_local_ref_id(env.heap, first)?;
+                let ref_id = read_local_ref_id(env.heap, first)?;
                 let [name, weak] = tuple2(env.heap, second)?;
-                Some((name.as_atom()?, weak.as_small()?))
+                Some((Some(ref_id), name.as_atom()?, weak.as_small()?))
             }
         }
     });
-    let Some((name_atom, weak_id)) = handle else {
-        return Err(raise_bif_error_with_info(
+    let bad_handle = |env: &mut InterpTurnEnv<'_, '_>| {
+        Err(raise_bif_error_with_info(
             env,
             pc,
             reds,
@@ -918,33 +920,34 @@ fn session_destroy(
             &[arg],
             Some("erl_erts_errors"),
             Some("badopt"),
-        ));
+        ))
+    };
+    let Some((handle_ref, name_atom, weak_id)) = handle else {
+        return bad_handle(env);
     };
     let mut registry = kctx
         .dir
         .trace_registry
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let retired = registry.destroy_session(name_atom, weak_id);
-    if retired.is_some() {
-        kctx.dir.monitor_flags.publish(&registry);
-    }
+    let retired = match registry.destroy_session(handle_ref, name_atom, weak_id) {
+        DestroyOutcome::Destroyed(retired) => retired,
+        DestroyOutcome::AlreadyDestroyed => return Ok(RawWord::atom(ATOM_FALSE)),
+        DestroyOutcome::NotASession => {
+            drop(registry);
+            return bad_handle(env);
+        }
+    };
+    kctx.dir.monitor_flags.publish(&registry);
     drop(registry);
     // The retired session's detached terms are dropped outside the lock.
-    let destroyed = retired.is_some();
     drop(retired);
-    if destroyed {
-        clear_session_on_all_processes(env, kctx, weak_id);
-        if let Some(cs) = env.code_server {
-            cs.clear_session_breakpoints(weak_id);
-        }
-        hand_to_cleaner(kctx, atoms, weak_id);
+    clear_session_on_all_processes(env, kctx, weak_id);
+    if let Some(cs) = env.code_server {
+        cs.clear_session_breakpoints(weak_id);
     }
-    Ok(RawWord::atom(if destroyed {
-        ATOM_TRUE
-    } else {
-        ATOM_FALSE
-    }))
+    hand_to_cleaner(kctx, atoms, weak_id);
+    Ok(RawWord::atom(ATOM_TRUE))
 }
 
 /// The `erts_trace_cleaner` process, once boot has started it.

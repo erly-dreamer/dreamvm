@@ -6,7 +6,9 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 
-use dreamvm_core_actor::trace_registry::{SessionTracer, TraceRegistry, TraceSessionBudget};
+use dreamvm_core_actor::trace_registry::{
+    DestroyOutcome, SessionTracer, TraceRegistry, TraceSessionBudget,
+};
 use dreamvm_core_word::RawWord;
 
 #[test]
@@ -18,8 +20,14 @@ fn weak_ids_start_at_one_and_never_reuse_destroyed_ids() {
     assert_eq!(s1, 1);
     assert_eq!(s2, 2);
 
-    assert!(reg.destroy_session(1, s1).is_some());
-    assert!(reg.destroy_session(1, s1).is_none());
+    assert!(matches!(
+        reg.destroy_session(Some(100), 1, s1),
+        DestroyOutcome::Destroyed(_)
+    ));
+    assert!(matches!(
+        reg.destroy_session(Some(100), 1, s1),
+        DestroyOutcome::AlreadyDestroyed
+    ));
 
     let s3 = reg.create_session(1, 102, SessionTracer::None);
     assert_eq!(s3, 3);
