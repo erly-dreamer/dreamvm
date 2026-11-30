@@ -916,10 +916,8 @@ fn run_exunit_mix(
 
 /// Record per-case verdicts for every selected test file, on both engines.
 ///
-/// `mix test --trace <file>` prints one line per case, which is the shape the
-/// corpus tier's `parse_exunit_trace` already reads -- the ExUnit output
-/// format is the same whether the suite belongs to Elixir or to a package, so
-/// this reuses that parser rather than growing a second one to keep in step.
+/// Each file runs under `mix test` with the corpus tier's recorder loaded, so a
+/// package case is identified and observed exactly as an Elixir one is.
 fn record_exunit_mix(
     root: &Path,
     package: &Package,
@@ -1083,45 +1081,38 @@ pub(crate) fn run_package_file(
     String,
 > {
     let started = std::time::Instant::now();
+    let engine = if run_engine == "cbeam" {
+        crate::corpus::Engine::CBeam
+    } else {
+        crate::corpus::Engine::Dream
+    };
     let mut command = if run_engine == "cbeam" {
-        let mut c = Command::new(elixir.executable("mix").map_err(|e| e.to_string())?);
-        c.arg("test");
-        c
+        Command::new(elixir.executable("elixir").map_err(|e| e.to_string())?)
     } else {
         let mut c = Command::new(crate::corpus::dream_binary(root)?);
-        c.args(["mix", "test"]);
+        c.arg("elixir");
         c
     };
-    if compile_engine != run_engine {
-        command.arg("--no-compile");
-    }
-    for tag in module_tags(&project.join(file)) {
-        command.arg("--include").arg(tag);
-    }
-    let output = command
-        .arg("--trace")
-        .arg(file)
+    command
         .current_dir(project)
         .env("MIX_ENV", "test")
         .env("MIX_BUILD_ROOT", build_root(compile_engine))
         .env("DREAMVM_LOG", "off")
-        .env("RUST_LOG", "off")
-        .output()
-        .map_err(|error| {
-            format!("running {file} compiled by {compile_engine} under {run_engine}: {error}")
-        })?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let parsed = crate::corpus::parse_exunit_trace(&text);
-    if parsed.is_empty() {
-        return Err(format!(
-            "{file} compiled by {compile_engine} under {run_engine} produced no per-test lines:\n{text}"
-        ));
+        .env("RUST_LOG", "off");
+    let mut mix_args = Vec::new();
+    if compile_engine != run_engine {
+        mix_args.push("--no-compile".to_owned());
     }
-    let _ = package;
+    for tag in module_tags(&project.join(file)) {
+        mix_args.push("--include".to_owned());
+        mix_args.push(tag);
+    }
+    mix_args.push(file.to_owned());
+    let mix_args: Vec<&str> = mix_args.iter().map(String::as_str).collect();
+    let label = format!("{}-{file}", package.name);
+    let parsed =
+        crate::corpus::run_recorded_package_tests(root, command, &label, engine, &mix_args)
+            .map_err(|e| format!("{file} compiled by {compile_engine} under {run_engine}: {e}"))?;
     Ok((parsed, started.elapsed()))
 }
 

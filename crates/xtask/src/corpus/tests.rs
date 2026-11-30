@@ -5,15 +5,17 @@ use std::collections::BTreeMap;
 use super::{Abort, AbortReason, SuiteId, Verdict, toml_key, toml_multiline};
 
 use super::baseline::{
-    BaselineProvenance, RecordedDream, diff_against_baseline, divergent_cases, incomplete_record,
-    parse_baseline, render_baseline, unrecorded_divergences,
+    BaselineProvenance, RecordedDream, diff_against_baseline, divergent_cases,
+    duplicate_divergences, incomplete_record, parse_baseline, render_baseline,
+    unrecorded_divergences,
 };
 use super::harvest::{
     SuiteLog, comparable_reasons, normalise_reason, parse_suite_log_text, unfinished_tail,
 };
 use super::inventory::engine_case_asymmetry;
 use super::run::{
-    DRIVER, Engine, driver_verdict, included_headers, parse_case_events, qualified_modules,
+    DRIVER, EXUNIT_CONFIGURE, EXUNIT_RECORDER, Engine, driver_verdict, events_path,
+    included_headers, parse_case_events, qualified_modules, run_recorded_exunit,
 };
 use super::status::{SuiteStatus, publish_status_pages, render_status, suite_status};
 
@@ -1206,7 +1208,7 @@ fn status_publishing_touches_only_generated_pages() {
 
 fn case_line(kind: &str, module: &str, name: &str) -> String {
     let hex = |text: &str| text.bytes().map(|b| format!("{b:02X}")).collect::<String>();
-    format!("\nDREAM-CASE {kind} {} {}\n", hex(module), hex(name))
+    format!("\nDREAM-CASE {kind} {} {} -\n", hex(module), hex(name))
 }
 
 /// Two modules' same-titled tests are two cases, and a title with newlines,
@@ -1327,4 +1329,156 @@ fn a_differing_verdict_without_a_row_is_reported() {
         .rsplit_once("\n[[suite.divergence]]")
         .expect("has a row");
     assert_eq!(unrecorded_divergences(before), vec!["b".to_owned()]);
+}
+
+/// One ExUnit file through the real runner on C BEAM: the recorder is loaded
+/// the way the corpus loads it, the run is bounded, and the collector decides
+/// whether it finished.
+fn record_fixture(source: &str, extra_config: &[&str]) -> (SuiteLog, Option<Abort>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = dir.path().join("fixture_test.exs");
+    std::fs::write(&fixture, source).expect("write fixture");
+    let elixir = dreamvm_test::toolchain::ElixirInstallation::discover().expect("pinned elixir");
+    let mut command = std::process::Command::new(elixir.executable("elixir").expect("elixir"));
+    // The corpus loads each app's test helper, which starts ExUnit, first.
+    command.args([
+        "-e",
+        "ExUnit.start()",
+        "-e",
+        EXUNIT_RECORDER,
+        "-e",
+        EXUNIT_CONFIGURE,
+    ]);
+    for config in extra_config {
+        command.args(["-e", config]);
+    }
+    command.arg("-r").arg(&fixture).current_dir(dir.path());
+    let events = events_path(dir.path(), "fixture", Engine::CBeam);
+    run_recorded_exunit(
+        &mut command,
+        &events,
+        Engine::CBeam,
+        Duration::from_secs(120),
+    )
+    .expect("collects")
+}
+
+/// Parameter instances, skipped and invalidated cases keep their own
+/// identities, and an ordinary failing run still counts as finished.
+#[test]
+fn the_collector_keeps_parameter_instances_and_states() {
+    let (log, aborted) = record_fixture(
+        r#"
+defmodule FixtureTest do
+  use ExUnit.Case, parameterize: [%{n: 1}, %{n: 2}]
+  test "same", %{n: n}, do: assert(n > 0)
+  @tag :skip
+  test "skipped", do: :ok
+  test "fails", do: assert(false)
+end
+defmodule InvalidTest do
+  use ExUnit.Case
+  setup_all do
+    raise "boom"
+  end
+  test "never runs", do: :ok
+end
+"#,
+        &[],
+    );
+    assert!(
+        aborted.is_none(),
+        "a failing run is not an abort: {:?}",
+        aborted.map(|a| a.detail)
+    );
+    let v = &log.verdicts;
+    assert_eq!(v["FixtureTest[%{n: 1}]: test same"], Verdict::Ok);
+    assert_eq!(v["FixtureTest[%{n: 2}]: test same"], Verdict::Ok);
+    assert_eq!(v["FixtureTest[%{n: 2}]: test skipped"], Verdict::Skipped);
+    assert_eq!(v["FixtureTest[%{n: 1}]: test fails"], Verdict::Failed);
+    assert_eq!(v["InvalidTest: test never runs"], Verdict::Failed);
+    assert_eq!(v.len(), 7);
+}
+
+/// A VM that exits before the last test, and ExUnit stopping at its failure
+/// limit, leave a prefix that must be recorded as an abort even though the
+/// suite-finished event may still arrive.
+#[test]
+fn the_collector_marks_early_exits_and_failure_limits_as_aborts() {
+    let (log, aborted) = record_fixture(
+        r#"
+defmodule HaltTest do
+  use ExUnit.Case
+  test "first", do: :ok
+  test "halts", do: System.halt(3)
+  test "last", do: :ok
+end
+"#,
+        &[],
+    );
+    assert_eq!(aborted.map(|a| a.reason), Some(AbortReason::Truncated));
+    assert!(log.verdicts.len() <= 1, "the prefix, never more");
+
+    let (log, aborted) = record_fixture(
+        r#"
+defmodule LimitTest do
+  use ExUnit.Case
+  test "a", do: assert(false)
+  test "b", do: assert(false)
+end
+"#,
+        &["ExUnit.configure(max_failures: 1)"],
+    );
+    assert_eq!(aborted.map(|a| a.reason), Some(AbortReason::Truncated));
+    assert_eq!(log.verdicts.len(), 1);
+}
+
+/// A baseline copied to a second path declares an identity that already has its
+/// canonical file; discovery names it instead of accepting both.
+#[test]
+fn discovery_rejects_a_baseline_copied_to_a_second_path() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");
+    let both = verdicts(&[("a", Verdict::Ok)]);
+    let text = render_baseline(
+        &suite,
+        &provenance(),
+        &both,
+        &both,
+        Duration::from_secs(300),
+        &[],
+        None,
+    );
+    let canonical = suite.baseline_path(root.path());
+    std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+    std::fs::write(&canonical, &text).unwrap();
+    assert_eq!(super::baselined_suites(root.path()).unwrap(), vec![suite]);
+
+    let copy = canonical.with_file_name("io_copy.toml");
+    std::fs::write(&copy, &text).unwrap();
+    let error = super::baselined_suites(root.path()).unwrap_err();
+    assert!(error.contains("io_copy.toml"), "{error}");
+}
+
+/// Two rows for one case would let the later classification hide the earlier.
+#[test]
+fn a_repeated_divergence_row_is_reported() {
+    let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");
+    let otp = verdicts(&[("a", Verdict::Ok)]);
+    let dream = verdicts(&[("a", Verdict::Failed)]);
+    let mut text = render_baseline(
+        &suite,
+        &provenance(),
+        &otp,
+        &dream,
+        Duration::from_secs(300),
+        &[],
+        None,
+    );
+    assert!(duplicate_divergences(&text).is_empty());
+    text.push_str(
+        "\n[[suite.divergence]]\ncase = \"a\"\notp = \"ok\"\ndream = \"failed\"\n\
+         classification = \"ADDRESS\"\nnote = \"\"\"\nclassified\n\"\"\"\n",
+    );
+    assert_eq!(duplicate_divergences(&text), vec!["a".to_owned()]);
 }

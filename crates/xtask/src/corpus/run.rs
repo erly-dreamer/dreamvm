@@ -16,7 +16,7 @@ use super::{Abort, AbortReason, SuiteId, Verdict, corpus_run_dir};
 /// reason this is a pair rather than an either: a suite killed at case 400 of
 /// 500 is carrying 400 real measurements, and throwing them away to report the
 /// abort loses more than it says.
-type RunOutcome = (SuiteLog, Option<Abort>);
+pub(crate) type RunOutcome = (SuiteLog, Option<Abort>);
 
 /// One engine's whole answer for one suite.
 pub(super) struct EngineRun {
@@ -1222,15 +1222,7 @@ fn run_elixir_suite(
         .ok_or_else(|| format!("no test_helper.exs under {}", cwd.display()))?
         .to_owned();
 
-    let events = corpus_run_dir(root).join(format!(
-        "{}-{}-{}.events",
-        suite.slug(),
-        engine_label(engine),
-        std::process::id()
-    ));
-    std::fs::create_dir_all(corpus_run_dir(root))
-        .and_then(|()| std::fs::write(&events, ""))
-        .map_err(|e| format!("creating {}: {e}", events.display()))?;
+    let events = events_path(root, &suite.slug(), engine);
     let mut command = match engine {
         Engine::CBeam => {
             let elixir = dreamvm_test::toolchain::ElixirInstallation::discover()
@@ -1249,7 +1241,7 @@ fn run_elixir_suite(
         // without the fixtures and configuration it expects.
         .args(["-r", &helper_relative])
         .args(["-e", EXUNIT_RECORDER])
-        .env("DREAM_CORPUS_EVENTS", &events)
+        .args(["-e", EXUNIT_CONFIGURE])
         .args(["-r", &relative])
         .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
@@ -1262,15 +1254,42 @@ fn run_elixir_suite(
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
         .current_dir(&cwd);
-    // A killed child's captured output is kept, not discarded: ExUnit's trace
-    // is written line by line as tests finish, so the output of a run that was
-    // stopped is the prefix that did run. That is the same recovery the Common
-    // Test runner gets from a partially-written `suite.log`.
-    //
-    // A NON-ZERO exit is deliberately not an abort here. ExUnit exits non-zero
-    // whenever any test fails, which is the ordinary case this tier exists to
-    // record.
-    let (text, aborted) = match crate::run_command_bounded(&mut command, budget) {
+    run_recorded_exunit(&mut command, &events, engine, budget)
+}
+
+/// The events file one recorded run writes, under the corpus work directory so
+/// an interrupted run's leftovers are swept with the rest of it.
+pub(crate) fn events_path(root: &Path, label: &str, engine: Engine) -> PathBuf {
+    corpus_run_dir(root).join(format!(
+        "{label}-{}-{}.events",
+        engine_label(engine),
+        std::process::id()
+    ))
+}
+
+/// Run an ExUnit command that has loaded [`EXUNIT_RECORDER`] and collect the
+/// verdicts it recorded.
+///
+/// A killed child's events are kept, not discarded: the recorder writes a line
+/// as each test finishes, so a run that was stopped leaves the prefix that did
+/// run, the same recovery the Common Test runner gets from a partially-written
+/// `suite.log`.
+///
+/// A NON-ZERO exit is deliberately not an abort. ExUnit exits non-zero whenever
+/// any test fails, which is the ordinary case this tier exists to record. What
+/// is an abort is a run the recorder never saw finish: the VM died, or ExUnit
+/// stopped early at its failure limit.
+pub(crate) fn run_recorded_exunit(
+    command: &mut Command,
+    events: &Path,
+    engine: Engine,
+    budget: Duration,
+) -> Result<RunOutcome, String> {
+    std::fs::create_dir_all(events.parent().unwrap_or(Path::new(".")))
+        .and_then(|()| std::fs::write(events, ""))
+        .map_err(|e| format!("creating {}: {e}", events.display()))?;
+    command.env("DREAM_CORPUS_EVENTS", events);
+    let (text, aborted) = match crate::run_command_bounded(command, budget) {
         Ok(output) => (
             format!(
                 "{}{}",
@@ -1284,19 +1303,16 @@ fn run_elixir_suite(
             Some(Abort::from_bounded(engine, &error)),
         ),
     };
-    let recorded = std::fs::read_to_string(&events)
+    let recorded = std::fs::read_to_string(events)
         .map_err(|e| format!("reading {}: {e}", events.display()))?;
-    let _ = std::fs::remove_file(&events);
+    let _ = std::fs::remove_file(events);
     let CaseEvents { verdicts, finished } = parse_case_events(&recorded)?;
-    // ExUnit exits non-zero whenever a test fails, so the exit status cannot
-    // say whether the run reached its end. The recorder's own closing line can:
-    // without it the cases above are a prefix, recorded as an abort.
     let aborted = match aborted {
         None if !finished => Some(Abort::new(
             engine,
             AbortReason::Truncated,
             format!(
-                "ExUnit never reported the suite finished; {} case(s) recovered. The \
+                "ExUnit did not run the suite to its end; {} case(s) recovered. The \
                  output's last lines:\n{}",
                 verdicts.len(),
                 tail_lines(&text, 20)
@@ -1305,6 +1321,52 @@ fn run_elixir_suite(
         aborted => aborted,
     };
     Ok((SuiteLog::verdicts_only(verdicts), aborted))
+}
+
+/// Run a package's `mix test` command with the recorder loaded and return its
+/// verdicts.
+///
+/// `command` is the engine's `elixir` launcher; this adds the recorder, the
+/// serial fixed-order configuration and the formatters, so a package suite is
+/// recorded exactly as an Elixir one is. A run that did not finish is an error,
+/// since a package baseline has no partial form.
+pub(crate) fn run_recorded_package_tests(
+    root: &Path,
+    mut command: Command,
+    label: &str,
+    engine: Engine,
+    mix_args: &[&str],
+) -> Result<BTreeMap<String, Verdict>, String> {
+    let recorder = corpus_run_dir(root).join("exunit-recorder.exs");
+    std::fs::create_dir_all(corpus_run_dir(root))
+        .and_then(|()| std::fs::write(&recorder, EXUNIT_RECORDER))
+        .map_err(|e| format!("writing {}: {e}", recorder.display()))?;
+    command
+        .arg("-r")
+        .arg(&recorder)
+        .args(["-S", "mix", "test"])
+        .args(["--formatter", "ExUnit.CLIFormatter"])
+        .args(["--formatter", "DreamCorpusRecorder"])
+        .args(["--max-cases", "1", "--seed", "0"])
+        .args(mix_args);
+    let events = events_path(root, label, engine);
+    let (log, aborted) =
+        run_recorded_exunit(&mut command, &events, engine, Duration::from_secs(45 * 60))?;
+    if let Some(abort) = aborted {
+        return Err(format!(
+            "{label} under {} did not finish ({}):\n{}",
+            engine_label(engine),
+            abort.reason.as_str(),
+            abort.detail
+        ));
+    }
+    if log.verdicts.is_empty() {
+        return Err(format!(
+            "{label} under {} ran no tests",
+            engine_label(engine)
+        ));
+    }
+    Ok(log.verdicts)
 }
 
 /// The last `count` lines of `text`.
@@ -1328,7 +1390,7 @@ fn tail_lines(text: &str, count: usize) -> String {
 /// on disk. `max_cases: 1` runs the suite serially and `seed: 0` keeps definition
 /// order, the same on both engines; `trace: true` would do the first but also
 /// makes every test timeout infinite, which hangs suites that test timeouts.
-const EXUNIT_RECORDER: &str = r#"
+pub(crate) const EXUNIT_RECORDER: &str = r#"
 defmodule DreamCorpusRecorder do
   use GenServer
   def init(_) do
@@ -1336,13 +1398,18 @@ defmodule DreamCorpusRecorder do
     # formatter starts first, is the one being recorded.
     try do
       Process.register(self(), :dream_corpus_recorder)
-      {:ok, File.open!(System.fetch_env!("DREAM_CORPUS_EVENTS"), [:append, :binary, :raw])}
+      {:ok, {File.open!(System.fetch_env!("DREAM_CORPUS_EVENTS"), [:append, :binary, :raw]), "-"}}
     rescue
       ArgumentError -> {:ok, nil}
     end
   end
   def handle_cast(_event, nil), do: {:noreply, nil}
-  def handle_cast({:test_finished, %ExUnit.Test{} = test}, file) do
+  # The module's parameters, not the test's: ExUnit reports skipped and
+  # excluded tests before it assigns parameters to them.
+  def handle_cast({:module_started, %{parameters: parameters}}, {file, _}) do
+    {:noreply, {file, if(parameters == %{}, do: "-", else: Base.encode16(inspect(parameters)))}}
+  end
+  def handle_cast({:test_finished, %ExUnit.Test{} = test}, {file, parameters} = state) do
     kind =
       case test.state do
         nil -> "ok"
@@ -1352,43 +1419,59 @@ defmodule DreamCorpusRecorder do
         {:excluded, _} -> "excluded"
       end
     :ok = :file.write(file, ["DREAM-CASE ", kind, " ", Base.encode16(inspect(test.module)), " ",
-                             Base.encode16(Atom.to_string(test.name)), "\n"])
-    {:noreply, file}
+                             Base.encode16(Atom.to_string(test.name)), " ", parameters, "\n"])
+    {:noreply, state}
   end
-  def handle_cast({:suite_finished, _}, file) do
+  def handle_cast(:max_failures_reached, {file, _} = state) do
+    :ok = :file.write(file, "DREAM-STOPPED\n")
+    {:noreply, state}
+  end
+  def handle_cast({:suite_finished, _}, {file, _} = state) do
     :ok = :file.write(file, "DREAM-SUITE-FINISHED\n")
-    {:noreply, file}
+    {:noreply, state}
   end
-  def handle_cast(_event, file), do: {:noreply, file}
+  def handle_cast(_event, state), do: {:noreply, state}
 end
-ExUnit.configure(max_cases: 1, seed: 0, formatters: [ExUnit.CLIFormatter, DreamCorpusRecorder])
 "#;
+
+/// Makes ExUnit run serially and in definition order, and report to the
+/// recorder as well as the console. Run after [`EXUNIT_RECORDER`] is loaded.
+pub(crate) const EXUNIT_CONFIGURE: &str = "ExUnit.configure(max_cases: 1, seed: 0, formatters: [ExUnit.CLIFormatter, DreamCorpusRecorder])";
 
 /// What the recorder reported for one run.
 pub(super) struct CaseEvents {
     pub(super) verdicts: BTreeMap<String, Verdict>,
-    /// Whether ExUnit reported the suite finished, as opposed to the run
-    /// stopping partway.
+    /// Whether ExUnit ran the suite to its end: it reported the suite finished
+    /// and did not stop early at its failure limit.
     pub(super) finished: bool,
 }
 
-/// Read the recorder's lines. A case is keyed `Module: test name`, so
-/// same-titled tests in different modules stay distinct; a key seen twice or a
-/// line that does not decode is an error, never a silent merge.
+/// Read the recorder's lines. A case is keyed `Module: test name`, or
+/// `Module[parameters]: test name` when the module is parameterized, so
+/// same-titled tests in different modules or parameter instances stay distinct;
+/// a key seen twice or a line that does not decode is an error, never a silent
+/// merge.
 pub(super) fn parse_case_events(text: &str) -> Result<CaseEvents, String> {
     let mut verdicts = BTreeMap::new();
     let mut finished = false;
+    let mut stopped = false;
     for line in text.lines() {
-        if line.trim_end() == "DREAM-SUITE-FINISHED" {
-            finished = true;
+        match line.trim_end() {
+            "DREAM-SUITE-FINISHED" => finished = true,
+            "DREAM-STOPPED" => stopped = true,
+            _ => {}
         }
         let Some(fields) = line.strip_prefix("DREAM-CASE ") else {
             continue;
         };
         let mut fields = fields.split(' ');
-        let (Some(kind), Some(module), Some(name), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(kind), Some(module), Some(name), Some(parameters), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             return Err(format!("malformed ExUnit recorder line: {line:?}"));
         };
         let verdict = match kind {
@@ -1398,12 +1481,19 @@ pub(super) fn parse_case_events(text: &str) -> Result<CaseEvents, String> {
             "skipped" | "excluded" => Verdict::Skipped,
             other => return Err(format!("unknown ExUnit case state {other:?}")),
         };
-        let key = format!("{}: {}", decode_hex(module)?, decode_hex(name)?);
+        let parameters = match parameters {
+            "-" => String::new(),
+            hex => format!("[{}]", decode_hex(hex)?),
+        };
+        let key = format!("{}{parameters}: {}", decode_hex(module)?, decode_hex(name)?);
         if verdicts.insert(key.clone(), verdict).is_some() {
             return Err(format!("ExUnit reported {key:?} twice"));
         }
     }
-    Ok(CaseEvents { verdicts, finished })
+    Ok(CaseEvents {
+        verdicts,
+        finished: finished && !stopped,
+    })
 }
 
 fn decode_hex(text: &str) -> Result<String, String> {
@@ -1419,61 +1509,4 @@ fn decode_hex(text: &str) -> Result<String, String> {
         })
         .collect::<Result<Vec<u8>, String>>()?;
     String::from_utf8(bytes).map_err(|e| format!("hex field is not UTF-8: {e}"))
-}
-
-/// Extract per-test verdicts from `mix test --trace` output, for package runs
-/// that cannot load [`EXUNIT_RECORDER`].
-///
-/// A completed test prints `* <name> (<time>ms)`; a failure is additionally
-/// listed as `N) <name> (<Module>)` in the failure section. Recording the
-/// failure section last lets it overwrite the completion line, so a test that
-/// ran and then failed is `failed` rather than `ok`.
-pub(crate) fn parse_exunit_trace(text: &str) -> BTreeMap<String, Verdict> {
-    let plain = strip_ansi(text);
-    let mut verdicts = BTreeMap::new();
-    for line in plain.lines() {
-        let trimmed = line.trim();
-        // A completed line interleaves the start and finish markers and ends
-        // with the source location, e.g.
-        //   * test to_string/1 [L#12]  * test to_string/1 (0.00ms) [L#12]
-        // so the name is what sits between the LAST `* ` and the timing --
-        // not the end of the line.
-        if let Some(marker) = trimmed.rfind("* ") {
-            let rest = &trimmed[marker + 2..];
-            if let Some(ms) = rest.find("ms)")
-                && let Some(open) = rest[..ms].rfind(" (")
-            {
-                verdicts.insert(rest[..open].trim().to_owned(), Verdict::Ok);
-            }
-        }
-    }
-    for line in plain.lines() {
-        let trimmed = line.trim();
-        let Some((index, rest)) = trimmed.split_once(") ") else {
-            continue;
-        };
-        if index.chars().all(|c| c.is_ascii_digit()) && !index.is_empty() {
-            let name = rest.rsplit_once(" (").map_or(rest, |(name, _)| name);
-            verdicts.insert(name.trim().to_owned(), Verdict::Failed);
-        }
-    }
-    verdicts
-}
-
-/// ExUnit colourises its output; the verdict parser wants plain text.
-fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            for next in chars.by_ref() {
-                if next.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }

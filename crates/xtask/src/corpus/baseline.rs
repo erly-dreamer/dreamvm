@@ -695,6 +695,32 @@ pub(crate) fn partial_record_summary(
     Ok(incomplete_record(&text).map(|record| record.summary()))
 }
 
+/// Cases with more than one `[[suite.divergence]]` row.
+///
+/// `retained_classifications` keys by case, so a second row would silently
+/// replace the first and the gate would read only one of two classifications.
+pub(crate) fn duplicate_divergences(text: &str) -> Vec<String> {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
+    let rows = value
+        .get("suite")
+        .and_then(toml::Value::as_array)
+        .and_then(|suites| suites.first())
+        .and_then(|entry| entry.get("divergence"))
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten();
+    for case in rows.filter_map(|row| row.get("case")?.as_str()) {
+        if !seen.insert(case) {
+            duplicates.insert(case.to_owned());
+        }
+    }
+    duplicates.into_iter().collect()
+}
+
 /// Cases whose recorded `otp` and `dream` verdicts differ but that have no
 /// `[[suite.divergence]]` row.
 ///

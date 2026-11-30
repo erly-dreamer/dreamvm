@@ -60,8 +60,8 @@ pub(crate) use baseline::write_baseline;
 use baseline::{compare_to_baseline, partial_record_summary};
 pub(crate) use harvest::SuiteLog;
 pub(crate) use inventory::{cmd_check_corpus_classification, cmd_corpus_coverage};
-use run::{Engine, dispatch, engine_label};
-pub(crate) use run::{dream_binary, parse_exunit_trace};
+pub(crate) use run::{Engine, dream_binary, run_recorded_package_tests};
+use run::{dispatch, engine_label};
 pub(crate) use run_all::{cmd_corpus_regen_all, cmd_corpus_run_all};
 pub(crate) use status::cmd_corpus_status;
 
@@ -472,11 +472,20 @@ pub(crate) fn cmd_corpus(args: &[String]) -> Result<(), String> {
         Some("regen") => {
             let suite = suite.ok_or("usage: cargo xtask corpus regen <suite>")?;
             let suite = resolve_suite(&root, suite)?;
-            // A re-record waits twice the budget the last record earned, not
-            // the first-record ceiling: a suite that used to finish in a
-            // minute and now hangs is a timeout to record, not 45 minutes to
-            // sit through.
-            let ceiling = recorded_budget(&root, &suite)?.map_or(UNBUDGETED_CEILING, |b| b * 2);
+            // The first-record ceiling, except that an Elixir suite already
+            // recorded whole is expected back in a fraction of it: twice its
+            // budget, so a suite that used to take a minute and now hangs is a
+            // timeout to record, not 45 minutes to sit through. A partial
+            // record's budget is derived from a timeout, so it never feeds back.
+            let ceiling = match recorded_budget(&root, &suite)? {
+                Some(budget)
+                    if suite.corpus == "elixir"
+                        && partial_record_summary(&root, &suite)?.is_none() =>
+                {
+                    (budget * 2).min(UNBUDGETED_CEILING)
+                }
+                _ => UNBUDGETED_CEILING,
+            };
             let otp = dispatch(&root, &suite, Engine::CBeam, ceiling)?;
             let dream = dispatch(&root, &suite, Engine::Dream, ceiling)?;
             // Budget from the slower engine with generous headroom: the point

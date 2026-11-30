@@ -8,8 +8,8 @@ use crate::otp_matrix::OtpMatrix;
 use crate::workspace::workspace_root;
 
 use super::baseline::{
-    incomplete_record, partial_record_summary, retained_classifications, suite_entry,
-    unrecorded_divergences,
+    duplicate_divergences, incomplete_record, partial_record_summary, retained_classifications,
+    suite_entry, unrecorded_divergences,
 };
 use super::harvest::is_ct_fixture;
 use super::{SuiteId, baselined_suites};
@@ -342,6 +342,12 @@ pub(crate) fn cmd_check_corpus_classification() -> Result<(), String> {
             }
             suite_wide += 1;
             continue;
+        }
+        if let Some(case) = duplicate_divergences(&text).first() {
+            return Err(format!(
+                "{}: more than one divergence row for {case:?}; keep one, with its classification",
+                suite.qualified()
+            ));
         }
         for case in unrecorded_divergences(&text) {
             unclassified.push((suite.qualified(), case));
