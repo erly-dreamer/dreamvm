@@ -664,4 +664,39 @@ mod tests {
             })
             .unwrap();
     }
+
+    #[test]
+    fn external_funs_hash_by_name_and_reject_unreadable_fields() {
+        let atoms = AtomTable::with_bootstrap();
+        let lists = atoms.intern("lists");
+        let map = atoms.intern("map");
+        let unknown = u32::MAX - 1;
+        let export_fun = |heap: &mut crate::region::HeapMut<'_>, m: u32, f: u32, arity: i64| {
+            let packed = (u64::from(m) << 32) | u64::from(f);
+            heap.alloc_closure(CLOSURE_FLAG_EXT_FUN, packed, &[RawWord::small(arity)])
+        };
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        let ((valid, bad_module, bad_function, bad_arity), _) = owner
+            .with_heap_mut(|heap| {
+                (
+                    export_fun(heap, lists, map, 2),
+                    export_fun(heap, unknown, map, 2),
+                    export_fun(heap, lists, unknown, 2),
+                    export_fun(heap, lists, map, -1),
+                )
+            })
+            .unwrap();
+        owner
+            .with_turn_read(valid, |read, _| {
+                // `erlang:phash2(fun lists:map/2)` on OTP 29.1.2.
+                assert_eq!(phash2_turn_read(read, &atoms, valid), Ok(34_981_515));
+                for bad in [bad_module, bad_function, bad_arity] {
+                    assert!(matches!(
+                        phash2_turn_read(read, &atoms, bad),
+                        Err(HashError::InvalidSource { .. })
+                    ));
+                }
+            })
+            .unwrap();
+    }
 }
