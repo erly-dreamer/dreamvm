@@ -1191,11 +1191,11 @@ pub(crate) fn wire_seq_token(token: &DetachedSeqTraceToken) -> DetachedTerm {
 
 /// `{seq_trace, Label, {Kind, {LastCnt, Serial}, From, To, Msg}}`, as
 /// `seq_trace_output` reports an event (`erl_trace.c`), with a fourth
-/// timestamp element when `token_flags` ask for one, as `erl_tracer` appends it.
+/// timestamp element when `token`'s flags ask for one, as `erl_tracer` appends
+/// it. The event carries `token`'s label.
 pub(crate) fn seq_trace_event(
     atoms: &AtomTable,
-    token_flags: u8,
-    label: &DetachedTerm,
+    token: &DetachedSeqTraceToken,
     kind: &str,
     (lastcnt, serial): (u64, u64),
     from: &DetachedTerm,
@@ -1223,9 +1223,9 @@ pub(crate) fn seq_trace_event(
                 msg_w,
             ],
         );
-        let label = label.materialize_into(owner);
+        let label = token.label.materialize_into(owner);
         let seq_trace = RawWord::atom(atoms.intern("seq_trace"));
-        match dreamvm_core_actor::TraceStamp::for_seq_token(token_flags) {
+        match dreamvm_core_actor::TraceStamp::for_seq_token(token.flags) {
             Some(stamp) => {
                 let stamp = stamp.alloc(owner);
                 alloc_tuple_on_owner(owner, &[seq_trace, label, info, stamp])
@@ -2302,8 +2302,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 for (serial, msg) in [(seq.first_serial, &request), (token.serial, &args_det)] {
                     let event = seq_trace_event(
                         atoms,
-                        token.flags,
-                        &token.label,
+                        token,
                         "send",
                         (token.lastcnt, serial),
                         &DetachedTerm::immediate(caller_pid),

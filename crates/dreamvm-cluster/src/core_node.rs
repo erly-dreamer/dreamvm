@@ -6575,8 +6575,7 @@ fn trace_spawn_request_receipt(
     if token.flags & dreamvm_core_actor::seq_trace_flags::SEQ_RECEIVE != 0 {
         let event = crate::vm_hooks::seq_trace_event(
             &shared.atoms,
-            token.flags,
-            &token.label,
+            token,
             "receive",
             (token.lastcnt, token.serial.saturating_sub(1)),
             &token.sender,
@@ -6638,8 +6637,7 @@ fn traced_spawn_refusal(
             let reply = traced_spawn_reply(shared, seq, "error", RawWord::atom(reason));
             let event = crate::vm_hooks::seq_trace_event(
                 &shared.atoms,
-                token.flags,
-                &token.label,
+                token,
                 "send",
                 (received, token.serial),
                 &node,
@@ -6681,8 +6679,7 @@ fn traced_spawn_acceptance(
             let reply = traced_spawn_reply(shared, seq, "ok", child_pid);
             let event = crate::vm_hooks::seq_trace_event(
                 &shared.atoms,
-                token.flags,
-                &token.label,
+                token,
                 "send",
                 (received, token.serial),
                 &child,
@@ -6700,8 +6697,7 @@ fn traced_spawn_acceptance(
         if token.flags & dreamvm_core_actor::seq_trace_flags::SEQ_RECEIVE != 0 {
             let event = crate::vm_hooks::seq_trace_event(
                 &shared.atoms,
-                token.flags,
-                &token.label,
+                token,
                 "receive",
                 (token.lastcnt, token.serial),
                 &token.sender,
@@ -7306,8 +7302,7 @@ fn apply_peer_cmd(
                 for (serial, to) in traced {
                     let event = crate::vm_hooks::seq_trace_event(
                         atoms,
-                        token.flags,
-                        &token.label,
+                        &token,
                         "send",
                         (token.lastcnt, serial),
                         &token.sender,
