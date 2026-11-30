@@ -433,6 +433,26 @@ main(_) ->
     Pr("ctl_err_big_neg",          unicode:characters_to_list([-(1 bsl 100)])),
     Pr("ctl_err_negative",         unicode:characters_to_list([[-7], $b])),
 
+    %% --- large binary leaves (beyond one scheduling slice) ---
+    Big = binary:copy(<<"a", 195, 169, 226, 130, 172, 240, 159, 152, 128>>, 30000),
+    Pr("big_ctb_list", erlang:phash2(unicode:characters_to_binary([Big, $z]))),
+    Pr("big_ctl", erlang:phash2(unicode:characters_to_list(Big))),
+    Pr("big_ctl_latin1", erlang:phash2(unicode:characters_to_list(Big, latin1))),
+    Pr("big_ctb_same", erts_debug:same(Big, unicode:characters_to_binary(Big))),
+    Pr("big_ctb_singleton_same", erts_debug:same(Big, unicode:characters_to_binary([Big]))),
+    Pr("big_ctb3_same", erts_debug:same(Big, unicode:characters_to_binary(Big, utf8, utf8))),
+    Pr("big_ctb3_latin1", erlang:phash2(unicode:characters_to_binary(Big, latin1, unicode))),
+    Pr("big_ctb_utf16", erlang:phash2(unicode:characters_to_binary(
+        unicode:characters_to_binary(Big, utf8, utf16), utf16))),
+    Pr("big_ctb_utf32le", erlang:phash2(unicode:characters_to_list(
+        unicode:characters_to_binary(Big, utf8, {utf32, little}), {utf32, little}))),
+    Cut = fun(N, Tail) -> <<(binary:copy(<<"a">>, N))/binary, Tail/binary>> end,
+    [Pr("big_err_" ++ integer_to_list(N),
+        {erlang:phash2(unicode:characters_to_binary(Cut(N, <<226, 130, $x, $y>>))),
+         erlang:phash2(unicode:characters_to_list(Cut(N, <<240, 159, 152>>)))})
+     || N <- [131065, 131066, 131067, 131068, 200000]],
+    Pr("big_inc", erlang:phash2(unicode:characters_to_list(Cut(300000, <<226, 130>>)))),
+
     %% --- unicode:bom_to_encoding/1 ---
     Pr("bom_utf8",     unicode:bom_to_encoding(<<239, 187, 191, 104, 105>>)),
     Pr("bom_utf16be",  unicode:bom_to_encoding(<<254, 255, 0, 65>>)),

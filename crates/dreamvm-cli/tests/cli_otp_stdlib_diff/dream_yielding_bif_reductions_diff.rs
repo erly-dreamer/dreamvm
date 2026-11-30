@@ -111,11 +111,14 @@ preempt() ->
     HugeBin = binary:copy(<<"abcdefghij">>, 200000),
     HugeChars = lists:duplicate(200000, 16#e9),
     HugeSub = binary:copy(<<"hello world ">>, 80000),
+    HugeUtf8 = binary:copy(<<"a", 195, 169, 226, 130, 172>>, 400000),
     Workloads = [
         {lists_reverse, fun() -> lists:reverse(HugeSeq) end},
         {maps_from_list, fun() -> maps:from_list(HugePairs) end},
         {md5, fun() -> erlang:md5(HugeBin) end},
         {characters_to_binary, fun() -> unicode:characters_to_binary(HugeChars) end},
+        {characters_to_binary_leaf, fun() -> unicode:characters_to_binary([HugeUtf8, $z]) end},
+        {characters_to_list_leaf, fun() -> unicode:characters_to_list(HugeUtf8) end},
         {re_run, fun() -> re:run(HugeSub, "zzz") end}
     ],
     lists:foreach(

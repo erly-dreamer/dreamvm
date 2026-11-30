@@ -32,6 +32,19 @@ fn call_uni(
     name: &str,
     args: &[RawWord],
 ) -> RawWord {
+    call_uni_steps(owner, atoms, ets, name, args, 64).0
+}
+
+/// Calls `unicode:Name(Args...)` and resumes any yield with `budget`
+/// reductions a step; returns the result and the number of resumed steps.
+fn call_uni_steps(
+    owner: &mut RegionOwner,
+    atoms: &Arc<AtomTable>,
+    ets: &Arc<EtsRegistry>,
+    name: &str,
+    args: &[RawWord],
+    budget: u32,
+) -> (RawWord, usize) {
     let entry = uni_bif(name, args.len() as u8);
     let mut cold = ColdResourceTable::new();
     owner
@@ -43,19 +56,23 @@ fn call_uni(
                 .collect();
             let ret = (entry.func)(&mut env, &bv);
             if let Ok(val) = ret.into_result() {
-                return val.raw();
+                return (val.raw(), 0);
             }
             match take_pending_cold_outcome().map(|b| *b) {
                 Some(BifColdOutcome::Yield {
                     mut work,
                     mut roots,
-                }) => loop {
-                    match work.step(env.ctx, env.atoms, &mut cold, &mut roots, 64) {
-                        CoreYieldStep::Complete { result, .. } => return result,
-                        CoreYieldStep::BudgetExhausted { .. } => {}
-                        _ => panic!("unexpected yield step"),
+                }) => {
+                    let mut steps = 0;
+                    loop {
+                        steps += 1;
+                        match work.step(env.ctx, env.atoms, &mut cold, &mut roots, budget) {
+                            CoreYieldStep::Complete { result, .. } => return (result, steps),
+                            CoreYieldStep::BudgetExhausted { .. } => {}
+                            _ => panic!("unexpected yield step"),
+                        }
                     }
-                },
+                }
                 other => panic!("unexpected error/cold outcome for unicode:{name}: {other:?}"),
             }
         })
@@ -473,4 +490,201 @@ fn streamed_utf8_preserves_pending_scalar_across_yield_boundary() {
     assert_eq!(bytes.len(), 32_767 + 2);
     assert!(bytes[..32_767].iter().all(|&b| b == b'a'));
     assert_eq!(&bytes[32_767..], &[0xC3, 0xA9]);
+}
+
+fn smalls(owner: &RegionOwner, list: RawWord) -> Vec<u32> {
+    read_list(owner, list)
+        .into_iter()
+        .map(|w| u32::try_from(w.as_small().expect("small")).expect("code point"))
+        .collect()
+}
+
+/// A binary leaf larger than one step decodes in windows: the conversion
+/// yields, and a scalar cut at any window edge is decoded exactly once.
+#[test]
+fn large_binary_leaves_yield_and_decode_scalars_across_window_edges() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(4 * 1024 * 1024, 4096);
+    let text = "a\u{e9}\u{20ac}\u{1F600}".repeat(20_000);
+    let code_points: Vec<u32> = text.chars().map(u32::from).collect();
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let latin1: Vec<u8> = (0..=255u8).cycle().take(150_000).collect();
+    let latin1_as_utf8: Vec<u8> = latin1
+        .iter()
+        .map(|&b| char::from(b))
+        .collect::<String>()
+        .into_bytes();
+    let latin1_atom = RawWord::atom(atoms.intern("latin1"));
+    let utf16_atom = RawWord::atom(atoms.intern("utf16"));
+
+    for budget in [1, 7, 64] {
+        let bin = alloc_bin(&mut owner, text.as_bytes());
+        let z = RawWord::small(i64::from(b'z'));
+        let list = alloc_list(&mut owner, &[bin, z]);
+        let (res, steps) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_binary",
+            &[list],
+            budget,
+        );
+        assert!(steps > 1, "budget {budget}: a large leaf yields");
+        let mut expected = text.clone().into_bytes();
+        expected.push(b'z');
+        assert_eq!(read_bin(&owner, res), Some(expected), "budget {budget}");
+
+        let (res, steps) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_list",
+            &[bin],
+            budget,
+        );
+        assert!(steps > 1, "budget {budget}: characters_to_list yields");
+        assert_eq!(smalls(&owner, res), code_points, "budget {budget}");
+
+        let wide = alloc_bin(&mut owner, &utf16);
+        let (res, _) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_binary",
+            &[wide, utf16_atom],
+            budget,
+        );
+        assert_eq!(read_bin(&owner, res).as_deref(), Some(text.as_bytes()));
+
+        let narrow = alloc_bin(&mut owner, &latin1);
+        let (res, _) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_binary",
+            &[narrow, latin1_atom],
+            budget,
+        );
+        assert_eq!(read_bin(&owner, res), Some(latin1_as_utf8.clone()));
+    }
+}
+
+/// An invalid or truncated scalar deep in a large leaf ends conversion with
+/// the converted prefix and the leaf's unconverted remainder.
+#[test]
+fn large_binary_leaf_reports_a_deep_error_and_a_terminal_fragment() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(4 * 1024 * 1024, 4096);
+    let text = "\u{20ac}x".repeat(50_000);
+    let error_tag = RawWord::atom(dreamvm_core_word::ATOM_ERROR);
+    let incomplete_tag = RawWord::atom(atoms.intern("incomplete"));
+
+    let mut bad = text.clone().into_bytes();
+    bad.extend_from_slice(&[0xFF, b't', b'a', b'i', b'l']);
+    let bad_bin = alloc_bin(&mut owner, &bad);
+    let mut cut = text.clone().into_bytes();
+    cut.extend_from_slice(&[0xE2, 0x82]);
+    let cut_bin = alloc_bin(&mut owner, &cut);
+
+    for budget in [1, 64] {
+        let (res, steps) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_binary",
+            &[bad_bin],
+            budget,
+        );
+        assert!(steps > 1);
+        let (tag, prefix, rest) = read_tuple3(&owner, res);
+        assert_eq!(tag, error_tag);
+        assert_eq!(read_bin(&owner, prefix).as_deref(), Some(text.as_bytes()));
+        assert_eq!(
+            read_bin(&owner, rest),
+            Some(vec![0xFF, b't', b'a', b'i', b'l'])
+        );
+
+        let (res, _) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_list",
+            &[bad_bin],
+            budget,
+        );
+        let (tag, prefix, rest) = read_tuple3(&owner, res);
+        assert_eq!(tag, error_tag);
+        assert_eq!(
+            smalls(&owner, prefix),
+            text.chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read_bin(&owner, rest),
+            Some(vec![0xFF, b't', b'a', b'i', b'l'])
+        );
+
+        let (res, _) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_binary",
+            &[cut_bin],
+            budget,
+        );
+        let (tag, prefix, rest) = read_tuple3(&owner, res);
+        assert_eq!(tag, incomplete_tag);
+        assert_eq!(read_bin(&owner, prefix).as_deref(), Some(text.as_bytes()));
+        assert_eq!(read_bin(&owner, rest), Some(vec![0xE2, 0x82]));
+    }
+}
+
+/// Valid UTF-8 given as a sole binary comes back as that binary, also when
+/// validating it takes several steps.
+#[test]
+fn large_valid_utf8_binary_is_returned_itself_after_yielding() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(4 * 1024 * 1024, 4096);
+    let bin = alloc_bin(&mut owner, "\u{e9}a".repeat(100_000).as_bytes());
+    let singleton = alloc_list(&mut owner, &[bin]);
+    for input in [bin, singleton] {
+        let (res, steps) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_binary",
+            &[input],
+            8,
+        );
+        assert!(steps > 1);
+        assert_eq!(res, bin);
+    }
+}
+
+/// A malformed scalar cut by a window edge is reported where it starts, with
+/// the rest of the leaf, as when the whole leaf is decoded at once.
+#[test]
+fn malformed_scalar_across_a_window_edge_keeps_its_error_position() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(4 * 1024 * 1024, 4096);
+    let error_tag = RawWord::atom(dreamvm_core_word::ATOM_ERROR);
+    // The first inline window ends a few bytes short of 128 KiB.
+    for before in 131_060..131_072 {
+        let mut bytes = vec![b'a'; before];
+        bytes.extend_from_slice(&[0xE2, 0x82]);
+        bytes.extend_from_slice(&[b'x'; 100]);
+        let bin = alloc_bin(&mut owner, &bytes);
+        let (res, _) = call_uni_steps(&mut owner, &atoms, &ets, "characters_to_list", &[bin], 4);
+        let (tag, prefix, rest) = read_tuple3(&owner, res);
+        assert_eq!(tag, error_tag, "{before}");
+        assert_eq!(read_list(&owner, prefix).len(), before);
+        assert_eq!(
+            read_bin(&owner, rest).as_deref(),
+            Some(&bytes[before..]),
+            "{before}"
+        );
+    }
 }
