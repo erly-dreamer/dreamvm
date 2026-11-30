@@ -838,7 +838,6 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-resources",
  "ed25519-dalek",
- "erly-etf",
  "erly-symbols",
  "ghash",
  "hmac",
@@ -869,7 +868,6 @@ dependencies = [
  "sm4",
  "x25519-dalek",
  "x448",
- "x509-parser",
  "zstd",
 ]
 
