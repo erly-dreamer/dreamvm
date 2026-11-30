@@ -103,6 +103,12 @@ stop_here(X) ->
         "arguments": { "threadId": 1 }
     })));
     input.extend_from_slice(&encode_dap(&json!({
+        "seq": 60,
+        "type": "request",
+        "command": "reverseContinue",
+        "arguments": { "threadId": 1 }
+    })));
+    input.extend_from_slice(&encode_dap(&json!({
         "seq": 6,
         "type": "request",
         "command": "continue",
@@ -168,6 +174,38 @@ stop_here(X) ->
         stack_str.contains("[elided] dap_target:tail_hop/2"),
         "missing ShadowRing elided frame in {stack_str}"
     );
+
+    // The elided frame carries the source location of the recorded call.
+    let frames_json = &st_resp["body"]["stackFrames"];
+    let elided = frames_json
+        .as_array()
+        .and_then(|f| {
+            f.iter().find(|f| {
+                f["name"]
+                    .as_str()
+                    .is_some_and(|n| n.contains("[elided] dap_target:tail_hop"))
+            })
+        })
+        .expect("elided frame");
+    assert!(
+        elided["source"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("dap_target.erl")),
+        "elided frame has no source: {elided}"
+    );
+    assert!(
+        elided["line"].as_u64().unwrap_or(0) > 0,
+        "elided frame has no line: {elided}"
+    );
+
+    // Rewinding to the launch state reports `entry`, not a breakpoint.
+    let back = frames
+        .iter()
+        .position(|f| f["command"] == "reverseContinue")
+        .expect("reverseContinue response");
+    assert_eq!(frames[back]["success"], true, "{:?}", frames[back]);
+    assert_eq!(frames[back + 1]["event"], "stopped");
+    assert_eq!(frames[back + 1]["body"]["reason"], "entry");
 
     // Verify `dreamvm debug freeze <pid> --scope node` without `--dev-mode` refuses cleanly:
     let refused = Command::new(bin)

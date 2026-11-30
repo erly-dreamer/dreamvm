@@ -496,8 +496,8 @@ impl SourceIndex {
     }
 }
 
-/// Scheduler index in the pid word that `lease_suspender_word` mints for debugger leases.
-const LEASE_SUSPENDER_SCHED: u16 = 0xFFFE;
+/// Module, function and arguments of the launched call.
+type LaunchSpec = (String, String, Vec<DetachedTerm>);
 
 /// Live embedded `CoreVm` DAP session state backing `dreamvm debug dap`.
 pub(crate) struct DapSession {
@@ -511,10 +511,91 @@ pub(crate) struct DapSession {
     active_leases: Vec<u64>,
     source_to_mod: SourceIndex,
     target_pid: Option<RawWord>,
-    launch_spec: Option<(String, String, Vec<DetachedTerm>)>,
+    launch_spec: Option<LaunchSpec>,
     seq: u64,
     dap_turn_cursor: usize,
     dap_checkpoints: Vec<DapSliceCheckpoint>,
+}
+
+/// Spawns the launched call on `cluster` with break and shadow-stack recording armed.
+/// Both control signals target the slot the spawn just reserved.
+fn spawn_debuggee(cluster: &mut SimCluster, (m, f, args): &LaunchSpec) -> RawWord {
+    let pid = cluster.spawn_beam_mfa(m, f, args);
+    let _ = cluster.dir.send_signal(
+        pid,
+        dreamvm_core_actor::SignalEnvelope::DebugControl(
+            dreamvm_core_actor::DebugControlOp::ArmBreak { on: true },
+        ),
+    );
+    let _ = cluster.dir.send_signal(
+        pid,
+        dreamvm_core_actor::SignalEnvelope::DebugControl(
+            dreamvm_core_actor::DebugControlOp::ArmShadow {
+                head_cap: dreamvm_core_actor::SHADOW_HEAD_CAP,
+                tail_cap: dreamvm_core_actor::SHADOW_TAIL_CAP,
+                backtrace_depth: Some(32),
+                include_in_beam_stacktrace: false,
+            },
+        ),
+    );
+    for shard in &mut cluster.shards {
+        shard.drain_spawns_and_signals();
+    }
+    pid
+}
+
+/// Releases every debugger freeze lease on `cluster`. Holds a process took itself
+/// with `erlang:suspend_process/1` are pids, not lease tokens, and stay in place.
+fn thaw_cluster(cluster: &mut SimCluster) {
+    let leases: Vec<u64> = cluster
+        .dir
+        .debug_freezes
+        .active_leases()
+        .into_iter()
+        .map(|l| l.lease_id)
+        .collect();
+    for lid in leases.iter().copied() {
+        if let Some(lease) = cluster.dir.debug_freezes.thaw_lease(lid) {
+            let suspender = dreamvm_core_exec::dream_debug::lease_suspender_word(lease.lease_id);
+            for p in lease.frozen_pids {
+                let _ = cluster.dir.send_signal(
+                    p,
+                    dreamvm_core_actor::SignalEnvelope::Suspend(
+                        dreamvm_core_actor::SuspendSignal::Demonitor { suspender },
+                    ),
+                );
+            }
+        }
+    }
+    // A lease that expired inside the cluster is gone from the registry but its
+    // token can still be held.
+    let mut stale: Vec<(RawWord, RawWord)> = Vec::new();
+    for shard in &cluster.shards {
+        for actor in shard.slots.iter().flatten() {
+            if let Some(cold) = actor.exec.cold_suspended.as_deref() {
+                for &suspender in &cold.suspended_by {
+                    if dreamvm_core_exec::dream_debug::is_lease_suspender(suspender) {
+                        stale.push((actor.hot.pid, suspender));
+                    }
+                }
+            }
+        }
+    }
+    for (pid, suspender) in &stale {
+        let _ = cluster.dir.send_signal(
+            *pid,
+            dreamvm_core_actor::SignalEnvelope::Suspend(
+                dreamvm_core_actor::SuspendSignal::Demonitor {
+                    suspender: *suspender,
+                },
+            ),
+        );
+    }
+    if !leases.is_empty() || !stale.is_empty() {
+        for shard in &mut cluster.shards {
+            shard.drain_spawns_and_signals();
+        }
+    }
 }
 
 impl DapSession {
@@ -674,30 +755,19 @@ impl DapSession {
             .collect()
     }
 
-    /// Arms break and shadow-stack recording on the debuggee.
-    fn arm_debuggee(&mut self, pid: RawWord) -> Result<(), String> {
-        let break_armed = self.cluster.dir.send_signal(
-            pid,
-            dreamvm_core_actor::SignalEnvelope::DebugControl(
-                dreamvm_core_actor::DebugControlOp::ArmBreak { on: true },
-            ),
+    fn reset_cluster(&mut self) {
+        self.cluster = SimCluster::with_code_and_atoms(
+            1,
+            1,
+            Arc::clone(&self.code_server),
+            Arc::clone(&self.atoms),
         );
-        let shadow_armed = self.cluster.dir.send_signal(
-            pid,
-            dreamvm_core_actor::SignalEnvelope::DebugControl(
-                dreamvm_core_actor::DebugControlOp::ArmShadow {
-                    head_cap: dreamvm_core_actor::SHADOW_HEAD_CAP,
-                    tail_cap: dreamvm_core_actor::SHADOW_TAIL_CAP,
-                    backtrace_depth: Some(32),
-                    include_in_beam_stacktrace: false,
-                },
-            ),
-        );
-        if break_armed && shadow_armed {
-            Ok(())
-        } else {
-            Err("debuggee_not_reachable_for_arming".to_owned())
-        }
+        // The replaced cluster owned the target, leases and history.
+        self.target_pid = None;
+        self.launch_spec = None;
+        self.active_leases.clear();
+        self.dap_turn_cursor = 0;
+        self.dap_checkpoints.clear();
     }
 
     fn launch(&mut self, args: &Value) -> Result<(), String> {
@@ -710,7 +780,8 @@ impl DapSession {
             }
             _ => None,
         };
-        if let Some(beam_dir) = args.get("beamPath").and_then(Value::as_str) {
+        let new_code = args.get("beamPath").and_then(Value::as_str);
+        if let Some(beam_dir) = new_code {
             self.beam_paths.push(PathBuf::from(beam_dir));
             let mut cs_mut = CodeServer::new();
             if self.dev_mode {
@@ -721,27 +792,15 @@ impl DapSession {
                 Self::preload_path(&self.atoms, &mut cs_mut, &mut self.source_to_mod, p);
             }
             self.code_server = Arc::new(cs_mut);
-            self.cluster = SimCluster::with_code_and_atoms(
-                1,
-                1,
-                Arc::clone(&self.code_server),
-                Arc::clone(&self.atoms),
-            );
-            // The replaced cluster owned the target, leases and history.
-            self.target_pid = None;
-            self.launch_spec = None;
-            self.active_leases.clear();
-            self.dap_turn_cursor = 0;
-            self.dap_checkpoints.clear();
         }
-        if let Some((mod_s, fun_s, call_args)) = spawn {
-            let pid = self.cluster.spawn_beam_mfa(&mod_s, &fun_s, &call_args);
-            self.arm_debuggee(pid)?;
-            self.launch_spec = Some((mod_s, fun_s, call_args));
-            self.target_pid = Some(pid);
-            for shard in &mut self.cluster.shards {
-                shard.drain_spawns_and_signals();
-            }
+        // A launch starts from a fresh cluster and history, so rewinding can
+        // replay exactly the one launched call.
+        if new_code.is_some() || spawn.is_some() {
+            self.reset_cluster();
+        }
+        if let Some(spec) = spawn {
+            self.target_pid = Some(spawn_debuggee(&mut self.cluster, &spec));
+            self.launch_spec = Some(spec);
             self.capture_dap_slice_checkpoint(true);
         }
         Ok(())
@@ -749,9 +808,15 @@ impl DapSession {
 
     /// Processes a single DAP request JSON object and returns `(responses_and_events, should_exit)`.
     pub(crate) fn handle_dap_request(&mut self, req: &Value) -> (Vec<Value>, bool) {
-        let req_seq = req.get("seq").and_then(Value::as_u64).unwrap_or(0);
-        let Some(cmd) = req.get("command").and_then(Value::as_str) else {
-            let resp = self.error_response(req_seq, "", "malformed_request:missing_command");
+        let req_seq = req.get("seq").and_then(Value::as_u64);
+        let cmd = req.get("command").and_then(Value::as_str);
+        let (Some(req_seq), Some(cmd)) = (req_seq, cmd) else {
+            let what = if req_seq.is_none() { "seq" } else { "command" };
+            let resp = self.error_response(
+                req_seq.unwrap_or(0),
+                cmd.unwrap_or(""),
+                &format!("malformed_request:missing_{what}"),
+            );
             return (vec![resp], false);
         };
         let args = req.get("arguments").unwrap_or(&Value::Null);
@@ -942,6 +1007,19 @@ impl DapSession {
                         "success": true,
                         "command": cmd
                     }));
+                    if self.target_pid.is_some() {
+                        let ev_seq = self.next_seq();
+                        out.push(json!({
+                            "seq": ev_seq,
+                            "type": "event",
+                            "event": "stopped",
+                            "body": {
+                                "reason": "pause",
+                                "threadId": self.thread_id_of(self.target_pid),
+                                "allThreadsStopped": self.freeze_scope == FreezeScope::Node
+                            }
+                        }));
+                    }
                 }
             }
             "threads" => {
@@ -991,7 +1069,7 @@ impl DapSession {
                     "command": cmd,
                     "body": {
                         "scopes": [
-                            { "name": "X registers & state", "variablesReference": 1, "expensive": false }
+                            { "name": "Inline X registers & state", "variablesReference": 1, "expensive": false }
                         ]
                     }
                 }));
@@ -1016,11 +1094,11 @@ impl DapSession {
                     "seq": seq,
                     "type": "response",
                     "request_seq": req_seq,
-                    "success": restored,
+                    "success": restored.is_ok(),
                     "command": cmd,
-                    "message": if restored { Value::Null } else { json!("at_initial_checkpoint") }
+                    "message": restored.err().map_or(Value::Null, |m| json!(m))
                 }));
-                if restored {
+                if restored.is_ok() {
                     let ev_seq = self.next_seq();
                     out.push(json!({
                         "seq": ev_seq,
@@ -1034,7 +1112,7 @@ impl DapSession {
                             } else {
                                 "step"
                             },
-                            "threadId": self.stopped_thread_id(),
+                            "threadId": self.thread_id_of(self.target_pid),
                             "allThreadsStopped": self.freeze_scope == FreezeScope::Node
                         }
                     }));
@@ -1116,89 +1194,35 @@ impl DapSession {
     }
 
     fn thaw_dap_suspensions(&mut self) {
-        let leases: Vec<u64> = self
-            .cluster
-            .dir
-            .debug_freezes
-            .active_leases()
-            .into_iter()
-            .map(|l| l.lease_id)
-            .collect();
-        for lid in leases.iter().copied() {
-            if let Some(lease) = self.cluster.dir.debug_freezes.thaw_lease(lid) {
-                let suspender =
-                    dreamvm_core_exec::dream_debug::lease_suspender_word(lease.lease_id);
-                for p in lease.frozen_pids {
-                    let _ = self.cluster.dir.send_signal(
-                        p,
-                        dreamvm_core_actor::SignalEnvelope::Suspend(
-                            dreamvm_core_actor::SuspendSignal::Demonitor { suspender },
-                        ),
-                    );
-                }
-            }
-        }
+        thaw_cluster(&mut self.cluster);
         self.active_leases.clear();
-
-        let mut extra_suspenders: Vec<(RawWord, RawWord)> = Vec::new();
-        for shard in &self.cluster.shards {
-            for actor in shard.slots.iter().flatten() {
-                if let Some(cold) = actor.exec.cold_suspended.as_deref() {
-                    // Only lease suspenders belong to the debugger; a process the
-                    // debuggee suspended with `erlang:suspend_process/1` stays suspended.
-                    for &suspender in &cold.suspended_by {
-                        if matches!(suspender.as_pid(), Some((LEASE_SUSPENDER_SCHED, _, _))) {
-                            extra_suspenders.push((actor.hot.pid, suspender));
-                        }
-                    }
-                }
-            }
-        }
-        for (pid, suspender) in &extra_suspenders {
-            let _ = self.cluster.dir.send_signal(
-                *pid,
-                dreamvm_core_actor::SignalEnvelope::Suspend(
-                    dreamvm_core_actor::SuspendSignal::Demonitor {
-                        suspender: *suspender,
-                    },
-                ),
-            );
-        }
-        if !leases.is_empty() || !extra_suspenders.is_empty() {
-            for shard in &mut self.cluster.shards {
-                shard.drain_spawns_and_signals();
-            }
-        }
     }
 
-    fn restore_previous_dap_checkpoint(&mut self, breakpoint_only: bool) -> bool {
+    /// Rewinds to an earlier checkpoint in place when its world still matches, or by
+    /// replaying the launched call on a staged cluster. History, leases, target and
+    /// cluster change only once a rewind has succeeded; a replay that cannot reach
+    /// the checkpoint leaves the live session as it was.
+    fn restore_previous_dap_checkpoint(
+        &mut self,
+        breakpoint_only: bool,
+    ) -> Result<(), &'static str> {
         let cur = self.dap_turn_cursor;
-        let idx_opt = self
+        let idx = self
             .dap_checkpoints
             .iter()
             .enumerate()
             .rev()
             .find(|(_, cp)| cp.turn < cur && (!breakpoint_only || cp.is_breakpoint))
             .map(|(i, _)| i)
-            .or_else(|| (!self.dap_checkpoints.is_empty() && cur > 0).then_some(0));
-        let Some(idx) = idx_opt else {
-            return false;
-        };
+            .or_else(|| (!self.dap_checkpoints.is_empty() && cur > 0).then_some(0))
+            .ok_or("at_initial_checkpoint")?;
         let cp = self.dap_checkpoints[idx].clone();
-        self.dap_checkpoints.truncate(idx + 1);
 
-        let leases: Vec<u64> = self
-            .cluster
-            .dir
-            .debug_freezes
-            .active_leases()
-            .into_iter()
-            .map(|l| l.lease_id)
-            .collect();
-        for lid in leases {
-            let _ = self.cluster.dir.debug_freezes.thaw_lease(lid);
+        // The checkpoint's world fingerprint was taken with its leases active,
+        // so the registry is cleared before it is compared.
+        for lease in self.cluster.dir.debug_freezes.active_leases() {
+            let _ = self.cluster.dir.debug_freezes.thaw_lease(lease.lease_id);
         }
-        self.active_leases.clear();
 
         let can_restore_in_place = cp.in_place_valid
             && self.cluster.dir.world_state_fingerprint() == cp.world_fingerprint
@@ -1221,57 +1245,63 @@ impl DapSession {
         if can_restore_in_place {
             let cs = Arc::clone(&self.code_server);
             let shard = &mut self.cluster.shards[0];
-            shard.run_queue = cp.run_queue;
-            shard.timer_wheel = cp.timer_wheel;
-            let mut all_ok = true;
-            for (slot_idx, actor_cp) in &cp.actors {
-                if let Some(Some(actor)) = shard.slots.get_mut(*slot_idx as usize)
-                    && !actor
-                        .restore_slice_checkpoint(actor_cp, |mid| cs.get_arc_by_id(mid).cloned())
-                {
-                    all_ok = false;
-                    break;
+            shard.run_queue = cp.run_queue.clone();
+            shard.timer_wheel = cp.timer_wheel.clone();
+            let all_ok = cp.actors.iter().all(|(slot_idx, actor_cp)| {
+                match shard.slots.get_mut(*slot_idx as usize) {
+                    Some(Some(actor)) => actor
+                        .restore_slice_checkpoint(actor_cp, |mid| cs.get_arc_by_id(mid).cloned()),
+                    _ => true,
                 }
-            }
+            });
             if all_ok {
-                self.dap_turn_cursor = cp.turn;
-                return true;
+                self.commit_rewind(idx, cp.turn);
+                return Ok(());
             }
         }
 
-        let Some((mod_s, fun_s, call_args)) = self.launch_spec.clone() else {
-            return false;
-        };
-        self.cluster = SimCluster::with_code_and_atoms(
+        // Stage the replay: the live cluster is replaced only when it reaches the turn.
+        let spec = self.launch_spec.clone().ok_or("replay_unavailable")?;
+        let mut staged = SimCluster::with_code_and_atoms(
             1,
             1,
             Arc::clone(&self.code_server),
             Arc::clone(&self.atoms),
         );
-        let pid = self.cluster.spawn_beam_mfa(&mod_s, &fun_s, &call_args);
-        if self.arm_debuggee(pid).is_err() {
-            return false;
-        }
-        self.target_pid = Some(pid);
-        for shard in &mut self.cluster.shards {
-            shard.drain_spawns_and_signals();
-        }
-        self.dap_turn_cursor = 0;
-        for _ in 0..cp.turn {
-            self.thaw_dap_suspensions();
-            if !self.cluster.step_one_cluster_turn(1_000) {
+        let pid = spawn_debuggee(&mut staged, &spec);
+        let mut turns = 0;
+        while turns < cp.turn {
+            thaw_cluster(&mut staged);
+            if !staged.step_one_cluster_turn(1_000) {
                 break;
             }
-            self.dap_turn_cursor += 1;
+            turns += 1;
         }
         // Replay is deterministic; a run that goes quiet early did not reach the
-        // checkpoint, so it must not be reported as a restore.
-        self.dap_turn_cursor == cp.turn
+        // checkpoint, so it is not a restore.
+        if turns != cp.turn {
+            return Err("replay_diverged");
+        }
+        self.cluster = staged;
+        self.target_pid = Some(pid);
+        self.commit_rewind(idx, cp.turn);
+        Ok(())
     }
 
+    fn commit_rewind(&mut self, checkpoint_idx: usize, turn: usize) {
+        self.dap_checkpoints.truncate(checkpoint_idx + 1);
+        self.active_leases.clear();
+        self.dap_turn_cursor = turn;
+    }
+
+    /// Steps until a breakpoint freezes a process, the program ends, or the budget
+    /// is spent, and reports which of those happened. A freeze the client asked for
+    /// with `pause` was already reported by that request.
     fn step_and_emit_stop(&mut self, out: &mut Vec<Value>) {
+        /// Turns one request may run; one more turn tells whether the program ended on the last.
+        const STEP_BUDGET: usize = 10_000;
         let mut quiescent = false;
-        for _ in 0..10_000 {
+        for _ in 0..=STEP_BUDGET {
             if self.cluster.dir.debug_freezes.has_active_leases() {
                 break;
             }
@@ -1284,61 +1314,57 @@ impl DapSession {
                 self.capture_dap_slice_checkpoint(false);
             }
         }
-        let ev_seq = self.next_seq();
-        if self.cluster.dir.debug_freezes.has_active_leases() {
-            self.capture_dap_slice_checkpoint(true);
-            out.push(json!({
-                "seq": ev_seq,
-                "type": "event",
-                "event": "stopped",
-                "body": {
-                    "reason": "breakpoint",
-                    "threadId": self.stopped_thread_id(),
-                    "allThreadsStopped": self.freeze_scope == FreezeScope::Node
-                }
-            }));
-        } else if quiescent {
-            out.push(json!({
-                "seq": ev_seq,
-                "type": "event",
-                "event": "terminated"
-            }));
-        } else {
-            // The step budget ran out with work still runnable: the program has
-            // not terminated, so report a pause the client can continue from.
-            out.push(json!({
-                "seq": ev_seq,
-                "type": "event",
-                "event": "stopped",
-                "body": {
-                    "reason": "pause",
-                    "description": "step budget exhausted",
-                    "threadId": self.stopped_thread_id(),
-                    "allThreadsStopped": false
-                }
-            }));
-        }
-    }
-
-    /// The `threads` id of the frozen lease holder, or of the launch target.
-    fn stopped_thread_id(&self) -> u64 {
-        let holder = self
+        let hit = self
             .cluster
             .dir
             .debug_freezes
             .active_leases()
-            .first()
-            .map(|l| l.holder_pid)
-            .or(self.target_pid);
-        holder
-            .and_then(|h| {
-                self.cluster
-                    .dir
-                    .all_live_pids()
-                    .iter()
-                    .position(|&p| p == h)
-            })
-            .map_or(1, |idx| idx as u64 + 1)
+            .into_iter()
+            .find(|l| !self.active_leases.contains(&l.lease_id));
+        let (event, body) = if let Some(lease) = hit {
+            self.capture_dap_slice_checkpoint(true);
+            let frozen = lease.frozen_pids.first().copied();
+            (
+                "stopped",
+                json!({
+                    "reason": "breakpoint",
+                    "threadId": self.thread_id_of(frozen),
+                    "allThreadsStopped": self.freeze_scope == FreezeScope::Node
+                }),
+            )
+        } else if self.cluster.dir.debug_freezes.has_active_leases() {
+            return;
+        } else if quiescent {
+            ("terminated", Value::Null)
+        } else {
+            (
+                "stopped",
+                json!({
+                    "reason": "pause",
+                    "description": "step budget exhausted",
+                    "threadId": self.thread_id_of(self.target_pid),
+                    "allThreadsStopped": false
+                }),
+            )
+        };
+        let seq = self.next_seq();
+        let mut ev = json!({ "seq": seq, "type": "event", "event": event });
+        if !body.is_null() {
+            ev["body"] = body;
+        }
+        out.push(ev);
+    }
+
+    /// The `threads` id of `pid`, or 1 when it is not a live thread.
+    fn thread_id_of(&self, pid: Option<RawWord>) -> u64 {
+        pid.and_then(|h| {
+            self.cluster
+                .dir
+                .all_live_pids()
+                .iter()
+                .position(|&p| p == h)
+        })
+        .map_or(1, |idx| idx as u64 + 1)
     }
 
     fn collect_dap_stack_frames(&self) -> Vec<Value> {
@@ -2137,10 +2163,25 @@ mod tests {
     }
 
     #[test]
-    fn request_without_command_is_rejected() {
-        let resp = one_response(&mut session(), json!({ "seq": 4, "type": "request" }));
-        assert_eq!(resp["success"], false);
-        assert_eq!(resp["request_seq"], 4);
+    fn malformed_envelopes_are_rejected_without_dispatch() {
+        for (req, missing) in [
+            (json!({ "seq": 4, "type": "request" }), "command"),
+            (json!({ "type": "request", "command": "initialize" }), "seq"),
+        ] {
+            let mut s = session();
+            let (out, exit) = s.handle_dap_request(&req);
+            assert!(!exit);
+            assert_eq!(
+                out.len(),
+                1,
+                "no initialized event or other dispatch: {out:?}"
+            );
+            assert_eq!(out[0]["success"], false);
+            assert_eq!(
+                out[0]["message"],
+                format!("malformed_request:missing_{missing}")
+            );
+        }
     }
 
     #[test]
@@ -2199,5 +2240,234 @@ mod tests {
         index.recorded.insert("a.erl".into(), 2);
         assert_eq!(index.get("a.erl"), Some(2));
         assert_eq!(index.get("missing.erl"), None);
+    }
+
+    const FIXTURE: &str = "-module(dap_misc).
+-export([quick/0, loop/1, hold/0, waiter/0]).
+quick() -> ok.
+loop(0) -> ok;
+loop(N) -> erlang:yield(), loop(N - 1).
+hold() ->
+    _ = spawn(dap_misc, waiter, []),
+    loop(100000).
+waiter() -> receive stop -> ok end.
+";
+
+    fn erlc(dir: &Path, module: &str, source: &str) {
+        let src = dir.join(format!("{module}.erl"));
+        std::fs::write(&src, source).expect("write erl");
+        let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+        let mut cmd = std::process::Command::new(otp.executable("erlc").expect("erlc"));
+        cmd.arg("-o").arg(dir).arg(&src);
+        let run = dreamvm_test::toolchain::run_bounded(cmd, std::time::Duration::from_secs(60));
+        assert!(
+            !run.timed_out && run.status.success(),
+            "erlc: {}",
+            run.combined()
+        );
+    }
+
+    fn launched(function: &str, args: Value) -> (tempfile::TempDir, DapSession) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        erlc(dir.path(), "dap_misc", FIXTURE);
+        let mut s = session();
+        let resp = one_response(
+            &mut s,
+            json!({ "seq": 1, "command": "launch", "arguments": {
+                "beamPath": dir.path().to_str().unwrap(),
+                "module": "dap_misc", "function": function, "args": args } }),
+        );
+        assert_eq!(resp["success"], true, "{resp}");
+        (dir, s)
+    }
+
+    fn events(out: &[Value]) -> Vec<&Value> {
+        out.iter().filter(|v| v["type"] == "event").collect()
+    }
+
+    #[test]
+    fn a_pause_request_reports_pause_and_configuration_done_adds_no_breakpoint() {
+        let (_dir, mut s) = launched("loop", json!([100000]));
+        let (out, _) = s.handle_dap_request(&json!({ "seq": 2, "command": "pause" }));
+        let ev = events(&out);
+        assert_eq!(ev.len(), 1, "{out:?}");
+        assert_eq!(ev[0]["body"]["reason"], "pause");
+        let (out, _) = s.handle_dap_request(&json!({ "seq": 3, "command": "configurationDone" }));
+        assert!(events(&out).is_empty(), "already stopped by pause: {out:?}");
+    }
+
+    #[test]
+    fn an_exhausted_step_budget_pauses_and_a_finished_program_terminates() {
+        let (_dir, mut s) = launched("loop", json!([100000]));
+        let (out, _) = s.handle_dap_request(&json!({ "seq": 2, "command": "configurationDone" }));
+        let ev = events(&out);
+        assert_eq!(ev[0]["event"], "stopped");
+        assert_eq!(ev[0]["body"]["reason"], "pause");
+        assert_eq!(ev[0]["body"]["description"], "step budget exhausted");
+
+        let (_dir, mut s) = launched("quick", json!([]));
+        let (out, _) = s.handle_dap_request(&json!({ "seq": 2, "command": "configurationDone" }));
+        assert_eq!(events(&out)[0]["event"], "terminated");
+    }
+
+    #[test]
+    fn a_program_that_ends_on_the_last_budgeted_turn_terminates() {
+        let run = |n: usize| {
+            let (_dir, mut s) = launched("loop", json!([n]));
+            let (out, _) =
+                s.handle_dap_request(&json!({ "seq": 2, "command": "configurationDone" }));
+            (events(&out)[0].clone(), s.dap_turn_cursor)
+        };
+        // Turns the program needs beyond one per call.
+        let (ev, cursor) = run(100);
+        assert_eq!(ev["event"], "terminated");
+        let overhead = cursor - 100;
+        // Finishing on exactly the 10,000th turn is a finished program.
+        let (ev, cursor) = run(10_000 - overhead);
+        assert_eq!(cursor, 10_000);
+        assert_eq!(ev["event"], "terminated");
+        // One more turn of work is a pause.
+        let (ev, _) = run(10_001 - overhead);
+        assert_eq!(ev["body"]["reason"], "pause");
+    }
+
+    #[test]
+    fn a_second_launch_starts_fresh_history_and_cluster() {
+        let (_dir, mut s) = launched("loop", json!([100000]));
+        s.handle_dap_request(&json!({ "seq": 2, "command": "configurationDone" }));
+        assert!(s.dap_turn_cursor > 0 && s.dap_checkpoints.len() > 1);
+        let resp = one_response(
+            &mut s,
+            json!({ "seq": 3, "command": "launch", "arguments": {
+                "module": "dap_misc", "function": "quick", "args": [] } }),
+        );
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(s.dap_turn_cursor, 0);
+        assert_eq!(s.dap_checkpoints.len(), 1);
+        let back = one_response(&mut s, json!({ "seq": 4, "command": "stepBack" }));
+        assert_eq!(back["success"], false);
+        assert_eq!(back["message"], "at_initial_checkpoint");
+        assert_eq!(s.cluster.dir.all_live_pids().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_rewind_leaves_the_session_alone() {
+        let (_dir, mut s) = launched("quick", json!([]));
+        s.handle_dap_request(&json!({ "seq": 2, "command": "configurationDone" }));
+        // A checkpoint past the end of the program: the staged replay goes quiet
+        // before reaching it.
+        s.dap_checkpoints.push(DapSliceCheckpoint {
+            turn: 1_000,
+            is_breakpoint: true,
+            in_place_valid: false,
+            world_fingerprint: 0,
+            run_queue: VecDeque::new(),
+            timer_wheel: s.cluster.shards[0].timer_wheel.clone(),
+            actors: Vec::new(),
+        });
+        s.dap_turn_cursor = 2_000;
+        let target = s.target_pid;
+        let history = s.dap_checkpoints.len();
+        let back = one_response(&mut s, json!({ "seq": 3, "command": "reverseContinue" }));
+        assert_eq!(back["success"], false, "{back}");
+        assert_eq!(back["message"], "replay_diverged");
+        assert_eq!(s.dap_checkpoints.len(), history);
+        assert_eq!(s.dap_turn_cursor, 2_000);
+        assert_eq!(s.target_pid, target);
+    }
+
+    #[test]
+    fn continue_releases_only_debugger_leases_not_a_beam_suspension() {
+        let (_dir, mut s) = launched("hold", json!([]));
+        for _ in 0..20 {
+            s.cluster.step_one_cluster_turn(1_000);
+        }
+        let target = s.target_pid.expect("launched");
+        let waiter = s
+            .cluster
+            .dir
+            .all_live_pids()
+            .into_iter()
+            .find(|&p| p != target)
+            .expect("the program spawned a second process");
+        // The signal `erlang:suspend_process/1` sends: the target holds `waiter`.
+        assert!(s.cluster.dir.send_signal(
+            waiter,
+            dreamvm_core_actor::SignalEnvelope::Suspend(
+                dreamvm_core_actor::SuspendSignal::Monitor { suspender: target },
+            ),
+        ));
+        // Freezing the waiter as well gives it a lease token next to the pid hold.
+        let lid = s.cluster.dir.debug_freezes.register_lease(
+            FreezeScope::Process,
+            waiter,
+            vec![waiter],
+            s.cluster.virtual_ms(),
+            s.lease_ms,
+        );
+        s.cluster.dir.send_signal(
+            waiter,
+            dreamvm_core_actor::SignalEnvelope::Suspend(
+                dreamvm_core_actor::SuspendSignal::Monitor {
+                    suspender: dreamvm_core_exec::dream_debug::lease_suspender_word(lid),
+                },
+            ),
+        );
+        for shard in &mut s.cluster.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let holds = |s: &DapSession| -> Vec<RawWord> {
+            s.cluster.shards[0]
+                .slots
+                .iter()
+                .flatten()
+                .find(|a| a.hot.pid == waiter)
+                .and_then(|a| a.exec.cold_suspended.as_deref())
+                .map(|c| c.suspended_by.to_vec())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            holds(&s).len(),
+            2,
+            "pid hold and lease token: {:?}",
+            holds(&s)
+        );
+
+        s.thaw_dap_suspensions();
+        assert_eq!(
+            holds(&s),
+            vec![target],
+            "only the program's own pid hold is left"
+        );
+        assert!(!s.cluster.dir.debug_freezes.has_active_leases());
+    }
+
+    #[test]
+    fn recorded_names_beat_file_stem_aliases_in_either_load_order() {
+        for first_beam in ["aaa.beam", "zzz.beam"] {
+            let src = tempfile::tempdir().expect("tempdir");
+            erlc(
+                src.path(),
+                "first",
+                "-module(first).\n-export([f/0]).\nf() -> 1.\n",
+            );
+            erlc(
+                src.path(),
+                "other",
+                "-module(other).\n-export([g/0]).\ng() -> 2.\n",
+            );
+            // `first.erl` is recorded by module `first`; the file named
+            // `first.beam` holds module `other`, so it only infers that alias.
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::copy(src.path().join("first.beam"), dir.path().join(first_beam)).unwrap();
+            std::fs::copy(src.path().join("other.beam"), dir.path().join("first.beam")).unwrap();
+            let s = DapSession::new(FreezeScope::Process, 0, false, &[dir.path().to_path_buf()]);
+            let first = s.atoms.lookup("first").expect("module first loaded");
+            assert_eq!(
+                s.resolve_module_for_source("first.erl"),
+                Some(first),
+                "{first_beam}"
+            );
+        }
     }
 }

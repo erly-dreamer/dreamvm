@@ -19,12 +19,21 @@ use crate::interp::InterpTurnEnv;
 
 type BifResult = Result<RawWord, Result<usize, TurnOutcome>>;
 
-/// Synthetic suspender PID word representing `FreezeLease` `lease_id` inside
-/// `ColdSuspendedState.suspended_by` (`sched_id == 0xFFFE`, disjoint from all real shards).
+/// Suspender token for `FreezeLease` `lease_id` inside
+/// `ColdSuspendedState.suspended_by`. It is a negative small integer, so it is never a
+/// pid: a process's own `suspend_process/1` holds are pids, and
+/// [`is_lease_suspender`] tells the two apart.
 #[inline]
 #[must_use]
 pub fn lease_suspender_word(lease_id: u64) -> RawWord {
-    RawWord::local_pid(0xFFFE, 1, (lease_id & 0xFFFF_FFFF) as u32)
+    RawWord::small(-1 - (lease_id & 0xFFFF_FFFF) as i64)
+}
+
+/// Whether `suspender` is a lease token minted by [`lease_suspender_word`].
+#[inline]
+#[must_use]
+pub fn is_lease_suspender(suspender: RawWord) -> bool {
+    suspender.as_small().is_some_and(|n| n < 0)
 }
 
 /// Evaluates `dreamvm_debug:*` BIFs inside the scheduler kernel. Charlist and
