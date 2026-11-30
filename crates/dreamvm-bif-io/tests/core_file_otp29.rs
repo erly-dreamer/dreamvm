@@ -7,10 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use dreamvm_bif_io::core_file::{
-    CoreDirtyIoOp, CoreFileBifRegistry, CoreFileRegistry, set_core_file_dirty_offload_threshold,
-    take_pending_dirty_io, with_core_file_registry,
-};
+use dreamvm_bif_io::core_file::{CoreFileBifRegistry, CoreFileRegistry, with_core_file_registry};
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
@@ -573,22 +570,6 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
             owner.young[rfi_exist.ptr_index() + 2],
             RawWord::atom(atoms.intern("badarg"))
         );
-
-        // Pre-read metadata dirty-I/O offload check (`Major #5`)
-        set_core_file_dirty_offload_threshold(Some(4));
-        let cold_ret = call_file_ret(
-            &mut owner,
-            &atoms,
-            &ets,
-            pid_owner,
-            ("prim_file", "read_file", 1),
-            |ctx| vec![alloc_binary_raw(&mut ctx.heap, &probe_bytes)],
-        );
-        set_core_file_dirty_offload_threshold(None);
-        assert!(cold_ret.is_cold_outcome());
-        let desc = take_pending_dirty_io().expect("expected ReadFile dirty-IO descriptor");
-        assert_eq!(desc.op, CoreDirtyIoOp::ReadFile);
-        assert_eq!(desc.byte_len, 13);
     });
 }
 

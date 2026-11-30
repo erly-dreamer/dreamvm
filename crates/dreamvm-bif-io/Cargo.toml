@@ -9,7 +9,7 @@ description = "Filesystem, networking, os_mon, and Erlang port BIF implementatio
 
 [features]
 default = ["fs", "net", "os-mon", "ports"]
-fs = ["dep:dreamvm-core-bif", "dep:dreamvm-core-heap", "dep:dreamvm-core-word", "dep:dreamvm-resources", "dep:erly-symbols", "dep:inventory", "dep:libc", "dep:nix", "dep:rustix", "dep:chrono", "dep:erly-inspect"]
+fs = ["dep:dreamvm-core-bif", "dep:dreamvm-core-heap", "dep:dreamvm-core-word", "dep:dreamvm-nif", "dep:dreamvm-resources", "dep:erly-symbols", "dep:inventory", "dep:libc", "dep:nix", "dep:rustix", "dep:chrono", "dep:erly-inspect"]
 net = ["dep:dreamvm-core-bif", "dep:dreamvm-core-heap", "dep:dreamvm-core-word", "dep:dreamvm-nif", "dep:dreamvm-resources", "dep:erly-etf", "dep:erly-symbols", "dep:inventory", "dep:rustix", "dep:socket2", "dep:libc", "dep:nix"]
 os-mon = ["dep:dreamvm-core-bif", "dep:dreamvm-core-heap", "dep:dreamvm-core-word", "dep:dreamvm-resources", "dep:erly-symbols", "dep:inventory", "dep:rustix", "dep:erly-etf", "dep:num-bigint", "dep:num-traits"]
 ports = [

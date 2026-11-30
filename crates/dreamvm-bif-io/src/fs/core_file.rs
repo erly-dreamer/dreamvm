@@ -9,8 +9,9 @@
 //! - `<= 64 B` inline `HeapBin` and `> 64 B` zero-copy `RefcBin` via `alloc_binary_raw`,
 //! - Two-word `HDR_COLD_HANDLE` file handles backed by [`SharedColdResourceTable`] with
 //!   lock-free drop-outside-mutex resource reclamation and explicit per-instance byte/op counters,
-//! - Zero `Handle::block_on` on scheduler threads (synchronous fast path + optional
-//!   [`CoreDirtyIoDescriptor`] offload descriptor returning [`BifRet::cold_outcome()`]),
+//! - Zero `Handle::block_on` on scheduler threads: host reads, writes, and other calls that
+//!   can wait on the filesystem run on the dirty I/O pool while the caller parks, as OTP's
+//!   `prim_file` NIFs run on its dirty I/O schedulers,
 //! - Explicit `TAG_OVERFLOW`, `HDR_BIG_INT`, and `MAX_*` `SystemLimit` guards before `Vec` allocs.
 
 use std::cell::RefCell;
@@ -44,6 +45,7 @@ use dreamvm_core_word::{
     NIL_RAW, RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_MASK, TAG_OVERFLOW, TAG_SMALL,
     TAG_TUPLE,
 };
+use dreamvm_nif::typed_bif::{TypedDirtySchedule, run_dirty_job};
 use erly_inspect::file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 
 use crate::fs::encoding::FilenameWarningMode;
@@ -60,73 +62,13 @@ pub const MAX_FILE_IO_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_FILE_LIST_ELEMS: usize = 4 * 1024 * 1024;
 /// Hard cap on nested iodata/list recursion depth.
 pub const MAX_FILE_TERM_DEPTH: usize = 512;
-/// Default byte threshold above which dirty-IO offload may stash a [`CoreDirtyIoDescriptor`].
-pub const DEFAULT_DIRTY_IO_THRESHOLD_BYTES: usize = 64 * 1024;
-
-/// Dirty-I/O operation kind captured by [`CoreDirtyIoDescriptor`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoreDirtyIoOp {
-    /// Whole-file read (`read_file_nif` / `read_file`).
-    ReadFile,
-    /// Handle read (`read_nif` / `read`).
-    Read,
-    /// Handle write (`write_nif` / `write`).
-    Write,
-    /// Positioned read (`pread_nif` / `pread`).
-    Pread,
-    /// Positioned write (`pwrite_nif` / `pwrite`).
-    Pwrite,
-}
-
-/// Compact descriptor stashed in TLS when a caller enables dirty-I/O offload for heavy transfers
-/// and a BIF returns `0x67D` (`BifRet::is_cold_outcome()`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoreDirtyIoDescriptor {
-    /// Operation kind.
-    pub op: CoreDirtyIoOp,
-    /// Optional `(slot_idx, generation)` of the [`CoreFileResource`] in [`CoreFileRegistry`].
-    pub handle: Option<(u32, u32)>,
-    /// Optional offset (for `Pread`/`Pwrite`).
-    pub offset: u64,
-    /// Byte length requested (or target max bytes).
-    pub byte_len: usize,
-    /// Path bytes if the operation was path-based (`ReadFile`).
-    pub path: Option<Vec<u8>>,
-}
 
 thread_local! {
-    static PENDING_DIRTY_IO: RefCell<Option<CoreDirtyIoDescriptor>> = const { RefCell::new(None) };
     static THREAD_FILE_REGISTRY: RefCell<Option<Arc<CoreFileRegistry>>> = const { RefCell::new(None) };
-    static DIRTY_OFFLOAD_CONFIG: RefCell<Option<usize>> = const { RefCell::new(None) };
 }
 
 static GLOBAL_FILE_REGISTRY: LazyLock<Arc<CoreFileRegistry>> =
     LazyLock::new(|| Arc::new(CoreFileRegistry::new()));
-
-/// Enables or disables thread-local dirty-I/O descriptor offloading above `threshold_bytes`.
-///
-/// When `Some(threshold)` is active, transfers with `byte_len > threshold` stash a
-/// [`CoreDirtyIoDescriptor`] and return `BifRet::cold_outcome()` (`0x77D`).
-/// When `None` (default), operations execute inline without blocking any async executor.
-pub fn set_core_file_dirty_offload_threshold(threshold_bytes: Option<usize>) -> Option<usize> {
-    DIRTY_OFFLOAD_CONFIG.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), threshold_bytes))
-}
-
-fn current_dirty_offload_threshold() -> Option<usize> {
-    DIRTY_OFFLOAD_CONFIG.with(|cell| *cell.borrow())
-}
-
-fn stash_pending_dirty_io(desc: CoreDirtyIoDescriptor) {
-    PENDING_DIRTY_IO.with(|cell| {
-        *cell.borrow_mut() = Some(desc);
-    });
-}
-
-/// Takes any pending [`CoreDirtyIoDescriptor`] stashed by the last `0x67D` cold return.
-#[must_use]
-pub fn take_pending_dirty_io() -> Option<CoreDirtyIoDescriptor> {
-    PENDING_DIRTY_IO.with(|cell| cell.borrow_mut().take())
-}
 
 /// Installs or clears the thread-local [`CoreFileRegistry`] on a scheduler worker thread.
 pub fn set_thread_core_file_registry(registry: Option<Arc<CoreFileRegistry>>) {
@@ -911,17 +853,18 @@ impl CoreFileResource {
 
     /// Closes the underlying OS `File` outside the mutex guard (Guardrail #11).
     pub fn close_file(&self) -> bool {
-        let taken = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.take()
-        };
-        let was_open = taken.is_some();
+        self.take_backing().is_some()
+    }
+
+    /// Closes the handle, handing its backing to the caller to release.
+    fn take_backing(&self) -> Option<CoreFileBacking> {
+        let taken = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.decrement_open_once();
-        drop(taken);
-        was_open
+        taken
     }
 }
 
@@ -2418,7 +2361,13 @@ fn resolve_preopen_path(
     Ok(cur)
 }
 
-fn read_file_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>, PosixError> {
+/// Serves a whole-file read that does not read the host path: from the
+/// bundle hooks or a policy that answers without the host. `None` when the
+/// path is a host path for the caller to read.
+fn read_file_without_host(
+    reg: &CoreFileRegistry,
+    path: &Path,
+) -> Option<Result<Vec<u8>, PosixError>> {
     let state = reg.vfs_state();
     let hooks = reg.virtual_hooks();
     let bundle_allowed = !matches!(state.policy, CoreVfsPolicy::DenyAll { .. })
@@ -2434,9 +2383,9 @@ fn read_file_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>
             && let Some(bytes) = rf(path)
         {
             if bytes.len() > MAX_FILE_IO_BYTES {
-                return Err(PosixError::Enomem);
+                return Some(Err(PosixError::Enomem));
             }
-            return Ok(bytes);
+            return Some(Ok(bytes));
         }
         if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
             if hooks
@@ -2445,13 +2394,13 @@ fn read_file_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>
                 .and_then(|sf| sf(path))
                 .is_some_and(|(_, is_dir, _)| is_dir)
             {
-                return Err(PosixError::Eisdir);
+                return Some(Err(PosixError::Eisdir));
             }
-            return Err(PosixError::Enoent);
+            return Some(Err(PosixError::Enoent));
         }
     }
-    match &state.policy {
-        CoreVfsPolicy::HostUnrestricted => fs_ops::read_file_bounded(path, MAX_FILE_IO_BYTES),
+    Some(match &state.policy {
+        CoreVfsPolicy::HostUnrestricted => return None,
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
                 cb("read_file", path);
@@ -2470,7 +2419,7 @@ fn read_file_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>
         CoreVfsPolicy::PreopenDir { .. } => state.run_preopen("read_file", path, false, |root| {
             root.read_file(path, MAX_FILE_IO_BYTES)
         }),
-    }
+    })
 }
 
 /// The caller's access to a host file as OTP's `efile_read_info` (`unix_prim_file.c`) reports
@@ -2489,12 +2438,15 @@ fn host_access(path: &Path) -> Access {
     }
 }
 
-fn read_info_with_virtual(
+/// Serves a file-info read that does not stat the host path: from the bundle
+/// hooks or a policy that answers without the host. `None` when the path is a
+/// host path for the caller to stat with [`read_info_host`].
+fn read_info_without_host(
     reg: &CoreFileRegistry,
     path: &Path,
     fmt: FileTimeFormat,
     follow: bool,
-) -> Result<FileInfo, PosixError> {
+) -> Option<Result<FileInfo, PosixError>> {
     let state = reg.vfs_state();
     let hooks = reg.virtual_hooks();
     let bundle_allowed = !matches!(state.policy, CoreVfsPolicy::DenyAll { .. })
@@ -2509,45 +2461,45 @@ fn read_info_with_virtual(
         if let Some(sf) = &hooks.stat_file
             && let Some((size, is_dir, mode)) = sf(path)
         {
-            return Ok(virtual_file_info(size, is_dir, mode));
+            return Some(Ok(virtual_file_info(size, is_dir, mode)));
         }
         if let Some(rf) = &hooks.read_file
             && let Some(bytes) = rf(path)
         {
-            return Ok(virtual_file_info(bytes.len() as u64, false, 0o100444));
+            return Some(Ok(virtual_file_info(bytes.len() as u64, false, 0o100444)));
         }
         if let Some(ld) = &hooks.list_dir
             && let Some(Some(_)) = ld(path)
         {
-            return Ok(virtual_file_info(0, true, 0o040555));
+            return Some(Ok(virtual_file_info(0, true, 0o040555)));
         }
         if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
-            return Err(PosixError::Enoent);
+            return Some(Err(PosixError::Enoent));
         }
     }
-    match &state.policy {
-        CoreVfsPolicy::HostUnrestricted => {}
+    Some(match &state.policy {
+        CoreVfsPolicy::HostUnrestricted => return None,
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
                 cb("read_info", path);
             }
-            return Err(PosixError::Eacces);
+            Err(PosixError::Eacces)
         }
-        CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => {
-            return fs.stat(path).inspect_err(|e| {
-                if *e == PosixError::Eacces
-                    && let Some(cb) = audit
-                {
-                    cb("read_info", path);
-                }
-            });
-        }
-        CoreVfsPolicy::PreopenDir { .. } => {
-            return state.run_preopen("read_info", path, false, |root| {
-                root.read_info(path, fmt, follow)
-            });
-        }
-    }
+        CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => fs.stat(path).inspect_err(|e| {
+            if *e == PosixError::Eacces
+                && let Some(cb) = audit
+            {
+                cb("read_info", path);
+            }
+        }),
+        CoreVfsPolicy::PreopenDir { .. } => state.run_preopen("read_info", path, false, |root| {
+            root.read_info(path, fmt, follow)
+        }),
+    })
+}
+
+/// Stats a host path, following a final symlink when `follow` is set.
+fn read_info_host(path: &Path, fmt: FileTimeFormat, follow: bool) -> Result<FileInfo, PosixError> {
     let mut info = if follow {
         fs_ops::read_file_info(path, fmt)?
     } else {
@@ -2560,7 +2512,13 @@ fn read_info_with_virtual(
     Ok(info)
 }
 
-fn list_dir_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
+/// Serves a directory listing that does not read the host directory: from
+/// the bundle hooks or a policy that answers without the host. `None` when the
+/// path is a host directory for the caller to list with [`fs_ops::list_dir`].
+fn list_dir_without_host(
+    reg: &CoreFileRegistry,
+    path: &Path,
+) -> Option<Result<Vec<Vec<u8>>, PosixError>> {
     let state = reg.vfs_state();
     let hooks = reg.virtual_hooks();
     let bundle_allowed = !matches!(state.policy, CoreVfsPolicy::DenyAll { .. })
@@ -2575,7 +2533,7 @@ fn list_dir_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<Vec<
         if let Some(ld) = &hooks.list_dir
             && let Some(res) = ld(path)
         {
-            return match res {
+            return Some(match res {
                 Some(names) => Ok(names.into_iter().map(String::into_bytes).collect()),
                 None => {
                     if hooks
@@ -2589,14 +2547,14 @@ fn list_dir_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<Vec<
                         Err(PosixError::Enoent)
                     }
                 }
-            };
+            });
         }
         if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
-            return Err(PosixError::Enoent);
+            return Some(Err(PosixError::Enoent));
         }
     }
-    match &state.policy {
-        CoreVfsPolicy::HostUnrestricted => fs_ops::list_dir(path),
+    Some(match &state.policy {
+        CoreVfsPolicy::HostUnrestricted => return None,
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
                 cb("list_dir", path);
@@ -2613,16 +2571,19 @@ fn list_dir_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<Vec<
         CoreVfsPolicy::PreopenDir { .. } => {
             state.run_preopen("list_dir", path, false, |root| root.list_dir(path))
         }
-    }
+    })
 }
 
-fn open_file_backing(
+/// Opens a file that is not a host path: from the bundle hooks or a policy
+/// that answers without the host. `None` when the path is a host path for the
+/// caller to open with [`open_os_file_direct`], then [`bundle_fallback`].
+fn open_file_without_host(
     reg: &CoreFileRegistry,
     path: &Path,
     modes: CoreOpenModes,
-) -> Result<CoreFileBacking, PosixError> {
+) -> Option<Result<CoreFileBacking, PosixError>> {
     if path.as_os_str().is_empty() {
-        return Err(PosixError::Enoent);
+        return Some(Err(PosixError::Enoent));
     }
     let state = reg.vfs_state();
     let hooks = reg.virtual_hooks();
@@ -2643,25 +2604,25 @@ fn open_file_backing(
             {
                 cb("open_write", path);
             }
-            return Err(PosixError::Eacces);
+            return Some(Err(PosixError::Eacces));
         }
         let Some((_size, is_dir, _mode)) = hooks.stat_file.as_ref().and_then(|sf| sf(path)) else {
-            return Err(PosixError::Enoent);
+            return Some(Err(PosixError::Enoent));
         };
         if is_dir {
             if !modes.directory && !modes.skip_type_check {
-                return Err(PosixError::Eisdir);
+                return Some(Err(PosixError::Eisdir));
             }
-            return Err(PosixError::Enotsup);
+            return Some(Err(PosixError::Enotsup));
         }
         if modes.directory {
-            return Err(PosixError::Enotdir);
+            return Some(Err(PosixError::Enotdir));
         }
         let Some(bytes) = hooks.read_file.as_ref().and_then(|rf| rf(path)) else {
-            return Err(PosixError::Enoent);
+            return Some(Err(PosixError::Enoent));
         };
-        return Ok(CoreFileBacking::Immutable(std::io::Cursor::new(Arc::from(
-            bytes,
+        return Some(Ok(CoreFileBacking::Immutable(std::io::Cursor::new(
+            Arc::from(bytes),
         ))));
     }
     match &state.policy {
@@ -2675,18 +2636,18 @@ fn open_file_backing(
                 && let Some(rf) = &hooks.read_file
                 && let Some(bytes) = rf(path)
             {
-                return Ok(CoreFileBacking::Immutable(std::io::Cursor::new(Arc::from(
-                    bytes,
+                return Some(Ok(CoreFileBacking::Immutable(std::io::Cursor::new(
+                    Arc::from(bytes),
                 ))));
             }
             if let Some(cb) = audit {
                 cb(if modes.write { "open_write" } else { "open" }, path);
             }
-            return Err(PosixError::Eacces);
+            return Some(Err(PosixError::Eacces));
         }
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => {
             if modes.directory {
-                return Err(PosixError::Enotsup);
+                return Some(Err(PosixError::Enotsup));
             }
             let inode = fs.open_handle(path, modes).inspect_err(|e| {
                 if *e == PosixError::Eacces
@@ -2694,39 +2655,52 @@ fn open_file_backing(
                 {
                     cb("open", path);
                 }
-            })?;
-            return Ok(CoreFileBacking::MemFs {
+            });
+            return Some(inode.map(|inode| CoreFileBacking::MemFs {
                 fs: Arc::clone(fs),
                 inode,
                 cursor: 0,
                 append: modes.append,
-            });
+            }));
         }
         CoreVfsPolicy::PreopenDir { .. } => {
             let is_write = modes.write || modes.append || modes.exclusive;
             let op = if is_write { "open_write" } else { "open" };
-            return state
-                .run_preopen(op, path, is_write, |root| root.open_file(path, modes))
-                .map(CoreFileBacking::Host);
+            return Some(
+                state
+                    .run_preopen(op, path, is_write, |root| root.open_file(path, modes))
+                    .map(CoreFileBacking::Host),
+            );
         }
     }
-    match open_os_file_direct(path, modes) {
-        Ok(file) => Ok(CoreFileBacking::Host(file)),
-        Err(host_err) => {
-            if !modes.write
-                && !modes.append
-                && !modes.exclusive
-                && !modes.directory
-                && let Some(rf) = &hooks.read_file
-                && let Some(bytes) = rf(path)
-            {
-                return Ok(CoreFileBacking::Immutable(std::io::Cursor::new(Arc::from(
-                    bytes,
-                ))));
-            }
-            Err(host_err)
-        }
+    None
+}
+
+/// A host open's backing: the opened file, or when the host open failed, a
+/// read-only open of bundle bytes for the same path, as an unrestricted
+/// policy still serves them.
+fn bundle_fallback(
+    reg: &CoreFileRegistry,
+    path: &Path,
+    modes: CoreOpenModes,
+    opened: Result<File, PosixError>,
+) -> Result<CoreFileBacking, PosixError> {
+    let host_err = match opened {
+        Ok(file) => return Ok(CoreFileBacking::Host(file)),
+        Err(e) => e,
+    };
+    if !modes.write
+        && !modes.append
+        && !modes.exclusive
+        && !modes.directory
+        && let Some(rf) = &reg.virtual_hooks().read_file
+        && let Some(bytes) = rf(path)
+    {
+        return Ok(CoreFileBacking::Immutable(std::io::Cursor::new(Arc::from(
+            bytes,
+        ))));
     }
+    Err(host_err)
 }
 
 fn open_os_file_direct(path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
@@ -2920,310 +2894,299 @@ fn parse_time_format_opts(
 // Handle operations implementation
 // ---------------------------------------------------------------------------
 
-fn do_read_handle(
-    res: &CoreFileResource,
-    handle_id: ColdHandleId,
-    size: usize,
-) -> Result<Option<Vec<u8>>, PosixError> {
-    if !res.read_access {
-        return Err(PosixError::Ebadf);
-    }
-    if let Some(threshold) = current_dirty_offload_threshold()
-        && size > threshold
-    {
-        stash_pending_dirty_io(CoreDirtyIoDescriptor {
-            op: CoreDirtyIoOp::Read,
-            handle: Some((handle_id.slot_idx, handle_id.generation)),
-            offset: 0,
-            byte_len: size,
-            path: None,
-        });
-        return Err(PosixError::Other("cold_trap".to_owned()));
-    }
-    let mut guard = res
+/// A duplicate of a host handle's descriptor, for a dirty job to use without
+/// the handle's lock. It shares the open file description, so the file
+/// position and append mode carry over. `None` for in-memory backings, which
+/// never wait and run inline, and when the duplicate cannot be made.
+fn host_dup(res: &CoreFileResource) -> Option<File> {
+    let guard = res
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(backing) = guard.as_mut() else {
-        return Err(PosixError::Einval);
-    };
-    // `read_nif_impl` and `pread_nif_impl` answer `eof` when no byte was read,
-    // whatever the size; `prim_file.erl` serves a zero-size read itself.
-    if size == 0 {
-        res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-        return Ok(None);
-    }
-    let cap = size.min(64 * 1024);
-    let mut buf = Vec::with_capacity(cap);
-    let mut chunk = [0u8; 8192];
-    while buf.len() < size {
-        let want = (size - buf.len()).min(chunk.len());
-        let Some(dst) = chunk.get_mut(..want) else {
-            break;
-        };
-        let r = match backing {
-            CoreFileBacking::Host(file) => file.read(dst),
-            CoreFileBacking::Immutable(cursor) => cursor.read(dst),
-            CoreFileBacking::MemFs {
-                fs, inode, cursor, ..
-            } => {
-                let bytes = fs.read_inode(inode)?;
-                let start = usize::try_from(*cursor).unwrap_or(bytes.len());
-                let avail = bytes.get(start..).unwrap_or(&[]);
-                let n = avail.len().min(dst.len());
-                dst[..n].copy_from_slice(&avail[..n]);
-                *cursor = cursor.saturating_add(n as u64);
-                Ok(n)
-            }
-        };
-        match r {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Some(got) = dst.get(..n) {
-                    buf.extend_from_slice(got);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(io_error_to_posix(&e)),
-        }
-    }
-    res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-    if buf.is_empty() {
-        Ok(None)
-    } else {
-        res.counters
-            .bytes_read
-            .fetch_add(buf.len() as u64, Ordering::Relaxed);
-        Ok(Some(buf))
+    match guard.as_ref() {
+        Some(CoreFileBacking::Host(file)) => file.try_clone().ok(),
+        _ => None,
     }
 }
 
-fn do_write_handle(
-    res: &CoreFileResource,
-    handle_id: ColdHandleId,
-    data: &[u8],
-) -> Result<(), PosixError> {
-    if let Some(threshold) = current_dirty_offload_threshold()
-        && data.len() > threshold
-    {
-        stash_pending_dirty_io(CoreDirtyIoDescriptor {
-            op: CoreDirtyIoOp::Write,
-            handle: Some((handle_id.slot_idx, handle_id.generation)),
-            offset: 0,
-            byte_len: data.len(),
-            path: None,
-        });
-        return Err(PosixError::Other("cold_trap".to_owned()));
-    }
-    let mut guard = res
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(backing) = guard.as_mut() else {
-        return Err(PosixError::Einval);
-    };
-    if let CoreFileBacking::MemFs {
-        fs,
-        inode,
-        cursor,
-        append,
-    } = backing
-    {
-        if !res.write_access {
-            return Err(PosixError::Ebadf);
-        }
-        let end = fs.mutate_inode_at(inode, *cursor, data, *append)?;
-        *cursor = end;
-        res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
+/// Counts one completed read of `n` bytes.
+fn count_read(res: &CoreFileResource, n: usize) {
+    res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
+    if n > 0 {
         res.counters
-            .bytes_written
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        return Ok(());
+            .bytes_read
+            .fetch_add(n as u64, Ordering::Relaxed);
     }
-    let CoreFileBacking::Host(file) = backing else {
-        return Err(PosixError::Ebadf);
-    };
-    let mut written = 0usize;
-    while written < data.len() {
-        let Some(slice) = data.get(written..) else {
-            break;
-        };
-        match file.write(slice) {
-            Ok(0) => return Err(PosixError::Eio),
-            Ok(n) => written = written.saturating_add(n),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(io_error_to_posix(&e)),
-        }
-    }
+}
+
+/// Counts one completed write of `n` bytes.
+fn count_write(res: &CoreFileResource, n: usize) {
     res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
     res.counters
         .bytes_written
-        .fetch_add(written as u64, Ordering::Relaxed);
-    Ok(())
+        .fetch_add(n as u64, Ordering::Relaxed);
 }
 
-fn do_pread_handle(
-    res: &CoreFileResource,
-    handle_id: ColdHandleId,
-    offset: u64,
-    size: usize,
-) -> Result<Option<Vec<u8>>, PosixError> {
-    if let Some(threshold) = current_dirty_offload_threshold()
-        && size > threshold
-    {
-        stash_pending_dirty_io(CoreDirtyIoDescriptor {
-            op: CoreDirtyIoOp::Pread,
-            handle: Some((handle_id.slot_idx, handle_id.generation)),
-            offset,
-            byte_len: size,
-            path: None,
-        });
-        return Err(PosixError::Other("cold_trap".to_owned()));
-    }
-    let guard = res
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(backing) = guard.as_ref() else {
-        return Err(PosixError::Einval);
-    };
-    // `read_nif_impl` and `pread_nif_impl` answer `eof` when no byte was read,
-    // whatever the size; `prim_file.erl` serves a zero-size read itself.
-    if size == 0 {
-        res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-        return Ok(None);
-    }
-    match backing {
-        CoreFileBacking::Host(file) => {
-            let mut buf = vec![0u8; size];
-            let mut total = 0usize;
-            while total < size {
-                let Some(slice) = buf.get_mut(total..) else {
-                    break;
-                };
-                #[cfg(unix)]
-                let r = file.read_at(slice, offset.saturating_add(total as u64));
-                #[cfg(not(unix))]
-                let r = Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
-                match r {
-                    Ok(0) => break,
-                    Ok(n) => total += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(io_error_to_posix(&e)),
-                }
-            }
-            res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-            if total == 0 {
-                Ok(None)
-            } else {
-                buf.truncate(total);
-                res.counters
-                    .bytes_read
-                    .fetch_add(total as u64, Ordering::Relaxed);
-                Ok(Some(buf))
-            }
-        }
-        CoreFileBacking::Immutable(cursor) => {
-            res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-            let bytes = cursor.get_ref();
-            let Some(start) = usize::try_from(offset).ok() else {
-                return Ok(None);
-            };
-            let Some(avail) = bytes.get(start..) else {
-                return Ok(None);
-            };
-            let take = avail.len().min(size);
-            if take == 0 {
-                Ok(None)
-            } else {
-                res.counters
-                    .bytes_read
-                    .fetch_add(take as u64, Ordering::Relaxed);
-                Ok(Some(avail[..take].to_vec()))
-            }
-        }
-        CoreFileBacking::MemFs { fs, inode, .. } => {
-            res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-            let bytes = fs.read_inode(inode)?;
-            let Some(start) = usize::try_from(offset).ok() else {
-                return Ok(None);
-            };
-            let Some(avail) = bytes.get(start..) else {
-                return Ok(None);
-            };
-            let take = avail.len().min(size);
-            if take == 0 {
-                Ok(None)
-            } else {
-                res.counters
-                    .bytes_read
-                    .fetch_add(take as u64, Ordering::Relaxed);
-                Ok(Some(avail[..take].to_vec()))
-            }
+/// Reads up to `size` bytes from the file position, stopping early at end of
+/// file.
+fn read_host(mut file: &File, size: usize) -> Result<Vec<u8>, PosixError> {
+    let mut buf = Vec::with_capacity(size.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    while buf.len() < size {
+        let want = (size - buf.len()).min(chunk.len());
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_error_to_posix(&e)),
         }
     }
+    Ok(buf)
 }
 
-fn do_pwrite_handle(
-    res: &CoreFileResource,
-    handle_id: ColdHandleId,
-    offset: u64,
-    data: &[u8],
-) -> Result<(), PosixError> {
-    if let Some(threshold) = current_dirty_offload_threshold()
-        && data.len() > threshold
-    {
-        stash_pending_dirty_io(CoreDirtyIoDescriptor {
-            op: CoreDirtyIoOp::Pwrite,
-            handle: Some((handle_id.slot_idx, handle_id.generation)),
-            offset,
-            byte_len: data.len(),
-            path: None,
-        });
-        return Err(PosixError::Other("cold_trap".to_owned()));
-    }
-    let guard = res
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(backing) = guard.as_ref() else {
-        return Err(PosixError::Einval);
-    };
-    if let CoreFileBacking::MemFs { fs, inode, .. } = backing {
-        if !res.write_access {
-            return Err(PosixError::Ebadf);
-        }
-        fs.mutate_inode_at(inode, offset, data, false)?;
-        res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
-        res.counters
-            .bytes_written
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        return Ok(());
-    }
-    let CoreFileBacking::Host(file) = backing else {
-        return Err(PosixError::Ebadf);
-    };
+/// Writes all of `data` at the file position.
+fn write_host(mut file: &File, data: &[u8]) -> Result<usize, PosixError> {
     let mut written = 0usize;
     while written < data.len() {
-        let Some(slice) = data.get(written..) else {
-            break;
-        };
+        match file.write(&data[written..]) {
+            Ok(0) => return Err(PosixError::Eio),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_error_to_posix(&e)),
+        }
+    }
+    Ok(written)
+}
+
+/// Reads up to `size` bytes at `offset`, stopping early at end of file.
+fn pread_host(file: &File, offset: u64, size: usize) -> Result<Vec<u8>, PosixError> {
+    let mut buf = vec![0u8; size];
+    let mut total = 0usize;
+    while total < size {
         #[cfg(unix)]
-        let r = file.write_at(slice, offset.saturating_add(written as u64));
+        let r = file.read_at(&mut buf[total..], offset.saturating_add(total as u64));
+        #[cfg(not(unix))]
+        let r = Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+        match r {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_error_to_posix(&e)),
+        }
+    }
+    buf.truncate(total);
+    Ok(buf)
+}
+
+/// Writes all of `data` at `offset`.
+fn pwrite_host(file: &File, offset: u64, data: &[u8]) -> Result<usize, PosixError> {
+    let mut written = 0usize;
+    while written < data.len() {
+        #[cfg(unix)]
+        let r = file.write_at(&data[written..], offset.saturating_add(written as u64));
         #[cfg(not(unix))]
         let r = Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
         match r {
             Ok(0) => return Err(PosixError::Eio),
             Ok(n) => written += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(io_error_to_posix(&e)),
         }
     }
-    res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
-    res.counters
-        .bytes_written
-        .fetch_add(written as u64, Ordering::Relaxed);
+    Ok(written)
+}
+
+/// A read's reply bytes: `None` (answered `eof`) when no byte was read.
+fn nonempty(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn do_read_handle(res: &CoreFileResource, size: usize) -> Result<Option<Vec<u8>>, PosixError> {
+    if !res.read_access {
+        return Err(PosixError::Ebadf);
+    }
+    let mut guard = res
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(backing) = guard.as_mut() else {
+        return Err(PosixError::Einval);
+    };
+    // `read_nif_impl` and `pread_nif_impl` answer `eof` when no byte was read,
+    // whatever the size; `prim_file.erl` serves a zero-size read itself.
+    if size == 0 {
+        count_read(res, 0);
+        return Ok(None);
+    }
+    let buf = match backing {
+        CoreFileBacking::Host(file) => read_host(file, size)?,
+        CoreFileBacking::Immutable(cursor) => {
+            let mut buf = Vec::with_capacity(size.min(64 * 1024));
+            (&mut *cursor)
+                .take(size as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| io_error_to_posix(&e))?;
+            buf
+        }
+        CoreFileBacking::MemFs {
+            fs, inode, cursor, ..
+        } => {
+            let bytes = fs.read_inode(inode)?;
+            let start = usize::try_from(*cursor).unwrap_or(bytes.len());
+            let avail = bytes.get(start..).unwrap_or(&[]);
+            let n = avail.len().min(size);
+            *cursor = cursor.saturating_add(n as u64);
+            avail[..n].to_vec()
+        }
+    };
+    count_read(res, buf.len());
+    Ok(nonempty(buf))
+}
+
+fn do_write_handle(res: &CoreFileResource, data: &[u8]) -> Result<(), PosixError> {
+    let mut guard = res
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(backing) = guard.as_mut() else {
+        return Err(PosixError::Einval);
+    };
+    let written = match backing {
+        CoreFileBacking::MemFs {
+            fs,
+            inode,
+            cursor,
+            append,
+        } => {
+            if !res.write_access {
+                return Err(PosixError::Ebadf);
+            }
+            *cursor = fs.mutate_inode_at(inode, *cursor, data, *append)?;
+            data.len()
+        }
+        CoreFileBacking::Host(file) => write_host(file, data)?,
+        CoreFileBacking::Immutable(_) => return Err(PosixError::Ebadf),
+    };
+    count_write(res, written);
     Ok(())
+}
+
+fn do_pread_handle(
+    res: &CoreFileResource,
+    offset: u64,
+    size: usize,
+) -> Result<Option<Vec<u8>>, PosixError> {
+    let guard = res
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(backing) = guard.as_ref() else {
+        return Err(PosixError::Einval);
+    };
+    // `read_nif_impl` and `pread_nif_impl` answer `eof` when no byte was read,
+    // whatever the size; `prim_file.erl` serves a zero-size read itself.
+    if size == 0 {
+        count_read(res, 0);
+        return Ok(None);
+    }
+    let in_memory = |bytes: &[u8]| {
+        let start = usize::try_from(offset).ok()?;
+        let avail = bytes.get(start..)?;
+        Some(avail[..avail.len().min(size)].to_vec())
+    };
+    let buf = match backing {
+        CoreFileBacking::Host(file) => pread_host(file, offset, size)?,
+        CoreFileBacking::Immutable(cursor) => in_memory(cursor.get_ref()).unwrap_or_default(),
+        CoreFileBacking::MemFs { fs, inode, .. } => {
+            in_memory(&fs.read_inode(inode)?).unwrap_or_default()
+        }
+    };
+    count_read(res, buf.len());
+    Ok(nonempty(buf))
+}
+
+fn do_pwrite_handle(res: &CoreFileResource, offset: u64, data: &[u8]) -> Result<(), PosixError> {
+    let guard = res
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(backing) = guard.as_ref() else {
+        return Err(PosixError::Einval);
+    };
+    let written = match backing {
+        CoreFileBacking::MemFs { fs, inode, .. } => {
+            if !res.write_access {
+                return Err(PosixError::Ebadf);
+            }
+            fs.mutate_inode_at(inode, offset, data, false)?;
+            data.len()
+        }
+        CoreFileBacking::Host(file) => pwrite_host(file, offset, data)?,
+        CoreFileBacking::Immutable(_) => return Err(PosixError::Ebadf),
+    };
+    count_write(res, written);
+    Ok(())
+}
+
+/// The handle a finishing dirty job reports to, unless it was closed meanwhile.
+fn finished_handle(
+    env: &CoreBifEnv<'_, '_, '_>,
+    fd_v: BifVal<'_>,
+) -> Option<Arc<CoreFileResource>> {
+    let id = read_cold_handle_in_heap(&env.ctx.heap, fd_v.raw())?;
+    file_registry_from_env(env).get_file(id)
+}
+
+/// `{ok, Data}`, `eof`, or `{error, Reason}` for a read.
+fn reply_read<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    result: Result<Option<Vec<u8>>, PosixError>,
+) -> BifRet<'call> {
+    match result {
+        Ok(Some(bytes)) => {
+            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+            alloc_ok_tuple(env.ctx, bin)
+        }
+        Ok(None) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof")))),
+        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+    }
+}
+
+/// `ok` or `{error, Reason}` for a write.
+fn reply_write<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    result: Result<(), PosixError>,
+) -> BifRet<'call> {
+    match result {
+        Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
+        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+    }
+}
+
+/// Finishes a dirty host read (`read_nif`, `pread_nif`): counts it on the
+/// handle and replies.
+fn finish_host_read<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    result: Result<Vec<u8>, PosixError>,
+) -> BifRet<'call> {
+    if let (Ok(bytes), Some(res)) = (&result, finished_handle(env, args[0])) {
+        count_read(&res, bytes.len());
+    }
+    reply_read(env, result.map(nonempty))
+}
+
+/// Finishes a dirty host write (`write_nif`, `pwrite_nif`): counts it on the
+/// handle and replies.
+fn finish_host_write<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    result: Result<usize, PosixError>,
+) -> BifRet<'call> {
+    if let (Ok(written), Some(res)) = (&result, finished_handle(env, args[0])) {
+        count_write(&res, *written);
+    }
+    reply_write(env, result.map(drop))
 }
 
 // ---------------------------------------------------------------------------
@@ -3247,14 +3210,58 @@ pub fn cbif_prim_file_open_nif_2<'ctx, 'call, 'vm>(
         Err(e) => return BifRet::err(e),
     };
     let reg = file_registry_from_env(env);
-    match open_file_backing(&reg, &path, modes) {
+    match open_file_without_host(&reg, &path, modes) {
+        Some(opened) => reply_open(env, modes, opened),
+        None => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || {
+                let opened = open_os_file_direct(&path, modes);
+                (path, modes, opened)
+            },
+            finish_host_open,
+        ),
+    }
+}
+
+/// Finishes a dirty host open: falls back to bundle bytes when the host open
+/// failed, then registers the handle to the caller.
+fn finish_host_open<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    (path, modes, opened): (PathBuf, CoreOpenModes, Result<File, PosixError>),
+) -> BifRet<'call> {
+    let reg = file_registry_from_env(env);
+    let opened = bundle_fallback(&reg, &path, modes, opened);
+    reply_open(env, modes, opened)
+}
+
+/// `{ok, Handle}`, registering the opened backing to the caller, or
+/// `{error, Reason}`.
+fn reply_open<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    modes: CoreOpenModes,
+    opened: Result<CoreFileBacking, PosixError>,
+) -> BifRet<'call> {
+    match opened {
         Ok(backing) => {
+            let reg = file_registry_from_env(env);
             let cold = reg.insert_backing(backing, env.self_pid, modes.read, modes.write);
             let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             alloc_ok_tuple(env.ctx, handle_w)
         }
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
+}
+
+/// `ok`, the reply of a dirty job that only waits on the host.
+fn reply_ok<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    (): (),
+) -> BifRet<'call> {
+    BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
 }
 
 /// `prim_file:close_nif/1`
@@ -3270,11 +3277,24 @@ pub fn cbif_prim_file_close_1<'ctx, 'call, 'vm>(
     };
     let reg = file_registry_from_env(env);
     // `close_nif` answers `{error, einval}` for a file that is already closed.
-    if reg.get_file(id).is_none() {
+    let Some(res) = reg.get_file(id) else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
-    }
+    };
+    let backing = res.take_backing();
+    drop(res);
     let _ = reg.retire_file(id);
-    BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+    match backing {
+        // Closing a host descriptor can wait on the filesystem (a flush to a
+        // network filesystem, say).
+        Some(CoreFileBacking::Host(file)) => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || drop(file),
+            reply_ok,
+        ),
+        _ => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
+    }
 }
 
 /// `prim_file:delayed_close_nif/1`
@@ -3293,7 +3313,7 @@ pub fn cbif_prim_file_read_2<'ctx, 'call, 'vm>(
     let [fd_v, size_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -3304,14 +3324,21 @@ pub fn cbif_prim_file_read_2<'ctx, 'call, 'vm>(
         Ok(s) => s as usize,
         Err(ret) => return ret,
     };
-    match do_read_handle(&res, id, size) {
-        Ok(Some(bytes)) => {
-            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            alloc_ok_tuple(env.ctx, bin)
+    match (size > 0 && res.read_access)
+        .then(|| host_dup(&res))
+        .flatten()
+    {
+        Some(file) => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || read_host(&file, size),
+            finish_host_read,
+        ),
+        None => {
+            let result = do_read_handle(&res, size);
+            reply_read(env, result)
         }
-        Ok(None) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof")))),
-        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => BifRet::cold_outcome(),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
 }
 
@@ -3323,7 +3350,7 @@ pub fn cbif_prim_file_write_2<'ctx, 'call, 'vm>(
     let [fd_v, data_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -3331,10 +3358,18 @@ pub fn cbif_prim_file_write_2<'ctx, 'call, 'vm>(
         Ok(d) => d,
         Err(e) => return BifRet::err(e),
     };
-    match do_write_handle(&res, id, &data) {
-        Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => BifRet::cold_outcome(),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+    match host_dup(&res) {
+        Some(file) => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || write_host(&file, &data),
+            finish_host_write,
+        ),
+        None => {
+            let result = do_write_handle(&res, &data);
+            reply_write(env, result)
+        }
     }
 }
 
@@ -3346,7 +3381,7 @@ pub fn cbif_prim_file_pread_3<'ctx, 'call, 'vm>(
     let [fd_v, off_v, size_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -3362,14 +3397,18 @@ pub fn cbif_prim_file_pread_3<'ctx, 'call, 'vm>(
         (Err(a), Err(b)) => return if b.is_err() { b } else { a },
         (Err(ret), _) | (_, Err(ret)) => return ret,
     };
-    match do_pread_handle(&res, id, off, size) {
-        Ok(Some(bytes)) => {
-            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            alloc_ok_tuple(env.ctx, bin)
+    match (size > 0).then(|| host_dup(&res)).flatten() {
+        Some(file) => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || pread_host(&file, off, size),
+            finish_host_read,
+        ),
+        None => {
+            let result = do_pread_handle(&res, off, size);
+            reply_read(env, result)
         }
-        Ok(None) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof")))),
-        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => BifRet::cold_outcome(),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
 }
 
@@ -3381,7 +3420,7 @@ pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
     let [fd_v, off_v, data_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -3399,10 +3438,18 @@ pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
         Ok(off) => off,
         Err(ret) => return ret,
     };
-    match do_pwrite_handle(&res, id, off, &data) {
-        Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => BifRet::cold_outcome(),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+    match host_dup(&res) {
+        Some(file) => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || pwrite_host(&file, off, &data),
+            finish_host_write,
+        ),
+        None => {
+            let result = do_pwrite_handle(&res, off, &data);
+            reply_write(env, result)
+        }
     }
 }
 
@@ -3495,27 +3542,41 @@ pub fn cbif_prim_file_sync_nif_2<'ctx, 'call, 'vm>(
     let Some(data_only) = read_int_i64(&env.ctx.heap, data_only_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let guard = res
+    if res
         .inner
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(backing) = guard.as_ref() else {
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_none()
+    {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
+    }
+    let Some(file) = host_dup(&res) else {
+        // In-memory backings have nothing to flush.
+        return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
     };
-    let r = match backing {
-        CoreFileBacking::Host(file) => {
-            if data_only == 0 {
+    run_dirty_job(
+        env,
+        args,
+        TypedDirtySchedule::Io,
+        move || {
+            let synced = if data_only == 0 {
                 file.sync_all()
             } else {
                 file.sync_data()
-            }
-        }
-        CoreFileBacking::Immutable(_) | CoreFileBacking::MemFs { .. } => Ok(()),
-    };
-    match r {
-        Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(e) => alloc_posix_error(env.ctx, env.atoms, io_error_to_posix(&e)),
-    }
+            };
+            synced.map_err(|e| io_error_to_posix(&e))
+        },
+        finish_host_call,
+    )
+}
+
+/// Finishes a dirty host call that answers `ok` or `{error, Reason}`.
+fn finish_host_call<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    result: Result<(), PosixError>,
+) -> BifRet<'call> {
+    reply_write(env, result)
 }
 
 /// `prim_file:truncate_nif/1`
@@ -3558,17 +3619,37 @@ pub fn cbif_prim_file_truncate_1<'ctx, 'call, 'vm>(
     if !res.write_access {
         return alloc_error_atom(env.ctx, env.atoms, "eacces");
     }
-    let pos = match file.stream_position() {
-        Ok(p) => p,
-        Err(e) => return alloc_posix_error(env.ctx, env.atoms, io_error_to_posix(&e)),
+    let Ok(file) = file.try_clone() else {
+        let result = truncate_host(file);
+        drop(guard);
+        return finish_host_truncate(env, args, result);
     };
-    match file.set_len(pos) {
-        Ok(()) => {
-            res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
-            BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
-        }
-        Err(e) => alloc_posix_error(env.ctx, env.atoms, io_error_to_posix(&e)),
+    drop(guard);
+    run_dirty_job(
+        env,
+        args,
+        TypedDirtySchedule::Io,
+        move || truncate_host(&file),
+        finish_host_truncate,
+    )
+}
+
+/// Truncates a host file at its position.
+fn truncate_host(mut file: &File) -> Result<(), PosixError> {
+    let pos = file.stream_position().map_err(|e| io_error_to_posix(&e))?;
+    file.set_len(pos).map_err(|e| io_error_to_posix(&e))
+}
+
+/// Finishes a host truncate: counts it as a write on the handle and replies.
+fn finish_host_truncate<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    result: Result<(), PosixError>,
+) -> BifRet<'call> {
+    if let (Ok(()), Some(res)) = (&result, finished_handle(env, args[0])) {
+        res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
     }
+    reply_write(env, result)
 }
 
 /// `prim_file:allocate_nif/3`
@@ -3812,7 +3893,7 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
     let [fd_v, off_v, max_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -3832,30 +3913,93 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
             _ => return ret,
         },
     };
-    let header_bytes = match do_pread_handle(&res, id, off as u64, 8) {
-        Ok(Some(b)) if b.len() == 8 => b,
-        Ok(_) => return BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof")))),
-        Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
+    match host_dup(&res) {
+        Some(file) => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || {
+                let mut reads = Vec::with_capacity(2);
+                let result = ipread(off, max_sz, |offset, size| {
+                    let bytes = pread_host(&file, offset, size)?;
+                    reads.push(bytes.len());
+                    Ok(nonempty(bytes))
+                });
+                (reads, result)
+            },
+            finish_host_ipread,
+        ),
+        None => {
+            let result = ipread(off, max_sz, |offset, size| {
+                do_pread_handle(&res, offset, size)
+            });
+            reply_ipread(env, result)
+        }
+    }
+}
+
+/// An `ipread_s32bu_p32bu` record: the payload size and position read from
+/// the big-endian header at the offset, and the payload (`None` when no
+/// payload byte was read).
+type IpreadRecord = (u32, u32, Option<Vec<u8>>);
+
+/// Reads the header at `off` and then its payload with `pread`. `None` is
+/// `eof`: a short header or a payload larger than `max_sz`.
+fn ipread(
+    off: i64,
+    max_sz: i64,
+    mut pread: impl FnMut(u64, usize) -> Result<Option<Vec<u8>>, PosixError>,
+) -> Result<Option<IpreadRecord>, PosixError> {
+    let Some(header) = pread(off as u64, 8)? else {
+        return Ok(None);
     };
-    let [b0, b1, b2, b3, b4, b5, b6, b7] = *header_bytes.as_slice() else {
-        return BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof"))));
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = *header.as_slice() else {
+        return Ok(None);
     };
     let size = u32::from_be_bytes([b0, b1, b2, b3]);
     let ptr = u32::from_be_bytes([b4, b5, b6, b7]);
     if i64::from(size) > max_sz {
-        return BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof"))));
+        return Ok(None);
     }
+    let payload = pread(u64::from(ptr), size as usize)?;
+    Ok(Some((size, ptr, payload)))
+}
+
+/// `{ok, {Size, Pointer, Data | eof}}`, `eof`, or `{error, Reason}`.
+fn reply_ipread<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    result: Result<Option<IpreadRecord>, PosixError>,
+) -> BifRet<'call> {
     let eof_w = RawWord::atom(env.atoms.intern("eof"));
-    // No payload byte read, even for an empty payload, is `eof` in the result.
-    let data_w = match do_pread_handle(&res, id, u64::from(ptr), size as usize) {
-        Ok(Some(payload)) => alloc_binary_raw(&mut env.ctx.heap, &payload),
-        Ok(None) => eof_w,
+    let (size, ptr, payload) = match result {
+        Ok(Some(record)) => record,
+        Ok(None) => return BifRet::ok(env.ctx.brand_raw(eof_w)),
         Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
+    };
+    // No payload byte read, even for an empty payload, is `eof` in the result.
+    let data_w = match payload {
+        Some(payload) => alloc_binary_raw(&mut env.ctx.heap, &payload),
+        None => eof_w,
     };
     let sz_w = alloc_u64_word(&mut env.ctx.heap, u64::from(size));
     let ptr_w = alloc_u64_word(&mut env.ctx.heap, u64::from(ptr));
     let tup = alloc_tuple3_raw(env.ctx, sz_w, ptr_w, data_w);
     alloc_ok_tuple(env.ctx, tup)
+}
+
+/// Finishes a dirty `ipread_s32bu_p32bu`: counts each read on the handle and
+/// replies.
+fn finish_host_ipread<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    (reads, result): (Vec<usize>, Result<Option<IpreadRecord>, PosixError>),
+) -> BifRet<'call> {
+    if let Some(res) = finished_handle(env, args[0]) {
+        for n in reads {
+            count_read(&res, n);
+        }
+    }
+    reply_ipread(env, result)
 }
 
 // ---------------------------------------------------------------------------
@@ -3882,8 +4026,25 @@ pub fn cbif_prim_file_read_info_nif_2<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArg);
     };
     let reg = file_registry_from_env(env);
-    let res = read_info_with_virtual(&reg, &path, FileTimeFormat::Posix, follow);
-    match res {
+    match read_info_without_host(&reg, &path, FileTimeFormat::Posix, follow) {
+        Some(info) => reply_info_nif(env, args, info),
+        None => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || read_info_host(&path, FileTimeFormat::Posix, follow),
+            reply_info_nif,
+        ),
+    }
+}
+
+/// `#file_info{}` or `{error, Reason}` for `read_info_nif`.
+fn reply_info_nif<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    info: Result<FileInfo, PosixError>,
+) -> BifRet<'call> {
+    match info {
         Ok(info) => {
             let w = alloc_file_info_record(env.ctx, env.atoms, &info);
             BifRet::ok(env.ctx.brand_raw(w))
@@ -3894,6 +4055,7 @@ pub fn cbif_prim_file_read_info_nif_2<'ctx, 'call, 'vm>(
 
 fn cbif_read_file_info_common<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
     path_w: RawWord,
     opts_w: RawWord,
     follow: bool,
@@ -3920,13 +4082,31 @@ fn cbif_read_file_info_common<'ctx, 'call, 'vm>(
         Err(e) => return BifRet::err(e),
     };
     let probe_fmt = fmt_res.unwrap_or(FileTimeFormat::Posix);
+    let bad_time = fmt_res.is_err();
     let reg = file_registry_from_env(env);
-    let res = read_info_with_virtual(&reg, &path, probe_fmt, follow);
-    match res {
+    match read_info_without_host(&reg, &path, probe_fmt, follow) {
+        Some(info) => reply_file_info(env, args, (bad_time, info)),
+        None => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || (bad_time, read_info_host(&path, probe_fmt, follow)),
+            reply_file_info,
+        ),
+    }
+}
+
+/// `{ok, #file_info{}}` or `{error, Reason}` for `read_file_info` and
+/// `read_link_info`; an unknown time option answers `{error, badarg}` once
+/// the path is found.
+fn reply_file_info<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    (bad_time, info): (bool, Result<FileInfo, PosixError>),
+) -> BifRet<'call> {
+    match info {
+        Ok(_) if bad_time => alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Ok(info) => {
-            if fmt_res.is_err() {
-                return alloc_error_atom(env.ctx, env.atoms, "badarg");
-            }
             let rec = alloc_file_info_record(env.ctx, env.atoms, &info);
             alloc_ok_tuple(env.ctx, rec)
         }
@@ -3942,7 +4122,7 @@ pub fn cbif_prim_file_read_file_info_1<'ctx, 'call, 'vm>(
     let [p] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_read_file_info_common(env, p.raw(), RawWord::NIL, true)
+    cbif_read_file_info_common(env, args, p.raw(), RawWord::NIL, true)
 }
 
 /// `prim_file:read_file_info/2`
@@ -3953,7 +4133,7 @@ pub fn cbif_prim_file_read_file_info_2<'ctx, 'call, 'vm>(
     let [p, o] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_read_file_info_common(env, p.raw(), o.raw(), true)
+    cbif_read_file_info_common(env, args, p.raw(), o.raw(), true)
 }
 
 /// `prim_file:read_link_info/1`
@@ -3964,7 +4144,7 @@ pub fn cbif_prim_file_read_link_info_1<'ctx, 'call, 'vm>(
     let [p] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_read_file_info_common(env, p.raw(), RawWord::NIL, false)
+    cbif_read_file_info_common(env, args, p.raw(), RawWord::NIL, false)
 }
 
 /// `prim_file:read_link_info/2`
@@ -3975,7 +4155,7 @@ pub fn cbif_prim_file_read_link_info_2<'ctx, 'call, 'vm>(
     let [p, o] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_read_file_info_common(env, p.raw(), o.raw(), false)
+    cbif_read_file_info_common(env, args, p.raw(), o.raw(), false)
 }
 
 #[cfg(unix)]
@@ -4215,7 +4395,25 @@ pub fn cbif_prim_file_list_dir_nif_1<'ctx, 'call, 'vm>(
         Err(e) => return BifRet::err(e),
     };
     let reg = file_registry_from_env(env);
-    match list_dir_with_virtual(&reg, &path) {
+    match list_dir_without_host(&reg, &path) {
+        Some(entries) => reply_list_dir_nif(env, args, entries),
+        None => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || fs_ops::list_dir(&path),
+            reply_list_dir_nif,
+        ),
+    }
+}
+
+/// `{ok, [Name]}` with binary names, or `{error, Reason}`, for `list_dir_nif`.
+fn reply_list_dir_nif<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    entries: Result<Vec<Vec<u8>>, PosixError>,
+) -> BifRet<'call> {
+    match entries {
         Ok(entries) => {
             if entries.len() > MAX_FILE_LIST_ELEMS {
                 return BifRet::err(BifErr::SystemLimit);
@@ -4235,6 +4433,7 @@ pub fn cbif_prim_file_list_dir_nif_1<'ctx, 'call, 'vm>(
 
 fn cbif_list_dir_common<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
     path_w: RawWord,
     skip_invalid: bool,
 ) -> BifRet<'call> {
@@ -4244,7 +4443,27 @@ fn cbif_list_dir_common<'ctx, 'call, 'vm>(
         Err(e) => return BifRet::err(e),
     };
     let reg = file_registry_from_env(env);
-    match list_dir_with_virtual(&reg, &path) {
+    match list_dir_without_host(&reg, &path) {
+        Some(entries) => reply_list_dir(env, args, (skip_invalid, entries)),
+        None => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || (skip_invalid, fs_ops::list_dir(&path)),
+            reply_list_dir,
+        ),
+    }
+}
+
+/// `{ok, [Name]}` with names as the native name encoding gives them, or
+/// `{error, Reason}`, for `list_dir` and `list_dir_all`; `skip_invalid` drops
+/// names that are not valid UTF-8 under a UTF-8 encoding.
+fn reply_list_dir<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    (skip_invalid, entries): (bool, Result<Vec<Vec<u8>>, PosixError>),
+) -> BifRet<'call> {
+    match entries {
         Ok(entries) => {
             if entries.len() > MAX_FILE_LIST_ELEMS {
                 return BifRet::err(BifErr::SystemLimit);
@@ -4282,7 +4501,7 @@ pub fn cbif_prim_file_list_dir_1<'ctx, 'call, 'vm>(
     let [p] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_list_dir_common(env, p.raw(), true)
+    cbif_list_dir_common(env, args, p.raw(), true)
 }
 
 /// `prim_file:list_dir_all/1`
@@ -4293,7 +4512,7 @@ pub fn cbif_prim_file_list_dir_all_1<'ctx, 'call, 'vm>(
     let [p] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_list_dir_common(env, p.raw(), false)
+    cbif_list_dir_common(env, args, p.raw(), false)
 }
 
 fn vfs_read_link(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>, PosixError> {
@@ -4923,27 +5142,39 @@ pub fn cbif_prim_file_set_cwd_1<'ctx, 'call, 'vm>(
     }
 }
 
-fn check_read_file_dirty_offload(reg: &CoreFileRegistry, path: &Path) -> Option<BifRet<'static>> {
-    if !matches!(reg.vfs_policy(), CoreVfsPolicy::HostUnrestricted) {
-        return None;
+/// Reads a whole file the way [`read_file_without_host`] routes it: on the
+/// dirty I/O pool when it is a host path, which can wait on the filesystem.
+fn read_file_reply<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    path: PathBuf,
+) -> BifRet<'call> {
+    let reg = file_registry_from_env(env);
+    match read_file_without_host(&reg, &path) {
+        Some(result) => reply_read_file(env, args, result),
+        None => run_dirty_job(
+            env,
+            args,
+            TypedDirtySchedule::Io,
+            move || fs_ops::read_file_bounded(&path, MAX_FILE_IO_BYTES),
+            reply_read_file,
+        ),
     }
-    let threshold = current_dirty_offload_threshold()?;
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.is_file() && meta.len() > threshold as u64 && meta.len() <= MAX_FILE_IO_BYTES as u64 {
-        #[cfg(unix)]
-        let raw_p = path.as_os_str().as_bytes().to_vec();
-        #[cfg(not(unix))]
-        let raw_p = path.to_string_lossy().into_owned().into_bytes();
-        stash_pending_dirty_io(CoreDirtyIoDescriptor {
-            op: CoreDirtyIoOp::ReadFile,
-            handle: None,
-            offset: 0,
-            byte_len: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-            path: Some(raw_p),
-        });
-        return Some(BifRet::cold_outcome());
+}
+
+/// `{ok, Data}` or `{error, Reason}` for a whole-file read.
+fn reply_read_file<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    result: Result<Vec<u8>, PosixError>,
+) -> BifRet<'call> {
+    match result {
+        Ok(bytes) => {
+            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+            alloc_ok_tuple(env.ctx, bin)
+        }
+        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
-    None
 }
 
 /// `prim_file:read_file_nif/1`
@@ -4958,17 +5189,7 @@ pub fn cbif_prim_file_read_file_nif_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(e) => return BifRet::err(e),
     };
-    let reg = file_registry_from_env(env);
-    if check_read_file_dirty_offload(&reg, &path).is_some() {
-        return BifRet::cold_outcome();
-    }
-    match read_file_with_virtual(&reg, &path) {
-        Ok(bytes) => {
-            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            alloc_ok_tuple(env.ctx, bin)
-        }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
-    }
+    read_file_reply(env, args, path)
 }
 
 /// `prim_file:read_file/1`
@@ -4984,17 +5205,7 @@ pub fn cbif_prim_file_read_file_1<'ctx, 'call, 'vm>(
         Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
-    let reg = file_registry_from_env(env);
-    if check_read_file_dirty_offload(&reg, &path).is_some() {
-        return BifRet::cold_outcome();
-    }
-    match read_file_with_virtual(&reg, &path) {
-        Ok(bytes) => {
-            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            alloc_ok_tuple(env.ctx, bin)
-        }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
-    }
+    read_file_reply(env, args, path)
 }
 
 /// `prim_file:internal_name2native/1`
@@ -5616,7 +5827,7 @@ mod tests {
     use dreamvm_core_word::HDR_REFC_BIN;
 
     #[test]
-    fn core_file_lifecycle_pread_info_list_rename_delete_and_dirty_offload() {
+    fn core_file_lifecycle_pread_info_list_rename_delete_and_bare_write() {
         let dir = tempfile::tempdir().unwrap();
         let path_a = dir.path().join("alpha.bin");
         let path_b = dir.path().join("beta.bin");
@@ -5744,8 +5955,7 @@ mod tests {
             assert_eq!(err_tup[1], RawWord::atom(atoms.intern("error")));
             assert_eq!(err_tup[2], RawWord::atom(atoms.intern("enoent")));
 
-            // Heavy write triggers dirty-IO offload descriptor (0x67D) when threshold enabled
-            set_core_file_dirty_offload_threshold(Some(32));
+            // Without a VM to park in, a host write runs inline.
             let big = vec![0xABu8; 64];
             let wr2 = call_file(&mut owner, "open_nif", 2, &|ctx| {
                 let pb = alloc_binary_raw(&mut ctx.heap, &p_a);
@@ -5757,19 +5967,18 @@ mod tests {
             let h2 = owner.young[wr2.ptr_index() + 2];
             let slot_wr =
                 CoreFileBifRegistry::resolve_by_names("prim_file", "write_nif", 2).unwrap();
-            let (is_cold, _) = owner
+            let (written, _) = owner
                 .with_bif_ctx(|ctx| {
                     let d = alloc_binary_raw(&mut ctx.heap, &big);
                     let args = [ctx.brand_raw(h2), ctx.brand_raw(d)];
                     let mut cenv = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
-                    CoreFileBifRegistry::call(slot_wr, &mut cenv, &args).is_cold_outcome()
+                    CoreFileBifRegistry::call(slot_wr, &mut cenv, &args)
+                        .into_result()
+                        .map(|v| v.raw())
                 })
                 .unwrap();
-            set_core_file_dirty_offload_threshold(None);
-            assert!(is_cold);
-            let desc = take_pending_dirty_io().expect("expected dirty-IO descriptor");
-            assert_eq!(desc.op, CoreDirtyIoOp::Write);
-            assert_eq!(desc.byte_len, 64);
+            assert_eq!(written.ok(), Some(RawWord::atom(ATOM_OK)));
+            assert_eq!(std::fs::read(&path_a).unwrap(), big);
             let _ = call_file(&mut owner, "close_nif", 1, &|_| vec![h2]);
             let _ = call_file(&mut owner, "del_file_nif", 1, &|ctx| {
                 vec![alloc_binary_raw(&mut ctx.heap, &p_a)]
@@ -5966,10 +6175,14 @@ mod tests {
 
         // Reads, stats, listings, and writes must stay bound to the owned root FD.
         assert_eq!(
-            read_file_with_virtual(&reg, Path::new("/secret.txt")).unwrap(),
+            read_file_without_host(&reg, Path::new("/secret.txt"))
+                .expect("a preopened root serves the read")
+                .unwrap(),
             b"from-owned-root"
         );
-        let listed = list_dir_with_virtual(&reg, Path::new("/")).unwrap();
+        let listed = list_dir_without_host(&reg, Path::new("/"))
+            .expect("a preopened root serves the listing")
+            .unwrap();
         assert_eq!(listed, vec![b"secret.txt".to_vec()]);
 
         vfs_make_dir(&reg, Path::new("/sub")).unwrap();
@@ -6009,36 +6222,39 @@ mod tests {
 
         // Following the escaping symlink is denied.
         assert_eq!(
-            read_info_with_virtual(&reg, Path::new("/escape"), FileTimeFormat::Posix, true),
-            Err(PosixError::Eacces)
+            read_info_without_host(&reg, Path::new("/escape"), FileTimeFormat::Posix, true),
+            Some(Err(PosixError::Eacces))
         );
         // No-follow link info on an escaping symlink does NOT probe the 0o644
         // outside target (which `access(2)` would report as ReadWrite) and
         // reports `Access::None` strictly within `root_fd`.
         let esc_info =
-            read_info_with_virtual(&reg, Path::new("/escape"), FileTimeFormat::Posix, false)
+            read_info_without_host(&reg, Path::new("/escape"), FileTimeFormat::Posix, false)
+                .expect("a preopened root serves the stat")
                 .unwrap();
         assert_eq!(esc_info.file_type, Some(FileType::Symlink));
         assert_eq!(esc_info.access, Some(Access::None));
 
         // No-follow link info on an in-root symlink reports its in-root target's
         // access (`Access::Read` for 0o400), and a dangling link reports `None`.
-        let in_root_info = read_info_with_virtual(
+        let in_root_info = read_info_without_host(
             &reg,
             Path::new("/in_root_link"),
             FileTimeFormat::Posix,
             false,
         )
+        .expect("a preopened root serves the stat")
         .unwrap();
         assert_eq!(in_root_info.file_type, Some(FileType::Symlink));
         assert_eq!(in_root_info.access, Some(Access::Read));
 
-        let dangling_info = read_info_with_virtual(
+        let dangling_info = read_info_without_host(
             &reg,
             Path::new("/dangling_link"),
             FileTimeFormat::Posix,
             false,
         )
+        .expect("a preopened root serves the stat")
         .unwrap();
         assert_eq!(dangling_info.file_type, Some(FileType::Symlink));
         assert_eq!(dangling_info.access, Some(Access::None));
@@ -6077,8 +6293,8 @@ mod tests {
             ..CoreVirtualFsHooks::default()
         });
         assert_eq!(
-            read_file_with_virtual(&reg, Path::new("/oversized.bin")),
-            Err(PosixError::Enomem)
+            read_file_without_host(&reg, Path::new("/oversized.bin")),
+            Some(Err(PosixError::Enomem))
         );
     }
 
@@ -6110,7 +6326,8 @@ mod tests {
                     for (i, slot) in wins.iter_mut().enumerate() {
                         let path = PathBuf::from(format!("/race_{i}.lock"));
                         barrier.wait();
-                        *slot = open_file_backing(&reg, &path, modes).is_ok();
+                        *slot = open_file_without_host(&reg, &path, modes)
+                            .is_some_and(|opened| opened.is_ok());
                     }
                     wins
                 })
@@ -6142,12 +6359,14 @@ mod tests {
             write: true,
             ..CoreOpenModes::default()
         };
-        let backing = open_file_backing(&reg, Path::new("/file.txt"), rw_modes).unwrap();
+        let backing = open_file_without_host(&reg, Path::new("/file.txt"), rw_modes)
+            .expect("the memory filesystem serves the open")
+            .unwrap();
         let cold = reg.insert_backing(backing, RawWord::NIL, true, true);
         let id = cold.id();
         let res = reg.get_file(id).unwrap();
 
-        do_write_handle(&res, id, b"original-data").unwrap();
+        do_write_handle(&res, b"original-data").unwrap();
         assert_eq!(fs.used_bytes(), 13);
 
         // Unlink while handle is open: bytes remain accounted and handle stays readable/writable.
@@ -6159,7 +6378,7 @@ mod tests {
         fs.write_all(Path::new("/file.txt"), b"new").unwrap();
         assert_eq!(fs.used_bytes(), 16);
         assert_eq!(
-            do_pread_handle(&res, id, 0, 64).unwrap().as_deref(),
+            do_pread_handle(&res, 0, 64).unwrap().as_deref(),
             Some(&b"original-data"[..])
         );
 
@@ -6180,13 +6399,15 @@ mod tests {
         assert_eq!(fs.used_bytes(), 3);
 
         // Rename preserves the same file object on an open handle.
-        let backing2 = open_file_backing(&reg, Path::new("/file.txt"), rw_modes).unwrap();
+        let backing2 = open_file_without_host(&reg, Path::new("/file.txt"), rw_modes)
+            .expect("the memory filesystem serves the open")
+            .unwrap();
         let cold2 = reg.insert_backing(backing2, RawWord::NIL, true, true);
         let id2 = cold2.id();
         let res2 = reg.get_file(id2).unwrap();
         fs.rename(Path::new("/file.txt"), Path::new("/moved.txt"))
             .unwrap();
-        do_pwrite_handle(&res2, id2, 3, b"-ext").unwrap();
+        do_pwrite_handle(&res2, 3, b"-ext").unwrap();
         assert_eq!(fs.read_all(Path::new("/moved.txt")).unwrap(), b"new-ext");
         drop(res2);
         drop(cold2);

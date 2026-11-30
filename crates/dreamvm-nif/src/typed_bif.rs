@@ -356,8 +356,70 @@ pub fn decode_dirty_slab_arg<T: for<'a> BeamDecode<'a>>(
 }
 
 enum DirtyCallSlot {
+    /// A native job waiting for its parked caller to submit it.
+    Pending(NativeDirtyJob),
     Running,
     Finished(DirtyWorkerResult),
+    /// A native job's output, finished by its caller on resumption.
+    FinishedNative(Box<dyn FinishDirtyJob>),
+}
+
+/// Finishes a [`run_dirty_job`] job on the caller's scheduler: `args` are the
+/// arguments of the native function that started it, and the job's output is
+/// the third argument.
+pub type DirtyJobFinish<T> = for<'ctx, 'call, 'vm> fn(
+    &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    &[BifVal<'call>],
+    T,
+) -> BifRet<'call>;
+
+/// A native job's output paired with the function that finishes it.
+trait FinishDirtyJob: Send {
+    fn finish<'call>(
+        self: Box<Self>,
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+        args: &[BifVal<'call>],
+    ) -> BifRet<'call>;
+}
+
+struct JobOutput<T> {
+    output: T,
+    finish: DirtyJobFinish<T>,
+}
+
+impl<T: Send> FinishDirtyJob for JobOutput<T> {
+    fn finish<'call>(
+        self: Box<Self>,
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+        args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        (self.finish)(env, args, self.output)
+    }
+}
+
+/// A native job that panicked; its caller raises `error:rust_panic`.
+struct PanickedJob;
+
+impl FinishDirtyJob for PanickedJob {
+    fn finish<'call>(
+        self: Box<Self>,
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+        _args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        raise_rust_panic(env)
+    }
+}
+
+fn raise_rust_panic<'call>(env: &CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+    raise_cold_raw(
+        ExcClass::Error,
+        RawWord::atom(env.atoms.intern("rust_panic")),
+    )
+}
+
+struct NativeDirtyJob {
+    schedule: TypedDirtySchedule,
+    run: Box<dyn FnOnce() -> Box<dyn FinishDirtyJob> + Send>,
 }
 
 struct RegisteredDirtyVm {
@@ -737,8 +799,13 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
     let (Ok(callsite_id), Ok(job_id)) = (u64::try_from(cid_i64), u64::try_from(jid_i64)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(entry) = lookup_dirty_callsite(callsite_id) else {
-        return BifRet::err(BifErr::BadArg);
+    // Callsite 0 marks a native job started by `run_dirty_job`.
+    let entry = match callsite_id {
+        NATIVE_JOB_CALLSITE => None,
+        id => match lookup_dirty_callsite(id) {
+            Some(entry) => Some(entry),
+            None => return BifRet::err(BifErr::BadArg),
+        },
     };
     let res_key = env.resources.table_id();
     let vm_opt = DIRTY_VM_WAKERS
@@ -751,77 +818,137 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
     };
 
     let key_pid = env.self_pid;
-    let ready_outcome = {
+    let slot = {
         let mut map = vm
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slots) = map.get_mut(&key_pid) {
-            match slots.get(&job_id) {
-                Some(DirtyCallSlot::Running) => return await_dirty_bif_ret(),
-                Some(DirtyCallSlot::Finished(_)) => {
-                    let Some(DirtyCallSlot::Finished(out)) = slots.remove(&job_id) else {
-                        unreachable!();
-                    };
-                    if slots.is_empty() {
-                        map.remove(&key_pid);
-                    }
-                    Some(out)
-                }
-                None => {
-                    slots.insert(job_id, DirtyCallSlot::Running);
-                    None
-                }
-            }
-        } else {
-            map.entry(key_pid)
-                .or_default()
-                .insert(job_id, DirtyCallSlot::Running);
-            None
+        let slots = map.entry(key_pid).or_default();
+        let taken = match slots.get(&job_id) {
+            Some(DirtyCallSlot::Running) => return await_dirty_bif_ret(),
+            _ => slots.remove(&job_id),
+        };
+        // A typed call submits on its first entry, a native job once its
+        // caller has parked.
+        if matches!(
+            (&taken, &entry),
+            (None, Some(_)) | (Some(DirtyCallSlot::Pending(_)), _)
+        ) {
+            slots.insert(job_id, DirtyCallSlot::Running);
         }
+        if slots.is_empty() {
+            map.remove(&key_pid);
+        }
+        taken
     };
 
-    if let Some(outcome) = ready_outcome {
-        return materialize_dirty_outcome(outcome, &vm.atoms, &vm.resources, env);
-    }
-
-    let mut slabs = Vec::with_capacity(entry.expected_arity);
-    if entry.expected_arity > 0 {
-        let tup_raw = args[2].raw();
-        let elem_words: Option<Vec<RawWord>> = env
-            .ctx
-            .heap
-            .object_tail(tup_raw, TAG_TUPLE)
-            .and_then(|tail| {
-                let &hdr = tail.first()?;
-                if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                    return None;
-                }
-                let arity = RawWord::header_payload(hdr.0);
-                if arity != entry.expected_arity {
-                    return None;
-                }
-                Some(tail.get(1..1 + arity)?.to_vec())
-            });
-        let Some(elem_words) = elem_words else {
-            take_dirty_job_slot(&vm, key_pid, job_id);
-            return BifRet::err(BifErr::BadArg);
-        };
-        for raw in elem_words {
-            match DetachedTermSlab::from_heap(&env.ctx.heap, raw) {
-                Ok(s) => slabs.push(s),
-                Err(_) => {
-                    take_dirty_job_slot(&vm, key_pid, job_id);
-                    return BifRet::err(BifErr::SystemLimit);
+    let (schedule, work): (TypedDirtySchedule, DirtySlotWork) = match (slot, entry) {
+        (Some(DirtyCallSlot::Finished(out)), _) => {
+            return materialize_dirty_outcome(out, &vm.atoms, &vm.resources, env);
+        }
+        (Some(DirtyCallSlot::FinishedNative(done)), _) => {
+            let Some(call_args) = park_args(env, args[2].raw(), None) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            return done.finish(env, &call_args);
+        }
+        (Some(DirtyCallSlot::Pending(job)), _) => (
+            job.schedule,
+            Box::new(move || {
+                let run = job.run;
+                let done = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|payload| {
+                    dispose_panic_payload(payload);
+                    Box::new(PanickedJob)
+                });
+                DirtyCallSlot::FinishedNative(done)
+            }),
+        ),
+        (None, Some(entry)) => {
+            let Some(elem_words) = park_args(env, args[2].raw(), Some(entry.expected_arity)) else {
+                take_dirty_job_slot(&vm, key_pid, job_id);
+                return BifRet::err(BifErr::BadArg);
+            };
+            let mut slabs = Vec::with_capacity(entry.expected_arity);
+            for val in elem_words {
+                match DetachedTermSlab::from_heap(&env.ctx.heap, val.raw()) {
+                    Ok(s) => slabs.push(s),
+                    Err(_) => {
+                        take_dirty_job_slot(&vm, key_pid, job_id);
+                        return BifRet::err(BifErr::SystemLimit);
+                    }
                 }
             }
+            let worker = entry.worker;
+            let vm_bg = Arc::clone(&vm);
+            (
+                entry.schedule,
+                Box::new(move || {
+                    let outcome =
+                        run_dirty_worker_contained(worker, &slabs, &vm_bg.atoms, &vm_bg.resources);
+                    catch_and_discard(move || drop(slabs));
+                    DirtyCallSlot::Finished(outcome)
+                }),
+            )
         }
-    }
+        // A running slot parks above. A native job's slot is gone only if its
+        // caller's slots were retired, which does not happen while it runs.
+        (None, None) | (Some(DirtyCallSlot::Running), _) => return BifRet::err(BifErr::BadArg),
+    };
 
-    let caller = env.self_pid;
-    let worker = entry.worker;
-    let vm_bg = Arc::clone(&vm);
-    if let Err(refused_job) = select_pool(entry.schedule).try_submit(Box::new(move || {
+    if let Err(refused) = submit_slot_work(select_pool(schedule), &vm, key_pid, job_id, work) {
+        take_dirty_job_slot(&vm, key_pid, job_id);
+        let _caught = CaughtDispatch::new();
+        catch_and_discard(move || drop(refused));
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    await_dirty_bif_ret()
+}
+
+/// The callsite identity that marks a native job in the park arguments.
+const NATIVE_JOB_CALLSITE: u64 = 0;
+
+/// Work that produces a job slot's finished state on a dirty worker.
+type DirtySlotWork = Box<dyn FnOnce() -> DirtyCallSlot + Send>;
+
+/// The elements of the park's argument tuple, which must have `arity`
+/// elements when one is given.
+fn park_args<'call>(
+    env: &CoreBifEnv<'_, 'call, '_>,
+    tuple: RawWord,
+    arity: Option<usize>,
+) -> Option<Vec<BifVal<'call>>> {
+    if arity == Some(0) {
+        return Some(Vec::new());
+    }
+    let tail = env.ctx.heap.object_tail(tuple, TAG_TUPLE)?;
+    let &hdr = tail.first()?;
+    if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+        return None;
+    }
+    let len = RawWord::header_payload(hdr.0);
+    if arity.is_some_and(|arity| arity != len) {
+        return None;
+    }
+    Some(
+        tail.get(1..1 + len)?
+            .iter()
+            .map(|&raw| BifVal::from_raw_unchecked_call(raw))
+            .collect(),
+    )
+}
+
+/// Submits `work` for the running slot `(caller, job_id)`. The worker skips
+/// work whose caller has gone, stores the finished slot, and wakes the caller;
+/// a result nobody can take is dropped on the worker.
+fn submit_slot_work(
+    pool: &DirtyPool,
+    vm: &Arc<RegisteredDirtyVm>,
+    caller: RawWord,
+    job_id: u64,
+    work: DirtySlotWork,
+) -> Result<(), DirtyJob> {
+    let vm_bg = Arc::clone(vm);
+    pool.try_submit(Box::new(move || {
         let _caught = CaughtDispatch::new();
         let still_running = {
             let map = vm_bg
@@ -834,13 +961,13 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
             )
         };
         if !still_running {
-            catch_and_discard(move || drop(slabs));
+            catch_and_discard(move || drop(work));
             let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
                 &vm_bg.resources,
             );
             return;
         }
-        let outcome = run_dirty_worker_contained(worker, &slabs, &vm_bg.atoms, &vm_bg.resources);
+        let finished = work();
         let unclaimed = {
             let mut map = vm_bg
                 .in_flight
@@ -851,18 +978,16 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
                 .and_then(|slots| slots.get_mut(&job_id))
             {
                 Some(slot @ DirtyCallSlot::Running) => {
-                    *slot = DirtyCallSlot::Finished(outcome);
+                    *slot = finished;
                     None
                 }
-                _ => Some(outcome),
+                _ => Some(finished),
             }
         };
         if let Some(dropped_out) = unclaimed {
-            // The caller already took its outcome or left; retiring the
-            // orphaned result must survive a panicking resource `Drop` so the
-            // slot retirement below always completes.
+            // The caller already left; retiring the orphaned result must
+            // survive a panicking resource `Drop`.
             catch_and_discard(move || drop(dropped_out));
-            catch_and_discard(move || drop(slabs));
             let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
                 &vm_bg.resources,
             );
@@ -877,14 +1002,68 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
                 );
             }
         }
-        catch_and_discard(move || drop(slabs));
-    })) {
-        take_dirty_job_slot(&vm, key_pid, job_id);
-        let _caught = CaughtDispatch::new();
-        catch_and_discard(move || drop(refused_job));
+    }))
+}
+
+/// Runs `job`, a blocking host call that holds no VM state, on the `schedule`
+/// worker pool without holding the caller's scheduler, then `finish`es its
+/// output on the caller's own scheduler, where it can read the process heap,
+/// arm selects, update counters, and build the reply.
+///
+/// The caller parks while the job runs, so other processes, signals, and
+/// exits proceed. A caller that exits meanwhile drops the job or its output,
+/// so what the job owns (such as duplicated descriptors) is released. Without
+/// a VM to park in (a bare native-function environment), the job runs inline.
+/// A full worker queue raises `system_limit`, and a panicking job raises
+/// `error:rust_panic` in the caller.
+#[doc(hidden)]
+pub fn run_dirty_job<'ctx, 'call, 'vm, T: Send + 'static>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    schedule: TypedDirtySchedule,
+    job: impl FnOnce() -> T + Send + 'static,
+    finish: DirtyJobFinish<T>,
+) -> BifRet<'call> {
+    let vm_opt = match env.self_pid.as_pid() {
+        Some(_) => DIRTY_VM_WAKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&env.resources.table_id())
+            .cloned(),
+        None => None,
+    };
+    let Some(vm) = vm_opt else {
+        let output = job();
+        return finish(env, args, output);
+    };
+    let job_id = next_dirty_job_id();
+    let Some(job_word) = i64::try_from(job_id).ok().and_then(RawWord::try_from_i64) else {
         return BifRet::err(BifErr::SystemLimit);
-    }
-    await_dirty_bif_ret()
+    };
+    let run: Box<dyn FnOnce() -> Box<dyn FinishDirtyJob> + Send> = Box::new(move || {
+        Box::new(JobOutput {
+            output: job(),
+            finish,
+        })
+    });
+    vm.in_flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(env.self_pid)
+        .or_default()
+        .insert(
+            job_id,
+            DirtyCallSlot::Pending(NativeDirtyJob { schedule, run }),
+        );
+    // The park submits the job on its first entry, so a job cannot finish
+    // before its caller parks.
+    let raw_args: Vec<RawWord> = args.iter().map(|v| v.raw()).collect();
+    let args_tuple = alloc_tuple_in_heap(&mut env.ctx.heap, &raw_args);
+    trap_to(
+        DIRTY_TYPED_PARK_MOD,
+        DIRTY_TYPED_PARK_FUN,
+        &[RawWord::small(0), job_word, args_tuple],
+    )
 }
 
 ::inventory::submit! {
@@ -925,9 +1104,8 @@ pub fn run_typed_dirty_bif<'ctx, 'call, 'vm>(
         .contains_key(&res_key);
 
     if has_vm_waker && env.self_pid.as_pid().is_some() {
-        // Side-effect-free export trap into `__dreamvm_dirty_typed_park:await_slot/3`,
-        // safe even if Cranelift's fast BIF probe runs before the general call path.
-        // Both identities travel as small immediates, so publish them in the
+        // Trap into `__dreamvm_dirty_typed_park:await_slot/3`, which submits the
+        // job on its first entry and re-runs on wake. Both identities travel as small immediates, so publish them in the
         // checked signed immediate domain rather than an unchecked cast.
         let job_id = next_dirty_job_id();
         let (Some(callsite_id), Some(job_id)) = (
@@ -1051,10 +1229,7 @@ fn materialize_dirty_outcome<'call>(
             }
         }
         DirtyWorkerResult::Outcome(DirtyTypedOutcome::Err(err)) => BifRet::err(err),
-        DirtyWorkerResult::Panic => raise_cold_raw(
-            ExcClass::Error,
-            RawWord::atom(env.atoms.intern("rust_panic")),
-        ),
+        DirtyWorkerResult::Panic => raise_rust_panic(env),
     }
 }
 
