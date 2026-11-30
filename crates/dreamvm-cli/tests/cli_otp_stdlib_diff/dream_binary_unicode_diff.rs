@@ -2,7 +2,7 @@
 //! vs the pinned OTP.
 //!
 //! Both modules use NIF-backed primitives in OTP. DREAM supplies selected
-//! primitives in `dreamvm-bif-erlang` and runs OTP's pure BEAM wrappers. This battery
+//! primitives natively and runs OTP's pure BEAM wrappers. This battery
 //! drives an escript through `dreamvm escript` AND the pinned OTP `escript`, then
 //! asserts line-exact equality on every probe's printed value.
 //!
