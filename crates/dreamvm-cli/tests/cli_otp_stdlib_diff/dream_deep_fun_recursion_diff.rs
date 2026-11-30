@@ -77,10 +77,11 @@ fm(N) ->
     [R] = lists:filtermap(fun(_) -> {true, fm(N - 1)} end, [N]),
     R.
 
-so(0) -> done;
+%% Each level's comparator must run and bring back the level below's depth.
+so(0) -> 0;
 so(N) ->
-    lists:sort(fun(_, _) -> so(N - 1) =/= impossible end, [a, b]),
-    done.
+    _ = lists:sort(fun(_, _) -> put({so, N}, so(N - 1)), true end, [a, b]),
+    get({so, N}) + 1.
 "#;
 
 /// Deep recursive closure and higher-order-BIF chains (depth 2000, ~7.8x the
@@ -107,7 +108,7 @@ fn deep_fun_recursion_matches_otp() {
             "selfrec_tail|2001000",
             "nontail|2000",
             "filtermap_chain|done",
-            "sort_chain|done",
+            "sort_chain|2000",
         ],
         "sanity: OTP 29.0.5 deep-recursion baseline changed:\n{otp:#?}"
     );

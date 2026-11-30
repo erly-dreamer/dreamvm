@@ -85,8 +85,11 @@ const PROBE_SRC: &str = r#"-module(dream_codeq_probe).
 main() ->
     {module, lists} = code:ensure_loaded(lists),
     N = 2000,
-    {WhichUs, _} = timer:tc(fun () -> [code:which(lists) || _ <- lists:seq(1, N)] end),
-    {EnsureUs, _} = timer:tc(fun () -> [code:ensure_loaded(lists) || _ <- lists:seq(1, N)] end),
+    {WhichUs, Whichs} = timer:tc(fun () -> [code:which(lists) || _ <- lists:seq(1, N)] end),
+    {EnsureUs, Ensures} = timer:tc(fun () -> [code:ensure_loaded(lists) || _ <- lists:seq(1, N)] end),
+    [Path] = lists:usort(Whichs),
+    true = is_list(Path) andalso filename:basename(Path) =:= "lists.beam",
+    [{module, lists}] = lists:usort(Ensures),
     io:format("which_us -> ~p~n", [WhichUs]),
     io:format("ensure_us-> ~p~n", [EnsureUs]),
     io:format("done~n"),
@@ -144,9 +147,14 @@ fn dream_code_queries_answer_at_event_latency() {
         ORACLE_WALL,
     );
     assert!(
-        !oracle.timed_out,
-        "the OTP oracle must not hang (took {:?}):\n{}",
+        !oracle.timed_out && oracle.status.success(),
+        "the OTP oracle must finish successfully (took {:?}):\n{}",
         oracle.elapsed,
+        oracle.combined()
+    );
+    assert!(
+        oracle.combined().lines().any(|line| line.trim() == "done"),
+        "the OTP oracle must print its completion record:\n{}",
         oracle.combined()
     );
     for prefix in ["which_us", "ensure_us"] {
@@ -164,13 +172,18 @@ fn dream_code_queries_answer_at_event_latency() {
         dream_wall,
     );
     assert!(
-        !dream.timed_out,
+        !dream.timed_out && dream.status.success(),
         "DREAM must answer {QUERIES} code queries within its wall bound; a return to poll latency \
          shows up here first (took {:?}):\n{}",
         dream.elapsed,
         dream.combined()
     );
 
+    assert!(
+        dream.combined().lines().any(|line| line.trim() == "done"),
+        "DREAM must print its completion record:\n{}",
+        dream.combined()
+    );
     for prefix in ["which_us", "ensure_us"] {
         let per_query = micros(&dream.combined(), prefix) / QUERIES as u64;
         assert!(

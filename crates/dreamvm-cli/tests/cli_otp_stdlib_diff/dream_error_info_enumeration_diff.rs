@@ -88,46 +88,123 @@ fn dream_bif_error_info_maps_match_otp() {
 
     // State the oracle's own claim explicitly, so a future OTP that stopped
     // attaching a marker or a cause fails here rather than quietly turning the
-    // comparison into a tautology. One line per shape the fix restored.
+    // comparison into a tautology. Each cause is bound to one call that
+    // produces it: the rendered line for that call must carry the cause.
+    // Shape 1 is the Erlang-implemented wrappers' marker; shape 2 is the
+    // `badopt` cause selecting the other formatter branch; the remainder are
+    // validation the enumeration found missing and multi-argument blame.
+    for (call, cause) in [
+        (
+            "unicode:characters_to_binary(abc)",
+            "*** argument 1: not valid character data (an iodata term)",
+        ),
+        (
+            "os:cmd({no,string})",
+            "*** argument 1: not a list of characters",
+        ),
+        (
+            "re:replace({a,b},{x,y},{z,z})",
+            "*** argument 3: not a valid replacement",
+        ),
+        (
+            "atomics:info(abc)",
+            "*** argument 1: invalid atomics reference",
+        ),
+        (
+            "atomics:new(18446744073709551616,[])",
+            "*** argument 1: atomics array size reached a system limit",
+        ),
+        (
+            "persistent_term:get(",
+            "*** argument 1: no persistent term stored with this key",
+        ),
+        ("os:cmd({no,string},no_map)", "*** argument 2: not a map"),
+        (
+            "os:set_signal(bad_signal,bad_handling)",
+            "*** argument 2: invalid signal handling option",
+        ),
+        (
+            "re:compile(not_iodata,not_list)",
+            "*** argument 2: invalid options",
+        ),
+        (
+            "re:run({a,b},\".*\",bad_options)",
+            "*** argument 3: invalid options",
+        ),
+        (
+            "re:replace([],[],{z,z},not_a_list)",
+            "*** argument 4: invalid options",
+        ),
+        (
+            "erlang:decode_packet(xyz,not_binary,not_list)",
+            "*** argument 1: invalid packet type",
+        ),
+        (
+            "erlang:system_flag(bad_flag,some_value)",
+            "*** argument 1: invalid system flag",
+        ),
+        (
+            "monitor(moon,whatever)",
+            "*** argument 1: invalid monitor type",
+        ),
+        (
+            "check_process_code(#Pid,{no,module})",
+            "*** argument 2: not an atom",
+        ),
+        ("spawn_opt(#Fun<", "*** argument 2: invalid spawn option"),
+        (
+            "erlang:trace_pattern(a,b)",
+            "*** argument 2: invalid match specification",
+        ),
+        (
+            "erlang:trace_info(bad_tracee_spec,flags)",
+            "*** argument 1: not a valid tracee specification",
+        ),
+        ("erlang:hibernate(1,2,a)", "in function  erlang:hibernate/3"),
+        (
+            "erlang:resume_process(#Pid)",
+            "*** argument 1: process is not suspended or is not alive",
+        ),
+        (
+            "erlang:system_flag(backtrace_depth,bad_depth)",
+            "*** argument 2: invalid value for this system flag",
+        ),
+        (
+            "os:getenv(\"abc=\")",
+            r#"*** argument 1: "=" characters is not allowed in environment variable names"#,
+        ),
+        ("erlang:append(a,b)", "*** argument 1: not a list"),
+        ("element(bad,bad)", "*** argument 1: not an integer"),
+        ("element(1,bad)", "*** argument 2: not a tuple"),
+        ("binary_part(bad,{0,1})", "*** argument 1: not a binary"),
+        (
+            "binary_part(<<\"abc\">>,bad)",
+            "*** argument 2: not a valid {Pos,Length} tuple",
+        ),
+        ("binary_part(bad,bad,bad)", "*** argument 3: not an integer"),
+        ("element(0,{a})", "*** argument 1: out of range"),
+        (
+            "iolist_to_binary(bad)",
+            "*** argument 1: not an iodata term",
+        ),
+        ("list_to_binary(bad)", "*** argument 1: not an iolist term"),
+        (
+            "list_to_bitstring(bad)",
+            "*** argument 1: not a bitstring list",
+        ),
+    ] {
+        let called = format!("called as {call}");
+        assert!(
+            oracle_verdicts
+                .lines()
+                .any(|line| line.contains(&called) && line.contains(cause)),
+            "the pinned OTP oracle must report {cause:?} for {call}; it said:\n{oracle_verdicts}"
+        );
+    }
+    // Summary rows and the direct-call headings carry their own identity.
     for expected in [
-        // Shape 1: the Erlang-implemented wrappers' marker.
-        "*** argument 1: not valid character data (an iodata term)",
-        "*** argument 1: not a list of characters",
-        "*** argument 3: not a valid replacement",
-        "*** argument 1: invalid atomics reference",
-        "*** argument 1: atomics array size reached a system limit",
-        "*** argument 1: no persistent term stored with this key",
-        // Shape 2: the `badopt` cause selecting the other formatter branch.
-        "*** argument 2: not a map",
-        "*** argument 2: invalid signal handling option",
-        "*** argument 2: invalid options",
-        "*** argument 3: invalid options",
-        "*** argument 4: invalid options",
-        "*** argument 1: invalid packet type",
-        "*** argument 1: invalid system flag",
-        "*** argument 1: invalid monitor type",
-        "*** argument 2: not an atom",
-        "*** argument 2: invalid spawn option",
-        "*** argument 2: invalid match specification",
-        "*** argument 1: not a valid tracee specification",
-        "in function  erlang:hibernate/3",
         "spawn_request_options => {true,low,normal}",
-        "*** argument 1: process is not suspended or is not alive",
         "suspend_resume_order => {nested,normal}",
-        "*** argument 2: invalid value for this system flag",
-        // Validation the enumeration found missing outright.
-        r#"*** argument 1: "=" characters is not allowed in environment variable names"#,
-        "*** argument 1: not a list",
-        // Multi-arg blame and error causes across local erlang BIFs.
-        "*** argument 1: not an integer",
-        "*** argument 2: not a tuple",
-        "*** argument 1: not a binary",
-        "*** argument 2: not a valid {Pos,Length} tuple",
-        "*** argument 3: not an integer",
-        "*** argument 1: out of range",
-        "*** argument 1: not an iodata term",
-        "*** argument 1: not an iolist term",
-        "*** argument 1: not a bitstring list",
         "direct:bif:element/2 =>",
         "direct:gcbif:binary_part/2 =>",
         "direct:callext:insert_element/3 =>",
@@ -135,7 +212,7 @@ fn dream_bif_error_info_maps_match_otp() {
         "direct:apply3:binary_part/2 =>",
     ] {
         assert!(
-            oracle_verdicts.contains(expected),
+            oracle_verdicts.lines().any(|line| line.contains(expected)),
             "the pinned OTP oracle must report {expected:?}; it said:\n{oracle_verdicts}"
         );
     }

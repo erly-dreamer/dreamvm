@@ -42,9 +42,13 @@ fn exports(vm: &mut VmIsolate, module: &str) -> Vec<(String, u8)> {
         vm.run_scheduled_etf(module, "module_info", &[atom("exports")])
             .expect("module_info runs"),
     );
-    let Term::List { elements, .. } = &list else {
+    let Term::List { elements, tail } = &list else {
         panic!("module_info(exports) is a list: {list:?}");
     };
+    assert!(
+        matches!(tail.as_ref(), Term::Nil),
+        "module_info(exports) must be a proper list: {list:?}"
+    );
     let mut out: Vec<(String, u8)> = elements
         .iter()
         .map(|item| match item {

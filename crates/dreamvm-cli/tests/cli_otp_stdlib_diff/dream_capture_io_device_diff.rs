@@ -63,8 +63,8 @@ fn verdict(out: &str) -> String {
     lines.join("\n")
 }
 
-/// 24 concurrent captures of `:standard_error`, eight through each of the three
-/// entry points. Each case asserts on a marker unique to itself.
+/// 24 captures of `:standard_error`, eight through each of the three entry
+/// points, one async module per index so different modules overlap. Each case asserts on a marker unique to itself.
 const CAPTURE_SCRIPT: &str = r#"ExUnit.start(seed: 0, colors: [enabled: false])
 
 # Populate the live set before concurrent captures start. This keeps the
@@ -87,25 +87,30 @@ Enum.each(1..400, fn _ ->
   end
 end)
 
-defmodule CaptureDeviceTest do
-  use ExUnit.Case, async: true
-  import ExUnit.CaptureIO
+# One async module per index: ExUnit runs the tests of a module serially and
+# only overlaps different async modules, so this is what makes the captures
+# of the eight modules run concurrently.
+for i <- 1..8 do
+  defmodule Module.concat(__MODULE__, "CaptureDeviceTest#{i}") do
+    use ExUnit.Case, async: true
+    import ExUnit.CaptureIO
 
-  for i <- 1..8 do
+    @n i
+
     test "put_chars #{i}" do
-      n = unquote(i)
+      n = @n
       out = capture_io(:stderr, fn -> :io.put_chars(:standard_error, ~c"pc#{n}\n") end)
       assert out =~ "pc#{n}"
     end
 
     test "format #{i}" do
-      n = unquote(i)
+      n = @n
       out = capture_io(:stderr, fn -> :io.format(:standard_error, "fm~p~n", [n]) end)
       assert out =~ "fm#{n}"
     end
 
     test "warn #{i}" do
-      n = unquote(i)
+      n = @n
       out = capture_io(:stderr, fn -> IO.warn("wn#{n}") end)
       assert out =~ "wn#{n}"
     end

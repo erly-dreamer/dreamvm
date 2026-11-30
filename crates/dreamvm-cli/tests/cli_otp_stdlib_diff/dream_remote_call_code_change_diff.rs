@@ -168,7 +168,7 @@ scenario(delete, Dir) ->
     line("reloaded_site", site_f()),
     true = code:delete(rc_target),
     line("deleted_again", outcome(fun site_f/0)),
-    true = code:purge(rc_target) orelse true,
+    line("purge_again", code:purge(rc_target)),
     {module, rc_target} = load(Dir, "v1", rc_target),
     line("v1_back", site_f());
 

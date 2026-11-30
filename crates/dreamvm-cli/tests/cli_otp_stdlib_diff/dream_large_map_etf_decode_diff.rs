@@ -22,9 +22,12 @@ main([Name, File]) ->
     {Pid, Mon} = spawn_monitor(fun() ->
         Parent ! {ready, self()},
         receive go -> ok end,
-        erlang:trace(self(), true, [running, {tracer, Parent}]),
+        %% Only the operation runs while scheduling is traced, so every
+        %% in/out record counted below comes from it or its continuation.
         ets:insert(Phase, {phase, inside}),
+        erlang:trace(self(), true, [running, {tracer, Parent}]),
         Result = invoke(Op, Input),
+        erlang:trace(self(), false, [running]),
         ets:insert(Phase, {phase, finished}),
         Parent ! {done, self(), digest(Op, Result)}
     end),

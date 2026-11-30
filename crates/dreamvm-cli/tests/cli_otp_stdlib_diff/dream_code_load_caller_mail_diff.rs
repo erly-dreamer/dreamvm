@@ -57,6 +57,11 @@ fn mail_from_on_load_leaves_the_loading_call_waiting_for_its_answer() {
         "pinned probe: {}",
         oracle.combined()
     );
+    assert!(
+        oracle.stdout.trim_end().ends_with(" true"),
+        "pinned probe must report the expected answers: {}",
+        oracle.combined()
+    );
     let dream = run(true);
     assert!(
         !dream.timed_out && dream.status.success(),

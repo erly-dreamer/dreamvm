@@ -43,8 +43,8 @@
 use crate::support;
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use support::{TempFile, executable_tempfile, result_lines};
 
@@ -172,51 +172,32 @@ fn write_driver() -> TempFile {
     executable_tempfile("eldap-bind", ".escript", DRIVER)
 }
 
-#[derive(Debug)]
 struct Run {
     output: String,
     status: i32,
     timed_out: bool,
 }
 
-/// Run the driver with a hard wall-clock cap. The combined transcript retains
-/// the protocol progress markers and DREAM's boot-executor process snapshot so
-/// a failure identifies the exact completed round-trip and parked process.
+/// Run the driver under the shared bounded runner: it owns the child's process
+/// group, drains output while the child runs, and kills the group at the cap.
+/// The combined transcript retains the protocol progress markers and DREAM's
+/// boot-executor process snapshot so a failure identifies the exact completed
+/// round-trip and parked process.
 fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Run {
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args(prefix_args)
         .arg(script)
         .env("DREAMVM_OTP_ROOT", otp_root)
         .env("DREAMVM_SCHEDULERS", "1")
         .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
-        .env("LANG", "C.UTF-8")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn eldap driver");
-    let start = Instant::now();
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll eldap driver") {
-            Some(_) => break,
-            None if start.elapsed() >= WALL_CLOCK_CAP => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(25)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect eldap driver");
+        .env("LANG", "C.UTF-8");
+    let run = support::run_bounded(command, WALL_CLOCK_CAP);
     Run {
-        output: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        status: out.status.code().unwrap_or(-1),
-        timed_out,
+        output: run.combined(),
+        status: run.code(),
+        timed_out: run.timed_out,
     }
 }
 

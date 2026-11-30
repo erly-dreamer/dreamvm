@@ -188,7 +188,10 @@ dg_acyclic() ->
     %% a self-loop is rejected too
     p("acyclic_self_loop", digraph:add_edge(AG, 1, 1)),
     %% a fresh forward edge that keeps it acyclic is accepted (an edge id)
-    p("acyclic_ok_edge", is_list(digraph:get_path(AG, 1, 4))).
+    digraph:add_vertex(AG, 5),
+    E = digraph:add_edge(AG, 4, 5),
+    {_, From, To, Label} = digraph:edge(AG, E),
+    p("acyclic_ok_edge", {is_list(E), From, To, Label, digraph:get_path(AG, 1, 5)}).
 
 dg_errors() ->
     G = mk_dag(),

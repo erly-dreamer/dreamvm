@@ -68,6 +68,7 @@ const PROBE_SRC: &str = r##"-module(dream_io_device_probe).
 -export([main/0]).
 
 main() ->
+    UserPid = whereis(user),
     Dir = case os:getenv("DREAMVM_IO_PROBE_DIR") of false -> "."; Env -> Env end,
     TmpFile = filename:join(Dir, "dream_io_device_probe.tmp"),
 
@@ -188,7 +189,7 @@ main() ->
 
     %% Device-lifetime invariants the enumeration above cannot state, because
     %% each is about what happens to the NEXT caller.
-    say(["device_alive => ", atom_to_list(is_pid(whereis(user)))]),
+    say(["device_alive => ", atom_to_list(is_pid(UserPid) andalso UserPid =:= whereis(user))]),
     say(["after_bad_payload => ", verdict(fun() -> io:put_chars(user, "x") end)]),
     say(["default_output => ", verdict(fun() -> io:format("default output~n", []) end)]),
     say(["self_gl_format => ", verdict(fun() ->

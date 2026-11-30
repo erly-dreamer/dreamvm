@@ -64,9 +64,11 @@ fn installed_utf8_locale() -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Raw stdout bytes of OTP `erl -noshell -eval <expr>` under `locale`.
+/// Raw stdout bytes of OTP `erl -noshell -eval <expr>` under `locale`. The
+/// child must exit successfully: a failed reference run is a broken oracle, not
+/// a locale the host cannot use.
 fn run_otp(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
-    Command::new(support::tool_bin(otp_root, "erl"))
+    let output = Command::new(support::tool_bin(otp_root, "erl"))
         .arg("-noshell")
         .arg("-eval")
         .arg(expr)
@@ -74,13 +76,19 @@ fn run_otp(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
         .env("LANG", locale)
         .env_remove("LC_CTYPE")
         .output()
-        .expect("spawn OTP erl")
-        .stdout
+        .expect("spawn OTP erl");
+    assert!(
+        output.status.success(),
+        "pinned OTP erl failed under locale {locale:?}: {:?}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
 }
 
 /// Raw stdout bytes of `dreamvm erl -noshell -eval <expr>` under `locale`.
 fn run_dream(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
-    Command::new(support::dream_bin())
+    let output = Command::new(support::dream_bin())
         .arg("erl")
         .arg("-noshell")
         .arg("-eval")
@@ -91,8 +99,14 @@ fn run_dream(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
         .env("LANG", locale)
         .env_remove("LC_CTYPE")
         .output()
-        .expect("spawn dreamvm erl")
-        .stdout
+        .expect("spawn dreamvm erl");
+    assert!(
+        output.status.success(),
+        "dreamvm erl failed under locale {locale:?}: {:?}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
 }
 
 /// Emits the encoding atom on one line, then the raw bytes of `[16#E9]` via
@@ -109,7 +123,7 @@ const ENC_PROBE: &str = "io:format(\"~p\\n\", [proplists:get_value(encoding, io:
 fn dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp requires mise OTP 29.0.5"
+            "skip: dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp requires the pinned OTP"
         );
         return;
     };
@@ -149,7 +163,7 @@ fn dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp() {
 #[test]
 fn dream_posix_locale_stdio_stays_latin1_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_posix_locale_stdio_stays_latin1_like_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_posix_locale_stdio_stays_latin1_like_otp requires the pinned OTP");
         return;
     };
 
@@ -181,7 +195,7 @@ fn dream_posix_locale_stdio_stays_latin1_like_otp() {
 fn dream_uninstalled_utf8_locale_stays_latin1_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_uninstalled_utf8_locale_stays_latin1_like_otp requires mise OTP 29.0.5"
+            "skip: dream_uninstalled_utf8_locale_stays_latin1_like_otp requires the pinned OTP"
         );
         return;
     };

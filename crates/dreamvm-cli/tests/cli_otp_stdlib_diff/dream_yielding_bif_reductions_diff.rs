@@ -55,6 +55,7 @@ cases() ->
     LargePre3 = <<"Y", LargeBin/binary>>,
     SmallTuples = [{I, I} || I <- lists:seq(1, 10)],
     LargeTuples = [{I, I} || I <- lists:seq(1, 4000)],
+    LargeSeq4000 = lists:seq(1, 4000),
     SmallChain = lists:foldl(fun(I, A) -> {I, A} end, nil, lists:seq(1, 10)),
     LargeChain = lists:foldl(fun(I, A) -> {I, A} end, nil, lists:seq(1, 4000)),
     [
@@ -70,7 +71,7 @@ cases() ->
      {lists_reverse, fun() -> lists:reverse(SmallSeq) end, fun() -> lists:reverse(LargeSeq) end},
      {characters_to_binary, fun() -> unicode:characters_to_binary(SmallChars) end, fun() -> unicode:characters_to_binary(LargeChars) end},
      {binary_to_list, fun() -> binary_to_list(SmallBin) end, fun() -> binary_to_list(LargeBin) end},
-     {phash2_ints, fun() -> erlang:phash2(SmallSeq) end, fun() -> erlang:phash2(lists:seq(1, 4000)) end},
+     {phash2_ints, fun() -> erlang:phash2(SmallSeq) end, fun() -> erlang:phash2(LargeSeq4000) end},
      {phash2_tuples, fun() -> erlang:phash2(SmallTuples) end, fun() -> erlang:phash2(LargeTuples) end},
      {phash2_chain, fun() -> erlang:phash2(SmallChain) end, fun() -> erlang:phash2(LargeChain) end},
      {phash2_binary, fun() -> erlang:phash2(SmallBin) end, fun() -> erlang:phash2(LargeBin) end},

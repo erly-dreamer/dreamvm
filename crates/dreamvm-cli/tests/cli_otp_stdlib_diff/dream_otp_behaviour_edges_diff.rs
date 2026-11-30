@@ -162,6 +162,11 @@ fn systools_make_relup_matches_pinned_otp() {
         oracle.combined()
     );
     let (dream, dream_text) = run_in_root(true);
+    assert!(
+        !dream.timed_out && dream.code() == 0,
+        "DREAM relup probe did not finish successfully: {}",
+        dream.combined()
+    );
     assert_eq!(
         support::verdicts(&dream_text, " -> "),
         oracle_verdicts,

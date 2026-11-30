@@ -223,11 +223,18 @@ main(["verify", ZB64, GzB64, RawB64, DictB64]) ->
     io:format("cross_ok|true~n").
 "##;
 
+/// Key/value rows of one producer transcript; a repeated key is a failure, as a
+/// later row would otherwise hide an earlier conflicting one.
 fn parse_kv(lines: &[String]) -> std::collections::BTreeMap<String, String> {
-    lines
-        .iter()
-        .filter_map(|l| l.split_once('|').map(|(k, v)| (k.to_owned(), v.to_owned())))
-        .collect()
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in lines.iter().filter_map(|l| l.split_once('|')) {
+        assert!(
+            map.insert(k.to_owned(), v.to_owned()).is_none(),
+            "producer printed key `{k}` more than once:\n{}",
+            lines.join("\n")
+        );
+    }
+    map
 }
 
 /// `zstd` and `zlib` (zlib, raw deflate, and gzip) match OTP observable semantics

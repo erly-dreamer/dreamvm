@@ -175,7 +175,7 @@ main([MgcPortS, MgPortS]) ->
                                     {user_args, [Coll, mgc]}]),
     MgcRH = megaco:user_info(MgcMid, receive_handle),
     {ok, MgcTransport} = megaco_udp:start_transport(),
-    {ok, _MgcSock, _MgcCtl} = megaco_udp:open(MgcTransport,
+    {ok, MgcSock, _MgcCtl} = megaco_udp:open(MgcTransport,
         [{port, MgcPort}, {receive_handle, MgcRH}, {module, megaco}]),
     out("mgc_receive_handle_record", is_record(MgcRH, megaco_receive_handle)),
 
@@ -229,13 +229,29 @@ main([MgcPortS, MgPortS]) ->
 
     catch megaco:stop_user(MgcMid),
     catch megaco:stop_user(MgMid),
-    catch megaco_udp:close(MgcTransport),
-    catch megaco_udp:close(MgTransport),
+    %% close/1 takes the socket (or send handle); the transport supervisor is
+    %% stopped separately.
+    out("mgc_socket_close", megaco_udp:close(MgcSock)),
+    out("mg_socket_close", megaco_udp:close(MgSock)),
+    timer:sleep(100),
+    out("mgc_socket_retired", inet:info(MgcSock) =:= undefined),
+    out("mg_socket_retired", inet:info(MgSock) =:= undefined),
+    out("mgc_transport_retired", stop_transport(MgcTransport)),
+    out("mg_transport_retired", stop_transport(MgTransport)),
     application:stop(megaco),
     halt(0).
 
 out(Tag, Val) ->
     io:format("~s: ~p~n", [Tag, Val]).
+
+%% Stops a transport supervisor and reports whether it went down.
+stop_transport(Transport) ->
+    Mon = erlang:monitor(process, Transport),
+    megaco_udp:stop_transport(Transport),
+    receive
+        {'DOWN', Mon, process, Transport, _} -> true
+    after 5000 -> false
+    end.
 
 drain_callbacks() ->
     receive
@@ -367,6 +383,20 @@ fn dream_megaco_mg_mgc_session_matches_otp() {
         "sanity: OTP callback sequence unexpected; stdout was:\n{}",
         otp.stdout
     );
+
+    // Sanity: the teardown retired both sockets and both transports on OTP.
+    for tag in [
+        "mgc_socket_retired: true",
+        "mg_socket_retired: true",
+        "mgc_transport_retired: true",
+        "mg_transport_retired: true",
+    ] {
+        assert!(
+            otp_norm.contains(tag),
+            "sanity: OTP teardown did not report `{tag}`; stdout was:\n{}",
+            otp.stdout
+        );
+    }
 
     assert_eq!(
         dream_norm, otp_norm,

@@ -5,7 +5,9 @@
 //! `erlang:send_after/3` and `erlang:start_timer/3` each wait at least their
 //! timeout however far into a millisecond they are armed. The committed
 //! `timeout_never_early` fixture arms each many times at spread-out moments and
-//! counts the early fires, which pinned OTP and DREAM must both report as none.
+//! counts the early fires. The probe exits non-zero unless every mechanism
+//! reports none, and the comparison requires the pinned OTP to exit zero and
+//! DREAM to match it.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -28,7 +30,9 @@ fn timeouts_wait_their_full_time_like_pinned_otp() {
         &otp_root,
         &code_dir,
         &[],
-        "[io:format(\"~s -> ~0p~n\", [K, V]) || {K, V} <- timeout_never_early:run(200)], halt(0).",
+        "R = timeout_never_early:run(200), \
+         [io:format(\"~s -> ~0p~n\", [K, V]) || {K, V} <- R], \
+         halt(case lists:all(fun({_, Early}) -> Early =:= 0 end, R) of true -> 0; false -> 1 end).",
         &[],
         3,
     );

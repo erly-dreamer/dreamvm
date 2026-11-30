@@ -192,6 +192,11 @@ fn dream_default_logger_handler_matches_otp() {
         "OTP reference default handler module must be logger_std_h; output:\n{otp_text}"
     );
 
+    assert_eq!(
+        otp[3], "logger_formatter",
+        "OTP reference default handler formatter must be logger_formatter; output:\n{otp_text}"
+    );
+
     let labels = [
         "get_handler_ids has default",
         "module",
