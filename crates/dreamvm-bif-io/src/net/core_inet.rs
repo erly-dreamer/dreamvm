@@ -3990,8 +3990,24 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
     ) {
         return alloc_error_atom(env.ctx, env.atoms, "eacces");
     }
+    // OTP `open_get_netns`: a binary `netns` names the namespace file, read
+    // as a C string; any other value is ignored. `prim_socket:open/4` has
+    // already encoded a string path to a binary.
+    let netns = map_field(env, opts_v.raw(), "netns")
+        .and_then(|w| read_bin_bytes(&env.ctx.heap, w))
+        .map(|mut path| {
+            path.truncate(path.iter().position(|&b| b == 0).unwrap_or(path.len()));
+            path
+        });
+    let created = match netns {
+        None => Socket::new(domain, socktype, proto),
+        Some(_) if !reg.is_net_unrestricted() => Err(io::Error::from_raw_os_error(libc::EACCES)),
+        Some(path) => {
+            crate::net::in_network_namespace(&path, || Socket::new(domain, socktype, proto))
+        }
+    };
 
-    match Socket::new(domain, socktype, proto) {
+    match created {
         Ok(sock) => {
             let option = |key| map_field(env, opts_v.raw(), key).and_then(read_bool);
             let use_reg = option("use_registry")
@@ -7627,7 +7643,7 @@ pub fn cbif_prim_socket_nif_supports_0<'ctx, 'call, 'vm>(
         ("sctp", sctp),
         ("ipv6", true),
         ("local", true),
-        ("netns", false),
+        ("netns", cfg!(target_os = "linux")),
         ("sendfile", true),
     ];
     let mut pairs = Vec::with_capacity(feats.len());

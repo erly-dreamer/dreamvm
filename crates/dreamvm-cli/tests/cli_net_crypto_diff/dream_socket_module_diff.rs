@@ -1011,7 +1011,10 @@ roundtrip(Options) ->
 /// are closed and normalized to `ok`; failures retain OTP's public error term.
 /// The option cases lock the NIF's permissive behavior for debug,
 /// use_registry, unknown keys, and invalid values (all fall back or are
-/// ignored rather than rejecting the open).
+/// ignored rather than rejecting the open). A `netns` path is entered before
+/// the socket is created: a missing file is `enoent`, a file that is not a
+/// namespace is `einval`, a non-string value is ignored, and a list that is
+/// not a path is rejected by `prim_socket` before the NIF.
 const OPEN_MATRIX_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
@@ -1035,8 +1038,13 @@ main(_) ->
                      #{use_registry => false},
                      #{use_registry => invalid},
                      #{unknown => value},
-                     #{netns => 42}]],
-    io:format("open_matrix=~0p~n", [{Matrix, Options}]),
+                     #{netns => 42},
+                     #{netns => "/nonexistent/netns"},
+                     #{netns => <<"/nonexistent/netns">>},
+                     #{netns => "/etc/passwd"},
+                     #{netns => [1 bsl 30]}]],
+    io:format("open_matrix=~0p~n",
+              [{socket:is_supported(netns), Matrix, Options}]),
     halt(0).
 "#;
 
@@ -2334,6 +2342,10 @@ fn dream_socket_open_matrix_matches_otp() {
         otp_line.contains("{unknown_protocol,{error,{invalid,{protocol,unknown_protocol}}}}"),
         "sanity: OTP unknown-protocol rejection changed: {otp_line}"
     );
+    assert!(
+        otp_line.contains("{#{netns => \"/nonexistent/netns\"},{error,enoent}}"),
+        "sanity: OTP missing-namespace open changed: {otp_line}"
+    );
     assert_eq!(
         dream, otp,
         "DREAM socket:open/4 validation diverged from the pinned OTP:\n  \
@@ -3073,7 +3085,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     ]);
     let nread_supported = if linux { "true" } else { "false" };
     let expected_contract = format!(
-        "dream_contract={{{{true,true,false,true}},{option_pairs},{socket_options},{ip_options},{ipv6_options},{msg_flags},{ioctl_requests},{ioctl_flags},true,{},{nread_supported}}}",
+        "dream_contract={{{{true,true,{linux},true}},{option_pairs},{socket_options},{ip_options},{ipv6_options},{msg_flags},{ioctl_requests},{ioctl_flags},true,{},{nread_supported}}}",
         cfg!(target_os = "linux")
     );
     assert_eq!(
