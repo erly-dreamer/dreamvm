@@ -3488,3 +3488,90 @@ fn beam_call_request_ids_do_not_suppress_a_reminder() {
     assert_eq!(host.tick_due_reminders(now_epoch_ms() + 100), 1);
     assert_eq!(eval_int(&mut vm, "reminder_collide", "hits"), 1);
 }
+
+const WIDE_SEQ_ERL: &str = r#"
+-module(wide_seq).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, upcast_entry/2]).
+-export([register/0, rewrite/0, add/1, get/1]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+handle_call(get, _From, S) -> {reply, S, S}.
+
+upcast_entry(1, {plus, N}) -> {ok, {add, N}}.
+
+register() ->
+    dreamvm_grain:register_type(wide_seq, #{durability => journal, schema => 2}).
+
+rewrite() ->
+    {ok, _} = dreamvm_grain:rewrite(wide_seq),
+    ok.
+
+add(Id) -> dreamvm_grain:call({wide_seq, Id}, {add, 1}).
+
+get(Id) -> dreamvm_grain:call({wide_seq, Id}, get).
+"#;
+
+/// Journal turn sequences use the full `u64` range: a turn at `1 << 63` replays when its
+/// grain activates and survives a schema rewrite, and later turns follow it.
+#[test]
+fn beam_replay_and_rewrite_keep_wide_turn_sequences() {
+    use dreamvm_core_actor::grain::{GrainStorageAdapter, JournalRecord, JournalTurnKind};
+
+    const WIDE: u64 = 1 << 63;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("wide_seq", WIDE_SEQ_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    let plus_five = Term::Tuple(vec![Term::Atom(Atom::known("plus")), Term::SmallInteger(5)]);
+    for id in ["replayed", "rewritten"] {
+        let key = GrainKey::from_static("wide_seq", id);
+        let loaded = store.fence_bump_and_load(&key, 0).expect("fence");
+        store
+            .append_journal(
+                &key,
+                loaded.epoch,
+                &[
+                    JournalRecord::TurnStart {
+                        turn_seq: WIDE,
+                        schema: 1,
+                        request_id: None,
+                        kind: JournalTurnKind::Call,
+                        payload: erly_etf::encode_with_prefix(&plus_five),
+                    },
+                    JournalRecord::TurnCommit {
+                        turn_seq: WIDE,
+                        reply_bytes: erly_etf::encode_with_prefix(&Term::SmallInteger(5)),
+                    },
+                ],
+            )
+            .expect("seed journal");
+    }
+    host.set_default_store(store);
+    assert_eval_ok(&mut vm, "wide_seq", "register");
+    let call = |vm: &mut VmIsolate, func: &str, id: &str| {
+        vm.run_scheduled_etf("wide_seq", func, &[Term::Binary(id.as_bytes().to_vec())])
+            .expect(func)
+    };
+
+    assert_eq!(
+        call(&mut vm, "get", "replayed"),
+        ExecOutcome::Value(Term::SmallInteger(5)),
+        "replayed at activation"
+    );
+    assert_eq!(
+        call(&mut vm, "add", "replayed"),
+        ExecOutcome::Value(Term::SmallInteger(6)),
+        "a later turn"
+    );
+    assert_eval_ok(&mut vm, "wide_seq", "rewrite");
+    assert_eq!(
+        call(&mut vm, "get", "rewritten"),
+        ExecOutcome::Value(Term::SmallInteger(5)),
+        "rewritten, then replayed"
+    );
+}

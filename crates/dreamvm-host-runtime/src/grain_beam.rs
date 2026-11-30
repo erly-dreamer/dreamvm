@@ -1099,7 +1099,7 @@ pub(crate) fn alloc_grain_error_term<'call>(
         }
         GrainError::ReplayDiverged { turn_seq } => {
             let tag = env.intern_atom("replay_diverged")?;
-            let seq = env.alloc_i64(i64::try_from(*turn_seq).unwrap_or(i64::MAX));
+            let seq = env.alloc_u64(*turn_seq);
             env.alloc_tuple(&[tag, seq])?
         }
     };
@@ -1233,19 +1233,13 @@ fn deliver_reply_to_beam_caller_with_node(
     Ok(())
 }
 
-fn small_clamped_u64(v: u64) -> RawWord {
-    RawWord::small(
-        i64::try_from(v)
-            .unwrap_or((1_i64 << 59) - 1)
-            .min((1_i64 << 59) - 1),
-    )
-}
-
 fn alloc_error_on_heap_mut(
     heap: &mut dreamvm_core_heap::region::HeapMut<'_>,
     atoms: &AtomTable,
     err: &GrainError,
 ) -> Result<RawWord, GrainError> {
+    use dreamvm_core_heap::bigint::{from_u64, from_u128};
+
     let err_atom = RawWord::atom(atoms.intern("error"));
     let reason = match err {
         GrainError::GrainNotFound => RawWord::atom(atoms.intern("grain_not_found")),
@@ -1255,8 +1249,8 @@ fn alloc_error_on_heap_mut(
         GrainError::ActivationQueueFull => RawWord::atom(atoms.intern("activation_queue_full")),
         GrainError::StaleEpoch(s) => {
             let t = RawWord::atom(atoms.intern("stale_epoch"));
-            let a = small_clamped_u64(s.attempted_epoch);
-            let c = small_clamped_u64(s.current_epoch);
+            let a = from_u64(heap, s.attempted_epoch);
+            let c = from_u64(heap, s.current_epoch);
             heap.alloc_tuple(&[t, a, c])
         }
         GrainError::ReentrantStateConflict {
@@ -1264,8 +1258,8 @@ fn alloc_error_on_heap_mut(
             current_rev,
         } => {
             let t = RawWord::atom(atoms.intern("reentrant_state_conflict"));
-            let s = small_clamped_u64(*start_rev);
-            let c = small_clamped_u64(*current_rev);
+            let s = from_u64(heap, *start_rev);
+            let c = from_u64(heap, *current_rev);
             heap.alloc_tuple(&[t, s, c])
         }
         GrainError::NewerSchema { stored, code } => {
@@ -1304,7 +1298,7 @@ fn alloc_error_on_heap_mut(
         }
         GrainError::ReminderNotFound(id) => {
             let t = RawWord::atom(atoms.intern("reminder_not_found"));
-            let n = small_clamped_u64(u64::try_from(id.as_u128()).unwrap_or(u64::MAX));
+            let n = from_u128(heap, id.as_u128());
             heap.alloc_tuple(&[t, n])
         }
         GrainError::HandoffFailed(msg) => {
@@ -1328,7 +1322,8 @@ fn alloc_error_on_heap_mut(
         }
         GrainError::ReplayDiverged { turn_seq } => {
             let t = RawWord::atom(atoms.intern("replay_diverged"));
-            heap.alloc_tuple(&[t, small_clamped_u64(*turn_seq)])
+            let seq = from_u64(heap, *turn_seq);
+            heap.alloc_tuple(&[t, seq])
         }
     };
     Ok(heap.alloc_tuple(&[err_atom, reason]))
@@ -3798,7 +3793,7 @@ fn impl_bif_rewrite_page<'call>(
                     };
                     let p_w = decode_etf_into_bif(env, &nodes, &node_name, creation, payload)
                         .map_err(|_| BifErr::BadArg)?;
-                    let seq_w = env.alloc_i64(*turn_seq as i64);
+                    let seq_w = env.alloc_u64(*turn_seq);
                     let sch_w = env.alloc_i64(i64::from(*schema));
                     let tup = env.alloc_tuple(&[seq_w, sch_w, p_w])?;
                     j_items.push(tup);
@@ -3809,7 +3804,7 @@ fn impl_bif_rewrite_page<'call>(
             let id_term_w =
                 decode_grain_id_to_bif(env, &nodes, &node_name, creation, &key.grain_id)
                     .map_err(|_| BifErr::BadArg)?;
-            let ep_w = env.alloc_i64(loaded.epoch as i64);
+            let ep_w = env.alloc_u64(loaded.epoch);
             host.beam
                 .pending_rewrites
                 .lock()
@@ -3850,10 +3845,10 @@ fn impl_bif_rewrite_commit_item<'call>(
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let (Some(gt_str), Some(id_bytes), Some(epoch_i64)) = (
+    let (Some(gt_str), Some(id_bytes), Some(epoch)) = (
         env.atom_str(gt_raw),
         read_bin_vec(env, id_raw),
-        env.as_i64(ep_raw),
+        env.as_u64(ep_raw),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -3867,7 +3862,6 @@ fn impl_bif_rewrite_commit_item<'call>(
         return env.ret_atom_str("skipped");
     };
     let key = GrainKey::new(gt_atom, id_bytes);
-    let epoch = epoch_i64 as u64;
     let target_schema = beam_type.options.schema;
     let orig_loaded = host
         .beam
@@ -3886,16 +3880,13 @@ fn impl_bif_rewrite_commit_item<'call>(
         let Some([seq_w, up_w]) = tuple2(env, item) else {
             return BifRet::err(BifErr::BadArg);
         };
-        let Some(seq_i64) = env.as_i64(seq_w) else {
+        let Some(seq) = env.as_u64(seq_w) else {
             return BifRet::err(BifErr::BadArg);
         };
-        if seq_i64 < 0 {
-            return BifRet::err(BifErr::BadArg);
-        }
         let Ok(etf) = encode_word_to_etf(env, &nodes, &node_name, creation, up_w) else {
             return env.ret_atom_str("skipped");
         };
-        upcast_payloads.insert(seq_i64 as u64, etf);
+        upcast_payloads.insert(seq, etf);
     }
 
     if let Some([tag, state_w]) = tuple2(env, snap_raw)
@@ -4543,7 +4534,7 @@ fn build_replay_turns_list_on_bif<'call, 't>(
                 let map = (|| -> Result<RawWord, BifErr> {
                     let id_w = alloc_u128_on_bif(env, rem.reminder_id)?;
                     let name_w = env.alloc_bytes(rem.name.as_bytes())?;
-                    let due_w = alloc_u128_on_bif(env, u128::from(rem.due_epoch_ms))?;
+                    let due_w = env.alloc_u64(rem.due_epoch_ms);
                     let pairs = [
                         (env.intern_atom("id")?, id_w),
                         (env.intern_atom("name")?, name_w),
@@ -4559,8 +4550,7 @@ fn build_replay_turns_list_on_bif<'call, 't>(
         let kind_a = env
             .intern_atom(kind_str)
             .map_err(|_| GrainError::CorruptSnapshot("kind atom".into()))?;
-        let seq_w = alloc_u128_on_bif(env, u128::from(turn.turn_seq))
-            .map_err(|_| GrainError::CorruptSnapshot("turn seq".into()))?;
+        let seq_w = env.alloc_u64(turn.turn_seq);
         let sch_w = env.alloc_i64(i64::from(turn.schema));
         let tup = if with_effects {
             let mut eff_bins = Vec::with_capacity(turn.effects.len());
@@ -4618,11 +4608,9 @@ fn parse_beam_fail_reason(
     }
     if let Some([tag, seq]) = tuple2(env, raw)
         && env.atom_str(tag).as_deref() == Some("replay_diverged")
-        && let Some(seq) = env.as_i64(seq)
+        && let Some(turn_seq) = env.as_u64(seq)
     {
-        return GrainError::ReplayDiverged {
-            turn_seq: seq.max(0) as u64,
-        };
+        return GrainError::ReplayDiverged { turn_seq };
     }
     let schema = |w: RawWord| env.as_i64(w).and_then(|v| u32::try_from(v).ok());
     if let Some([tag, a, b]) = tuple3(env, raw)
@@ -4723,9 +4711,9 @@ fn impl_actor_set_branch_replay<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(tok_i64), Some(seq_i64), Some(eff_raw)) = (
+    let (Some(tok_i64), Some(turn_seq), Some(eff_raw)) = (
         args.first().and_then(|v| env.as_i64(v.raw())),
-        args.get(1).and_then(|v| env.as_i64(v.raw())),
+        args.get(1).and_then(|v| env.as_u64(v.raw())),
         args.get(2).map(|v| v.raw()),
     ) else {
         return BifRet::err(BifErr::BadArg);
@@ -4746,7 +4734,7 @@ fn impl_actor_set_branch_replay<'call>(
     }
     cell.replay_effects = effects;
     cell.replay_idx = 0;
-    cell.replay_turn_seq = seq_i64.max(0) as u64;
+    cell.replay_turn_seq = turn_seq;
     cell.in_branch_replay = true;
     env.ret_atom_str("ok")
 }
@@ -4920,9 +4908,9 @@ fn impl_actor_begin_replay_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(tok_i64), Some(seq_i64)) = (
+    let (Some(tok_i64), Some(seq)) = (
         args.first().and_then(|v| env.as_i64(v.raw())),
-        args.get(1).and_then(|v| env.as_i64(v.raw())),
+        args.get(1).and_then(|v| env.as_u64(v.raw())),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -4939,7 +4927,7 @@ fn impl_actor_begin_replay_turn<'call>(
         };
         (turn, cur.take_recorded_effects())
     };
-    if i64::try_from(turn.turn_seq) != Ok(seq_i64) {
+    if turn.turn_seq != seq {
         return BifRet::err(BifErr::BadArg);
     }
     let resumed = turn.committed_reply.is_none();
@@ -5592,7 +5580,7 @@ fn impl_actor_begin_turn<'call>(
                 let rid_w = alloc_u128_on_bif(env, rid)?;
                 let (rname, rdue) = rem_meta.as_ref().map_or(("", 0), |(n, d)| (n.as_str(), *d));
                 let rname_w = env.alloc_bytes(rname.as_bytes())?;
-                let rdue_w = alloc_u128_on_bif(env, u128::from(rdue))?;
+                let rdue_w = env.alloc_u64(rdue);
                 let pairs = [
                     (env.intern_atom("id")?, rid_w),
                     (env.intern_atom("name")?, rname_w),
