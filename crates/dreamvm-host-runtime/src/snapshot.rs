@@ -1937,6 +1937,7 @@ impl VmIsolate {
             let mut cs = CodeServer::from_boot_snapshot(cs_input, resources, |id| {
                 cold_map.get(&id).cloned()
             });
+            crate::support_modules::register_dirty_typed_park(&mut cs, &atoms);
             if atoms
                 .lookup("application_controller")
                 .is_some_and(|ac_atom| {

@@ -7840,7 +7840,7 @@ fn cbif_prim_socket_nif_sendfile_5_now<'call>(
     let [sock_v, _ref_v, offset_v, count_v, file_v] = args else {
         return RequestBody::Finished(BifRet::err(BifErr::BadArity));
     };
-    let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+    let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
         Err(ret) => return RequestBody::Finished(ret),
     };
@@ -7871,7 +7871,7 @@ fn cbif_prim_socket_nif_sendfile_5_now<'call>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
     res.counters.sendfile().started();
-    send_file_now(env, args, &res, offset, count)
+    send_file_now(env, args, id, &res, offset, count)
 }
 
 /// `prim_socket:nif_sendfile/4` (`(SRef, SendRef, Offset, Count)`): continue
@@ -7896,7 +7896,7 @@ fn cbif_prim_socket_nif_sendfile_4_now<'call>(
     let [sock_v, _ref_v, offset_v, count_v] = args else {
         return RequestBody::Finished(BifRet::err(BifErr::BadArity));
     };
-    let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+    let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
         Err(ret) => return RequestBody::Finished(ret),
     };
@@ -7919,7 +7919,7 @@ fn cbif_prim_socket_nif_sendfile_4_now<'call>(
             alloc_tuple2_raw(env.ctx, inv, state),
         ));
     }
-    send_file_now(env, args, &res, offset, count)
+    send_file_now(env, args, id, &res, offset, count)
 }
 
 /// `prim_socket:nif_sendfile/1`: close the duplicated file after an
@@ -8068,14 +8068,79 @@ fn send_immutable(
     SendfileRun { calls, end }
 }
 
+/// The writer turn and selected source a sendfile running on the dirty I/O
+/// pool holds. Its finisher lets go of it; dropped without one (the caller
+/// exited, or the pool refused the job) it clears the source and passes the
+/// turn on once the transfer has stopped.
+struct SendfileHold {
+    registry: Arc<CoreSocketRegistry>,
+    socket: Arc<CoreSocketResource>,
+    id: ColdHandleId,
+    pid: RawWord,
+    /// Cleared once the finisher has the transfer's result.
+    abandoned: bool,
+}
+
+impl SendfileHold {
+    fn new(
+        registry: Arc<CoreSocketRegistry>,
+        socket: &Arc<CoreSocketResource>,
+        id: ColdHandleId,
+        pid: RawWord,
+    ) -> Self {
+        socket.requests().hold(CoreRequestKind::Writer, pid);
+        Self {
+            registry,
+            socket: Arc::clone(socket),
+            id,
+            pid,
+            abandoned: true,
+        }
+    }
+
+    /// Hands the source and turn back to the finisher.
+    fn finished(mut self) {
+        self.abandoned = false;
+    }
+}
+
+impl Drop for SendfileHold {
+    fn drop(&mut self) {
+        if !self.abandoned {
+            return;
+        }
+        self.socket
+            .sendfile_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let ((), activated, invalid_waiter) = self
+            .socket
+            .update_requests(|requests| requests.release_held(CoreRequestKind::Writer, self.pid));
+        if activated {
+            self.registry.ensure_reactor();
+            self.registry.wake_reactor();
+        }
+        if let Some(w) = invalid_waiter {
+            self.registry
+                .emit_notifications(&[CoreSocketNotification::Select {
+                    target_pid: w.caller_pid,
+                    sock: self.id,
+                    select_ref: w.select_ref,
+                }]);
+        }
+    }
+}
+
 /// Transfers from the selected source. A transfer from an OS descriptor can
 /// wait on the file's filesystem, so it runs on the dirty I/O pool over
-/// duplicates of the socket and file descriptors, and the caller keeps its
-/// writer turn until it finishes. Immutable bytes are sent inline.
+/// duplicates of the socket and file descriptors, holding the caller's
+/// writer turn until it stops. Immutable bytes are sent inline.
 fn send_file_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
-    res: &CoreSocketResource,
+    id: ColdHandleId,
+    res: &Arc<CoreSocketResource>,
     offset: i64,
     remaining: usize,
 ) -> RequestBody<'call> {
@@ -8118,17 +8183,21 @@ fn send_file_now<'call>(
         }
     };
     match job {
-        Ok((out, input)) => RequestBody::Parked(run_dirty_job(
-            env,
-            args,
-            TypedDirtySchedule::Io,
-            move || {
-                sendfile_loop(offset, remaining, |offset, count| {
-                    sendfile_chunk(out.as_fd(), input.as_fd(), offset, count)
-                })
-            },
-            finish_sendfile_job,
-        )),
+        Ok((out, input)) => {
+            let hold = SendfileHold::new(socket_registry_from_env(env), res, id, env.self_pid);
+            RequestBody::Parked(run_dirty_job(
+                env,
+                args,
+                TypedDirtySchedule::Io,
+                move || {
+                    let run = sendfile_loop(offset, remaining, |offset, count| {
+                        sendfile_chunk(out.as_fd(), input.as_fd(), offset, count)
+                    });
+                    (run, hold)
+                },
+                finish_sendfile_job,
+            ))
+        }
         Err(run) => RequestBody::Finished(sendfile_reply(env, res, args[1], run)),
     }
 }
@@ -8138,8 +8207,9 @@ fn send_file_now<'call>(
 fn finish_sendfile_job<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
-    run: SendfileRun,
+    (run, hold): (SendfileRun, SendfileHold),
 ) -> BifRet<'call> {
+    hold.finished();
     let (sock_v, ref_v) = (args[0], args[1]);
     let res = extract_socket_handle(env.ctx, env.atoms, sock_v.raw())
         .ok()

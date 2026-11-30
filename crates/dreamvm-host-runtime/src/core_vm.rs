@@ -1358,10 +1358,8 @@ impl VmIsolate {
         atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
         install_code_path_hooks(&mut cs, &code_path);
         seed_core_boot_persistent_terms(&cs, &atoms);
+        crate::support_modules::register_dirty_typed_park(&mut cs, &atoms);
         let pooled = config.multi_threaded && config.schedulers > 1;
-        if pooled {
-            crate::support_modules::register_dirty_typed_park(&mut cs, &atoms);
-        }
 
         let shared_resources = cs.resources.clone();
         let res_key = shared_resources.table_id();
@@ -1489,11 +1487,16 @@ impl VmIsolate {
             #[cfg(feature = "ports")]
             port_host: Arc::clone(&port_host),
             rustler_lease: rustler_lease.clone(),
-            // Only a scheduler pool keeps running while a process waits on a
-            // job; a stepped cluster stops once no process can run, so its
-            // native jobs run inline.
-            _dirty_bif_waker: pooled
-                .then(|| register_core_vm_dirty_waker(res_key, &dir, &atoms, &shared_resources)),
+            // A scheduler pool runs in real time from the start.
+            dirty_bif_waker: match pooled {
+                true => std::sync::OnceLock::from(register_core_vm_dirty_waker(
+                    res_key,
+                    &dir,
+                    &atoms,
+                    &shared_resources,
+                )),
+                false => std::sync::OnceLock::new(),
+            },
             #[cfg(feature = "ports")]
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
@@ -1642,8 +1645,7 @@ impl VmIsolate {
             #[cfg(feature = "ports")]
             port_host: Arc::clone(&port_host),
             rustler_lease: rustler_lease.clone(),
-            // A restored VM steps a single cluster, so its native jobs run inline.
-            _dirty_bif_waker: None,
+            dirty_bif_waker: std::sync::OnceLock::new(),
             #[cfg(feature = "ports")]
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
@@ -1907,6 +1909,15 @@ impl VmIsolate {
     #[doc(hidden)]
     pub fn enable_real_time_clock(&self) {
         self.dir.enable_real_time_clock();
+        let subs = &self.subsystems;
+        subs.dirty_bif_waker.get_or_init(|| {
+            register_core_vm_dirty_waker(
+                subs.resources.table_id(),
+                &self.dir,
+                &self.atoms,
+                &subs.resources,
+            )
+        });
     }
 
     /// Updates `erlang:system_info(schedulers_online)`.
@@ -4300,8 +4311,10 @@ struct CoreVmSubsystems {
     port_host: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
     /// Keeps processes that wait on an off-scheduler native job parked until
-    /// it finishes; `None` runs such jobs inline.
-    _dirty_bif_waker: Option<dreamvm_nif::typed_bif::DirtyBifWakerGuard>,
+    /// it finishes. Set once the VM runs in real time; until then (a stepped,
+    /// deterministic run) such jobs run inline, since a job finishing on
+    /// wall-clock time would make the schedule nondeterministic.
+    dirty_bif_waker: std::sync::OnceLock<dreamvm_nif::typed_bif::DirtyBifWakerGuard>,
     #[cfg(feature = "ports")]
     atoms: Arc<AtomTable>,
     resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,

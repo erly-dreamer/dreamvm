@@ -47,6 +47,9 @@ struct Queue {
     /// Whether the current requestor has a select armed (or already sent)
     /// for its operation, so it keeps the turn when its call returns.
     armed: bool,
+    /// Whether the current requestor's transfer runs off the scheduler. The
+    /// turn then stays with it, even past its exit, until the transfer stops.
+    held: bool,
     waiting: VecDeque<Requestor>,
 }
 
@@ -175,6 +178,9 @@ impl CoreRequestQueues {
         let holds = queue.current.is_some_and(|c| {
             c.pid == pid && select_ref.is_none_or(|select_ref| c.select_ref == select_ref)
         });
+        if holds {
+            queue.held = false;
+        }
         if !holds || (select_ref.is_some() && queue.armed) {
             return (Vec::new(), None);
         }
@@ -231,12 +237,36 @@ impl CoreRequestQueues {
         (CoreRequestCancel::NotFound, None)
     }
 
-    /// Forgets a dead process, passing on any turn it held.
+    /// Keeps `pid`'s `kind` turn while its transfer runs off the scheduler.
+    pub(super) fn hold(&mut self, kind: CoreRequestKind, pid: RawWord) {
+        let queue = self.queue(kind);
+        if queue.current.is_some_and(|c| c.pid == pid) {
+            queue.held = true;
+        }
+    }
+
+    /// Passes on `pid`'s held `kind` turn once its transfer stopped without
+    /// the caller (which exited, or whose job the pool refused).
+    pub(super) fn release_held(
+        &mut self,
+        kind: CoreRequestKind,
+        pid: RawWord,
+    ) -> CoreRequestChange<()> {
+        let queue = self.queue(kind);
+        if !queue.held || queue.current.is_none_or(|c| c.pid != pid) {
+            return ((), None);
+        }
+        queue.held = false;
+        ((), queue.activate_next(kind))
+    }
+
+    /// Forgets a dead process, passing on any turn it held unless a transfer
+    /// it started still runs.
     pub(super) fn drop_pid(&mut self, pid: RawWord) -> Vec<CorePendingSelect> {
         let mut activate = Vec::new();
         for (kind, queue) in self.queues() {
             queue.waiting.retain(|w| w.pid != pid);
-            if queue.current.is_some_and(|c| c.pid == pid) {
+            if !queue.held && queue.current.is_some_and(|c| c.pid == pid) {
                 activate.extend(queue.activate_next(kind));
             }
         }
@@ -252,6 +282,7 @@ impl CoreRequestQueues {
         for (kind, queue) in self.queues() {
             queue.current = None;
             queue.armed = false;
+            queue.held = false;
             waiting.extend(queue.waiting.drain(..).map(|w| CorePendingSelect {
                 caller_pid: w.pid,
                 interest: kind.interest(),
@@ -441,4 +472,36 @@ fn failure_reason(env: &CoreBifEnv<'_, '_, '_>, ret: BifRet<'_>) -> Option<&'sta
     };
     let name = atom_name_owned(env.atoms, reason)?;
     crate::net::socket_nif::errno::static_reason(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_writer_turn_outlives_its_owner_until_released() {
+        let (owner, next) = (RawWord::small(1), RawWord::small(2));
+        let mut requests = CoreRequestQueues::default();
+        assert!(matches!(
+            requests.enter(CoreRequestKind::Writer, owner, 10),
+            CoreRequestEntry::Proceed
+        ));
+        assert!(matches!(
+            requests.enter(CoreRequestKind::Writer, next, 20),
+            CoreRequestEntry::Queued
+        ));
+        requests.hold(CoreRequestKind::Writer, owner);
+
+        // The owner exits while its transfer still runs: the turn stays.
+        assert!(requests.drop_pid(owner).is_empty());
+        assert!(requests.held_by_other(CoreRequestKind::Writer, next));
+
+        // Once the transfer stops, the next writer gets the turn.
+        let ((), activated) = requests.release_held(CoreRequestKind::Writer, owner);
+        assert_eq!(
+            activated.map(|s| (s.caller_pid, s.select_ref)),
+            Some((next, 20))
+        );
+        assert!(!requests.held_by_other(CoreRequestKind::Writer, next));
+    }
 }

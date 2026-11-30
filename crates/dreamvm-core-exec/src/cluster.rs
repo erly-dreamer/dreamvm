@@ -14606,7 +14606,13 @@ impl SimCluster {
                     let waiting_target = self
                         .target_actor
                         .is_some_and(|pid| !self.has_completed_record(pid));
-                    if !waiting_target && earliest.is_none() && self.active_on_loads.is_empty() {
+                    // A process waiting on a native job resumes when it ends.
+                    let native_jobs = self.dir.native_jobs_running.load(Ordering::Relaxed);
+                    if !waiting_target
+                        && earliest.is_none()
+                        && self.active_on_loads.is_empty()
+                        && native_jobs == 0
+                    {
                         break;
                     }
                     let now_ms = self.dir.current_clock_ms();
