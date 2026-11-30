@@ -1760,4 +1760,14 @@ mod tests {
         let glob_doc = "Export `DREAM_*` variables.\n";
         assert_eq!(hits(glob_doc), [1]);
     }
+
+    #[test]
+    fn a_repeated_ledger_path_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join(BASELINE);
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&ledger, "a.md # one\na.md # again\n").unwrap();
+        let error = read_baseline(dir.path()).unwrap_err();
+        assert!(error.contains(":2:") && error.contains("a.md"), "{error}");
+    }
 }

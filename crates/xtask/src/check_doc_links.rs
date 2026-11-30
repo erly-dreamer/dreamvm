@@ -49,12 +49,9 @@ pub fn cmd_check_doc_links() -> Result<(), String> {
         {
             continue;
         }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            // A binary or non-UTF-8 file has no text to scan. Any other
-            // failure leaves the file unchecked, which must not read as clean.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
-            Err(e) => return Err(format!("{rel}: could not read: {e}")),
+        // A binary or non-UTF-8 file has no text to scan.
+        let Some(text) = read_text(&path)? else {
+            continue;
         };
         scanned += 1;
         let hits = scan(&text, &root);
@@ -210,6 +207,16 @@ fn read_baseline(root: &Path) -> Result<BTreeMap<String, String>, String> {
         }
     }
     Ok(map)
+}
+
+/// The text of `path`, or `None` for a file that is not UTF-8. Any other read
+/// failure is an error: an unreadable page must not read as a clean one.
+fn read_text(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(format!("{}: could not read: {e}", path.display())),
+    }
 }
 
 /// Report every `docs/**.md` reference in one source file that does not resolve.
@@ -1123,6 +1130,7 @@ pub fn collect_anchors(content: &str) -> BTreeSet<String> {
     let raw_lines: Vec<&str> = content.lines().collect();
     let mut anchors = BTreeSet::new();
     let mut slug_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut heading_slugs: BTreeSet<String> = BTreeSet::new();
     let mut para_lines: Vec<&str> = Vec::new();
 
     for (i, raw_line) in raw_lines.iter().enumerate() {
@@ -1140,7 +1148,7 @@ pub fn collect_anchors(content: &str) -> BTreeSet<String> {
         // non-blank paragraph).
         if !para_lines.is_empty() && is_setext_underline(vis_line, raw_line) {
             let joined = para_lines.join(" ");
-            register_heading_anchor(&joined, &mut anchors, &mut slug_counts);
+            register_heading_anchor(&joined, &mut anchors, &mut heading_slugs, &mut slug_counts);
             para_lines.clear();
             continue;
         }
@@ -1160,7 +1168,12 @@ pub fn collect_anchors(content: &str) -> BTreeSet<String> {
         if indent < 4 && (1..=6).contains(&hash_count) && raw_trimmed.starts_with('#') {
             let rest = &raw_trimmed[hash_count..];
             if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                register_heading_anchor(rest.trim(), &mut anchors, &mut slug_counts);
+                register_heading_anchor(
+                    rest.trim(),
+                    &mut anchors,
+                    &mut heading_slugs,
+                    &mut slug_counts,
+                );
                 para_lines.clear();
                 continue;
             }
@@ -1192,6 +1205,7 @@ fn is_setext_underline(vis_line: &str, raw_line: &str) -> bool {
 fn register_heading_anchor(
     raw_heading: &str,
     anchors: &mut BTreeSet<String>,
+    heading_slugs: &mut BTreeSet<String>,
     slug_counts: &mut BTreeMap<String, usize>,
 ) {
     let mut heading = raw_heading.trim();
@@ -1207,13 +1221,15 @@ fn register_heading_anchor(
     let slug = github_slug(heading);
     if !slug.is_empty() {
         // A generated suffix can land on a slug another heading already has
-        // (`a`, `a`, `a-1`), so count up to the first one that is unoccupied.
+        // (`a`, `a`, `a-1`), so count up to the first one no heading holds.
+        // Explicit anchors do not take part: they are separate ids.
         let next = slug_counts.entry(slug.clone()).or_insert(1);
         let mut final_slug = slug.clone();
-        while anchors.contains(&final_slug) {
+        while heading_slugs.contains(&final_slug) {
             final_slug = format!("{slug}-{next}");
             *next += 1;
         }
+        heading_slugs.insert(final_slug.clone());
         anchors.insert(final_slug);
     }
 }
@@ -1240,6 +1256,7 @@ fn extract_html_tag_anchors(vis_line: &str, anchors: &mut BTreeSet<String>) {
             continue;
         }
 
+        let tag_name = &vis_line[i + 1..j];
         let mut pending_ids: Vec<&str> = Vec::new();
         let mut valid_tag = false;
         while j < len {
@@ -1304,7 +1321,10 @@ fn extract_html_tag_anchors(vis_line: &str, anchors: &mut BTreeSet<String>) {
                 let Some(val) = val_opt else {
                     break;
                 };
-                if (attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name"))
+                // `name` is a fragment target only on an anchor element.
+                if (attr_name.eq_ignore_ascii_case("id")
+                    || (attr_name.eq_ignore_ascii_case("name")
+                        && tag_name.eq_ignore_ascii_case("a")))
                     && !val.is_empty()
                     && !val.contains(char::is_whitespace)
                 {
@@ -1359,7 +1379,7 @@ pub fn check_markdown_docs(
     let mut file_anchors: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     for rel in all_md_files {
         let abs = norm_root.join(rel);
-        if let Ok(content) = std::fs::read_to_string(&abs) {
+        if let Some(content) = read_text(&abs)? {
             file_anchors.insert(abs, collect_anchors(&content));
         }
     }
@@ -1382,6 +1402,7 @@ pub fn check_markdown_docs(
         doc_graph.insert(doc.clone(), BTreeSet::new());
     }
 
+    let mut scanned = 0usize;
     for rel_doc in &ladder_list {
         let abs_doc = norm_root.join(rel_doc);
         if std::fs::symlink_metadata(&abs_doc)
@@ -1391,9 +1412,10 @@ pub fn check_markdown_docs(
             continue;
         }
         let doc_dir = abs_doc.parent().unwrap_or(&norm_root);
-        let Ok(content) = std::fs::read_to_string(&abs_doc) else {
+        let Some(content) = read_text(&abs_doc)? else {
             continue;
         };
+        scanned += 1;
 
         for ExtractedLink {
             line: line_no,
@@ -1495,7 +1517,7 @@ pub fn check_markdown_docs(
 
                     if let Some(md_target) = anchor_target {
                         if !file_anchors.contains_key(&md_target)
-                            && let Ok(text) = std::fs::read_to_string(&md_target)
+                            && let Some(text) = read_text(&md_target)?
                         {
                             file_anchors.insert(md_target.clone(), collect_anchors(&text));
                         }
@@ -1548,7 +1570,7 @@ pub fn check_markdown_docs(
         }
     }
 
-    Ok(ladder_list.len())
+    Ok(scanned)
 }
 
 #[cfg(test)]
@@ -1598,6 +1620,46 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].target, missing("nope-a1"));
         assert_eq!(hits[1].target, missing("nope-b2"));
+    }
+
+    #[test]
+    fn name_attributes_are_anchors_only_on_a_elements() {
+        let anchors =
+            collect_anchors("<a name=\"real\"></a>\n<details name=\"ghost\"></details>\n");
+        assert!(anchors.contains("real"));
+        assert!(!anchors.contains("ghost"));
+    }
+
+    #[test]
+    fn explicit_anchors_do_not_push_headings_to_a_suffix() {
+        let anchors = collect_anchors("<a name=\"a\"></a>\n\n# A\n");
+        assert!(anchors.contains("a"));
+        assert!(!anchors.contains("a-1"));
+    }
+
+    #[test]
+    fn an_unreadable_page_is_an_error_not_a_clean_scan() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("page.md");
+        std::fs::write(&page, "# T\n").unwrap();
+        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0)).unwrap();
+        // A superuser reads through the mode, so only assert when it applies.
+        if std::fs::read(&page).is_err() {
+            assert!(read_text(&page).is_err());
+        }
+        std::fs::write(dir.path().join("bin.md"), [0xff, 0xfe]).unwrap();
+        assert_eq!(read_text(&dir.path().join("bin.md")), Ok(None));
+    }
+
+    #[test]
+    fn a_repeated_ledger_path_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join(BASELINE);
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&ledger, "a.rs # one\nb.rs # two\na.rs # again\n").unwrap();
+        let error = read_baseline(dir.path()).unwrap_err();
+        assert!(error.contains(":3:") && error.contains("a.rs"), "{error}");
     }
 
     #[test]
@@ -1697,7 +1759,7 @@ mod tests {
 ## Duplicate
 ### Custom {#my-custom-anchor}
 <a id="explicit-link"></a>
-<div name="another-anchor"></div>
+<a name="another-anchor"></a>
 Pass `id="not-a-real-anchor"` and ``name='also-fake'`` in prose.
 ```
 # In code fence (should be ignored)

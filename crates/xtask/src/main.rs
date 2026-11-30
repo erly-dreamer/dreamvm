@@ -152,8 +152,8 @@
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
 //!   and status mismatches (matrix says `auto-loaded`/`unimplemented` but
 //!   native BIFs exist). Wired into `just gate`.
-//! - `check-doc-links`: every `docs/**.md` path named in tracked source must
-//!   exist. Catches a documentation move or deletion that left a code
+//! - `check-doc-links`: every `docs/**.md` path named in tracked or newly added
+//!   source must exist. Catches a documentation move or deletion that left a code
 //!   reference behind, which a markdown link checker cannot see. Files allowed
 //!   to still carry dangling references are listed with a reason in
 //!   `crates/xtask/doc-links-baseline.txt`; that ledger only shrinks. Wired
@@ -605,8 +605,8 @@ pub(crate) fn usage() {
          inventory; reports missing/stale rows and status mismatches; fast-fail gate"
     );
     eprintln!(
-        "  check-doc-links       every docs/**.md path named in tracked source must exist; \
-         catches a doc move or deletion that left a code reference behind"
+        "  check-doc-links       every docs/**.md path named in tracked or newly added source \
+         must exist; catches a doc move or deletion that left a code reference behind"
     );
     eprintln!(
         "  check-doc-style       enforce the double-hyphen rule on docs/ and the top-level \
