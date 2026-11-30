@@ -1180,8 +1180,7 @@ fn install_cached_unix_self_tool_shims(
             .command_names()
             .all(|name| std::fs::canonicalize(exe_dir.join(name)).is_ok_and(|target| target == exe))
     {
-        prepend_env_path(environment, exe_dir);
-        return true;
+        return prepend_env_path(environment, exe_dir);
     }
 
     let xdg = std::env::var_os("XDG_CACHE_HOME")
@@ -1252,7 +1251,12 @@ fn verify_private_owned_dir(dir: &Path, expected_uid: u32) -> bool {
 #[cfg(unix)]
 fn ensure_private_owned_dir(dir: &Path, expected_uid: u32) -> bool {
     use std::os::unix::fs::DirBuilderExt as _;
-    if std::fs::symlink_metadata(dir).is_err() {
+    let missing = match std::fs::symlink_metadata(dir) {
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => return false,
+    };
+    if missing {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         if builder.create(dir).is_err() {
@@ -1337,8 +1341,7 @@ fn install_cached_unix_self_tool_shims_at(
     let marker = root_dir.join(".complete");
 
     if verify_cached_shim_tree(&root_dir, &bin_dir, &marker, exe, policy, expected_uid) {
-        prepend_env_path(environment, &bin_dir);
-        return true;
+        return prepend_env_path(environment, &bin_dir);
     }
 
     // Remove a stale/incomplete non-symlink directory owned by us before re-staging.
@@ -1356,8 +1359,12 @@ fn install_cached_unix_self_tool_shims_at(
         std::process::id()
     ));
     let stage_bin = stage_dir.join("bin");
+    // Exclusive creation: only a stage this call made is ever cleaned up.
     let mut dir_builder = std::fs::DirBuilder::new();
-    dir_builder.recursive(true).mode(0o700);
+    dir_builder.mode(0o700);
+    if dir_builder.create(&stage_dir).is_err() {
+        return false;
+    }
     if dir_builder.create(&stage_bin).is_err()
         || !verify_private_owned_dir(&stage_dir, expected_uid)
         || !verify_private_owned_dir(&stage_bin, expected_uid)
@@ -1382,19 +1389,22 @@ fn install_cached_unix_self_tool_shims_at(
     if !verify_cached_shim_tree(&root_dir, &bin_dir, &marker, exe, policy, expected_uid) {
         return false;
     }
-    prepend_env_path(environment, &bin_dir);
-    true
+    prepend_env_path(environment, &bin_dir)
 }
 
+/// Put `bin_dir` first on `PATH`; false when the result cannot be joined
+/// (for example a directory name containing the PATH separator).
 #[cfg(unix)]
-fn prepend_env_path(environment: &dreamvm_resources::env_store::EnvStore, bin_dir: &Path) {
+fn prepend_env_path(environment: &dreamvm_resources::env_store::EnvStore, bin_dir: &Path) -> bool {
     let mut paths = vec![bin_dir.to_path_buf()];
     if let Some(existing) = environment.get("PATH") {
         paths.extend(std::env::split_paths(&existing));
     }
-    if let Ok(joined) = std::env::join_paths(paths) {
-        environment.put("PATH", joined);
-    }
+    let Ok(joined) = std::env::join_paths(paths) else {
+        return false;
+    };
+    environment.put("PATH", joined);
+    true
 }
 
 pub(super) fn validate_beam_environment_assignments(
@@ -1403,7 +1413,7 @@ pub(super) fn validate_beam_environment_assignments(
     for assignment in assignments {
         let Some((key, value)) = assignment.split_once('=') else {
             return Err(DaemonError::usage(format!(
-                "--beam-env-set expects NAME=VALUE, got {assignment:?}"
+                "--beam-env-set expects NAME=VALUE (for example --beam-env-set LANG=C.UTF-8), got {assignment:?}"
             )));
         };
         if key.is_empty() {
@@ -1473,7 +1483,8 @@ mod shim_cache_tests {
             .next()
             .unwrap();
         let elixir_link = bin_dir.join("elixir");
-        if elixir_link.symlink_metadata().is_ok() {
+        {
+            assert!(elixir_link.symlink_metadata().is_ok(), "elixir shim exists");
             std::fs::remove_file(&elixir_link).expect("remove elixir shim");
             let env2 = dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(
                 &str,
@@ -1495,5 +1506,15 @@ mod shim_cache_tests {
         assert!(!install_cached_unix_self_tool_shims_at(
             &env3, &policy, &exe, &sym_cache, uid
         ));
+    }
+
+    #[test]
+    fn path_publication_failure_is_reported() {
+        let env =
+            dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(&str, &str)>());
+        assert!(!prepend_env_path(&env, Path::new("/tmp/has:separator/bin")));
+        assert!(env.get("PATH").is_none());
+        assert!(prepend_env_path(&env, Path::new("/tmp/plain/bin")));
+        assert!(env.get("PATH").is_some());
     }
 }
