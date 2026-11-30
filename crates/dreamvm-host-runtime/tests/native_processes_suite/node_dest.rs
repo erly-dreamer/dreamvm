@@ -225,6 +225,15 @@ fn refs_are_unique_and_atom_names_are_bounded() {
         node.intern_atom(&"a".repeat(256)),
         Err(AtomInternError::NameTooLong)
     );
+    let too_long = "a".repeat(256);
+    assert!(matches!(
+        node.send_blocking(too_long.as_str(), 1_i64),
+        Err(SendError::Destination(NodeDestError::InvalidName { name })) if name == too_long
+    ));
+    assert!(matches!(
+        node.call_blocking(too_long.as_str(), Echo, Duration::from_secs(1)),
+        Err(CallError::Destination(NodeDestError::InvalidName { .. }))
+    ));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     assert_eq!(node.make_ref(), Err(ReferenceMintError::VmStopped));
     assert_eq!(node.intern_atom("late"), Err(AtomInternError::VmStopped));

@@ -109,19 +109,21 @@ the call's deadline, reporting `CallError::Resolve(ResolveError::Eval { .. })`
 or `ResolveError::NotPid`. A handle from another in-process VM returns
 `CallError::Destination(NodeDestError::ForeignProcessHandle { .. })`.
 
-`Node::multi_call` sends one request to several independent `IntoNodeDest`
+`Node::multi_call` sends one request to several independent `NodeDest`
 destinations under a shared deadline and returns one `MultiCallOutcome` per
 input in order:
 
 ```rust
 # use dreamvm::prelude::*;
+# use dreamvm::process::NodeDest;
 # use std::time::Duration;
 # #[derive(Clone, Encode, Decode, Request)]
 # #[term(tuple)]
 # #[reply(u64)]
 # struct Ping { sequence: u64 }
 # async fn example(node: &Node, workers: Vec<ProcessHandle>) {
-for outcome in node.multi_call(workers, Ping { sequence: 1 }, Duration::from_secs(2)).await {
+let destinations = workers.into_iter().map(NodeDest::process);
+for outcome in node.multi_call(destinations, Ping { sequence: 1 }, Duration::from_secs(2)).await {
     let (destination, result) = outcome.into_parts();
     match result {
         Ok(reply) => println!("{destination:?} replied {reply}"),

@@ -165,6 +165,12 @@ pub enum NodeDestError {
         /// The pid.
         pid: Pid,
     },
+    /// The registered name is longer than an atom allows (255 characters).
+    #[error("registered name {name:?} is longer than an atom allows")]
+    InvalidName {
+        /// The name as given.
+        name: String,
+    },
 }
 
 /// Why [`Node::intern_atom`](crate::Node::intern_atom) did not create an atom.

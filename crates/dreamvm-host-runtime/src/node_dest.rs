@@ -248,56 +248,62 @@ impl From<DestError> for SendError {
 }
 
 /// Converts a value into a [`NodeDest`].
+///
+/// Only a `&str` can fail: a registered name longer than an atom allows is
+/// refused with [`NodeDestError::InvalidName`], which `Node`'s send, cast and
+/// call return as their `Destination` error.
 pub trait IntoNodeDest {
     /// The destination.
-    fn into_node_dest(self) -> NodeDest;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeDestError::InvalidName`] for a name that cannot be an atom.
+    fn into_node_dest(self) -> Result<NodeDest, NodeDestError>;
 }
 
 impl IntoNodeDest for NodeDest {
-    fn into_node_dest(self) -> NodeDest {
-        self
+    fn into_node_dest(self) -> Result<NodeDest, NodeDestError> {
+        Ok(self)
     }
 }
 
 impl IntoNodeDest for ProcessHandle {
-    fn into_node_dest(self) -> NodeDest {
-        NodeDest::process(self)
+    fn into_node_dest(self) -> Result<NodeDest, NodeDestError> {
+        Ok(NodeDest::process(self))
     }
 }
 
 impl IntoNodeDest for SupervisorHandle {
-    fn into_node_dest(self) -> NodeDest {
-        NodeDest::process(self.process().clone())
+    fn into_node_dest(self) -> Result<NodeDest, NodeDestError> {
+        Ok(NodeDest::process(self.process().clone()))
     }
 }
 
 impl IntoNodeDest for Atom {
-    fn into_node_dest(self) -> NodeDest {
-        NodeDest::local_name(self)
+    fn into_node_dest(self) -> Result<NodeDest, NodeDestError> {
+        Ok(NodeDest::local_name(self))
     }
 }
 
 /// A locally registered name.
-///
-/// # Panics
-///
-/// Panics when the name is longer than an atom allows, like [`Atom::known`].
-/// For a name read at run time, build the [`Atom`] with [`Atom::from_utf8`]
-/// and pass that, so an overlong name is an error you handle.
 impl IntoNodeDest for &str {
-    fn into_node_dest(self) -> NodeDest {
-        NodeDest::local_name(Atom::known(self))
+    fn into_node_dest(self) -> Result<NodeDest, NodeDestError> {
+        Atom::from_utf8(self.as_bytes())
+            .map(NodeDest::local_name)
+            .map_err(|_| NodeDestError::InvalidName {
+                name: self.to_owned(),
+            })
     }
 }
 
 impl IntoNodeDest for (Atom, NodeName) {
-    fn into_node_dest(self) -> NodeDest {
-        NodeDest::name_on_node(self.0, self.1)
+    fn into_node_dest(self) -> Result<NodeDest, NodeDestError> {
+        Ok(NodeDest::name_on_node(self.0, self.1))
     }
 }
 
 impl<T: IntoNodeDest + Clone> IntoNodeDest for &T {
-    fn into_node_dest(self) -> NodeDest {
+    fn into_node_dest(self) -> Result<NodeDest, NodeDestError> {
         self.clone().into_node_dest()
     }
 }

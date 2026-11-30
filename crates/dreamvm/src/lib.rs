@@ -623,11 +623,11 @@ pub mod process {
     //! [`SendError`]. A call reports [`CallError`], including the server's exit
     //! reason when it goes down first. Every call takes an explicit
     //! [`Duration`](std::time::Duration) timeout. [`Node::multi_call`] calls
-    //! several destinations under one deadline and returns a
+    //! several [`NodeDest`] destinations under one deadline and returns a
     //! [`MultiCallOutcome`] for each. [`ProcessHandle::wait`] returns the exit
     //! reason as an [`OwnedTerm`](crate::codec::OwnedTerm) or a [`WaitError`].
     //! A handle from another VM is rejected with [`NodeDestError`] rather than
-    //! routed by its pid number.
+    //! routed by its pid number, as is a `&str` name longer than an atom allows.
     //!
     //! ## Receive-loop processes
     //!

@@ -165,7 +165,9 @@ horizon (such as `Duration::MAX`) waits indefinitely, matching Erlang's
 `Node` operations accept any `IntoNodeDest`:
 
 - `ProcessHandle` or `SupervisorHandle`;
-- `Atom` or `&str` for a locally registered name;
+- `Atom` or `&str` for a locally registered name (a `&str` longer than an atom
+  allows returns `NodeDestError::InvalidName` as the operation's
+  `Destination` error);
 - `(Atom, NodeName)` for a registered name on a named node;
 - `NodeDest::global(name)` for `{global, Name}`; and
 - `NodeDest::via(module, name)` for `{via, Module, Name}`.

@@ -8575,7 +8575,7 @@ impl Node {
     /// Where a send to `to` goes: a `global`/`via` lookup gets
     /// [`RESOLVE_TIMEOUT`], and a name on another node goes through distribution.
     fn send_route(&self, to: impl IntoNodeDest) -> Result<SendRoute, SendError> {
-        let to = to.into_node_dest();
+        let to = to.into_node_dest()?;
         let inner = &self.core.inner;
         if let Some((name, node)) = to.as_name_on_node()
             && node.as_atom() != &inner.node_atom
@@ -8615,7 +8615,7 @@ impl Node {
         to: impl IntoNodeDest,
         msg: M,
     ) -> Result<(), SendError> {
-        let to = to.into_node_dest();
+        let to = to.into_node_dest()?;
         let inner = &self.core.inner;
         if inner.stopped.load(Ordering::Acquire) {
             return Err(SendError::VmStopped);
@@ -8676,7 +8676,7 @@ impl Node {
         to: impl IntoNodeDest,
         msg: M,
     ) -> Result<(), SendError> {
-        let to = to.into_node_dest();
+        let to = to.into_node_dest()?;
         let inner = &self.core.inner;
         if inner.stopped.load(Ordering::Acquire) {
             return Err(SendError::VmStopped);
@@ -8781,7 +8781,8 @@ impl Node {
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
-        crate::blocking::run(|| self.call_dest(&to.into_node_dest(), &req, timeout))
+        let to = to.into_node_dest()?;
+        crate::blocking::run(|| self.call_dest(&to, &req, timeout))
     }
 
     /// Resolves `to` and calls it, all within `timeout`.
@@ -8811,7 +8812,7 @@ impl Node {
     where
         R: Request,
     {
-        let to = to.into_node_dest();
+        let to = to.into_node_dest()?;
         let inner = &self.core.inner;
         if inner.stopped.load(Ordering::Acquire) {
             return Err(CallError::VmStopped);
@@ -8838,27 +8839,24 @@ impl Node {
     ///
     /// Unlike `gen_server:multi_call/4`, which takes one name on many nodes,
     /// each destination here is independent; a failure affects only its own
-    /// outcome.
+    /// outcome. Each outcome names its [`NodeDest`], so the destinations are
+    /// given as `NodeDest` values.
     ///
     /// # Panics
     ///
     /// A panic while decoding one destination's reply into `R::Reply`
     /// propagates to the caller once every call has finished.
-    pub fn multi_call_blocking<R, D>(
+    pub fn multi_call_blocking<R>(
         &self,
-        dests: impl IntoIterator<Item = D>,
+        dests: impl IntoIterator<Item = NodeDest>,
         req: R,
         timeout: Duration,
     ) -> Vec<MultiCallOutcome<R::Reply>>
     where
         R: Request + Sync,
         R::Reply: Send,
-        D: IntoNodeDest,
     {
-        let dests: Vec<NodeDest> = dests
-            .into_iter()
-            .map(IntoNodeDest::into_node_dest)
-            .collect();
+        let dests: Vec<NodeDest> = dests.into_iter().collect();
         let deadline = dreamvm_core_actor::instant_after(timeout);
         let results: Vec<_> = crate::blocking::run(|| {
             std::thread::scope(|scope| {
@@ -8892,20 +8890,16 @@ impl Node {
     }
 
     /// Async [`Self::multi_call_blocking`].
-    pub async fn multi_call<R, D>(
+    pub async fn multi_call<R>(
         &self,
-        dests: impl IntoIterator<Item = D>,
+        dests: impl IntoIterator<Item = NodeDest>,
         req: R,
         timeout: Duration,
     ) -> Vec<MultiCallOutcome<R::Reply>>
     where
         R: Request,
-        D: IntoNodeDest,
     {
-        let dests: Vec<NodeDest> = dests
-            .into_iter()
-            .map(IntoNodeDest::into_node_dest)
-            .collect();
+        let dests: Vec<NodeDest> = dests.into_iter().collect();
         if dests.is_empty() {
             return Vec::new();
         }
