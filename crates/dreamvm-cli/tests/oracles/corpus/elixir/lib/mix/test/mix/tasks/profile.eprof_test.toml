@@ -35,27 +35,54 @@ budget_secs = 120
 name = "profile.eprof_test.exs"
 
 [suite.otp]
-"test .profile/2 returns the return value of the function call" = "ok"
-"test Module matching" = "ok"
-"test Module.function matching" = "ok"
-"test Module.function/arity matching" = "ok"
-"test errors on missing files" = "ok"
-"test filters based on count" = "ok"
-"test profiles evaluated expression" = "ok"
-"test profiles evaluated expression in multiple processes" = "ok"
-"test profiles the script" = "ok"
-"test sorts based on the calls count" = "ok"
-"test warmup" = "ok"
+"Mix.Tasks.Profile.EprofTest: test .profile/2 returns the return value of the function call" = "ok"
+"Mix.Tasks.Profile.EprofTest: test Module matching" = "ok"
+"Mix.Tasks.Profile.EprofTest: test Module.function matching" = "ok"
+"Mix.Tasks.Profile.EprofTest: test Module.function/arity matching" = "ok"
+"Mix.Tasks.Profile.EprofTest: test errors on missing files" = "ok"
+"Mix.Tasks.Profile.EprofTest: test filters based on count" = "ok"
+"Mix.Tasks.Profile.EprofTest: test profiles evaluated expression" = "ok"
+"Mix.Tasks.Profile.EprofTest: test profiles evaluated expression in multiple processes" = "ok"
+"Mix.Tasks.Profile.EprofTest: test profiles the script" = "ok"
+"Mix.Tasks.Profile.EprofTest: test sorts based on the calls count" = "ok"
+"Mix.Tasks.Profile.EprofTest: test warmup" = "ok"
 
 [suite.dream]
-"test .profile/2 returns the return value of the function call" = "ok"
-"test Module matching" = "ok"
-"test Module.function matching" = "ok"
-"test Module.function/arity matching" = "ok"
-"test errors on missing files" = "ok"
-"test filters based on count" = "ok"
-"test profiles evaluated expression" = "ok"
-"test profiles evaluated expression in multiple processes" = "ok"
-"test profiles the script" = "ok"
-"test sorts based on the calls count" = "ok"
-"test warmup" = "ok"
+"Mix.Tasks.Profile.EprofTest: test .profile/2 returns the return value of the function call" = "ok"
+"Mix.Tasks.Profile.EprofTest: test Module matching" = "ok"
+"Mix.Tasks.Profile.EprofTest: test Module.function matching" = "ok"
+"Mix.Tasks.Profile.EprofTest: test Module.function/arity matching" = "ok"
+"Mix.Tasks.Profile.EprofTest: test errors on missing files" = "ok"
+"Mix.Tasks.Profile.EprofTest: test filters based on count" = "ok"
+"Mix.Tasks.Profile.EprofTest: test profiles evaluated expression" = "ok"
+"Mix.Tasks.Profile.EprofTest: test profiles evaluated expression in multiple processes" = "failed"
+"Mix.Tasks.Profile.EprofTest: test profiles the script" = "ok"
+"Mix.Tasks.Profile.EprofTest: test sorts based on the calls count" = "ok"
+"Mix.Tasks.Profile.EprofTest: test warmup" = "ok"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "Mix.Tasks.Profile.EprofTest: test profiles evaluated expression in multiple processes"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""

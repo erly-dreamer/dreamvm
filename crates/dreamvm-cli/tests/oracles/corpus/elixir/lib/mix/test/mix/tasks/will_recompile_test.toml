@@ -35,9 +35,9 @@ budget_secs = 120
 name = "will_recompile_test.exs"
 
 [suite.otp]
-"test marks all projects in umbrella to recompile including the root itself" = "ok"
-"test marks current project to recompile" = "ok"
+"Mix.Tasks.WillRecompileTest: test marks all projects in umbrella to recompile including the root itself" = "ok"
+"Mix.Tasks.WillRecompileTest: test marks current project to recompile" = "ok"
 
 [suite.dream]
-"test marks all projects in umbrella to recompile including the root itself" = "ok"
-"test marks current project to recompile" = "ok"
+"Mix.Tasks.WillRecompileTest: test marks all projects in umbrella to recompile including the root itself" = "ok"
+"Mix.Tasks.WillRecompileTest: test marks current project to recompile" = "ok"

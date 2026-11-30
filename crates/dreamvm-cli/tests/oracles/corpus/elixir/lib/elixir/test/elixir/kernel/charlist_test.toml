@@ -35,11 +35,11 @@ budget_secs = 120
 name = "charlist_test.exs"
 
 [suite.otp]
-"test UTF-8" = "ok"
-"test heredoc" = "ok"
-"test hex" = "ok"
+"CharlistTest: test UTF-8" = "ok"
+"CharlistTest: test heredoc" = "ok"
+"CharlistTest: test hex" = "ok"
 
 [suite.dream]
-"test UTF-8" = "ok"
-"test heredoc" = "ok"
-"test hex" = "ok"
+"CharlistTest: test UTF-8" = "ok"
+"CharlistTest: test heredoc" = "ok"
+"CharlistTest: test hex" = "ok"

@@ -35,13 +35,13 @@ budget_secs = 120
 name = "quiet_test.exs"
 
 [suite.otp]
-"test asks the user with yes?" = "ok"
-"test prints error message to stderr" = "ok"
-"test prints nothing to stdio when info is invoked" = "ok"
-"test runs a given command" = "ok"
+"Mix.Shell.QuietTest: test asks the user with yes?" = "ok"
+"Mix.Shell.QuietTest: test prints error message to stderr" = "ok"
+"Mix.Shell.QuietTest: test prints nothing to stdio when info is invoked" = "ok"
+"Mix.Shell.QuietTest: test runs a given command" = "ok"
 
 [suite.dream]
-"test asks the user with yes?" = "ok"
-"test prints error message to stderr" = "ok"
-"test prints nothing to stdio when info is invoked" = "ok"
-"test runs a given command" = "ok"
+"Mix.Shell.QuietTest: test asks the user with yes?" = "ok"
+"Mix.Shell.QuietTest: test prints error message to stderr" = "ok"
+"Mix.Shell.QuietTest: test prints nothing to stdio when info is invoked" = "ok"
+"Mix.Shell.QuietTest: test runs a given command" = "ok"

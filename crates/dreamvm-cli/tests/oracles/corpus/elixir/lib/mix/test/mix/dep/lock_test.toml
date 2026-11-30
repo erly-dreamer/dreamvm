@@ -35,15 +35,15 @@ budget_secs = 120
 name = "lock_test.exs"
 
 [suite.otp]
-"test creates new lock and manifest files" = "ok"
-"test does not touch manifest file there is no change" = "ok"
-"test formats each dep on its own line for better conflict handling" = "ok"
-"test raises a proper error for merge conflicts" = "ok"
-"test raises a proper error if check_locked opt is true and there are changes" = "ok"
+"Mix.Dep.LockTest: test creates new lock and manifest files" = "ok"
+"Mix.Dep.LockTest: test does not touch manifest file there is no change" = "ok"
+"Mix.Dep.LockTest: test formats each dep on its own line for better conflict handling" = "ok"
+"Mix.Dep.LockTest: test raises a proper error for merge conflicts" = "ok"
+"Mix.Dep.LockTest: test raises a proper error if check_locked opt is true and there are changes" = "ok"
 
 [suite.dream]
-"test creates new lock and manifest files" = "ok"
-"test does not touch manifest file there is no change" = "ok"
-"test formats each dep on its own line for better conflict handling" = "ok"
-"test raises a proper error for merge conflicts" = "ok"
-"test raises a proper error if check_locked opt is true and there are changes" = "ok"
+"Mix.Dep.LockTest: test creates new lock and manifest files" = "ok"
+"Mix.Dep.LockTest: test does not touch manifest file there is no change" = "ok"
+"Mix.Dep.LockTest: test formats each dep on its own line for better conflict handling" = "ok"
+"Mix.Dep.LockTest: test raises a proper error for merge conflicts" = "ok"
+"Mix.Dep.LockTest: test raises a proper error if check_locked opt is true and there are changes" = "ok"

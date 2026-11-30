@@ -35,126 +35,23 @@ budget_secs = 120
 name = "profile.fprof_test.exs"
 
 [suite.otp]
-"test .profile/2 returns the return value of the function call" = "ok"
-"test errors on missing files" = "ok"
-"test expands callers" = "ok"
-"test expands processes" = "ok"
-"test profiles evaluated expression" = "ok"
-"test profiles the script" = "ok"
-"test sort options" = "ok"
-"test warmup" = "ok"
-"test writes traces to file" = "ok"
+"Mix.Tasks.Profile.FprofTest: test .profile/2 returns the return value of the function call" = "ok"
+"Mix.Tasks.Profile.FprofTest: test errors on missing files" = "ok"
+"Mix.Tasks.Profile.FprofTest: test expands callers" = "ok"
+"Mix.Tasks.Profile.FprofTest: test expands processes" = "ok"
+"Mix.Tasks.Profile.FprofTest: test profiles evaluated expression" = "ok"
+"Mix.Tasks.Profile.FprofTest: test profiles the script" = "ok"
+"Mix.Tasks.Profile.FprofTest: test sort options" = "ok"
+"Mix.Tasks.Profile.FprofTest: test warmup" = "ok"
+"Mix.Tasks.Profile.FprofTest: test writes traces to file" = "ok"
 
 [suite.dream]
-"test .profile/2 returns the return value of the function call" = "ok"
-"test errors on missing files" = "ok"
-"test expands callers" = "failed"
-"test expands processes" = "ok"
-"test profiles evaluated expression" = "failed"
-"test profiles the script" = "failed"
-"test sort options" = "failed"
-"test warmup" = "ok"
-"test writes traces to file" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test expands callers"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-The public `--callers` task passes the original MapSet count and
-nonnegative accounting assertion, including the caller-arrow suffix.
-The same arguments and assertions pass paired pinned OTP controls with
-minimal `Mix.start` and shell setup, without negative-counter diagnostics.
-This does not requalify the complete upstream ExUnit helper or change its
-recorded corpus verdict.
-
-Local BEAM and synchronous native returns identify their original caller.
-The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and custom tracer retry chronology remain unqualified.
-Built-in Port call and terminal clocks preserve the qualified file stream
-order.
-"""
-
-[[suite.divergence]]
-case = "test profiles evaluated expression"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-The public evaluated-expression task passes the original MapSet count
-and nonnegative accounting assertion.
-The same arguments and assertions pass paired pinned OTP controls with
-minimal `Mix.start` and shell setup, without negative-counter diagnostics.
-This does not requalify the complete upstream ExUnit helper or change its
-recorded corpus verdict.
-
-Local BEAM and synchronous native returns identify their original caller.
-The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and custom tracer retry chronology remain unqualified.
-Built-in Port call and terminal clocks preserve the qualified file stream
-order.
-"""
-
-[[suite.divergence]]
-case = "test profiles the script"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-The public script task passes the original MapSet count and nonnegative
-accounting assertion.
-The same arguments and assertions pass paired pinned OTP controls with
-minimal `Mix.start` and shell setup, without negative-counter diagnostics.
-This does not requalify the complete upstream ExUnit helper or change its
-recorded corpus verdict.
-
-Local BEAM and synchronous native returns identify their original caller.
-The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and custom tracer retry chronology remain unqualified.
-Built-in Port call and terminal clocks preserve the qualified file stream
-order.
-"""
-
-[[suite.divergence]]
-case = "test sort options"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-The public sort task passes the original MapSet count and nonnegative
-accounting assertion for both `acc` and `own` in one invocation.
-The same arguments and assertions pass paired pinned OTP controls with
-minimal `Mix.start` and shell setup, without negative-counter diagnostics.
-This does not requalify the complete upstream ExUnit helper or change its
-recorded corpus verdict.
-
-Local BEAM and synchronous native returns identify their original caller.
-The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and custom tracer retry chronology remain unqualified.
-Built-in Port call and terminal clocks preserve the qualified file stream
-order.
-"""
-
-[[suite.divergence]]
-case = "test writes traces to file"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-The public Mix file task passes its original MapSet count and nonnegative
-accounting assertion without negative-counter diagnostics. The same task
-arguments pass pinned OTP with minimal Mix.start and shell setup. This does
-not requalify the complete upstream ExUnit helper or change its recorded
-corpus verdict.
-
-Regular-file trace ports, plain and wrapping, write OTP framing through the
-driver's buffer, write it out on flush, on a move to the next file and on
-close, and are read back by real dbg. Strict cross-home event ordering covers
-the file path. Flush does not promise filesystem durability, and special files
-are refused. Port trace-delivered cutoffs, custom callback retry chronology and
-complete trace-stream parity remain unqualified.
-"""
+"Mix.Tasks.Profile.FprofTest: test .profile/2 returns the return value of the function call" = "ok"
+"Mix.Tasks.Profile.FprofTest: test errors on missing files" = "ok"
+"Mix.Tasks.Profile.FprofTest: test expands callers" = "ok"
+"Mix.Tasks.Profile.FprofTest: test expands processes" = "ok"
+"Mix.Tasks.Profile.FprofTest: test profiles evaluated expression" = "ok"
+"Mix.Tasks.Profile.FprofTest: test profiles the script" = "ok"
+"Mix.Tasks.Profile.FprofTest: test sort options" = "ok"
+"Mix.Tasks.Profile.FprofTest: test warmup" = "ok"
+"Mix.Tasks.Profile.FprofTest: test writes traces to file" = "ok"

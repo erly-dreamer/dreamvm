@@ -35,11 +35,11 @@ budget_secs = 120
 name = "release.init_test.exs"
 
 [suite.otp]
-"test can be set to --force and --quiet" = "ok"
-"test copies templates as is" = "ok"
-"test raises on bad input" = "ok"
+"Mix.Tasks.Release.InitTest: test can be set to --force and --quiet" = "ok"
+"Mix.Tasks.Release.InitTest: test copies templates as is" = "ok"
+"Mix.Tasks.Release.InitTest: test raises on bad input" = "ok"
 
 [suite.dream]
-"test can be set to --force and --quiet" = "ok"
-"test copies templates as is" = "ok"
-"test raises on bad input" = "ok"
+"Mix.Tasks.Release.InitTest: test can be set to --force and --quiet" = "ok"
+"Mix.Tasks.Release.InitTest: test copies templates as is" = "ok"
+"Mix.Tasks.Release.InitTest: test raises on bad input" = "ok"

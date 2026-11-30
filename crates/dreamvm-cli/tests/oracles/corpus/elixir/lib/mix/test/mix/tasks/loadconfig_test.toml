@@ -35,15 +35,15 @@ budget_secs = 120
 name = "loadconfig_test.exs"
 
 [suite.otp]
-"test is a no-op with nil custom config_path" = "ok"
-"test reads and persists project configuration" = "ok"
-"test reads from custom config_path" = "ok"
-"test sets config_env() and config_target()" = "ok"
-"test updates config files and config mtime" = "ok"
+"Mix.Tasks.LoadconfigTest: test is a no-op with nil custom config_path" = "ok"
+"Mix.Tasks.LoadconfigTest: test reads and persists project configuration" = "ok"
+"Mix.Tasks.LoadconfigTest: test reads from custom config_path" = "ok"
+"Mix.Tasks.LoadconfigTest: test sets config_env() and config_target()" = "ok"
+"Mix.Tasks.LoadconfigTest: test updates config files and config mtime" = "ok"
 
 [suite.dream]
-"test is a no-op with nil custom config_path" = "ok"
-"test reads and persists project configuration" = "ok"
-"test reads from custom config_path" = "ok"
-"test sets config_env() and config_target()" = "ok"
-"test updates config files and config mtime" = "ok"
+"Mix.Tasks.LoadconfigTest: test is a no-op with nil custom config_path" = "ok"
+"Mix.Tasks.LoadconfigTest: test reads and persists project configuration" = "ok"
+"Mix.Tasks.LoadconfigTest: test reads from custom config_path" = "ok"
+"Mix.Tasks.LoadconfigTest: test sets config_env() and config_target()" = "ok"
+"Mix.Tasks.LoadconfigTest: test updates config files and config mtime" = "ok"

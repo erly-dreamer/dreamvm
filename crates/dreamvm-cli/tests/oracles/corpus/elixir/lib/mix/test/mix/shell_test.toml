@@ -35,9 +35,9 @@ budget_secs = 120
 name = "shell_test.exs"
 
 [suite.otp]
-"test executes cmd with expressions" = "ok"
-"test with :cd" = "ok"
+"Mix.ShellTest: test executes cmd with expressions" = "ok"
+"Mix.ShellTest: test with :cd" = "ok"
 
 [suite.dream]
-"test executes cmd with expressions" = "ok"
-"test with :cd" = "ok"
+"Mix.ShellTest: test executes cmd with expressions" = "ok"
+"Mix.ShellTest: test with :cd" = "ok"

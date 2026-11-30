@@ -35,74 +35,23 @@ budget_secs = 120
 name = "io_test.exs"
 
 [suite.otp]
-"test asks the user with yes? and raise exception where default option is not valid" = "ok"
-"test asks the user with yes? using :no as default option" = "ok"
-"test asks the user with yes? using :yes as default option" = "ok"
-"test asks the user with yes? with implicit default option" = "ok"
-"test prints error message to stderr" = "ok"
-"test prints info message to stdio" = "ok"
-"test raises when device cannot prompt" = "ok"
-"test runs a given command" = "ok"
-"test uses default when device cannot read" = "ok"
+"Mix.Shell.IOTest: test asks the user with yes? and raise exception where default option is not valid" = "ok"
+"Mix.Shell.IOTest: test asks the user with yes? using :no as default option" = "ok"
+"Mix.Shell.IOTest: test asks the user with yes? using :yes as default option" = "ok"
+"Mix.Shell.IOTest: test asks the user with yes? with implicit default option" = "ok"
+"Mix.Shell.IOTest: test prints error message to stderr" = "ok"
+"Mix.Shell.IOTest: test prints info message to stdio" = "ok"
+"Mix.Shell.IOTest: test raises when device cannot prompt" = "ok"
+"Mix.Shell.IOTest: test runs a given command" = "ok"
+"Mix.Shell.IOTest: test uses default when device cannot read" = "ok"
 
 [suite.dream]
-"test asks the user with yes? and raise exception where default option is not valid" = "ok"
-"test asks the user with yes? using :no as default option" = "ok"
-"test asks the user with yes? using :yes as default option" = "ok"
-"test asks the user with yes? with implicit default option" = "ok"
-"test prints error message to stderr" = "ok"
-"test prints info message to stdio" = "ok"
-"test raises when device cannot prompt" = "failed"
-"test runs a given command" = "ok"
-"test uses default when device cannot read" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test raises when device cannot prompt"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-A device that cannot be read from does not report the failure. Both cases open
-a device with no readable side and drive `Mix.shell()` through it:
-`Mix.shell().prompt/1` must raise
-`"Mix.shell().prompt/1 is not supported over this device"` and raises nothing
-here, and `Mix.shell().yes?/1` must fall back to its default (`true`) and
-answers `false` here.
-
-ADDRESS, and one cause under both: `Mix.Shell.IO` decides between "the user
-answered" and "this device cannot answer" by matching `IO.gets/2`'s return
-against `{:error, _}`, so a device that answers something else silently looks
-like a user who declined. The direct comparison to make is `IO.gets/2` against
-a device with no read side on each engine.
-
-This is the read-side sibling of the `io` device rows the parity register
-already carries on the write side, where an unrecognised device is accepted
-instead of refused.
-"""
-
-[[suite.divergence]]
-case = "test uses default when device cannot read"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-A device that cannot be read from does not report the failure. Both cases open
-a device with no readable side and drive `Mix.shell()` through it:
-`Mix.shell().prompt/1` must raise
-`"Mix.shell().prompt/1 is not supported over this device"` and raises nothing
-here, and `Mix.shell().yes?/1` must fall back to its default (`true`) and
-answers `false` here.
-
-ADDRESS, and one cause under both: `Mix.Shell.IO` decides between "the user
-answered" and "this device cannot answer" by matching `IO.gets/2`'s return
-against `{:error, _}`, so a device that answers something else silently looks
-like a user who declined. The direct comparison to make is `IO.gets/2` against
-a device with no read side on each engine.
-
-This is the read-side sibling of the `io` device rows the parity register
-already carries on the write side, where an unrecognised device is accepted
-instead of refused.
-"""
+"Mix.Shell.IOTest: test asks the user with yes? and raise exception where default option is not valid" = "ok"
+"Mix.Shell.IOTest: test asks the user with yes? using :no as default option" = "ok"
+"Mix.Shell.IOTest: test asks the user with yes? using :yes as default option" = "ok"
+"Mix.Shell.IOTest: test asks the user with yes? with implicit default option" = "ok"
+"Mix.Shell.IOTest: test prints error message to stderr" = "ok"
+"Mix.Shell.IOTest: test prints info message to stdio" = "ok"
+"Mix.Shell.IOTest: test raises when device cannot prompt" = "ok"
+"Mix.Shell.IOTest: test runs a given command" = "ok"
+"Mix.Shell.IOTest: test uses default when device cannot read" = "ok"

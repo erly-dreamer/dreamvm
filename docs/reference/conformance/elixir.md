@@ -5,9 +5,10 @@ per-case baselines under `crates/dreamvm-cli/tests/oracles/corpus/elixir/`, and 
 tier fails when this page drifts from them.
 
 Each suite below is Elixir's **own** test suite, run unmodified on both C BEAM and
-DREAM. A case only appears as a divergence when the two engines *disagree*: anything
-that fails identically on both (a missing host capability, an absent C artifact) is
-not DREAM's and is not listed.
+DREAM. A case only appears as a divergence when the two engines *disagree*: a case
+that fails on both is not listed when the verdicts match and the engines either gave
+the same failure reason or did not both report one (the ExUnit runners keep
+verdicts only, so for them matching verdicts is the whole comparison).
 
 A case the upstream engine *skipped* is **Unknown**, not agreement. The oracle
 is the reference, so when it skips there is nothing to compare against and
@@ -20,7 +21,11 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-191 suites, 8498 cases. **8498 actually compared**, of which 8403 agree with C BEAM. 153 suites are fully compared and fully agreeing.
+191 suites, 8632 cases. **8403 actually compared**, of which 8278 agree with C BEAM. 156 suites are fully compared and fully agreeing.
+
+**229 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+
+**2 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -51,21 +56,21 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `code_identifier_test.exs` | `lib/elixir/test/elixir/code_identifier_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `formatted_ast_test.exs` | `lib/elixir/test/elixir/code_normalizer/formatted_ast_test.exs` | 55 | 55 | 55 | 0 | 0 |
 | `quoted_ast_test.exs` | `lib/elixir/test/elixir/code_normalizer/quoted_ast_test.exs` | 66 | 66 | 66 | 0 | 0 |
-| `code_test.exs` | `lib/elixir/test/elixir/code_test.exs` | 90 | 90 | 86 | 4 | 0 |
+| `code_test.exs` | `lib/elixir/test/elixir/code_test.exs` | 90 | 90 | 90 | 0 | 0 |
 | `collectable_test.exs` | `lib/elixir/test/elixir/collectable_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `provider_test.exs` | `lib/elixir/test/elixir/config/provider_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `reader_test.exs` | `lib/elixir/test/elixir/config/reader_test.exs` | 7 | 7 | 7 | 0 | 0 |
 | `config_test.exs` | `lib/elixir/test/elixir/config_test.exs` | 12 | 12 | 12 | 0 | 0 |
-| `dynamic_supervisor_test.exs` | `lib/elixir/test/elixir/dynamic_supervisor_test.exs` | 41 | 41 | 41 | 0 | 0 |
-| `enum_test.exs` | `lib/elixir/test/elixir/enum_test.exs` | 385 | 385 | 385 | 0 | 0 |
-| `exception_test.exs` | `lib/elixir/test/elixir/exception_test.exs` | 89 | 89 | 87 | 2 | 0 |
-| `stream_test.exs` | `lib/elixir/test/elixir/file/stream_test.exs` | 19 | 19 | 19 | 0 | 0 |
+| `dynamic_supervisor_test.exs` | `lib/elixir/test/elixir/dynamic_supervisor_test.exs` | 41 | 41 | 40 | 1 | 0 |
+| `enum_test.exs` | `lib/elixir/test/elixir/enum_test.exs` | 466 | 466 | 466 | 0 | 0 |
+| `exception_test.exs` | `lib/elixir/test/elixir/exception_test.exs` | 89 | 89 | 89 | 0 | 0 |
+| `stream_test.exs` | `lib/elixir/test/elixir/file/stream_test.exs` | 38 | 19 | 19 | 0 | 19 |
 | `file_test.exs` | `lib/elixir/test/elixir/file_test.exs` | 163 | 163 | 163 | 0 | 0 |
 | `float_test.exs` | `lib/elixir/test/elixir/float_test.exs` | 47 | 47 | 47 | 0 | 0 |
 | `function_test.exs` | `lib/elixir/test/elixir/function_test.exs` | 21 | 21 | 21 | 0 | 0 |
 | `gen_server_test.exs` | `lib/elixir/test/elixir/gen_server_test.exs` | 13 | 13 | 13 | 0 | 0 |
 | `algebra_test.exs` | `lib/elixir/test/elixir/inspect/algebra_test.exs` | 50 | 50 | 50 | 0 | 0 |
-| `inspect_test.exs` | `lib/elixir/test/elixir/inspect_test.exs` | 78 | 78 | 78 | 0 | 0 |
+| `inspect_test.exs` | `lib/elixir/test/elixir/inspect_test.exs` | 93 | 93 | 93 | 0 | 0 |
 | `integer_test.exs` | `lib/elixir/test/elixir/integer_test.exs` | 76 | 76 | 76 | 0 | 0 |
 | `docs_test.exs` | `lib/elixir/test/elixir/io/ansi/docs_test.exs` | 61 | 61 | 61 | 0 | 0 |
 | `ansi_test.exs` | `lib/elixir/test/elixir/io/ansi_test.exs` | 24 | 24 | 24 | 0 | 0 |
@@ -74,14 +79,14 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `alias_test.exs` | `lib/elixir/test/elixir/kernel/alias_test.exs` | 12 | 12 | 12 | 0 | 0 |
 | `binary_test.exs` | `lib/elixir/test/elixir/kernel/binary_test.exs` | 31 | 31 | 31 | 0 | 0 |
 | `charlist_test.exs` | `lib/elixir/test/elixir/kernel/charlist_test.exs` | 3 | 3 | 3 | 0 | 0 |
-| `cli_test.exs` | `lib/elixir/test/elixir/kernel/cli_test.exs` | 21 | 21 | 21 | 0 | 0 |
+| `cli_test.exs` | `lib/elixir/test/elixir/kernel/cli_test.exs` | 22 | 21 | 21 | 0 | 1 |
 | `comprehension_test.exs` | `lib/elixir/test/elixir/kernel/comprehension_test.exs` | 52 | 52 | 52 | 0 | 0 |
 | `defaults_test.exs` | `lib/elixir/test/elixir/kernel/defaults_test.exs` | 5 | 5 | 5 | 0 | 0 |
 | `deprecated_test.exs` | `lib/elixir/test/elixir/kernel/deprecated_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `diagnostics_test.exs` | `lib/elixir/test/elixir/kernel/diagnostics_test.exs` | 54 | 54 | 54 | 0 | 0 |
 | `dialyzer_test.exs` | `lib/elixir/test/elixir/kernel/dialyzer_test.exs` | 20 | 20 | 20 | 0 | 0 |
 | `docs_test.exs` | `lib/elixir/test/elixir/kernel/docs_test.exs` | 11 | 11 | 11 | 0 | 0 |
-| `errors_test.exs` | `lib/elixir/test/elixir/kernel/errors_test.exs` | 69 | 69 | 66 | 3 | 0 |
+| `errors_test.exs` | `lib/elixir/test/elixir/kernel/errors_test.exs` | 69 | 69 | 67 | 2 | 0 |
 | `expansion_test.exs` | `lib/elixir/test/elixir/kernel/expansion_test.exs` | 179 | 179 | 178 | 1 | 0 |
 | `fn_test.exs` | `lib/elixir/test/elixir/kernel/fn_test.exs` | 21 | 21 | 21 | 0 | 0 |
 | `guard_test.exs` | `lib/elixir/test/elixir/kernel/guard_test.exs` | 20 | 20 | 20 | 0 | 0 |
@@ -90,10 +95,10 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `lexical_tracker_test.exs` | `lib/elixir/test/elixir/kernel/lexical_tracker_test.exs` | 36 | 36 | 36 | 0 | 0 |
 | `macros_test.exs` | `lib/elixir/test/elixir/kernel/macros_test.exs` | 9 | 9 | 9 | 0 | 0 |
 | `overridable_test.exs` | `lib/elixir/test/elixir/kernel/overridable_test.exs` | 27 | 27 | 27 | 0 | 0 |
-| `parallel_compiler_test.exs` | `lib/elixir/test/elixir/kernel/parallel_compiler_test.exs` | 24 | 24 | 23 | 1 | 0 |
+| `parallel_compiler_test.exs` | `lib/elixir/test/elixir/kernel/parallel_compiler_test.exs` | 24 | 24 | 24 | 0 | 0 |
 | `parser_test.exs` | `lib/elixir/test/elixir/kernel/parser_test.exs` | 91 | 91 | 91 | 0 | 0 |
 | `quote_test.exs` | `lib/elixir/test/elixir/kernel/quote_test.exs` | 60 | 60 | 60 | 0 | 0 |
-| `raise_test.exs` | `lib/elixir/test/elixir/kernel/raise_test.exs` | 41 | 41 | 40 | 1 | 0 |
+| `raise_test.exs` | `lib/elixir/test/elixir/kernel/raise_test.exs` | 41 | 41 | 41 | 0 | 0 |
 | `sigils_test.exs` | `lib/elixir/test/elixir/kernel/sigils_test.exs` | 12 | 12 | 12 | 0 | 0 |
 | `special_forms_test.exs` | `lib/elixir/test/elixir/kernel/special_forms_test.exs` | 104 | 104 | 104 | 0 | 0 |
 | `string_tokenizer_test.exs` | `lib/elixir/test/elixir/kernel/string_tokenizer_test.exs` | 9 | 9 | 9 | 0 | 0 |
@@ -102,25 +107,25 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `with_test.exs` | `lib/elixir/test/elixir/kernel/with_test.exs` | 12 | 12 | 12 | 0 | 0 |
 | `kernel_test.exs` | `lib/elixir/test/elixir/kernel_test.exs` | 376 | 376 | 375 | 1 | 0 |
 | `keyword_test.exs` | `lib/elixir/test/elixir/keyword_test.exs` | 102 | 102 | 102 | 0 | 0 |
-| `chars_test.exs` | `lib/elixir/test/elixir/list/chars_test.exs` | 4 | 4 | 4 | 0 | 0 |
-| `list_test.exs` | `lib/elixir/test/elixir/list_test.exs` | 169 | 169 | 168 | 1 | 0 |
+| `chars_test.exs` | `lib/elixir/test/elixir/list/chars_test.exs` | 6 | 6 | 6 | 0 | 0 |
+| `list_test.exs` | `lib/elixir/test/elixir/list_test.exs` | 169 | 169 | 169 | 0 | 0 |
 | `env_test.exs` | `lib/elixir/test/elixir/macro/env_test.exs` | 38 | 38 | 38 | 0 | 0 |
 | `macro_test.exs` | `lib/elixir/test/elixir/macro_test.exs` | 174 | 174 | 174 | 0 | 0 |
 | `map_set_test.exs` | `lib/elixir/test/elixir/map_set_test.exs` | 44 | 44 | 44 | 0 | 0 |
 | `map_test.exs` | `lib/elixir/test/elixir/map_test.exs` | 102 | 102 | 102 | 0 | 0 |
-| `descr_test.exs` | `lib/elixir/test/elixir/module/types/descr_test.exs` | 147 | 147 | 147 | 0 | 0 |
-| `expr_test.exs` | `lib/elixir/test/elixir/module/types/expr_test.exs` | 136 | 136 | 136 | 0 | 0 |
+| `descr_test.exs` (did not finish) | `lib/elixir/test/elixir/module/types/descr_test.exs` | 147 | 0 | 0 | 0 | 147 |
+| `expr_test.exs` | `lib/elixir/test/elixir/module/types/expr_test.exs` | 137 | 137 | 137 | 0 | 0 |
 | `helpers_test.exs` | `lib/elixir/test/elixir/module/types/helpers_test.exs` | 4 | 4 | 4 | 0 | 0 |
 | `infer_test.exs` | `lib/elixir/test/elixir/module/types/infer_test.exs` | 15 | 15 | 15 | 0 | 0 |
 | `integration_test.exs` | `lib/elixir/test/elixir/module/types/integration_test.exs` | 52 | 52 | 52 | 0 | 0 |
 | `map_test.exs` | `lib/elixir/test/elixir/module/types/map_test.exs` | 81 | 81 | 81 | 0 | 0 |
 | `pattern_test.exs` | `lib/elixir/test/elixir/module/types/pattern_test.exs` | 74 | 74 | 74 | 0 | 0 |
-| `module_test.exs` | `lib/elixir/test/elixir/module_test.exs` | 67 | 67 | 66 | 1 | 0 |
-| `option_parser_test.exs` | `lib/elixir/test/elixir/option_parser_test.exs` | 86 | 86 | 85 | 1 | 0 |
+| `module_test.exs` | `lib/elixir/test/elixir/module_test.exs` | 67 | 67 | 67 | 0 | 0 |
+| `option_parser_test.exs` | `lib/elixir/test/elixir/option_parser_test.exs` | 87 | 87 | 86 | 1 | 0 |
 | `partition_supervisor_test.exs` | `lib/elixir/test/elixir/partition_supervisor_test.exs` | 22 | 22 | 22 | 0 | 0 |
-| `path_test.exs` | `lib/elixir/test/elixir/path_test.exs` | 58 | 58 | 58 | 0 | 0 |
-| `port_test.exs` | `lib/elixir/test/elixir/port_test.exs` | 2 | 2 | 1 | 1 | 0 |
-| `process_test.exs` | `lib/elixir/test/elixir/process_test.exs` | 23 | 23 | 20 | 3 | 0 |
+| `path_test.exs` | `lib/elixir/test/elixir/path_test.exs` | 65 | 58 | 58 | 0 | 7 |
+| `port_test.exs` | `lib/elixir/test/elixir/port_test.exs` | 2 | 2 | 2 | 0 | 0 |
+| `process_test.exs` | `lib/elixir/test/elixir/process_test.exs` | 23 | 23 | 23 | 0 | 0 |
 | `consolidation_test.exs` | `lib/elixir/test/elixir/protocol/consolidation_test.exs` | 20 | 20 | 19 | 1 | 0 |
 | `protocol_test.exs` | `lib/elixir/test/elixir/protocol_test.exs` | 26 | 26 | 25 | 1 | 0 |
 | `range_test.exs` | `lib/elixir/test/elixir/range_test.exs` | 55 | 55 | 55 | 0 | 0 |
@@ -130,23 +135,23 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `unique_test.exs` | `lib/elixir/test/elixir/registry/unique_test.exs` | 36 | 36 | 35 | 1 | 0 |
 | `registry_test.exs` | `lib/elixir/test/elixir/registry_test.exs` | 30 | 30 | 30 | 0 | 0 |
 | `stream_test.exs` | `lib/elixir/test/elixir/stream_test.exs` | 186 | 186 | 186 | 0 | 0 |
-| `chars_test.exs` | `lib/elixir/test/elixir/string/chars_test.exs` | 19 | 19 | 18 | 1 | 0 |
+| `chars_test.exs` | `lib/elixir/test/elixir/string/chars_test.exs` | 21 | 21 | 20 | 1 | 0 |
 | `string_io_test.exs` | `lib/elixir/test/elixir/string_io_test.exs` | 60 | 60 | 60 | 0 | 0 |
 | `string_test.exs` | `lib/elixir/test/elixir/string_test.exs` | 272 | 272 | 272 | 0 | 0 |
 | `supervisor_test.exs` | `lib/elixir/test/elixir/supervisor_test.exs` | 16 | 16 | 16 | 0 | 0 |
-| `system_test.exs` | `lib/elixir/test/elixir/system_test.exs` | 36 | 36 | 35 | 1 | 0 |
+| `system_test.exs` | `lib/elixir/test/elixir/system_test.exs` | 41 | 36 | 36 | 0 | 5 |
 | `supervisor_test.exs` | `lib/elixir/test/elixir/task/supervisor_test.exs` | 44 | 44 | 44 | 0 | 0 |
 | `task_test.exs` | `lib/elixir/test/elixir/task_test.exs` | 161 | 161 | 161 | 0 | 0 |
 | `tuple_test.exs` | `lib/elixir/test/elixir/tuple_test.exs` | 16 | 16 | 16 | 0 | 0 |
-| `typespec_test.exs` | `lib/elixir/test/elixir/typespec_test.exs` | 79 | 79 | 73 | 6 | 0 |
+| `typespec_test.exs` | `lib/elixir/test/elixir/typespec_test.exs` | 79 | 79 | 79 | 0 | 0 |
 | `uri_test.exs` | `lib/elixir/test/elixir/uri_test.exs` | 100 | 100 | 100 | 0 | 0 |
 | `version_test.exs` | `lib/elixir/test/elixir/version_test.exs` | 42 | 42 | 42 | 0 | 0 |
 | `assertions_test.exs` | `lib/ex_unit/test/ex_unit/assertions_test.exs` | 102 | 102 | 102 | 0 | 0 |
-| `callbacks_test.exs` | `lib/ex_unit/test/ex_unit/callbacks_test.exs` | 19 | 19 | 19 | 0 | 0 |
+| `callbacks_test.exs` | `lib/ex_unit/test/ex_unit/callbacks_test.exs` | 18 | 18 | 18 | 0 | 0 |
 | `capture_io_test.exs` | `lib/ex_unit/test/ex_unit/capture_io_test.exs` | 28 | 28 | 28 | 0 | 0 |
 | `capture_log_test.exs` | `lib/ex_unit/test/ex_unit/capture_log_test.exs` | 11 | 11 | 11 | 0 | 0 |
 | `case_template_test.exs` | `lib/ex_unit/test/ex_unit/case_template_test.exs` | 5 | 5 | 5 | 0 | 0 |
-| `case_test.exs` | `lib/ex_unit/test/ex_unit/case_test.exs` | 27 | 27 | 24 | 3 | 0 |
+| `case_test.exs` | `lib/ex_unit/test/ex_unit/case_test.exs` | 28 | 28 | 28 | 0 | 0 |
 | `describe_test.exs` | `lib/ex_unit/test/ex_unit/describe_test.exs` | 12 | 12 | 12 | 0 | 0 |
 | `diff_test.exs` | `lib/ex_unit/test/ex_unit/diff_test.exs` | 45 | 45 | 45 | 0 | 0 |
 | `doc_test_test.exs` | `lib/ex_unit/test/ex_unit/doc_test_test.exs` | 46 | 46 | 46 | 0 | 0 |
@@ -156,44 +161,44 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `register_test.exs` | `lib/ex_unit/test/ex_unit/register_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `runner_stats_test.exs` | `lib/ex_unit/test/ex_unit/runner_stats_test.exs` | 5 | 5 | 5 | 0 | 0 |
 | `supervised_test.exs` | `lib/ex_unit/test/ex_unit/supervised_test.exs` | 14 | 14 | 14 | 0 | 0 |
-| `ex_unit_test.exs` | `lib/ex_unit/test/ex_unit_test.exs` | 50 | 50 | 43 | 7 | 0 |
+| `ex_unit_test.exs` (did not finish) | `lib/ex_unit/test/ex_unit_test.exs` | 50 | 0 | 0 | 0 | 50 |
 | `aliases_test.exs` | `lib/mix/test/mix/aliases_test.exs` | 7 | 7 | 7 | 0 | 0 |
 | `cli_test.exs` | `lib/mix/test/mix/cli_test.exs` | 14 | 14 | 14 | 0 | 0 |
 | `converger_test.exs` | `lib/mix/test/mix/dep/converger_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `lock_test.exs` | `lib/mix/test/mix/dep/lock_test.exs` | 5 | 5 | 5 | 0 | 0 |
-| `dep_test.exs` | `lib/mix/test/mix/dep_test.exs` | 50 | 50 | 48 | 2 | 0 |
+| `dep_test.exs` | `lib/mix/test/mix/dep_test.exs` | 50 | 50 | 40 | 10 | 0 |
 | `generator_test.exs` | `lib/mix/test/mix/generator_test.exs` | 29 | 29 | 29 | 0 | 0 |
 | `installer_test.exs` | `lib/mix/test/mix/local/installer_test.exs` | 15 | 15 | 15 | 0 | 0 |
 | `local_test.exs` | `lib/mix/test/mix/local_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `project_test.exs` | `lib/mix/test/mix/project_test.exs` | 18 | 18 | 18 | 0 | 0 |
 | `rebar_test.exs` | `lib/mix/test/mix/rebar_test.exs` | 13 | 13 | 13 | 0 | 0 |
-| `release_test.exs` | `lib/mix/test/mix/release_test.exs` | 69 | 69 | 62 | 7 | 0 |
+| `release_test.exs` | `lib/mix/test/mix/release_test.exs` | 69 | 69 | 68 | 1 | 0 |
 | `git_test.exs` | `lib/mix/test/mix/scm/git_test.exs` | 7 | 7 | 7 | 0 | 0 |
 | `scm_test.exs` | `lib/mix/test/mix/scm_test.exs` | 2 | 2 | 2 | 0 | 0 |
-| `io_test.exs` | `lib/mix/test/mix/shell/io_test.exs` | 9 | 9 | 7 | 2 | 0 |
+| `io_test.exs` | `lib/mix/test/mix/shell/io_test.exs` | 9 | 9 | 9 | 0 | 0 |
 | `quiet_test.exs` | `lib/mix/test/mix/shell/quiet_test.exs` | 4 | 4 | 4 | 0 | 0 |
 | `shell_test.exs` | `lib/mix/test/mix/shell_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `lock_test.exs` | `lib/mix/test/mix/sync/lock_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `pubsub_test.exs` | `lib/mix/test/mix/sync/pubsub_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `task_test.exs` | `lib/mix/test/mix/task_test.exs` | 20 | 20 | 20 | 0 | 0 |
-| `app.config_test.exs` | `lib/mix/test/mix/tasks/app.config_test.exs` | 8 | 8 | 8 | 0 | 0 |
+| `app.config_test.exs` | `lib/mix/test/mix/tasks/app.config_test.exs` | 8 | 8 | 7 | 1 | 0 |
 | `app.start_test.exs` | `lib/mix/test/mix/tasks/app.start_test.exs` | 8 | 8 | 8 | 0 | 0 |
-| `app.tree_test.exs` | `lib/mix/test/mix/tasks/app.tree_test.exs` | 8 | 8 | 8 | 0 | 0 |
-| `archive_test.exs` | `lib/mix/test/mix/tasks/archive_test.exs` | 13 | 13 | 13 | 0 | 0 |
+| `app.tree_test.exs` | `lib/mix/test/mix/tasks/app.tree_test.exs` | 8 | 8 | 7 | 1 | 0 |
+| `archive_test.exs` | `lib/mix/test/mix/tasks/archive_test.exs` | 13 | 13 | 2 | 11 | 0 |
 | `clean_test.exs` | `lib/mix/test/mix/tasks/clean_test.exs` | 3 | 3 | 3 | 0 | 0 |
-| `cmd_test.exs` | `lib/mix/test/mix/tasks/cmd_test.exs` | 7 | 7 | 5 | 2 | 0 |
+| `cmd_test.exs` | `lib/mix/test/mix/tasks/cmd_test.exs` | 7 | 7 | 7 | 0 | 0 |
 | `compile.app_test.exs` | `lib/mix/test/mix/tasks/compile.app_test.exs` | 8 | 8 | 7 | 1 | 0 |
 | `compile.elixir_test.exs` | `lib/mix/test/mix/tasks/compile.elixir_test.exs` | 57 | 57 | 56 | 1 | 0 |
-| `compile.erlang_test.exs` | `lib/mix/test/mix/tasks/compile.erlang_test.exs` | 8 | 8 | 7 | 1 | 0 |
+| `compile.erlang_test.exs` | `lib/mix/test/mix/tasks/compile.erlang_test.exs` | 8 | 8 | 8 | 0 | 0 |
 | `compile.leex_test.exs` | `lib/mix/test/mix/tasks/compile.leex_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `compile.yecc_test.exs` | `lib/mix/test/mix/tasks/compile.yecc_test.exs` | 4 | 4 | 4 | 0 | 0 |
-| `compile_test.exs` | `lib/mix/test/mix/tasks/compile_test.exs` | 20 | 20 | 18 | 2 | 0 |
+| `compile_test.exs` | `lib/mix/test/mix/tasks/compile_test.exs` | 20 | 20 | 19 | 1 | 0 |
 | `deps.git_test.exs` | `lib/mix/test/mix/tasks/deps.git_test.exs` | 33 | 33 | 33 | 0 | 0 |
 | `deps.path_test.exs` | `lib/mix/test/mix/tasks/deps.path_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `deps.tree_test.exs` | `lib/mix/test/mix/tasks/deps.tree_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `deps_test.exs` | `lib/mix/test/mix/tasks/deps_test.exs` | 45 | 45 | 45 | 0 | 0 |
 | `do_test.exs` | `lib/mix/test/mix/tasks/do_test.exs` | 11 | 11 | 11 | 0 | 0 |
-| `escript_test.exs` | `lib/mix/test/mix/tasks/escript_test.exs` | 17 | 17 | 15 | 2 | 0 |
+| `escript_test.exs` | `lib/mix/test/mix/tasks/escript_test.exs` | 17 | 17 | 16 | 1 | 0 |
 | `eval_test.exs` | `lib/mix/test/mix/tasks/eval_test.exs` | 5 | 5 | 5 | 0 | 0 |
 | `format_test.exs` | `lib/mix/test/mix/tasks/format_test.exs` | 55 | 55 | 55 | 0 | 0 |
 | `help_test.exs` | `lib/mix/test/mix/tasks/help_test.exs` | 24 | 24 | 24 | 0 | 0 |
@@ -202,19 +207,46 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `local_test.exs` | `lib/mix/test/mix/tasks/local_test.exs` | 1 | 1 | 1 | 0 | 0 |
 | `new_test.exs` | `lib/mix/test/mix/tasks/new_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `profile.cprof_test.exs` | `lib/mix/test/mix/tasks/profile.cprof_test.exs` | 10 | 10 | 10 | 0 | 0 |
-| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 11 | 11 | 0 | 0 |
-| `profile.fprof_test.exs` | `lib/mix/test/mix/tasks/profile.fprof_test.exs` | 9 | 9 | 4 | 5 | 0 |
-| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 15 | 13 | 2 | 0 |
+| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 11 | 10 | 1 | 0 |
+| `profile.fprof_test.exs` | `lib/mix/test/mix/tasks/profile.fprof_test.exs` | 9 | 9 | 9 | 0 | 0 |
+| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 15 | 15 | 0 | 0 |
 | `release.init_test.exs` | `lib/mix/test/mix/tasks/release.init_test.exs` | 3 | 3 | 3 | 0 | 0 |
-| `release_test.exs` | `lib/mix/test/mix/tasks/release_test.exs` | 21 | 21 | 3 | 18 | 0 |
-| `run_test.exs` | `lib/mix/test/mix/tasks/run_test.exs` | 8 | 8 | 8 | 0 | 0 |
-| `source_test.exs` | `lib/mix/test/mix/tasks/source_test.exs` | 10 | 10 | 10 | 0 | 0 |
+| `release_test.exs` | `lib/mix/test/mix/tasks/release_test.exs` | 21 | 21 | 2 | 19 | 0 |
+| `run_test.exs` | `lib/mix/test/mix/tasks/run_test.exs` | 8 | 8 | 7 | 1 | 0 |
+| `source_test.exs` | `lib/mix/test/mix/tasks/source_test.exs` | 10 | 10 | 8 | 2 | 0 |
 | `test_test.exs` | `lib/mix/test/mix/tasks/test_test.exs` | 40 | 40 | 40 | 0 | 0 |
 | `will_recompile_test.exs` | `lib/mix/test/mix/tasks/will_recompile_test.exs` | 2 | 2 | 2 | 0 | 0 |
-| `xref_test.exs` | `lib/mix/test/mix/tasks/xref_test.exs` | 71 | 71 | 71 | 0 | 0 |
+| `xref_test.exs` | `lib/mix/test/mix/tasks/xref_test.exs` | 71 | 71 | 19 | 52 | 0 |
 | `umbrella_test.exs` | `lib/mix/test/mix/umbrella_test.exs` | 27 | 27 | 25 | 2 | 0 |
 | `utils_test.exs` | `lib/mix/test/mix/utils_test.exs` | 35 | 35 | 35 | 0 | 0 |
-| `mix_test.exs` | `lib/mix/test/mix_test.exs` | 27 | 27 | 25 | 2 | 0 |
+| `mix_test.exs` | `lib/mix/test/mix_test.exs` | 27 | 27 | 22 | 5 | 0 |
+
+## Suites that did not finish
+
+An engine stopped part way through each of these, so the suite has a partial
+record instead of a baseline. The cases it reached are kept in the file because
+they are real measurements, but the run measured nothing end to end: none of it
+is counted as agreement anywhere on this page. The abort itself carries a
+register classification, exactly as a divergence does.
+
+### `descr_test.exs`
+
+`lib/elixir/test/elixir/module/types/descr_test.exs`
+
+- `dream` stopped: **timeout**, after 0 case(s).
+
+**ADDRESS.** DREAM never starts the first test when the suite's stdout is a file, as the recorder gives it;
+the same run with stdout on a pipe finishes in seconds. The old trace-only invocation hangs the
+same way, so the cause is in the VM at the integration base, not in the recorder.
+### `ex_unit_test.exs`
+
+`lib/ex_unit/test/ex_unit_test.exs`
+
+- `cbeam` stopped: **timeout**, after 16 case(s).
+
+**ADDRESS.** The suite runs nested ExUnit runs and is not stable on either engine at the integration base:
+C BEAM timed out here, and the same run on DREAM sometimes stalls after a few cases. Re-record
+when it runs to completion.
 
 ## Divergences
 
@@ -223,52 +255,18 @@ gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN**
 durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**
 still needs proof either way.
 
-### `code_test.exs`
+### `dynamic_supervisor_test.exs`
 
-`lib/elixir/test/elixir/code_test.exs`
+`lib/elixir/test/elixir/dynamic_supervisor_test.exs`
 
-- **`test append_path`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test append_paths`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test prepend_path`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test prepend_paths`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
-### `exception_test.exs`
-
-`lib/elixir/test/elixir/exception_test.exs`
-
-- **`test blaming annotates badarg on apply`** - ADDRESS. `Exception.blame/3` cannot annotate the error because DREAM's `badarg` carries
-no `error_info`. The case asserts the rendered message for `[].foo()` is
-"you attempted to apply a function named :foo on []. ..." and DREAM renders
-"argument error".
-
-ADDRESS, and one of the BIF `error_info` mismatches the parity register
-already carries as a row: the class and reason are right and the explanation
-is missing, so `erl_error` (and Elixir's `Exception.blame/3` on top of it) has
-nothing to render. This entry is the Elixir-side view of that row, which
-matters because Elixir users meet it as a worse error message rather than as a
-missing map.
-- **`test error_info system_limit on counters`** - ADDRESS. `counters:new(1 bsl 64, [])` raises `system_limit` on OTP with
-`*** argument 1: counters array size reached a system limit`; DREAM raises
-`badarg` with no explanation, so Elixir's `Exception.format/3` renders a
-different class AND loses the line the test matches.
-
-Two separate defects, both isolated by the `error_info` enumeration (replaying
-every `{Module, Function, Args}` triple the upstream suites cover on both
-engines): the missing `#{module => erl_erts_errors}` marker on the `counters`
-functions OTP implements in Erlang is FIXED and locked by
-`dream_error_info_enumeration_diff`; the `system_limit` CLASS for an oversized
-array is not. `atomics:new/2` shares it, and `atomics_SUITE` / `counters_SUITE`
-carry two more residuals of the same family: `new/2`'s option-list cause
-(`*** argument 2: not a list` / `invalid option in list`), and the `badarith`
-OTP's `sub/3` and `sub_get/3` raise from negating a non-integer decrement
-before `add/3` ever sees it. See the `error_info` row in
-`otp-parity-gaps.md`.
+- **`DynamicSupervisorTest: test start_child/2 child is restarted with different values`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
 ### `errors_test.exs`
 
 `lib/elixir/test/elixir/kernel/errors_test.exs`
 
-- **`test failed remote call stacktrace includes file/line info`** - ADDRESS. The stack trace is missing the top frame that names what raised. All three
+- **`Kernel.ErrorsTest: test macros error stacktrace`** - ADDRESS. The stack trace is missing the top frame that names what raised. All three
 cases pattern-match a stacktrace whose head names the erlang function and its
 arguments, and DREAM's trace starts one frame lower:
 
@@ -287,26 +285,7 @@ hint read the head frame's MFA and ARGUMENT LIST, so a missing frame turns a
 precise diagnostic into a generic one. It also explains the neighbouring
 `exception_test` entries in this corpus, which is why they are worth fixing
 together.
-- **`test macros error stacktrace`** - ADDRESS. The stack trace is missing the top frame that names what raised. All three
-cases pattern-match a stacktrace whose head names the erlang function and its
-arguments, and DREAM's trace starts one frame lower:
-
-- `assert [{:erlang, :+, [1, :foo], _}, {Mod, :sample, 1, _} | _]` gets a
-  trace beginning at `:erlang` but not at `:+` with `[1, :foo]`.
-- `assert [{:erlang, :apply, [1, :foo, []], _}, {Mod, :bad_remote_call, 1, _} | _]`
-  gets a trace whose first frame is already `Kernel.ErrorsTest.bad_remote_call/1`.
-- A macro raising inside `erl_eval` reports
-  `{:erl_eval, :"-inside-an-interpreted-fun-", _, _}` where OTP reports the
-  module and function the macro belongs to.
-
-ADDRESS, and the same shape `erl_eval_SUITE`'s two cases record from the
-Erlang side. A stacktrace is a value, not just a printed message: Elixir's
-`Exception.blame/3`, `FunctionClauseError` rendering and every "did you mean"
-hint read the head frame's MFA and ARGUMENT LIST, so a missing frame turns a
-precise diagnostic into a generic one. It also explains the neighbouring
-`exception_test` entries in this corpus, which is why they are worth fixing
-together.
-- **`test macros interpreted function clause stacktrace`** - ADDRESS. The stack trace is missing the top frame that names what raised. All three
+- **`Kernel.ErrorsTest: test macros interpreted function clause stacktrace`** - ADDRESS. The stack trace is missing the top frame that names what raised. All three
 cases pattern-match a stacktrace whose head names the erlang function and its
 arguments, and DREAM's trace starts one frame lower:
 
@@ -330,7 +309,7 @@ together.
 
 `lib/elixir/test/elixir/kernel/expansion_test.exs`
 
-- **`test handles invalid expressions`** - ADDRESS. The compile diagnostic for an invalid quoted expression is rendered
+- **`Kernel.ExpansionTest: test handles invalid expressions`** - ADDRESS. The compile diagnostic for an invalid quoted expression is rendered
 differently. Captured from `capture_io(:stderr, _)` on both engines for the
 same input:
 
@@ -351,100 +330,37 @@ ADDRESS. The `nofile` half is the more consequential one, because a diagnostic
 that names a file and a line a user cannot correlate with the actual source is
 worse than one that admits it has no location.
 
-### `parallel_compiler_test.exs`
-
-`lib/elixir/test/elixir/kernel/parallel_compiler_test.exs`
-
-- **`test compile handles pmap compilation`** - ADDRESS. Parallel compilation of interdependent modules fails where OTP succeeds. The
-case compiles a fixture set through `Kernel.ParallelCompiler` and gets
-`{:error, [...]}` where OTP gets `{:ok, modules, no_warnings}`. The recorded
-detail is an exit inside a compile task:
-
-    ** (MatchError) no match of right hand side value: BarAsync
-        tmp/async_compile/foo.ex:6: anonymous fn/1 in :elixir_compiler_22.__MODULE__/1
-        (elixir) lib/task/supervised.ex:105: Task.Supervised.invoke_mfa/2
-
-so the fixture's own `{:module, BarAsync} = ...` style assertion saw the bare
-module name instead of the tuple the compile call returns.
-
-ADDRESS, not yet isolated to a call. The interesting property is that only the
-ASYNC path fails: the neighbouring cases that compile the same shapes
-sequentially, and the two deadlock-detection cases, all pass. That points at
-what a compile call returns when it runs inside a `Task` under the parallel
-compiler rather than at compilation itself, which is a narrow place to look.
-
-### `raise_test.exs`
-
-`lib/elixir/test/elixir/kernel/raise_test.exs`
-
-- **`test normalize badfun error when the function is gone`** - ADDRESS. A fun whose module is gone does not raise the exception Elixir normalises. The
-case purges the module behind a fun, calls it, and expects a specific
-`BadFunctionError`; DREAM reaches the catch-all clause and the case flunks
-with "this should not be invoked".
-
-ADDRESS, and the same defect this corpus already records from the Erlang side
-as "a fun that OTP calls raises `{badfun, _}` on DREAM". This entry adds the
-opposite direction: a fun OTP REFUSES with `{badfun, F}` after its module is
-purged raises something else here, so `Exception.normalize/2` does not
-recognise it and user code rescuing `BadFunctionError` does not catch it.
-
 ### `kernel_test.exs`
 
 `lib/elixir/test/elixir/kernel_test.exs`
 
-- **`doctest Kernel.is_port/1 (54)`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
-### `list_test.exs`
-
-`lib/elixir/test/elixir/list_test.exs`
-
-- **`test ends_with?/2 only accepts proper lists`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
-### `module_test.exs`
-
-`lib/elixir/test/elixir/module_test.exs`
-
-- **`test get_last_attribute/3 returns the last set value when the attribute is marked as `accumulate: true``** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`KernelTest: doctest Kernel.is_port/1 (54)`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 
 ### `option_parser_test.exs`
 
 `lib/elixir/test/elixir/option_parser_test.exs`
 
-- **`test types parse! raises an exception for invalid regex patterns`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
-### `port_test.exs`
-
-`lib/elixir/test/elixir/port_test.exs`
-
-- **`test info/1,2 with registered name`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
-### `process_test.exs`
-
-`lib/elixir/test/elixir/process_test.exs`
-
-- **`test alias/0, alias/1, and unalias/1 with :reply option when aliasing`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test info/2`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test info/2 with registered name`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`OptionParserTest: test types parse! raises an exception for invalid regex patterns`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 
 ### `consolidation_test.exs`
 
 `lib/elixir/test/elixir/protocol/consolidation_test.exs`
 
-- **`test consolidated implementations without fallback to any`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`Protocol.ConsolidationTest: test consolidated implementations without fallback to any`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 
 ### `protocol_test.exs`
 
 `lib/elixir/test/elixir/protocol_test.exs`
 
-- **`test protocol implementations without any`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`ProtocolTest: test protocol implementations without any`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 
 ### `regex_test.exs`
 
 `lib/elixir/test/elixir/regex_test.exs`
 
-- **`doctest module Regex (2)`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test Unicode`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test raises when the match limit is reached`** - ADDRESS. Elixir 1.20.5 added `Regex.safe_run/3`, which passes `:report_errors` to
+- **`RegexTest: doctest module Regex (2)`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`RegexTest: test Unicode`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`RegexTest: test raises when the match limit is reached`** - ADDRESS. Elixir 1.20.5 added `Regex.safe_run/3`, which passes `:report_errors` to
 `:re.run/3` and raises `SystemLimitError` when `:re.run/3` returns
 `{:error, :match_limit}` on `~r/(a+)+$/` against `String.duplicate("a", 30) <> "b"`.
 DREAM's default pure-Rust regex backend evaluates non-backreference patterns in
@@ -494,7 +410,7 @@ correction, so this focused boundary does not establish its full result.
 
 `lib/elixir/test/elixir/string/chars_test.exs`
 
-- **`test port`** - Intentional deviation. `Port.list()` is empty, so the case has no port to convert:
+- **`String.Chars.ErrorsTest: test port`** - Intentional deviation. `Port.list()` is empty, so the case has no port to convert:
 `[port | _] = Port.list()` raises `MatchError` on `[]`.
 
 Intentional deviation, and already recorded as such for the `guard_SUITE` and
@@ -508,36 +424,11 @@ The case is testing `String.Chars` for a port rather than testing ports, and
 it passes as soon as any port exists, so this is about DREAM's boot inventory
 rather than about port support.
 
-### `system_test.exs`
-
-`lib/elixir/test/elixir/system_test.exs`
-
-- **`test os signals`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
-### `typespec_test.exs`
-
-`lib/elixir/test/elixir/typespec_test.exs`
-
-- **`test Kernel.Typespec definitions @type named record/0 warns`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test Kernel.Typespec errors behaviour_info/1 explicitly defined alongside @callback/@macrocallback`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test Kernel.Typespec errors invalid optional callback`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test Kernel.Typespec errors repeated optional callback`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test Kernel.Typespec errors spec for undefined function`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test Kernel.Typespec errors unknown optional callback`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
-### `case_test.exs`
-
-`lib/ex_unit/test/ex_unit/case_test.exs`
-
-- **`test returns the current test if call is within test body`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test returns the previous test if call is outside test body`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test tags includes data available in test context`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
 ### `formatter_test.exs`
 
 `lib/ex_unit/test/ex_unit/formatter_test.exs`
 
-- **`test formats assertions with binary matching without diffing`** - DEFERRED. Small-map iteration order differs, which changes how a map INSPECTS. The case
+- **`ExUnit.FormatterTest: test formats assertions with binary matching without diffing`** - DEFERRED. Small-map iteration order differs, which changes how a map INSPECTS. The case
 compares formatter output and gets `%{bar: 3, foo: "!"}` where OTP renders
 `%{foo: "!", bar: 3}`.
 
@@ -559,273 +450,108 @@ Worth revisiting if it turns up again: the order is not private, because
 `inspect/1` output on a map is text users and tests compare, and this case is
 what a suite asserting that text looks like.
 
-### `ex_unit_test.exs`
-
-`lib/ex_unit/test/ex_unit_test.exs`
-
-- **`test :max_failures :max_failures is not reached`** - VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
-harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
-of these seven entries are cases OTP fails and DREAM passes, which is not
-evidence about DREAM in either direction.
-
-The DREAM side is also unstable between runs. A run today failed a different
-set from the recorded one, and five of its failures were the same ExUnit
-internal error, `"cannot add module named ... to test suite after the suite
-starts running"`, raised while a case defines a module inside itself. That is
-a symptom of when the suite's own server considers the run started, which the
-harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
-
-VERIFY. What settles it is running this suite the way upstream does, with
-`mix test` from the `ex_unit` app, and comparing that against DREAM; until
-then no individual entry here should be read as a parity finding. If the
-instability survives that change of driver it becomes an ADDRESS about
-scheduling or timing, because a mature upstream suite that is stable on C BEAM
-and unstable on DREAM is a DREAM defect.
-- **`test :max_failures warns and errors when context is not a map`** - VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
-harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
-of these seven entries are cases OTP fails and DREAM passes, which is not
-evidence about DREAM in either direction.
-
-The DREAM side is also unstable between runs. A run today failed a different
-set from the recorded one, and five of its failures were the same ExUnit
-internal error, `"cannot add module named ... to test suite after the suite
-starts running"`, raised while a case defines a module inside itself. That is
-a symptom of when the suite's own server considers the run started, which the
-harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
-
-VERIFY. What settles it is running this suite the way upstream does, with
-`mix test` from the `ex_unit` app, and comparing that against DREAM; until
-then no individual entry here should be read as a parity finding. If the
-instability survives that change of driver it becomes an ADDRESS about
-scheduling or timing, because a mature upstream suite that is stable on C BEAM
-and unstable on DREAM is a DREAM defect.
-- **`test does not raise on reserved tag in setup_all (lower priority)`** - VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
-harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
-of these seven entries are cases OTP fails and DREAM passes, which is not
-evidence about DREAM in either direction.
-
-The DREAM side is also unstable between runs. A run today failed a different
-set from the recorded one, and five of its failures were the same ExUnit
-internal error, `"cannot add module named ... to test suite after the suite
-starts running"`, raised while a case defines a module inside itself. That is
-a symptom of when the suite's own server considers the run started, which the
-harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
-
-VERIFY. What settles it is running this suite the way upstream does, with
-`mix test` from the `ex_unit` app, and comparing that against DREAM; until
-then no individual entry here should be read as a parity finding. If the
-instability survives that change of driver it becomes an ADDRESS about
-scheduling or timing, because a mature upstream suite that is stable on C BEAM
-and unstable on DREAM is a DREAM defect.
-- **`test doesn't hang on exits`** - VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
-harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
-of these seven entries are cases OTP fails and DREAM passes, which is not
-evidence about DREAM in either direction.
-
-The DREAM side is also unstable between runs. A run today failed a different
-set from the recorded one, and five of its failures were the same ExUnit
-internal error, `"cannot add module named ... to test suite after the suite
-starts running"`, raised while a case defines a module inside itself. That is
-a symptom of when the suite's own server considers the run started, which the
-harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
-
-VERIFY. What settles it is running this suite the way upstream does, with
-`mix test` from the `ex_unit` app, and comparing that against DREAM; until
-then no individual entry here should be read as a parity finding. If the
-instability survives that change of driver it becomes an ADDRESS about
-scheduling or timing, because a mature upstream suite that is stable on C BEAM
-and unstable on DREAM is a DREAM defect.
-- **`test filtering cases with tags`** - VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
-harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
-of these seven entries are cases OTP fails and DREAM passes, which is not
-evidence about DREAM in either direction.
-
-The DREAM side is also unstable between runs. A run today failed a different
-set from the recorded one, and five of its failures were the same ExUnit
-internal error, `"cannot add module named ... to test suite after the suite
-starts running"`, raised while a case defines a module inside itself. That is
-a symptom of when the suite's own server considers the run started, which the
-harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
-
-VERIFY. What settles it is running this suite the way upstream does, with
-`mix test` from the `ex_unit` app, and comparing that against DREAM; until
-then no individual entry here should be read as a parity finding. If the
-instability survives that change of driver it becomes an ADDRESS about
-scheduling or timing, because a mature upstream suite that is stable on C BEAM
-and unstable on DREAM is a DREAM defect.
-- **`test filters to the given test IDs when the :only_test_ids option is provided`** - VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
-harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
-of these seven entries are cases OTP fails and DREAM passes, which is not
-evidence about DREAM in either direction.
-
-The DREAM side is also unstable between runs. A run today failed a different
-set from the recorded one, and five of its failures were the same ExUnit
-internal error, `"cannot add module named ... to test suite after the suite
-starts running"`, raised while a case defines a module inside itself. That is
-a symptom of when the suite's own server considers the run started, which the
-harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
-
-VERIFY. What settles it is running this suite the way upstream does, with
-`mix test` from the `ex_unit` app, and comparing that against DREAM; until
-then no individual entry here should be read as a parity finding. If the
-instability survives that change of driver it becomes an ADDRESS about
-scheduling or timing, because a mature upstream suite that is stable on C BEAM
-and unstable on DREAM is a DREAM defect.
-- **`test reports capture log crashes`** - VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
-harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
-of these seven entries are cases OTP fails and DREAM passes, which is not
-evidence about DREAM in either direction.
-
-The DREAM side is also unstable between runs. A run today failed a different
-set from the recorded one, and five of its failures were the same ExUnit
-internal error, `"cannot add module named ... to test suite after the suite
-starts running"`, raised while a case defines a module inside itself. That is
-a symptom of when the suite's own server considers the run started, which the
-harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
-
-VERIFY. What settles it is running this suite the way upstream does, with
-`mix test` from the `ex_unit` app, and comparing that against DREAM; until
-then no individual entry here should be read as a parity finding. If the
-instability survives that change of driver it becomes an ADDRESS about
-scheduling or timing, because a mature upstream suite that is stable on C BEAM
-and unstable on DREAM is a DREAM defect.
-
 ### `dep_test.exs`
 
 `lib/mix/test/mix/dep_test.exs`
 
-- **`test deps_paths`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test deps_tree`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`Mix.DepTest: test nested deps with convergence and managers`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.DepTest: test only handling converges and diverges when only is not in_upper`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.DepTest: test only handling does not conflict on valid subsets on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.DepTest: test only handling does not conflict with optional deps on nested deps (reverse order)`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.DepTest: test only handling does not conflict with valid only in both parent and child on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.DepTest: test only handling selects only prod dependencies on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.DepTest: test targets handling conflicts on invalid only subset on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.DepTest: test targets handling converges and diverges when only is not in_upper`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.DepTest: test targets handling does not conflict on valid subsets on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.DepTest: test targets handling does not conflict with valid only in both parent and child on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
 ### `release_test.exs`
 
 `lib/mix/test/mix/release_test.exs`
 
-- **`test copy_app/2 copies OTP apps`** - ADDRESS. ADDRESS. `copy_app/2` copies an OTP application out of the install tree; under
+- **`Mix.ReleaseTest: test copy_app/2 copies OTP apps`** - ADDRESS. ADDRESS. `copy_app/2` copies an OTP application out of the install tree; under
 DREAM `runtime_tools` is served from the in-binary archive rooted at the virtual
 `/__dream_embedded_otp__`, whose entries are `.beam` bytes rather than a
 directory tree, so the copied application arrives without its `priv/`. The
 assertion that fails is `File.exists?(<release_lib>/runtime_tools-2.4/priv)`.
-- **`test copy_erts/1 copies to directory`** - ADDRESS. ADDRESS. `copy_erts/1` recursively copies `<erts_source>/bin`, and DREAM's
-`erts_source` resolves under the virtual `/__dream_embedded_otp__` root, which
-has no on-disk existence: `File.cp_r!` raises `File.CopyError ... no such file
-or directory`. Building a release that bundles ERTS needs a materialized ERTS
-tree.
-- **`test from_config!/3 + include_erts when anonymous function`** - ADDRESS. ADDRESS. `code:root_dir/0` is not stable across a DREAM run. The suite records
-`@erts_source` from `:code.root_dir()` at module-compile time and gets the
-Elixir install root; `setup_all` then calls `Mix.ensure_application!(:sasl)`,
-which puts the embedded OTP archive on the code path, and every later
-`:code.root_dir()` - including the one inside `Mix.Release.erts_data/1` --
-answers `/__dream_embedded_otp__`. The two disagree and the equality assertion
-fails. In OTP the value is fixed at boot from the `-root` init flag
-(`code_server.erl`: `do_dir(Root, root_dir, _) -> Root`) and never moves; DREAM
-re-derives it from the live code path on every call.
-- **`test from_config!/3 + include_erts when true (default)`** - ADDRESS. ADDRESS. Same unstable `code:root_dir/0` as the `include_erts when anonymous
-function` case above: the expected value was captured before
-`Mix.ensure_application!(:sasl)` moved the derived root to
-`/__dream_embedded_otp__`.
-- **`test from_config!/3 + include_erts with valid path`** - ADDRESS. ADDRESS. `include_erts:` with an explicit path takes `erts_data/1`'s binary
-arm, which requires `File.exists?(erts_source)`. The path the suite passes is
-`code:root_dir()/erts-<vsn>`, and no ERTS tree exists there under DREAM, so mix
-raises `Could not find ERTS system at ...`.
-- **`test from_config!/3 uses the latest version of an app if it is not locked`** - ADDRESS. ADDRESS. The case stages a fake OTP tree by copying `code:root_dir()/erts-<vsn>`
-into a temporary directory. No such directory exists under DREAM, so
-`File.cp_r!` raises before the case reaches what it is actually testing (lock
-resolution).
-- **`test from_config!/3 uses the locked version of an app`** - ADDRESS. ADDRESS. Same staging copy as the `latest version of an app` case above:
-`File.cp_r!(code:root_dir()/erts-<vsn>, ...)` raises because DREAM's root has no
-on-disk ERTS tree.
 
-### `io_test.exs`
+### `app.config_test.exs`
 
-`lib/mix/test/mix/shell/io_test.exs`
+`lib/mix/test/mix/tasks/app.config_test.exs`
 
-- **`test raises when device cannot prompt`** - ADDRESS. A device that cannot be read from does not report the failure. Both cases open
-a device with no readable side and drive `Mix.shell()` through it:
-`Mix.shell().prompt/1` must raise
-`"Mix.shell().prompt/1 is not supported over this device"` and raises nothing
-here, and `Mix.shell().yes?/1` must fall back to its default (`true`) and
-answers `false` here.
+- **`Mix.Tasks.App.ConfigTest: test does not validate the Elixir version with requirement when disabled`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
-ADDRESS, and one cause under both: `Mix.Shell.IO` decides between "the user
-answered" and "this device cannot answer" by matching `IO.gets/2`'s return
-against `{:error, _}`, so a device that answers something else silently looks
-like a user who declined. The direct comparison to make is `IO.gets/2` against
-a device with no read side on each engine.
+### `app.tree_test.exs`
 
-This is the read-side sibling of the `io` device rows the parity register
-already carries on the write side, where an unrecognised device is accepted
-instead of refused.
-- **`test uses default when device cannot read`** - ADDRESS. A device that cannot be read from does not report the failure. Both cases open
-a device with no readable side and drive `Mix.shell()` through it:
-`Mix.shell().prompt/1` must raise
-`"Mix.shell().prompt/1 is not supported over this device"` and raises nothing
-here, and `Mix.shell().yes?/1` must fall back to its default (`true`) and
-answers `false` here.
+`lib/mix/test/mix/tasks/app.tree_test.exs`
 
-ADDRESS, and one cause under both: `Mix.Shell.IO` decides between "the user
-answered" and "this device cannot answer" by matching `IO.gets/2`'s return
-against `{:error, _}`, so a device that answers something else silently looks
-like a user who declined. The direct comparison to make is `IO.gets/2` against
-a device with no read side on each engine.
+- **`Mix.Tasks.App.TreeTest: test shows the application tree`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
-This is the read-side sibling of the `io` device rows the parity register
-already carries on the write side, where an unrecognised device is accepted
-instead of refused.
+### `archive_test.exs`
 
-### `cmd_test.exs`
+`lib/mix/test/mix/tasks/archive_test.exs`
 
-`lib/mix/test/mix/tasks/cmd_test.exs`
-
-- **`test only runs the cmd for specified apps and in specific directory`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test runs the command for each app specified by app flag`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`Mix.Tasks.ArchiveTest: test archive build`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive build with include-dot-files`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive check`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive checksum`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive install`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive install --force`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive install rejects entries outside the archive root`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive install rejects parent directory entries`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive install, update, and uninstall life cycle`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive uninstall without version`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive.install from Git`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
 ### `compile.app_test.exs`
 
 `lib/mix/test/mix/tasks/compile.app_test.exs`
 
-- **`test uses custom application settings`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`Mix.Tasks.Compile.AppTest: test accepts only regexes without a reference`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
 ### `compile.elixir_test.exs`
 
 `lib/mix/test/mix/tasks/compile.elixir_test.exs`
 
-- **`test consolidation protocols purges consolidation path if asked`** - ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it - the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this - four tests around a failing one all run on DREAM - so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-
-### `compile.erlang_test.exs`
-
-`lib/mix/test/mix/tasks/compile.erlang_test.exs`
-
-- **`test prints warnings from stale files with --all-warnings`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`Mix.Tasks.Compile.ElixirTest: test does not recompiles project if cwd changes and --no-check-cwd is given`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
 ### `compile_test.exs`
 
 `lib/mix/test/mix/tasks/compile_test.exs`
 
-- **`test calling raise inside a macro returns a diagnostic with a position`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test returns errors from compilers when --return-errors is set`** - ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`Mix.Tasks.CompileTest: test loads Mix config with --erl-config`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
 ### `escript_test.exs`
 
 `lib/mix/test/mix/tasks/escript_test.exs`
 
-- **`test generate escript`** - ADDRESS. An escript built by `mix escript.build` cannot see its applications' paths or
-`priv` directories. Both cases build an escript and then RUN it, comparing its
-own output:
-
-  --app-paths  {true, true, true} on OTP, {true, false, false} here
-  --list-priv  {:ok, [~c"hello"]} on OTP, :error here
-
-so inside the escript the first application resolves and the others do not,
-and `:code.priv_dir/1` fails for an application whose `priv` was archived.
-
-ADDRESS, and the archive is the thing to check first: an escript embeds its
-applications as a zip archive that the code server reads through
-`erl_prim_loader`, and both symptoms are what a partially-populated or
-differently-laid-out archive produces. The `--app-paths` result is the sharper
-probe of the two because it says one application is found and two are not,
-which is a layout question rather than an all-or-nothing one.
-- **`test generate escript with priv`** - ADDRESS. An escript built by `mix escript.build` cannot see its applications' paths or
+- **`Mix.Tasks.EscriptTest: test generate escript`** - ADDRESS. An escript built by `mix escript.build` cannot see its applications' paths or
 `priv` directories. Both cases build an escript and then RUN it, comparing its
 own output:
 
@@ -842,159 +568,18 @@ differently-laid-out archive produces. The `--app-paths` result is the sharper
 probe of the two because it says one application is found and two are not,
 which is a layout question rather than an all-or-nothing one.
 
-### `profile.fprof_test.exs`
+### `profile.eprof_test.exs`
 
-`lib/mix/test/mix/tasks/profile.fprof_test.exs`
+`lib/mix/test/mix/tasks/profile.eprof_test.exs`
 
-- **`test expands callers`** - ADDRESS. The public `--callers` task passes the original MapSet count and
-nonnegative accounting assertion, including the caller-arrow suffix.
-The same arguments and assertions pass paired pinned OTP controls with
-minimal `Mix.start` and shell setup, without negative-counter diagnostics.
-This does not requalify the complete upstream ExUnit helper or change its
-recorded corpus verdict.
-
-Local BEAM and synchronous native returns identify their original caller.
-The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and custom tracer retry chronology remain unqualified.
-Built-in Port call and terminal clocks preserve the qualified file stream
-order.
-- **`test profiles evaluated expression`** - ADDRESS. The public evaluated-expression task passes the original MapSet count
-and nonnegative accounting assertion.
-The same arguments and assertions pass paired pinned OTP controls with
-minimal `Mix.start` and shell setup, without negative-counter diagnostics.
-This does not requalify the complete upstream ExUnit helper or change its
-recorded corpus verdict.
-
-Local BEAM and synchronous native returns identify their original caller.
-The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and custom tracer retry chronology remain unqualified.
-Built-in Port call and terminal clocks preserve the qualified file stream
-order.
-- **`test profiles the script`** - ADDRESS. The public script task passes the original MapSet count and nonnegative
-accounting assertion.
-The same arguments and assertions pass paired pinned OTP controls with
-minimal `Mix.start` and shell setup, without negative-counter diagnostics.
-This does not requalify the complete upstream ExUnit helper or change its
-recorded corpus verdict.
-
-Local BEAM and synchronous native returns identify their original caller.
-The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and custom tracer retry chronology remain unqualified.
-Built-in Port call and terminal clocks preserve the qualified file stream
-order.
-- **`test sort options`** - ADDRESS. The public sort task passes the original MapSet count and nonnegative
-accounting assertion for both `acc` and `own` in one invocation.
-The same arguments and assertions pass paired pinned OTP controls with
-minimal `Mix.start` and shell setup, without negative-counter diagnostics.
-This does not requalify the complete upstream ExUnit helper or change its
-recorded corpus verdict.
-
-Local BEAM and synchronous native returns identify their original caller.
-The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and custom tracer retry chronology remain unqualified.
-Built-in Port call and terminal clocks preserve the qualified file stream
-order.
-- **`test writes traces to file`** - ADDRESS. The public Mix file task passes its original MapSet count and nonnegative
-accounting assertion without negative-counter diagnostics. The same task
-arguments pass pinned OTP with minimal Mix.start and shell setup. This does
-not requalify the complete upstream ExUnit helper or change its recorded
-corpus verdict.
-
-Regular-file trace ports, plain and wrapping, write OTP framing through the
-driver's buffer, write it out on flush, on a move to the next file and on
-close, and are read back by real dbg. Strict cross-home event ordering covers
-the file path. Flush does not promise filesystem durability, and special files
-are refused. Port trace-delivered cutoffs, custom callback retry chronology and
-complete trace-stream parity remain unqualified.
-
-### `profile.tprof_test.exs`
-
-`lib/mix/test/mix/tasks/profile.tprof_test.exs`
-
-- **`test filters based on memory`** - ADDRESS. ADDRESS: DREAM's per-process allocated-word counter is fed only by the
-interpreter's data-construction opcodes, so `call_memory` reports 0 words for
-any function whose allocation happens inside a native BIF.
-
-`tprof`'s `combine_trace({call_memory, _})` keeps only rows with a non-zero
-measurement, so a 0-word row is not merely wrong, it disappears - which is
-why the run prints "Profile done over 0 matching functions" rather than a
-short table.
-
-Reduced to a probe that runs on both engines, under
-`trace_pattern({T,'_','_'}, true, [call_memory])`:
-
-    T:build/2  - builds a cons + tuple per step in BYTECODE
-      OTP    {call_memory, [{Pid, 6, 25}]}
-      DREAM  {call_memory, [{Pid, 6, 25}]}      <- exact, count and words
-
-    T:viabif/1 - allocation performed entirely inside erlang:integer_to_binary/1
-      OTP    {call_memory, [{Pid, 1, 3}]}
-      DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
-
-The hit COUNT column is exact in both cases; only WORDS is short. The cause
-is structural: allocation words are charged by the interpreter's
-construction opcodes (`put_list`, `put_tuple` and their siblings), which are
-DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
-DREAM has no single BEAM heap pointer to read, so a native BIF that builds
-terms in Rust advances nothing.
-
-The expression these cases profile,
-`Enum.each(1..5, &String.Chars.Integer.to_string/1)`, allocates almost
-entirely inside `erlang:integer_to_binary/1`, so every row it produces is
-0 words and the table comes back empty.
-
-Closing it means charging heap words at DREAM's term-allocation seam rather
-than at the interpreter's construction opcodes, so a Rust-side `Term::cons` /
-tuple / binary build is accounted the same way a bytecode one is. That is a
-runtime-wide change gated on `any_call_memory_active()` (the gate already
-exists and already costs one relaxed load), not a change local to this
-suite - which is why it is recorded here rather than done alongside the
-`call_count` / `call_time` fixes that closed the rest of this suite.
-- **`test sorts based on memory usage`** - ADDRESS. ADDRESS: DREAM's per-process allocated-word counter is fed only by the
-interpreter's data-construction opcodes, so `call_memory` reports 0 words for
-any function whose allocation happens inside a native BIF.
-
-`tprof`'s `combine_trace({call_memory, _})` keeps only rows with a non-zero
-measurement, so a 0-word row is not merely wrong, it disappears - which is
-why the run prints "Profile done over 0 matching functions" rather than a
-short table.
-
-Reduced to a probe that runs on both engines, under
-`trace_pattern({T,'_','_'}, true, [call_memory])`:
-
-    T:build/2  - builds a cons + tuple per step in BYTECODE
-      OTP    {call_memory, [{Pid, 6, 25}]}
-      DREAM  {call_memory, [{Pid, 6, 25}]}      <- exact, count and words
-
-    T:viabif/1 - allocation performed entirely inside erlang:integer_to_binary/1
-      OTP    {call_memory, [{Pid, 1, 3}]}
-      DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
-
-The hit COUNT column is exact in both cases; only WORDS is short. The cause
-is structural: allocation words are charged by the interpreter's
-construction opcodes (`put_list`, `put_tuple` and their siblings), which are
-DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
-DREAM has no single BEAM heap pointer to read, so a native BIF that builds
-terms in Rust advances nothing.
-
-The expression these cases profile,
-`Enum.each(1..5, &String.Chars.Integer.to_string/1)`, allocates almost
-entirely inside `erlang:integer_to_binary/1`, so every row it produces is
-0 words and the table comes back empty.
-
-Closing it means charging heap words at DREAM's term-allocation seam rather
-than at the interpreter's construction opcodes, so a Rust-side `Term::cons` /
-tuple / binary build is accounted the same way a bytecode one is. That is a
-runtime-wide change gated on `any_call_memory_active()` (the gate already
-exists and already costs one relaxed load), not a change local to this
-suite - which is why it is recorded here rather than done alongside the
-`call_count` / `call_time` fixes that closed the rest of this suite.
+- **`Mix.Tasks.Profile.EprofTest: test profiles evaluated expression in multiple processes`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
 ### `release_test.exs`
 
 `lib/mix/test/mix/tasks/release_test.exs`
 
-- **`test assembles a bootable release with ERTS`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test assembles a bootable release with ERTS`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1012,7 +597,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test assembles a bootable release without distribution`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test assembles a bootable release without distribution`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1030,7 +615,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test assembles a rebootable release with runtime configuration`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test assembles a rebootable release with runtime configuration`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1048,7 +633,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test assembles a release without ERTS and with custom options`** - ADDRESS. The assembled release reports `protocols_consolidated?: false` where the case
+- **`Mix.Tasks.ReleaseTest: test assembles a release without ERTS and with custom options`** - ADDRESS. The assembled release reports `protocols_consolidated?: false` where the case
 asserts `true`. The release builds and boots: the case reads a map back out of
 the running release and every other key in it matches.
 
@@ -1061,7 +646,7 @@ entry points, one subject, so they are worth investigating as one.
 Silent, and a performance cliff rather than a wrong answer: unconsolidated
 protocol dispatch still works, it just takes the slow path, so a release ships
 slower than intended with nothing reporting it.
-- **`test customize custom overlays`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test customize custom overlays`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1079,7 +664,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test customize env, vm.args and overlays templates`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test customize env, vm.args and overlays templates`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1097,7 +682,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test customize env, vm.args and overlays templates with custom rel_templates_path`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test customize env, vm.args and overlays templates with custom rel_templates_path`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1115,7 +700,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test customize include_executables_for and strip_beams`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test customize steps`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1133,7 +718,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test customize steps`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test does not validate compile_env if opted out`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1151,7 +736,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test does not validate compile_env if opted out`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test executes rpc instructions`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1169,7 +754,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test executes rpc instructions`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test requires confirmation if release already exists unless overwriting`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1187,7 +772,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test requires confirmation if release already exists unless overwriting`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test runs eval and version commands`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1205,25 +790,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test runs eval and version commands`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
-disk:
-
-    ** (File.CopyError) could not copy recursively from
-    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
-        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
-
-ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
-register already carries: DREAM re-derives the root from the live code path,
-loading one application out of the in-binary OTP archive rewrites it to the
-virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
-all, so `File.cp_r!/3` cannot read from it.
-
-Recorded across every case here that assembles a release with ERTS, because
-they share one cause and one fix. That fix has two parts the register already
-separates: pin the root for the VM's lifetime, and decide what an
-embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
-cannot serve `include_erts`.
-- **`test runs in daemon mode`** - ADDRESS. The assembled release reports `protocols_consolidated?: false` where the case
+- **`Mix.Tasks.ReleaseTest: test runs in daemon mode`** - ADDRESS. The assembled release reports `protocols_consolidated?: false` where the case
 asserts `true`. The release builds and boots: the case reads a map back out of
 the running release and every other key in it matches.
 
@@ -1236,7 +803,7 @@ entry points, one subject, so they are worth investigating as one.
 Silent, and a performance cliff rather than a wrong answer: unconsolidated
 protocol dispatch still works, it just takes the slow path, so a release ships
 slower than intended with nothing reporting it.
-- **`test tar with default options`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test tar with default options`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1254,7 +821,11 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test validates compile_env`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test tar without ERTS and custom path`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ReleaseTest: test tar without ERTS when a previous build included ERTS`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.ReleaseTest: test validates compile_env`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1272,7 +843,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test works properly with a relative symlink to release`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test works properly with a relative symlink to release`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1290,7 +861,7 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`test works properly with an absolute symlink to release`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
+- **`Mix.Tasks.ReleaseTest: test works properly with an absolute symlink to release`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
     ** (File.CopyError) could not copy recursively from
@@ -1308,12 +879,137 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
+
+### `run_test.exs`
+
+`lib/mix/test/mix/tasks/run_test.exs`
+
+- **`Mix.Tasks.RunTest: test run rewrites System.argv`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+
+### `source_test.exs`
+
+`lib/mix/test/mix/tasks/source_test.exs`
+
+- **`Mix.Tasks.SourceTest: test source --open opens __FILE__ and __LINE__`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.SourceTest: test source --open without editor`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+
+### `xref_test.exs`
+
+`lib/mix/test/mix/tasks/xref_test.exs`
+
+- **`Mix.Tasks.XrefTest: test calls/1 returns all function calls`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test calls/1 returns function call inside expanded macro`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref callers MODULE callers: gives nice error for quotable but invalid callers spec`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref callers MODULE filter by compile-connected label with fail-above`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref callers MODULE handles aliases`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref callers MODULE handles imports`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref callers MODULE no argument gives error`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref callers MODULE prints callers of specified Module`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph bad min_cycle_label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph basic usage`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_label greater than actual length`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_size matching actual length`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph dot with cycle`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph exclude one`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph exclude one from linear case`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph exclude one with source from linear case`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph filter by compile direct label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph filter by compile label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label with fail-above`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph filter by runtime label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph generates reports considering siblings inside umbrellas`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph generates reports from the umbrella root`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph group with directly dependent files and cycle`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph group with multiple unconnected files`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph invalid exclude`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph invalid sink`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph json with cycle`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph multiple groups`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph multiple sinks`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph multiple sinks with only nodes`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph only nodes with compile direct label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph sink`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph sink and source`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph sink with compile direct label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph sink with compile-connected label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph source with compile direct label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph source with compile-connected label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph sources`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph stats`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph stats with compile-connected label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph unknown format`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph unknown label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph with dynamic module`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph with export to a custom file`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref graph with export to stdout`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref trace FILE fails if above limit per label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref trace FILE filters per label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref trace FILE ignores dependencies from patterns and guards`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref trace FILE shows labelled traces`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1``** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`Mix.Tasks.XrefTest: test mix xref trace FILE shows traces for module callbacks`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
 ### `umbrella_test.exs`
 
 `lib/mix/test/mix/umbrella_test.exs`
 
-- **`test handles dependencies with cycles and overridden deps`** - ADDRESS. Dependency-converger ORDER differs: the case asserts
+- **`Mix.UmbrellaTest: test handles dependencies with cycles and overridden deps`** - ADDRESS. Dependency-converger ORDER differs: the case asserts
 `Enum.map(Mix.Dep.Converger.converge([]), & &1.app) == [:a, :b, :bar, :foo]`
 and DREAM answers `[:b, :a, :bar, :foo]`, so two siblings that are unordered
 with respect to each other come back the other way round.
@@ -1325,53 +1021,21 @@ records DREAM's small-map iteration order differing from C BEAM's
 that is the cause, this entry and the `ex_unit` formatter entry are the same
 finding seen twice, and this one is the more consequential of the pair because
 build order is not only about how a value prints.
-- **`test reconsolidates after path dependency changes`** - ADDRESS. Protocol consolidation output is not produced for an umbrella path
-dependency: the case asserts
-`File.regular?("_build/dev/lib/bar/consolidated/Elixir.Foo.beam")` after a
-path dependency changes, and no such file exists.
-
-ADDRESS, and the same subject as the two `mix_test` install entries in this
-corpus, where `Protocol.consolidated?/1` answers `false` after `Mix.install/2`.
-Together they say consolidation is not completing rather than not being
-detected: this case looks at the FILE on disk rather than at the loaded
-module, and the file is absent.
+- **`Mix.UmbrellaTest: test recursively compiles umbrella with protocol consolidation`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 
 ### `mix_test.exs`
 
 `lib/mix/test/mix_test.exs`
 
-- **`test install custom compilers`** - ADDRESS. `Protocol.consolidated?/1` answers `false` for a protocol Mix has just
-consolidated. Both cases run `Mix.install/2` and then assert
-`Protocol.consolidated?(InstallTest.Protocol)`; the install itself succeeds
-and every other assertion in the case passes.
-
-ADDRESS. `Protocol.consolidated?/1` calls the protocol module's own
-`__protocol__(:consolidated?)`, so the answer comes from which BEAM is
-actually loaded: either consolidation did not produce a consolidated module,
-or it produced one and the ORIGINAL is still the loaded copy. The two are
-distinguishable by looking at what `code:which/1` reports for the protocol
-after the install, which is worth doing alongside the `multi_load_SUITE` entry
-in this corpus, where `code:which/1` answers `preloaded` after a load from a
-binary.
-
-The consequence is a silent performance cliff rather than a wrong answer:
-unconsolidated protocol dispatch works, it just goes the slow way, so nothing
-fails until someone measures.
-- **`test install default options`** - ADDRESS. `Protocol.consolidated?/1` answers `false` for a protocol Mix has just
-consolidated. Both cases run `Mix.install/2` and then assert
-`Protocol.consolidated?(InstallTest.Protocol)`; the install itself succeeds
-and every other assertion in the case passes.
-
-ADDRESS. `Protocol.consolidated?/1` calls the protocol module's own
-`__protocol__(:consolidated?)`, so the answer comes from which BEAM is
-actually loaded: either consolidation did not produce a consolidated module,
-or it produced one and the ORIGINAL is still the loaded copy. The two are
-distinguishable by looking at what `code:which/1` reports for the protocol
-after the install, which is worth doing alongside the `multi_load_SUITE` entry
-in this corpus, where `code:which/1` answers `preloaded` after a load from a
-binary.
-
-The consequence is a silent performance cliff rather than a wrong answer:
-unconsolidated protocol dispatch works, it just goes the slow way, so nothing
-fails until someone measures.
+- **`MixTest: test install :config and :system_env`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`MixTest: test install :config_path and runtime config`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`MixTest: test install :config_path with application name`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`MixTest: test install installed?`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+- **`MixTest: test install using restore dir removes consolidated files when not needed`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 

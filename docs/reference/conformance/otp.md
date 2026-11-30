@@ -5,9 +5,10 @@ per-case baselines under `crates/dreamvm-cli/tests/oracles/corpus/otp/`, and the
 tier fails when this page drifts from them.
 
 Each suite below is Erlang/OTP's **own** test suite, run unmodified on both C BEAM and
-DREAM. A case only appears as a divergence when the two engines *disagree*: anything
-that fails identically on both (a missing host capability, an absent C artifact) is
-not DREAM's and is not listed.
+DREAM. A case only appears as a divergence when the two engines *disagree*: a case
+that fails on both is not listed when the verdicts match and the engines either gave
+the same failure reason or did not both report one (the ExUnit runners keep
+verdicts only, so for them matching verdicts is the whole comparison).
 
 A case the upstream engine *skipped* is **Unknown**, not agreement. The oracle
 is the reference, so when it skips there is nothing to compare against and
@@ -20,9 +21,9 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6847 cases. **5897 actually compared**, of which 4413 agree with C BEAM. 79 suites are fully compared and fully agreeing.
+268 suites, 7406 cases. **5901 actually compared**, of which 4412 agree with C BEAM. 78 suites are fully compared and fully agreeing.
 
-**950 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**1505 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
 **22 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
@@ -33,22 +34,22 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `alloc_SUITE.erl` | `erts/emulator/test/alloc_SUITE.erl` | 15 | 15 | 4 | 11 | 0 |
 | `async_ports_SUITE.erl` | `erts/emulator/test/async_ports_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `atomics_SUITE.erl` | `erts/emulator/test/atomics_SUITE.erl` | 8 | 8 | 4 | 4 | 0 |
-| `beam_SUITE.erl` (did not finish) | `erts/emulator/test/beam_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `beam_SUITE.erl` (did not finish) | `erts/emulator/test/beam_SUITE.erl` | 14 | 0 | 0 | 0 | 14 |
 | `beam_literals_SUITE.erl` | `erts/emulator/test/beam_literals_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `bif_SUITE.erl` | `erts/emulator/test/bif_SUITE.erl` | 36 | 36 | 17 | 19 | 0 |
 | `big_SUITE.erl` | `erts/emulator/test/big_SUITE.erl` | 25 | 25 | 23 | 2 | 0 |
-| `binary_SUITE.erl` (did not finish) | `erts/emulator/test/binary_SUITE.erl` | 33 | 0 | 0 | 0 | 33 |
+| `binary_SUITE.erl` (did not finish) | `erts/emulator/test/binary_SUITE.erl` | 58 | 0 | 0 | 0 | 58 |
 | `bs_bincomp_SUITE.erl` | `erts/emulator/test/bs_bincomp_SUITE.erl` | 8 | 8 | 8 | 0 | 0 |
 | `bs_bit_binaries_SUITE.erl` | `erts/emulator/test/bs_bit_binaries_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
 | `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 32 | 32 | 0 | 1 |
-| `bs_match_bin_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_bin_SUITE.erl` | 3 | 0 | 0 | 0 | 3 |
-| `bs_match_int_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_int_SUITE.erl` | 7 | 0 | 0 | 0 | 7 |
-| `bs_match_misc_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_misc_SUITE.erl` | 13 | 0 | 0 | 0 | 13 |
+| `bs_match_bin_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_bin_SUITE.erl` | 11 | 0 | 0 | 0 | 11 |
+| `bs_match_int_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_int_SUITE.erl` | 12 | 0 | 0 | 0 | 12 |
+| `bs_match_misc_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_misc_SUITE.erl` | 22 | 0 | 0 | 0 | 22 |
 | `bs_match_tail_SUITE.erl` | `erts/emulator/test/bs_match_tail_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `bs_utf_SUITE.erl` | `erts/emulator/test/bs_utf_SUITE.erl` | 10 | 10 | 9 | 1 | 0 |
 | `busy_port_SUITE.erl` | `erts/emulator/test/busy_port_SUITE.erl` | 16 | 16 | 2 | 14 | 0 |
 | `call_trace_SUITE.erl` | `erts/emulator/test/call_trace_SUITE.erl` | 32 | 32 | 11 | 21 | 0 |
-| `code_SUITE.erl` (did not finish) | `erts/emulator/test/code_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `code_SUITE.erl` (did not finish) | `erts/emulator/test/code_SUITE.erl` | 29 | 0 | 0 | 0 | 29 |
 | `code_parallel_load_SUITE.erl` | `erts/emulator/test/code_parallel_load_SUITE.erl` | 4 | 4 | 2 | 2 | 0 |
 | `counters_SUITE.erl` | `erts/emulator/test/counters_SUITE.erl` | 8 | 8 | 5 | 3 | 0 |
 | `crypto_SUITE.erl` | `erts/emulator/test/crypto_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
@@ -56,7 +57,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `decode_packet_SUITE.erl` | `erts/emulator/test/decode_packet_SUITE.erl` | 12 | 12 | 7 | 5 | 0 |
 | `dirty_bif_SUITE.erl` | `erts/emulator/test/dirty_bif_SUITE.erl` | 15 | 15 | 2 | 13 | 0 |
 | `dirty_nif_SUITE.erl` | `erts/emulator/test/dirty_nif_SUITE.erl` | 37 | 1 | 0 | 1 | 36 |
-| `distribution_SUITE.erl` (did not finish) | `erts/emulator/test/distribution_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `distribution_SUITE.erl` (did not finish) | `erts/emulator/test/distribution_SUITE.erl` | 60 | 0 | 0 | 0 | 60 |
 | `driver_SUITE.erl` | `erts/emulator/test/driver_SUITE.erl` | 74 | 74 | 4 | 70 | 0 |
 | `dump_SUITE.erl` | `erts/emulator/test/dump_SUITE.erl` | 7 | 7 | 3 | 4 | 0 |
 | `efile_SUITE.erl` | `erts/emulator/test/efile_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
@@ -76,7 +77,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `hello_SUITE.erl` | `erts/emulator/test/hello_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `hibernate_SUITE.erl` | `erts/emulator/test/hibernate_SUITE.erl` | 12 | 12 | 6 | 6 | 0 |
 | `iovec_SUITE.erl` | `erts/emulator/test/iovec_SUITE.erl` | 15 | 15 | 15 | 0 | 0 |
-| `jit_SUITE.erl` | `erts/emulator/test/jit_SUITE.erl` | 8 | 8 | 0 | 8 | 0 |
+| `jit_SUITE.erl` | `erts/emulator/test/jit_SUITE.erl` | 10 | 10 | 0 | 10 | 0 |
 | `lcnt_SUITE.erl` | `erts/emulator/test/lcnt_SUITE.erl` | 7 | 0 | 0 | 0 | 7 |
 | `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 11 | 9 | 2 | 0 |
 | `lttng_SUITE.erl` | `erts/emulator/test/lttng_SUITE.erl` | 11 | 0 | 0 | 0 | 11 |
@@ -96,18 +97,18 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
 | `os_signal_SUITE.erl` | `erts/emulator/test/os_signal_SUITE.erl` | 12 | 1 | 0 | 1 | 11 |
 | `persistent_term_SUITE.erl` | `erts/emulator/test/persistent_term_SUITE.erl` | 24 | 24 | 6 | 18 | 0 |
-| `port_SUITE.erl` (did not finish) | `erts/emulator/test/port_SUITE.erl` | 4 | 0 | 0 | 0 | 4 |
+| `port_SUITE.erl` (did not finish) | `erts/emulator/test/port_SUITE.erl` | 33 | 0 | 0 | 0 | 33 |
 | `port_bif_SUITE.erl` | `erts/emulator/test/port_bif_SUITE.erl` | 13 | 13 | 7 | 6 | 0 |
 | `port_trace_SUITE.erl` | `erts/emulator/test/port_trace_SUITE.erl` | 46 | 4 | 4 | 0 | 42 |
 | `prim_eval_SUITE.erl` | `erts/emulator/test/prim_eval_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
-| `process_SUITE.erl` (did not finish) | `erts/emulator/test/process_SUITE.erl` | 28 | 0 | 0 | 0 | 28 |
+| `process_SUITE.erl` (did not finish) | `erts/emulator/test/process_SUITE.erl` | 107 | 0 | 0 | 0 | 107 |
 | `process_max_heap_size_SUITE.erl` | `erts/emulator/test/process_max_heap_size_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `pseudoknot_SUITE.erl` | `erts/emulator/test/pseudoknot_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
-| `receive_SUITE.erl` (did not finish) | `erts/emulator/test/receive_SUITE.erl` | 10 | 0 | 0 | 0 | 10 |
+| `receive_SUITE.erl` (did not finish) | `erts/emulator/test/receive_SUITE.erl` | 29 | 0 | 0 | 0 | 29 |
 | `ref_SUITE.erl` | `erts/emulator/test/ref_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
 | `register_SUITE.erl` | `erts/emulator/test/register_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `save_calls_SUITE.erl` | `erts/emulator/test/save_calls_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
-| `scheduler_SUITE.erl` (did not finish) | `erts/emulator/test/scheduler_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `scheduler_SUITE.erl` (did not finish) | `erts/emulator/test/scheduler_SUITE.erl` | 29 | 0 | 0 | 0 | 29 |
 | `send_term_SUITE.erl` | `erts/emulator/test/send_term_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `sensitive_SUITE.erl` | `erts/emulator/test/sensitive_SUITE.erl` | 14 | 14 | 6 | 8 | 0 |
 | `signal_SUITE.erl` | `erts/emulator/test/signal_SUITE.erl` | 42 | 42 | 11 | 31 | 0 |
@@ -129,7 +130,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `trace_port_SUITE.erl` | `erts/emulator/test/trace_port_SUITE.erl` | 24 | 24 | 4 | 20 | 0 |
 | `trace_session_SUITE.erl` | `erts/emulator/test/trace_session_SUITE.erl` | 22 | 22 | 4 | 18 | 0 |
 | `tracer_SUITE.erl` | `erts/emulator/test/tracer_SUITE.erl` | 46 | 46 | 7 | 39 | 0 |
-| `tuple_SUITE.erl` (did not finish) | `erts/emulator/test/tuple_SUITE.erl` | 19 | 0 | 0 | 0 | 19 |
+| `tuple_SUITE.erl` (did not finish) | `erts/emulator/test/tuple_SUITE.erl` | 22 | 0 | 0 | 0 | 22 |
 | `unique_SUITE.erl` | `erts/emulator/test/unique_SUITE.erl` | 4 | 4 | 2 | 2 | 0 |
 | `z_SUITE.erl` | `erts/emulator/test/z_SUITE.erl` | 11 | 11 | 7 | 4 | 0 |
 | `erl_print_SUITE.erl` | `erts/test/erl_print_SUITE.erl` | 9 | 9 | 8 | 1 | 0 |
@@ -139,7 +140,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `install_SUITE.erl` | `erts/test/install_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `nt_SUITE.erl` | `erts/test/nt_SUITE.erl` | 3 | 2 | 2 | 0 | 1 |
 | `otp_SUITE.erl` | `erts/test/otp_SUITE.erl` | 14 | 14 | 6 | 8 | 0 |
-| `parallel_messages_SUITE.erl` (did not finish) | `erts/test/parallel_messages_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `parallel_messages_SUITE.erl` (did not finish) | `erts/test/parallel_messages_SUITE.erl` | 4 | 0 | 0 | 0 | 4 |
 | `run_erl_SUITE.erl` | `erts/test/run_erl_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
 | `upgrade_SUITE.erl` | `erts/test/upgrade_SUITE.erl` | 5 | 3 | 0 | 3 | 2 |
 | `z_SUITE.erl` | `erts/test/z_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
@@ -149,7 +150,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `code_coverage_SUITE.erl` | `lib/kernel/test/code_coverage_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
 | `disk_log_SUITE.erl` | `lib/kernel/test/disk_log_SUITE.erl` | 70 | 70 | 70 | 0 | 0 |
 | `erl_boot_server_SUITE.erl` | `lib/kernel/test/erl_boot_server_SUITE.erl` | 8 | 4 | 3 | 1 | 4 |
-| `erl_distribution_SUITE.erl` (did not finish) | `lib/kernel/test/erl_distribution_SUITE.erl` | 30 | 0 | 0 | 0 | 30 |
+| `erl_distribution_SUITE.erl` (did not finish) | `lib/kernel/test/erl_distribution_SUITE.erl` | 41 | 0 | 0 | 0 | 41 |
 | `erl_distribution_wb_SUITE.erl` | `lib/kernel/test/erl_distribution_wb_SUITE.erl` | 6 | 6 | 3 | 3 | 0 |
 | `erl_prim_loader_SUITE.erl` | `lib/kernel/test/erl_prim_loader_SUITE.erl` | 16 | 16 | 5 | 11 | 0 |
 | `erpc_SUITE.erl` | `lib/kernel/test/erpc_SUITE.erl` | 26 | 24 | 5 | 19 | 2 |
@@ -157,21 +158,21 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `error_logger_SUITE.erl` | `lib/kernel/test/error_logger_SUITE.erl` | 15 | 15 | 14 | 1 | 0 |
 | `error_logger_warn_SUITE.erl` | `lib/kernel/test/error_logger_warn_SUITE.erl` | 11 | 11 | 2 | 9 | 0 |
 | `file_SUITE.erl` | `lib/kernel/test/file_SUITE.erl` | 95 | 92 | 83 | 9 | 3 |
-| `file_name_SUITE.erl` | `lib/kernel/test/file_name_SUITE.erl` | 7 | 7 | 7 | 0 | 0 |
+| `file_name_SUITE.erl` | `lib/kernel/test/file_name_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
 | `gen_sctp_SUITE.erl` | `lib/kernel/test/gen_sctp_SUITE.erl` | 39 | 2 | 0 | 2 | 37 |
 | `gen_tcp_api_SUITE.erl` | `lib/kernel/test/gen_tcp_api_SUITE.erl` | 34 | 32 | 32 | 0 | 2 |
 | `gen_tcp_echo_SUITE.erl` | `lib/kernel/test/gen_tcp_echo_SUITE.erl` | 40 | 40 | 40 | 0 | 0 |
-| `gen_tcp_misc_SUITE.erl` (did not finish) | `lib/kernel/test/gen_tcp_misc_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
+| `gen_tcp_misc_SUITE.erl` (did not finish) | `lib/kernel/test/gen_tcp_misc_SUITE.erl` | 93 | 0 | 0 | 0 | 93 |
 | `gen_tcp_socket_SUITE.erl` | `lib/kernel/test/gen_tcp_socket_SUITE.erl` | 40 | 40 | 4 | 36 | 0 |
 | `gen_udp_SUITE.erl` | `lib/kernel/test/gen_udp_SUITE.erl` | 51 | 49 | 49 | 0 | 2 |
-| `global_SUITE.erl` (did not finish) | `lib/kernel/test/global_SUITE.erl` | 15 | 0 | 0 | 0 | 15 |
+| `global_SUITE.erl` (did not finish) | `lib/kernel/test/global_SUITE.erl` | 44 | 0 | 0 | 0 | 44 |
 | `global_group_SUITE.erl` | `lib/kernel/test/global_group_SUITE.erl` | 12 | 12 | 6 | 6 | 0 |
 | `group_SUITE.erl` | `lib/kernel/test/group_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `heart_SUITE.erl` | `lib/kernel/test/heart_SUITE.erl` | 14 | 14 | 8 | 6 | 0 |
 | `inet_SUITE.erl` | `lib/kernel/test/inet_SUITE.erl` | 40 | 27 | 26 | 1 | 13 |
 | `inet_res_SUITE.erl` | `lib/kernel/test/inet_res_SUITE.erl` | 28 | 17 | 17 | 0 | 11 |
 | `inet_sockopt_SUITE.erl` | `lib/kernel/test/inet_sockopt_SUITE.erl` | 22 | 20 | 16 | 4 | 2 |
-| `init_SUITE.erl` (did not finish) | `lib/kernel/test/init_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
+| `init_SUITE.erl` (did not finish) | `lib/kernel/test/init_SUITE.erl` | 24 | 0 | 0 | 0 | 24 |
 | `interactive_shell_SUITE.erl` | `lib/kernel/test/interactive_shell_SUITE.erl` | 115 | 71 | 7 | 64 | 44 |
 | `kernel_SUITE.erl` | `lib/kernel/test/kernel_SUITE.erl` | 5 | 4 | 3 | 1 | 1 |
 | `kernel_config_SUITE.erl` | `lib/kernel/test/kernel_config_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
@@ -187,7 +188,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `logger_std_h_SUITE.erl` | `lib/kernel/test/logger_std_h_SUITE.erl` | 48 | 44 | 43 | 1 | 4 |
 | `logger_stress_SUITE.erl` | `lib/kernel/test/logger_stress_SUITE.erl` | 15 | 1 | 1 | 0 | 14 |
 | `multi_load_SUITE.erl` | `lib/kernel/test/multi_load_SUITE.erl` | 7 | 7 | 4 | 3 | 0 |
-| `net_SUITE.erl` | `lib/kernel/test/net_SUITE.erl` | 13 | 9 | 0 | 9 | 4 |
+| `net_SUITE.erl` | `lib/kernel/test/net_SUITE.erl` | 15 | 11 | 0 | 11 | 4 |
 | `os_SUITE.erl` | `lib/kernel/test/os_SUITE.erl` | 23 | 23 | 21 | 2 | 0 |
 | `pdict_SUITE.erl` | `lib/kernel/test/pdict_SUITE.erl` | 10 | 10 | 7 | 3 | 0 |
 | `pg_SUITE.erl` | `lib/kernel/test/pg_SUITE.erl` | 39 | 30 | 25 | 5 | 9 |
@@ -197,7 +198,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `rpc_SUITE.erl` | `lib/kernel/test/rpc_SUITE.erl` | 22 | 18 | 13 | 5 | 4 |
 | `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 16 | 10 | 6 | 0 |
 | `seq_trace_SUITE.erl` | `lib/kernel/test/seq_trace_SUITE.erl` | 22 | 22 | 10 | 12 | 0 |
-| `socket_SUITE.erl` (did not finish) | `lib/kernel/test/socket_SUITE.erl` | 76 | 0 | 0 | 0 | 76 |
+| `socket_SUITE.erl` (did not finish) | `lib/kernel/test/socket_SUITE.erl` | 101 | 0 | 0 | 0 | 101 |
 | `socket_api_SUITE.erl` | `lib/kernel/test/socket_api_SUITE.erl` | 154 | 88 | 52 | 36 | 66 |
 | `socket_sctp_SUITE.erl` | `lib/kernel/test/socket_sctp_SUITE.erl` | 34 | 2 | 0 | 2 | 32 |
 | `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 6 | 2 | 0 | 2 | 4 |
@@ -233,7 +234,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `erl_scan_SUITE.erl` | `lib/stdlib/test/erl_scan_SUITE.erl` | 16 | 16 | 15 | 1 | 0 |
 | `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `escript_SUITE.erl` | `lib/stdlib/test/escript_SUITE.erl` | 19 | 19 | 12 | 7 | 0 |
-| `ets_SUITE.erl` (did not finish) | `lib/stdlib/test/ets_SUITE.erl` | 136 | 0 | 0 | 0 | 136 |
+| `ets_SUITE.erl` (did not finish) | `lib/stdlib/test/ets_SUITE.erl` | 166 | 0 | 0 | 0 | 166 |
 | `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `ets_tough_SUITE.erl` | `lib/stdlib/test/ets_tough_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `file_sorter_SUITE.erl` | `lib/stdlib/test/file_sorter_SUITE.erl` | 22 | 22 | 22 | 0 | 0 |
@@ -250,7 +251,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `id_transform_SUITE.erl` | `lib/stdlib/test/id_transform_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `io_SUITE.erl` | `lib/stdlib/test/io_SUITE.erl` | 59 | 59 | 53 | 6 | 0 |
 | `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 8 | 2 | 6 | 0 |
-| `io_proto_SUITE.erl` (did not finish) | `lib/stdlib/test/io_proto_SUITE.erl` | 6 | 0 | 0 | 0 | 6 |
+| `io_proto_SUITE.erl` (did not finish) | `lib/stdlib/test/io_proto_SUITE.erl` | 30 | 0 | 0 | 0 | 30 |
 | `json_SUITE.erl` | `lib/stdlib/test/json_SUITE.erl` | 32 | 32 | 32 | 0 | 0 |
 | `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 82 | 80 | 2 | 0 |
 | `lists_property_test_SUITE.erl` | `lib/stdlib/test/lists_property_test_SUITE.erl` | 109 | 109 | 109 | 0 | 0 |
@@ -272,7 +273,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `select_SUITE.erl` | `lib/stdlib/test/select_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
 | `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
-| `shell_SUITE.erl` (did not finish) | `lib/stdlib/test/shell_SUITE.erl` | 30 | 0 | 0 | 0 | 30 |
+| `shell_SUITE.erl` (did not finish) | `lib/stdlib/test/shell_SUITE.erl` | 41 | 0 | 0 | 0 | 41 |
 | `shell_docs_SUITE.erl` | `lib/stdlib/test/shell_docs_SUITE.erl` | 16 | 16 | 14 | 2 | 0 |
 | `shell_docs_markdown_SUITE.erl` | `lib/stdlib/test/shell_docs_markdown_SUITE.erl` | 103 | 103 | 103 | 0 | 0 |
 | `sigils_SUITE.erl` | `lib/stdlib/test/sigils_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
@@ -293,7 +294,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `uri_string_property_test_SUITE.erl` | `lib/stdlib/test/uri_string_property_test_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `win32reg_SUITE.erl` | `lib/stdlib/test/win32reg_SUITE.erl` | 8 | 0 | 0 | 0 | 8 |
 | `y2k_SUITE.erl` | `lib/stdlib/test/y2k_SUITE.erl` | 10 | 10 | 10 | 0 | 0 |
-| `zip_SUITE.erl` (did not finish) | `lib/stdlib/test/zip_SUITE.erl` | 89 | 0 | 0 | 0 | 89 |
+| `zip_SUITE.erl` (did not finish) | `lib/stdlib/test/zip_SUITE.erl` | 99 | 0 | 0 | 0 | 99 |
 | `zstd_SUITE.erl` | `lib/stdlib/test/zstd_SUITE.erl` | 14 | 14 | 11 | 3 | 0 |
 | `zzz_SUITE.erl` | `lib/stdlib/test/zzz_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 
@@ -6887,6 +6888,14 @@ ADDRESS. File driver handle queries, term consulting, large-file offsets, and co
 4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
 ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
+
+### `file_name_SUITE.erl`
+
+`lib/kernel/test/file_name_SUITE.erl`
+
+- **`normalize`** - ADDRESS. `file_name_SUITE:normalize` fails because `prim_file:internal_normalize_utf8/1` is missing or raises `nif_error(undefined)` under DREAM.
+
+ADDRESS. Missing UTF-8 pathname normalization primitive `prim_file:internal_normalize_utf8/1`.
 
 ### `gen_sctp_SUITE.erl`
 

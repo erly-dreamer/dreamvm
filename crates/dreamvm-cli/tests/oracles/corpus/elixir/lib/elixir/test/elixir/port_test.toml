@@ -35,21 +35,9 @@ budget_secs = 120
 name = "port_test.exs"
 
 [suite.otp]
-"test info/1,2 with registered name" = "ok"
-"test monitor/1 is inlined" = "ok"
+"PortTest: test info/1,2 with registered name" = "ok"
+"PortTest: test monitor/1 is inlined" = "ok"
 
 [suite.dream]
-"test info/1,2 with registered name" = "failed"
-"test monitor/1 is inlined" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test info/1,2 with registered name"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-"""
+"PortTest: test info/1,2 with registered name" = "ok"
+"PortTest: test monitor/1 is inlined" = "ok"

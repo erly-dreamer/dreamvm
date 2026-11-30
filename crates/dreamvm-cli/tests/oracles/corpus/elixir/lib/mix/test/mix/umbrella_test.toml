@@ -29,74 +29,88 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.5"
 corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
 otp_version = "29.1.2"
-budget_secs = 137
+budget_secs = 120
 
 [[suite]]
 name = "umbrella_test.exs"
 
 [suite.otp]
-"test apps cannot refer to themselves as a dep" = "ok"
-"test apps_paths and parent_umbrella_project_file" = "ok"
-"test apps_paths with selection" = "ok"
-"test compile for umbrella as dependency" = "ok"
-"test compiles umbrella" = "ok"
-"test compiles umbrella with protocol consolidation" = "ok"
-"test conflicts with umbrella sibling dependencies in :in_umbrella" = "ok"
-"test does not recompile after unchanged struct dependency and touched project files" = "ok"
-"test halts when sibling fails to compile" = "ok"
-"test handles dependencies with cycles" = "ok"
-"test handles dependencies with cycles and overridden deps" = "ok"
-"test list deps for umbrella as dependency" = "ok"
-"test loads umbrella child dependencies in all environments" = "ok"
-"test loads umbrella child optional dependencies" = "ok"
-"test loads umbrella dependencies" = "ok"
-"test loads umbrella sibling dependencies with :in_umbrella" = "ok"
-"test recompiles after compile through runtime path dependency changes" = "ok"
-"test recompiles after struct path dependency changes" = "ok"
-"test recompiles when compile-time path dependencies change" = "ok"
-"test reconsolidates after path dependency changes" = "ok"
-"test reconsolidates using umbrella child information on shared _build" = "ok"
-"test reconsolidates using umbrella parent information on shared _build" = "ok"
-"test recursively compiles umbrella with protocol consolidation" = "ok"
-"test reloads app in app cache if .app changes" = "ok"
-"test reverifies when path dependency is added" = "ok"
-"test umbrella app dir and the app name defined in mix.exs should be equal" = "ok"
-"test uses dependency aliases" = "ok"
+"Mix.UmbrellaTest: test apps cannot refer to themselves as a dep" = "ok"
+"Mix.UmbrellaTest: test apps_paths and parent_umbrella_project_file" = "ok"
+"Mix.UmbrellaTest: test apps_paths with selection" = "ok"
+"Mix.UmbrellaTest: test compile for umbrella as dependency" = "ok"
+"Mix.UmbrellaTest: test compiles umbrella" = "ok"
+"Mix.UmbrellaTest: test compiles umbrella with protocol consolidation" = "ok"
+"Mix.UmbrellaTest: test conflicts with umbrella sibling dependencies in :in_umbrella" = "ok"
+"Mix.UmbrellaTest: test does not recompile after unchanged struct dependency and touched project files" = "ok"
+"Mix.UmbrellaTest: test halts when sibling fails to compile" = "ok"
+"Mix.UmbrellaTest: test handles dependencies with cycles" = "ok"
+"Mix.UmbrellaTest: test handles dependencies with cycles and overridden deps" = "ok"
+"Mix.UmbrellaTest: test list deps for umbrella as dependency" = "ok"
+"Mix.UmbrellaTest: test loads umbrella child dependencies in all environments" = "ok"
+"Mix.UmbrellaTest: test loads umbrella child optional dependencies" = "ok"
+"Mix.UmbrellaTest: test loads umbrella dependencies" = "ok"
+"Mix.UmbrellaTest: test loads umbrella sibling dependencies with :in_umbrella" = "ok"
+"Mix.UmbrellaTest: test recompiles after compile through runtime path dependency changes" = "ok"
+"Mix.UmbrellaTest: test recompiles after struct path dependency changes" = "ok"
+"Mix.UmbrellaTest: test recompiles when compile-time path dependencies change" = "ok"
+"Mix.UmbrellaTest: test reconsolidates after path dependency changes" = "ok"
+"Mix.UmbrellaTest: test reconsolidates using umbrella child information on shared _build" = "ok"
+"Mix.UmbrellaTest: test reconsolidates using umbrella parent information on shared _build" = "ok"
+"Mix.UmbrellaTest: test recursively compiles umbrella with protocol consolidation" = "ok"
+"Mix.UmbrellaTest: test reloads app in app cache if .app changes" = "ok"
+"Mix.UmbrellaTest: test reverifies when path dependency is added" = "ok"
+"Mix.UmbrellaTest: test umbrella app dir and the app name defined in mix.exs should be equal" = "ok"
+"Mix.UmbrellaTest: test uses dependency aliases" = "ok"
 
 [suite.dream]
-"test apps cannot refer to themselves as a dep" = "ok"
-"test apps_paths and parent_umbrella_project_file" = "ok"
-"test apps_paths with selection" = "ok"
-"test compile for umbrella as dependency" = "ok"
-"test compiles umbrella" = "ok"
-"test compiles umbrella with protocol consolidation" = "ok"
-"test conflicts with umbrella sibling dependencies in :in_umbrella" = "ok"
-"test does not recompile after unchanged struct dependency and touched project files" = "ok"
-"test halts when sibling fails to compile" = "ok"
-"test handles dependencies with cycles" = "ok"
-"test handles dependencies with cycles and overridden deps" = "failed"
-"test list deps for umbrella as dependency" = "ok"
-"test loads umbrella child dependencies in all environments" = "ok"
-"test loads umbrella child optional dependencies" = "ok"
-"test loads umbrella dependencies" = "ok"
-"test loads umbrella sibling dependencies with :in_umbrella" = "ok"
-"test recompiles after compile through runtime path dependency changes" = "ok"
-"test recompiles after struct path dependency changes" = "ok"
-"test recompiles when compile-time path dependencies change" = "ok"
-"test reconsolidates after path dependency changes" = "failed"
-"test reconsolidates using umbrella child information on shared _build" = "ok"
-"test reconsolidates using umbrella parent information on shared _build" = "ok"
-"test recursively compiles umbrella with protocol consolidation" = "ok"
-"test reloads app in app cache if .app changes" = "ok"
-"test reverifies when path dependency is added" = "ok"
-"test umbrella app dir and the app name defined in mix.exs should be equal" = "ok"
-"test uses dependency aliases" = "ok"
+"Mix.UmbrellaTest: test apps cannot refer to themselves as a dep" = "ok"
+"Mix.UmbrellaTest: test apps_paths and parent_umbrella_project_file" = "ok"
+"Mix.UmbrellaTest: test apps_paths with selection" = "ok"
+"Mix.UmbrellaTest: test compile for umbrella as dependency" = "ok"
+"Mix.UmbrellaTest: test compiles umbrella" = "ok"
+"Mix.UmbrellaTest: test compiles umbrella with protocol consolidation" = "ok"
+"Mix.UmbrellaTest: test conflicts with umbrella sibling dependencies in :in_umbrella" = "ok"
+"Mix.UmbrellaTest: test does not recompile after unchanged struct dependency and touched project files" = "ok"
+"Mix.UmbrellaTest: test halts when sibling fails to compile" = "ok"
+"Mix.UmbrellaTest: test handles dependencies with cycles" = "ok"
+"Mix.UmbrellaTest: test handles dependencies with cycles and overridden deps" = "failed"
+"Mix.UmbrellaTest: test list deps for umbrella as dependency" = "ok"
+"Mix.UmbrellaTest: test loads umbrella child dependencies in all environments" = "ok"
+"Mix.UmbrellaTest: test loads umbrella child optional dependencies" = "ok"
+"Mix.UmbrellaTest: test loads umbrella dependencies" = "ok"
+"Mix.UmbrellaTest: test loads umbrella sibling dependencies with :in_umbrella" = "ok"
+"Mix.UmbrellaTest: test recompiles after compile through runtime path dependency changes" = "ok"
+"Mix.UmbrellaTest: test recompiles after struct path dependency changes" = "ok"
+"Mix.UmbrellaTest: test recompiles when compile-time path dependencies change" = "ok"
+"Mix.UmbrellaTest: test reconsolidates after path dependency changes" = "ok"
+"Mix.UmbrellaTest: test reconsolidates using umbrella child information on shared _build" = "ok"
+"Mix.UmbrellaTest: test reconsolidates using umbrella parent information on shared _build" = "ok"
+"Mix.UmbrellaTest: test recursively compiles umbrella with protocol consolidation" = "failed"
+"Mix.UmbrellaTest: test reloads app in app cache if .app changes" = "ok"
+"Mix.UmbrellaTest: test reverifies when path dependency is added" = "ok"
+"Mix.UmbrellaTest: test umbrella app dir and the app name defined in mix.exs should be equal" = "ok"
+"Mix.UmbrellaTest: test uses dependency aliases" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
-case = "test handles dependencies with cycles and overridden deps"
+case = "Mix.UmbrellaTest: test handles dependencies with cycles and overridden deps"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -116,19 +130,11 @@ build order is not only about how a value prints.
 """
 
 [[suite.divergence]]
-case = "test reconsolidates after path dependency changes"
+case = "Mix.UmbrellaTest: test recursively compiles umbrella with protocol consolidation"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Protocol consolidation output is not produced for an umbrella path
-dependency: the case asserts
-`File.regular?("_build/dev/lib/bar/consolidated/Elixir.Foo.beam")` after a
-path dependency changes, and no such file exists.
-
-ADDRESS, and the same subject as the two `mix_test` install entries in this
-corpus, where `Protocol.consolidated?/1` answers `false` after `Mix.install/2`.
-Together they say consolidation is not completing rather than not being
-detected: this case looks at the FILE on disk rather than at the loaded
-module, and the file is absent.
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 """

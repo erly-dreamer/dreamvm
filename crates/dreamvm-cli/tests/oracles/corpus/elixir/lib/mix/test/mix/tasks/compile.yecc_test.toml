@@ -35,13 +35,13 @@ budget_secs = 120
 name = "compile.yecc_test.exs"
 
 [suite.otp]
-"test compilation continues if one file fails to compile" = "ok"
-"test compiles src/test_ok.yrl" = "ok"
-"test removes old artifact files" = "ok"
-"test returns warning diagnostics on conflicts" = "ok"
+"Mix.Tasks.Compile.YeccTest: test compilation continues if one file fails to compile" = "ok"
+"Mix.Tasks.Compile.YeccTest: test compiles src/test_ok.yrl" = "ok"
+"Mix.Tasks.Compile.YeccTest: test removes old artifact files" = "ok"
+"Mix.Tasks.Compile.YeccTest: test returns warning diagnostics on conflicts" = "ok"
 
 [suite.dream]
-"test compilation continues if one file fails to compile" = "ok"
-"test compiles src/test_ok.yrl" = "ok"
-"test removes old artifact files" = "ok"
-"test returns warning diagnostics on conflicts" = "ok"
+"Mix.Tasks.Compile.YeccTest: test compilation continues if one file fails to compile" = "ok"
+"Mix.Tasks.Compile.YeccTest: test compiles src/test_ok.yrl" = "ok"
+"Mix.Tasks.Compile.YeccTest: test removes old artifact files" = "ok"
+"Mix.Tasks.Compile.YeccTest: test returns warning diagnostics on conflicts" = "ok"

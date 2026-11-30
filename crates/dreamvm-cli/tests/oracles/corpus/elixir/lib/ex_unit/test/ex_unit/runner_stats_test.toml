@@ -35,15 +35,15 @@ budget_secs = 120
 name = "runner_stats_test.exs"
 
 [suite.otp]
-"test stats tracking counts total, failures, skipped, and excluded tests" = "ok"
-"test stats tracking invalidates successful tests when a module fails" = "ok"
-"test when a failures manifest path option is provided merges the results with the results from the prior run" = "ok"
-"test when a failures manifest path option is provided records the test failures in the failures manifest file" = "ok"
-"test when no failures manifest path option is provided does not write a failures manifest" = "ok"
+"ExUnit.RunnerStatsTest: test stats tracking counts total, failures, skipped, and excluded tests" = "ok"
+"ExUnit.RunnerStatsTest: test stats tracking invalidates successful tests when a module fails" = "ok"
+"ExUnit.RunnerStatsTest: test when a failures manifest path option is provided merges the results with the results from the prior run" = "ok"
+"ExUnit.RunnerStatsTest: test when a failures manifest path option is provided records the test failures in the failures manifest file" = "ok"
+"ExUnit.RunnerStatsTest: test when no failures manifest path option is provided does not write a failures manifest" = "ok"
 
 [suite.dream]
-"test stats tracking counts total, failures, skipped, and excluded tests" = "ok"
-"test stats tracking invalidates successful tests when a module fails" = "ok"
-"test when a failures manifest path option is provided merges the results with the results from the prior run" = "ok"
-"test when a failures manifest path option is provided records the test failures in the failures manifest file" = "ok"
-"test when no failures manifest path option is provided does not write a failures manifest" = "ok"
+"ExUnit.RunnerStatsTest: test stats tracking counts total, failures, skipped, and excluded tests" = "ok"
+"ExUnit.RunnerStatsTest: test stats tracking invalidates successful tests when a module fails" = "ok"
+"ExUnit.RunnerStatsTest: test when a failures manifest path option is provided merges the results with the results from the prior run" = "ok"
+"ExUnit.RunnerStatsTest: test when a failures manifest path option is provided records the test failures in the failures manifest file" = "ok"
+"ExUnit.RunnerStatsTest: test when no failures manifest path option is provided does not write a failures manifest" = "ok"

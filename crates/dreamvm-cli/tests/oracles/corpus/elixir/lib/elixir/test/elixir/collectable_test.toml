@@ -35,11 +35,11 @@ budget_secs = 120
 name = "collectable_test.exs"
 
 [suite.otp]
-"doctest module Collectable (1)" = "ok"
-"doctest module Collectable (2)" = "ok"
-"doctest module Collectable (3)" = "ok"
+"CollectableTest: doctest module Collectable (1)" = "ok"
+"CollectableTest: doctest module Collectable (2)" = "ok"
+"CollectableTest: doctest module Collectable (3)" = "ok"
 
 [suite.dream]
-"doctest module Collectable (1)" = "ok"
-"doctest module Collectable (2)" = "ok"
-"doctest module Collectable (3)" = "ok"
+"CollectableTest: doctest module Collectable (1)" = "ok"
+"CollectableTest: doctest module Collectable (2)" = "ok"
+"CollectableTest: doctest module Collectable (3)" = "ok"

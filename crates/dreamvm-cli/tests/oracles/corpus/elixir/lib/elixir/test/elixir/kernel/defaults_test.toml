@@ -35,15 +35,15 @@ budget_secs = 120
 name = "defaults_test.exs"
 
 [suite.otp]
-"test errors on accessing variable from default block" = "ok"
-"test errors on conflicting defaults" = "ok"
-"test errors on multiple defaults" = "ok"
-"test with anonymous function defaults" = "ok"
-"test with block defaults" = "ok"
+"Kernel.DefaultsTest: test errors on accessing variable from default block" = "ok"
+"Kernel.DefaultsTest: test errors on conflicting defaults" = "ok"
+"Kernel.DefaultsTest: test errors on multiple defaults" = "ok"
+"Kernel.DefaultsTest: test with anonymous function defaults" = "ok"
+"Kernel.DefaultsTest: test with block defaults" = "ok"
 
 [suite.dream]
-"test errors on accessing variable from default block" = "ok"
-"test errors on conflicting defaults" = "ok"
-"test errors on multiple defaults" = "ok"
-"test with anonymous function defaults" = "ok"
-"test with block defaults" = "ok"
+"Kernel.DefaultsTest: test errors on accessing variable from default block" = "ok"
+"Kernel.DefaultsTest: test errors on conflicting defaults" = "ok"
+"Kernel.DefaultsTest: test errors on multiple defaults" = "ok"
+"Kernel.DefaultsTest: test with anonymous function defaults" = "ok"
+"Kernel.DefaultsTest: test with block defaults" = "ok"

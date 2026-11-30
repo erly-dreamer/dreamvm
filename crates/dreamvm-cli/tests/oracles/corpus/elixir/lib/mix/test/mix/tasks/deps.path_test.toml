@@ -35,9 +35,9 @@ budget_secs = 120
 name = "deps.path_test.exs"
 
 [suite.otp]
-"test compiles and runs even if lock does not match" = "ok"
-"test uses the name of the app, not the path basename" = "ok"
+"Mix.Tasks.DepsPathTest: test compiles and runs even if lock does not match" = "ok"
+"Mix.Tasks.DepsPathTest: test uses the name of the app, not the path basename" = "ok"
 
 [suite.dream]
-"test compiles and runs even if lock does not match" = "ok"
-"test uses the name of the app, not the path basename" = "ok"
+"Mix.Tasks.DepsPathTest: test compiles and runs even if lock does not match" = "ok"
+"Mix.Tasks.DepsPathTest: test uses the name of the app, not the path basename" = "ok"

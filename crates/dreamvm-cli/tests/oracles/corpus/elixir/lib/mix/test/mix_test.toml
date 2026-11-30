@@ -29,118 +29,132 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.5"
 corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
 otp_version = "29.1.2"
-budget_secs = 351
+budget_secs = 120
 
 [[suite]]
 name = "mix_test.exs"
 
 [suite.otp]
-"test debug" = "ok"
-"test env" = "ok"
-"test install :config and :system_env" = "ok"
-"test install :config_path" = "ok"
-"test install :config_path and runtime config" = "ok"
-"test install :config_path that does not exist" = "ok"
-"test install :config_path with application name" = "ok"
-"test install :lockfile merging" = "ok"
-"test install :lockfile that does not exist" = "ok"
-"test install :lockfile with application name" = "ok"
-"test install :lockfile with first build" = "ok"
-"test install consolidate_protocols: false" = "ok"
-"test install custom compilers" = "ok"
-"test install default options" = "ok"
-"test install errors on Elixir version mismatch" = "ok"
-"test install errors with different deps in the same VM" = "ok"
-"test install errors with same deps and force" = "ok"
-"test install in_install_project" = "ok"
-"test install in_install_project recompile" = "ok"
-"test install install after errors" = "ok"
-"test install installed?" = "ok"
-"test install using restore dir" = "ok"
-"test install using restore dir removes consolidated files when not needed" = "ok"
-"test install with runtime: false" = "ok"
-"test install with start_applications: false" = "ok"
-"test install works with same deps twice" = "ok"
-"test shell" = "ok"
+"MixTest: test debug" = "ok"
+"MixTest: test env" = "ok"
+"MixTest: test install :config and :system_env" = "ok"
+"MixTest: test install :config_path" = "ok"
+"MixTest: test install :config_path and runtime config" = "ok"
+"MixTest: test install :config_path that does not exist" = "ok"
+"MixTest: test install :config_path with application name" = "ok"
+"MixTest: test install :lockfile merging" = "ok"
+"MixTest: test install :lockfile that does not exist" = "ok"
+"MixTest: test install :lockfile with application name" = "ok"
+"MixTest: test install :lockfile with first build" = "ok"
+"MixTest: test install consolidate_protocols: false" = "ok"
+"MixTest: test install custom compilers" = "ok"
+"MixTest: test install default options" = "ok"
+"MixTest: test install errors on Elixir version mismatch" = "ok"
+"MixTest: test install errors with different deps in the same VM" = "ok"
+"MixTest: test install errors with same deps and force" = "ok"
+"MixTest: test install in_install_project" = "ok"
+"MixTest: test install in_install_project recompile" = "ok"
+"MixTest: test install install after errors" = "ok"
+"MixTest: test install installed?" = "ok"
+"MixTest: test install using restore dir" = "ok"
+"MixTest: test install using restore dir removes consolidated files when not needed" = "ok"
+"MixTest: test install with runtime: false" = "ok"
+"MixTest: test install with start_applications: false" = "ok"
+"MixTest: test install works with same deps twice" = "ok"
+"MixTest: test shell" = "ok"
 
 [suite.dream]
-"test debug" = "ok"
-"test env" = "ok"
-"test install :config and :system_env" = "ok"
-"test install :config_path" = "ok"
-"test install :config_path and runtime config" = "ok"
-"test install :config_path that does not exist" = "ok"
-"test install :config_path with application name" = "ok"
-"test install :lockfile merging" = "ok"
-"test install :lockfile that does not exist" = "ok"
-"test install :lockfile with application name" = "ok"
-"test install :lockfile with first build" = "ok"
-"test install consolidate_protocols: false" = "ok"
-"test install custom compilers" = "failed"
-"test install default options" = "failed"
-"test install errors on Elixir version mismatch" = "ok"
-"test install errors with different deps in the same VM" = "ok"
-"test install errors with same deps and force" = "ok"
-"test install in_install_project" = "ok"
-"test install in_install_project recompile" = "ok"
-"test install install after errors" = "ok"
-"test install installed?" = "ok"
-"test install using restore dir" = "ok"
-"test install using restore dir removes consolidated files when not needed" = "ok"
-"test install with runtime: false" = "ok"
-"test install with start_applications: false" = "ok"
-"test install works with same deps twice" = "ok"
-"test shell" = "ok"
+"MixTest: test debug" = "ok"
+"MixTest: test env" = "ok"
+"MixTest: test install :config and :system_env" = "failed"
+"MixTest: test install :config_path" = "ok"
+"MixTest: test install :config_path and runtime config" = "failed"
+"MixTest: test install :config_path that does not exist" = "ok"
+"MixTest: test install :config_path with application name" = "failed"
+"MixTest: test install :lockfile merging" = "ok"
+"MixTest: test install :lockfile that does not exist" = "ok"
+"MixTest: test install :lockfile with application name" = "ok"
+"MixTest: test install :lockfile with first build" = "ok"
+"MixTest: test install consolidate_protocols: false" = "ok"
+"MixTest: test install custom compilers" = "ok"
+"MixTest: test install default options" = "ok"
+"MixTest: test install errors on Elixir version mismatch" = "ok"
+"MixTest: test install errors with different deps in the same VM" = "ok"
+"MixTest: test install errors with same deps and force" = "ok"
+"MixTest: test install in_install_project" = "ok"
+"MixTest: test install in_install_project recompile" = "ok"
+"MixTest: test install install after errors" = "ok"
+"MixTest: test install installed?" = "failed"
+"MixTest: test install using restore dir" = "ok"
+"MixTest: test install using restore dir removes consolidated files when not needed" = "failed"
+"MixTest: test install with runtime: false" = "ok"
+"MixTest: test install with start_applications: false" = "ok"
+"MixTest: test install works with same deps twice" = "ok"
+"MixTest: test shell" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
-case = "test install custom compilers"
+case = "MixTest: test install :config and :system_env"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-`Protocol.consolidated?/1` answers `false` for a protocol Mix has just
-consolidated. Both cases run `Mix.install/2` and then assert
-`Protocol.consolidated?(InstallTest.Protocol)`; the install itself succeeds
-and every other assertion in the case passes.
-
-ADDRESS. `Protocol.consolidated?/1` calls the protocol module's own
-`__protocol__(:consolidated?)`, so the answer comes from which BEAM is
-actually loaded: either consolidation did not produce a consolidated module,
-or it produced one and the ORIGINAL is still the loaded copy. The two are
-distinguishable by looking at what `code:which/1` reports for the protocol
-after the install, which is worth doing alongside the `multi_load_SUITE` entry
-in this corpus, where `code:which/1` answers `preloaded` after a load from a
-binary.
-
-The consequence is a silent performance cliff rather than a wrong answer:
-unconsolidated protocol dispatch works, it just goes the slow way, so nothing
-fails until someone measures.
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 """
 
 [[suite.divergence]]
-case = "test install default options"
+case = "MixTest: test install :config_path and runtime config"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-`Protocol.consolidated?/1` answers `false` for a protocol Mix has just
-consolidated. Both cases run `Mix.install/2` and then assert
-`Protocol.consolidated?(InstallTest.Protocol)`; the install itself succeeds
-and every other assertion in the case passes.
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
 
-ADDRESS. `Protocol.consolidated?/1` calls the protocol module's own
-`__protocol__(:consolidated?)`, so the answer comes from which BEAM is
-actually loaded: either consolidation did not produce a consolidated module,
-or it produced one and the ORIGINAL is still the loaded copy. The two are
-distinguishable by looking at what `code:which/1` reports for the protocol
-after the install, which is worth doing alongside the `multi_load_SUITE` entry
-in this corpus, where `code:which/1` answers `preloaded` after a load from a
-binary.
+[[suite.divergence]]
+case = "MixTest: test install :config_path with application name"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
 
-The consequence is a silent performance cliff rather than a wrong answer:
-unconsolidated protocol dispatch works, it just goes the slow way, so nothing
-fails until someone measures.
+[[suite.divergence]]
+case = "MixTest: test install installed?"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "MixTest: test install using restore dir removes consolidated files when not needed"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 """

@@ -35,9 +35,9 @@ budget_secs = 120
 name = "register_test.exs"
 
 [suite.otp]
-"test plural test types" = "ok"
-"test singular test types" = "ok"
+"ExUnit.RegisterTest: test plural test types" = "ok"
+"ExUnit.RegisterTest: test singular test types" = "ok"
 
 [suite.dream]
-"test plural test types" = "ok"
-"test singular test types" = "ok"
+"ExUnit.RegisterTest: test plural test types" = "ok"
+"ExUnit.RegisterTest: test singular test types" = "ok"

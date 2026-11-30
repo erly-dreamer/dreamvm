@@ -5,9 +5,10 @@ per-case baselines under `crates/dreamvm-cli/tests/oracles/corpus/phoenix/`, and
 tier fails when this page drifts from them.
 
 Each suite below is phoenix's **own** test suite, run unmodified on both C BEAM and
-DREAM. A case only appears as a divergence when the two engines *disagree*: anything
-that fails identically on both (a missing host capability, an absent C artifact) is
-not DREAM's and is not listed.
+DREAM. A case only appears as a divergence when the two engines *disagree*: a case
+that fails on both is not listed when the verdicts match and the engines either gave
+the same failure reason or did not both report one (the ExUnit runners keep
+verdicts only, so for them matching verdicts is the whole comparison).
 
 A case the upstream engine *skipped* is **Unknown**, not agreement. The oracle
 is the reference, so when it skips there is nothing to compare against and

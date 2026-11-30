@@ -35,11 +35,11 @@ budget_secs = 120
 name = "clean_test.exs"
 
 [suite.otp]
-"test cleans dependencies build" = "ok"
-"test cleans the application build" = "ok"
-"test invokes compiler hook defined in project" = "ok"
+"Mix.Tasks.CleanTest: test cleans dependencies build" = "ok"
+"Mix.Tasks.CleanTest: test cleans the application build" = "ok"
+"Mix.Tasks.CleanTest: test invokes compiler hook defined in project" = "ok"
 
 [suite.dream]
-"test cleans dependencies build" = "ok"
-"test cleans the application build" = "ok"
-"test invokes compiler hook defined in project" = "ok"
+"Mix.Tasks.CleanTest: test cleans dependencies build" = "ok"
+"Mix.Tasks.CleanTest: test cleans the application build" = "ok"
+"Mix.Tasks.CleanTest: test invokes compiler hook defined in project" = "ok"

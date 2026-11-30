@@ -29,72 +29,78 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.5"
 corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
 otp_version = "29.1.2"
-budget_secs = 282
+budget_secs = 120
 
 [[suite]]
 name = "compile_test.exs"
 
 [suite.otp]
-"test adds Logger application metadata" = "ok"
-"test calling raise inside a macro returns a diagnostic with a position" = "ok"
-"test code path pruning" = "ok"
-"test code path pruning disabled" = "ok"
-"test compiles --list with custom mixfile" = "ok"
-"test compiles --list with mixfile" = "ok"
-"test compiles a project with cached deps information" = "ok"
-"test compiles a project with custom in-project compiler" = "ok"
-"test compiles a project with mixfile" = "ok"
-"test compiles does not require all compilers available on manifest" = "ok"
-"test does not crash on a project with bad path" = "ok"
-"test listening to concurrent compilations" = "failed"
-"test loads Mix config with --erl-config" = "ok"
-"test loads consolidated protocols even on --no-compile" = "ok"
-"test recompiles app cache if manifest changes" = "ok"
-"test reenables compilers" = "ok"
-"test returns errors from compilers when --return-errors is set" = "ok"
-"test runs after_compiler callback once" = "ok"
-"test skip protocol consolidation when --no-protocol-consolidation" = "ok"
-"test validates compile_env" = "ok"
+"Mix.Tasks.CompileTest: test adds Logger application metadata" = "ok"
+"Mix.Tasks.CompileTest: test calling raise inside a macro returns a diagnostic with a position" = "ok"
+"Mix.Tasks.CompileTest: test code path pruning" = "ok"
+"Mix.Tasks.CompileTest: test code path pruning disabled" = "ok"
+"Mix.Tasks.CompileTest: test compiles --list with custom mixfile" = "ok"
+"Mix.Tasks.CompileTest: test compiles --list with mixfile" = "ok"
+"Mix.Tasks.CompileTest: test compiles a project with cached deps information" = "ok"
+"Mix.Tasks.CompileTest: test compiles a project with custom in-project compiler" = "ok"
+"Mix.Tasks.CompileTest: test compiles a project with mixfile" = "ok"
+"Mix.Tasks.CompileTest: test compiles does not require all compilers available on manifest" = "ok"
+"Mix.Tasks.CompileTest: test does not crash on a project with bad path" = "ok"
+"Mix.Tasks.CompileTest: test listening to concurrent compilations" = "failed"
+"Mix.Tasks.CompileTest: test loads Mix config with --erl-config" = "ok"
+"Mix.Tasks.CompileTest: test loads consolidated protocols even on --no-compile" = "ok"
+"Mix.Tasks.CompileTest: test recompiles app cache if manifest changes" = "ok"
+"Mix.Tasks.CompileTest: test reenables compilers" = "ok"
+"Mix.Tasks.CompileTest: test returns errors from compilers when --return-errors is set" = "ok"
+"Mix.Tasks.CompileTest: test runs after_compiler callback once" = "ok"
+"Mix.Tasks.CompileTest: test skip protocol consolidation when --no-protocol-consolidation" = "ok"
+"Mix.Tasks.CompileTest: test validates compile_env" = "ok"
 
 [suite.dream]
-"test adds Logger application metadata" = "ok"
-"test calling raise inside a macro returns a diagnostic with a position" = "failed"
-"test code path pruning" = "ok"
-"test code path pruning disabled" = "ok"
-"test compiles --list with custom mixfile" = "ok"
-"test compiles --list with mixfile" = "ok"
-"test compiles a project with cached deps information" = "ok"
-"test compiles a project with custom in-project compiler" = "ok"
-"test compiles a project with mixfile" = "ok"
-"test compiles does not require all compilers available on manifest" = "ok"
-"test does not crash on a project with bad path" = "ok"
-"test listening to concurrent compilations" = "failed"
-"test loads Mix config with --erl-config" = "ok"
-"test loads consolidated protocols even on --no-compile" = "ok"
-"test recompiles app cache if manifest changes" = "ok"
-"test reenables compilers" = "ok"
-"test returns errors from compilers when --return-errors is set" = "failed"
-"test runs after_compiler callback once" = "ok"
-"test skip protocol consolidation when --no-protocol-consolidation" = "ok"
-"test validates compile_env" = "ok"
+"Mix.Tasks.CompileTest: test adds Logger application metadata" = "ok"
+"Mix.Tasks.CompileTest: test calling raise inside a macro returns a diagnostic with a position" = "ok"
+"Mix.Tasks.CompileTest: test code path pruning" = "ok"
+"Mix.Tasks.CompileTest: test code path pruning disabled" = "ok"
+"Mix.Tasks.CompileTest: test compiles --list with custom mixfile" = "ok"
+"Mix.Tasks.CompileTest: test compiles --list with mixfile" = "ok"
+"Mix.Tasks.CompileTest: test compiles a project with cached deps information" = "ok"
+"Mix.Tasks.CompileTest: test compiles a project with custom in-project compiler" = "ok"
+"Mix.Tasks.CompileTest: test compiles a project with mixfile" = "ok"
+"Mix.Tasks.CompileTest: test compiles does not require all compilers available on manifest" = "ok"
+"Mix.Tasks.CompileTest: test does not crash on a project with bad path" = "ok"
+"Mix.Tasks.CompileTest: test listening to concurrent compilations" = "failed"
+"Mix.Tasks.CompileTest: test loads Mix config with --erl-config" = "failed"
+"Mix.Tasks.CompileTest: test loads consolidated protocols even on --no-compile" = "ok"
+"Mix.Tasks.CompileTest: test recompiles app cache if manifest changes" = "ok"
+"Mix.Tasks.CompileTest: test reenables compilers" = "ok"
+"Mix.Tasks.CompileTest: test returns errors from compilers when --return-errors is set" = "ok"
+"Mix.Tasks.CompileTest: test runs after_compiler callback once" = "ok"
+"Mix.Tasks.CompileTest: test skip protocol consolidation when --no-protocol-consolidation" = "ok"
+"Mix.Tasks.CompileTest: test validates compile_env" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
-case = "test calling raise inside a macro returns a diagnostic with a position"
+case = "Mix.Tasks.CompileTest: test loads Mix config with --erl-config"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-"""
-
-[[suite.divergence]]
-case = "test returns errors from compilers when --return-errors is set"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
 """

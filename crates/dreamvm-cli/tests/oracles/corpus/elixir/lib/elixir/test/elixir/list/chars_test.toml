@@ -35,13 +35,17 @@ budget_secs = 120
 name = "chars_test.exs"
 
 [suite.otp]
-"test basic" = "ok"
-"test float" = "ok"
-"test integer" = "ok"
-"test true false nil" = "ok"
+"List.Chars.AtomTest: test basic" = "ok"
+"List.Chars.AtomTest: test true false nil" = "ok"
+"List.Chars.BitStringTest: test basic" = "ok"
+"List.Chars.ListTest: test basic" = "ok"
+"List.Chars.NumberTest: test float" = "ok"
+"List.Chars.NumberTest: test integer" = "ok"
 
 [suite.dream]
-"test basic" = "ok"
-"test float" = "ok"
-"test integer" = "ok"
-"test true false nil" = "ok"
+"List.Chars.AtomTest: test basic" = "ok"
+"List.Chars.AtomTest: test true false nil" = "ok"
+"List.Chars.BitStringTest: test basic" = "ok"
+"List.Chars.ListTest: test basic" = "ok"
+"List.Chars.NumberTest: test float" = "ok"
+"List.Chars.NumberTest: test integer" = "ok"

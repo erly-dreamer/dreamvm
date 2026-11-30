@@ -35,9 +35,9 @@ budget_secs = 120
 name = "scm_test.exs"
 
 [suite.otp]
-"test appends an SCM" = "ok"
-"test prepends an SCM" = "ok"
+"Mix.SCMTest: test appends an SCM" = "ok"
+"Mix.SCMTest: test prepends an SCM" = "ok"
 
 [suite.dream]
-"test appends an SCM" = "ok"
-"test prepends an SCM" = "ok"
+"Mix.SCMTest: test appends an SCM" = "ok"
+"Mix.SCMTest: test prepends an SCM" = "ok"

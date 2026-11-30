@@ -35,9 +35,9 @@ budget_secs = 120
 name = "local_test.exs"
 
 [suite.otp]
-"test select correct versions from csv" = "ok"
-"test select specific version from csv" = "ok"
+"Mix.LocalTest: test select correct versions from csv" = "ok"
+"Mix.LocalTest: test select specific version from csv" = "ok"
 
 [suite.dream]
-"test select correct versions from csv" = "ok"
-"test select specific version from csv" = "ok"
+"Mix.LocalTest: test select correct versions from csv" = "ok"
+"Mix.LocalTest: test select specific version from csv" = "ok"

@@ -29,153 +29,690 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.5"
 corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
 otp_version = "29.1.2"
-budget_secs = 298
+budget_secs = 120
 
 [[suite]]
 name = "xref_test.exs"
 
 [suite.otp]
-"test calls/1 returns all function calls" = "ok"
-"test calls/1 returns function call inside expanded macro" = "ok"
-"test mix xref callers MODULE callers: gives nice error for quotable but invalid callers spec" = "ok"
-"test mix xref callers MODULE filter by compile-connected label with fail-above" = "ok"
-"test mix xref callers MODULE gives nice error for unquotable callers spec" = "ok"
-"test mix xref callers MODULE handles aliases" = "ok"
-"test mix xref callers MODULE handles imports" = "ok"
-"test mix xref callers MODULE no argument gives error" = "ok"
-"test mix xref callers MODULE prints callers of specified Module" = "ok"
-"test mix xref graph bad min_cycle_label" = "ok"
-"test mix xref graph basic usage" = "ok"
-"test mix xref graph cycles" = "ok"
-"test mix xref graph cycles with `--fail-above`" = "ok"
-"test mix xref graph cycles with compile label require at least one of such type" = "ok"
-"test mix xref graph cycles with compile-connected label is the same as compile" = "ok"
-"test mix xref graph cycles with min_cycle_label greater than actual length" = "ok"
-"test mix xref graph cycles with min_cycle_label matching actual length" = "ok"
-"test mix xref graph cycles with min_cycle_size greater than actual length" = "ok"
-"test mix xref graph cycles with min_cycle_size matching actual length" = "ok"
-"test mix xref graph dot with cycle" = "ok"
-"test mix xref graph exclude many" = "ok"
-"test mix xref graph exclude many with fail-above" = "ok"
-"test mix xref graph exclude one" = "ok"
-"test mix xref graph exclude one from linear case" = "ok"
-"test mix xref graph exclude one with source from linear case" = "ok"
-"test mix xref graph filter by compile direct label" = "ok"
-"test mix xref graph filter by compile label" = "ok"
-"test mix xref graph filter by compile-connected label" = "ok"
-"test mix xref graph filter by compile-connected label with exclusions" = "ok"
-"test mix xref graph filter by compile-connected label with fail-above" = "ok"
-"test mix xref graph filter by runtime label" = "ok"
-"test mix xref graph generates reports considering siblings inside umbrellas" = "ok"
-"test mix xref graph generates reports from the umbrella root" = "ok"
-"test mix xref graph group with directly dependent files and cycle" = "ok"
-"test mix xref graph group with multiple unconnected files" = "ok"
-"test mix xref graph group with sink" = "ok"
-"test mix xref graph invalid exclude" = "ok"
-"test mix xref graph invalid sink" = "ok"
-"test mix xref graph invalid sources" = "ok"
-"test mix xref graph json with cycle" = "ok"
-"test mix xref graph multiple groups" = "ok"
-"test mix xref graph multiple sinks" = "ok"
-"test mix xref graph multiple sinks with only nodes" = "ok"
-"test mix xref graph only nodes" = "ok"
-"test mix xref graph only nodes with compile direct label" = "ok"
-"test mix xref graph sink" = "ok"
-"test mix xref graph sink and source" = "ok"
-"test mix xref graph sink with compile direct label" = "ok"
-"test mix xref graph sink with compile label" = "ok"
-"test mix xref graph sink with compile-connected label" = "ok"
-"test mix xref graph skip project compilation with --no-compile" = "ok"
-"test mix xref graph source with compile direct label" = "ok"
-"test mix xref graph source with compile label" = "ok"
-"test mix xref graph source with compile-connected label" = "ok"
-"test mix xref graph sources" = "ok"
-"test mix xref graph stats" = "ok"
-"test mix xref graph stats with compile label" = "ok"
-"test mix xref graph stats with compile-connected label" = "ok"
-"test mix xref graph unknown format" = "ok"
-"test mix xref graph unknown label" = "ok"
-"test mix xref graph with dynamic module" = "ok"
-"test mix xref graph with export" = "ok"
-"test mix xref graph with export to a custom file" = "ok"
-"test mix xref graph with export to stdout" = "ok"
-"test mix xref graph with mixed cyclic dependencies" = "ok"
-"test mix xref trace FILE fails if above limit per label" = "ok"
-"test mix xref trace FILE filters per label" = "ok"
-"test mix xref trace FILE ignores dependencies from patterns and guards" = "ok"
-"test mix xref trace FILE shows labelled traces" = "ok"
-"test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1`" = "ok"
-"test mix xref trace FILE shows traces for module callbacks" = "ok"
+"Mix.Tasks.XrefTest: test calls/1 returns all function calls" = "ok"
+"Mix.Tasks.XrefTest: test calls/1 returns function call inside expanded macro" = "ok"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE callers: gives nice error for quotable but invalid callers spec" = "ok"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE filter by compile-connected label with fail-above" = "ok"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE gives nice error for unquotable callers spec" = "ok"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE handles aliases" = "ok"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE handles imports" = "ok"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE no argument gives error" = "ok"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE prints callers of specified Module" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph bad min_cycle_label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph basic usage" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with `--fail-above`" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with compile label require at least one of such type" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with compile-connected label is the same as compile" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_label greater than actual length" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_label matching actual length" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_size greater than actual length" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_size matching actual length" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph dot with cycle" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph exclude many" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph exclude many with fail-above" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph exclude one" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph exclude one from linear case" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph exclude one with source from linear case" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile direct label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label with exclusions" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label with fail-above" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph filter by runtime label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph generates reports considering siblings inside umbrellas" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph generates reports from the umbrella root" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph group with directly dependent files and cycle" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph group with multiple unconnected files" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph group with sink" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph invalid exclude" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph invalid sink" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph invalid sources" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph json with cycle" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph multiple groups" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph multiple sinks" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph multiple sinks with only nodes" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph only nodes" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph only nodes with compile direct label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph sink" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph sink and source" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph sink with compile direct label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph sink with compile label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph sink with compile-connected label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph skip project compilation with --no-compile" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph source with compile direct label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph source with compile label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph source with compile-connected label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph sources" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph stats" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph stats with compile label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph stats with compile-connected label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph unknown format" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph unknown label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph with dynamic module" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph with export" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph with export to a custom file" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph with export to stdout" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph with mixed cyclic dependencies" = "ok"
+"Mix.Tasks.XrefTest: test mix xref trace FILE fails if above limit per label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref trace FILE filters per label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref trace FILE ignores dependencies from patterns and guards" = "ok"
+"Mix.Tasks.XrefTest: test mix xref trace FILE shows labelled traces" = "ok"
+"Mix.Tasks.XrefTest: test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1`" = "ok"
+"Mix.Tasks.XrefTest: test mix xref trace FILE shows traces for module callbacks" = "ok"
 
 [suite.dream]
-"test calls/1 returns all function calls" = "ok"
-"test calls/1 returns function call inside expanded macro" = "ok"
-"test mix xref callers MODULE callers: gives nice error for quotable but invalid callers spec" = "ok"
-"test mix xref callers MODULE filter by compile-connected label with fail-above" = "ok"
-"test mix xref callers MODULE gives nice error for unquotable callers spec" = "ok"
-"test mix xref callers MODULE handles aliases" = "ok"
-"test mix xref callers MODULE handles imports" = "ok"
-"test mix xref callers MODULE no argument gives error" = "ok"
-"test mix xref callers MODULE prints callers of specified Module" = "ok"
-"test mix xref graph bad min_cycle_label" = "ok"
-"test mix xref graph basic usage" = "ok"
-"test mix xref graph cycles" = "ok"
-"test mix xref graph cycles with `--fail-above`" = "ok"
-"test mix xref graph cycles with compile label require at least one of such type" = "ok"
-"test mix xref graph cycles with compile-connected label is the same as compile" = "ok"
-"test mix xref graph cycles with min_cycle_label greater than actual length" = "ok"
-"test mix xref graph cycles with min_cycle_label matching actual length" = "ok"
-"test mix xref graph cycles with min_cycle_size greater than actual length" = "ok"
-"test mix xref graph cycles with min_cycle_size matching actual length" = "ok"
-"test mix xref graph dot with cycle" = "ok"
-"test mix xref graph exclude many" = "ok"
-"test mix xref graph exclude many with fail-above" = "ok"
-"test mix xref graph exclude one" = "ok"
-"test mix xref graph exclude one from linear case" = "ok"
-"test mix xref graph exclude one with source from linear case" = "ok"
-"test mix xref graph filter by compile direct label" = "ok"
-"test mix xref graph filter by compile label" = "ok"
-"test mix xref graph filter by compile-connected label" = "ok"
-"test mix xref graph filter by compile-connected label with exclusions" = "ok"
-"test mix xref graph filter by compile-connected label with fail-above" = "ok"
-"test mix xref graph filter by runtime label" = "ok"
-"test mix xref graph generates reports considering siblings inside umbrellas" = "ok"
-"test mix xref graph generates reports from the umbrella root" = "ok"
-"test mix xref graph group with directly dependent files and cycle" = "ok"
-"test mix xref graph group with multiple unconnected files" = "ok"
-"test mix xref graph group with sink" = "ok"
-"test mix xref graph invalid exclude" = "ok"
-"test mix xref graph invalid sink" = "ok"
-"test mix xref graph invalid sources" = "ok"
-"test mix xref graph json with cycle" = "ok"
-"test mix xref graph multiple groups" = "ok"
-"test mix xref graph multiple sinks" = "ok"
-"test mix xref graph multiple sinks with only nodes" = "ok"
-"test mix xref graph only nodes" = "ok"
-"test mix xref graph only nodes with compile direct label" = "ok"
-"test mix xref graph sink" = "ok"
-"test mix xref graph sink and source" = "ok"
-"test mix xref graph sink with compile direct label" = "ok"
-"test mix xref graph sink with compile label" = "ok"
-"test mix xref graph sink with compile-connected label" = "ok"
-"test mix xref graph skip project compilation with --no-compile" = "ok"
-"test mix xref graph source with compile direct label" = "ok"
-"test mix xref graph source with compile label" = "ok"
-"test mix xref graph source with compile-connected label" = "ok"
-"test mix xref graph sources" = "ok"
-"test mix xref graph stats" = "ok"
-"test mix xref graph stats with compile label" = "ok"
-"test mix xref graph stats with compile-connected label" = "ok"
-"test mix xref graph unknown format" = "ok"
-"test mix xref graph unknown label" = "ok"
-"test mix xref graph with dynamic module" = "ok"
-"test mix xref graph with export" = "ok"
-"test mix xref graph with export to a custom file" = "ok"
-"test mix xref graph with export to stdout" = "ok"
-"test mix xref graph with mixed cyclic dependencies" = "ok"
-"test mix xref trace FILE fails if above limit per label" = "ok"
-"test mix xref trace FILE filters per label" = "ok"
-"test mix xref trace FILE ignores dependencies from patterns and guards" = "ok"
-"test mix xref trace FILE shows labelled traces" = "ok"
-"test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1`" = "ok"
-"test mix xref trace FILE shows traces for module callbacks" = "ok"
+"Mix.Tasks.XrefTest: test calls/1 returns all function calls" = "failed"
+"Mix.Tasks.XrefTest: test calls/1 returns function call inside expanded macro" = "failed"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE callers: gives nice error for quotable but invalid callers spec" = "failed"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE filter by compile-connected label with fail-above" = "failed"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE gives nice error for unquotable callers spec" = "ok"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE handles aliases" = "failed"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE handles imports" = "failed"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE no argument gives error" = "failed"
+"Mix.Tasks.XrefTest: test mix xref callers MODULE prints callers of specified Module" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph bad min_cycle_label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph basic usage" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph cycles" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with `--fail-above`" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with compile label require at least one of such type" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with compile-connected label is the same as compile" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_label greater than actual length" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_label matching actual length" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_size greater than actual length" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_size matching actual length" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph dot with cycle" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph exclude many" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph exclude many with fail-above" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph exclude one" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph exclude one from linear case" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph exclude one with source from linear case" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile direct label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label with exclusions" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label with fail-above" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph filter by runtime label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph generates reports considering siblings inside umbrellas" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph generates reports from the umbrella root" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph group with directly dependent files and cycle" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph group with multiple unconnected files" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph group with sink" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph invalid exclude" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph invalid sink" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph invalid sources" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph json with cycle" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph multiple groups" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph multiple sinks" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph multiple sinks with only nodes" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph only nodes" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph only nodes with compile direct label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph sink" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph sink and source" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph sink with compile direct label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph sink with compile label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph sink with compile-connected label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph skip project compilation with --no-compile" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph source with compile direct label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph source with compile label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph source with compile-connected label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph sources" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph stats" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph stats with compile label" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph stats with compile-connected label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph unknown format" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph unknown label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph with dynamic module" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph with export" = "ok"
+"Mix.Tasks.XrefTest: test mix xref graph with export to a custom file" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph with export to stdout" = "failed"
+"Mix.Tasks.XrefTest: test mix xref graph with mixed cyclic dependencies" = "ok"
+"Mix.Tasks.XrefTest: test mix xref trace FILE fails if above limit per label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref trace FILE filters per label" = "failed"
+"Mix.Tasks.XrefTest: test mix xref trace FILE ignores dependencies from patterns and guards" = "failed"
+"Mix.Tasks.XrefTest: test mix xref trace FILE shows labelled traces" = "failed"
+"Mix.Tasks.XrefTest: test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1`" = "failed"
+"Mix.Tasks.XrefTest: test mix xref trace FILE shows traces for module callbacks" = "failed"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test calls/1 returns all function calls"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test calls/1 returns function call inside expanded macro"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref callers MODULE callers: gives nice error for quotable but invalid callers spec"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref callers MODULE filter by compile-connected label with fail-above"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref callers MODULE handles aliases"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref callers MODULE handles imports"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref callers MODULE no argument gives error"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref callers MODULE prints callers of specified Module"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph bad min_cycle_label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph basic usage"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_label greater than actual length"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_size matching actual length"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph dot with cycle"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph exclude one"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph exclude one from linear case"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph exclude one with source from linear case"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph filter by compile direct label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph filter by compile label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label with fail-above"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph filter by runtime label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph generates reports considering siblings inside umbrellas"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph generates reports from the umbrella root"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph group with directly dependent files and cycle"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph group with multiple unconnected files"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph invalid exclude"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph invalid sink"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph json with cycle"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph multiple groups"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph multiple sinks"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph multiple sinks with only nodes"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph only nodes with compile direct label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph sink"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph sink and source"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph sink with compile direct label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph sink with compile-connected label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph source with compile direct label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph source with compile-connected label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph sources"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph stats"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph stats with compile-connected label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph unknown format"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph unknown label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph with dynamic module"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph with export to a custom file"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref graph with export to stdout"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref trace FILE fails if above limit per label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref trace FILE filters per label"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref trace FILE ignores dependencies from patterns and guards"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref trace FILE shows labelled traces"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1`"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.XrefTest: test mix xref trace FILE shows traces for module callbacks"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""

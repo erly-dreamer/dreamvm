@@ -35,9 +35,9 @@ budget_secs = 120
 name = "code_identifier_test.exs"
 
 [suite.otp]
-"doctest Code.Identifier.binary_op/1 (2)" = "ok"
-"doctest Code.Identifier.unary_op/1 (1)" = "ok"
+"Code.IdentifierTest: doctest Code.Identifier.binary_op/1 (2)" = "ok"
+"Code.IdentifierTest: doctest Code.Identifier.unary_op/1 (1)" = "ok"
 
 [suite.dream]
-"doctest Code.Identifier.binary_op/1 (2)" = "ok"
-"doctest Code.Identifier.unary_op/1 (1)" = "ok"
+"Code.IdentifierTest: doctest Code.Identifier.binary_op/1 (2)" = "ok"
+"Code.IdentifierTest: doctest Code.Identifier.unary_op/1 (1)" = "ok"

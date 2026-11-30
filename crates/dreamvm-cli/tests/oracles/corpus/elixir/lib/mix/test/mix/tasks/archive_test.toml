@@ -29,37 +29,164 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.5"
 corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
 otp_version = "29.1.2"
-budget_secs = 321
+budget_secs = 120
 
 [[suite]]
 name = "archive_test.exs"
 
 [suite.otp]
-"test archive build" = "ok"
-"test archive build with include-dot-files" = "ok"
-"test archive check" = "ok"
-"test archive checksum" = "ok"
-"test archive install" = "ok"
-"test archive install --force" = "ok"
-"test archive install invalid file" = "ok"
-"test archive install missing file" = "ok"
-"test archive install rejects entries outside the archive root" = "ok"
-"test archive install rejects parent directory entries" = "ok"
-"test archive install, update, and uninstall life cycle" = "ok"
-"test archive uninstall without version" = "ok"
-"test archive.install from Git" = "ok"
+"Mix.Tasks.ArchiveTest: test archive build" = "ok"
+"Mix.Tasks.ArchiveTest: test archive build with include-dot-files" = "ok"
+"Mix.Tasks.ArchiveTest: test archive check" = "ok"
+"Mix.Tasks.ArchiveTest: test archive checksum" = "ok"
+"Mix.Tasks.ArchiveTest: test archive install" = "ok"
+"Mix.Tasks.ArchiveTest: test archive install --force" = "ok"
+"Mix.Tasks.ArchiveTest: test archive install invalid file" = "ok"
+"Mix.Tasks.ArchiveTest: test archive install missing file" = "ok"
+"Mix.Tasks.ArchiveTest: test archive install rejects entries outside the archive root" = "ok"
+"Mix.Tasks.ArchiveTest: test archive install rejects parent directory entries" = "ok"
+"Mix.Tasks.ArchiveTest: test archive install, update, and uninstall life cycle" = "ok"
+"Mix.Tasks.ArchiveTest: test archive uninstall without version" = "ok"
+"Mix.Tasks.ArchiveTest: test archive.install from Git" = "ok"
 
 [suite.dream]
-"test archive build" = "ok"
-"test archive build with include-dot-files" = "ok"
-"test archive check" = "ok"
-"test archive checksum" = "ok"
-"test archive install" = "ok"
-"test archive install --force" = "ok"
-"test archive install invalid file" = "ok"
-"test archive install missing file" = "ok"
-"test archive install rejects entries outside the archive root" = "ok"
-"test archive install rejects parent directory entries" = "ok"
-"test archive install, update, and uninstall life cycle" = "ok"
-"test archive uninstall without version" = "ok"
-"test archive.install from Git" = "ok"
+"Mix.Tasks.ArchiveTest: test archive build" = "failed"
+"Mix.Tasks.ArchiveTest: test archive build with include-dot-files" = "failed"
+"Mix.Tasks.ArchiveTest: test archive check" = "failed"
+"Mix.Tasks.ArchiveTest: test archive checksum" = "failed"
+"Mix.Tasks.ArchiveTest: test archive install" = "failed"
+"Mix.Tasks.ArchiveTest: test archive install --force" = "failed"
+"Mix.Tasks.ArchiveTest: test archive install invalid file" = "ok"
+"Mix.Tasks.ArchiveTest: test archive install missing file" = "ok"
+"Mix.Tasks.ArchiveTest: test archive install rejects entries outside the archive root" = "failed"
+"Mix.Tasks.ArchiveTest: test archive install rejects parent directory entries" = "failed"
+"Mix.Tasks.ArchiveTest: test archive install, update, and uninstall life cycle" = "failed"
+"Mix.Tasks.ArchiveTest: test archive uninstall without version" = "failed"
+"Mix.Tasks.ArchiveTest: test archive.install from Git" = "failed"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive build"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive build with include-dot-files"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive check"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive checksum"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive install"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive install --force"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive install rejects entries outside the archive root"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive install rejects parent directory entries"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive install, update, and uninstall life cycle"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive uninstall without version"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ArchiveTest: test archive.install from Git"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""

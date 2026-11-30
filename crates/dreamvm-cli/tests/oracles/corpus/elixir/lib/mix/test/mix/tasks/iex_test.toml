@@ -35,7 +35,7 @@ budget_secs = 120
 name = "iex_test.exs"
 
 [suite.otp]
-"test raises error message about correct usage" = "ok"
+"Mix.Tasks.IExTest: test raises error message about correct usage" = "ok"
 
 [suite.dream]
-"test raises error message about correct usage" = "ok"
+"Mix.Tasks.IExTest: test raises error message about correct usage" = "ok"

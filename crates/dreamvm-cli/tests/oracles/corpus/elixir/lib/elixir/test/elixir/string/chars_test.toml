@@ -35,52 +35,70 @@ budget_secs = 120
 name = "chars_test.exs"
 
 [suite.otp]
-"test PID" = "ok"
-"test alias atom" = "ok"
-"test basic" = "ok"
-"test binary" = "ok"
-"test bitstring" = "ok"
-"test charlist" = "ok"
-"test empty" = "ok"
-"test float" = "ok"
-"test function" = "ok"
-"test integer" = "ok"
-"test port" = "ok"
-"test printable" = "ok"
-"test ref" = "ok"
-"test true false nil" = "ok"
-"test tuple" = "ok"
-"test uri" = "ok"
-"test user-defined struct" = "ok"
-"test version requirement" = "ok"
-"test with uppercase" = "ok"
+"String.Chars.AtomTest: test alias atom" = "ok"
+"String.Chars.AtomTest: test basic" = "ok"
+"String.Chars.AtomTest: test empty" = "ok"
+"String.Chars.AtomTest: test true false nil" = "ok"
+"String.Chars.AtomTest: test with uppercase" = "ok"
+"String.Chars.BitStringTest: test binary" = "ok"
+"String.Chars.ErrorsTest: test PID" = "ok"
+"String.Chars.ErrorsTest: test bitstring" = "ok"
+"String.Chars.ErrorsTest: test function" = "ok"
+"String.Chars.ErrorsTest: test port" = "ok"
+"String.Chars.ErrorsTest: test ref" = "ok"
+"String.Chars.ErrorsTest: test tuple" = "ok"
+"String.Chars.ErrorsTest: test user-defined struct" = "ok"
+"String.Chars.ListTest: test basic" = "ok"
+"String.Chars.ListTest: test charlist" = "ok"
+"String.Chars.ListTest: test empty" = "ok"
+"String.Chars.ListTest: test printable" = "ok"
+"String.Chars.NumberTest: test float" = "ok"
+"String.Chars.NumberTest: test integer" = "ok"
+"String.Chars.URITest: test uri" = "ok"
+"String.Chars.Version.RequirementTest: test version requirement" = "ok"
 
 [suite.dream]
-"test PID" = "ok"
-"test alias atom" = "ok"
-"test basic" = "ok"
-"test binary" = "ok"
-"test bitstring" = "ok"
-"test charlist" = "ok"
-"test empty" = "ok"
-"test float" = "ok"
-"test function" = "ok"
-"test integer" = "ok"
-"test port" = "failed"
-"test printable" = "ok"
-"test ref" = "ok"
-"test true false nil" = "ok"
-"test tuple" = "ok"
-"test uri" = "ok"
-"test user-defined struct" = "ok"
-"test version requirement" = "ok"
-"test with uppercase" = "ok"
+"String.Chars.AtomTest: test alias atom" = "ok"
+"String.Chars.AtomTest: test basic" = "ok"
+"String.Chars.AtomTest: test empty" = "ok"
+"String.Chars.AtomTest: test true false nil" = "ok"
+"String.Chars.AtomTest: test with uppercase" = "ok"
+"String.Chars.BitStringTest: test binary" = "ok"
+"String.Chars.ErrorsTest: test PID" = "ok"
+"String.Chars.ErrorsTest: test bitstring" = "ok"
+"String.Chars.ErrorsTest: test function" = "ok"
+"String.Chars.ErrorsTest: test port" = "failed"
+"String.Chars.ErrorsTest: test ref" = "ok"
+"String.Chars.ErrorsTest: test tuple" = "ok"
+"String.Chars.ErrorsTest: test user-defined struct" = "ok"
+"String.Chars.ListTest: test basic" = "ok"
+"String.Chars.ListTest: test charlist" = "ok"
+"String.Chars.ListTest: test empty" = "ok"
+"String.Chars.ListTest: test printable" = "ok"
+"String.Chars.NumberTest: test float" = "ok"
+"String.Chars.NumberTest: test integer" = "ok"
+"String.Chars.URITest: test uri" = "ok"
+"String.Chars.Version.RequirementTest: test version requirement" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
-case = "test port"
+case = "String.Chars.ErrorsTest: test port"
 otp = "ok"
 dream = "failed"
 classification = "Intentional deviation"

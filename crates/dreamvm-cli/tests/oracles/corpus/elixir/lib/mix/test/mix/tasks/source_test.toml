@@ -35,25 +35,62 @@ budget_secs = 120
 name = "source_test.exs"
 
 [suite.otp]
-"test bad arguments" = "ok"
-"test source --open opens __FILE__ and __LINE__" = "ok"
-"test source --open without editor" = "ok"
-"test source ERROR" = "ok"
-"test source Erlang MODULE" = "ok"
-"test source MODULE" = "ok"
-"test source MODULE.FUN" = "ok"
-"test source MODULE.FUN/ARITY" = "ok"
-"test source NESTED MODULE" = "ok"
-"test source unavailable module" = "ok"
+"Mix.Tasks.SourceTest: test bad arguments" = "ok"
+"Mix.Tasks.SourceTest: test source --open opens __FILE__ and __LINE__" = "ok"
+"Mix.Tasks.SourceTest: test source --open without editor" = "ok"
+"Mix.Tasks.SourceTest: test source ERROR" = "ok"
+"Mix.Tasks.SourceTest: test source Erlang MODULE" = "ok"
+"Mix.Tasks.SourceTest: test source MODULE" = "ok"
+"Mix.Tasks.SourceTest: test source MODULE.FUN" = "ok"
+"Mix.Tasks.SourceTest: test source MODULE.FUN/ARITY" = "ok"
+"Mix.Tasks.SourceTest: test source NESTED MODULE" = "ok"
+"Mix.Tasks.SourceTest: test source unavailable module" = "ok"
 
 [suite.dream]
-"test bad arguments" = "ok"
-"test source --open opens __FILE__ and __LINE__" = "ok"
-"test source --open without editor" = "ok"
-"test source ERROR" = "ok"
-"test source Erlang MODULE" = "ok"
-"test source MODULE" = "ok"
-"test source MODULE.FUN" = "ok"
-"test source MODULE.FUN/ARITY" = "ok"
-"test source NESTED MODULE" = "ok"
-"test source unavailable module" = "ok"
+"Mix.Tasks.SourceTest: test bad arguments" = "ok"
+"Mix.Tasks.SourceTest: test source --open opens __FILE__ and __LINE__" = "failed"
+"Mix.Tasks.SourceTest: test source --open without editor" = "failed"
+"Mix.Tasks.SourceTest: test source ERROR" = "ok"
+"Mix.Tasks.SourceTest: test source Erlang MODULE" = "ok"
+"Mix.Tasks.SourceTest: test source MODULE" = "ok"
+"Mix.Tasks.SourceTest: test source MODULE.FUN" = "ok"
+"Mix.Tasks.SourceTest: test source MODULE.FUN/ARITY" = "ok"
+"Mix.Tasks.SourceTest: test source NESTED MODULE" = "ok"
+"Mix.Tasks.SourceTest: test source unavailable module" = "ok"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "Mix.Tasks.SourceTest: test source --open opens __FILE__ and __LINE__"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.SourceTest: test source --open without editor"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""

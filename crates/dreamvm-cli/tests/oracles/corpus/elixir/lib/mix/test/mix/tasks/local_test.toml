@@ -35,7 +35,7 @@ budget_secs = 120
 name = "local_test.exs"
 
 [suite.otp]
-"test MIX_PATH" = "ok"
+"Mix.Tasks.LocalTest: test MIX_PATH" = "ok"
 
 [suite.dream]
-"test MIX_PATH" = "ok"
+"Mix.Tasks.LocalTest: test MIX_PATH" = "ok"

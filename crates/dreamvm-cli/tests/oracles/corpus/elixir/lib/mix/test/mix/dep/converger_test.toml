@@ -35,9 +35,9 @@ budget_secs = 120
 name = "converger_test.exs"
 
 [suite.otp]
-"test topological_sort raises if an app depends upon itself" = "ok"
-"test topological_sort raises if there is a cycle in the dependency graph" = "ok"
+"Mix.Dep.ConvergerTest: test topological_sort raises if an app depends upon itself" = "ok"
+"Mix.Dep.ConvergerTest: test topological_sort raises if there is a cycle in the dependency graph" = "ok"
 
 [suite.dream]
-"test topological_sort raises if an app depends upon itself" = "ok"
-"test topological_sort raises if there is a cycle in the dependency graph" = "ok"
+"Mix.Dep.ConvergerTest: test topological_sort raises if an app depends upon itself" = "ok"
+"Mix.Dep.ConvergerTest: test topological_sort raises if there is a cycle in the dependency graph" = "ok"

@@ -35,13 +35,13 @@ budget_secs = 120
 name = "atom_test.exs"
 
 [suite.otp]
-"doctest Atom.to_charlist/1 (2)" = "ok"
-"doctest Atom.to_string/1 (1)" = "ok"
-"test to_charlist/1" = "ok"
-"test to_string/1" = "ok"
+"AtomTest: doctest Atom.to_charlist/1 (2)" = "ok"
+"AtomTest: doctest Atom.to_string/1 (1)" = "ok"
+"AtomTest: test to_charlist/1" = "ok"
+"AtomTest: test to_string/1" = "ok"
 
 [suite.dream]
-"doctest Atom.to_charlist/1 (2)" = "ok"
-"doctest Atom.to_string/1 (1)" = "ok"
-"test to_charlist/1" = "ok"
-"test to_string/1" = "ok"
+"AtomTest: doctest Atom.to_charlist/1 (2)" = "ok"
+"AtomTest: doctest Atom.to_string/1 (1)" = "ok"
+"AtomTest: test to_charlist/1" = "ok"
+"AtomTest: test to_string/1" = "ok"

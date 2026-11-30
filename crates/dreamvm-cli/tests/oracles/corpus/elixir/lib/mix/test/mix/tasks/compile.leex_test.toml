@@ -35,11 +35,11 @@ budget_secs = 120
 name = "compile.leex_test.exs"
 
 [suite.otp]
-"test compilation continues if one file fails to compile" = "ok"
-"test compiles src/test_ok.xrl" = "ok"
-"test removes old artifact files" = "ok"
+"Mix.Tasks.Compile.LeexTest: test compilation continues if one file fails to compile" = "ok"
+"Mix.Tasks.Compile.LeexTest: test compiles src/test_ok.xrl" = "ok"
+"Mix.Tasks.Compile.LeexTest: test removes old artifact files" = "ok"
 
 [suite.dream]
-"test compilation continues if one file fails to compile" = "ok"
-"test compiles src/test_ok.xrl" = "ok"
-"test removes old artifact files" = "ok"
+"Mix.Tasks.Compile.LeexTest: test compilation continues if one file fails to compile" = "ok"
+"Mix.Tasks.Compile.LeexTest: test compiles src/test_ok.xrl" = "ok"
+"Mix.Tasks.Compile.LeexTest: test removes old artifact files" = "ok"

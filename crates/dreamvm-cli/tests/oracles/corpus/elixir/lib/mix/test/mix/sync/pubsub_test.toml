@@ -35,11 +35,11 @@ budget_secs = 120
 name = "pubsub_test.exs"
 
 [suite.otp]
-"test delivers broadcast to multiple subscribers for the same key" = "ok"
-"test delivers broadcast to subscribers for different keys" = "ok"
-"test evaluates lazy message only if there are subscribers" = "ok"
+"Mix.Sync.PubSubTest: test delivers broadcast to multiple subscribers for the same key" = "ok"
+"Mix.Sync.PubSubTest: test delivers broadcast to subscribers for different keys" = "ok"
+"Mix.Sync.PubSubTest: test evaluates lazy message only if there are subscribers" = "ok"
 
 [suite.dream]
-"test delivers broadcast to multiple subscribers for the same key" = "ok"
-"test delivers broadcast to subscribers for different keys" = "ok"
-"test evaluates lazy message only if there are subscribers" = "ok"
+"Mix.Sync.PubSubTest: test delivers broadcast to multiple subscribers for the same key" = "ok"
+"Mix.Sync.PubSubTest: test delivers broadcast to subscribers for different keys" = "ok"
+"Mix.Sync.PubSubTest: test evaluates lazy message only if there are subscribers" = "ok"

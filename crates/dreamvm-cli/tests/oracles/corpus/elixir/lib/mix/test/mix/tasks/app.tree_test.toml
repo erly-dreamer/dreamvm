@@ -29,27 +29,54 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.5"
 corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
 otp_version = "29.1.2"
-budget_secs = 176
+budget_secs = 120
 
 [[suite]]
 name = "app.tree_test.exs"
 
 [suite.otp]
-"test show the application tree for umbrella apps" = "ok"
-"test shows the application dependency tree excluding applications" = "ok"
-"test shows the application tree" = "ok"
-"test shows the application tree in dot form" = "ok"
-"test shows the application tree with optional apps" = "ok"
-"test shows the given application tree" = "ok"
-"test writes the dot graph to a custom file via --output" = "ok"
-"test writes the dot graph to stdout via --output -" = "ok"
+"Mix.Tasks.App.TreeTest: test show the application tree for umbrella apps" = "ok"
+"Mix.Tasks.App.TreeTest: test shows the application dependency tree excluding applications" = "ok"
+"Mix.Tasks.App.TreeTest: test shows the application tree" = "ok"
+"Mix.Tasks.App.TreeTest: test shows the application tree in dot form" = "ok"
+"Mix.Tasks.App.TreeTest: test shows the application tree with optional apps" = "ok"
+"Mix.Tasks.App.TreeTest: test shows the given application tree" = "ok"
+"Mix.Tasks.App.TreeTest: test writes the dot graph to a custom file via --output" = "ok"
+"Mix.Tasks.App.TreeTest: test writes the dot graph to stdout via --output -" = "ok"
 
 [suite.dream]
-"test show the application tree for umbrella apps" = "ok"
-"test shows the application dependency tree excluding applications" = "ok"
-"test shows the application tree" = "ok"
-"test shows the application tree in dot form" = "ok"
-"test shows the application tree with optional apps" = "ok"
-"test shows the given application tree" = "ok"
-"test writes the dot graph to a custom file via --output" = "ok"
-"test writes the dot graph to stdout via --output -" = "ok"
+"Mix.Tasks.App.TreeTest: test show the application tree for umbrella apps" = "ok"
+"Mix.Tasks.App.TreeTest: test shows the application dependency tree excluding applications" = "ok"
+"Mix.Tasks.App.TreeTest: test shows the application tree" = "failed"
+"Mix.Tasks.App.TreeTest: test shows the application tree in dot form" = "ok"
+"Mix.Tasks.App.TreeTest: test shows the application tree with optional apps" = "ok"
+"Mix.Tasks.App.TreeTest: test shows the given application tree" = "ok"
+"Mix.Tasks.App.TreeTest: test writes the dot graph to a custom file via --output" = "ok"
+"Mix.Tasks.App.TreeTest: test writes the dot graph to stdout via --output -" = "ok"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "Mix.Tasks.App.TreeTest: test shows the application tree"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""

@@ -35,11 +35,11 @@ budget_secs = 120
 name = "deprecated_test.exs"
 
 [suite.otp]
-"test add deprecated to __info__" = "ok"
-"test raises on invalid @deprecated" = "ok"
-"test takes into account deprecated from defaults" = "ok"
+"Kernel.DeprecatedTest: test add deprecated to __info__" = "ok"
+"Kernel.DeprecatedTest: test raises on invalid @deprecated" = "ok"
+"Kernel.DeprecatedTest: test takes into account deprecated from defaults" = "ok"
 
 [suite.dream]
-"test add deprecated to __info__" = "ok"
-"test raises on invalid @deprecated" = "ok"
-"test takes into account deprecated from defaults" = "ok"
+"Kernel.DeprecatedTest: test add deprecated to __info__" = "ok"
+"Kernel.DeprecatedTest: test raises on invalid @deprecated" = "ok"
+"Kernel.DeprecatedTest: test takes into account deprecated from defaults" = "ok"

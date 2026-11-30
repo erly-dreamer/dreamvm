@@ -35,15 +35,15 @@ budget_secs = 120
 name = "case_template_test.exs"
 
 [suite.otp]
-"test receives context from parent case" = "ok"
-"test runs both templates setup" = "ok"
-"test runs both templates setup_all" = "ok"
-"test unquoting the value 2" = "ok"
-"test using code is executed" = "ok"
+"ExUnit.CaseTemplateTest: test receives context from parent case" = "ok"
+"ExUnit.CaseTemplateTest: test runs both templates setup" = "ok"
+"ExUnit.CaseTemplateTest: test runs both templates setup_all" = "ok"
+"ExUnit.CaseTemplateTest: test unquoting the value 2" = "ok"
+"ExUnit.CaseTemplateTest: test using code is executed" = "ok"
 
 [suite.dream]
-"test receives context from parent case" = "ok"
-"test runs both templates setup" = "ok"
-"test runs both templates setup_all" = "ok"
-"test unquoting the value 2" = "ok"
-"test using code is executed" = "ok"
+"ExUnit.CaseTemplateTest: test receives context from parent case" = "ok"
+"ExUnit.CaseTemplateTest: test runs both templates setup" = "ok"
+"ExUnit.CaseTemplateTest: test runs both templates setup_all" = "ok"
+"ExUnit.CaseTemplateTest: test unquoting the value 2" = "ok"
+"ExUnit.CaseTemplateTest: test using code is executed" = "ok"

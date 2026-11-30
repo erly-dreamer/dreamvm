@@ -35,15 +35,15 @@ budget_secs = 120
 name = "eval_test.exs"
 
 [suite.otp]
-"test accepts arguments" = "ok"
-"test does not start applications" = "ok"
-"test resets argv to previous value" = "ok"
-"test runs multiple commands" = "ok"
-"test runs without mix.exs" = "ok"
+"Mix.Tasks.EvalTest: test accepts arguments" = "ok"
+"Mix.Tasks.EvalTest: test does not start applications" = "ok"
+"Mix.Tasks.EvalTest: test resets argv to previous value" = "ok"
+"Mix.Tasks.EvalTest: test runs multiple commands" = "ok"
+"Mix.Tasks.EvalTest: test runs without mix.exs" = "ok"
 
 [suite.dream]
-"test accepts arguments" = "ok"
-"test does not start applications" = "ok"
-"test resets argv to previous value" = "ok"
-"test runs multiple commands" = "ok"
-"test runs without mix.exs" = "ok"
+"Mix.Tasks.EvalTest: test accepts arguments" = "ok"
+"Mix.Tasks.EvalTest: test does not start applications" = "ok"
+"Mix.Tasks.EvalTest: test resets argv to previous value" = "ok"
+"Mix.Tasks.EvalTest: test runs multiple commands" = "ok"
+"Mix.Tasks.EvalTest: test runs without mix.exs" = "ok"

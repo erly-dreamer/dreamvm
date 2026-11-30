@@ -35,54 +35,68 @@ budget_secs = 120
 name = "consolidation_test.exs"
 
 [suite.otp]
-"test consolidated implementations with fallback to any" = "ok"
-"test consolidated implementations without fallback to any" = "ok"
-"test consolidated keeps callbacks" = "ok"
-"test consolidated?/1" = "ok"
-"test consolidation errors on missing BEAM files" = "ok"
-"test consolidation keeps docs" = "ok"
-"test consolidation keeps source" = "ok"
-"test consolidation updates attributes" = "ok"
-"test consolidation warns on new implementations" = "ok"
-"test consolidation warns on new implementations unless disabled" = "ok"
-"test exports defines signatures with fallback to any" = "ok"
-"test exports defines signatures without fallback to any" = "ok"
-"test exports defines signatures without implementation" = "ok"
-"test exports keeps deprecations" = "ok"
-"test extraction implementations with binary path" = "ok"
-"test extraction implementations with charlist path" = "ok"
-"test extraction implementations with expanded path" = "ok"
-"test extraction protocols" = "ok"
-"test extraction protocols with expanded path" = "ok"
-"test protocol not implemented" = "ok"
+"Protocol.ConsolidationTest: test consolidated implementations with fallback to any" = "ok"
+"Protocol.ConsolidationTest: test consolidated implementations without fallback to any" = "ok"
+"Protocol.ConsolidationTest: test consolidated keeps callbacks" = "ok"
+"Protocol.ConsolidationTest: test consolidated?/1" = "ok"
+"Protocol.ConsolidationTest: test consolidation errors on missing BEAM files" = "ok"
+"Protocol.ConsolidationTest: test consolidation keeps docs" = "ok"
+"Protocol.ConsolidationTest: test consolidation keeps source" = "ok"
+"Protocol.ConsolidationTest: test consolidation updates attributes" = "ok"
+"Protocol.ConsolidationTest: test consolidation warns on new implementations" = "ok"
+"Protocol.ConsolidationTest: test consolidation warns on new implementations unless disabled" = "ok"
+"Protocol.ConsolidationTest: test exports defines signatures with fallback to any" = "ok"
+"Protocol.ConsolidationTest: test exports defines signatures without fallback to any" = "ok"
+"Protocol.ConsolidationTest: test exports defines signatures without implementation" = "ok"
+"Protocol.ConsolidationTest: test exports keeps deprecations" = "ok"
+"Protocol.ConsolidationTest: test extraction implementations with binary path" = "ok"
+"Protocol.ConsolidationTest: test extraction implementations with charlist path" = "ok"
+"Protocol.ConsolidationTest: test extraction implementations with expanded path" = "ok"
+"Protocol.ConsolidationTest: test extraction protocols" = "ok"
+"Protocol.ConsolidationTest: test extraction protocols with expanded path" = "ok"
+"Protocol.ConsolidationTest: test protocol not implemented" = "ok"
 
 [suite.dream]
-"test consolidated implementations with fallback to any" = "ok"
-"test consolidated implementations without fallback to any" = "failed"
-"test consolidated keeps callbacks" = "ok"
-"test consolidated?/1" = "ok"
-"test consolidation errors on missing BEAM files" = "ok"
-"test consolidation keeps docs" = "ok"
-"test consolidation keeps source" = "ok"
-"test consolidation updates attributes" = "ok"
-"test consolidation warns on new implementations" = "ok"
-"test consolidation warns on new implementations unless disabled" = "ok"
-"test exports defines signatures with fallback to any" = "ok"
-"test exports defines signatures without fallback to any" = "ok"
-"test exports defines signatures without implementation" = "ok"
-"test exports keeps deprecations" = "ok"
-"test extraction implementations with binary path" = "ok"
-"test extraction implementations with charlist path" = "ok"
-"test extraction implementations with expanded path" = "ok"
-"test extraction protocols" = "ok"
-"test extraction protocols with expanded path" = "ok"
-"test protocol not implemented" = "ok"
+"Protocol.ConsolidationTest: test consolidated implementations with fallback to any" = "ok"
+"Protocol.ConsolidationTest: test consolidated implementations without fallback to any" = "failed"
+"Protocol.ConsolidationTest: test consolidated keeps callbacks" = "ok"
+"Protocol.ConsolidationTest: test consolidated?/1" = "ok"
+"Protocol.ConsolidationTest: test consolidation errors on missing BEAM files" = "ok"
+"Protocol.ConsolidationTest: test consolidation keeps docs" = "ok"
+"Protocol.ConsolidationTest: test consolidation keeps source" = "ok"
+"Protocol.ConsolidationTest: test consolidation updates attributes" = "ok"
+"Protocol.ConsolidationTest: test consolidation warns on new implementations" = "ok"
+"Protocol.ConsolidationTest: test consolidation warns on new implementations unless disabled" = "ok"
+"Protocol.ConsolidationTest: test exports defines signatures with fallback to any" = "ok"
+"Protocol.ConsolidationTest: test exports defines signatures without fallback to any" = "ok"
+"Protocol.ConsolidationTest: test exports defines signatures without implementation" = "ok"
+"Protocol.ConsolidationTest: test exports keeps deprecations" = "ok"
+"Protocol.ConsolidationTest: test extraction implementations with binary path" = "ok"
+"Protocol.ConsolidationTest: test extraction implementations with charlist path" = "ok"
+"Protocol.ConsolidationTest: test extraction implementations with expanded path" = "ok"
+"Protocol.ConsolidationTest: test extraction protocols" = "ok"
+"Protocol.ConsolidationTest: test extraction protocols with expanded path" = "ok"
+"Protocol.ConsolidationTest: test protocol not implemented" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
-case = "test consolidated implementations without fallback to any"
+case = "Protocol.ConsolidationTest: test consolidated implementations without fallback to any"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"

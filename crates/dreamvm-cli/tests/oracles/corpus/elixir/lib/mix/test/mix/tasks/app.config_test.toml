@@ -35,21 +35,48 @@ budget_secs = 120
 name = "app.config_test.exs"
 
 [suite.otp]
-"test compiles and preloads the project" = "ok"
-"test does not validate the Elixir version with requirement when disabled" = "ok"
-"test loads project configuration" = "ok"
-"test sets config_env() and config_target()" = "ok"
-"test start checks for invalid configuration" = "ok"
-"test validates Elixir version requirement" = "ok"
-"test validates the Elixir version with requirement" = "ok"
-"test warns if kernel/stdlib are configured" = "ok"
+"Mix.Tasks.App.ConfigTest: test compiles and preloads the project" = "ok"
+"Mix.Tasks.App.ConfigTest: test does not validate the Elixir version with requirement when disabled" = "ok"
+"Mix.Tasks.App.ConfigTest: test loads project configuration" = "ok"
+"Mix.Tasks.App.ConfigTest: test sets config_env() and config_target()" = "ok"
+"Mix.Tasks.App.ConfigTest: test start checks for invalid configuration" = "ok"
+"Mix.Tasks.App.ConfigTest: test validates Elixir version requirement" = "ok"
+"Mix.Tasks.App.ConfigTest: test validates the Elixir version with requirement" = "ok"
+"Mix.Tasks.App.ConfigTest: test warns if kernel/stdlib are configured" = "ok"
 
 [suite.dream]
-"test compiles and preloads the project" = "ok"
-"test does not validate the Elixir version with requirement when disabled" = "ok"
-"test loads project configuration" = "ok"
-"test sets config_env() and config_target()" = "ok"
-"test start checks for invalid configuration" = "ok"
-"test validates Elixir version requirement" = "ok"
-"test validates the Elixir version with requirement" = "ok"
-"test warns if kernel/stdlib are configured" = "ok"
+"Mix.Tasks.App.ConfigTest: test compiles and preloads the project" = "ok"
+"Mix.Tasks.App.ConfigTest: test does not validate the Elixir version with requirement when disabled" = "failed"
+"Mix.Tasks.App.ConfigTest: test loads project configuration" = "ok"
+"Mix.Tasks.App.ConfigTest: test sets config_env() and config_target()" = "ok"
+"Mix.Tasks.App.ConfigTest: test start checks for invalid configuration" = "ok"
+"Mix.Tasks.App.ConfigTest: test validates Elixir version requirement" = "ok"
+"Mix.Tasks.App.ConfigTest: test validates the Elixir version with requirement" = "ok"
+"Mix.Tasks.App.ConfigTest: test warns if kernel/stdlib are configured" = "ok"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
+
+[[suite.divergence]]
+case = "Mix.Tasks.App.ConfigTest: test does not validate the Elixir version with requirement when disabled"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""

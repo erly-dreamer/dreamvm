@@ -35,13 +35,13 @@ budget_secs = 120
 name = "helpers_test.exs"
 
 [suite.otp]
-"test expr_to_string/1 Kernel macros" = "ok"
-"test expr_to_string/1 case/try/receive/cond" = "ok"
-"test expr_to_string/1 common expressions" = "ok"
-"test expr_to_string/1 rewrites" = "ok"
+"Module.Types.HelpersTest: test expr_to_string/1 Kernel macros" = "ok"
+"Module.Types.HelpersTest: test expr_to_string/1 case/try/receive/cond" = "ok"
+"Module.Types.HelpersTest: test expr_to_string/1 common expressions" = "ok"
+"Module.Types.HelpersTest: test expr_to_string/1 rewrites" = "ok"
 
 [suite.dream]
-"test expr_to_string/1 Kernel macros" = "ok"
-"test expr_to_string/1 case/try/receive/cond" = "ok"
-"test expr_to_string/1 common expressions" = "ok"
-"test expr_to_string/1 rewrites" = "ok"
+"Module.Types.HelpersTest: test expr_to_string/1 Kernel macros" = "ok"
+"Module.Types.HelpersTest: test expr_to_string/1 case/try/receive/cond" = "ok"
+"Module.Types.HelpersTest: test expr_to_string/1 common expressions" = "ok"
+"Module.Types.HelpersTest: test expr_to_string/1 rewrites" = "ok"

@@ -29,62 +29,76 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.5"
 corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
 otp_version = "29.1.2"
-budget_secs = 328
+budget_secs = 120
 
 [[suite]]
 name = "release_test.exs"
 
 [suite.otp]
-"test assembles a bootable release with ERTS" = "ok"
-"test assembles a bootable release without distribution" = "ok"
-"test assembles a rebootable release with runtime configuration" = "ok"
-"test assembles a release without ERTS and with custom options" = "ok"
-"test customize custom overlays" = "ok"
-"test customize env, vm.args and overlays templates" = "ok"
-"test customize env, vm.args and overlays templates with custom rel_templates_path" = "ok"
-"test customize include_executables_for and strip_beams" = "ok"
-"test customize steps" = "ok"
-"test does not validate compile_env if opted out" = "ok"
-"test errors requires a matching name" = "ok"
-"test executes rpc instructions" = "ok"
-"test requires confirmation if release already exists unless overwriting" = "ok"
-"test runs eval and version commands" = "ok"
-"test runs in daemon mode" = "ok"
-"test tar with default options" = "ok"
-"test tar without ERTS and custom path" = "ok"
-"test tar without ERTS when a previous build included ERTS" = "ok"
-"test validates compile_env" = "ok"
-"test works properly with a relative symlink to release" = "ok"
-"test works properly with an absolute symlink to release" = "ok"
+"Mix.Tasks.ReleaseTest: test assembles a bootable release with ERTS" = "ok"
+"Mix.Tasks.ReleaseTest: test assembles a bootable release without distribution" = "ok"
+"Mix.Tasks.ReleaseTest: test assembles a rebootable release with runtime configuration" = "ok"
+"Mix.Tasks.ReleaseTest: test assembles a release without ERTS and with custom options" = "ok"
+"Mix.Tasks.ReleaseTest: test customize custom overlays" = "ok"
+"Mix.Tasks.ReleaseTest: test customize env, vm.args and overlays templates" = "ok"
+"Mix.Tasks.ReleaseTest: test customize env, vm.args and overlays templates with custom rel_templates_path" = "ok"
+"Mix.Tasks.ReleaseTest: test customize include_executables_for and strip_beams" = "ok"
+"Mix.Tasks.ReleaseTest: test customize steps" = "ok"
+"Mix.Tasks.ReleaseTest: test does not validate compile_env if opted out" = "ok"
+"Mix.Tasks.ReleaseTest: test errors requires a matching name" = "ok"
+"Mix.Tasks.ReleaseTest: test executes rpc instructions" = "ok"
+"Mix.Tasks.ReleaseTest: test requires confirmation if release already exists unless overwriting" = "ok"
+"Mix.Tasks.ReleaseTest: test runs eval and version commands" = "ok"
+"Mix.Tasks.ReleaseTest: test runs in daemon mode" = "ok"
+"Mix.Tasks.ReleaseTest: test tar with default options" = "ok"
+"Mix.Tasks.ReleaseTest: test tar without ERTS and custom path" = "ok"
+"Mix.Tasks.ReleaseTest: test tar without ERTS when a previous build included ERTS" = "ok"
+"Mix.Tasks.ReleaseTest: test validates compile_env" = "ok"
+"Mix.Tasks.ReleaseTest: test works properly with a relative symlink to release" = "ok"
+"Mix.Tasks.ReleaseTest: test works properly with an absolute symlink to release" = "ok"
 
 [suite.dream]
-"test assembles a bootable release with ERTS" = "failed"
-"test assembles a bootable release without distribution" = "failed"
-"test assembles a rebootable release with runtime configuration" = "failed"
-"test assembles a release without ERTS and with custom options" = "failed"
-"test customize custom overlays" = "failed"
-"test customize env, vm.args and overlays templates" = "failed"
-"test customize env, vm.args and overlays templates with custom rel_templates_path" = "failed"
-"test customize include_executables_for and strip_beams" = "failed"
-"test customize steps" = "failed"
-"test does not validate compile_env if opted out" = "failed"
-"test errors requires a matching name" = "ok"
-"test executes rpc instructions" = "failed"
-"test requires confirmation if release already exists unless overwriting" = "failed"
-"test runs eval and version commands" = "failed"
-"test runs in daemon mode" = "failed"
-"test tar with default options" = "failed"
-"test tar without ERTS and custom path" = "ok"
-"test tar without ERTS when a previous build included ERTS" = "ok"
-"test validates compile_env" = "failed"
-"test works properly with a relative symlink to release" = "failed"
-"test works properly with an absolute symlink to release" = "failed"
+"Mix.Tasks.ReleaseTest: test assembles a bootable release with ERTS" = "failed"
+"Mix.Tasks.ReleaseTest: test assembles a bootable release without distribution" = "failed"
+"Mix.Tasks.ReleaseTest: test assembles a rebootable release with runtime configuration" = "failed"
+"Mix.Tasks.ReleaseTest: test assembles a release without ERTS and with custom options" = "failed"
+"Mix.Tasks.ReleaseTest: test customize custom overlays" = "failed"
+"Mix.Tasks.ReleaseTest: test customize env, vm.args and overlays templates" = "failed"
+"Mix.Tasks.ReleaseTest: test customize env, vm.args and overlays templates with custom rel_templates_path" = "failed"
+"Mix.Tasks.ReleaseTest: test customize include_executables_for and strip_beams" = "ok"
+"Mix.Tasks.ReleaseTest: test customize steps" = "failed"
+"Mix.Tasks.ReleaseTest: test does not validate compile_env if opted out" = "failed"
+"Mix.Tasks.ReleaseTest: test errors requires a matching name" = "ok"
+"Mix.Tasks.ReleaseTest: test executes rpc instructions" = "failed"
+"Mix.Tasks.ReleaseTest: test requires confirmation if release already exists unless overwriting" = "failed"
+"Mix.Tasks.ReleaseTest: test runs eval and version commands" = "failed"
+"Mix.Tasks.ReleaseTest: test runs in daemon mode" = "failed"
+"Mix.Tasks.ReleaseTest: test tar with default options" = "failed"
+"Mix.Tasks.ReleaseTest: test tar without ERTS and custom path" = "failed"
+"Mix.Tasks.ReleaseTest: test tar without ERTS when a previous build included ERTS" = "failed"
+"Mix.Tasks.ReleaseTest: test validates compile_env" = "failed"
+"Mix.Tasks.ReleaseTest: test works properly with a relative symlink to release" = "failed"
+"Mix.Tasks.ReleaseTest: test works properly with an absolute symlink to release" = "failed"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
-case = "test assembles a bootable release with ERTS"
+case = "Mix.Tasks.ReleaseTest: test assembles a bootable release with ERTS"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -110,7 +124,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test assembles a bootable release without distribution"
+case = "Mix.Tasks.ReleaseTest: test assembles a bootable release without distribution"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -136,7 +150,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test assembles a rebootable release with runtime configuration"
+case = "Mix.Tasks.ReleaseTest: test assembles a rebootable release with runtime configuration"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -162,7 +176,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test assembles a release without ERTS and with custom options"
+case = "Mix.Tasks.ReleaseTest: test assembles a release without ERTS and with custom options"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -183,7 +197,7 @@ slower than intended with nothing reporting it.
 """
 
 [[suite.divergence]]
-case = "test customize custom overlays"
+case = "Mix.Tasks.ReleaseTest: test customize custom overlays"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -209,7 +223,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test customize env, vm.args and overlays templates"
+case = "Mix.Tasks.ReleaseTest: test customize env, vm.args and overlays templates"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -235,7 +249,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test customize env, vm.args and overlays templates with custom rel_templates_path"
+case = "Mix.Tasks.ReleaseTest: test customize env, vm.args and overlays templates with custom rel_templates_path"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -261,7 +275,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test customize include_executables_for and strip_beams"
+case = "Mix.Tasks.ReleaseTest: test customize steps"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -287,7 +301,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test customize steps"
+case = "Mix.Tasks.ReleaseTest: test does not validate compile_env if opted out"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -313,7 +327,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test does not validate compile_env if opted out"
+case = "Mix.Tasks.ReleaseTest: test executes rpc instructions"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -339,7 +353,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test executes rpc instructions"
+case = "Mix.Tasks.ReleaseTest: test requires confirmation if release already exists unless overwriting"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -365,7 +379,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test requires confirmation if release already exists unless overwriting"
+case = "Mix.Tasks.ReleaseTest: test runs eval and version commands"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -391,33 +405,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test runs eval and version commands"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-`mix release` with `include_erts` copies out of a tree that does not exist on
-disk:
-
-    ** (File.CopyError) could not copy recursively from
-    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
-        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
-
-ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
-register already carries: DREAM re-derives the root from the live code path,
-loading one application out of the in-binary OTP archive rewrites it to the
-virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
-all, so `File.cp_r!/3` cannot read from it.
-
-Recorded across every case here that assembles a release with ERTS, because
-they share one cause and one fix. That fix has two parts the register already
-separates: pin the root for the VM's lifetime, and decide what an
-embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
-cannot serve `include_erts`.
-"""
-
-[[suite.divergence]]
-case = "test runs in daemon mode"
+case = "Mix.Tasks.ReleaseTest: test runs in daemon mode"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -438,7 +426,7 @@ slower than intended with nothing reporting it.
 """
 
 [[suite.divergence]]
-case = "test tar with default options"
+case = "Mix.Tasks.ReleaseTest: test tar with default options"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -464,7 +452,27 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test validates compile_env"
+case = "Mix.Tasks.ReleaseTest: test tar without ERTS and custom path"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ReleaseTest: test tar without ERTS when a previous build included ERTS"
+otp = "ok"
+dream = "failed"
+classification = "ADDRESS"
+note = """
+Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
+at the integration base and not yet isolated.
+"""
+
+[[suite.divergence]]
+case = "Mix.Tasks.ReleaseTest: test validates compile_env"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -490,7 +498,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test works properly with a relative symlink to release"
+case = "Mix.Tasks.ReleaseTest: test works properly with a relative symlink to release"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
@@ -516,7 +524,7 @@ cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
-case = "test works properly with an absolute symlink to release"
+case = "Mix.Tasks.ReleaseTest: test works properly with an absolute symlink to release"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
