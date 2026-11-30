@@ -109,6 +109,58 @@ fn missing_slogan_returns_error() {
     }
 }
 
+/// Pinned OTP's `erlang:halt("")` writes `Slogan: ` with an empty value; the
+/// field is present, so the dump reads with an empty slogan.
+#[test]
+fn empty_slogan_from_otp_halt_is_present() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Nov 30 19:35:40 2026\n\
+                 Slogan: \n\
+                 System version: Erlang/OTP 29 [erts-17.1.1] [source] [64-bit]\n\
+                 Taints: \n\
+                 Atoms: 0\n\
+                 Calling Thread: scheduler:7\n\
+                 =end\n";
+    let parsed = from_bytes(dump).expect("an empty slogan is still a slogan");
+    assert_eq!(parsed.header.slogan, "");
+}
+
+/// Pids and ports are built on the node the distribution summary reports, so
+/// a `=node` name that summary rejects leaves both at `nonode@nohost`.
+#[test]
+fn local_node_follows_the_distribution_summary() {
+    let dump = |node: &str| {
+        format!(
+            "=erl_crash_dump:0.5\n\
+             Mon Nov 30 19:35:40 2026\n\
+             Slogan: x\n\
+             System version: Erlang/OTP 29 [erts-17.1.1]\n\
+             Atoms: 0\n\
+             Calling Thread: scheduler:1\n\
+             =node:{node}\n\
+             =end\n"
+        )
+    };
+    let valid = dump("'a@host'");
+    let parsed = from_bytes(valid.as_bytes()).unwrap();
+    assert_eq!(parsed.local_node().as_str(), "a@host");
+    assert_eq!(
+        parsed.distribution.local_node.as_ref().map(|n| n.as_str()),
+        Some("a@host")
+    );
+
+    let invalid = dump("no_at_sign");
+    let parsed = from_bytes(invalid.as_bytes()).unwrap();
+    assert_eq!(parsed.local_node().as_str(), "nonode@nohost");
+    assert_eq!(parsed.distribution.local_node, None);
+    assert_eq!(
+        parsed.parse_warnings().len(),
+        1,
+        "{:?}",
+        parsed.parse_warnings()
+    );
+}
+
 #[test]
 fn missing_system_version_returns_error() {
     let dump = b"=erl_crash_dump:0.5\n\

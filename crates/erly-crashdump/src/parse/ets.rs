@@ -8,9 +8,9 @@ use crate::types::{EtsTableEntry, EtsTableSummary, ParseWarning, WarningTag};
 
 /// Build an `EtsTableSummary` from the section list.
 ///
-/// Per-field malformed values inside an `=ets:Pid` body fall back to a
-/// documented sentinel (0) and record a [`ParseWarning`] so the
-/// degradation is observable via [`crate::CrashDump::parse_warnings`].
+/// A malformed numeric or boolean field inside an `=ets:Pid` body is left
+/// unset and recorded as a [`ParseWarning`], so the degradation is
+/// observable via [`crate::CrashDump::parse_warnings`].
 pub fn parse_ets_tables<'a>(
     sections: &[crate::index::SectionRef],
     source: &'a [u8],
@@ -30,6 +30,27 @@ pub fn parse_ets_tables<'a>(
     }
 
     EtsTableSummary { tables }
+}
+
+/// Read an `ets:info/2` boolean the dump writes as `true` or `false`.
+fn parse_bool_or_warn(
+    val: &str,
+    line: u32,
+    key: &str,
+    warnings: &mut Vec<ParseWarning>,
+) -> Option<bool> {
+    match val.trim_end() {
+        "true" => Some(true),
+        "false" => Some(false),
+        other => {
+            warnings.push(ParseWarning {
+                tag: WarningTag::Ets,
+                line,
+                detail: format!("value {other:?} is not a boolean for field {key:?}"),
+            });
+            None
+        }
+    }
 }
 
 fn parse_ets_body<'a>(
@@ -127,9 +148,11 @@ fn parse_ets_body<'a>(
                     }
                 }
             }
-            "Compressed" => compressed = Some(val.trim_end() == "true"),
+            "Compressed" => compressed = parse_bool_or_warn(val, line_idx, key, warnings),
             "Write Concurrency" => write_concurrency = Some(val.trim_end()),
-            "Read Concurrency" => read_concurrency = Some(val.trim_end() == "true"),
+            "Read Concurrency" => {
+                read_concurrency = parse_bool_or_warn(val, line_idx, key, warnings);
+            }
             _ => {}
         }
     }
@@ -152,5 +175,37 @@ fn parse_ets_body<'a>(
         compressed,
         write_concurrency,
         read_concurrency,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `true` and `false` read as booleans; any other value is reported and
+    /// left unset rather than read as `false`.
+    #[test]
+    fn boolean_fields_warn_on_unknown_values() {
+        let mut warnings = Vec::new();
+        let entry = parse_ets_body(
+            None,
+            "Compressed: yes\nRead Concurrency: true\n",
+            &mut warnings,
+        );
+        assert_eq!(entry.compressed, None);
+        assert_eq!(entry.read_concurrency, Some(true));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].line, 0);
+
+        warnings.clear();
+        let entry = parse_ets_body(
+            None,
+            "Compressed: false\nRead Concurrency: 1\n",
+            &mut warnings,
+        );
+        assert_eq!(entry.compressed, Some(false));
+        assert_eq!(entry.read_concurrency, None);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].line, 1);
     }
 }

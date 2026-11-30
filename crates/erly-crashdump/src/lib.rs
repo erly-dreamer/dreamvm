@@ -88,7 +88,8 @@
 //!
 //! The `serde` feature (off by default) adds `Serialize` and `Deserialize`
 //! derives on public types. The input bytes themselves are skipped during
-//! serialization (the caller already holds them).
+//! serialization (the caller already holds them), so [`CrashDump`] and
+//! [`SectionIndex`], whose readers need those bytes, serialize only.
 //!
 //! The parser accepts dump format versions up to 0.5. Lazy binary and term
 //! readers use hex for earlier dumps and Base64 for 0.5. Point readers and
@@ -206,27 +207,25 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let header_body = std::str::from_utf8(header_body_bytes).unwrap_or("");
     let header = parse::header::parse_header(header_section, header_body, truncated)?;
 
-    // The local node atom is used to construct Pid and Port values. When
-    // distribution is not active, OTP emits `=no_distribution` and the local
-    // node is `nonode@nohost`. We check for `=node:Name` first.
-    let local_node_atom = {
-        let mut atom = erly_symbols::Atom::from_str("nonode@nohost").unwrap();
-        for section in section_index.sections_by_tag("node") {
-            if let Some(id) = section.id
-                && let Ok(a) = parse::atoms::parse_display_atom(id)
-            {
-                atom = a;
-                break;
-            }
-        }
-        atom
-    };
-
     // Step 5: parse all typed projections. Per-line malformed values
     // inside a section body skip-and-continue, recording a warning the
     // caller can inspect via `CrashDump::parse_warnings`. Hard errors
     // remain for "this isn't a crash dump" cases (atom-count cap, etc).
     let mut parse_warnings: Vec<types::ParseWarning> = Vec::new();
+
+    let distribution = parse::distribution::parse_distribution_with_source(
+        &section_index.sections,
+        bytes,
+        &mut parse_warnings,
+    );
+
+    // The local node atom is used to construct Pid and Port values. It is the
+    // node the distribution summary reports; when distribution is not active,
+    // OTP emits `=no_distribution` and the local node is `nonode@nohost`.
+    let local_node_atom = distribution.local_node.clone().map_or_else(
+        || erly_symbols::Atom::from_str("nonode@nohost").unwrap(),
+        erly_symbols::Atom::from,
+    );
 
     let atoms_body = section_index
         .sections_by_tag("atoms")
@@ -246,12 +245,6 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         .unwrap_or(b"");
     let memory = parse::memory::parse_memory(
         std::str::from_utf8(memory_body).unwrap_or(""),
-        &mut parse_warnings,
-    );
-
-    let distribution = parse::distribution::parse_distribution_with_source(
-        &section_index.sections,
-        bytes,
         &mut parse_warnings,
     );
 

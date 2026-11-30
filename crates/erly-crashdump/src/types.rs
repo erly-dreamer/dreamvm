@@ -4,8 +4,10 @@
 use crate::parse::binary::BinaryEncoding;
 
 /// Parsed crash dump: the top-level value returned by [`crate::from_bytes`].
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
+///
+/// With the `serde` feature it serializes but does not deserialize: its lazy
+/// readers read the source bytes it borrows, which serialization omits.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug)]
 pub struct CrashDump<'a> {
     /// Header metadata extracted from the `=erl_crash_dump` section.

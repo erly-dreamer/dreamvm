@@ -160,32 +160,27 @@ pub struct SectionRef<'a> {
 /// Index of every `=tag` section found in the crash dump source, in
 /// source order. The source bytes are retained as a slice borrow so
 /// `body_at` can return body slices without copying.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
+///
+/// With the `serde` feature the index serializes its section list only, and
+/// it does not deserialize: without the source bytes and the tag index, its
+/// body and tag lookups would have nothing to read.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug)]
 pub struct SectionIndex<'a> {
     /// All sections found in the crash dump, in source order.
     pub sections: Vec<SectionRef<'a>>,
     /// The original source bytes; used by `body_at` to return body
-    /// slices. Skipped during serialization -- the bytes are already
-    /// the input the caller holds, and including them would
-    /// quadruple typical JSON output.
-    #[cfg_attr(feature = "serde", serde(skip, default = "empty_bytes"))]
+    /// slices. Skipped during serialization: the bytes are already the
+    /// input the caller holds, and including them would quadruple typical
+    /// JSON output.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub source: &'a [u8],
     /// Secondary index: tag name -> sections with that tag, in source
     /// order. Built once during [`build_index`] at O(n) cost; enables
-    /// O(1) lookup by tag via [`SectionIndex::sections_by_tag`].
-    ///
-    /// Skipped during serialization: the primary `sections` vec is the
-    /// authoritative representation; this is a derived acceleration
-    /// structure that is cheap to rebuild.
-    #[cfg_attr(feature = "serde", serde(skip, default = "HashMap::new"))]
+    /// O(1) lookup by tag via [`SectionIndex::sections_by_tag`]. Skipped
+    /// during serialization as a structure derived from `sections`.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) by_tag: HashMap<&'a str, Vec<SectionRef<'a>>>,
-}
-
-#[cfg(feature = "serde")]
-fn empty_bytes<'a>() -> &'a [u8] {
-    &[]
 }
 
 impl<'a> SectionIndex<'a> {
@@ -208,9 +203,8 @@ impl<'a> SectionIndex<'a> {
     /// O(1) lookup via the secondary index built during `build_index`.
     /// Returns an empty slice when no sections carry the tag.
     ///
-    /// Contrast with [`SectionIndex::iter_sections`] which is O(n) per call
-    /// but does not require the secondary index to be populated (e.g. after
-    /// serde deserialisation).
+    /// Contrast with [`SectionIndex::iter_sections`], which scans the
+    /// section list in O(n) per call.
     pub fn sections_by_tag(&self, tag: &str) -> &[SectionRef<'a>] {
         self.by_tag.get(tag).map(Vec::as_slice).unwrap_or_default()
     }
@@ -412,8 +406,7 @@ mod tests {
         }
     }
 
-    /// An atom that was NOT inserted should not be a false negative
-    /// (but may be a false positive -- we don't assert absence here).
+    /// An inserted atom is never a false negative.
     #[test]
     fn atom_hints_inserted_atom_survives_round_trip() {
         let mut hints = AtomHints::new();

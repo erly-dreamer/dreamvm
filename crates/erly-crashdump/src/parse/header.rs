@@ -68,17 +68,16 @@ pub fn parse_header(
         }
     }
 
-    let slogan = slogan_parts.join("\n");
-
-    let slogan = if slogan.is_empty() {
+    // `erlang:halt("")` writes a present but empty `Slogan: ` line, so only an
+    // absent line is missing.
+    if slogan_parts.is_empty() {
         return Err(if truncated {
             CrashDumpError::TruncatedAtRequiredField { tag: "slogan" }
         } else {
             CrashDumpError::MissingHeaderField { field: "slogan" }
         });
-    } else {
-        slogan
-    };
+    }
+    let slogan = slogan_parts.join("\n");
 
     let system_version = system_version.ok_or(if truncated {
         CrashDumpError::TruncatedAtRequiredField {

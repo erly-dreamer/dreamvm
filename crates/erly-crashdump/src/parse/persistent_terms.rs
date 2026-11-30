@@ -46,8 +46,10 @@ pub fn parse_persistent_terms(
 fn parse_persistent_term_line(line: &str, encoding: BinaryEncoding) -> Option<PersistentTermEntry> {
     let (key, rest) = parse_inline_term_with(line, encoding)?;
     let rest = rest.strip_prefix('|')?;
-    let (value, _) = parse_inline_term_with(rest, encoding)?;
-    Some(PersistentTermEntry { key, value })
+    match parse_inline_term_with(rest, encoding)? {
+        (value, "") => Some(PersistentTermEntry { key, value }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -78,5 +80,23 @@ mod tests {
         let entry = parse_persistent_term_line("I5|I10", BinaryEncoding::Base64).unwrap();
         assert_eq!(entry.key, TermValue::SmallInt(5));
         assert_eq!(entry.value, TermValue::SmallInt(10));
+    }
+
+    /// A value followed by anything else is a malformed row, not a pair.
+    #[test]
+    fn trailing_text_after_the_value_is_a_warning() {
+        let source = b"I5|I10junk\nI6|I11\n";
+        let section = SectionRef {
+            tag: "persistent_terms",
+            id: None,
+            body_offset: 0,
+            body_len: source.len(),
+        };
+        let (entries, warnings) =
+            parse_persistent_terms(&[section], source, BinaryEncoding::Base64);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, TermValue::SmallInt(6));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].line, 0);
     }
 }
