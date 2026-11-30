@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6839 cases. **5876 actually compared**, of which 4389 agree with C BEAM. 77 suites are fully compared and fully agreeing.
+268 suites, 6839 cases. **5876 actually compared**, of which 4390 agree with C BEAM. 77 suites are fully compared and fully agreeing.
 
 **963 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -40,7 +40,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `binary_SUITE.erl` (did not finish) | `erts/emulator/test/binary_SUITE.erl` | 33 | 0 | 0 | 0 | 33 |
 | `bs_bincomp_SUITE.erl` | `erts/emulator/test/bs_bincomp_SUITE.erl` | 8 | 8 | 8 | 0 | 0 |
 | `bs_bit_binaries_SUITE.erl` | `erts/emulator/test/bs_bit_binaries_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
-| `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 32 | 31 | 1 | 1 |
+| `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 32 | 32 | 0 | 1 |
 | `bs_match_bin_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_bin_SUITE.erl` | 3 | 0 | 0 | 0 | 3 |
 | `bs_match_int_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_int_SUITE.erl` | 7 | 0 | 0 | 0 | 7 |
 | `bs_match_misc_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_misc_SUITE.erl` | 13 | 0 | 0 | 0 | 13 |
@@ -796,56 +796,6 @@ still needs proof either way.
 `erts/emulator/test/bs_bit_binaries_SUITE.erl`
 
 - **`append`** - ADDRESS. Bitstring construction and appending fails with badarg in bs_bit_binaries_SUITE:cs/1 when appending unaligned bitstrings.
-
-### `bs_construct_SUITE.erl`
-
-`erts/emulator/test/bs_construct_SUITE.erl`
-
-- **`bs_append_offheap`** - ADDRESS. NOT an append defect, despite the CT reason line. "missing binary in
-erts_bs_private_append" is a literal the SUITE prints when the spawned worker
-dies with `{badmatch,[{binary,[]}]}`; DREAM never emits that text. The worker
-dies at bs_construct_SUITE.erl:1075, on the FIRST assertion, `[{binary,
-[{_,128,1}]}] = process_info(Self, [binary])`, which runs before any append
-happens; the off-heap append path is never entered at all.
-
-What actually diverges is `process_info(Pid, binary)`: DREAM answers `[]` for
-every process. OTP walks `MSO(rp)` and `rp->wrt_bins` (`erl_bif_info.c`,
-ERTS_PI_IX_BINARY) and reports `{Ptr, Size, RefCount}` per off-heap binary.
-DREAM's large binaries are `Arc<[u8]>`, which has a faithful analogue for all
-three fields (identity, `len()`, `Arc::strong_count`), so the gap is the
-TRAVERSAL, not the representation.
-
-The traversal EXISTS. `dreamvm-sched`'s `root_inventory` is "the scheduler's
-single process-GC root schema", and `dreamvm-gc`'s `Rootset` documents the
-categories it covers: X registers and Y stack, the process dictionary, the
-on-heap mailbox, caught stacktrace and exception terms, parked continuations,
-and a sequence-trace token's label. That is the same set OTP's `setup_rootset`
-walks, and the schema already carries a `Taskless` lifecycle for "process
-record with no interpreter task", which is exactly the shape `process_info/2`
-needs when it is asked about ANOTHER process.
-
-So the blocker is narrower than "no whole-process walk exists", and it is
-three specific things rather than a program:
-
-1. Direction. `Rootset` yields `&mut Term` slots so a collector can rewrite
-   them in place; `process_info/2` needs an immutable read of the same
-   categories and must not mutate the inspected process.
-2. Layering. `root_inventory` is a private module of `dreamvm-sched`, and
-   `dreamvm-sched` depends on the BIF crate, not the reverse, so the
-   BIF cannot reach the schema. It has to be handed the walk rather than call
-   it.
-3. Timing. The schema is driven at a GC point on the running process;
-   `process_info/2` asks off a GC point, about a process that may be parked.
-   The `Taskless` lifecycle is the closest existing answer to that.
-
-Checked against `feat(dreamvm-term): model B5 binary lease ownership`, which
-is NOT this walk despite reading like it: `scan_binary_vheap(&self, roots:
-&[ExecutionWord])` takes the root set as an ARGUMENT, so it is a graph walk
-from supplied roots rather than a root enumeration, and the crate's own scope
-doc records that the precursor "remains unreachable from `ProcessHeap` and
-exposes no production constructor" with "production binary-vheap accounting"
-still open. It would be the counting half once a root enumeration hands it
-roots; it is not the enumeration.
 
 ### `bs_utf_SUITE.erl`
 
