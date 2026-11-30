@@ -293,17 +293,20 @@ impl Project {
 
     /// The `[rust]` leaf library crates a BEAM-outer project loads into its VM:
     /// `native/*` and `crates/*`, plus `[rust] manifest` when it is a library.
-    pub(crate) fn leaf_crates(&self) -> Vec<DiscoveredLeafCrate> {
-        let mut leaves = discover_leaf_rust_crates(&self.dir);
+    ///
+    /// # Errors
+    ///
+    /// Returns why a leaf manifest could not be read, parsed or placed in a
+    /// Cargo workspace.
+    pub(crate) fn leaf_crates(&self) -> Result<Vec<DiscoveredLeafCrate>, String> {
+        let mut leaves = discover_leaf_rust_crates(&self.dir)?;
         for project in self.beam_projects() {
             if project.dir != self.dir {
-                leaves.extend(discover_leaf_rust_crates(&project.dir));
+                leaves.extend(discover_leaf_rust_crates(&project.dir)?);
             }
         }
-        if let Some(manifest) = self.rust_manifest()
-            && let Some(leaf) = parse_leaf_manifest(&manifest)
-        {
-            leaves.push(leaf);
+        if let Some(manifest) = self.rust_manifest() {
+            leaves.extend(parse_leaf_manifest(&manifest)?);
         }
         let mut seen = Vec::new();
         leaves.retain(|leaf| {
@@ -312,7 +315,7 @@ impl Project {
             seen.push(leaf.manifest_path.clone());
             keep
         });
-        leaves
+        Ok(leaves)
     }
 
     /// Build every leaf crate as a loadable `cdylib` and write companion
@@ -323,7 +326,7 @@ impl Project {
     ///
     /// Returns the rendered compiler diagnostics of the first leaf that fails to build.
     pub(crate) fn prepare_native(&self) -> Result<NativePrep, String> {
-        let leaves = self.leaf_crates();
+        let leaves = self.leaf_crates()?;
         let mut prep = NativePrep::default();
         if !leaves.is_empty() {
             let dirs = LeafBuildDirs::for_cargo_dir(&self.cargo_dir())?;

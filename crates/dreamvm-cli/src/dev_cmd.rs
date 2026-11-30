@@ -407,15 +407,29 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
             }
 
             // 2. Discover `native/*/Cargo.toml` in project & `deps/*`!
-            let mut leaves = discover_leaf_rust_crates(&session.project_root);
-            let deps_dir = session.project_root.join("deps");
-            if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-                for entry in entries.flatten() {
-                    if entry.path().is_dir() {
-                        leaves.extend(discover_leaf_rust_crates(&entry.path()));
+            let discovered = (|| {
+                let mut leaves = discover_leaf_rust_crates(&session.project_root)?;
+                if let Ok(entries) = std::fs::read_dir(session.project_root.join("deps")) {
+                    for entry in entries.flatten() {
+                        if entry.path().is_dir() {
+                            leaves.extend(discover_leaf_rust_crates(&entry.path())?);
+                        }
                     }
                 }
-            }
+                Ok::<_, String>(leaves)
+            })();
+            let leaves = match discovered {
+                Ok(leaves) => leaves,
+                Err(err) => {
+                    eprintln!("[dreamvm dev] cannot discover Rust crates for `{mod_name}`: {err}");
+                    return Some(Err(alloc_load_nif_error_tuple(
+                        heap,
+                        &atoms_arc,
+                        "load_failed",
+                        &err,
+                    )));
+                }
+            };
             let target_pkg = infer_package_from_nif_path(nif_path);
             let matched = leaves.into_iter().find(|leaf| {
                 let pkg_norm = leaf.package_name.replace('-', "_");
@@ -2389,7 +2403,13 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
         TerminalShortcut::ReloadChanged => {
             if let Some(session) = session_opt {
                 let mut reloaded = 0usize;
-                for leaf in discover_leaf_rust_crates(&session.project_root) {
+                let leaves = match discover_leaf_rust_crates(&session.project_root) {
+                    Ok(leaves) => leaves,
+                    Err(err) => {
+                        return format!("[dreamvm dev] [r] cannot discover native crates: {err}");
+                    }
+                };
+                for leaf in leaves {
                     if let Ok(cdylib_path) = build_dev_leaf_cdylib(
                         &leaf,
                         &session.dream_crates_dir,
@@ -2664,7 +2684,7 @@ fn project_topology(project_dir: &Path, args: &mut DevArgs) -> Result<DevTopolog
             })
         }
         ProjectShape::Beam => {
-            args.project_leaves = Some(project.leaf_crates());
+            args.project_leaves = Some(project.leaf_crates()?);
             args.rust_manifest = project.rust_manifest();
             args.project_env = project.child_env("dev", None);
             let primary = project.beam_projects().into_iter().next();
@@ -2720,10 +2740,16 @@ fn run_beam_outer(
     };
 
     // Prebuild the leaf Rust crates `dreamvm.toml` names, or `native/*` and `crates/*`.
-    let leaves = args
-        .project_leaves
-        .clone()
-        .unwrap_or_else(|| discover_leaf_rust_crates(root));
+    let leaves = match args.project_leaves.clone() {
+        Some(leaves) => leaves,
+        None => match discover_leaf_rust_crates(root) {
+            Ok(leaves) => leaves,
+            Err(err) => {
+                eprintln!("dreamvm dev: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     for leaf in &leaves {
         eprintln!(
             "[dreamvm dev] prebuilding leaf Rust crate `{}`...",
@@ -3105,7 +3131,11 @@ fn beam_outer_watch_loop(
         let retry_due = rust_retry_at.is_some_and(|at| Instant::now() >= at);
         if next_rust != rust_stamps || retry_due {
             let mut load_failed = false;
-            let leaves = discover_leaf_rust_crates(root);
+            let leaves = discover_leaf_rust_crates(root).unwrap_or_else(|err| {
+                load_failed = true;
+                eprintln!("[dreamvm dev] cannot discover Rust crates: {err} - retrying");
+                Vec::new()
+            });
             for leaf in &leaves {
                 match build_dev_leaf_cdylib(
                     leaf,

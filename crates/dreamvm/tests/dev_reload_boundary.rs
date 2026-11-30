@@ -332,7 +332,7 @@ fn compute<'ctx, 'call, 'vm>(
 
     // Generation 1: returns 101, allocates live DevProbeCounter(41) AND RustlerProbeCounter(41)!
     write_leaf_src(101, 0, false);
-    let leaves = discover_leaf_rust_crates(&project_root);
+    let leaves = discover_leaf_rust_crates(&project_root).expect("discover leaf crates");
     assert_eq!(leaves.len(), 1);
     let cdylib_g1 = build_dev_leaf_cdylib(&leaves[0], dream_crates_dir, &work_dir, &target_dir)
         .expect("build gen 1 cdylib");

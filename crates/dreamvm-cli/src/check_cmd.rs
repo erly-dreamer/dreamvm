@@ -178,7 +178,7 @@ fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String>
         _ if !args.paths.is_empty() => (args.paths.clone(), None),
         Some(project) => {
             let mut dirs: Vec<PathBuf> = project
-                .leaf_crates()
+                .leaf_crates()?
                 .into_iter()
                 .map(|leaf| leaf.crate_dir.join("src"))
                 .collect();

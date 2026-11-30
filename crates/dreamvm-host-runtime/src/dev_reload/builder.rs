@@ -283,8 +283,12 @@ impl fmt::Display for DevCompileDiagnostic {
 
 /// Discovers zero-config leaf Rust crates under `project_root` (`native/*/Cargo.toml`,
 /// `crates/*/Cargo.toml`, or `deps/*/native/*/Cargo.toml` when `:force_build` is active).
-#[must_use]
-pub fn discover_leaf_rust_crates(project_root: &Path) -> Vec<DiscoveredLeafCrate> {
+///
+/// # Errors
+///
+/// Returns the first leaf manifest that cannot be read, parsed or placed in a
+/// Cargo workspace, with the reason.
+pub fn discover_leaf_rust_crates(project_root: &Path) -> Result<Vec<DiscoveredLeafCrate>, String> {
     let mut manifests = Vec::new();
     for subdir in ["native", "crates"] {
         let base = project_root.join(subdir);
@@ -301,33 +305,45 @@ pub fn discover_leaf_rust_crates(project_root: &Path) -> Vec<DiscoveredLeafCrate
 
     let mut out = Vec::new();
     for manifest_path in manifests {
-        if let Some(leaf) = parse_leaf_manifest(&manifest_path) {
-            out.push(leaf);
-        }
+        out.extend(parse_leaf_manifest(&manifest_path)?);
     }
-    out
+    Ok(out)
 }
 
-/// Parses a single `Cargo.toml` into a [`DiscoveredLeafCrate`] if it is a library crate.
-#[must_use]
-pub fn parse_leaf_manifest(manifest_path: &Path) -> Option<DiscoveredLeafCrate> {
-    let raw = std::fs::read_to_string(manifest_path).ok()?;
-    let doc: toml::Table = toml::from_str(&raw).ok()?;
-    let pkg_name = doc.get("package")?.get("name")?.as_str()?.to_owned();
-    let crate_dir = manifest_path.parent()?.to_path_buf();
+/// Parses a single `Cargo.toml` into a [`DiscoveredLeafCrate`]; `Ok(None)` for
+/// a manifest that is not a library package (a virtual workspace or a binary).
+///
+/// # Errors
+///
+/// Returns the reason when the manifest cannot be read or parsed, or Cargo
+/// cannot place it in a workspace.
+pub fn parse_leaf_manifest(manifest_path: &Path) -> Result<Option<DiscoveredLeafCrate>, String> {
+    let raw = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
+    let doc: toml::Table = toml::from_str(&raw)
+        .map_err(|e| format!("cannot parse {}: {e}", manifest_path.display()))?;
+    let Some(pkg_name) = doc
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    let Some(crate_dir) = manifest_path.parent().map(Path::to_path_buf) else {
+        return Ok(None);
+    };
 
     // Skip pure binary crates that have `src/main.rs` and no `src/lib.rs` (those are outer hosts).
     let has_lib = crate_dir.join("src/lib.rs").is_file() || doc.get("lib").is_some();
     if !has_lib {
-        return None;
+        return Ok(None);
     }
 
-    // A manifest Cargo cannot place in a workspace is not a leaf to build; the
-    // build that follows reports Cargo's own diagnostic.
-    let workspace = cargo_workspace(manifest_path).ok()?;
+    let workspace = cargo_workspace(manifest_path)?;
     let deps = sdk_dependencies(&doc, &crate_dir, &workspace.dependencies, &workspace.root);
 
-    Some(DiscoveredLeafCrate {
+    Ok(Some(DiscoveredLeafCrate {
         crate_ident: pkg_name.replace('-', "_"),
         package_name: pkg_name,
         manifest_path: manifest_path.to_path_buf(),
@@ -336,7 +352,7 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Option<DiscoveredLeafCrate> 
         uses_dream_sdk: deps.sdk,
         crate_type_without_rlib: missing_rlib_crate_type(&raw),
         sdk_path_deps: deps.sdk_path_deps,
-    })
+    }))
 }
 
 #[derive(Clone)]
@@ -1008,6 +1024,25 @@ mod tests {
     }
 
     #[test]
+    fn a_leaf_cargo_rejects_is_reported_rather_than_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("native/broken");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(
+            leaf.join("Cargo.toml"),
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\n[lib]\ncrate-type = [\"rlib\"]\n",
+        )
+        .unwrap();
+        // No `src/lib.rs`: Cargo cannot place the package, and says why.
+        let error = discover_leaf_rust_crates(dir.path()).unwrap_err();
+        assert!(error.contains("broken") && error.contains("lib"), "{error}");
+
+        std::fs::write(leaf.join("Cargo.toml"), "[package\nname").unwrap();
+        let error = discover_leaf_rust_crates(dir.path()).unwrap_err();
+        assert!(error.contains("cannot parse"), "{error}");
+    }
+
+    #[test]
     fn a_cdylib_only_leaf_reports_the_crate_type_fix_without_building() {
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("Cargo.toml");
@@ -1019,7 +1054,9 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
-        let leaf = parse_leaf_manifest(&manifest).expect("a library crate");
+        let leaf = parse_leaf_manifest(&manifest)
+            .unwrap()
+            .expect("a library crate");
         assert_eq!(leaf.crate_type_without_rlib, Some(6));
         let diagnostics =
             build_dev_leaf_cdylib(&leaf, dir.path(), dir.path(), dir.path()).unwrap_err();
@@ -1078,7 +1115,9 @@ mod tests {
                 ),
             )
             .unwrap();
-            parse_leaf_manifest(&leaf_dir.join("Cargo.toml")).expect("a library crate")
+            parse_leaf_manifest(&leaf_dir.join("Cargo.toml"))
+                .unwrap()
+                .expect("a library crate")
         };
         let work = dir.path().join("work");
         let target = dir.path().join("target");
@@ -1133,7 +1172,9 @@ mod tests {
                 ),
             )
             .unwrap();
-            parse_leaf_manifest(&crate_dir.join("Cargo.toml")).expect("a library crate")
+            parse_leaf_manifest(&crate_dir.join("Cargo.toml"))
+                .unwrap()
+                .expect("a library crate")
         };
 
         let inherited = leaf("inherited", "dreamvm = { workspace = true }\n");
