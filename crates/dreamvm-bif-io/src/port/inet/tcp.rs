@@ -3,6 +3,7 @@
 //! `tcp_inet_input`, `tcp_inet_output`, `tcp_inet_sendfile`).
 
 use std::collections::TryReserveError;
+use std::io::IoSlice;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,7 +12,7 @@ use dreamvm_core_actor::io_port_driver::PortConfig;
 use dreamvm_core_word::RawWord;
 use erly_etf::packet::{Options, PacketType, PacketValue, parse_packet};
 use rustix::io::Errno;
-use rustix::net::{RecvFlags, SendFlags, Shutdown, SocketFlags};
+use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags, Shutdown, SocketFlags};
 
 use super::opts::{Opts, SetTail, pb};
 use super::{
@@ -235,7 +236,7 @@ impl Desc {
                 }
                 ok(&[])
             }
-            req::TCP_SHUTDOWN => self.shutdown(cx, data),
+            req::TCP_SHUTDOWN => self.shutdown(data),
             req::TCP_SENDFILE => self.sendfile_request(cx, data, pre_resolved_sendfile),
             _ => return self.inet_ctl(cx, cmd, data),
         };
@@ -472,7 +473,7 @@ impl Desc {
         ok(&id.to_be_bytes())
     }
 
-    fn shutdown(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
+    fn shutdown(&mut self, data: &[u8]) -> Vec<u8> {
         if !self.is_connected() {
             return error("enotconn");
         }
@@ -486,7 +487,6 @@ impl Desc {
             self.close.pending_shutdown = Some(how);
             return ok(&[]);
         }
-        let _ = cx;
         let Some(fd) = &self.socket else {
             return error("enotconn");
         };
@@ -505,6 +505,9 @@ impl Desc {
     /// `FileHandle` either a `4`-byte native descriptor of this OS process or a
     /// `12`-byte immutable archive handle token. The port retains its own
     /// duplicate or shared slice and reports `{sendfile, S, Result}`.
+    /// `prim_inet:sendfile/4` admits `Offset` and `Length` to `0..2^63` and
+    /// sends a `Length` of `0` as `2^63 - 1` (to the end of the source), so the
+    /// extent arrives admitted for either source.
     fn sendfile_request(
         &mut self,
         cx: &mut Ctx<'_>,
@@ -867,7 +870,9 @@ impl Desc {
                 request,
             ) {
                 Framed::Packet(packet) => packet,
-                // `tcp_expand_buffer`: the buffer grows to fit the packet.
+                // `tcp_expand_buffer`: the buffer grows to fit the packet. Framing
+                // already bounded `total` by `packet_size` and `i32::MAX`, and
+                // the reservation commits no memory until the bytes arrive.
                 Framed::Partial(total) => {
                     self.input_cap = self.input_cap.max(total);
                     if self.input.reserve(self.input_cap).is_err() {
@@ -912,7 +917,9 @@ impl Desc {
         Some(count)
     }
 
-    /// `tcp_reply_data`: one packet to the owner or the receive caller.
+    /// `tcp_reply_data`: one packet to the owner or the receive caller. With
+    /// `{deliver, port}` the packet always goes to the owner as port data, and
+    /// a pending passive receive stays unanswered, as in OTP.
     fn reply_data(&mut self, cx: &mut Ctx<'_>, body: Vec<u8>, parsed: Option<Term>) {
         if self.opts.deliver_port() {
             self.port_data(cx, &body);
@@ -973,15 +980,16 @@ impl Desc {
             cx.inet_reply_error(caller, cx.atom(reason));
             return;
         }
-        self.caller = Some(caller.clone());
+        self.caller = Some(caller);
         if self.close.pending_shutdown.is_some() {
             self.send_error(cx, Errno::PIPE);
             return;
         }
         match self.tcp_sendv(cx, payload) {
             Sent::Ok => {
-                self.caller = None;
-                cx.inet_reply_ok(caller);
+                if let Some(caller) = self.caller.take() {
+                    cx.inet_reply_ok(caller);
+                }
             }
             Sent::Blocked => {}
             Sent::Replied => self.caller = None,
@@ -990,23 +998,27 @@ impl Desc {
 
     fn tcp_sendv(&mut self, cx: &mut Ctx<'_>, payload: &[u8]) -> Sent {
         let len = payload.len();
-        let header: Vec<u8> = match self.opts.htype {
-            pb::ONE => vec![len as u8],
-            pb::TWO => (len as u16).to_be_bytes().to_vec(),
-            pb::FOUR => (len as u32).to_be_bytes().to_vec(),
-            _ => Vec::new(),
+        // An over-long length wraps in its header, as OTP's `put_int8`,
+        // `put_int16` and `put_int32` do.
+        let (header, header_len) = match self.opts.htype {
+            pb::ONE => ([len as u8, 0, 0, 0], 1),
+            pb::TWO => {
+                let [hi, lo] = (len as u16).to_be_bytes();
+                ([hi, lo, 0, 0], 2)
+            }
+            pb::FOUR => ((len as u32).to_be_bytes(), 4),
+            _ => ([0; 4], 0),
         };
+        let header = &header[..header_len];
         self.stats.output(len + header.len());
-        let mut bytes = header;
-        bytes.extend_from_slice(payload);
         // Matching OTP `inet_drv.c` (`tcp_sendv`): the high-watermark busy
         // check applies only when output (or a sendfile) is already queued; an
         // initial write into an empty queue enqueues without tripping busy.
         if self.output_len > 0 || self.sendfile.is_some() {
-            self.enqueue(bytes);
+            self.enqueue(unsent(header, payload, 0));
             if self.output_len >= self.opts.high {
                 if self.opts.send_timeout == Some(0) {
-                    if let Some(caller) = self.caller.clone() {
+                    if let Some(caller) = self.caller.take() {
                         cx.inet_reply_error(caller, cx.atoms().timeout);
                     }
                     return Sent::Replied;
@@ -1018,33 +1030,40 @@ impl Desc {
             }
             return Sent::Ok;
         }
-        if bytes.is_empty() {
+        if header.is_empty() && payload.is_empty() {
             return Sent::Ok;
         }
         if self.ignored {
-            self.enqueue(bytes);
+            self.enqueue(unsent(header, payload, 0));
             return Sent::Ok;
         }
         // OTP writes delayed output from a zero timer; selecting for writing
         // sends it as soon.
         if self.opts.delay_send {
-            self.enqueue(bytes);
+            self.enqueue(unsent(header, payload, 0));
             self.sock_select(SEL_WRITE, true);
             return Sent::Ok;
         }
         let Some(fd) = self.socket.clone() else {
             return Sent::Ok;
         };
-        match rustix::net::send(fd.as_ref(), &bytes, SendFlags::NOSIGNAL) {
-            Ok(n) if n == bytes.len() => Sent::Ok,
+        // One vectored write straight from the caller's data; only what the
+        // socket does not take is copied into the queue.
+        let sent = rustix::net::sendmsg(
+            fd.as_ref(),
+            &[IoSlice::new(header), IoSlice::new(payload)],
+            &mut SendAncillaryBuffer::default(),
+            SendFlags::NOSIGNAL,
+        );
+        match sent {
+            Ok(n) if n == header.len() + len => Sent::Ok,
             Ok(n) => {
-                bytes.drain(..n);
-                self.enqueue(bytes);
+                self.enqueue(unsent(header, payload, n));
                 self.sock_select(SEL_WRITE, true);
                 Sent::Ok
             }
             Err(Errno::AGAIN | Errno::INTR) => {
-                self.enqueue(bytes);
+                self.enqueue(unsent(header, payload, 0));
                 self.sock_select(SEL_WRITE, true);
                 Sent::Ok
             }
@@ -1159,6 +1178,8 @@ impl Desc {
         {
             let chunk = &front[self.output_offset..];
             let len = transfer.ioq_skip.min(chunk.len());
+            // A stream socket takes at least one byte of a non-empty write or
+            // fails; an empty chunk sends `0` and `dequeue(0)` pops it.
             match rustix::net::send(fd, &chunk[..len], SendFlags::NOSIGNAL) {
                 Ok(n) => {
                     transfer.ioq_skip -= n;
@@ -1437,6 +1458,14 @@ pub(super) fn sendfile_aborted(cx: &mut Ctx<'_>, err: Errno) {
     };
     let status = cx.error_term(reason);
     cx.tagged(cx.atom("sendfile"), vec![status]);
+}
+
+/// The bytes of `header` then `payload` after the first `sent` of them, as one
+/// queue chunk.
+fn unsent(header: &[u8], payload: &[u8], sent: usize) -> Vec<u8> {
+    let header_rest = header.get(sent..).unwrap_or_default();
+    let payload_rest = &payload[sent.saturating_sub(header.len())..];
+    [header_rest, payload_rest].concat()
 }
 
 /// Splits the caller tag `prim_inet` puts before the data of a local caller. `None`
@@ -1955,11 +1984,12 @@ mod tests {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let (mut desc, peer) = connected();
+        desc.opts.htype = pb::FOUR;
         let ours = desc.socket.clone().expect("socket");
         rustix::net::sockopt::set_socket_send_buffer_size(&ours, 4096).expect("sndbuf");
         let first: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
 
-        // The socket takes part of the first send; the caller is answered at
+        // The socket takes part of the first packet; the caller is answered at
         // once and the rest waits for the socket to become writable.
         desc.tcp_command(&mut cx, &command(&first));
         assert_eq!(harness.take_messages(&mut cx), [OK_REPLY]);
@@ -1994,8 +2024,18 @@ mod tests {
         assert!(cx.unbusy);
         assert_eq!(desc.event_mask & SEL_WRITE, 0);
         read_available(&peer, &mut received);
-        assert_eq!(received.len(), first.len() + 4);
-        assert!(received[..first.len()] == first[..] && received.ends_with(b"tail"));
+        let expected = [&(1u32 << 20).to_be_bytes()[..], &first, b"\0\0\0\x04tail"].concat();
+        assert!(received == expected, "the packets arrived damaged");
+    }
+
+    #[test]
+    fn the_unsent_rest_of_a_send_continues_mid_header_or_mid_payload() {
+        let header = [0, 0, 0, 3];
+        assert_eq!(unsent(&header, b"abc", 0), b"\0\0\0\x03abc");
+        assert_eq!(unsent(&header, b"abc", 2), b"\0\x03abc");
+        assert_eq!(unsent(&header, b"abc", 4), b"abc");
+        assert_eq!(unsent(&header, b"abc", 6), b"c");
+        assert_eq!(unsent(&[], b"abc", 1), b"bc");
     }
 
     #[test]
