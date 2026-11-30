@@ -75,6 +75,7 @@ fn deny_lints_turns_a_finding_into_a_nonzero_exit() {
         .arg(dir.path())
         .assert()
         .code(1)
+        .stderr(predicate::str::contains("DVM-L010"))
         .stderr(predicate::str::contains("error"));
 }
 

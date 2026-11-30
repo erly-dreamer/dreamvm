@@ -41,7 +41,7 @@ use support::{TempDir, otp_root};
 
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("tarzip-{tag}"))
@@ -50,41 +50,27 @@ fn tempdir(tag: &str) -> TempDir {
 /// Run a command with a wall-clock timeout. Returns `(stdout, code, stderr)`; a
 /// timed-out process is killed and reports stdout `<TIMEOUT>` and code `-2`, so a hang
 /// is a loud, deterministic failure rather than a stalled test run.
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> (String, i32, String) {
-    use std::io::{Read, Seek};
-
-    // A file retains failure diagnostics without filling a stderr pipe while
-    // this thread waits for the child to exit.
-    let mut stderr = tempfile::tempfile().expect("create child stderr");
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(stderr.try_clone().expect("clone child stderr"));
-    let mut child = cmd.spawn().expect("spawn child");
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            let mut out = String::new();
-            if let Some(mut so) = child.stdout.take() {
-                let _ = so.read_to_string(&mut out);
-            }
-            stderr.rewind().expect("rewind child stderr");
-            let mut diagnostics = String::new();
-            stderr
-                .read_to_string(&mut diagnostics)
-                .expect("read child stderr");
-            return (out, status.code().unwrap_or(-1), diagnostics);
-        }
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            stderr.rewind().expect("rewind child stderr");
-            let mut diagnostics = String::new();
-            stderr
-                .read_to_string(&mut diagnostics)
-                .expect("read child stderr");
-            return ("<TIMEOUT>".to_string(), -2, diagnostics);
-        }
-        std::thread::sleep(Duration::from_millis(20));
+fn run_with_timeout(cmd: Command, timeout: Duration) -> (String, i32, String) {
+    let run = support::run_bounded(cmd, timeout);
+    if run.timed_out {
+        return ("<TIMEOUT>".to_string(), -2, run.stderr);
     }
+    (run.stdout, run.status.code().unwrap_or(-1), run.stderr)
+}
+
+/// The stdout of a reader leg that exited zero and printed something, so equal
+/// output cannot come from legs that all failed.
+fn reader_stdout(leg: &str, run: (String, i32, String)) -> String {
+    let (stdout, code, stderr) = run;
+    assert_eq!(
+        code, 0,
+        "{leg} reader must exit zero\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.trim().is_empty(),
+        "{leg} reader printed nothing\nstderr:\n{stderr}"
+    );
+    stdout
 }
 
 fn run_otp(otp_root: &Path, script: &Path, args: &[&str]) -> (String, i32, String) {
@@ -295,7 +281,7 @@ fn zip_create_byte_exact() {
         "-include_lib(\"kernel/include/file.hrl\").\n\
          set_mtime(F, MT) ->\n\
          \x20\x20{ok, FI} = file:read_file_info(F),\n\
-         \x20\x20file:write_file_info(F, FI#file_info{mtime=MT, atime=MT}).\n\
+         \x20\x20ok = file:write_file_info(F, FI#file_info{mtime=MT, atime=MT}).\n\
          main(_) ->\n\
          \x20\x20MT = {{2021,1,1},{0,0,0}},\n\
          \x20\x20ok = filelib:ensure_dir(\"zd/d/\"),\n\
@@ -417,10 +403,22 @@ fn cross_read_tar_otp_dream() {
         "tar bytes diverged between OTP and DREAM producers"
     );
 
-    let expect = run_otp(&otp_root, &read, &[otp_tar.to_str().unwrap()]).0;
-    let dream_reads_otp = run_dream(&otp_root, &read, &[otp_tar.to_str().unwrap()]).0;
-    let otp_reads_dream = run_otp(&otp_root, &read, &[dream_tar.to_str().unwrap()]).0;
-    let dream_reads_dream = run_dream(&otp_root, &read, &[dream_tar.to_str().unwrap()]).0;
+    let expect = reader_stdout(
+        "OTP reading OTP",
+        run_otp(&otp_root, &read, &[otp_tar.to_str().unwrap()]),
+    );
+    let dream_reads_otp = reader_stdout(
+        "DREAM reading OTP",
+        run_dream(&otp_root, &read, &[otp_tar.to_str().unwrap()]),
+    );
+    let otp_reads_dream = reader_stdout(
+        "OTP reading DREAM",
+        run_otp(&otp_root, &read, &[dream_tar.to_str().unwrap()]),
+    );
+    let dream_reads_dream = reader_stdout(
+        "DREAM reading DREAM",
+        run_dream(&otp_root, &read, &[dream_tar.to_str().unwrap()]),
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(dream_reads_otp, expect, "DREAM mis-read an OTP-made tar");
@@ -462,10 +460,22 @@ fn cross_read_zip_otp_dream() {
     run_otp(&otp_root, &make, &[otp_zip.to_str().unwrap()]);
     run_dream(&otp_root, &make, &[dream_zip.to_str().unwrap()]);
 
-    let expect = run_otp(&otp_root, &read, &[otp_zip.to_str().unwrap()]).0;
-    let dream_reads_otp = run_dream(&otp_root, &read, &[otp_zip.to_str().unwrap()]).0;
-    let otp_reads_dream = run_otp(&otp_root, &read, &[dream_zip.to_str().unwrap()]).0;
-    let dream_reads_dream = run_dream(&otp_root, &read, &[dream_zip.to_str().unwrap()]).0;
+    let expect = reader_stdout(
+        "OTP reading OTP",
+        run_otp(&otp_root, &read, &[otp_zip.to_str().unwrap()]),
+    );
+    let dream_reads_otp = reader_stdout(
+        "DREAM reading OTP",
+        run_dream(&otp_root, &read, &[otp_zip.to_str().unwrap()]),
+    );
+    let otp_reads_dream = reader_stdout(
+        "OTP reading DREAM",
+        run_otp(&otp_root, &read, &[dream_zip.to_str().unwrap()]),
+    );
+    let dream_reads_dream = reader_stdout(
+        "DREAM reading DREAM",
+        run_dream(&otp_root, &read, &[dream_zip.to_str().unwrap()]),
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(dream_reads_otp, expect, "DREAM mis-read an OTP-made zip");

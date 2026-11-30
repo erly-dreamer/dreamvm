@@ -240,6 +240,7 @@ fn interactive_repl_without_dot_erlang_does_not_hang() {
 
 /// Symlink the DREAM binary as `erl` in a fresh dir so the basename launcher
 /// (`is_otp_shim_invocation` -> `run_as_erl`) fires, and return the symlink path.
+#[cfg(unix)]
 fn make_erl_symlink() -> (support::TempDir, PathBuf) {
     use std::os::unix::fs::symlink;
     let dir = support::tempdir("erl-symlink");
@@ -250,6 +251,7 @@ fn make_erl_symlink() -> (support::TempDir, PathBuf) {
 
 /// Isolated `$HOME` whose `.erlang` adds an `ebin` dir to the code path and
 /// records a `persistent_term` flag. Returns `(home, ebin_abs_path_string)`.
+#[cfg(unix)]
 fn make_home_with_pathz(tag: &str) -> (support::TempDir, String) {
     let home = support::tempdir(&format!("erlrc-symlink-{tag}"));
     let ebin = home.join("erlrc_ebin");
@@ -269,6 +271,7 @@ fn make_home_with_pathz(tag: &str) -> (support::TempDir, String) {
 
 /// The observable: `{erlangrc_flag, ebin_on_path}` -- both `true` only when
 /// `.erlang` ran before this expression was evaluated.
+#[cfg(unix)]
 fn pathz_expr(ebin: &str) -> String {
     format!(
         "io:format(\"@@erlrc={{~p,~p}}@@~n\", \
@@ -278,6 +281,7 @@ fn pathz_expr(ebin: &str) -> String {
 }
 
 /// Extract the `@@erlrc=<VALUE>@@` marker (`{true,true}` / `{false,false}`).
+#[cfg(unix)]
 fn erlrc_marker(stdout: &str) -> Option<String> {
     stdout.split_once("@@erlrc=").and_then(|(_, rest)| {
         rest.split_once("@@")
@@ -289,6 +293,7 @@ fn erlrc_marker(stdout: &str) -> Option<String> {
 /// first prompt, so the first piped line observes both erlangrc effects --
 /// exactly like OTP's `erl`. Symlink analogue of
 /// [`dot_erlang_interactive_repl_matches_otp`]; closes #139.
+#[cfg(unix)]
 #[test]
 fn erl_symlink_interactive_repl_runs_dot_erlang_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
@@ -338,6 +343,7 @@ fn erl_symlink_interactive_repl_runs_dot_erlang_matches_otp() {
 /// The `-noshell` `erl`-SYMLINK path must also run `$HOME/.erlang` before the
 /// `-eval` MFA -- `-noshell` only suppresses the shell, not the default-system
 /// boot's erlangrc. No ordering gate is needed (no interactive input).
+#[cfg(unix)]
 #[test]
 fn erl_symlink_noshell_runs_dot_erlang_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
@@ -378,6 +384,7 @@ fn erl_symlink_noshell_runs_dot_erlang_matches_otp() {
 /// An `erl`-SYMLINK with an explicit user `-boot no_dot_erlang` must NOT run
 /// `$HOME/.erlang` -- the user boot owns its own erlangrc decision, matching OTP.
 /// Guards the `!user_supplied_boot` half of the #139 gate.
+#[cfg(unix)]
 #[test]
 fn erl_symlink_explicit_no_dot_erlang_skips_startup_file_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
@@ -426,6 +433,7 @@ fn erl_symlink_explicit_no_dot_erlang_skips_startup_file_matches_otp() {
 
 /// A no-`.erlang` `erl`-SYMLINK interactive REPL must NOT hang: the ordering gate
 /// is armed for the symlink path too and must release with no subscribers.
+#[cfg(unix)]
 #[test]
 fn erl_symlink_interactive_without_dot_erlang_does_not_hang() {
     let Some(otp_root) = support::otp_root() else {

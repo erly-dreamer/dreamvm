@@ -131,30 +131,18 @@ fn assert_drains(scheduler_count: usize, route: ExitRoute) {
             "dreamvm escript exited non-zero (+S {scheduler_count}, {}, iter {iter})",
             route.label()
         );
-        // Check the exact count and both ends. A trailing truncation keeps the
-        // first lines intact, while a total loss removes both.
-        assert_eq!(
-            lines.len(),
-            N_LINES,
-            "stdout truncated: emitted {}/{N_LINES} lines (+S {scheduler_count}, {}, iter {iter}); \
-             first={:?} last={:?}",
+        // The whole numbered sequence, in order: a truncation, a duplicate and a
+        // reordering each show up, wherever in the output they land.
+        let expected: Vec<String> = (1..=N_LINES).map(expected_line).collect();
+        assert!(
+            lines == expected,
+            "stdout diverged from DRAIN-1..{N_LINES}: emitted {} lines (+S {scheduler_count}, {}, \
+             iter {iter}); first mismatch at {:?}; first={:?} last={:?}",
             lines.len(),
             route.label(),
+            lines.iter().zip(&expected).position(|(a, b)| a != b),
             lines.first(),
             lines.last(),
-        );
-        assert_eq!(
-            lines.first().map(String::as_str),
-            Some(expected_line(1).as_str()),
-            "first line wrong (+S {scheduler_count}, {}, iter {iter})",
-            route.label()
-        );
-        assert_eq!(
-            lines.last().map(String::as_str),
-            Some(expected_line(N_LINES).as_str()),
-            "last line missing or wrong (+S {scheduler_count}, {}, iter {iter}) -- the trailing \
-             lines lost to the exit-drain race",
-            route.label()
         );
     }
 }

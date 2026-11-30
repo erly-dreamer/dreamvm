@@ -127,7 +127,7 @@ fn dream_typer_specs_match_otp() {
     let tp_src = dir.join("tp.erl");
 
     // Oracle: OTP typer.
-    let otp_out = run_typer(
+    let otp = run_typer(
         &support::tool_bin(&otp_root, "typer"),
         &[],
         &plt,
@@ -135,11 +135,12 @@ fn dream_typer_specs_match_otp() {
         &otp_root,
     );
     // DREAM typer (the `typer` subcommand).
-    let dream_out = run_typer(&support::dream_bin(), &["typer"], &plt, &tp_src, &otp_root);
+    let dream = run_typer(&support::dream_bin(), &["typer"], &plt, &tp_src, &otp_root);
     let _ = std::fs::remove_dir_all(&dir);
 
     // Sanity: the oracle inferred the specs we expect (a baseline shift fails
     // loudly rather than silently re-pinning).
+    let (otp_out, dream_out) = (otp.stdout, dream.stdout);
     assert!(
         otp_out.contains("-spec add(number(),number()) -> number().")
             && otp_out.contains("-spec tag(_) -> {'ok',_}.")
@@ -153,13 +154,52 @@ fn dream_typer_specs_match_otp() {
          divergence routes into the DREAM loader / beam_lib / abstract-code / \
          erl_types layer, never typer.beam)\nOTP:\n{otp_out}\nDREAM:\n{dream_out}"
     );
+    assert_eq!(
+        dream.stderr, otp.stderr,
+        "DREAM typer wrote different diagnostics than the pinned OTP"
+    );
+}
+
+/// A finished child with normalised, separate output streams.
+struct Observed {
+    stdout: String,
+    stderr: String,
+}
+
+/// Require a zero exit, then keep the streams apart. DREAM emits operator INFO
+/// tracing; `RUST_LOG=off` plus the `INFO`-line filter strips it, leaving only
+/// the tool's authored output.
+fn observed_success(what: &str, out: &std::process::Output) -> Observed {
+    let normalise = |bytes: &[u8]| -> String {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|l| !l.contains(" INFO "))
+            .map(|l| format!("{}\n", l.trim_end()))
+            .collect()
+    };
+    let observed = Observed {
+        stdout: normalise(&out.stdout),
+        stderr: normalise(&out.stderr),
+    };
+    assert!(
+        out.status.success(),
+        "{what} must exit zero, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        observed.stdout,
+        observed.stderr
+    );
+    observed
 }
 
 /// Run a `typer` binary (OTP's or DREAM's) on `src` against `plt`, returning the
-/// inferred-spec block as a normalised string. DREAM emits operator INFO tracing
-/// on stdout; `RUST_LOG=off` plus the `INFO`-line filter strips it, leaving only
-/// typer's authored output.
-fn run_typer(bin: &Path, prefix_args: &[&str], plt: &Path, src: &Path, otp_root: &Path) -> String {
+/// inferred-spec block (stdout) and diagnostics (stderr) of a successful run.
+fn run_typer(
+    bin: &Path,
+    prefix_args: &[&str],
+    plt: &Path,
+    src: &Path,
+    otp_root: &Path,
+) -> Observed {
     let out = Command::new(bin)
         .args(prefix_args)
         .arg("--plt")
@@ -169,16 +209,7 @@ fn run_typer(bin: &Path, prefix_args: &[&str], plt: &Path, src: &Path, otp_root:
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn typer");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    combined
-        .lines()
-        .filter(|l| !l.contains(" INFO "))
-        .map(|l| format!("{}\n", l.trim_end()))
-        .collect()
+    observed_success("typer", &out)
 }
 
 /// The opaque ADT module: `new/0` returns an opaque `t()`.
@@ -241,7 +272,7 @@ fn dream_opaque_format_warning_matches_otp() {
     let driver = dir.join("fw.escript");
     std::fs::write(&driver, FORMAT_DRIVER).expect("write format driver");
 
-    let otp_out = run_format_driver(
+    let otp = run_format_driver(
         &support::tool_bin(&otp_root, "escript"),
         &[],
         &driver,
@@ -249,7 +280,7 @@ fn dream_opaque_format_warning_matches_otp() {
         &plt,
         &otp_root,
     );
-    let dream_out = run_format_driver(
+    let dream = run_format_driver(
         &support::dream_bin(),
         &["escript"],
         &driver,
@@ -260,6 +291,7 @@ fn dream_opaque_format_warning_matches_otp() {
     let _ = std::fs::remove_dir_all(&dir);
 
     // Sanity: the oracle rendered the opaque type and the contract discrepancy.
+    let (otp_out, dream_out) = (otp.stdout, dream.stdout);
     assert!(
         otp_out.contains("erlang:'+'")
             && otp_out.contains("oq_adt:t()")
@@ -274,6 +306,10 @@ fn dream_opaque_format_warning_matches_otp() {
          into the DREAM erl_types / re / erl_pp layer, never dialyzer.beam)\n\
          OTP:\n{otp_out}\nDREAM:\n{dream_out}"
     );
+    assert_eq!(
+        dream.stderr, otp.stderr,
+        "DREAM wrote different diagnostics than the pinned OTP"
+    );
 }
 
 /// Run the format-warning driver escript under `bin` and return its authored
@@ -285,7 +321,7 @@ fn run_format_driver(
     dir: &Path,
     plt: &Path,
     otp_root: &Path,
-) -> String {
+) -> Observed {
     let out = Command::new(bin)
         .args(prefix_args)
         .arg(script)
@@ -295,9 +331,5 @@ fn run_format_driver(
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn format-warning escript");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.contains(" INFO "))
-        .map(|l| format!("{l}\n"))
-        .collect()
+    observed_success("format-warning escript", &out)
 }

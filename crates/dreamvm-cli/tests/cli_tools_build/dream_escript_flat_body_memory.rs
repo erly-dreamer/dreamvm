@@ -3,7 +3,7 @@
 //!
 //! ## The bug this pins
 //!
-//! `escript` runs a non-`-mode(compile)` script through OTP's `erl_eval`, which
+//! An escript with `-mode(interpret)` runs through OTP's `erl_eval`, which
 //! threads a *bindings map* through the evaluation of the body and updates it on
 //! every expression. Once that map crosses 32 entries it is HAMT-backed, so each
 //! per-statement update ran the `put_map_assoc` / `put_map_exact` opcode on a
@@ -35,7 +35,10 @@ use support::{TempFile, executable_tempfile};
 /// bounded implementation keeps the working set flat; the pre-fix whole-map
 /// re-copy made each statement's cost grow with the body length.
 fn flat_body_escript(n: usize) -> String {
-    let mut s = String::from("#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->\n");
+    // Escript source defaults to compile mode, so select the interpreter that
+    // runs `main/1` through `erl_eval` explicitly.
+    let mut s =
+        String::from("#!/usr/bin/env escript\n%%! -noshell\n-mode(interpret).\nmain(_) ->\n");
     for i in 0..n {
         s.push_str(&format!("    run({i}, fun() -> X = {i} * 2, X + 1 end),\n"));
     }

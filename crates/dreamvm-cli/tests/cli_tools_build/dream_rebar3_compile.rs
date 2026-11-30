@@ -174,6 +174,11 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
     )
     .expect("write my_mod_tests.erl");
 
+    // Each engine compiles its own copy of the inputs, so neither starts from
+    // the other's build output.
+    let dream_project = tmp.path().join("dream").join("myapp");
+    copy_dir_all(&project, &dream_project).expect("copy rebar3 project for DREAM");
+
     // rebar3 shells out to `erlc`/`escript`; put DREAM's compat symlinks first
     // on PATH so those subprocesses are DREAM too (mirrors the mix-test flow).
     let syms = compat_path_symlink_dir();
@@ -220,13 +225,13 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         otp.stdout
     );
 
-    // -- DREAM: same project, same commands. --
+    // -- DREAM: same inputs in its own directory, same commands. --
     let mut dream_eunit = std::process::Command::new(&dream_bin);
     dream_eunit
         .arg("escript")
         .arg(&rebar3)
         .arg("eunit")
-        .current_dir(&project)
+        .current_dir(&dream_project)
         .env("PATH", &dream_path)
         .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("DREAMVM_LOG", "warn")
@@ -253,18 +258,20 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
     // -- Pass 2: a deliberately-failing assertion. Both VMs must report the
     // same failure block (the expected/got diff + the {file, line} with the
     // `test/` path component) and the same non-zero exit code. --
-    std::fs::write(
-        project.join("test/fail_tests.erl"),
-        "-module(fail_tests).\n\
-         -include_lib(\"eunit/include/eunit.hrl\").\n\
-         \n\
-         deliberate_fail_test() -> ?assertEqual(5, my_mod:add(2, 2)).\n",
-    )
-    .expect("write fail_tests.erl");
+    for root in [&project, &dream_project] {
+        std::fs::write(
+            root.join("test/fail_tests.erl"),
+            "-module(fail_tests).\n\
+             -include_lib(\"eunit/include/eunit.hrl\").\n\
+             \n\
+             deliberate_fail_test() -> ?assertEqual(5, my_mod:add(2, 2)).\n",
+        )
+        .expect("write fail_tests.erl");
+    }
 
     // The failure block carries the assertion diff and the source location.
     // Stop at the "Finished in ..." line (non-deterministic timing).
-    let failure_block = |out: &str| -> String {
+    let failure_block = |out: &str, root: &Path| -> String {
         let mut block = Vec::new();
         let mut in_block = false;
         for l in out.lines() {
@@ -278,7 +285,10 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
                 block.push(l);
             }
         }
-        block.join("\n")
+        // Each engine runs in its own project directory.
+        block
+            .join("\n")
+            .replace(root.to_str().expect("utf8 project path"), "<project>")
     };
 
     let mut otp_fail = std::process::Command::new(&otp_escript);
@@ -298,7 +308,7 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         "OTP rebar3 eunit with a failing test must exit non-zero\nstdout:\n{}",
         otp_fail.stdout
     );
-    let otp_fail_block = failure_block(&otp_fail.stdout);
+    let otp_fail_block = failure_block(&otp_fail.stdout, &project);
     assert!(
         otp_fail_block.contains("test/fail_tests.erl")
             && otp_fail_block.contains("expected: 5")
@@ -311,7 +321,7 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         .arg("escript")
         .arg(&rebar3)
         .arg("eunit")
-        .current_dir(&project)
+        .current_dir(&dream_project)
         .env("PATH", &dream_path)
         .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("DREAMVM_LOG", "warn")
@@ -327,13 +337,22 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         dream_fail.stdout,
         dream_fail.stderr
     );
-    assert_eq!(
-        dream_fail.status.code(),
-        otp_fail.status.code(),
-        "DREAM rebar3 eunit failure exit code must match OTP's"
+    // A numeric nonzero code from each leg: two signal deaths (no code) must not
+    // pass as equal.
+    let otp_code = otp_fail.status.code();
+    assert!(
+        otp_code.is_some_and(|code| code != 0),
+        "OTP rebar3 eunit failure must exit with a nonzero code, got {:?}",
+        otp_fail.status
     );
     assert_eq!(
-        failure_block(&dream_fail.stdout),
+        dream_fail.status.code(),
+        otp_code,
+        "DREAM rebar3 eunit failure exit code must match OTP's ({:?})",
+        dream_fail.status
+    );
+    assert_eq!(
+        failure_block(&dream_fail.stdout, &dream_project),
         otp_fail_block,
         "DREAM eunit failure block (assertion diff + source path) must match OTP's\n\
          DREAM stdout:\n{}\nDREAM stderr:\n{}",
@@ -360,15 +379,18 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(unix)]
 fn collect_relative_files(base: &Path) -> Vec<PathBuf> {
     fn collect(dir: &Path, base: &Path, acc: &mut Vec<PathBuf>) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Ok(rel) = path.strip_prefix(base) {
-                    acc.push(rel.to_path_buf());
-                }
-                if path.is_dir() {
-                    collect(&path, base, acc);
-                }
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("read template dir {}: {error}", dir.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|error| panic!("read entry of {}: {error}", dir.display()))
+                .path();
+            let rel = path.strip_prefix(base).unwrap_or_else(|error| {
+                panic!("{} outside {}: {error}", path.display(), base.display())
+            });
+            acc.push(rel.to_path_buf());
+            if path.is_dir() {
+                collect(&path, base, acc);
             }
         }
     }

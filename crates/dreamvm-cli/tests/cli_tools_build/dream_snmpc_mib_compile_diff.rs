@@ -33,18 +33,31 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `lib/snmp-*` (versioned) directory in the pinned tree.
+/// The one `lib/snmp-<version>` directory in the pinned tree, or `None` when
+/// the tree has no snmp application. A directory that cannot be read or two
+/// versioned candidates are failures, not absence.
 fn snmp_app_dir(otp_root: &Path) -> Option<PathBuf> {
     let lib = otp_root.join("lib");
-    std::fs::read_dir(&lib)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("snmp-"))
-        })
+    let mut found: Vec<PathBuf> = Vec::new();
+    for entry in
+        std::fs::read_dir(&lib).unwrap_or_else(|error| panic!("read {}: {error}", lib.display()))
+    {
+        let entry =
+            entry.unwrap_or_else(|error| panic!("read entry of {}: {error}", lib.display()));
+        let name = entry.file_name();
+        let versioned = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("snmp-"))
+            .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+        if versioned && entry.path().is_dir() {
+            found.push(entry.path());
+        }
+    }
+    assert!(
+        found.len() <= 1,
+        "ambiguous snmp application directories: {found:?}"
+    );
+    found.pop()
 }
 
 fn tempdir(tag: &str) -> TempDir {
@@ -68,7 +81,8 @@ main([MibsDir, PrivMibs, OutDir]) ->
                    || <<B>> <= crypto:hash(sha256, Bin)],
             io:format("OK ~p ~s~n", [byte_size(Bin), lists:flatten(Hex)]);
         Err ->
-            io:format("ERR ~p~n", [Err])
+            io:format("ERR ~p~n", [Err]),
+            halt(1)
     end,
     halt(0).
 "#;
@@ -122,10 +136,11 @@ fn dream_snmpc_compiles_framework_mib_byte_identical_to_otp() {
     };
     let mibs = snmp_dir.join("mibs");
     let priv_mibs = snmp_dir.join("priv/mibs");
-    if !mibs.join("SNMP-FRAMEWORK-MIB.mib").is_file() {
-        eprintln!("skip: SNMP-FRAMEWORK-MIB.mib not present");
-        return;
-    }
+    assert!(
+        mibs.join("SNMP-FRAMEWORK-MIB.mib").is_file(),
+        "the pinned snmp application must ship SNMP-FRAMEWORK-MIB.mib under {}",
+        mibs.display()
+    );
 
     let dir = tempdir("framework");
     let script = dir.join("snmpc_compile.escript");
@@ -152,6 +167,8 @@ fn dream_snmpc_compiles_framework_mib_byte_identical_to_otp() {
         "sanity: OTP snmpc:compile must succeed; got {:?}",
         otp.stdout
     );
+    assert_eq!(otp.code, 0, "OTP snmpc escript must exit zero");
+    assert_eq!(dream.code, 0, "DREAM snmpc escript must exit zero");
     assert_eq!(
         dream.stdout, otp.stdout,
         "snmpc:compile(SNMP-FRAMEWORK-MIB) .bin diverged: dream={:?} otp={:?} \

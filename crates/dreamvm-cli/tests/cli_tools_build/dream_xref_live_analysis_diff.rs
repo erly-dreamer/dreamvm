@@ -267,6 +267,9 @@ fn write_runner(dir: &Path) -> PathBuf {
     runner
 }
 
+/// The result rows the driver authors: its four phases print 31, 5, 3 and 3.
+const XREF_RESULT_ROWS: usize = 42;
+
 /// Run an escript under `bin` (prefixing `escript` for the dream subcommand) and
 /// return the `tag|term` result lines, in driver order. A result line is exactly
 /// `<tag>|<term>`. A result tag starts with `q:` (a query), `{` (a tuple-mode
@@ -282,6 +285,13 @@ fn run_escript(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn xref escript");
+    assert!(
+        out.status.success(),
+        "xref escript must exit zero, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
@@ -327,10 +337,11 @@ fn dream_xref_live_analysis_matches_otp() {
         &runner,
         &otp_root,
     );
-    assert!(
-        otp_lines.len() >= 40,
-        "sanity: pinned OTP xref battery emitted too few lines ({}); the driver \
-         likely failed before completing -- output:\n{}",
+    assert_eq!(
+        otp_lines.len(),
+        XREF_RESULT_ROWS,
+        "sanity: pinned OTP xref battery must emit every authored result row; the \
+         driver likely failed before completing ({} rows) -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
