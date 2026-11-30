@@ -2250,12 +2250,31 @@ handle_call(hold, _From, S) ->
             .replace("held_turn", "held_refused_turn");
         let driver_erl = r#"
 -module(move_driver).
--export([register/0, register_refused/0, holding/1, release/1, kill/1]).
+-export([register/0, register_refused/0, holding/1, release/1, kill/1, queue_get/1,
+         queued_result/0]).
 
 register() -> dreamvm_grain:register_type(move_custody, #{durability => none}).
 register_refused() -> dreamvm_grain:register_type(move_refused, #{durability => none}).
 holding(Name) -> whereis(Name) =/= undefined.
 release(Name) -> Name ! go, ok.
+queue_get(Id) ->
+    Key = {move_custody, atom_to_binary(Id)},
+    Pid = spawn(fun() ->
+        persistent_term:put(move_queued_result, dreamvm_grain:call(Key, get, 10000))
+    end),
+    wait_waiting(Pid, 100000).
+queued_result() ->
+    case persistent_term:get(move_queued_result, pending) of
+        pending -> pending;
+        3 -> three;
+        _ -> other
+    end.
+wait_waiting(Pid, 0) -> erlang:error({not_waiting, erlang:process_info(Pid, status)});
+wait_waiting(Pid, N) ->
+    case erlang:process_info(Pid, status) of
+        {status, waiting} -> ok;
+        _ -> erlang:yield(), wait_waiting(Pid, N - 1)
+    end.
 kill(Name) ->
     Pid = whereis(Name),
     Ref = erlang:monitor(process, Pid),
@@ -2420,8 +2439,9 @@ kill(Name) ->
             Ok(7)
         );
 
-        // A move whose caller stops waiting while the grain freezes still installs the
-        // grain on the target with its state.
+        // A move started from a runtime that shuts down while the grain freezes still
+        // installs the grain on the target, and the call queued behind the freeze is
+        // answered there.
         let moved_id = &ids[1];
         let moved_key = GrainKey::from_static("move_custody", moved_id);
         assert_eq!(
@@ -2437,16 +2457,26 @@ kill(Name) ->
             })
         };
         wait_holding(&vm1, "held_turn").await;
-        let abandoned = {
+        assert_eq!(
+            eval(&vm1, "queue_get", vec![Atom::known(moved_id.as_str())])
+                .await
+                .as_str(),
+            "ok"
+        );
+        {
             let host = Arc::clone(&host1);
             let key = moved_key.clone();
             let n2 = n2.clone();
-            tokio::spawn(async move { host.migrate_grain_to(&key, &n2).await })
-        };
-        // Let the move ask the grain to freeze, which waits for the held turn.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        abandoned.abort();
-        assert!(abandoned.await.is_err(), "the caller stopped waiting");
+            std::thread::spawn(move || {
+                let caller = tokio::runtime::Runtime::new().expect("caller runtime");
+                let _move = caller.spawn(async move { host.migrate_grain_to(&key, &n2).await });
+                // Let the move ask the grain to freeze, which waits for the held turn.
+                std::thread::sleep(Duration::from_millis(100));
+                drop(caller);
+            })
+            .join()
+            .expect("caller thread");
+        }
         assert_eq!(
             eval(&vm1, "release", vec![Atom::known("held_turn")])
                 .await
@@ -2454,6 +2484,27 @@ kill(Name) ->
             "ok"
         );
         assert_eq!(held.await.unwrap(), Ok(3));
+        let deadline = std::time::Instant::now() + timeout;
+        let queued = loop {
+            let queued = eval(&vm1, "queued_result", vec![]).await;
+            if queued.as_str() != "pending" {
+                break queued;
+            }
+            assert!(std::time::Instant::now() < deadline, "the queued call waits");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(queued.as_str(), "three", "the target answered the queued call");
+        let n2_slot = ring
+            .members()
+            .iter()
+            .find(|m| m.node == n2)
+            .expect("n2 in the ring")
+            .node_slot;
+        assert_eq!(
+            host1.directory().lookup(&moved_key).map(|r| r.node_slot),
+            Some(n2_slot),
+            "n1 routes the key to n2"
+        );
         assert_eq!(
             call("move_custody", moved_id, (Atom::known("add"), 0)).await,
             Ok(3)

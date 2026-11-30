@@ -11528,8 +11528,9 @@ impl GrainHost {
     /// for the move within five seconds, or that the target refuses, reactivates from
     /// storage on its next call, so a BEAM grain without durability loses its state.
     ///
-    /// The move runs to its outcome even if this future is dropped, so a grain is never left
-    /// frozen with no one to finish its handoff.
+    /// The move runs on the VM's runtime to its outcome even if this future is dropped or the
+    /// runtime polling it shuts down, so a grain is never left frozen with no one to finish
+    /// its handoff.
     ///
     /// # Errors
     ///
@@ -11544,8 +11545,13 @@ impl GrainHost {
         let host = Arc::clone(self);
         let key = key.clone();
         let target_node = target_node.clone();
-        let moved =
-            tokio::spawn(async move { host.migrate_grain_now(&key, &target_node).await }).await;
+        // On the VM's own runtime, so a caller on a shorter-lived runtime cannot end it.
+        let runtime = self
+            .tokio_handle_opt()
+            .ok_or_else(|| GrainError::HandoffFailed("no Tokio runtime for the move".into()))?;
+        let moved = runtime
+            .spawn(async move { host.migrate_grain_now(&key, &target_node).await })
+            .await;
         match moved {
             Ok(moved) => moved,
             Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
