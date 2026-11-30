@@ -1928,6 +1928,10 @@ mod tests {
             f.write_str("an owned string")
         }
 
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<String, E> {
+            Err(E::custom("text arrived through a borrowed-text event"))
+        }
+
         fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
             Ok(v)
         }
@@ -1986,27 +1990,27 @@ mod tests {
     fn variants_without_existing_atoms_round_trip_as_binary_tags() {
         #[derive(Debug, PartialEq, Serialize, Deserialize)]
         enum BinaryTagged {
-            BinTagUnit,
-            BinTagTuple(i64, i64),
-            BinTagRecord { bin_tag_field: i64 },
+            Lonely,
+            Paired(i64, i64),
+            Recorded { bin_tag_field: i64 },
         }
 
         with_serde_env(|env| {
-            let unit = to_term(env, BinaryTagged::BinTagUnit).unwrap();
+            let unit = to_term(env, BinaryTagged::Lonely).unwrap();
             assert!(unit.is_binary(), "absent atom falls back to a binary tag");
             assert_eq!(
                 from_term::<BinaryTagged>(unit).unwrap(),
-                BinaryTagged::BinTagUnit
+                BinaryTagged::Lonely
             );
 
-            let tuple = to_term(env, BinaryTagged::BinTagTuple(1, 2)).unwrap();
+            let tuple = to_term(env, BinaryTagged::Paired(1, 2)).unwrap();
             assert!(tuple_elem(tuple, 0).unwrap().is_binary());
             assert_eq!(
                 from_term::<BinaryTagged>(tuple).unwrap(),
-                BinaryTagged::BinTagTuple(1, 2)
+                BinaryTagged::Paired(1, 2)
             );
 
-            let record = BinaryTagged::BinTagRecord { bin_tag_field: 3 };
+            let record = BinaryTagged::Recorded { bin_tag_field: 3 };
             let term = to_term(env, &record).unwrap();
             assert!(term.map_get(atoms::__struct__()).unwrap().is_binary());
             assert_eq!(from_term::<BinaryTagged>(term).unwrap(), record);
