@@ -474,9 +474,19 @@ impl BuildManifest {
         })?;
         let eff = &resolved.effective;
         enforce_application_bundle_limits(eff.applications.len(), 0, 0, 0)?;
-        parse_target_triple(&resolved.active_target).map_err(|error| {
-            BuildError::BadEntry(format!("{error} (set by DREAMVM_TARGET or [build] target)"))
-        })?;
+        // `--target` is checked as it is parsed; the other sources are checked here.
+        if parse_target_triple(&resolved.active_target).is_err() {
+            let field = if env.target.is_some() {
+                "DREAMVM_TARGET"
+            } else {
+                "build.target"
+            };
+            return Err(BuildError::Config(UnifiedConfigError::InvalidSetting {
+                field: field.to_owned(),
+                value: resolved.active_target.clone(),
+                expected: "a Rust target triple such as x86_64-unknown-linux-musl",
+            }));
+        }
 
         let mut beam_projects = Vec::with_capacity(eff.beam_projects.len());
         for spec in &eff.beam_projects {
@@ -4698,7 +4708,10 @@ mod tests {
         })
         .unwrap_err()
         .to_string();
-        assert!(error.contains("is not a Rust target triple"), "{error}");
+        assert!(
+            error.contains("invalid `DREAMVM_TARGET` value `../escape`"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -5307,7 +5320,10 @@ mod tests {
         .unwrap();
         discover_rust_crates(&mut manifest, root).unwrap();
         let toml = generate_cargo_toml(&manifest, root, &root.join("build/dreamvm"));
-        assert!(toml.contains("acme-native = { path = \"../../native/acme\" }"), "{toml}");
+        assert!(
+            toml.contains("acme-native = { path = \"../../native/acme\" }"),
+            "{toml}"
+        );
         let main = generate_main_rs(
             &manifest,
             "x86_64-unknown-linux-gnu",
@@ -5838,7 +5854,10 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(missing.contains("built without `embedded-elixir`"), "{missing}");
+        assert!(
+            missing.contains("built without `embedded-elixir`"),
+            "{missing}"
+        );
         assert!(
             !runtimes
                 .join(format!("otp-{}.zip", sha256_hex(b"other-otp-bytes")))
