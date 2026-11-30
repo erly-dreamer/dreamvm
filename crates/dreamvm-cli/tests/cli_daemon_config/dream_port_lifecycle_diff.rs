@@ -1083,6 +1083,48 @@ failure(Operation, Target, Options) ->
     );
 }
 
+/// `stream` clears the packet width only; line buffering is a separate setting,
+/// and the two conflict only if both are still set after every option is read.
+///
+/// `erl_bif_port.c` keeps `linebuf` and `packet_bytes` apart, `stream` sets
+/// `packet_bytes = 0`, and `(linebuf && packet_bytes)` is the sole conflict
+/// test. So `[line, stream]` is still line mode and `[{packet, 2}, stream,
+/// line]` is accepted, while `[{packet, 2}, line]` is refused.
+#[test]
+fn stream_clears_the_packet_width_but_not_line_mode_like_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!(
+            "skip: stream_clears_the_packet_width_but_not_line_mode_like_otp requires mise-pinned OTP"
+        );
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "framing-options",
+        r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Cases = [{"line_stream", [line, stream]},
+             {"packet_stream_line", [{packet, 2}, stream, line]},
+             {"packet_stream", [{packet, 2}, stream]},
+             {"line_n_stream", [{line, 4}, stream]},
+             {"line_packet", [line, {packet, 2}]},
+             {"packet_line", [{packet, 2}, line]},
+             {"stream_packet", [stream, {packet, 2}]}],
+    [io:format("~s=~p~n", [Label, probe(Opts)]) || {Label, Opts} <- Cases],
+    halt(0).
+probe(Opts) ->
+    try open_port({spawn_executable, "/bin/cat"}, [use_stdio | Opts]) of
+        P ->
+            true = port_command(P, "abcdef\ngh\n"),
+            R = receive {P, {data, D}} -> D after 2000 -> timeout end,
+            port_close(P),
+            R
+    catch C:E -> {C, E} end.
+"#,
+    );
+}
+
 /// Exercise the original Port link cohort in both signal directions, including
 /// an unlinked controlling owner that dies before another process closes it.
 #[test]

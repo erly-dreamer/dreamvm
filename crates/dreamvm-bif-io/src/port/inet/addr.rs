@@ -130,12 +130,21 @@ pub(crate) fn decode(
                 .get(2..18)
                 .and_then(|a| a.try_into().ok())
                 .ok_or("einval")?;
+            // The flow info and scope id are optional; only a complete word is
+            // read, and only a complete word counts as used.
             let word = |i: usize| {
                 rest.get(i..i + 4)
-                    .map_or(0, |w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
+                    .map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
             };
-            let addr = SocketAddrV6::new(Ipv6Addr::from(a), port(rest)?, word(18), word(22));
-            Ok((Addr::Ip(addr.into()), buf.len().min(27)))
+            let (flow, scope) = (word(18), word(22));
+            let addr = SocketAddrV6::new(
+                Ipv6Addr::from(a),
+                port(rest)?,
+                flow.unwrap_or(0),
+                scope.unwrap_or(0),
+            );
+            let used = 19 + 4 * usize::from(flow.is_some()) + 4 * usize::from(scope.is_some());
+            Ok((Addr::Ip(addr.into()), used))
         }
         3 | 4 => {
             let p = port(rest)?;
@@ -145,7 +154,8 @@ pub(crate) fn decode(
                 Some(Family::Inet) => Ipv4Addr::LOCALHOST.into(),
                 Some(Family::Inet6) if any => Ipv6Addr::UNSPECIFIED.into(),
                 Some(Family::Inet6) => Ipv6Addr::LOCALHOST.into(),
-                _ => return Err("eafnosupport"),
+                // `inet_set_address` answers a socket of any other family `einval`.
+                _ => return Err("einval"),
             };
             Ok((Addr::Ip(SocketAddr::new(ip, p)), 3))
         }
@@ -349,6 +359,10 @@ mod tests {
             panic!("an IPv6 address: {addr:?}");
         };
         assert_eq!(v6.scope_id(), 0);
+        // A word cut short is not read and not counted as used.
+        for (len, used) in [(19, 19), (21, 19), (23, 23), (25, 23), (27, 27)] {
+            assert_eq!(decode(None, &req[..len]).unwrap().1, used, "{len} bytes");
+        }
         assert_eq!(decode(None, &req[..18]).unwrap_err(), "einval");
     }
 
@@ -363,7 +377,7 @@ mod tests {
         assert_eq!(encoded(&v6), reply);
         assert_eq!(
             decode(Some(Family::Local), &[4, 0, 7]).unwrap_err(),
-            "eafnosupport"
+            "einval"
         );
     }
 
@@ -433,7 +447,11 @@ mod tests {
 
     #[test]
     fn any_takes_the_socket_family() {
-        assert_eq!(decode(None, &[3, 0, 0]).unwrap_err(), "eafnosupport");
+        assert_eq!(decode(None, &[3, 0, 0]).unwrap_err(), "einval");
+        assert_eq!(
+            decode(Some(Family::Local), &[3, 0, 0]).unwrap_err(),
+            "einval"
+        );
         let (any, _) = decode(Some(Family::Inet6), &[3, 0, 9]).unwrap();
         assert_eq!(any, Addr::Ip((Ipv6Addr::UNSPECIFIED, 9).into()));
         assert_eq!(decode(None, &[1, 0, 0, 1]).unwrap_err(), "einval");
