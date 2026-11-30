@@ -2427,7 +2427,9 @@ mod failed_journal_turns {
         DurabilityMode, GrainError, GrainKey, GrainOptions, GrainStorageAdapter,
         InMemoryGrainStore, JournalFilter, JournalRecord,
     };
-    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec, SyncGrainCtx, SyncGrainSpec};
+    #[cfg(feature = "tokio")]
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
+    use dreamvm_host_runtime::grain_host::{SyncGrainCtx, SyncGrainSpec};
 
     use super::standalone_host;
 
@@ -2467,8 +2469,10 @@ mod failed_journal_turns {
     }
 
     /// The async twin of [`SyncRefuser`].
+    #[cfg(feature = "tokio")]
     struct AsyncRefuser;
 
+    #[cfg(feature = "tokio")]
     impl GrainSpec for AsyncRefuser {
         const GRAIN_TYPE: &'static str = "async_refuser";
         const OPTIONS: GrainOptions = JOURNAL;
@@ -2529,8 +2533,10 @@ mod failed_journal_turns {
     }
 
     /// The async twin of [`SyncUnjournaledCasts`].
+    #[cfg(feature = "tokio")]
     struct AsyncUnjournaledCasts;
 
+    #[cfg(feature = "tokio")]
     impl GrainSpec for AsyncUnjournaledCasts {
         const GRAIN_TYPE: &'static str = "async_unjournaled_casts";
         const OPTIONS: GrainOptions = CALLS_ONLY;
@@ -2578,6 +2584,7 @@ mod failed_journal_turns {
         assert_eq!(grain.call_blocking((), timeout), Ok(0), "reactivates");
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn async_unjournaled_cast_effects_leave_no_journal_records() {
         let timeout = Duration::from_secs(1);
@@ -2639,6 +2646,7 @@ mod failed_journal_turns {
         assert_eq!(grain.call_blocking(0, timeout), Ok(6));
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn async_failed_turn_aborts_and_the_grain_reactivates() {
         let timeout = Duration::from_secs(1);

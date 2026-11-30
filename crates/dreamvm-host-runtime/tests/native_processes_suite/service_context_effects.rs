@@ -152,6 +152,7 @@ fn service_callbacks_queue_messages_timers_and_monitors() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+#[cfg(feature = "tokio")]
 #[test]
 fn an_async_initializer_calls_another_service() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");

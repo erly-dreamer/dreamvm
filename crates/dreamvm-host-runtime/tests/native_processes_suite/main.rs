@@ -1,9 +1,12 @@
 //! Consolidated `dreamvm-host-runtime` native-processes integration suite.
 
 mod async_effect_cancellation;
+#[cfg(feature = "tokio")]
 mod async_service_init;
+#[cfg(feature = "tokio")]
 mod async_tokio_context;
 mod core_polyglot_homes_and_hosts;
+#[cfg(feature = "fiber")]
 mod duration_max;
 mod environment_config;
 mod native_home_semantics;
@@ -18,5 +21,6 @@ mod supervisor_restart_limits;
 mod supervisor_same_shard;
 mod timeouts_never_fire_early;
 mod typed_hibernation;
+#[cfg(feature = "tokio")]
 mod typed_init_timeout;
 mod with_process;

@@ -10674,12 +10674,14 @@ mod custody_unit_tests {
     #[cfg(not(feature = "tokio"))]
     #[test]
     fn non_tokio_abandoned_birth_wait_and_async_call_release_state_promptly() {
-        struct NoopWake;
-        impl std::task::Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
+        /// A waker with its own `Arc`, so the test can count who still holds it.
+        struct CountedWake(AtomicBool);
+        impl std::task::Wake for CountedWake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
         }
-        let waker = core::task::Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(core::task::Waker::noop());
 
         let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
         let node = vm.node().clone();
@@ -10699,7 +10701,7 @@ mod custody_unit_tests {
         // and unregisters distinct cancelled wakers on future drop.
         let mut distinct_wakers = Vec::new();
         for _ in 0..8 {
-            let wake_handle = Arc::new(NoopWake);
+            let wake_handle = Arc::new(CountedWake(AtomicBool::new(false)));
             let distinct_waker = core::task::Waker::from(Arc::clone(&wake_handle));
             let mut distinct_cx = Context::from_waker(&distinct_waker);
             {

@@ -21,17 +21,22 @@ use dreamvm_core_actor::GenCallFrom;
 use dreamvm_core_word::RawWord;
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::EvalError;
+#[cfg(feature = "tokio")]
+use dreamvm_host_runtime::core_host::CoreAsyncCtx;
 use dreamvm_host_runtime::core_host::{
-    CoreAsyncCtx, CoreCallReply, CoreCastAction, CoreDeferredReply, CoreFiberCoroutine,
-    CoreFiberCtx, CoreFiberStep, CoreProcessSpec, CoreRecvTimeoutError, CoreScopeError,
-    CoreServiceCtx, CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError, CoreTypedService,
-    CoreVm, CoreVmConfig, ProcessDest,
+    CoreCallReply, CoreCastAction, CoreDeferredReply, CoreFiberCoroutine, CoreFiberCtx,
+    CoreFiberStep, CoreProcessSpec, CoreRecvTimeoutError, CoreScopeError, CoreServiceCtx,
+    CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError, CoreTypedService, CoreVm,
+    CoreVmConfig, ProcessDest,
 };
+#[cfg(any(feature = "tokio", feature = "fiber"))]
 use dreamvm_host_runtime::errors::CallError;
 use dreamvm_nif::{BeamDecode, BeamEncode};
 use dreamvm_resources::NifResource;
 use dreamvm_resources::core_resource::{CoreOnOwnerDown, CoreResource};
-use erly_symbols::{Atom, Pid};
+#[cfg(feature = "fiber")]
+use erly_symbols::Atom;
+use erly_symbols::Pid;
 
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::core_host::{
@@ -116,6 +121,7 @@ impl CoreTypedService for EchoAddService {
     }
 }
 
+#[cfg(feature = "tokio")]
 #[test]
 fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
     for vm in boot_native_and_default_vms(|| {
@@ -932,8 +938,10 @@ fn core_same_pid_rust_to_beam_apply_across_homes() {
 
 /// Request 1 panics in `handle_call`; 2 stops with reply `7` through a panicking
 /// `terminate`; 3 stops without a reply through a panicking `terminate`.
+#[cfg(feature = "fiber")]
 struct FragileCoreService;
 
+#[cfg(feature = "fiber")]
 impl CoreTypedService for FragileCoreService {
     type CallReq = i64;
     type CallReply = i64;
@@ -963,6 +971,7 @@ impl CoreTypedService for FragileCoreService {
     }
 }
 
+#[cfg(feature = "fiber")]
 #[test]
 fn core_typed_service_panics_exit_with_rust_panic_message() {
     for vm in boot_native_and_default_vms(|| CoreVmConfig::new().schedulers(2)) {
