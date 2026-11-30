@@ -60,6 +60,8 @@ loop(State) ->
             receive after infinity -> ok end;
         {boot_done, BootPid, Result} ->
             loop(boot_done(BootPid, Result, State));
+        {'DOWN', MRef, process, BootPid, Reason} ->
+            loop(boot_down(MRef, BootPid, Reason, State));
         {'EXIT', _, _} ->
             loop(State);
         {From, Request} when is_pid(From) ->
@@ -125,7 +127,9 @@ handle(From, {boot, _Script}, #{boot := _} = State) ->
     State;
 handle(From, {boot, Script}, State) ->
     Init = self(),
-    BootPid = spawn(fun() ->
+    %% The monitor answers the caller when the boot process dies before it
+    %% reports, as from an apply that kills it.
+    {BootPid, MRef} = spawn_monitor(fun() ->
                             Result = try dreamvm_boot_driver:run(Script) of
                                          _ -> ok
                                      catch
@@ -134,7 +138,7 @@ handle(From, {boot, Script}, State) ->
                                      end,
                             Init ! {boot_done, self(), Result}
                     end),
-    State#{boot => {From, BootPid, Script}};
+    State#{boot => {From, BootPid, MRef, Script}};
 handle(From, {shutdown, Timeout}, State) ->
     Result = shutdown_kernel(State, Timeout),
     %% As init's kill_all_pids/2 before halt: the VM is ending, so every
@@ -145,7 +149,8 @@ handle(From, {shutdown, Timeout}, State) ->
 handle(_From, _Request, State) ->
     State.
 
-boot_done(BootPid, Result, #{boot := {From, BootPid, Script}, kernel := Kernel} = State) ->
+boot_done(BootPid, Result, #{boot := {From, BootPid, MRef, Script}, kernel := Kernel} = State) ->
+    erlang:demonitor(MRef, [flush]),
     %% The boot process started these and is their parent; kept newest
     %% first, the order init shuts them down in.
     Started = [{Name, Pid, BootPid} || {kernel_process, Name, _} <- Script,
@@ -153,6 +158,12 @@ boot_done(BootPid, Result, #{boot := {From, BootPid, Script}, kernel := Kernel} 
     From ! {init, Result},
     maps:remove(boot, State#{kernel := lists:reverse(Started) ++ Kernel});
 boot_done(_BootPid, _Result, State) ->
+    State.
+
+boot_down(MRef, BootPid, Reason, #{boot := {From, BootPid, MRef, _Script}} = State) ->
+    From ! {init, {error, {boot_process_exit, Reason}}},
+    maps:remove(boot, State);
+boot_down(_MRef, _BootPid, _Reason, State) ->
     State.
 
 %% init.erl's shutdown/4 and shutdown_kernel_pid/4: each kernel process but

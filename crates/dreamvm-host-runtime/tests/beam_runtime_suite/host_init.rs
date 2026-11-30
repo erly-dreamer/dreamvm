@@ -240,8 +240,8 @@ stop(_State) ->
 }
 
 const HOST_INIT_PROBE: &str = r#"-module(host_init_probe).
--export([second_start/0, malformed_boot/0, overlapping_boot/0, stubborn_shutdown/1,
-         stub/2]).
+-export([second_start/0, malformed_boot/0, overlapping_boot/0, killed_boot/0,
+         kill_self/0, stubborn_shutdown/1, stub/2]).
 
 second_start() ->
     Init = whereis(init),
@@ -261,6 +261,14 @@ overlapping_boot() ->
     Second = dreamvm_host_init:boot([]),
     First = receive {first, R} -> R after 5000 -> no_reply end,
     {First, Second}.
+
+%% A boot whose process is killed mid-script answers, and the next boot runs.
+killed_boot() ->
+    First = dreamvm_host_init:boot([{apply, {host_init_probe, kill_self, []}}]),
+    {First, dreamvm_host_init:boot([])}.
+
+kill_self() ->
+    exit(self(), kill).
 
 stubborn_shutdown(Timeout) ->
     ok = dreamvm_host_init:boot([{kernel_process, stubborn, {host_init_probe, stub, [stubborn, never]}},
@@ -325,6 +333,22 @@ fn init_start_and_boot_report_failures_and_refuse_overlap() {
         .expect("overlapping boots return");
     assert_eq!(first, atom("ok"));
     assert_eq!(second, (atom("error"), atom("already_booting")));
+
+    // A boot process killed before it reports answers its caller and frees the next boot.
+    let (killed, next): ((Atom, (Atom, Atom)), Atom) = vm
+        .node()
+        .eval_blocking::<i64, _>(
+            "host_init_probe",
+            "killed_boot",
+            &[],
+            Duration::from_secs(3),
+        )
+        .expect("a killed boot returns");
+    assert_eq!(
+        killed,
+        (atom("error"), (atom("boot_process_exit"), atom("killed")))
+    );
+    assert_eq!(next, atom("ok"));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
