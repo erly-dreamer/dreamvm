@@ -21,10 +21,6 @@ use crate::erl_ast::type_expr::{FunctionTypeShape, TypeConstraint, TypeExpr};
 /// - **Anno erasure.** Every [`Anno`] is replaced with
 ///   [`Anno::default()`]. The pretty-printer emits no line numbers
 ///   and OTP assigns its own on recompile.
-/// - **Literal canonicalisation.** `Cons` chains of non-negative
-///   `Integer` codepoints terminated by `Nil` are collapsed to
-///   [`Expr::String`], so a string and the integer list it denotes
-///   compare equal.
 /// - **Char canonicalisation.** [`Expr::Char`] and [`TypeExpr::Char`]
 ///   are collapsed to the integer form, matching how OTP re-parses
 ///   the pretty-printer's integer output.
@@ -397,11 +393,7 @@ fn normalise_qualifier(q: Qualifier) -> Qualifier {
     }
 }
 
-/// Normalise an expression: erase annos and canonicalise literals.
-///
-/// Literal canonicalisation: Cons chains of Integer codepoints terminated
-/// by Nil are collapsed to Expr::String, so a string and the integer list
-/// it denotes compare equal.
+/// Normalise an expression: erase annos and collapse `Char` to `Integer`.
 fn normalise_expr(expr: Expr) -> Expr {
     match expr {
         Expr::Atom { value, .. } => Expr::Atom {
@@ -629,28 +621,7 @@ fn normalise_cons(head: Expr, tail: Expr) -> Expr {
                 current = *tail;
             }
             tail => {
-                let mut result = match tail {
-                    Expr::Nil { .. } => {
-                        let mut codepoints = Vec::new();
-                        while let Some(codepoint) = heads.last().and_then(integer_expr_codepoint) {
-                            heads.pop();
-                            codepoints.push(codepoint);
-                        }
-                        codepoints.reverse();
-
-                        if codepoints.is_empty() {
-                            Expr::Nil {
-                                anno: Anno::default(),
-                            }
-                        } else {
-                            Expr::String {
-                                value: codepoints,
-                                anno: Anno::default(),
-                            }
-                        }
-                    }
-                    tail => normalise_expr(tail),
-                };
+                let mut result = normalise_expr(tail);
 
                 for head in heads.into_iter().rev() {
                     result = Expr::Cons {
@@ -662,15 +633,6 @@ fn normalise_cons(head: Expr, tail: Expr) -> Expr {
                 return result;
             }
         }
-    }
-}
-
-fn integer_expr_codepoint(expr: &Expr) -> Option<u32> {
-    match expr {
-        Expr::Integer { value, .. } if *value >= 0 && *value <= u32::MAX as i64 => {
-            Some(*value as u32)
-        }
-        _ => None,
     }
 }
 
@@ -735,36 +697,22 @@ mod tests {
         }
     }
 
+    /// A string and the integer list it denotes are different AST shapes
+    /// and stay different: the printer always writes a string literal, so
+    /// a string that came back as a list is a printer regression.
     #[test]
-    fn mixed_cons_keeps_maximal_integer_string_suffix() {
-        let expr = cons(
-            Expr::Var {
-                name: "Head".parse().expect("atom"),
+    fn integer_list_does_not_compare_equal_to_a_string() {
+        let list = cons(
+            integer(65),
+            Expr::Nil {
                 anno: Anno::default(),
             },
-            cons(
-                integer(65),
-                cons(
-                    integer(0x1f600),
-                    Expr::Nil {
-                        anno: Anno::default(),
-                    },
-                ),
-            ),
         );
-
-        let normalised = normalise_expr(expr);
-        let Expr::Cons { head, tail, .. } = normalised else {
-            panic!("mixed list must remain a cons");
+        let string = Expr::String {
+            value: vec![65],
+            anno: Anno::default(),
         };
-        assert!(matches!(*head, Expr::Var { .. }));
-        assert_eq!(
-            *tail,
-            Expr::String {
-                value: vec![65, 0x1f600],
-                anno: Anno::default(),
-            }
-        );
+        assert_ne!(normalise_expr(list), normalise_expr(string));
     }
 
     #[test]

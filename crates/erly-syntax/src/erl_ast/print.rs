@@ -5,7 +5,7 @@
 //! source through OTP's `erl_parse` yields a form list that compares
 //! equal to the original after
 //! [`for_equivalence`](crate::erl_ast::for_equivalence) normalisation
-//! (anno-erased AST with literal canonicalisation; parenthesisation
+//! (anno-erased AST with characters read as integers; parenthesisation
 //! differences ignored).
 
 use std::fmt::{self, Write as _};
