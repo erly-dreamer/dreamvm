@@ -1401,10 +1401,16 @@ impl ClosedCoreSocketInfo {
     }
 }
 
-/// Two-state ColdRef-custodied socket entry inside [`SharedColdResourceTable`]:
-/// `Open(Arc<CoreSocketResource>)` transitions in-place to `Closed(ClosedCoreSocketInfo)` on
-/// `socket:close/1` or owner exit (immediately closing the OS FD and freeing `CoreSocketResource`),
-/// while retaining `ClosedCoreSocketInfo` only until GC sweeps the last BEAM `$socket` handle.
+/// Two-state socket entry inside [`SharedColdResourceTable`].
+///
+/// `socket:close/1` or owner exit closes the socket's own descriptor, drops the
+/// registry's poll duplicate, and switches the slot from `Open` to `Closed`,
+/// which keeps only [`ClosedCoreSocketInfo`] until GC sweeps the last BEAM
+/// `$socket` handle. The kernel socket can outlive that briefly: a reactor
+/// poll snapshot taken before the close holds its own reference to the
+/// duplicate until the snapshot is dropped, and callers that already looked
+/// the resource up hold their `Arc` until they return. A descriptor adopted
+/// with `dup => false` is released, never closed.
 enum CoreSocketSlotState {
     Open(Arc<CoreSocketResource>),
     Closed(Box<ClosedCoreSocketInfo>),
@@ -1935,6 +1941,8 @@ impl CoreSocketRegistry {
                 .reactor_wake_tx
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The pipe is nonblocking and owned here, so the only expected
+            // failure is `EAGAIN`: a full pipe, which already holds a wake.
             if let Some(ref tx) = *guard {
                 let _ = rustix::io::write(tx, &[1u8]);
             }
@@ -2987,6 +2995,7 @@ fn run_core_socket_reactor(
     let mut superseded: Vec<(ColdHandleId, u64)> = Vec::new();
     let mut watched: Vec<(ColdHandleId, PollTargetFd, libc::c_short)> = Vec::new();
     let mut ready_events: Vec<(ColdHandleId, libc::c_short)> = Vec::new();
+    let mut poll_fds: Vec<libc::pollfd> = Vec::new();
     loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -3070,29 +3079,32 @@ fn run_core_socket_reactor(
         }
 
         ready_events.clear();
-        {
-            let mut poll_fds = Vec::with_capacity(1 + watched.len());
+        poll_fds.clear();
+        poll_fds.push(libc::pollfd {
+            fd: rx_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for (_, fd, events) in &watched {
             poll_fds.push(libc::pollfd {
-                fd: rx_fd.as_raw_fd(),
-                events: libc::POLLIN,
+                fd: fd.raw_fd(),
+                events: *events,
                 revents: 0,
             });
-            for (_, fd, events) in &watched {
-                poll_fds.push(libc::pollfd {
-                    fd: fd.raw_fd(),
-                    events: *events,
-                    revents: 0,
-                });
-            }
-            let _ = crate::net::raw_sockopt::poll_ordinals(&mut poll_fds, -1);
-            for (idx, (id, _, _)) in watched.iter().enumerate() {
-                if let Some(pfd) = poll_fds.get(idx + 1)
-                    && pfd.revents != 0
-                {
-                    ready_events.push((*id, pfd.revents));
-                }
+        }
+        match crate::net::raw_sockopt::poll_ordinals(&mut poll_fds, -1) {
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+            Err(_) => break,
+        }
+        for (idx, (id, _, _)) in watched.iter().enumerate() {
+            if let Some(pfd) = poll_fds.get(idx + 1)
+                && pfd.revents != 0
+            {
+                ready_events.push((*id, pfd.revents));
             }
         }
+        // Drops the snapshot's references to its watched descriptors.
         watched.clear();
 
         if ready_events.is_empty() || stop.load(Ordering::Acquire) {
