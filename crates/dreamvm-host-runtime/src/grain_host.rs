@@ -12095,8 +12095,9 @@ impl GrainHost {
         let mut registered_forward_ids: Vec<u64> = Vec::new();
         let transfer_outcome: Result<ClusterGrainResidence, GrainError> = async {
             // A durable grain's frozen state is stored at the next epoch before the target
-            // sees it. When the move fails, the next activation here fences that epoch and
-            // loads the state, which also fences out a target that did install the grain.
+            // sees it. When the move fails, the next activation that reads this store fences
+            // that epoch and loads the state, which also fences out a target that did install
+            // the grain. A node with a store of its own cannot see this state.
             let new_epoch = match beam_actor.options.durability {
                 DurabilityMode::None => GrainEpoch(frozen.from_epoch.as_u64().saturating_add(1)),
                 DurabilityMode::Snapshot | DurabilityMode::Journal => {
