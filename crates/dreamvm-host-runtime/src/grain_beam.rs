@@ -12,7 +12,7 @@
 //! - rolling `v1 -> v2` `upcast/2` + `upcast_entry/2` + background `rewrite/1`,
 //! - polyglot `Rust <-> Erlang/Elixir` grain calls locally and across multi-node clusters.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -492,6 +492,9 @@ pub(crate) struct BeamGrainState {
     actors_by_token: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
     stubs: Mutex<HashMap<GrainKey, u64>>,
     pending_rewrites: Mutex<HashMap<(GrainKey, u64), LoadedGrainRecord>>,
+    /// Every activation, visited a few at a time by the host's ticker so that one whose
+    /// process exited is retired without waiting for its next call.
+    exit_sweep: Mutex<VecDeque<Weak<BeamGrainActor>>>,
 }
 
 impl BeamGrainState {
@@ -506,6 +509,7 @@ impl BeamGrainState {
             actors_by_token: Mutex::new(HashMap::new()),
             stubs: Mutex::new(HashMap::new()),
             pending_rewrites: Mutex::new(HashMap::new()),
+            exit_sweep: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -1582,6 +1586,11 @@ fn spawn_beam_grain_actor_process(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(init_token, Arc::clone(&actor));
+    host.beam
+        .exit_sweep
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back(Arc::downgrade(&actor));
 
     let mod_atom = atoms.intern("dreamvm_grain");
     let fun_atom = atoms.intern("__actor_boot__");
@@ -1629,6 +1638,68 @@ impl GrainHost {
                 .beam
                 .vm_handles()
                 .is_some_and(|(_, dir, _, _)| dir.is_alive(actor.pid))
+    }
+
+    /// Retire `actor` if its process exited while it still owned its grain, as when another
+    /// process killed it: it leaves every registry, a turn it was running fails with
+    /// [`GrainError::HandoffFailed`] and is not retried, and mail it never ran gets
+    /// [`GrainError::GrainNotFound`], so its callers reach a new activation.
+    pub(crate) fn retire_exited_beam_actor(&self, actor: &BeamGrainActor) {
+        if self.beam_actor_runs(actor) {
+            return;
+        }
+        let Some((atoms, dir, _, nodes)) = self.beam.vm_handles() else {
+            return;
+        };
+        self.directory()
+            .invalidate_if_epoch_at_most(&actor.key, actor.epoch);
+        if actor.owns_grain() && !actor.zombie_killed.swap(true, Ordering::AcqRel) {
+            settle_stopped_beam_actor(
+                self,
+                actor,
+                &atoms,
+                &dir,
+                &nodes,
+                &GrainError::HandoffFailed("the BEAM grain activation exited during the turn".into()),
+                &GrainError::GrainNotFound,
+            );
+        } else {
+            self.beam.unregister_actor(actor);
+        }
+    }
+
+    /// Visit the next few activations in turn and retire those whose process exited. Each
+    /// call does a fixed amount of work however many grains are resident.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn sweep_exited_beam_actors(&self) {
+        const PER_SWEEP: usize = 16;
+        for _ in 0..PER_SWEEP {
+            let Some(next) = self
+                .beam
+                .exit_sweep
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+            else {
+                return;
+            };
+            // An activation that is gone, or has left the registries, needs no more visits.
+            let Some(actor) = next.upgrade() else {
+                continue;
+            };
+            if self.beam.actor_for_token(actor.init_token).is_none() {
+                continue;
+            }
+            if self.beam_actor_runs(&actor) {
+                self.beam
+                    .exit_sweep
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(next);
+            } else {
+                self.retire_exited_beam_actor(&actor);
+            }
+        }
     }
 
     /// Answer the merges queued on or running in an exited activation of `key`, which will
@@ -1770,23 +1841,37 @@ impl GrainHost {
             self.retire_healed_beam_branch(&branch);
         }
 
-        // The live resident, after retiring one that can no longer take turns.
+        // The live resident, after dropping one that can no longer take turns. One whose
+        // process exited is returned as `Err` to retire once the registry is unlocked.
         let live_resident = |residents: &mut HashMap<GrainKey, Arc<BeamGrainActor>>| {
-            let existing = residents.get(key)?;
-            if (dir.is_alive(existing.pid) && existing.owns_grain()) || existing.hands_off_now() {
-                return Some(Arc::clone(existing));
+            let Some(existing) = residents.get(key) else {
+                return Ok(None);
+            };
+            if existing.hands_off_now() {
+                return Ok(Some(Arc::clone(existing)));
+            }
+            if !dir.is_alive(existing.pid) {
+                return Err(Arc::clone(existing));
+            }
+            if existing.owns_grain() {
+                return Ok(Some(Arc::clone(existing)));
             }
             residents.remove(key);
             self.directory().invalidate(key);
-            None
+            Ok(None)
         };
         {
             let mut residents = self.lock_for_activation(&self.beam.residents, key);
             if self.is_stopped() {
                 return Err(GrainError::GrainNotFound);
             }
-            if let Some(existing) = live_resident(&mut residents) {
-                return Ok(existing);
+            match live_resident(&mut residents) {
+                Ok(Some(existing)) => return Ok(existing),
+                Ok(None) => {}
+                Err(exited) => {
+                    drop(residents);
+                    self.retire_exited_beam_actor(&exited);
+                }
             }
         }
 
@@ -1802,8 +1887,15 @@ impl GrainHost {
         if self.is_stopped() {
             return Err(GrainError::GrainNotFound);
         }
-        if let Some(existing) = live_resident(&mut residents) {
-            return Ok(existing);
+        match live_resident(&mut residents) {
+            Ok(Some(existing)) => return Ok(existing),
+            Ok(None) => {}
+            // It exited while the registry was unlocked: retire it and resolve again.
+            Err(exited) => {
+                drop(residents);
+                self.retire_exited_beam_actor(&exited);
+                return self.resolve_or_activate_beam(key);
+            }
         }
 
         // Enforce per-type activation concurrency cap (`max_concurrent_activations`).
@@ -2415,13 +2507,30 @@ fn abort_beam_actor_as_zombie(
     if !actor.zombie_killed.swap(true, Ordering::AcqRel) {
         host.record_stale_epoch_kill_pub(&actor.key, actor.epoch);
     }
+    settle_stopped_beam_actor(host, actor, atoms, dir, nodes, err, err);
+    let evict = DetachedTerm::immediate(RawWord::atom(atoms.intern("evict_zombie")));
+    send_ctrl_to_actor(atoms, dir, actor.pid, evict);
+}
+
+/// Unregister the stopped activation `actor` and answer its work: the turns it started, and
+/// the callers coalesced on them, fail with `turn_err`; the mail it never ran, its merge, and
+/// later mail that reaches it fail with `queued_err`.
+fn settle_stopped_beam_actor(
+    host: &GrainHost,
+    actor: &BeamGrainActor,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    turn_err: &GrainError,
+    queued_err: &GrainError,
+) {
     host.beam.unregister_actor(actor);
 
     let (drained_frames, drained_envs, drained_forwarding, live_merge) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.state = None;
         if cell.stopped_with.is_none() {
-            cell.stopped_with = Some(err.clone());
+            cell.stopped_with = Some(queued_err.clone());
         }
         let frames = core::mem::take(&mut cell.turn_stack);
         let envs: Vec<BeamInboundKind> =
@@ -2431,7 +2540,7 @@ fn abort_beam_actor_as_zombie(
         (frames, envs, fwd, cell.live_merge.take())
     };
     if let Some(merge) = live_merge {
-        merge.done.resolve(Err(err.clone()));
+        merge.done.resolve(Err(queued_err.clone()));
     }
     let inf_waiters = actor
         .in_flight_dedup
@@ -2441,24 +2550,21 @@ fn abort_beam_actor_as_zombie(
 
     for frame in drained_frames {
         if let Some(caller) = frame.caller {
-            caller.resolve_bytes(host, atoms, dir, nodes, Err(err.clone()));
+            caller.resolve_bytes(host, atoms, dir, nodes, Err(turn_err.clone()));
         }
-        fail_reminder_ack(frame.reminder_ack, err);
+        fail_reminder_ack(frame.reminder_ack, turn_err);
     }
     for inbound in drained_envs {
-        fail_inbound(host, atoms, dir, nodes, inbound, err.clone());
+        fail_inbound(host, atoms, dir, nodes, inbound, queued_err.clone());
     }
     for (_, waiters) in inf_waiters {
         for w in waiters {
-            w.resolve_bytes(host, atoms, dir, nodes, Err(err.clone()));
+            w.resolve_bytes(host, atoms, dir, nodes, Err(turn_err.clone()));
         }
     }
     for fenv in drained_forwarding {
-        fail_grain_envelope(fenv, err);
+        fail_grain_envelope(fenv, queued_err);
     }
-
-    let evict = DetachedTerm::immediate(RawWord::atom(atoms.intern("evict_zombie")));
-    send_ctrl_to_actor(atoms, dir, actor.pid, evict);
 }
 
 /// The BEAM atom naming a [`ReconcileRefusal`].
@@ -2759,12 +2865,15 @@ fn impl_bif_register_type<'call>(
     let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) else {
         return env.ret_error_atom("notsup");
     };
-    if let Err(err) = host.claim_type_kind(&gt_atom, GrainKind::Beam) {
-        return match alloc_grain_error_term(env, &err) {
-            Ok(w) => env.ret_raw(w),
-            Err(e) => BifRet::err(e),
-        };
-    }
+    let _registering = match host.claim_type_kind(&gt_atom, GrainKind::Beam) {
+        Ok(registering) => registering,
+        Err(err) => {
+            return match alloc_grain_error_term(env, &err) {
+                Ok(w) => env.ret_raw(w),
+                Err(e) => BifRet::err(e),
+            };
+        }
+    };
 
     let store: Arc<dyn GrainStorageAdapter> = if let Some(dir_path) = storage_dir {
         match host.beam.open_filesystem_store(Path::new(&dir_path)) {

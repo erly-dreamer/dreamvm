@@ -6549,6 +6549,9 @@ pub struct GrainHost {
     /// Held while cluster routing is enabled, so concurrent callers share one coordinator.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     cluster_enable: tokio::sync::Mutex<()>,
+    /// Held from checking a grain type name's kind until the type is registered, so two
+    /// kinds never both claim one name.
+    registering: Mutex<()>,
     sync_types: Mutex<HashMap<Atom, Arc<dyn SyncTypeFactory>>>,
     sync_residents: Mutex<HashMap<GrainKey, SyncResidentEntry>>,
     sync_worker_pools: Mutex<HashMap<GrainKey, Vec<Arc<dyn SyncInstanceDriver>>>>,
@@ -6615,6 +6618,7 @@ impl GrainHost {
             cluster_state: Mutex::new(None),
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             cluster_enable: tokio::sync::Mutex::new(()),
+            registering: Mutex::new(()),
             sync_types: Mutex::new(HashMap::new()),
             sync_residents: Mutex::new(HashMap::new()),
             sync_worker_pools: Mutex::new(HashMap::new()),
@@ -7135,6 +7139,8 @@ impl GrainHost {
                 }
                 strong.tick_due_reminders(current_epoch_ms());
                 strong.sweep_idle_grains(current_monotonic_ms());
+                #[cfg(feature = "beam-core")]
+                strong.sweep_exited_beam_actors();
             }
         });
     }
@@ -7339,12 +7345,17 @@ impl GrainHost {
 
     /// Refuse to register `grain_type` as a `kind` grain when it already names a grain of
     /// another kind: each kind activates its keys on its own, so one key would get two
-    /// activations. Registering the same kind again replaces the type.
+    /// activations. Registering the same kind again replaces the type. The caller holds the
+    /// returned guard until it has registered the type.
     pub(crate) fn claim_type_kind(
         &self,
         grain_type: &Atom,
         kind: GrainKind,
-    ) -> Result<(), GrainError> {
+    ) -> Result<MutexGuard<'_, ()>, GrainError> {
+        let registering = self
+            .registering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let registered = if self
             .sync_types
             .lock()
@@ -7372,7 +7383,7 @@ impl GrainHost {
                 grain_type.as_str(),
                 other.describe()
             ))),
-            _ => Ok(()),
+            _ => Ok(registering),
         }
     }
 
@@ -7393,7 +7404,7 @@ impl GrainHost {
         }
         let type_atom = Atom::from_utf8(G::GRAIN_TYPE.as_bytes())
             .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
-        self.claim_type_kind(&type_atom, GrainKind::Sync)?;
+        let _registering = self.claim_type_kind(&type_atom, GrainKind::Sync)?;
         let reminders = Self::stored_reminders(&type_atom, store.as_ref())?;
         self.sync_types
             .lock()
@@ -7447,7 +7458,7 @@ impl GrainHost {
         }
         let type_atom = Atom::from_utf8(G::GRAIN_TYPE.as_bytes())
             .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
-        self.claim_type_kind(&type_atom, GrainKind::Async)?;
+        let _registering = self.claim_type_kind(&type_atom, GrainKind::Async)?;
         let reminders = Self::stored_reminders(&type_atom, store.as_ref())?;
         self.async_types
             .lock()
@@ -9357,6 +9368,11 @@ impl GrainHost {
     /// a snapshot (used to test ungraceful crash recovery and `EffectCompletion` journal replay).
     /// Returns once the activation has stopped; a key with no activation returns at once.
     ///
+    /// While the eviction waits, a call that would activate the key again waits on the
+    /// thread that made it. When that thread is the only one driving the Tokio runtime an
+    /// async Rust grain runs on, as with a current-thread runtime, the grain cannot stop
+    /// meanwhile: the eviction fails after `timeout` and the waiting call then goes on.
+    ///
     /// # Errors
     ///
     /// Returns [`GrainError::HandoffFailed`] if the activation does not confirm it stopped
@@ -9585,6 +9601,11 @@ impl GrainHost {
     /// snapshot/journal/reminders/branches from its backing [`GrainStorageAdapter`] while
     /// advancing its monotonic fencing epoch. The store keeps the IDs of branches already
     /// merged, so a late write of one still fails with `StorageError::BranchSealed`.
+    ///
+    /// While the eviction waits for the activation to stop, a call that would activate the key again waits on the
+    /// thread that made it. When that thread is the only one driving the Tokio runtime an
+    /// async Rust grain runs on, as with a current-thread runtime, the grain cannot stop
+    /// meanwhile: the eviction fails after `timeout` and the waiting call then goes on.
     ///
     /// # Errors
     ///

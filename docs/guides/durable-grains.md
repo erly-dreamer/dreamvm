@@ -612,7 +612,8 @@ waiting calls get the error, and the next call reactivates it from storage.
 A BEAM grain with `durability => none` loses its in-memory state when that
 happens, and also when the target node refuses it (for example, because the
 grain type is not registered there). Give a grain durability if it must
-survive a failed move. See
+survive a failed move. A BEAM grain whose state cannot be prepared for the
+move keeps running on its node, and the move fails with the reason. See
 [examples/11-distributed-cluster-and-grains](../../examples/11-distributed-cluster-and-grains/README.md)
 for a runnable 3-node cluster demonstrating quorum leases, live migration, and
 partition-branch reconciliation.

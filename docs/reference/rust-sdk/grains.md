@@ -307,7 +307,11 @@ configurations without Tokio:
   writing a snapshot (used to test ungraceful crash recovery), and returns once
   the activation has stopped, or `GrainError::HandoffFailed` if it does not
   confirm within `timeout`. A call that would start a new activation of the key
-  waits until the old one has stopped or the eviction gives up.
+  waits until the old one has stopped or the eviction gives up. That call waits
+  on its own thread: when the thread is the only one driving the Tokio runtime
+  an async Rust grain runs on, as with a current-thread runtime, the grain
+  cannot stop meanwhile, so the eviction fails after `timeout` and the call
+  then goes on.
 - `reconcile_branches(&self, key: &GrainKey) -> Result<usize, GrainError>` (`async`)
   and `reconcile_branches_blocking`: merge the stored minority branches into the
   main copy now. A main copy also merges them by itself whenever it activates,
@@ -439,7 +443,7 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `ActivationQueueFull` | The node's in-flight activation limit, or the grain type's threshold, was reached during a wake storm |
 | `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
-| `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, or a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason) |
+| `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason), or a BEAM grain process that exited, for example killed by another process, while running the call (the call is not retried; calls it had not started get `GrainNotFound` and go to a new activation) |
 | `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-byte atom limit, a registration named a grain type already registered as another kind (synchronous Rust, async Rust, or Erlang/Elixir), or `GrainId::decode_grain_id` rejected malformed key bytes |
 | `ReconcileRefused(ReconcileRefusal)` | A reconciliation ran inside a turn of the same grain (`OwnTurn`), or `reconcile_sync_branches` ran on a host with cluster routing where the main copy is not running (`MainCopyNotLocal`) |
 | `ReplayDiverged { turn_seq }` | Recovery replayed journal turn `turn_seq` of an Erlang or Elixir grain, and the callback asked for different effects than the turn recorded, so activation fails instead of running unrecorded effects |
