@@ -35,13 +35,12 @@ use dreamvm_core_actor::kernel::{
 use dreamvm_core_actor::port_trace::{
     self, AlreadyTraced, PortTraceEvent, PortTraceSink, PortTracer, TraceCollector,
 };
-use dreamvm_core_heap::etf_wire::{RawWordSource, ScalarPair};
+use dreamvm_core_heap::etf_wire::{RawWordSource, ScalarPair, read_bitstring};
 use dreamvm_core_heap::origin_alloc::{OriginAlloc, Processes};
 use dreamvm_core_heap::region::{alloc_tracked_bin_box, pack_bytes_le_into_proc_vec};
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_NORMAL, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_HEAP_BIN, HDR_REFC_BIN,
-    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS,
-    TAG_TUPLE,
+    ATOM_FALSE, ATOM_NORMAL, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_SUBTAG_MASK, HDR_TUPLE,
+    RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_resources::env_store::EnvStore;
 
@@ -2928,8 +2927,10 @@ fn run_os_port_reader_loop(
     if let Some(mut stdout) = stdout_opt {
         let mut framer = CorePortFramer::with_max_packet_bytes(meta.framing, max_packet_bytes);
         let mut buf = [0u8; 8192];
-        // The port's close reason when reading fails; end of input is not one.
-        let mut read_failure: Option<u32> = None;
+        // The port's close reason when a packet cannot be buffered.
+        let mut framing_failure: Option<u32> = None;
+        // The read itself failed, as opposed to reaching end of input.
+        let mut input_failed = false;
 
         loop {
             if driver.reader_cancelled.load(Ordering::Acquire)
@@ -2970,12 +2971,10 @@ fn run_os_port_reader_loop(
                             &atoms,
                         );
                     }
-                    if let Err(error) = status {
-                        // OTP closes with `enomem` when it cannot buffer a packet.
-                        read_failure = Some(match error {
-                            CorePortErr::Io(error) => driver.io_error_atom(&error),
-                            _ => atoms.enomem,
-                        });
+                    if status.is_err() {
+                        // DREAM's own packet limit: the port exits `enomem`, the
+                        // reason OTP gives when it cannot buffer a packet.
+                        framing_failure = Some(atoms.enomem);
                         break;
                     }
                 }
@@ -2984,8 +2983,8 @@ fn run_os_port_reader_loop(
                 {
                     continue;
                 }
-                Err(e) => {
-                    read_failure = Some(driver.io_error_atom(&e));
+                Err(_) => {
+                    input_failed = true;
                     break;
                 }
             }
@@ -2994,9 +2993,17 @@ fn run_os_port_reader_loop(
         // outliving child so the child never stalls writing into an unread pipe.
         drop(stdout);
 
-        if let Some(reason) = read_failure {
-            // `port_inp_failure` reports a failed read as the port's errno exit.
+        if let Some(reason) = framing_failure {
             let _ = table.close_port(port, reason, trap_host.as_ref());
+            retire_meta_in(&table, &metas, port);
+        } else if input_failed {
+            // `port_inp_failure` deselects a descriptor whose read failed and
+            // reports through `erl_drv_init_ack`, which does nothing for a port
+            // that is already published: the port stays open, silent, until it
+            // is closed.
+            while !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             retire_meta_in(&table, &metas, port);
         } else if driver.reader_cancelled.load(Ordering::Acquire)
             || driver.closed.load(Ordering::Acquire)
@@ -3615,64 +3622,15 @@ fn read_tuple_elems(src: &impl RawWordSource, w: RawWord) -> Option<&[RawWord]> 
     tail.get(1..1 + arity)
 }
 
-fn unpack_heap_bin_bytes(tail: &[RawWord], len: usize) -> Option<Vec<u8>> {
-    let data_words = len.div_ceil(8);
-    let words = tail.get(1..1 + data_words)?;
-    let mut bytes = Vec::with_capacity(len);
-    let mut rem = len;
-    for w in words {
-        let take = rem.min(8);
-        let le = w.0.to_le_bytes();
-        if let Some(s) = le.get(..take) {
-            bytes.extend_from_slice(s);
-        }
-        rem -= take;
-    }
-    Some(bytes)
-}
-
 fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String> {
     if is_boxed_word(cur) {
-        let tail = src.read_tail(cur, TAG_BOXED)?;
-        let hdr = tail.first()?.0;
-        match hdr & HDR_SUBTAG_MASK {
-            HDR_HEAP_BIN => {
-                let len = RawWord::header_payload(hdr);
-                let bytes = unpack_heap_bin_bytes(tail, len)?;
-                return String::from_utf8(bytes).ok();
-            }
-            HDR_REFC_BIN => {
-                let len = RawWord::header_payload(hdr);
-                let bin_id = tail.get(1)?.0 as u32;
-                let s = src.read_bin_slice(bin_id, len)?;
-                return core::str::from_utf8(s).ok().map(str::to_owned);
-            }
-            HDR_SUB_BIN => {
-                let sub = tail.first_chunk::<4>()?;
-                let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-                if bit_len_rem != 0 {
-                    // Not a whole number of bytes, so not a name.
-                    return None;
-                }
-                let orig = sub[1];
-                let byte_off = sub[2].0 as usize;
-                let byte_len = sub[3].0 as usize;
-                let orig_tail = src.read_tail(orig, TAG_BOXED)?;
-                let orig_hdr = orig_tail.first()?.0;
-                let total = RawWord::header_payload(orig_hdr);
-                let root: std::borrow::Cow<'_, [u8]> = match orig_hdr & HDR_SUBTAG_MASK {
-                    HDR_HEAP_BIN => unpack_heap_bin_bytes(orig_tail, total)?.into(),
-                    HDR_REFC_BIN => {
-                        let bin_id = orig_tail.get(1)?.0 as u32;
-                        src.read_bin_slice(bin_id, total)?.into()
-                    }
-                    _ => return None,
-                };
-                let bytes = byte_window(&root, byte_off, byte_len, u32::from(bit_off_rem))?;
-                return String::from_utf8(bytes).ok();
-            }
-            _ => return None,
+        // Any heap, reference-counted, or sub binary, including a window that
+        // starts between bytes; it must hold a whole number of bytes.
+        let (bytes, bit_len) = read_bitstring(src, cur)?;
+        if bit_len % 8 != 0 {
+            return None;
         }
+        return String::from_utf8(bytes.into_owned()).ok();
     }
     let mut out = String::new();
     while is_cons_word(cur) {
@@ -3683,22 +3641,6 @@ fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String>
         cur = pair[1];
     }
     (cur == RawWord::NIL).then_some(out)
-}
-
-/// The `len` bytes of `root` that start `bit_off` bits (below eight) past byte
-/// `off`, as a sub-binary window may begin between byte boundaries.
-fn byte_window(root: &[u8], off: usize, len: usize, bit_off: u32) -> Option<Vec<u8>> {
-    let end = off.checked_add(len)?;
-    if bit_off == 0 {
-        return root.get(off..end).map(<[u8]>::to_vec);
-    }
-    let window = root.get(off..end.checked_add(1)?)?;
-    Some(
-        window
-            .windows(2)
-            .map(|pair| (pair[0] << bit_off) | (pair[1] >> (8 - bit_off)))
-            .collect(),
-    )
 }
 
 fn read_raw_string_list(src: &impl RawWordSource, mut cur: RawWord) -> Option<Vec<String>> {
@@ -3756,20 +3698,6 @@ fn read_raw_usize(src: &impl RawWordSource, w: RawWord) -> Option<usize> {
 mod tests {
     use super::*;
     use dreamvm_core_actor::io_port_driver::PortDriver;
-
-    #[test]
-    fn byte_window_reads_a_sub_binary_that_starts_between_bytes() {
-        // `<<_:3, "abc"/binary, _:5>>`: "abc" begins three bits into the root.
-        let abc = b"abc";
-        let mut bits: Vec<u8> = vec![0; 4];
-        for (i, byte) in abc.iter().enumerate() {
-            bits[i] |= byte >> 3;
-            bits[i + 1] |= byte << 5;
-        }
-        assert_eq!(byte_window(&bits, 0, 3, 3).as_deref(), Some(&abc[..]));
-        assert_eq!(byte_window(&bits, 0, 4, 3), None, "window past the root");
-        assert_eq!(byte_window(b"xyz", 1, 2, 0).as_deref(), Some(&b"yz"[..]));
-    }
 
     fn packet4(payload: &[u8]) -> Vec<u8> {
         let mut out = (payload.len() as u32).to_be_bytes().to_vec();

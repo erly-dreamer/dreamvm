@@ -288,7 +288,7 @@ of each surface matches pinned OTP:
 | Time warp modes and time offset monitors | Whatever clock policy `+C` selects, `system_info(time_warp_mode)` answers `no_time_warp` and `system_flag(time_offset, finalize)` answers `final`, where OTP 29 answers `multi_time_warp` and `volatile` by default and `single_time_warp` and `preliminary` under `+C single_time_warp`. A time offset monitor never receives `{'CHANGE', Ref, time_offset, clock_service, Offset}`, so finalizing a single time warp delivers nothing. The monitors are not recorded on the process either: `process_info(Pid, monitors)` omits `{time_offset, clock_service}` and `demonitor(Ref, [info])` answers `false`. | `dream_time_offset_monitor_diff` (`no_time_warp`) |
 | `process_display/2` output | It prints DREAM's own frames: instruction-index addresses, `y` registers, and compound terms shown by shape. OTP leaves the format unspecified. | `dream_process_suspend_resume_diff` (return values) |
 | `sendfile` socket counters | `socket:info/1` counts `socket:sendfile/2,3,4,5` traffic in the `write_*` counters. OTP keeps it apart: once a socket has used `sendfile`, its counters map also has `sendfile`, `sendfile_byte`, `sendfile_fails`, `sendfile_max`, `sendfile_pkg`, `sendfile_pkg_max`, `sendfile_tries`, and `sendfile_waits`, and its `write_*` counters leave that traffic out. | None yet |
-| SCTP association socket options | On a host whose kernel has SCTP, `socket:open(inet, seqpacket, sctp)` succeeds, but DREAM serves only the plain integer and boolean `sctp` options (`autoclose`, `disable_fragments`, `i_want_mapped_v4_addr`, `maxseg`, `nodelay`). The record-valued ones (`associnfo`, `events`, `initmsg`, `rtoinfo`, `status`, `get_peer_addr_info`, and the rest) answer `{error, {invalid, {socket_option, Opt}}}` from `socket:getopt/2,3` and `socket:setopt/3`, where OTP built with SCTP encodes and decodes them, including the association value `getopt/3` passes for `status` and `get_peer_addr_info`. | None yet: the pinned OTP build used for differentials has no SCTP |
+| SCTP association socket options | On a host whose kernel has SCTP, `socket:open(inet, seqpacket, sctp)` succeeds, but DREAM serves only the plain integer and boolean `sctp` options (`autoclose`, `disable_fragments`, `i_want_mapped_v4_addr`, `maxseg`, `nodelay`). The record-valued ones (`associnfo`, `events`, `initmsg`, `rtoinfo`, `status`, `get_peer_addr_info`, and the rest) answer `{error, {invalid, {socket_option, Opt}}}` from `socket:getopt/2,3` and `socket:setopt/3`, where OTP built with SCTP encodes and decodes them, including the association value `getopt/3` passes for `status` and `get_peer_addr_info`. `socket:supports(options)` still lists them with their option numbers, and `socket:getopt_native/3` and `socket:setopt_native/3` reach the kernel with them, by name (`{sctp, rtoinfo}`) or by number (`{132, 0}`), so those are the way to read or write one. | None yet: the pinned OTP build used for differentials has no SCTP |
 | Port message queue limit | `open_port/2` accepts and validates `{busy_limits_msgq, {Low, High}}` and `{busy_limits_msgq, disabled}` with OTP's range rules, but the limits have no effect: a port never goes busy because of the length of its message queue, where OTP suspends senders to a port whose queue passes `High`. `{busy_limits_port, _}` is enforced. | None yet: the limit shows only under a long message backlog |
 
 ### VERIFY: behavior still to prove
@@ -422,6 +422,12 @@ Not parity gaps, but durable ownership boundaries:
 
 ### Intentional deviations: DREAM diverges deliberately
 
+- **Port packet size limit.** A `{packet, N}` port from an OS command refuses
+  a packet whose header declares more than 64 MiB (less for a host configured
+  with a smaller port buffer) and exits with `enomem`, the reason OTP uses when
+  it cannot allocate a packet buffer. OTP has no such cap and waits for the
+  bytes while the allocation succeeds. Records completed before the oversize
+  header are delivered first.
 - **`erts_debug` emulator probes.** `erts_debug:instructions/0` answers `[]`:
   DREAM's interpreter runs none of OTP's specific instructions, whose names
   OTP lists. DREAM has no dirty schedulers, so the dirty-scheduler test BIFs

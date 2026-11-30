@@ -8699,6 +8699,18 @@ impl CoreInetBifRegistry {
 mod tests {
     use super::*;
     use dreamvm_core_bif::RegionOwnerBifExt;
+
+    #[test]
+    fn a_native_sctp_option_reaches_the_kernel_by_number() {
+        // `getopt_native(S, {sctp, rtoinfo}, Spec)` resolves to the numbers
+        // `{132, 0}` and then takes this route; the numeric form is the same.
+        let level = crate::net::sctp_sys::IPPROTO_SCTP;
+        let number = selected_nif_option_number("sctp", "rtoinfo").unwrap();
+        assert!(matches!(
+            resolve_host_opt(level, number, true),
+            Some(ResolvedOptTarget::Raw { level: l, opt: o }) if l == level && o == number
+        ));
+    }
     use dreamvm_core_heap::ets::EtsRegistry;
     use dreamvm_core_heap::region::RegionOwner;
     use dreamvm_core_word::{HDR_HEAP_BIN, HDR_REFC_BIN};

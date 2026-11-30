@@ -128,12 +128,14 @@ fn restore_namespace(original: &std::os::fd::OwnedFd) -> io::Result<()> {
 /// names, then moves the thread back to the namespace it was in before. This is
 /// how `inet_drv.c` brackets a socket's creation and `getifaddrs(3)` (`setns(2)`
 /// with `CLONE_NEWNET`). Only the calling thread changes namespace, and only `f`
-/// runs on it meanwhile. If `f` panics the thread is still moved back.
+/// runs on it meanwhile. If `f` panics the thread is moved back on a best-effort
+/// basis: a failure to move back while unwinding cannot be reported.
 ///
 /// # Errors
 /// The error opening either namespace file or entering `path`'s, otherwise
-/// `f`'s. When the thread cannot move back, a value `f` produced is dropped and
-/// that failure is returned instead.
+/// `f`'s. When the thread cannot move back, that failure is returned instead,
+/// whatever `f` returned, because the thread is then left in the wrong
+/// namespace.
 pub fn in_network_namespace<T>(path: &[u8], f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -151,7 +153,7 @@ pub fn in_network_namespace<T>(path: &[u8], f: impl FnOnce() -> io::Result<T>) -
     let result = f();
     match back.finish() {
         Ok(()) => result,
-        Err(e) => result.and(Err(e)),
+        Err(e) => Err(e),
     }
 }
 
@@ -814,27 +816,46 @@ struct IfConf {
     buf: *mut libc::c_char,
 }
 
-/// The largest `SIOCGIFCONF` buffer requested, about 25,000 interfaces.
+/// The largest `SIOCGIFCONF` buffer requested, about 25,000 interfaces. A
+/// request that would need more fails with `InvalidInput`.
 const MAX_IFCONF_BYTES: usize = 1 << 20;
 
-/// The kernel's interface list as `(name, sockaddr)` records, growing the
-/// buffer until it stops filling, as OTP's `essio_ioctl_gifconf` does.
-pub(crate) fn ioctl_ifconf(fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
-    let record = std::mem::size_of::<IfReq>();
+/// Calls `query` with a zeroed buffer, doubling it until the reported length
+/// stops changing, as OTP's `essio_ioctl_gifconf` grows its buffer. An initial
+/// `EINVAL` also grows it, as it does there. The buffer never exceeds
+/// [`MAX_IFCONF_BYTES`], so a host that keeps refusing costs a handful of
+/// requests. Returns the bytes the kernel reported.
+fn grow_ifconf(
+    record: usize,
+    mut query: impl FnMut(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<Vec<u8>> {
     let mut buflen = 100 * record;
     let mut filled = 0usize;
-    let mut buffer;
     loop {
-        // Bound growth before allocating: a host that keeps answering `EINVAL`
-        // must not drive the buffer toward the `int` limit.
         if buflen > MAX_IFCONF_BYTES {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        let len = libc::c_int::try_from(buflen)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        buffer = vec![0u8; buflen];
+        let mut buffer = vec![0u8; buflen];
+        match query(&mut buffer) {
+            Ok(used) if used == filled => {
+                buffer.truncate(used.min(buflen));
+                return Ok(buffer);
+            }
+            Ok(used) => filled = used,
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) && filled == 0 => {}
+            Err(error) => return Err(error),
+        }
+        buflen *= 2;
+    }
+}
+
+/// The kernel's interface list as `(name, sockaddr)` records.
+pub(crate) fn ioctl_ifconf(fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
+    let record = std::mem::size_of::<IfReq>();
+    let buffer = grow_ifconf(record, |buffer| {
         let mut conf = IfConf {
-            len,
+            len: libc::c_int::try_from(buffer.len())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
             buf: buffer.as_mut_ptr().cast(),
         };
         // SAFETY: `IfConf` has `struct ifconf`'s layout and `buf` points to
@@ -842,20 +863,11 @@ pub(crate) fn ioctl_ifconf(fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
         // whole `struct ifreq` records into it and reports the bytes used.
         let ret = unsafe { libc::ioctl(fd, libc::SIOCGIFCONF as _, std::ptr::from_mut(&mut conf)) };
         if ret < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINVAL) || filled != 0 {
-                return Err(error);
-            }
-        } else {
-            let used = usize::try_from(conf.len).unwrap_or(0);
-            if used == filled {
-                break;
-            }
-            filled = used;
+            return Err(io::Error::last_os_error());
         }
-        buflen += 10 * record;
-    }
-    Ok(buffer[..filled.min(buffer.len())]
+        Ok(usize::try_from(conf.len).unwrap_or(0))
+    })?;
+    Ok(buffer
         .chunks_exact(record)
         .map(|chunk| {
             let name = &chunk[..IF_NAME_SIZE];
@@ -1346,5 +1358,62 @@ pub(crate) fn poll_ordinals(
         Err(io::Error::last_os_error())
     } else {
         Ok(n as usize)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_that_keeps_refusing_is_given_up_on_within_the_cap() {
+        let mut requests = Vec::new();
+        let result = grow_ifconf(40, |buffer| {
+            requests.push(buffer.len());
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(requests.len() <= 12, "{} requests", requests.len());
+        assert!(requests.iter().all(|len| *len <= MAX_IFCONF_BYTES));
+        assert!(requests.windows(2).all(|pair| pair[1] == 2 * pair[0]));
+    }
+
+    #[test]
+    fn the_buffer_grows_until_the_reported_length_settles() {
+        let mut requests = Vec::new();
+        let list = grow_ifconf(40, |buffer| {
+            requests.push(buffer.len());
+            Ok(buffer.len().min(6_000))
+        })
+        .unwrap();
+        assert_eq!(list.len(), 6_000);
+        assert_eq!(requests, [4_000, 8_000, 16_000]);
+    }
+
+    #[test]
+    fn a_later_einval_is_an_error() {
+        let mut calls = 0;
+        let result = grow_ifconf(40, |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(40)
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            }
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
+    fn a_short_integer_option_is_invalid_data() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        // An unset `IP_OPTIONS` succeeds with a zero-length value.
+        let error = raw_getsockopt_int_ordinal(fd, libc::IPPROTO_IP, libc::IP_OPTIONS).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            raw_getsockopt_int_ordinal(fd, libc::SOL_SOCKET, libc::SO_TYPE).unwrap(),
+            libc::SOCK_DGRAM
+        );
     }
 }

@@ -19,6 +19,7 @@
 //! skips them, so a hung remote mount cannot stall the enumeration.
 
 use std::io;
+use std::path::Path;
 
 use dreamvm_resources::cancel::CancelToken;
 
@@ -82,8 +83,9 @@ fn is_remote_device(device: &str) -> bool {
 /// One enumerated local mount before statvfs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
-    /// Mount point path (the `Id` in disksup's tuples).
-    pub mount_point: String,
+    /// Mount point path as the kernel wrote it, unescaped; the `Id` in
+    /// disksup's tuples is its display text. The bytes need not be UTF-8.
+    pub mount_point: Vec<u8>,
     /// Filesystem type from `/proc/mounts` field 3.
     pub fstype: String,
 }
@@ -96,15 +98,17 @@ pub struct Mount {
 /// `\134`; we decode those four forms so paths match what `df` prints. Network
 /// filesystems are filtered here. Pseudo filesystems remain until
 /// [`enumerate_local_disks`] drops rows whose `statvfs` block count is zero.
-pub fn parse_mounts(contents: &str) -> Vec<Mount> {
+pub fn parse_mounts(contents: &[u8]) -> Vec<Mount> {
     contents
-        .lines()
+        .split(|byte| *byte == b'\n')
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let device = fields.next()?;
+            let mut fields = line
+                .split(u8::is_ascii_whitespace)
+                .filter(|field| !field.is_empty());
+            let device = String::from_utf8_lossy(fields.next()?);
             let mount_point = unescape_mount(fields.next()?);
-            let fstype = fields.next()?.to_string();
-            if is_skipped_fstype(&fstype) || is_remote_device(device) {
+            let fstype = String::from_utf8_lossy(fields.next()?).into_owned();
+            if is_skipped_fstype(&fstype) || is_remote_device(&device) {
                 return None;
             }
             Some(Mount {
@@ -117,34 +121,26 @@ pub fn parse_mounts(contents: &str) -> Vec<Mount> {
 
 /// Unescape the octal escapes the kernel writes in `/proc/mounts` mount paths
 /// (`\040` space, `\011` tab, `\012` newline, `\134` backslash).
-fn unescape_mount(raw: &str) -> String {
-    if !raw.contains('\\') {
-        return raw.to_string();
-    }
-    let bytes = raw.as_bytes();
+fn unescape_mount(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if i + 4 <= bytes.len() {
-            let decoded = match &bytes[i..i + 4] {
-                b"\\040" => Some(b' '),
-                b"\\011" => Some(b'\t'),
-                b"\\012" => Some(b'\n'),
-                b"\\134" => Some(b'\\'),
-                _ => None,
-            };
-            if let Some(decoded) = decoded {
-                out.push(decoded);
-                i += 4;
-                continue;
-            }
+    while i < raw.len() {
+        let decoded = match raw.get(i..i + 4) {
+            Some(b"\\040") => Some(b' '),
+            Some(b"\\011") => Some(b'\t'),
+            Some(b"\\012") => Some(b'\n'),
+            Some(b"\\134") => Some(b'\\'),
+            _ => None,
+        };
+        if let Some(decoded) = decoded {
+            out.push(decoded);
+            i += 4;
+        } else {
+            out.push(raw[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    // `raw` was valid UTF-8 and the four documented kernel escapes decode to
-    // ASCII bytes, so the result remains valid UTF-8.
-    String::from_utf8(out).expect("documented mount escapes preserve UTF-8")
+    out
 }
 
 /// A disk usage row, mirroring disksup's `get_disk_info` 4-tuple. `get_disk_data`
@@ -226,10 +222,10 @@ pub fn usage_from_statvfs(
 /// not accessible). On a non-Linux target this always returns
 /// `io::ErrorKind::Unsupported`.
 #[cfg(target_os = "linux")]
-pub fn statvfs_usage(path: &str) -> io::Result<DiskUsage> {
+pub fn statvfs_usage(path: &Path) -> io::Result<DiskUsage> {
     let st = rustix::fs::statvfs(path).map_err(io::Error::from)?;
     Ok(usage_from_statvfs(
-        path.to_string(),
+        path.to_string_lossy().into_owned(),
         st.f_blocks,
         st.f_bfree,
         st.f_bavail,
@@ -238,7 +234,7 @@ pub fn statvfs_usage(path: &str) -> io::Result<DiskUsage> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn statvfs_usage(_path: &str) -> io::Result<DiskUsage> {
+pub fn statvfs_usage(_path: &Path) -> io::Result<DiskUsage> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "disksup statvfs is Linux-only",
@@ -279,21 +275,22 @@ pub fn enumerate_local_disks_cancellable(cancel: &CancelToken) -> Vec<DiskUsage>
 
 /// Stat every parsed mount in the raw `/proc/mounts` bytes.
 ///
-/// The kernel writes mount paths as raw bytes, so one non-UTF-8 name must not
-/// invalidate the whole file. Decoding is lossy: the odd mount's path gains a
-/// replacement character, its `statvfs` fails, and only that row is dropped.
+/// The kernel writes mount paths as raw bytes. Each path reaches `stat` as the
+/// bytes it was written in, so a mount whose name is not UTF-8 is measured like
+/// any other; only the row's `id` text is lossy.
 fn enumerate_mounts_with(
     cancel: &CancelToken,
     contents: &[u8],
-    mut stat: impl FnMut(&str) -> io::Result<DiskUsage>,
+    mut stat: impl FnMut(&Path) -> io::Result<DiskUsage>,
 ) -> Vec<DiskUsage> {
-    let contents = String::from_utf8_lossy(contents);
+    use std::os::unix::ffi::OsStrExt;
+
     let mut disks = Vec::new();
-    for mount in parse_mounts(&contents) {
+    for mount in parse_mounts(contents) {
         if cancel.is_cancelled() {
             break;
         }
-        if let Ok(usage) = stat(&mount.mount_point)
+        if let Ok(usage) = stat(Path::new(std::ffi::OsStr::from_bytes(&mount.mount_point)))
             && usage.total_kib > 0
         {
             disks.push(usage);
@@ -325,23 +322,32 @@ remote:bucket /mnt/s3 fuse.s3fs rw 0 0
         // genuinely-empty pseudo mounts (proc/sysfs) survive parse_mounts but
         // are dropped later by the total_kib > 0 filter, exactly as df hides
         // zero-block filesystems.
-        let mounts = parse_mounts(MOUNTS_SNAPSHOT);
-        let points: Vec<&str> = mounts.iter().map(|m| m.mount_point.as_str()).collect();
-        assert!(points.contains(&"/"), "root overlay kept (df lists it)");
-        assert!(points.contains(&"/home"), "home ext4 kept");
-        assert!(points.contains(&"/dev/shm"), "tmpfs kept (df lists it)");
+        let mounts = parse_mounts(MOUNTS_SNAPSHOT.as_bytes());
+        let points: Vec<&[u8]> = mounts.iter().map(|m| m.mount_point.as_slice()).collect();
+        assert!(
+            points.contains(&&b"/"[..]),
+            "root overlay kept (df lists it)"
+        );
+        assert!(points.contains(&&b"/home"[..]), "home ext4 kept");
+        assert!(
+            points.contains(&&b"/dev/shm"[..]),
+            "tmpfs kept (df lists it)"
+        );
         // proc/sysfs pass the type filter (df drops them by zero blocks, not
         // by type), so they remain here -- their statvfs total is 0.
-        assert!(points.contains(&"/proc"));
+        assert!(points.contains(&&b"/proc"[..]));
         // Network filesystems are skipped (hung-mount safety / df -l).
-        assert!(!points.contains(&"/mnt/nfs"), "nfs4 skipped");
-        assert!(!points.contains(&"/mnt/s3"), "fuse.s3fs (network) skipped");
+        assert!(!points.contains(&&b"/mnt/nfs"[..]), "nfs4 skipped");
+        assert!(
+            !points.contains(&&b"/mnt/s3"[..]),
+            "fuse.s3fs (network) skipped"
+        );
     }
 
     #[test]
     fn parse_mounts_skips_automount_triggers_and_remote_devices_of_any_type() {
         let mounts = parse_mounts(
-            "\
+            b"\
 /dev/sda1 / ext4 rw 0 0
 systemd-1 /mnt/nas autofs rw,relatime,pipe_ino=1,direct 0 0
 nas:/export /mnt/nfs-as-ext ext4 rw 0 0
@@ -351,16 +357,16 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
 /dev/sdb1 /srv ext4 rw 0 0
 ",
         );
-        let points: Vec<&str> = mounts.iter().map(|m| m.mount_point.as_str()).collect();
+        let points: Vec<&[u8]> = mounts.iter().map(|m| m.mount_point.as_slice()).collect();
         // A leading `//` is remote only for the SMB types the list skips.
-        assert_eq!(points, ["/", "/mnt/two-slashes", "/srv"]);
+        assert_eq!(points, [&b"/"[..], b"/mnt/two-slashes", b"/srv"]);
     }
 
     #[test]
     fn parse_mounts_unescapes_octal_paths() {
-        let mounts = parse_mounts(MOUNTS_SNAPSHOT);
+        let mounts = parse_mounts(MOUNTS_SNAPSHOT.as_bytes());
         assert!(
-            mounts.iter().any(|m| m.mount_point == "/mnt/with space"),
+            mounts.iter().any(|m| m.mount_point == b"/mnt/with space"),
             "octal \\040 unescaped to a space, got {:?}",
             mounts.iter().map(|m| &m.mount_point).collect::<Vec<_>>()
         );
@@ -369,13 +375,13 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
     #[test]
     fn mount_unescape_preserves_utf8_and_leaves_malformed_escapes_literal() {
         assert_eq!(
-            unescape_mount("/mnt/café\\040disk"),
-            "/mnt/café disk",
+            unescape_mount("/mnt/café\\040disk".as_bytes()),
+            "/mnt/café disk".as_bytes(),
             "unescaped UTF-8 bytes must retain their original spelling"
         );
         assert_eq!(
-            unescape_mount("/mnt/\\12ö"),
-            "/mnt/\\12ö",
+            unescape_mount("/mnt/\\12ö".as_bytes()),
+            "/mnt/\\12ö".as_bytes(),
             "a short octal-looking sequence must remain literal"
         );
     }
@@ -433,7 +439,13 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
             if calls == 1 {
                 drop(guard.take());
             }
-            Ok(usage_from_statvfs(mount.to_owned(), 1, 0, 1, 1024))
+            Ok(usage_from_statvfs(
+                mount.to_string_lossy().into_owned(),
+                1,
+                0,
+                1,
+                1024,
+            ))
         });
 
         assert_eq!(calls, 1);
@@ -441,24 +453,36 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
     }
 
     #[test]
-    fn a_non_utf8_mount_path_drops_only_its_own_row() {
+    fn a_non_utf8_mount_path_reaches_stat_as_its_native_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
         let mut mounts = b"/dev/sda1 / ext4 rw 0 0\n".to_vec();
         mounts.extend_from_slice(b"none /mnt/\xe9t\xe9 tmpfs rw 0 0\n");
         mounts.extend_from_slice(b"/dev/sda2 /home ext4 rw 0 0\n");
+        let mut looked_up = Vec::new();
         let disks = enumerate_mounts_with(&CancelToken::never(), &mounts, |mount| {
-            if mount.contains('\u{fffd}') {
-                return Err(io::Error::from(io::ErrorKind::NotFound));
-            }
-            Ok(usage_from_statvfs(mount.to_owned(), 1, 0, 1, 1024))
+            looked_up.push(mount.as_os_str().as_bytes().to_vec());
+            Ok(usage_from_statvfs(
+                mount.to_string_lossy().into_owned(),
+                1,
+                0,
+                1,
+                1024,
+            ))
         });
+        assert_eq!(
+            looked_up,
+            [&b"/"[..], b"/mnt/\xe9t\xe9", b"/home"],
+            "the native bytes are looked up unchanged"
+        );
         let ids: Vec<&str> = disks.iter().map(|disk| disk.id.as_str()).collect();
-        assert_eq!(ids, ["/", "/home"]);
+        assert_eq!(ids, ["/", "/mnt/\u{fffd}t\u{fffd}", "/home"]);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn statvfs_reads_a_real_local_directory() {
-        let usage = statvfs_usage(".").expect("the crate directory is stat-able");
+        let usage = statvfs_usage(Path::new(".")).expect("the crate directory is stat-able");
         assert_eq!(usage.id, ".");
         assert!(usage.total_kib > 0);
     }

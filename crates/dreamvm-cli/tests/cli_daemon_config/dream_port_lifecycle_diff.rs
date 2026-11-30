@@ -1125,6 +1125,100 @@ probe(Opts) ->
     );
 }
 
+/// Runs `script` on `engine` with a Unix socket as its standard input and output
+/// and resets that socket once the script reports it is ready: the script has
+/// written data the peer never reads, so closing the peer makes the engine's
+/// next read fail with `ECONNRESET`. Returns what the script wrote to `out`.
+fn read_failure_on_an_fd_port(engine: Command) -> String {
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+    use std::os::fd::AsRawFd;
+
+    let dir = support::tempdir("fd-port-reset");
+    let (engine_end, peer) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::empty(),
+        None,
+    )
+    .expect("socketpair");
+    // Only the engine's end is inherited, so closing `peer` here resets it.
+    fcntl_setfd(&peer, FdFlags::CLOEXEC).expect("close-on-exec peer");
+    let fd = engine_end.as_raw_fd();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(format!("exec \"$0\" \"$@\" <&{fd} >&{fd} {fd}>&-"))
+        .arg(engine.get_program())
+        .args(engine.get_args())
+        .arg(&*dir)
+        .env("RUST_LOG", "off");
+    for (key, value) in engine.get_envs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    let child = support::spawn_bounded(&mut cmd);
+    drop(engine_end);
+    let ready = dir.join("ready");
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the script never got ready"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(peer);
+    let run = child.wait(Duration::from_secs(40));
+    assert!(
+        !run.timed_out,
+        "the script did not finish:\n{}",
+        run.combined()
+    );
+    std::fs::read_to_string(dir.join("out"))
+        .unwrap_or_else(|error| format!("no report ({error}):\n{}", run.combined()))
+}
+
+/// A read error on a port over inherited descriptors does not close the port:
+/// `port_inp_failure` deselects the descriptor and reports through
+/// `erl_drv_init_ack`, which has no effect once the port is published
+/// (`sys_drivers.c`, `io.c`). The port stays open and silent.
+#[test]
+fn a_read_error_on_an_fd_port_leaves_it_open_like_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!(
+            "skip: a_read_error_on_an_fd_port_leaves_it_open_like_otp requires mise-pinned OTP"
+        );
+        return;
+    };
+    let script = support::tempfile(
+        "fd-port-reset",
+        ".escript",
+        r#"#!/usr/bin/env escript
+%%! -noinput
+main([Dir]) ->
+    P = open_port({fd, 0, 1}, [binary, eof]),
+    port_command(P, <<"unread">>),
+    ok = file:write_file(Dir ++ "/ready", <<>>),
+    Seen = receive M -> M after 3000 -> none end,
+    Info = case erlang:port_info(P, name) of undefined -> closed; _ -> open end,
+    ok = file:write_file(Dir ++ "/out", io_lib:format("~p ~p~n", [Seen, Info])),
+    halt(0).
+"#,
+    );
+    let mut otp = Command::new(otp_root.join("bin").join("escript"));
+    otp.arg(&*script);
+    let mut dream = Command::new(support::dream_bin());
+    dream
+        .arg("escript")
+        .arg(&*script)
+        .env("DREAMVM_OTP_ROOT", &otp_root);
+    let expected = read_failure_on_an_fd_port(otp);
+    let actual = read_failure_on_an_fd_port(dream);
+    assert_eq!(actual, expected, "OTP:\n{expected}\nDREAM:\n{actual}");
+}
+
 /// Exercise the original Port link cohort in both signal directions, including
 /// an unlinked controlling owner that dies before another process closes it.
 #[test]

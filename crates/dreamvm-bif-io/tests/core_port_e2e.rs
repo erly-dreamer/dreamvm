@@ -375,6 +375,93 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
     assert_eq!(probe.hi, 2);
 }
 
+/// A command argument that is a byte-length sub-binary starting three bits into
+/// its root binary, as a bit-syntax window gives, opens the port.
+#[test]
+fn open_port_raw_accepts_an_argument_that_starts_between_bytes() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let dir = PidSlotDirectory::new(
+        1,
+        atoms.intern("kill"),
+        atoms.intern("killed"),
+        atoms.intern("noproc"),
+    );
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, fresh_code_server(), 64, 65536);
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let mut owner = make_actor(owner_pid);
+    let mut wheel = LocalTimerWheel::new(1);
+
+    // `<<5:3, "bitoff"/binary, 0:5>>` shifted into whole bytes, and the window
+    // over it that skips the first three bits.
+    let text = b"bitoff";
+    let mut root = vec![0u8; text.len() + 1];
+    for (i, byte) in text.iter().enumerate() {
+        root[i] |= byte >> 3;
+        root[i + 1] |= byte << 5;
+    }
+    let mut slab = DetachedEtfSlab::new();
+    let mut alloc_bin = |b: &[u8]| {
+        let idx = slab.words.len();
+        slab.words.push(RawWord::heap_bin_header(b.len()));
+        dreamvm_core_heap::region::pack_bytes_le_into_proc_vec(&mut slab.words, b);
+        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+    };
+    let exe_bin = alloc_bin(b"/bin/echo");
+    let root_bin = alloc_bin(&root);
+    let arg_bin = {
+        let idx = slab.words.len();
+        slab.words.push(RawWord::sub_bin_header(0, 3));
+        slab.words.push(root_bin);
+        slab.words.push(RawWord(0));
+        slab.words.push(RawWord(text.len() as u64));
+        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+    };
+    let name_tup = {
+        let idx = slab.words.len();
+        slab.words.push(RawWord::tuple_header(2));
+        slab.words.push(RawWord::atom(host.atoms.spawn_executable));
+        slab.words.push(exe_bin);
+        RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx)
+    };
+    let args_cons = {
+        let idx = slab.words.len();
+        slab.words.push(arg_bin);
+        slab.words.push(RawWord::NIL);
+        RawWord::direct(TAG_CONS, SPACE_DETACHED, idx)
+    };
+    let args_tup = {
+        let idx = slab.words.len();
+        slab.words.push(RawWord::tuple_header(2));
+        slab.words.push(RawWord::atom(host.atoms.args));
+        slab.words.push(args_cons);
+        RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx)
+    };
+    let mut opts_list = RawWord::NIL;
+    for item in [
+        args_tup,
+        RawWord::atom(host.atoms.exit_status),
+        RawWord::atom(host.atoms.binary),
+    ] {
+        let idx = slab.words.len();
+        slab.words.push(item);
+        slab.words.push(opts_list);
+        opts_list = RawWord::direct(TAG_CONS, SPACE_DETACHED, idx);
+    }
+
+    host.open_port_raw(
+        0,
+        owner_pid,
+        &slab.as_turn_read(),
+        name_tup,
+        opts_list,
+        &atoms,
+        &mut Vec::new(),
+    )
+    .expect("a window that starts between bytes is a valid argument");
+    let msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(2));
+    assert!(msgs.len() >= 2);
+}
+
 #[test]
 fn parse_open_port_raw_terms_and_otp_differential() {
     let atoms = Arc::new(AtomTable::with_bootstrap());

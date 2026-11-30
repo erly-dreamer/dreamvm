@@ -995,7 +995,7 @@ mod shapers {
     /// Shape the immediate `get_disk_info/1` value for one filesystem path.
     #[must_use]
     pub fn disksup_disk_info_path(path: &str) -> EtfTerm {
-        let usage = disksup::statvfs_usage(path).ok();
+        let usage = disksup::statvfs_usage(std::path::Path::new(path)).ok();
         disksup_disk_info_path_from(path, usage.as_ref())
     }
 
