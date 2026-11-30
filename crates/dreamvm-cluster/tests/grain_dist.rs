@@ -456,13 +456,56 @@ fn availability_minority_branch_writes_leave_the_majority_snapshot_alone() {
     );
 }
 
+/// The frames a source sends to move `key` from epoch 4 to 5: the header, `state` in chunks
+/// of at most `MAX_TELEPORT_CHUNK_BYTES`, the envelopes it held while frozen, and the flush.
+fn handoff_frames(
+    key: &GrainKey,
+    state: &[u8],
+    code_blake3_hash: Option<[u8; 32]>,
+    forwarded: &[Vec<u8>],
+) -> Vec<HandoffFrame> {
+    let handoff_id = 77;
+    let chunks: Vec<&[u8]> = state.chunks(MAX_TELEPORT_CHUNK_BYTES).collect();
+    let mut frames = vec![HandoffFrame::BeginHandoff {
+        handoff_id,
+        key: key.clone(),
+        from_epoch: GrainEpoch(4),
+        new_epoch: GrainEpoch(5),
+        schema: 2,
+        payload_kind: SnapshotPayloadKind::FastLaneAndEtf,
+        total_state_bytes: state.len() as u32,
+        total_chunks: chunks.len() as u32,
+        code_blake3_hash,
+    }];
+    for (idx, data) in chunks.into_iter().enumerate() {
+        frames.push(HandoffFrame::StateChunk {
+            handoff_id,
+            chunk_idx: idx as u32,
+            data: data.to_vec(),
+        });
+    }
+    for (seq, envelope_bytes) in forwarded.iter().enumerate() {
+        frames.push(HandoffFrame::ForwardedEnvelope {
+            handoff_id,
+            seq: seq as u64,
+            envelope_bytes: envelope_bytes.clone(),
+        });
+    }
+    frames.push(HandoffFrame::HandoffFlushed {
+        handoff_id,
+        key: key.clone(),
+        new_epoch: GrainEpoch(5),
+        forwarded_count: forwarded.len() as u64,
+    });
+    frames
+}
+
 #[test]
 fn cache_hints_and_chunked_live_handoff_preserve_causal_fifo_across_64kib_frames() {
     let n1 = member("n1@127.0.0.1", 1, 1);
     let n2 = member("n2@127.0.0.1", 1, 2);
     let peer_cache =
         ClusterGrainCoordinator::new(n1.clone(), [n1.node.clone(), n2.node.clone()], 500);
-    let source = ClusterGrainCoordinator::new(n1.clone(), [n1.node.clone(), n2.node.clone()], 500);
 
     let key = GrainKey::from_static("room", "lobby-7");
     peer_cache.directory().insert_or_adopt(
@@ -501,20 +544,22 @@ fn cache_hints_and_chunked_live_handoff_preserve_causal_fifo_across_64kib_frames
 
     let large_state: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
     let blake3 = [0xAB_u8; 32];
-    let (frames, move_hint) = source
-        .execute_source_live_handoff(
-            &mut forwarder,
-            key.clone(),
-            GrainEpoch(4),
-            &n2,
-            RawWord::pid(909, 0),
-            GrainEpoch(5),
-            2,
-            SnapshotPayloadKind::FastLaneAndEtf,
-            &large_state,
-            Some(blake3),
-        )
-        .unwrap();
+    let pre_handoff = forwarder.finish_live_handoff_snapshot(
+        key.clone(),
+        n2.node_slot,
+        RawWord::pid(909, 0),
+        GrainEpoch(5),
+    );
+    let frames = handoff_frames(&key, &large_state, Some(blake3), &pre_handoff);
+    let move_hint = GrainCacheHint::GrainMoved {
+        key: key.clone(),
+        new_node: n2.node.clone(),
+        new_node_slot: n2.node_slot,
+        new_creation: n2.creation,
+        new_pid: RawWord::pid(909, 0),
+        new_epoch: GrainEpoch(5),
+        schema: 2,
+    };
 
     // `{grain_moved, ...}` redirects peer directory cache immediately to n2 / pid 909 / epoch 5!
     let move_wire = GrainWireMessage::CacheHint(move_hint).encode_etf().unwrap();

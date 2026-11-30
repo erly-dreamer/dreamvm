@@ -11,17 +11,16 @@ use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterActivationResult, ArbiterShard, BranchId, DEFAULT_LEASE_TTL,
-    DEFAULT_MAX_CONCURRENT_ACTIVATIONS, ForwarderReply, ForwardingBuffer, GrainDirectory,
-    GrainEpoch, GrainError, GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter,
-    HandoffTargetBuffer, PartitionPolicy, QuorumLease, SnapshotPayloadKind,
+    DEFAULT_MAX_CONCURRENT_ACTIVATIONS, ForwarderReply, GrainDirectory, GrainEpoch, GrainError,
+    GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
+    PartitionPolicy, QuorumLease,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::NodeName;
 
 use super::protocol::{
     ClusterGrainResidence, GrainCacheHint, GrainProbeReq, GrainProbeResp, HandoffFrame,
-    LeaseHeartbeatAck, LeaseHeartbeatReq, MAX_TELEPORT_CHUNK_BYTES, ReassembledTeleportState,
-    TeleportReassembler, frame_live_handoff,
+    LeaseHeartbeatAck, LeaseHeartbeatReq, ReassembledTeleportState, TeleportReassembler,
 };
 use super::ring::{ConsistentHashRing, RingMember};
 
@@ -702,59 +701,5 @@ impl ClusterGrainCoordinator {
                 }
             }
         }
-    }
-
-    /// Execute source-side live handoff freeze, build [`HandoffFrame`]s whose state chunks
-    /// carry at most [`MAX_TELEPORT_CHUNK_BYTES`] of state data each
-    /// (including all pre-handoff `ForwardingBuffer` FIFO envelopes up to `HandoffFlushed`),
-    /// update the local directory to the new residence, and return `(frames, move_hint)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GrainError::HandoffFailed`] if the state payload exceeds `u32::MAX` bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_source_live_handoff(
-        &self,
-        forwarder: &mut ForwardingBuffer<Vec<u8>>,
-        key: GrainKey,
-        from_epoch: GrainEpoch,
-        target_member: &RingMember,
-        new_pid: RawWord,
-        new_epoch: GrainEpoch,
-        schema: u32,
-        payload_kind: SnapshotPayloadKind,
-        state_bytes: &[u8],
-        code_blake3_hash: Option<[u8; 32]>,
-    ) -> Result<(Vec<HandoffFrame>, GrainCacheHint), GrainError> {
-        let handoff_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let pre_handoff = forwarder.finish_live_handoff_snapshot(
-            key.clone(),
-            target_member.node_slot,
-            new_pid,
-            new_epoch,
-        );
-        let frames = frame_live_handoff(
-            handoff_id,
-            key.clone(),
-            from_epoch,
-            new_epoch,
-            schema,
-            payload_kind,
-            state_bytes,
-            code_blake3_hash,
-            &pre_handoff,
-            MAX_TELEPORT_CHUNK_BYTES,
-        )?;
-        let move_hint = GrainCacheHint::GrainMoved {
-            key,
-            new_node: target_member.node.clone(),
-            new_node_slot: target_member.node_slot,
-            new_creation: target_member.creation,
-            new_pid,
-            new_epoch,
-            schema,
-        };
-        move_hint.apply_to_directory(&self.directory);
-        Ok((frames, move_hint))
     }
 }

@@ -116,8 +116,8 @@ pub struct LeaseHeartbeatAck {
 /// Peer cache-invalidation and redirection hints emitted by forwarding stubs.
 ///
 /// Distinguishes idle passivation (`{grain_passivated, Key, Epoch}`: clear directory entry so
-/// the next call consults the Arbiter) from planned live migration
-/// (`{grain_moved, Key, NewNode, NewPid, NewEpoch}`: redirect cache immediately).
+/// the next call consults the Arbiter) from planned live migration (`{grain_moved, Key,
+/// NewNode, NewNodeSlot, NewCreation, NewPid, NewEpoch, Schema}`: redirect cache immediately).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GrainCacheHint {
     /// `{grain_passivated, Key, Epoch}`: clears cached residence at `<= epoch`.
@@ -127,7 +127,8 @@ pub enum GrainCacheHint {
         /// Incarnation epoch that passivated.
         epoch: GrainEpoch,
     },
-    /// `{grain_moved, Key, NewNode, NewPid, NewEpoch}`: redirects cached residence immediately.
+    /// `{grain_moved, Key, NewNode, NewNodeSlot, NewCreation, NewPid, NewEpoch, Schema}`:
+    /// redirects cached residence immediately.
     GrainMoved {
         /// Migrated grain identity.
         key: GrainKey,
@@ -249,71 +250,6 @@ pub enum GrainWireMessage {
     CacheHint(GrainCacheHint),
     /// Live handoff / state teleportation stream frame.
     Handoff(HandoffFrame),
-}
-
-/// Splits a grain state payload and pre-handoff FIFO queue into bounded `<= max_chunk_bytes`
-/// [`HandoffFrame`]s (`max_chunk_bytes` clamped to `1..=MAX_TELEPORT_CHUNK_BYTES`).
-///
-/// # Errors
-///
-/// Returns [`GrainError::HandoffFailed`] if `state_bytes.len()` exceeds `u32::MAX`.
-#[allow(clippy::too_many_arguments)]
-pub fn frame_live_handoff(
-    handoff_id: u64,
-    key: GrainKey,
-    from_epoch: GrainEpoch,
-    new_epoch: GrainEpoch,
-    schema: u32,
-    payload_kind: SnapshotPayloadKind,
-    state_bytes: &[u8],
-    code_blake3_hash: Option<[u8; 32]>,
-    forwarded_envelopes: &[Vec<u8>],
-    max_chunk_bytes: usize,
-) -> Result<Vec<HandoffFrame>, GrainError> {
-    let chunk_cap = max_chunk_bytes.clamp(1, MAX_TELEPORT_CHUNK_BYTES);
-    let total_state_bytes = u32::try_from(state_bytes.len())
-        .map_err(|_| GrainError::HandoffFailed("state payload exceeds u32::MAX bytes".into()))?;
-    let chunks: Vec<&[u8]> = if state_bytes.is_empty() {
-        Vec::new()
-    } else {
-        state_bytes.chunks(chunk_cap).collect()
-    };
-    let total_chunks = u32::try_from(chunks.len())
-        .map_err(|_| GrainError::HandoffFailed("chunk count exceeds u32::MAX".into()))?;
-
-    let mut frames = Vec::with_capacity(2 + chunks.len() + forwarded_envelopes.len());
-    frames.push(HandoffFrame::BeginHandoff {
-        handoff_id,
-        key: key.clone(),
-        from_epoch,
-        new_epoch,
-        schema,
-        payload_kind,
-        total_state_bytes,
-        total_chunks,
-        code_blake3_hash,
-    });
-    for (idx, slice) in chunks.into_iter().enumerate() {
-        frames.push(HandoffFrame::StateChunk {
-            handoff_id,
-            chunk_idx: idx as u32,
-            data: slice.to_vec(),
-        });
-    }
-    for (seq, env) in forwarded_envelopes.iter().enumerate() {
-        frames.push(HandoffFrame::ForwardedEnvelope {
-            handoff_id,
-            seq: seq as u64,
-            envelope_bytes: env.clone(),
-        });
-    }
-    frames.push(HandoffFrame::HandoffFlushed {
-        handoff_id,
-        key,
-        new_epoch,
-        forwarded_count: forwarded_envelopes.len() as u64,
-    });
-    Ok(frames)
 }
 
 /// Completed state payload reassembled from a chunked [`HandoffFrame`] stream.
@@ -446,13 +382,14 @@ impl TeleportReassembler {
         if self.chunks.contains_key(&chunk_idx) {
             return Ok(self.is_state_complete());
         }
-        self.received_bytes = self.received_bytes.saturating_add(data.len());
-        if self.received_bytes > self.total_state_bytes as usize {
+        let received_bytes = self.received_bytes + data.len();
+        if received_bytes > self.total_state_bytes as usize {
             return Err(GrainError::CorruptSnapshot(format!(
-                "reassembled state bytes ({}) exceed declared total_state_bytes ({})",
-                self.received_bytes, self.total_state_bytes
+                "reassembled state bytes ({received_bytes}) exceed declared total_state_bytes ({})",
+                self.total_state_bytes
             )));
         }
+        self.received_bytes = received_bytes;
         self.chunks.insert(chunk_idx, data);
         Ok(self.is_state_complete())
     }
@@ -470,19 +407,20 @@ impl TeleportReassembler {
                 self.total_chunks
             )));
         }
-        let mut buf = Vec::with_capacity(self.total_state_bytes as usize);
+        // The declared size comes from the peer: compare it with the bytes that arrived
+        // before reserving anything for it.
+        if self.received_bytes != self.total_state_bytes as usize {
+            return Err(GrainError::CorruptSnapshot(format!(
+                "reassembled state length {} != declared {}",
+                self.received_bytes, self.total_state_bytes
+            )));
+        }
+        let mut buf = Vec::with_capacity(self.received_bytes);
         for expected_idx in 0..self.total_chunks {
             let chunk = self.chunks.get(&expected_idx).ok_or_else(|| {
                 GrainError::CorruptSnapshot(format!("missing state chunk {expected_idx}"))
             })?;
             buf.extend_from_slice(chunk);
-        }
-        if buf.len() != self.total_state_bytes as usize {
-            return Err(GrainError::CorruptSnapshot(format!(
-                "reassembled state length {} != declared {}",
-                buf.len(),
-                self.total_state_bytes
-            )));
         }
         Ok(ReassembledTeleportState {
             handoff_id: self.handoff_id,
@@ -531,6 +469,15 @@ fn decode_u64_term(t: &Term) -> Result<u64, GrainError> {
     ))
 }
 
+/// Decode a wire integer that must fit `T`: a peer's out-of-range value is refused, never
+/// truncated.
+fn decode_narrow_term<T: TryFrom<u64>>(t: &Term, field: &str) -> Result<T, GrainError> {
+    let v = decode_u64_term(t)?;
+    T::try_from(v).map_err(|_| {
+        GrainError::HandoffFailed(format!("grain wire field {field} out of range: {v}"))
+    })
+}
+
 fn take_any_tuple(mut term: Term) -> Result<Vec<Term>, GrainError> {
     match &mut term {
         Term::Tuple(elems) => Ok(core::mem::take(elems)),
@@ -576,12 +523,13 @@ fn decode_node_term(term: &Term) -> Result<NodeName, GrainError> {
 }
 
 impl GrainWireMessage {
-    /// Serialize this distributed grain control message as a standalone ETF v131 frame (`131` prefix).
+    /// Serialize this distributed grain control message as a standalone ETF v131 frame (`131` prefix),
+    /// moving its payload bytes into the encoded term instead of copying them.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError::InvalidKey`] if an internal atom name exceeds 255 bytes.
-    pub fn encode_etf(&self) -> Result<Vec<u8>, GrainError> {
+    pub fn encode_etf(self) -> Result<Vec<u8>, GrainError> {
         let term = match self {
             Self::ProbeReq(req) => Term::Tuple(vec![
                 atom_term("grain_probe_req")?,
@@ -625,7 +573,7 @@ impl GrainWireMessage {
             ]),
             Self::CacheHint(GrainCacheHint::GrainPassivated { key, epoch }) => Term::Tuple(vec![
                 atom_term("grain_passivated")?,
-                encode_key_term(key),
+                encode_key_term(&key),
                 u64_term(epoch.as_u64()),
             ]),
             Self::CacheHint(GrainCacheHint::GrainMoved {
@@ -638,13 +586,13 @@ impl GrainWireMessage {
                 schema,
             }) => Term::Tuple(vec![
                 atom_term("grain_moved")?,
-                encode_key_term(key),
-                encode_node_term(new_node)?,
-                u64_term(u64::from(*new_node_slot)),
-                u64_term(u64::from(*new_creation)),
+                encode_key_term(&key),
+                encode_node_term(&new_node)?,
+                u64_term(u64::from(new_node_slot)),
+                u64_term(u64::from(new_creation)),
                 u64_term(new_pid.0),
                 u64_term(new_epoch.as_u64()),
-                u64_term(u64::from(*schema)),
+                u64_term(u64::from(schema)),
             ]),
             Self::Handoff(HandoffFrame::BeginHandoff {
                 handoff_id,
@@ -663,14 +611,14 @@ impl GrainWireMessage {
                 };
                 Term::Tuple(vec![
                     atom_term("grain_begin_handoff")?,
-                    u64_term(*handoff_id),
-                    encode_key_term(key),
+                    u64_term(handoff_id),
+                    encode_key_term(&key),
                     u64_term(from_epoch.as_u64()),
                     u64_term(new_epoch.as_u64()),
-                    u64_term(u64::from(*schema)),
-                    u64_term(u64::from(*payload_kind as u8)),
-                    u64_term(u64::from(*total_state_bytes)),
-                    u64_term(u64::from(*total_chunks)),
+                    u64_term(u64::from(schema)),
+                    u64_term(u64::from(payload_kind as u8)),
+                    u64_term(u64::from(total_state_bytes)),
+                    u64_term(u64::from(total_chunks)),
                     hash_term,
                 ])
             }
@@ -680,9 +628,9 @@ impl GrainWireMessage {
                 data,
             }) => Term::Tuple(vec![
                 atom_term("grain_state_chunk")?,
-                u64_term(*handoff_id),
-                u64_term(u64::from(*chunk_idx)),
-                Term::Binary(data.clone()),
+                u64_term(handoff_id),
+                u64_term(u64::from(chunk_idx)),
+                Term::Binary(data),
             ]),
             Self::Handoff(HandoffFrame::ForwardedEnvelope {
                 handoff_id,
@@ -690,9 +638,9 @@ impl GrainWireMessage {
                 envelope_bytes,
             }) => Term::Tuple(vec![
                 atom_term("grain_forwarded_env")?,
-                u64_term(*handoff_id),
-                u64_term(*seq),
-                Term::Binary(envelope_bytes.clone()),
+                u64_term(handoff_id),
+                u64_term(seq),
+                Term::Binary(envelope_bytes),
             ]),
             Self::Handoff(HandoffFrame::HandoffFlushed {
                 handoff_id,
@@ -701,10 +649,10 @@ impl GrainWireMessage {
                 forwarded_count,
             }) => Term::Tuple(vec![
                 atom_term("grain_handoff_flushed")?,
-                u64_term(*handoff_id),
-                encode_key_term(key),
+                u64_term(handoff_id),
+                encode_key_term(&key),
                 u64_term(new_epoch.as_u64()),
-                u64_term(*forwarded_count),
+                u64_term(forwarded_count),
             ]),
         };
         Ok(encode_with_prefix(&term))
@@ -731,7 +679,7 @@ impl GrainWireMessage {
         match tag.as_str() {
             "grain_probe_req" if elems.len() == 4 => {
                 let key = decode_key_term(pop_elem(&mut elems)?)?;
-                let ring_view_epoch = decode_u64_term(&elems[2])? as u32;
+                let ring_view_epoch = decode_narrow_term::<u32>(&elems[2], "ring_view_epoch")?;
                 let probe_id = decode_u64_term(&elems[1])?;
                 Ok(Self::ProbeReq(GrainProbeReq {
                     probe_id,
@@ -741,7 +689,8 @@ impl GrainWireMessage {
             }
             "grain_probe_resp" if elems.len() == 5 => {
                 let res_term = pop_elem(&mut elems)?;
-                let responder_creation = decode_u64_term(&elems[3])? as u32;
+                let responder_creation =
+                    decode_narrow_term::<u32>(&elems[3], "responder_creation")?;
                 let responder = decode_node_term(&elems[2])?;
                 let probe_id = decode_u64_term(&elems[1])?;
                 let residence = if expect_atom(&res_term).is_ok_and(|a| a.as_str() == "undefined") {
@@ -751,11 +700,11 @@ impl GrainWireMessage {
                         .map_err(|_| GrainError::HandoffFailed("invalid residence tuple".into()))?;
                     Some(ClusterGrainResidence {
                         node: decode_node_term(&r_elems[0])?,
-                        node_slot: decode_u64_term(&r_elems[1])? as u32,
-                        creation: decode_u64_term(&r_elems[2])? as u32,
+                        node_slot: decode_narrow_term::<u32>(&r_elems[1], "node_slot")?,
+                        creation: decode_narrow_term::<u32>(&r_elems[2], "creation")?,
                         pid: RawWord(decode_u64_term(&r_elems[3])?),
                         epoch: GrainEpoch(decode_u64_term(&r_elems[4])?),
-                        schema: decode_u64_term(&r_elems[5])? as u32,
+                        schema: decode_narrow_term::<u32>(&r_elems[5], "schema")?,
                     })
                 };
                 Ok(Self::ProbeResp(GrainProbeResp {
@@ -767,14 +716,14 @@ impl GrainWireMessage {
             }
             "grain_lease_req" if elems.len() == 5 => Ok(Self::LeaseReq(LeaseHeartbeatReq {
                 from_node: decode_node_term(&elems[1])?,
-                from_creation: decode_u64_term(&elems[2])? as u32,
-                ring_view_epoch: decode_u64_term(&elems[3])? as u32,
+                from_creation: decode_narrow_term::<u32>(&elems[2], "from_creation")?,
+                ring_view_epoch: decode_narrow_term::<u32>(&elems[3], "ring_view_epoch")?,
                 sent_at_ms: decode_u64_term(&elems[4])?,
             })),
             "grain_lease_ack" if elems.len() == 5 => Ok(Self::LeaseAck(LeaseHeartbeatAck {
                 voter_node: decode_node_term(&elems[1])?,
-                voter_creation: decode_u64_term(&elems[2])? as u32,
-                ring_view_epoch: decode_u64_term(&elems[3])? as u32,
+                voter_creation: decode_narrow_term::<u32>(&elems[2], "voter_creation")?,
+                ring_view_epoch: decode_narrow_term::<u32>(&elems[3], "ring_view_epoch")?,
                 echoed_sent_at_ms: decode_u64_term(&elems[4])?,
             })),
             "grain_passivated" if elems.len() == 3 => {
@@ -787,11 +736,11 @@ impl GrainWireMessage {
                 }))
             }
             "grain_moved" if elems.len() == 8 => {
-                let schema = decode_u64_term(&elems[7])? as u32;
+                let schema = decode_narrow_term::<u32>(&elems[7], "schema")?;
                 let new_epoch = GrainEpoch(decode_u64_term(&elems[6])?);
                 let new_pid = RawWord(decode_u64_term(&elems[5])?);
-                let new_creation = decode_u64_term(&elems[4])? as u32;
-                let new_node_slot = decode_u64_term(&elems[3])? as u32;
+                let new_creation = decode_narrow_term::<u32>(&elems[4], "new_creation")?;
+                let new_node_slot = decode_narrow_term::<u32>(&elems[3], "new_node_slot")?;
                 let new_node = decode_node_term(&elems[2])?;
                 elems.truncate(2);
                 let key = decode_key_term(pop_elem(&mut elems)?)?;
@@ -819,11 +768,11 @@ impl GrainWireMessage {
                         })?;
                         Some(arr)
                     };
-                let total_chunks = decode_u64_term(&elems[8])? as u32;
-                let total_state_bytes = decode_u64_term(&elems[7])? as u32;
-                let kind_tag = decode_u64_term(&elems[6])? as u8;
+                let total_chunks = decode_narrow_term::<u32>(&elems[8], "total_chunks")?;
+                let total_state_bytes = decode_narrow_term::<u32>(&elems[7], "total_state_bytes")?;
+                let kind_tag = decode_narrow_term::<u8>(&elems[6], "payload_kind")?;
                 let payload_kind = SnapshotPayloadKind::from_u8(kind_tag)?;
-                let schema = decode_u64_term(&elems[5])? as u32;
+                let schema = decode_narrow_term::<u32>(&elems[5], "schema")?;
                 let new_epoch = GrainEpoch(decode_u64_term(&elems[4])?);
                 let from_epoch = GrainEpoch(decode_u64_term(&elems[3])?);
                 let handoff_id = decode_u64_term(&elems[1])?;
@@ -844,7 +793,7 @@ impl GrainWireMessage {
             "grain_state_chunk" if elems.len() == 4 => {
                 let data = into_binary(pop_elem(&mut elems)?)
                     .map_err(|_| GrainError::HandoffFailed("expected binary chunk data".into()))?;
-                let chunk_idx = decode_u64_term(&elems[2])? as u32;
+                let chunk_idx = decode_narrow_term::<u32>(&elems[2], "chunk_idx")?;
                 let handoff_id = decode_u64_term(&elems[1])?;
                 Ok(Self::Handoff(HandoffFrame::StateChunk {
                     handoff_id,
@@ -881,5 +830,67 @@ impl GrainWireMessage {
                 "unrecognized or malformed grain wire message '{other}'"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn begin(total_state_bytes: u32, total_chunks: u32) -> HandoffFrame {
+        HandoffFrame::BeginHandoff {
+            handoff_id: 1,
+            key: GrainKey::from_static("room", "r"),
+            from_epoch: GrainEpoch(1),
+            new_epoch: GrainEpoch(2),
+            schema: 1,
+            payload_kind: SnapshotPayloadKind::PortableEtf,
+            total_state_bytes,
+            total_chunks,
+            code_blake3_hash: None,
+        }
+    }
+
+    /// A refused chunk leaves the byte count as it was, so the right chunk still fits.
+    #[test]
+    fn a_refused_chunk_counts_no_bytes() {
+        let mut reasm = TeleportReassembler::begin(&begin(10, 2)).unwrap();
+        assert!(reasm.push_chunk(1, 0, vec![0; 11]).is_err());
+        assert_eq!(reasm.push_chunk(1, 0, vec![1; 5]), Ok(false));
+        assert_eq!(reasm.push_chunk(1, 1, vec![2; 5]), Ok(true));
+        assert_eq!(reasm.finish_state().unwrap().state_bytes.len(), 10);
+    }
+
+    /// A stream shorter than its declared size is refused before anything is reserved for
+    /// the declared size.
+    #[test]
+    fn a_short_stream_is_refused_before_reserving_its_declared_size() {
+        let mut reasm = TeleportReassembler::begin(&begin(u32::MAX, 1)).unwrap();
+        assert_eq!(reasm.push_chunk(1, 0, vec![7]), Ok(true));
+        assert!(matches!(
+            reasm.finish_state(),
+            Err(GrainError::CorruptSnapshot(_))
+        ));
+    }
+
+    /// A wire integer too wide for its field is refused instead of truncated.
+    #[test]
+    fn an_out_of_range_wire_field_is_refused() {
+        let frame = |total_state_bytes: u64| {
+            encode_with_prefix(&Term::Tuple(vec![
+                atom_term("grain_begin_handoff").unwrap(),
+                u64_term(1),
+                encode_key_term(&GrainKey::from_static("room", "r")),
+                u64_term(1),
+                u64_term(2),
+                u64_term(1),
+                u64_term(u64::from(SnapshotPayloadKind::PortableEtf as u8)),
+                u64_term(total_state_bytes),
+                u64_term(1),
+                atom_term("undefined").unwrap(),
+            ]))
+        };
+        assert!(GrainWireMessage::decode_etf(&frame(5)).is_ok());
+        assert!(GrainWireMessage::decode_etf(&frame((1 << 32) + 5)).is_err());
     }
 }
