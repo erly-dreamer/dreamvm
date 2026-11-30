@@ -128,6 +128,22 @@ main(_) ->
         close([T]),
         {Bound, Port}
       end),
+    %% A native type number without a name stays a number: on Linux 2049 is
+    %% SOCK_STREAM with SOCK_NONBLOCK.
+    p("numeric_type_info", fun() ->
+        {ok, T} = socket:open(local, 2049, default),
+        R = maps:with([domain, type], socket:info(T)),
+        close([T]),
+        R
+      end),
+    p("recvfrom_eof", fun() ->
+        {LS, C, A} = tcp_pair(),
+        ok = socket:shutdown(C, write),
+        R = {socket:recvfrom(A, 0, [], 5000),
+             maps:get(read_fails, maps:get(counters, socket:info(A)))},
+        close([A, C, LS]),
+        R
+      end),
     p("open_invalid", fun() ->
         [socket:open(bogus, stream, tcp), socket:open(inet, bogus, tcp)]
       end),
@@ -270,7 +286,7 @@ fn dream_socket_state_matches_otp() {
     };
     let script = support::executable_tempfile("socket-state", ".escript", DRIVER);
     let stock = run(false, &script, &otp);
-    assert_eq!(stock.len(), 20, "OTP driver output:\n{}", stock.join("\n"));
+    assert_eq!(stock.len(), 22, "OTP driver output:\n{}", stock.join("\n"));
     assert!(
         !stock.iter().any(|l| l.contains("|setup_failed|")),
         "a probe could not set up its sockets on OTP:\n{}",
