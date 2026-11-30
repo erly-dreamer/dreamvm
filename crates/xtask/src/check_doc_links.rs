@@ -40,6 +40,7 @@ pub fn cmd_check_doc_links() -> Result<(), String> {
     let baseline = read_baseline(&root)?;
 
     let mut offenders: BTreeMap<String, Vec<Dangling>> = BTreeMap::new();
+    let mut scanned = 0usize;
     for rel in &files {
         let path = root.join(rel);
         if std::fs::symlink_metadata(&path)
@@ -48,10 +49,14 @@ pub fn cmd_check_doc_links() -> Result<(), String> {
         {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            // Binary or non-UTF-8 tracked file; nothing to scan.
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // A binary or non-UTF-8 file has no text to scan. Any other
+            // failure leaves the file unchecked, which must not read as clean.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(e) => return Err(format!("{rel}: could not read: {e}")),
         };
+        scanned += 1;
         let hits = scan(&text, &root);
         if !hits.is_empty() {
             offenders.insert(rel.clone(), hits);
@@ -86,8 +91,8 @@ pub fn cmd_check_doc_links() -> Result<(), String> {
 
     if errors.is_empty() {
         println!(
-            "check-doc-links: {} tracked source files scanned, {} ladder docs verified, {} carried in the baseline",
-            files.len(),
+            "check-doc-links: {} source files scanned, {} ladder docs verified, {} carried in the baseline",
+            scanned,
             verified_count,
             baseline.len()
         );
@@ -196,7 +201,13 @@ fn read_baseline(root: &Path) -> Result<BTreeMap<String, String>, String> {
         let (file, reason) = line
             .split_once('#')
             .ok_or_else(|| format!("{BASELINE}:{}: entry needs `<path> # <reason>`", n + 1))?;
-        map.insert(file.trim().to_string(), reason.trim().to_string());
+        let file = file.trim();
+        if map
+            .insert(file.to_string(), reason.trim().to_string())
+            .is_some()
+        {
+            return Err(format!("{BASELINE}:{}: `{file}` is listed twice", n + 1));
+        }
     }
     Ok(map)
 }
@@ -211,7 +222,8 @@ pub fn scan(text: &str, root: &Path) -> Vec<Dangling> {
             let end = tail
                 .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')))
                 .unwrap_or(tail.len());
-            let candidate = &tail[..end];
+            // A sentence-final period belongs to the prose, not the path.
+            let candidate = tail[..end].trim_end_matches('.');
             if candidate.ends_with(".md") && !root.join(candidate).exists() {
                 out.push(Dangling {
                     line: i + 1,
@@ -1194,13 +1206,14 @@ fn register_heading_anchor(
     }
     let slug = github_slug(heading);
     if !slug.is_empty() {
-        let count = slug_counts.entry(slug.clone()).or_insert(0);
-        let final_slug = if *count > 0 {
-            format!("{slug}-{}", *count)
-        } else {
-            slug
-        };
-        *count += 1;
+        // A generated suffix can land on a slug another heading already has
+        // (`a`, `a`, `a-1`), so count up to the first one that is unoccupied.
+        let next = slug_counts.entry(slug.clone()).or_insert(1);
+        let mut final_slug = slug.clone();
+        while anchors.contains(&final_slug) {
+            final_slug = format!("{slug}-{next}");
+            *next += 1;
+        }
         anchors.insert(final_slug);
     }
 }
@@ -1585,6 +1598,24 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].target, missing("nope-a1"));
         assert_eq!(hits[1].target, missing("nope-b2"));
+    }
+
+    #[test]
+    fn a_sentence_final_period_does_not_hide_a_missing_page() {
+        let root = workspace_root().expect("workspace root");
+        let target = concat!("docs/", "no-such-page.md");
+        let hits = scan(&format!("See {target}.\n"), &root);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].target, target);
+    }
+
+    #[test]
+    fn a_generated_heading_suffix_never_reuses_an_existing_slug() {
+        let anchors = collect_anchors("# A\n\n# A\n\n# A 1\n\n# A\n");
+        for expected in ["a", "a-1", "a-1-1", "a-2"] {
+            assert!(anchors.contains(expected), "{expected} in {anchors:?}");
+        }
+        assert_eq!(anchors.len(), 4);
     }
 
     #[test]

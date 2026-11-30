@@ -225,7 +225,13 @@ fn read_baseline(root: &Path) -> Result<BTreeMap<String, String>, String> {
         let (file, reason) = line
             .split_once('#')
             .ok_or_else(|| format!("{BASELINE}:{}: entry needs `<path> # <reason>`", n + 1))?;
-        map.insert(file.trim().to_string(), reason.trim().to_string());
+        let file = file.trim();
+        if map
+            .insert(file.to_string(), reason.trim().to_string())
+            .is_some()
+        {
+            return Err(format!("{BASELINE}:{}: `{file}` is listed twice", n + 1));
+        }
     }
     Ok(map)
 }
