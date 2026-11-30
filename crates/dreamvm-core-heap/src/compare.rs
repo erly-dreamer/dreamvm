@@ -4,6 +4,10 @@
 //! - Global type rank: `Number < Atom < Reference < Fun < Port < Pid < Tuple < NativeRecord < Map < Nil < Cons < Bitstring`
 //! - Exact OTP 27+/29 `+0.0 =/= -0.0` (`=:=` & map-key order) vs `+0.0 == -0.0` (`==` & arithmetic order)
 //! - Lossless `Small` (`i61`) / `BigInt` (`HDR_BIG_INT`) <-> `f64` comparison without `2^53` rounding loss
+//! - Exact term order ties only on `=:=` terms, and `==` differs from `=:=` only on numbers:
+//!   a loaded fun and its decoded copy are one fun, decoded funs with another
+//!   `uniq` or arity never tie with it, maps compare by contents whatever order they store
+//!   their keys in, and remote references compare by ids whatever id count they carry
 //! - Value-based `HDR_LOCAL_REF`, `HDR_CLOSURE` (`LocalFun < ExternalFun`, `M:F/A` & env), `HDR_EXTERNAL_ID`, and `HDR_COLD_HANDLE`
 //! - Bit-level MSB-first `HeapBin` / `RefcBin` / `SubBin` comparison (`<<1:3>> > <<1:4>>`)
 //! - Iterative explicit work-stack for arbitrarily deep lists, tuples, closures, and map keys/values (`0` recursion on singleton map chains); tuple and map siblings queue on that stack, and sorting a multi-entry map's keys re-enters `beam_cmp` per key pair
