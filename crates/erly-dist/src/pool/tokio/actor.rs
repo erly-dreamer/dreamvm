@@ -17,8 +17,8 @@
 //! ## Why `run` returns `Option<PeerDownReason>`
 //!
 //! The actor does not emit `PoolEvent::PeerDown` itself. It returns the
-//! reason for exit (`Some` for adapter-close / error, `None` for an explicit
-//! `Shutdown` command) and lets the pool's supervisor task drive the
+//! reason for exit (`Some` for adapter-close / error, `None` when it observed
+//! the shutdown notify or its command channel closed) and lets the pool's supervisor task drive the
 //! after-`Up` state transition (`Up -> Reconnecting` / `Failed`), event
 //! emission, and reconnect scheduling. Centralising that in one place keeps
 //! the entry state and the observable event consistent.
@@ -118,18 +118,19 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
         Self { adapter, rpc }
     }
 
-    /// Run the actor loop until the adapter closes, a `Shutdown` arrives, or
-    /// the `shutdown` notify fires.
+    /// Run the actor loop until the adapter closes, the `shutdown` notify
+    /// fires, or the command channel closes.
     ///
     /// Returns `Some(reason)` if the actor exits because the adapter closed
     /// or errored; `None` if it observed the `shutdown` notify or its command
     /// channel was dropped. The wrapper (see `crate::pool::tokio::pool::build_peer_body`)
     /// forwards this to the pool's supervisor task.
     ///
-    /// The `shutdown` notify is the *reliable* teardown path: it is not
-    /// subject to the bounded command channel's capacity, so a full command
-    /// channel (many in-flight `with_peer` requests) cannot drop the
-    /// teardown signal. `remove_peer` / `shutdown` arm it directly.
+    /// The `shutdown` notify is the teardown path: it is independent of the
+    /// bounded command channel's capacity, so a full command channel (many
+    /// queued `with_peer` requests) cannot drop the signal. `remove_peer` /
+    /// `shutdown` arm it directly. It is observed between commands, so a
+    /// `with_peer` closure that is already running finishes first.
     /// Command-channel close (every `cmd_tx` clone dropped) is the secondary
     /// exit path.
     pub(crate) async fn run(

@@ -715,6 +715,304 @@ async fn fan_out_wait_connecting_skips_peer_that_never_comes_up() {
     ));
 }
 
+/// A deferred connecting peer that does come up and then runs `op` past the
+/// shared per-peer deadline ran and timed out: it is a `Timeout` failure,
+/// not a "never got to run" skip.
+#[tokio::test]
+async fn fan_out_wait_connecting_reports_op_timeout_after_peer_comes_up() {
+    let pool = slow_connect_pool(true, Duration::from_millis(30));
+    let node = test_node("slowop@localhost");
+    pool.add_peer(node.clone()).await;
+
+    assert_eq!(pool.healthy_count(), 0, "peer should still be Connecting");
+    let result = pool
+        .fan_out(
+            |_adapter, _rpc| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    1u32
+                })
+            },
+            Duration::from_millis(400),
+        )
+        .await;
+
+    assert!(result.successes.is_empty(), "got: {result:?}");
+    assert!(result.skipped.is_empty(), "got: {result:?}");
+    assert_eq!(result.failures.len(), 1, "got: {result:?}");
+    assert!(
+        matches!(result.failures[0].1, FanOutError::Timeout),
+        "got: {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Connect attempts settle only the entry they belong to
+// ---------------------------------------------------------------------------
+
+fn count_peer_ups(events: &[PoolEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, PoolEvent::PeerUp { .. }))
+        .count()
+}
+
+/// The first attempt is still connecting when its peer is removed and
+/// re-added; the re-add's own attempt comes up first. The stale attempt must
+/// not publish a second `Up` into the re-added entry (replacing its actor).
+#[tokio::test]
+async fn stale_attempt_does_not_publish_into_re_added_peer() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pool = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        {
+            let calls = Arc::clone(&calls);
+            move |_node| {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    let delay = if call == 1 { 150 } else { 20 };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+                    Ok::<MockAsyncAdapter, ConnectError>(adapter)
+                }
+            }
+        },
+    );
+    let node = test_node("readd@localhost");
+
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    pool.remove_peer(&node).await;
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let events = pool.poll_events(Duration::from_millis(10)).await;
+    assert_eq!(
+        count_peer_ups(&events),
+        1,
+        "only the re-add's attempt may publish; got: {events:?}"
+    );
+    assert_eq!(pool.healthy_count(), 1);
+}
+
+/// Re-arming a `Reconnecting` peer while its reconnect attempt is in flight
+/// keeps that attempt instead of racing a second connector call against it.
+#[tokio::test]
+async fn re_arm_during_reconnect_attempt_keeps_one_attempt() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pool = Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::from_millis(10),
+                max_attempts: None,
+            },
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        {
+            let calls = Arc::clone(&calls);
+            move |_node| {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if call == 1 {
+                        return Err(ConnectError::message("first attempt refused".to_owned()));
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+                    Ok::<MockAsyncAdapter, ConnectError>(adapter)
+                }
+            }
+        },
+    );
+    let node = test_node("rearm@localhost");
+
+    pool.add_peer(node.clone()).await;
+    // The first attempt fails at once; the 10 ms reconnect timer then starts
+    // the slow second attempt while the entry reads `Reconnecting`.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        matches!(pool.peers()[0].state, PeerState::Reconnecting { .. }),
+        "expected Reconnecting; got {:?}",
+        pool.peers()
+    );
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "re-arm must not start a second concurrent connect"
+    );
+    let events = pool.poll_events(Duration::from_millis(10)).await;
+    assert_eq!(count_peer_ups(&events), 1, "got: {events:?}");
+    assert_eq!(pool.healthy_count(), 1);
+}
+
+/// An actor whose adapter closes on its first poll may exit before the
+/// connect path finishes publishing it. Its exit must still settle the
+/// published entry: no peer may be left `Up` with a dead actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actor_exiting_at_launch_never_leaves_peer_up() {
+    use erly_dist::NodeDownReason;
+
+    for layout in [
+        PoolLayout::TaskPerPeer,
+        PoolLayout::Multiplexed {
+            peers_per_task: std::num::NonZeroUsize::new(2).unwrap(),
+        },
+    ] {
+        let pool = Pool::with_connector(
+            no_reconnect_config(),
+            test_local_caller(),
+            layout.clone(),
+            move |_node| {
+                let (adapter, _sent) =
+                    MockAsyncAdapter::closing_with_reason(NodeDownReason::ConnectionClosed);
+                futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+            },
+        );
+        for i in 0..64 {
+            pool.add_peer(test_node(&format!("instant{i}@localhost")))
+                .await;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline
+            && !pool
+                .peers()
+                .iter()
+                .all(|p| matches!(p.state, PeerState::Failed { .. }))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stuck: Vec<_> = pool
+            .peers()
+            .into_iter()
+            .filter(|p| !matches!(p.state, PeerState::Failed { .. }))
+            .collect();
+        assert!(
+            stuck.is_empty(),
+            "{layout:?}: peers not settled after their actor exited: {stuck:?}"
+        );
+    }
+}
+
+/// A connector may call back into the pool: the pool invokes it without
+/// holding its internal lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connector_may_call_into_the_pool() {
+    let cell: Arc<std::sync::OnceLock<Pool<MockAsyncAdapter>>> =
+        Arc::new(std::sync::OnceLock::new());
+    let seen = Arc::new(AtomicUsize::new(0));
+    let pool = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        {
+            let cell = Arc::clone(&cell);
+            let seen = Arc::clone(&seen);
+            move |_node| {
+                if let Some(pool) = cell.get() {
+                    seen.store(pool.peer_count() + 1, Ordering::SeqCst);
+                }
+                let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+                futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+            }
+        },
+    );
+    assert!(cell.set(pool.clone()).is_ok());
+
+    pool.add_peer(test_node("reentrant@localhost")).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while seen.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        2,
+        "the connector must run and observe one registered peer"
+    );
+    // Break the pool -> connector -> cell -> pool cycle.
+    drop(cell);
+}
+
+/// A zero event cap keeps no queued events; every publication is counted
+/// in the next drop marker instead of panicking at construction.
+#[tokio::test]
+async fn zero_event_capacity_keeps_nothing_and_counts_drops() {
+    let pool = Pool::with_connector(
+        PoolConfig {
+            max_pending_events: 0,
+            ..no_reconnect_config()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        move |_node| {
+            let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+            futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+        },
+    );
+    pool.add_peer(test_node("zerocap@localhost")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pool.healthy_count(), 1);
+
+    let events = pool.poll_events(Duration::from_millis(10)).await;
+    assert_eq!(events.len(), 1, "got: {events:?}");
+    assert!(
+        matches!(events[0], PoolEvent::EventsDropped { dropped: 1, .. }),
+        "got: {events:?}"
+    );
+}
+
+/// Once shutdown has begun, `add_peer` on a surviving clone registers
+/// nothing.
+#[tokio::test]
+async fn add_peer_after_shutdown_registers_nothing() {
+    let pool = mock_pool();
+    let survivor = pool.clone();
+    let result = pool.shutdown().await;
+    assert!(result.joined.is_empty() && result.abandoned.is_empty());
+
+    survivor.add_peer(test_node("late@localhost")).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(survivor.peer_count(), 0);
+    assert!(survivor.peers().is_empty());
+}
+
+/// Dropping every caller handle aborts an initial connect whose connector
+/// never resolves, so the pool's shared state (and the connector it owns)
+/// is released.
+#[tokio::test]
+async fn dropping_last_handle_aborts_pending_initial_connect() {
+    let marker = Arc::new(());
+    let weak_marker = Arc::downgrade(&marker);
+    let pool = Pool::with_connector(
+        no_reconnect_config(),
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        move |_node| {
+            let _keep = &marker;
+            std::future::pending::<Result<MockAsyncAdapter, ConnectError>>()
+        },
+    );
+    pool.add_peer(test_node("stalled@localhost")).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(pool);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while weak_marker.upgrade().is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        weak_marker.upgrade().is_none(),
+        "the stalled connect task kept the pool alive after its last handle dropped"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // poll_events: PeerUp emitted on connect
 // ---------------------------------------------------------------------------

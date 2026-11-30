@@ -82,9 +82,11 @@ pub struct PoolConfig {
     ///
     /// Both the blocking and tokio pools enforce this cap directly at
     /// publication so worker-to-coordinator event memory stays bounded even
-    /// when the caller stops draining. Events past it are dropped
-    /// oldest-first and summarized by the next [`PoolEvent::EventsDropped`]
-    /// marker.
+    /// when the caller stops draining. Past the cap the blocking pool drops
+    /// its oldest queued event and the tokio pool's `poll_events` queue
+    /// discards the new one; either way the next
+    /// [`PoolEvent::EventsDropped`] marker counts the loss. Zero keeps no
+    /// events queued at all.
     pub max_pending_events: usize,
 
     /// When `true`, `fan_out` waits (up to the per-call adapter timeout)

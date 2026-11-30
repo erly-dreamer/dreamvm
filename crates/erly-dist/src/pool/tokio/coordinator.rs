@@ -44,7 +44,7 @@ pub(crate) struct CoordinatorId(pub(crate) u64);
 /// Returns when `new_peer_rx` is closed (pool shutdown) and the
 /// `FuturesUnordered` has drained.
 pub(crate) async fn run_coordinator(
-    mut new_peer_rx: mpsc::Receiver<BoxFuture<'static, ()>>,
+    mut new_peer_rx: mpsc::UnboundedReceiver<BoxFuture<'static, ()>>,
     live_count: Arc<AtomicUsize>,
 ) {
     let mut peers: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
