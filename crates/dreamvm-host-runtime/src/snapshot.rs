@@ -1785,8 +1785,6 @@ impl VmIsolate {
             )));
         }
 
-        // References minted from here on must not collide with the image's.
-        advance_ref_id_past(image.min_next_ref_id);
         let is_isolate = isolate_cfg.is_some();
         let (atoms, isolate_state) = if let Some(mut iso) = isolate_cfg {
             iso.max_delta_atoms = iso.max_delta_atoms.min(cap - frozen_atoms.len());
@@ -2099,6 +2097,9 @@ impl VmIsolate {
                     cold_meta: a.cold_meta.clone(),
                 });
             }
+            // The image checked out. References minted from here on, by the restored
+            // processes or the setup below, must not collide with the image's.
+            advance_ref_id_past(image.min_next_ref_id);
             sim.restore_snapshot_actors(restored_actors, &image.registered_names);
 
             let mut vm = Self::assemble_from_restored_parts(
@@ -3211,8 +3212,13 @@ mod tests {
         let restore_with = |edit: &dyn Fn(&mut PrevalidatedBootImage)| {
             let mut image = PrevalidatedBootImage::from_bytes(&bytes).unwrap();
             assert!(image.boot_bins.is_empty() && image.cold_descriptors.is_empty());
+            // A valid floor above this process's: a rejected image must not raise it.
+            let watermark = current_ref_id_watermark();
+            image.min_next_ref_id = watermark + 4096;
             edit(&mut image);
-            match VmIsolate::from_snapshot(&image) {
+            let restored = VmIsolate::from_snapshot(&image);
+            assert_eq!(current_ref_id_watermark(), watermark);
+            match restored {
                 Err(SnapshotDecodeError::RehydrateFailed(reason)) => reason,
                 Err(other) => panic!("expected a rehydrate failure, got {other:?}"),
                 Ok(_) => panic!("restore must reject an unresolved reference"),
