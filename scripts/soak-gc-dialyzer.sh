@@ -119,7 +119,7 @@ dream_run() {
 # otp_run STEM CALL -> sets O_OUT (same whitespace canonicalisation).
 otp_run() {
   local stem="$1" call="$2"
-  O_OUT=$(mise exec -- erl -noshell -pa "$FIXTURES" \
+  O_OUT=$(mise exec -- erl -noshell -pz "$FIXTURES" \
     -eval "io:format(\"~p\", [$call]), halt()." 2>&1 | tr -d '[:space:]' | sha256sum | cut -d' ' -f1)
 }
 

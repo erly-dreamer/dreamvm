@@ -9,8 +9,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-30T19:35:26Z"
-git_commit       = "3f210c5c8921df11e7e4900a7b8d726b530daec8"
+generated_at     = "2026-11-30T19:37:24Z"
+git_commit       = "bb268eb1f30c04338ee0bf17226798d586ebefda"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -240,7 +240,7 @@ sim_cluster_contract = "648d58a7ca077064fb9221445f555578cdc5d2ed9a259edff4d74a1b
 sim_on_load_active = "2d79c1f5ca2409307d62ec7d5dc9268d1f6e5042ba21518e81b9ab8db3c9cc92"
 sim_on_load_partial_fail = "49d798db528091360c5b036e37811f9952ffd29c9757a3a068c555a753375285"
 skip_split_SUITE = "88375ffb2bec99b2978c3a8185ca5329f327214239441cbfe60c3da1d67a4fec"
-soak_closure_churn = "3135ff5136425e31072d1fe20f810a400c7bc416d75acfa4e44af58aaa98f83f"
+soak_closure_churn = "b805da8ed7028b5aef312670954bb0040573e34e00161a501139778d0fece1a1"
 soak_ets_churn = "04f0f20450c9a2b8f1f38f308c18b421e99a634538e6ff3020e025a8e72affa2"
 soak_gc_churn = "10c4f81d9ae55ac98e9b4f395922ca2c528a2307c2a6e137f6c7cd47ea012f01"
 soak_mailbox = "8e536884a560a5f74ef81e8fe559f9c1397694f18e13b838442304cfd2744b41"

@@ -4,15 +4,15 @@
 %%   Stress the boxed-Fun reference-counting path under sustained churn: build
 %%   many closures that CAPTURE ENVIRONMENT, store them in cons cells (lists),
 %%   pass them across spawn boundaries, invoke them, and discard them.  This is
-%%   the exact term shape implicated in GAP-9 (a `Boxed::Fun` env Vec freed
-%%   while a live cons cell still references it -> Arc UAF).  If an interp/BIF
-%%   operation over-releases a boxed Fun, sustained closure churn maximises the
-%%   chance of hitting the reused-memory window an abort needs.
+%%   the shape that must keep a closure environment alive while a cons cell
+%%   still references it.  If an interp/BIF operation over-releases a boxed
+%%   fun, sustained closure churn maximises the chance of hitting the
+%%   reused-memory window a use-after-free needs.
 %%
 %%   Correctness invariant: each captured closure, when invoked, returns its
 %%   captured value plus its argument; the run accumulates a deterministic
 %%   checksum over all invocations.  A wrong checksum = corrupted env across
-%%   the churn; an abort = the GAP-9 class UAF reproduced under pure churn.
+%%   the churn; an abort = an over-released environment under pure churn.
 %%
 %% API (via `dream run`):
 %%   soak_closure_churn:run(Rounds, FunsPerRound) -> {ok, Checksum}
@@ -32,7 +32,7 @@ churn(R, FunsPerRound, Acc) when R > 0 ->
     LocalSum = invoke_all(Funs, 0),
     %% Hand the SAME closure list to a freshly spawned monitored worker, which
     %% invokes them on a DIFFERENT process (env crosses the spawn boundary into
-    %% the child's heap -- the cross-process boxed-Fun sharing GAP-9 implicates)
+    %% the child's heap -- cross-process sharing of a boxed fun's environment)
     %% and reports its own sum back.  We wait for both the reply and the DOWN.
     Self = self(),
     {Pid, Ref} = spawn_monitor(fun() -> worker(Self, Funs) end),
