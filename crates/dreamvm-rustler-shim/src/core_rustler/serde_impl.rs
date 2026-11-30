@@ -766,31 +766,14 @@ fn build_map_bulk<'a>(
     err: Error,
 ) -> Result<Term<'a>, Error> {
     let ks = keys.as_slice();
-    let vs = vals.as_slice();
     if ks.is_empty() {
         return Ok(Term::map_new(env));
     }
-    if let Ok(raw) = env.0.bridge.map_from_arrays_raw(ks, vs) {
-        return Ok(Term { env, raw });
-    }
-    // Fallback for maps containing duplicate keys (last-write-wins, matching `map_put`).
-    let mut dedup_k = Vec::with_capacity(ks.len());
-    let mut dedup_v = Vec::with_capacity(vs.len());
-    for (&k, &v) in ks.iter().zip(vs.iter()) {
-        if let Some(pos) = dedup_k
-            .iter()
-            .position(|&existing| env.0.bridge.eq_exact(existing, k))
-        {
-            dedup_v[pos] = v;
-        } else {
-            dedup_k.push(k);
-            dedup_v.push(v);
-        }
-    }
+    // As with `enif_make_map_from_arrays`, duplicate keys refuse the whole map.
     let raw = env
         .0
         .bridge
-        .map_from_arrays_raw(&dedup_k, &dedup_v)
+        .map_from_arrays_raw(ks, vals.as_slice())
         .or(Err(err))?;
     Ok(Term { env, raw })
 }
@@ -879,8 +862,14 @@ impl<'a> ser::SerializeStruct for MapSerializer<'a> {
         value: &T,
     ) -> Result<(), Error> {
         let key_term = atoms::str_to_term(&self.ser.env, key).or(Err(Error::InvalidStructKey))?;
+        let val = value.serialize(self.ser)?;
+        // Rustler adds the struct marker after the fields, so the marker
+        // replaces a field that encodes to the same key.
+        if self.is_struct && self.keys.as_slice().first() == Some(&key_term.raw) {
+            return Ok(());
+        }
         self.keys.push(key_term.raw);
-        self.vals.push(value.serialize(self.ser)?.raw);
+        self.vals.push(val.raw);
         Ok(())
     }
 
@@ -1896,5 +1885,99 @@ mod tests {
         });
         rx.recv_timeout(std::time::Duration::from_secs(2))
             .expect("Serde atom visitors must not deadlock on AtomTable write lock");
+    }
+
+    /// Runs `body` in a NIF `Env` and fails the test if the call does not complete.
+    fn with_serde_env(body: impl for<'a> FnOnce(Env<'a>)) {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let mut owner = RegionOwner::with_capacity(4096, 128);
+        owner
+            .with_bif_ctx(|ctx| {
+                let ret = run_core_nif(ctx, &domain, None, &[], |env, _| {
+                    body(env);
+                    Ok(0_i64.encode(env))
+                });
+                assert!(!ret.is_err(), "serde test body raised or panicked");
+            })
+            .expect("bif context");
+    }
+
+    struct FailingValue;
+
+    impl Serialize for FailingValue {
+        fn serialize<S: ser::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(ser::Error::custom("value refused"))
+        }
+    }
+
+    #[test]
+    fn map_serializer_rejects_duplicate_encoded_keys_like_rustler() {
+        struct DuplicateKeys;
+
+        impl Serialize for DuplicateKeys {
+            fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use ser::SerializeMap as _;
+                let mut map = s.serialize_map(Some(2))?;
+                map.serialize_entry(&1_i64, &"first")?;
+                map.serialize_entry(&1_i64, &"second")?;
+                map.end()
+            }
+        }
+
+        with_serde_env(|env| {
+            // `enif_make_map_from_arrays` refuses duplicate keys, so Rustler
+            // reports `InvalidMap` rather than keeping either value.
+            assert_eq!(to_term(env, DuplicateKeys).err(), Some(Error::InvalidMap));
+        });
+    }
+
+    #[test]
+    fn struct_field_named_like_the_marker_keeps_the_struct_name() {
+        #[derive(Serialize)]
+        #[serde(rename = "Elixir.MarkerProbe")]
+        struct MarkerProbe {
+            #[serde(rename = "__struct__")]
+            module: &'static str,
+            x: i64,
+        }
+
+        with_serde_env(|env| {
+            let term = to_term(
+                env,
+                MarkerProbe {
+                    module: "Elixir.Other",
+                    x: 3,
+                },
+            )
+            .expect("struct encodes");
+            // Rustler adds the marker after the fields, so it wins over a field
+            // that encodes to the same key.
+            let name = term.map_get(atoms::__struct__()).expect("marker present");
+            assert_eq!(name.decode::<String>().unwrap(), "Elixir.MarkerProbe");
+            assert_eq!(term.map_size().unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn struct_field_whose_value_fails_does_not_shift_later_fields() {
+        struct SkipsFailedField;
+
+        impl Serialize for SkipsFailedField {
+            fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use ser::SerializeStruct as _;
+                let mut st = s.serialize_struct("SkipsFailedField", 2)?;
+                let _ = st.serialize_field("dropped", &FailingValue);
+                st.serialize_field("kept", &2_i64)?;
+                st.end()
+            }
+        }
+
+        with_serde_env(|env| {
+            let term = to_term(env, SkipsFailedField).expect("struct encodes");
+            let kept = str_to_term_or_bin(&env, "kept").unwrap();
+            let dropped = str_to_term_or_bin(&env, "dropped").unwrap();
+            assert_eq!(term.map_get(kept).unwrap().decode::<i64>().unwrap(), 2);
+            assert!(term.map_get(dropped).is_err());
+        });
     }
 }
