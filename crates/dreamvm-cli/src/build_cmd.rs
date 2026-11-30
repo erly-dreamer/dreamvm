@@ -522,6 +522,16 @@ impl BuildManifest {
             })
             .collect::<Vec<_>>();
 
+        if let Some(feature) = eff
+            .runtime_features
+            .iter()
+            .find(|f| ALLOCATOR_FEATURES.contains(&f.as_str()))
+        {
+            return Err(BuildError::BadEntry(format!(
+                "build.runtime_features must not name allocator feature {feature:?}; select the allocator with build.allocator"
+            )));
+        }
+
         let mut rust_feats_seen = BTreeSet::new();
         for feat in &eff.rust_features {
             if feat.trim().is_empty() {
@@ -867,19 +877,30 @@ fn valid_application_identity(value: &str) -> bool {
 // panic=abort refusal
 // ---------------------------------------------------------------------------
 
-/// Refuse a build environment that forces `panic = "abort"`.
+/// Refuse rustflags that force `panic = "abort"`.
 ///
 /// The generated `Cargo.toml` pins `panic = "unwind"` in its release profile,
-/// but a `-C panic=abort` in `RUSTFLAGS` / `CARGO_BUILD_RUSTFLAGS` overrides
-/// the profile, so it is checked explicitly. `rustflags` is the concatenation
-/// of those env vars (empty when neither is set).
-pub(crate) fn refuse_panic_abort(rustflags: &str) -> Result<(), BuildError> {
-    // Match `panic=abort` and `panic="abort"`, with or without surrounding
-    // whitespace: `-C panic=abort`, `-Cpanic="abort"`.
-    let normalized: String = rustflags.chars().filter(|c| !c.is_whitespace()).collect();
-    if normalized.contains("panic=abort") || normalized.contains("panic=\"abort\"") {
+/// but a `-C panic=abort` in the compiler flags overrides the profile, so each
+/// flag source is checked explicitly. `source` names where `rustflags` came
+/// from, for the diagnostic. As in rustc, the last `panic` codegen option in a
+/// source wins.
+pub(crate) fn refuse_panic_abort(source: &str, rustflags: &str) -> Result<(), BuildError> {
+    let mut words = rustflags.split_whitespace();
+    let mut strategy = None;
+    while let Some(word) = words.next() {
+        let option = match word {
+            "-C" | "--codegen" => words.next(),
+            _ => word
+                .strip_prefix("--codegen=")
+                .or_else(|| word.strip_prefix("-C")),
+        };
+        if let Some(value) = option.and_then(|o| o.strip_prefix("panic=")) {
+            strategy = Some(value.trim_matches('"'));
+        }
+    }
+    if strategy == Some("abort") {
         return Err(BuildError::PanicAbort(format!(
-            "found in RUSTFLAGS/CARGO_BUILD_RUSTFLAGS: {rustflags:?}"
+            "found in {source}: {rustflags:?}"
         )));
     }
     Ok(())
@@ -929,29 +950,32 @@ fn runner_includes_beam_std(features: &[String]) -> bool {
         .any(|f| matches!(f.as_str(), "beam-std" | "mobile-aot" | "server"))
 }
 
+/// The members of `dreamvm-runner`'s `server` preset that remain when the JIT
+/// is excluded. Keep in step with the `server` feature in the runner manifest.
+const SERVER_PRESET_WITHOUT_JIT: [&str; 12] = [
+    "beam-std",
+    "aot",
+    "fiber",
+    "ports",
+    "tls",
+    "password",
+    "zstd",
+    "os-mon",
+    "rustler-compat",
+    "distribution",
+    "dist-tls",
+    "grains",
+];
+
+/// Allocator features of `dreamvm-runner`; `[build].allocator` is their only owner.
+const ALLOCATOR_FEATURES: [&str; 2] = ["alloc-jemalloc", "alloc-mimalloc"];
+
 /// The Cargo features enabled on `dreamvm-runner` for the generated executable.
 fn generated_runner_features(manifest: &BuildManifest) -> Vec<String> {
     let mut features = if manifest.runtime.profile == ManifestRuntimeProfile::None
         && !manifest.build.runtime_features_explicit
     {
         vec!["native-processes".to_owned()]
-    } else if manifest.build.codegen == BuildCodegen::AotOnly
-        && manifest.build.runtime_features == ["server"]
-    {
-        vec![
-            "beam-std".to_owned(),
-            "aot".to_owned(),
-            "fiber".to_owned(),
-            "ports".to_owned(),
-            "tls".to_owned(),
-            "password".to_owned(),
-            "zstd".to_owned(),
-            "os-mon".to_owned(),
-            "rustler-compat".to_owned(),
-            "distribution".to_owned(),
-            "dist-tls".to_owned(),
-            "grains".to_owned(),
-        ]
     } else {
         manifest.build.runtime_features.clone()
     };
@@ -966,6 +990,13 @@ fn generated_runner_features(manifest: &BuildManifest) -> Vec<String> {
         push_unique(&mut features, "aot");
     }
     if manifest.build.codegen == BuildCodegen::AotOnly {
+        // The `server` preset enables `jit`; spell out what it enables without it.
+        if features.iter().any(|f| f == "server") {
+            features.retain(|f| f != "server");
+            for member in SERVER_PRESET_WITHOUT_JIT {
+                push_unique(&mut features, member);
+            }
+        }
         features.retain(|f| f != "jit");
     }
 
@@ -1107,6 +1138,15 @@ fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Re
         )
     })?;
 
+    // The marker vouches for a complete generation, so it goes before the tree
+    // is touched: a refresh that fails part-way leaves no marker behind.
+    match std::fs::remove_file(&hash_marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("cannot remove {}: {error}", hash_marker.display()));
+        }
+    }
     let expected: std::collections::BTreeSet<_> = files.keys().cloned().collect();
     prune_generated_source_tree(&source_dir, &source_dir, &expected)?;
     for (relative, bytes) in files {
@@ -1125,6 +1165,12 @@ fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Re
     Ok(())
 }
 
+/// Whether `dir` carries the completion marker of the bundle with `archive_hash`.
+fn cached_marker_matches(dir: &Path, archive_hash: &str) -> bool {
+    std::fs::read_to_string(dir.join(".bundle-sha256"))
+        .is_ok_and(|marker| marker.trim() == archive_hash)
+}
+
 /// Materialize the embedded source bundle once under `<scratch_root>/sources/<sha256>/`
 /// so temporary `dreamvm build` invocations share stable path-dependency coordinates
 /// and avoid re-extracting ~11 MB of workspace sources on every build.
@@ -1141,11 +1187,16 @@ fn materialize_cached_runtime_source(
     let archive_hash = embedded_source_sha256(archive_bytes);
     let sources_root = scratch_root.join("sources");
     let cached_dir = sources_root.join(&archive_hash);
-    if cached_dir.join(".bundle-sha256").is_file() {
+    if cached_marker_matches(&cached_dir, &archive_hash) {
         return Ok((cached_dir, archive_hash));
     }
 
     let files = decode_source_archive(archive_bytes)?;
+    if cached_dir.exists() {
+        // Present without its own marker: an interrupted or foreign tree.
+        remove_generated_entry(&cached_dir)
+            .map_err(|error| format!("cannot remove stale {}: {error}", cached_dir.display()))?;
+    }
     std::fs::create_dir_all(&sources_root)
         .map_err(|error| format!("cannot create {}: {error}", sources_root.display()))?;
     let staging = tempfile::Builder::new()
@@ -1177,7 +1228,9 @@ fn materialize_cached_runtime_source(
             let _ = staging.keep();
             Ok((cached_dir, archive_hash))
         }
-        Err(_) if cached_dir.join(".bundle-sha256").is_file() => Ok((cached_dir, archive_hash)),
+        Err(_) if cached_marker_matches(&cached_dir, &archive_hash) => {
+            Ok((cached_dir, archive_hash))
+        }
         Err(error) => Err(format!(
             "cannot publish cached source bundle {}: {error}",
             cached_dir.display()
@@ -1962,15 +2015,22 @@ pub fn run(args: BuildArgs) -> ExitCode {
         }
     };
 
-    let rustflags = [
-        std::env::var("RUSTFLAGS").unwrap_or_default(),
-        std::env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default(),
-        manifest.rust.rustflags.join(" "),
-    ]
-    .join(" ");
-    if let Err(e) = refuse_panic_abort(&rustflags) {
-        eprintln!("dreamvm build: {e}");
-        return ExitCode::from(EXIT_USAGE);
+    let flag_sources = [
+        ("RUSTFLAGS", std::env::var("RUSTFLAGS").unwrap_or_default()),
+        (
+            "CARGO_BUILD_RUSTFLAGS",
+            std::env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default(),
+        ),
+        (
+            "the manifest's rust.rustflags",
+            manifest.rust.rustflags.join(" "),
+        ),
+    ];
+    for (source, flags) in &flag_sources {
+        if let Err(e) = refuse_panic_abort(source, flags) {
+            eprintln!("dreamvm build: {e}");
+            return ExitCode::from(EXIT_USAGE);
+        }
     }
 
     let options = BuildOptions {
@@ -5101,14 +5161,57 @@ mod tests {
     }
 
     #[test]
+    fn aot_only_removes_jit_from_a_composed_server_feature_list() {
+        let manifest = BuildManifest::parse(
+            "[project]\nruntime = \"otp\"\n[build]\ncodegen = \"aot-only\"\nruntime_features = [\"server\", \"c-pcre2\"]\n",
+        )
+        .unwrap();
+        let features = generated_runner_features(&manifest);
+        assert!(
+            !features.iter().any(|f| f == "jit" || f == "server"),
+            "{features:?}"
+        );
+        for expected in ["beam-std", "aot", "grains", "c-pcre2"] {
+            assert!(
+                features.iter().any(|f| f == expected),
+                "{expected} in {features:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_runtime_feature_cannot_select_an_allocator() {
+        let error = BuildManifest::parse(
+            "[project]\nruntime = \"otp\"\n[build]\nallocator = \"system\"\nruntime_features = [\"server\", \"alloc-mimalloc\"]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("alloc-mimalloc") && error.contains("build.allocator"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn panic_abort_is_refused_in_any_spelling() {
-        assert!(refuse_panic_abort("-C panic=abort").is_err());
-        assert!(refuse_panic_abort("-Cpanic=\"abort\"").is_err());
-        assert!(refuse_panic_abort("--cfg foo -C panic=abort -C opt-level=3").is_err());
+        assert!(refuse_panic_abort("env", "-C panic=abort").is_err());
+        assert!(refuse_panic_abort("env", "-Cpanic=\"abort\"").is_err());
+        assert!(refuse_panic_abort("env", "--codegen panic=abort").is_err());
+        assert!(refuse_panic_abort("env", "--codegen=panic=abort").is_err());
+        assert!(refuse_panic_abort("env", "--cfg foo -C panic=abort -C opt-level=3").is_err());
+        // The last strategy wins, and lookalike values are not abort.
+        assert!(refuse_panic_abort("env", "-C panic=abort -C panic=unwind").is_ok());
+        assert!(refuse_panic_abort("env", "-C panic=unwind -C panic=abort").is_err());
+        assert!(refuse_panic_abort("env", "-C panic=abortx").is_ok());
+        assert!(refuse_panic_abort("env", "--cfg 'panic=abort'").is_ok());
+        let message = refuse_panic_abort("RUSTFLAGS", "-C panic=abort")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("found in RUSTFLAGS"), "{message}");
         // The healthy cases pass.
-        assert!(refuse_panic_abort("").is_ok());
-        assert!(refuse_panic_abort("-C panic=unwind").is_ok());
-        assert!(refuse_panic_abort("-C target-cpu=native").is_ok());
+        assert!(refuse_panic_abort("env", "").is_ok());
+        assert!(refuse_panic_abort("env", "-C panic=unwind").is_ok());
+        assert!(refuse_panic_abort("env", "-C target-cpu=native").is_ok());
     }
 
     #[test]
@@ -5272,6 +5375,43 @@ mod tests {
                 .trim(),
             sha256_hex(&second)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_source_refresh_leaves_no_completion_marker() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = cargo_test_tempdir().expect("tempdir");
+        let first = source_archive(&[("dreamvm/a.rs", b"old")]);
+        materialize_runtime_source_from(temp.path(), &first).unwrap();
+
+        let source = temp.path().join(".dreamvm/source");
+        let locked = source.join("dreamvm");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let second = source_archive(&[("dreamvm/a.rs", b"new"), ("dreamvm/b.rs", b"added")]);
+        let outcome = materialize_runtime_source_from(temp.path(), &second);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if outcome.is_ok() {
+            return; // permissions are not enforced for this user
+        }
+        assert!(
+            !source.join(".bundle-sha256").exists(),
+            "an interrupted refresh must not keep the previous generation's marker"
+        );
+    }
+
+    #[test]
+    fn a_cached_source_with_a_foreign_marker_is_rebuilt() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let archive = source_archive(&[("dreamvm/a.rs", b"a")]);
+        let (dir, hash) = materialize_cached_runtime_source(scratch.path(), &archive).unwrap();
+        std::fs::write(dir.join(".bundle-sha256"), "other\n").unwrap();
+        std::fs::write(dir.join("dreamvm/a.rs"), "damaged").unwrap();
+
+        let (rebuilt, _) = materialize_cached_runtime_source(scratch.path(), &archive).unwrap();
+        assert_eq!(rebuilt, dir);
+        assert!(cached_marker_matches(&dir, &hash));
+        assert_eq!(std::fs::read(dir.join("dreamvm/a.rs")).unwrap(), b"a");
     }
 
     #[test]

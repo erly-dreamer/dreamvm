@@ -150,7 +150,7 @@ error; `Cargo.toml` and `Cargo.lock` own the Rust dependency graph.
 | `shake` | `"none" \| "modules" \| "deep"` | `"none"` | Whole-program reachability tree-shaking mode. |
 | `keep_modules` | array of strings | `[]` | Module patterns retained under `shake != "none"`, beyond what the applications' start callbacks, the `[project] entry` module, and `[project] start_apps` reach. Use it for modules reached only through runtime-built names. |
 | `allocator` | `"jemalloc" \| "mimalloc" \| "system"` | `"jemalloc"` | Backing allocator installed in the assembled runner binary. |
-| `runtime_features` | array of strings | `["server"]` | `dreamvm-runner` Cargo feature preset or feature list. |
+| `runtime_features` | array of strings | `["server"]` | `dreamvm-runner` Cargo feature preset or feature list. Allocator features (`alloc-jemalloc`, `alloc-mimalloc`) are refused here; choose the allocator with `allocator`. With `codegen = "aot-only"`, the `server` preset is expanded without `jit`. |
 | `target` | string | host triple | Default Rust target triple when `--target` is omitted. |
 
 ### `[toolchain]`
