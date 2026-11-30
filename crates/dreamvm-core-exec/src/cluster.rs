@@ -2973,6 +2973,19 @@ pub fn try_eval_kernel_bif<'code>(
             let gl_pid = env.regs[0];
             let target_pid = env.regs[1];
             let gl_ok = gl_pid.as_pid().is_some() || is_ext_pid(env.heap, gl_pid);
+            if gl_ok && is_ext_pid(env.heap, target_pid) {
+                // A pid on another node: `DOP_GROUP_LEADER` (`erts_internal_group_leader_2`).
+                if send_remote_group_leader(env, kctx, gl_pid, target_pid) {
+                    return Some(Ok(RawWord::atom(ATOM_TRUE)));
+                }
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
             if !gl_ok || target_pid.as_pid().is_none() {
                 return Some(Err(raise_beam_error(
                     env,
@@ -3955,6 +3968,20 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
 }
 
 #[inline]
+/// Sends `DOP_GROUP_LEADER` for an external `target_pid`. `false` when the pid names this
+/// node's own earlier incarnation (`badarg` in `erts_internal_group_leader_2`).
+fn send_remote_group_leader(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    gl_pid: RawWord,
+    target_pid: RawWord,
+) -> bool {
+    kctx.dir.subsystems().is_none_or(|subs| {
+        subs.dist_group_leader_remote(env.self_pid, gl_pid, target_pid, env.heap)
+            .is_ok()
+    })
+}
+
 fn is_ext_pid(heap: &RegionOwner, w: RawWord) -> bool {
     external_id_kind_of(heap, w) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
 }
@@ -4194,7 +4221,12 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
             }
-            Some(Ok(RawWord::atom(ATOM_TRUE)))
+            let sent = send_remote_group_leader(env, kctx, gl_pid, target_pid);
+            Some(Ok(RawWord::atom(if sent {
+                ATOM_TRUE
+            } else {
+                ATOM_BADARG
+            })))
         }
         ("group_leader", 3) => {
             let gl_pid = env.regs[0];

@@ -1876,6 +1876,35 @@ impl CoreSubsystemHooks for NodeVmHooks {
         Ok(())
     }
 
+    fn dist_group_leader_remote(
+        &self,
+        caller_pid: RawWord,
+        leader_word: RawWord,
+        remote_pid_word: RawWord,
+        heap: &mut RegionOwner,
+    ) -> Result<(), u32> {
+        let Some(node) = self.node() else {
+            return Ok(());
+        };
+        let (to_slot, remote_id_serial) =
+            read_ext_pid_from_owner(heap, remote_pid_word).ok_or(ATOM_BADARG)?;
+        let Some(peer) = self.resolve_slot_peer(to_slot) else {
+            return Ok(());
+        };
+        // A pid of this node's earlier incarnation is not remote (`group_leader_2`).
+        if peer == node.local_name() {
+            return Err(ATOM_BADARG);
+        }
+        let leader = DetachedTerm::from_owner(heap, leader_word);
+        let to = peer.clone();
+        self.on_connection(&peer, estimate_detached_term_bytes(&leader), move |node| {
+            if let Some(node) = node {
+                let _ = node.group_leader(&to, caller_pid, to_slot, remote_id_serial, leader);
+            }
+        });
+        Ok(())
+    }
+
     fn dist_cookie_reply(&self, req_id: u64, reply: CoreCookieReply) {
         self.dist.net_kernel_requests.answer_cookie(req_id, reply);
     }

@@ -1324,26 +1324,42 @@ impl CoreDistPeer {
         )
     }
 
-    /// Queues `DOP_GROUP_LEADER (7)`: `{7, LeaderPid, MemberPid}`.
+    /// Queues `DOP_GROUP_LEADER (7)`: `{7, LeaderPid, MemberPid}` for
+    /// `erlang:group_leader(Leader, MemberOnPeer)`. The sender key keeps it in
+    /// order with every other signal `from_local_pid` sends the peer.
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if ETF encoding fails.
-    pub fn send_dop_group_leader(
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dop_group_leader_turn_read(
         &mut self,
-        src: &impl RawWordSource,
-        leader_pid: RawWord,
-        member_pid: RawWord,
+        from_local_pid: RawWord,
+        leader_read: &TurnRead<'_, '_>,
+        leader: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
         let mut ctrl_slab = DetachedEtfSlab::new();
-        let l_w = copy_word_into_slab(src, leader_pid, &mut ctrl_slab)?;
-        let m_w = copy_word_into_slab(src, member_pid, &mut ctrl_slab)?;
+        let leader_w = copy_word_into_slab(leader_read, leader, &mut ctrl_slab)?;
+        let member_w = alloc_external_pid_into_slab(&mut ctrl_slab, to_slot, remote_id_serial);
         let ctrl = alloc_slab_tuple(
             &mut ctrl_slab,
-            &[RawWord::small(i64::from(DOP_GROUP_LEADER)), l_w, m_w],
+            &[
+                RawWord::small(i64::from(DOP_GROUP_LEADER)),
+                leader_w,
+                member_w,
+            ],
         );
-        self.encode_ctrl_only(&ctrl_slab, ctrl, false, atoms, nodes)
+        self.encode_ctrl_only_for_sender(
+            &ctrl_slab,
+            ctrl,
+            false,
+            SenderKey::Pid(from_local_pid.0),
+            atoms,
+            nodes,
+        )
     }
 
     /// Queues `DOP_EXIT (3)` / `DOP_EXIT_TT (13)` or `DOP_PAYLOAD_EXIT (24)` / `25`.

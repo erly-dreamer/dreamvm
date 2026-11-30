@@ -1078,7 +1078,8 @@ pub(crate) fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
         CorePeerCmd::Exit { reason, .. }
         | CorePeerCmd::Exit2 { reason, .. }
         | CorePeerCmd::AliasExit { reason, .. }
-        | CorePeerCmd::NotifyLocalProcessExit { reason, .. } => {
+        | CorePeerCmd::NotifyLocalProcessExit { reason, .. }
+        | CorePeerCmd::GroupLeader { leader: reason, .. } => {
             estimate_detached_term_bytes(reason).saturating_add(32)
         }
         CorePeerCmd::Link { .. }
@@ -1138,6 +1139,12 @@ pub(crate) enum CorePeerCmd {
         to_slot: NodeSlot,
         remote_id_serial: u64,
         reason: DetachedTerm,
+    },
+    GroupLeader {
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        leader: DetachedTerm,
     },
     AliasSend {
         from_local_pid: RawWord,
@@ -4207,6 +4214,55 @@ impl CoreDreamNode {
         }
     }
 
+    /// Sends `DOP_GROUP_LEADER`: `erlang:group_leader(Leader, Pid)` for a `Pid` on `peer`.
+    ///
+    /// # Errors
+    /// Returns [`DistNodeError`] if `peer` is not connected.
+    pub fn group_leader(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        leader: DetachedTerm,
+    ) -> Result<(), DistNodeError> {
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::GroupLeader {
+                    from_local_pid,
+                    to_slot,
+                    remote_id_serial,
+                    leader,
+                },
+                false,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    Some(to_slot),
+                    from_local_pid.0,
+                    TxAdmission::Uncounted,
+                    |vp| {
+                        leader.with_read(|leader_tr, leader_w| {
+                            vp.send_dop_group_leader_turn_read(
+                                from_local_pid,
+                                leader_tr,
+                                leader_w.raw(),
+                                to_slot,
+                                remote_id_serial,
+                                atoms,
+                                nodes,
+                            )
+                        })
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Sends `exit(Alias, Reason)` to a process alias on `peer`
     /// (`DOP_ALTACT_SIG_SEND (37)` with the alias and exit flags).
     ///
@@ -7131,6 +7187,22 @@ fn apply_peer_cmd(
                 remote_id_serial,
                 reason_tr,
                 reason_w,
+                atoms,
+                nodes,
+            )
+        }),
+        CorePeerCmd::GroupLeader {
+            from_local_pid,
+            to_slot,
+            remote_id_serial,
+            leader,
+        } => leader.with_read(|leader_tr, leader_w| {
+            core_peer.send_dop_group_leader_turn_read(
+                from_local_pid,
+                leader_tr,
+                leader_w.raw(),
+                to_slot,
+                remote_id_serial,
                 atoms,
                 nodes,
             )

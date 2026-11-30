@@ -4,9 +4,9 @@ use std::process::{Command, Stdio};
 
 use dreamvm_cluster::core_dist::{
     CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, DOP_ALIAS_SEND,
-    DOP_ALTACT_SIG_SEND, DOP_EXIT_TT, DOP_EXIT2_TT, DOP_LINK, DOP_MONITOR_P, DOP_PAYLOAD_EXIT,
-    DOP_REG_SEND, DOP_SEND, DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID, RemoteWireRef,
-    core_dist_ctrl_opcode_probe,
+    DOP_ALTACT_SIG_SEND, DOP_EXIT_TT, DOP_EXIT2_TT, DOP_GROUP_LEADER, DOP_LINK, DOP_MONITOR_P,
+    DOP_PAYLOAD_EXIT, DOP_REG_SEND, DOP_SEND, DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID,
+    RemoteWireRef, core_dist_ctrl_opcode_probe,
 };
 use dreamvm_core_actor::kernel::{
     PidSlotDirectory, SignalFoldResult, fold_signal_into_actor, pack_alias_ref_id,
@@ -822,6 +822,77 @@ fn detached_slab_origin_alloc_zero_byte_leak_check() {
         "0 Processes OriginAlloc leak"
     );
     assert_eq!(Binary::live_bytes(), base_bin, "0 Binary OriginAlloc leak");
+}
+
+/// `erlang:group_leader(Leader, PidOnPeer)` sends `{7, Leader, Pid}`; the peer sets its local
+/// member's group leader to the sender's pid, which is remote there.
+#[test]
+fn dop_group_leader_sets_the_remote_member_group_leader() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        2,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        2,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+    let id_a = VmIdentity::new(&atoms_a, "gl_a@localhost", 1);
+    let id_b = VmIdentity::new(&atoms_b, "gl_b@localhost", 1);
+    let dflags = DFlags::default();
+    let mut peer_a = CoreDistPeer::new(id_a, "gl_b@localhost", 1, dflags, &atoms_a, &nodes_a);
+    let mut peer_b = CoreDistPeer::new(id_b, "gl_a@localhost", 1, dflags, &atoms_b, &nodes_b);
+
+    let (_, pid_a, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    let mut actor_b = make_actor(pid_b);
+    let mut wheel_b = LocalTimerWheel::new(1);
+    let (_, gen_b, lid_b) = pid_b.as_pid().unwrap();
+    let id_ser_b = (u64::from(gen_b) << 32) | u64::from(lid_b);
+
+    let empty = DetachedEtfSlab::new();
+    peer_a
+        .send_dop_group_leader_turn_read(
+            pid_a,
+            &empty.as_turn_read(),
+            pid_a,
+            peer_a.peer_slot,
+            id_ser_b,
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    let processed = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    assert!(
+        matches!(
+            processed.events.as_slice(),
+            [CoreDistEvent::Delivered {
+                opcode: DOP_GROUP_LEADER,
+                target_pid: Some(target),
+            }] if *target == pid_b
+        ),
+        "{:?}",
+        processed.events
+    );
+    drain_actor_signals(&mut actor_b, &dir_b, &mut wheel_b);
+    let leader = actor_b
+        .exec
+        .heap
+        .group_leader_opt()
+        .expect("the member's group leader is set");
+    assert!(
+        leader.as_pid().is_none() && leader.is_direct_ptr(),
+        "the leader is the sender's pid, an external pid on the receiver: {leader:?}"
+    );
 }
 
 #[test]

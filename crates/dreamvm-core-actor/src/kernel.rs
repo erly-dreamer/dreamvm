@@ -3601,6 +3601,27 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Ok(())
     }
 
+    /// Outbound `erlang:group_leader(Leader, Pid)` for a `Pid` on another node
+    /// (`DOP_GROUP_LEADER`). `Err(badarg)` when `remote_pid_word` names this node's own
+    /// earlier incarnation. Without a delegate the default sends nothing.
+    fn dist_group_leader_remote(
+        &self,
+        caller_pid: RawWord,
+        leader_word: RawWord,
+        remote_pid_word: RawWord,
+        heap: &mut RegionOwner,
+    ) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_group_leader_remote(
+                caller_pid,
+                leader_word,
+                remote_pid_word,
+                heap,
+            );
+        }
+        Ok(())
+    }
+
     /// The `net_kernel` process's answer to cookie request `req_id`, which a
     /// distribution handshake sent it (`dreamvm_internal:cookie_reply/2`).
     fn dist_cookie_reply(&self, req_id: u64, reply: CoreCookieReply) {
