@@ -155,7 +155,8 @@ arities `0..=255`):
   calls across `.await` points;
 - `node.fun_mut`: `FnMut + Send + 'static` (supporting `!Sync` captures) via a
   short custody swap without holding a `Mutex` across user code, raising
-  `error:callback_busy` on recursion and `error:callback_poisoned` after a
+  `error:callback_busy` when called while its body is running (from any
+  process; the caller never waits) and `error:callback_poisoned` after a
   panic;
 - `node.fun_once`: `FnOnce + Send + 'static`, validating arity (`badarity`) and
   argument decoding (`badarg`) before claiming the body and raising

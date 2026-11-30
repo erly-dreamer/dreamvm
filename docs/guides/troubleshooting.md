@@ -193,8 +193,9 @@ other expects a positional tuple (`#[term(tuple)]`).
 ### Captured Rust `Fun` raises `callback_*`
 
 Closures created with `Node::{fun, fun_async, fun_mut, fun_once}` raise specific
-atoms when custody rules are violated: `error:callback_busy` (re-entering an
-active `fun_mut`), `error:callback_poisoned` (`fun_mut` panicked previously),
+atoms when custody rules are violated: `error:callback_busy` (calling a
+`fun_mut` while its body is running, from any process),
+`error:callback_poisoned` (`fun_mut` panicked previously),
 `error:callback_consumed` (calling `fun_once` twice), `error:callback_closed`
 (closed via `FunControl::close()` or escaped `with_callback_scope`), and
 `error:callback_unavailable` (sent to a remote node).

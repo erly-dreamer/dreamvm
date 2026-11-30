@@ -2,7 +2,7 @@
 //! - `HDR_CLOSURE` `CLOSURE_FLAG_NATIVE_FUN` (`0` `.beam` wrappers, full `0..=255` arity).
 //! - All 5 constructors (`node.fun` / `cx.fun`, `node.fun_async` same-pid `SuspendedContinuation`
 //!   reentry with Tokio `.await` + `cx.apply_caught` preserving `self()`/`pdict`/JIT eligibility,
-//!   `node.fun_mut` with `callback_busy` on recursion + `callback_poisoned` on panic,
+//!   `node.fun_mut` with `callback_busy` while running + `callback_poisoned` on panic,
 //!   `node.fun_once` with pre-consume `badarity`/`badarg` + `callback_consumed`, and
 //!   `node.with_callback_scope` with borrowed `'scope` captures + `callback_closed` after exit).
 //! - `is_function/1,2`, `fun_info/1,2` (`{module, dreamvm_native_fun}`), structural equality &
@@ -30,6 +30,7 @@ const FUN_PROBE_ERL: &str = r#"-module(fun_probe).
     call_async_with_pdict/2,
     double_it/1,
     test_fun_mut_recursion_and_poison/2,
+    test_fun_mut_close_precedence/2,
     test_fun_once_semantics/1,
     stash_in_ets_and_call/1,
     call_stashed_ets/0,
@@ -73,7 +74,8 @@ call_async_with_pdict(AsyncFun, Input) ->
     Computed.
 
 test_fun_mut_recursion_and_poison(MutRec, MutPanic) ->
-    %% 1. Normal call increments state; recursive re-entry raises `error:callback_busy`:
+    %% 1. Normal call increments state. `recurse` makes the body call the same
+    %% fun from another process while it runs, which raises `error:callback_busy`:
     1 = MutRec(normal),
     BusyCaught = try MutRec(recurse) catch error:callback_busy -> ok end,
     ok = BusyCaught,
@@ -85,6 +87,15 @@ test_fun_mut_recursion_and_poison(MutRec, MutPanic) ->
     ok = PanicCaught,
     PoisonCaught = try MutPanic(normal) catch error:callback_poisoned -> ok end,
     ok = PoisonCaught,
+    ok.
+
+test_fun_mut_close_precedence(ClosesThenPanics, Closed) ->
+    %% A close requested while the body runs survives that body's panic:
+    ok = try ClosesThenPanics(boom) catch error:{rust_panic, _} -> ok end,
+    ok = try ClosesThenPanics(boom) catch error:callback_closed -> ok end,
+    %% A closed fun refuses before it decodes its arguments:
+    ok = try Closed(not_an_atom) catch error:callback_closed -> ok end,
+    ok = try Closed(1) catch error:callback_closed -> ok end,
     ok.
 
 test_fun_once_semantics(OnceFun) ->
@@ -271,7 +282,8 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         .expect("with_process async_fun");
     assert_eq!(async_out, 41);
 
-    // 3. Mode 3 (`node.fun_mut` with `!Sync` `Cell<i64>` state): recursion -> `callback_busy`, panic -> `callback_poisoned`!
+    // 3. Mode 3 (`node.fun_mut` with `!Sync` `Cell<i64>` state): a call while the body runs ->
+    // `callback_busy`, panic -> `callback_poisoned`.
     type CmdFun = Fun<(Atom,), i64>;
     let holder: Arc<std::sync::Mutex<Option<CmdFun>>> = Arc::new(std::sync::Mutex::new(None));
     let holder_cl = Arc::clone(&holder);
@@ -281,7 +293,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         .fun_mut(move |(cmd,): (Atom,)| {
             if cmd.as_str() == "recurse" {
                 let self_f = holder_cl.lock().unwrap().clone().unwrap();
-                // Re-invoke the SAME `fun_mut` while in-flight!
+                // Call the same `fun_mut` from a fresh process while this body runs.
                 return match node_cl.eval_blocking::<_, i64>(
                     "erlang",
                     "apply",
@@ -321,6 +333,36 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     assert_eq!(mut_ok.as_str(), "ok");
     // Break `holder -> Fun -> holder` cycle via `FunControl::close()`!
     holder.lock().unwrap().take().unwrap().control().close();
+
+    // A close made inside the body outlives its panic, and a closed fun says so
+    // before it looks at its arguments.
+    let control_slot: Arc<std::sync::Mutex<Option<dreamvm_host_runtime::FunControl>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let control_in_body = Arc::clone(&control_slot);
+    let closes_then_panics: Fun<(Atom,), i64> = node
+        .fun_mut(move |(_cmd,): (Atom,)| -> i64 {
+            if let Some(control) = control_in_body.lock().unwrap().as_ref() {
+                control.close();
+            }
+            panic!("intentional panic after close");
+        })
+        .expect("fun_mut closes then panics");
+    let closes_control = closes_then_panics.control();
+    *control_slot.lock().unwrap() = Some(closes_control.clone());
+    let closed: Fun<(Atom,), i64> = node.fun_mut(|(_cmd,): (Atom,)| 0_i64).expect("fun_mut");
+    closed.control().close();
+    let close_ok: Atom = node
+        .eval(
+            "fun_probe",
+            "test_fun_mut_close_precedence",
+            vec![closes_then_panics, closed],
+            timeout,
+        )
+        .await
+        .expect("test_fun_mut_close_precedence");
+    assert_eq!(close_ok.as_str(), "ok");
+    assert!(closes_control.is_closed());
+    control_slot.lock().unwrap().take();
 
     // 4. Mode 4 (`node.fun_once`): `badarity` & `badarg` do NOT consume; 2nd valid call raises `callback_consumed`!
     let owned_secret = Box::new(100_i64);

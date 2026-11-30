@@ -6,14 +6,13 @@
 //! 2. [`Node::fun_async`]: same-pid async `SuspendedContinuation` reentry preserving caller
 //!    `Pid`, process dictionary, and Cranelift JIT eligibility on child `.beam` calls
 //! 3. [`Node::fun_mut`]: `FnMut + Send + 'static` (`!Sync` state safe; short custody take without
-//!    holding a `Mutex` across user code, `error:callback_busy` on recursion,
-//!    `error:callback_poisoned` on panic)
+//!    holding a `Mutex` across user code, `error:callback_busy` when called while its body
+//!    runs, `error:callback_poisoned` on panic)
 //! 4. [`Node::fun_once`]: `FnOnce + Send + 'static` (arity and argument decode checked *before*
 //!    claiming the body; `error:callback_consumed` thereafter)
 //! 5. [`Node::with_callback_scope`]: borrowed `'scope` captures with zero `unsafe`, fencing
 //!    admission and draining active borrows before scope exit (`error:callback_closed` thereafter)
 
-use core::cell::RefCell;
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -51,38 +50,6 @@ static NEXT_NATIVE_FUN_UNIQ: AtomicU64 = AtomicU64::new(1);
 fn alloc_uniq128(table_id: usize) -> u128 {
     let seq = NEXT_NATIVE_FUN_UNIQ.fetch_add(1, Ordering::Relaxed);
     ((table_id as u128) << 64) | u128::from(seq)
-}
-
-std::thread_local! {
-    static ACTIVE_MUT_UNIQS: RefCell<Vec<u128>> = const { RefCell::new(Vec::new()) };
-}
-
-struct ActiveMutGuard(u128);
-
-impl ActiveMutGuard {
-    fn enter(uniq: u128) -> Result<Self, ()> {
-        let already = ACTIVE_MUT_UNIQS.with(|cell| {
-            let mut stack = cell.borrow_mut();
-            if stack.contains(&uniq) {
-                true
-            } else {
-                stack.push(uniq);
-                false
-            }
-        });
-        if already { Err(()) } else { Ok(Self(uniq)) }
-    }
-}
-
-impl Drop for ActiveMutGuard {
-    fn drop(&mut self) {
-        ACTIVE_MUT_UNIQS.with(|cell| {
-            let mut stack = cell.borrow_mut();
-            if let Some(pos) = stack.iter().rposition(|&u| u == self.0) {
-                stack.remove(pos);
-            }
-        });
-    }
 }
 
 /// Errors returned when constructing or invoking a Captured Rust Fun.
@@ -1124,12 +1091,24 @@ where
 /// Mode 3: Stateful `FnMut + Send + 'static` (supports `!Sync` state via short `Mutex` custody take).
 enum MutCustody<F> {
     Idle(F),
+    /// A call is running the body; `close_requested` drops it once that call returns.
     InUse {
-        holder_pid: RawWord,
-        close_after: bool,
+        close_requested: bool,
     },
     Poisoned,
     Closed,
+}
+
+impl<F> MutCustody<F> {
+    /// Why a new call cannot take the body now, if it cannot.
+    fn refusal(&self) -> Option<NativeCallableResult> {
+        match self {
+            Self::Idle(_) => None,
+            Self::InUse { .. } => Some(NativeCallableResult::Busy),
+            Self::Poisoned => Some(NativeCallableResult::Poisoned),
+            Self::Closed => Some(NativeCallableResult::Closed),
+        }
+    }
 }
 
 struct MutFnCallable<Args, Out, R, F> {
@@ -1138,7 +1117,6 @@ struct MutFnCallable<Args, Out, R, F> {
     creator_pid: RawWord,
     inner: Arc<CoreNodeInner>,
     state: Mutex<MutCustody<F>>,
-    cv: Condvar,
     _marker: PhantomData<fn(Args) -> (Out, R)>,
 }
 
@@ -1161,15 +1139,10 @@ where
     fn close(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *guard {
-            MutCustody::Idle(_) => {
-                *guard = MutCustody::Closed;
-            }
-            MutCustody::InUse { close_after, .. } => {
-                *close_after = true;
-            }
-            MutCustody::Poisoned | MutCustody::Closed => {}
+            MutCustody::InUse { close_requested } => *close_requested = true,
+            MutCustody::Idle(_) | MutCustody::Poisoned => *guard = MutCustody::Closed,
+            MutCustody::Closed => {}
         }
-        self.cv.notify_all();
     }
     fn is_closed(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1177,20 +1150,30 @@ where
             *guard,
             MutCustody::Closed
                 | MutCustody::InUse {
-                    close_after: true,
-                    ..
+                    close_requested: true
                 }
         )
     }
     fn invoke(
         &self,
-        caller_pid: RawWord,
+        _caller_pid: RawWord,
         args: &[RawWord],
         heap: &mut RegionOwner,
         atoms: &AtomTable,
         resources: &SharedColdResourceTable,
     ) -> NativeCallableResult {
-        // Decode arguments BEFORE taking custody so badarg never mutates or poisons state.
+        // A closed, poisoned, or running body refuses before argument decoding.
+        // The scheduler turn never waits: a call made while the body runs, from
+        // this process or another, raises `callback_busy`.
+        if let Some(refusal) = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refusal()
+        {
+            return refusal;
+        }
+        // Decode before taking custody so badarg never mutates or poisons state.
         let Ok(decoded) = Args::decode_args(
             args,
             heap,
@@ -1206,86 +1189,55 @@ where
             };
         };
 
-        let Ok(_recursion_guard) = ActiveMutGuard::enter(self.uniq) else {
-            return NativeCallableResult::Busy;
-        };
-
-        // Short custody take: NEVER holds `self.state` while running user code!
+        // Short custody take: never holds `self.state` while running user code.
         let mut f = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                match &*guard {
-                    MutCustody::Closed => return NativeCallableResult::Closed,
-                    MutCustody::Poisoned => return NativeCallableResult::Poisoned,
-                    MutCustody::InUse { holder_pid, .. } => {
-                        if *holder_pid == caller_pid {
-                            return NativeCallableResult::Busy;
-                        }
-                        let (next_g, timeout_res) = self
-                            .cv
-                            .wait_timeout(guard, Duration::from_millis(5))
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard = next_g;
-                        if timeout_res.timed_out() && matches!(*guard, MutCustody::InUse { .. }) {
-                            return NativeCallableResult::Busy;
-                        }
-                    }
-                    MutCustody::Idle(_) => {
-                        let prev = core::mem::replace(
-                            &mut *guard,
-                            MutCustody::InUse {
-                                holder_pid: caller_pid,
-                                close_after: false,
-                            },
-                        );
-                        let MutCustody::Idle(taken) = prev else {
-                            unreachable!()
-                        };
-                        break taken;
-                    }
-                }
+            if let Some(refusal) = guard.refusal() {
+                return refusal;
+            }
+            match core::mem::replace(
+                &mut *guard,
+                MutCustody::InUse {
+                    close_requested: false,
+                },
+            ) {
+                MutCustody::Idle(taken) => taken,
+                _ => unreachable!("refusal() admits only an idle body"),
             }
         };
 
         let run_res = catch_unwind(AssertUnwindSafe(|| f(decoded).into_callback_result()));
 
+        // Settle custody; a close requested while the body ran wins over idle
+        // and poisoned alike.
+        let panicked = run_res.is_err();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let close_requested = matches!(
+                *guard,
+                MutCustody::InUse {
+                    close_requested: true
+                }
+            );
+            *guard = if close_requested {
+                MutCustody::Closed
+            } else if panicked {
+                MutCustody::Poisoned
+            } else {
+                MutCustody::Idle(f)
+            };
+        }
+
         match run_res {
-            Ok(cb_out) => {
-                {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let should_close = matches!(
-                        *guard,
-                        MutCustody::InUse {
-                            close_after: true,
-                            ..
-                        } | MutCustody::Closed
-                    );
-                    if should_close {
-                        *guard = MutCustody::Closed;
-                        drop(f);
-                    } else {
-                        *guard = MutCustody::Idle(f);
-                    }
-                    self.cv.notify_one();
-                }
-                match cb_out {
-                    Ok(out) => match encode_on_region_owner(&out, heap, atoms, resources) {
-                        Ok(w) => NativeCallableResult::Returned(w),
-                        Err(_) => NativeCallableResult::Raised {
-                            class_atom: ATOM_ERROR,
-                            reason: RawWord::atom(atoms.intern("system_limit")),
-                        },
-                    },
-                    Err(cb_err) => cb_err.into_callable_result(heap, atoms, resources),
-                }
-            }
+            Ok(Ok(out)) => match encode_on_region_owner(&out, heap, atoms, resources) {
+                Ok(w) => NativeCallableResult::Returned(w),
+                Err(_) => NativeCallableResult::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: RawWord::atom(atoms.intern("system_limit")),
+                },
+            },
+            Ok(Err(cb_err)) => cb_err.into_callable_result(heap, atoms, resources),
             Err(panic_payload) => {
-                drop(f);
-                {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = MutCustody::Poisoned;
-                    self.cv.notify_all();
-                }
                 let det = rust_panic_exit_reason(heap, atoms, &*panic_payload);
                 let reason = det.materialize_into(heap);
                 NativeCallableResult::Raised {
@@ -1967,8 +1919,9 @@ impl Node {
     }
 
     /// Creates a stateful `FnMut + Send + 'static` BEAM-callable Rust closure (`!Sync` captures
-    /// supported). Never holds a `Mutex` while user code runs; raises `error:callback_busy` on
-    /// recursive re-entry and `error:callback_poisoned` after a panic.
+    /// supported). Never holds a `Mutex` while user code runs. A call made while the body is
+    /// running, from the same process or another, raises `error:callback_busy` at once rather
+    /// than waiting; a call after the body panicked raises `error:callback_poisoned`.
     ///
     /// # Errors
     ///
@@ -1991,7 +1944,6 @@ impl Node {
             creator_pid: RawWord::local_pid(0, 1, 0),
             inner: Arc::clone(inner),
             state: Mutex::new(MutCustody::Idle(f)),
-            cv: Condvar::new(),
             _marker: PhantomData,
         });
         let cold = inner.resources.alloc_native_callable(Arc::clone(&callable));
