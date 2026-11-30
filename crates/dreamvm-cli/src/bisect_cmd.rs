@@ -69,12 +69,18 @@ impl TempGitWorktree {
             .prefix("dreamvm-bisect-wt-")
             .tempdir()
             .map_err(|e| format!("failed creating temp dir: {e}"))?;
-        // `git worktree add` accepts an existing empty directory.
-        let wt_path = dir.path().to_path_buf();
+        // `git worktree add` accepts an existing empty directory. The guard exists before the
+        // command runs, so a failure after git registered the worktree (for example a failing
+        // `post-checkout` hook) still unregisters it when the guard drops.
+        let wt = Self {
+            repo_root: repo_root.to_path_buf(),
+            worktree_dir: dir.path().to_path_buf(),
+            _dir: dir,
+        };
         let out = Command::new("git")
             .current_dir(repo_root)
             .args(["worktree", "add", "--detach"])
-            .arg(&wt_path)
+            .arg(&wt.worktree_dir)
             .arg(initial_commit)
             .stdin(Stdio::null())
             .output()
@@ -85,11 +91,7 @@ impl TempGitWorktree {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        Ok(Self {
-            repo_root: repo_root.to_path_buf(),
-            worktree_dir: wt_path,
-            _dir: dir,
-        })
+        Ok(wt)
     }
 
     fn checkout(&self, commit: &str) -> Result<(), String> {
@@ -105,11 +107,12 @@ impl TempGitWorktree {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        // Remove untracked and ignored files so no output of an earlier revision survives. This
-        // runs only inside the temporary worktree, never in the user's checkout.
+        // Remove untracked and ignored files, including nested repositories (the second `-f`), so
+        // no output of an earlier revision survives. This runs only inside the temporary
+        // worktree, never in the user's checkout.
         let out = Command::new("git")
             .current_dir(&self.worktree_dir)
-            .args(["clean", "-fdx"])
+            .args(["clean", "-ffdx"])
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("git clean failed to start: {e}"))?;

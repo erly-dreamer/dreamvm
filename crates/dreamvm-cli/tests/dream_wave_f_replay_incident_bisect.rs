@@ -732,6 +732,72 @@ fn bisect_refuses_untestable_good_endpoint_and_merge_ranges() {
 }
 
 #[test]
+fn bisect_removes_probe_created_repositories_between_revisions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro(tmp.path());
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    let shas: Vec<String> = ["ok", "ok", "bug"]
+        .iter()
+        .map(|s| commit_state(&repo, s))
+        .collect();
+    // The first probe creates a nested repository; any later probe that still sees it fails.
+    let probe = concat!(
+        "if [ -e nested ]; then echo leaked >&2; exit 1; fi; ",
+        "git init -q nested; ",
+        "case $(cat state.txt) in bug) exit 1;; *) exit 0;; esac"
+    );
+    let out = cargo_bin_cmd!("dreamvm")
+        .args([
+            "debug",
+            "bisect",
+            "--scenario",
+            scenario.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--good",
+            &shas[0],
+            "--bad",
+            &shas[2],
+            "--command",
+            probe,
+            "--json",
+        ])
+        .output()
+        .expect("bisect");
+    assert!(
+        out.status.success(),
+        "a probe-created repository leaked into the next revision: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bisect_unregisters_its_worktree_when_worktree_add_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro(tmp.path());
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    let c0 = commit_state(&repo, "ok");
+    let c1 = commit_state(&repo, "bug");
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = run_bisect(&scenario, &repo, &c0, &c1);
+    assert!(!out.status.success());
+    let listing = git_in(&repo, &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        listing.matches("worktree ").count(),
+        1,
+        "the failed bisect worktree must be unregistered: {listing}"
+    );
+}
+
+#[test]
 fn multinode_step_cause_across_simulated_nodes_and_counterfactual_heal() {
     use dreamvm_host_runtime::logging::sim_reproducer::{
         SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact, SimFaultEntry,
