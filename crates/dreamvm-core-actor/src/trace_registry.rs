@@ -212,6 +212,14 @@ pub struct ModuleTracer {
     pub state: DetachedTerm,
 }
 
+/// What a destroyed session owned. Its detached terms may own resources, so the
+/// caller drops it after releasing the registry lock.
+#[derive(Debug)]
+pub struct RetiredSession {
+    pub session: TraceSession,
+    pub module_tracers: Vec<ModuleTracer>,
+}
+
 /// A process's tracer in a session, with the flags `trace/3` callers set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TraceeTracer {
@@ -239,27 +247,41 @@ impl TraceRegistry {
         self.module_tracers.get(index)?.as_ref()
     }
 
-    /// The handle of `tracer`, the one already in use when `same_state` says an
-    /// entry of the same session, kind and module holds an equal state: OTP
-    /// compares tracers by value (`ERTS_TRACER_COMPARE`).
+    /// The handle of the tracer `module` with `state` in `session`, a meta
+    /// trace's when `meta`: the one already in use when `same_state` says an
+    /// entry of the same session, kind and module holds an equal state, as OTP
+    /// compares tracers by value (`ERTS_TRACER_COMPARE`). `None` when `session`
+    /// is no longer alive, so a destroyed session never gains a tracer. The
+    /// state is cloned only for a new entry, so nothing is dropped under the
+    /// registry lock.
     pub fn intern_module_tracer(
         &mut self,
-        tracer: ModuleTracer,
+        session: Option<i64>,
+        meta: bool,
+        module: u32,
+        state: &DetachedTerm,
         same_state: impl Fn(&DetachedTerm) -> bool,
-    ) -> RawWord {
+    ) -> Option<RawWord> {
+        if let Some(id) = session
+            && !self.sessions.iter().any(|s| s.weak_id == id)
+        {
+            return None;
+        }
         let found = self.module_tracers.iter().position(|t| {
             t.as_ref().is_some_and(|t| {
-                t.session == tracer.session
-                    && t.meta == tracer.meta
-                    && t.module == tracer.module
-                    && same_state(&t.state)
+                t.session == session && t.meta == meta && t.module == module && same_state(&t.state)
             })
         });
         let index = found.unwrap_or_else(|| {
-            self.module_tracers.push(Some(tracer));
+            self.module_tracers.push(Some(ModuleTracer {
+                session,
+                meta,
+                module,
+                state: state.clone(),
+            }));
             self.module_tracers.len() - 1
         });
-        module_tracer_handle(index)
+        Some(module_tracer_handle(index))
     }
 
     /// `tracee`'s tracer in `session`, and the flags it has.
@@ -429,26 +451,27 @@ impl TraceRegistry {
             .find(|s| s.name_atom == name_atom && s.weak_id == weak_id)
     }
 
-    /// Removes a session with its new-process and new-port defaults and its
-    /// tracer modules; returns whether it was alive (`trace_session_destroy`).
-    /// A name and id that do not name a live session change nothing.
-    pub fn destroy_session(&mut self, name_atom: u32, weak_id: i64) -> bool {
-        let Some(at) = self
+    /// Removes a live session with its new-process and new-port defaults and
+    /// hands back what it owned (`trace_session_destroy`). A name and id that do
+    /// not name a live session change nothing and return `None`.
+    pub fn destroy_session(&mut self, name_atom: u32, weak_id: i64) -> Option<RetiredSession> {
+        let at = self
             .sessions
             .iter()
-            .position(|s| s.name_atom == name_atom && s.weak_id == weak_id)
-        else {
-            return false;
-        };
-        self.sessions.remove(at);
+            .position(|s| s.name_atom == name_atom && s.weak_id == weak_id)?;
+        let session = self.sessions.remove(at);
         self.new_ports.retain(|t| t.session != Some(weak_id));
         self.new_procs.retain(|t| t.session != Some(weak_id));
-        for slot in &mut self.module_tracers {
-            if slot.as_ref().is_some_and(|t| t.session == Some(weak_id)) {
-                *slot = None;
-            }
-        }
-        true
+        let module_tracers = self
+            .module_tracers
+            .iter_mut()
+            .filter(|slot| slot.as_ref().is_some_and(|t| t.session == Some(weak_id)))
+            .filter_map(Option::take)
+            .collect();
+        Some(RetiredSession {
+            session,
+            module_tracers,
+        })
     }
 
     /// `trace(new_ports, How, Flags)` for one session (`erts_change_new_ports_tracing`):
@@ -767,13 +790,8 @@ pub enum ShardControl {
 mod tests {
     use super::*;
 
-    fn module_tracer(session: Option<i64>, state: i64) -> ModuleTracer {
-        ModuleTracer {
-            session,
-            meta: false,
-            module: 7,
-            state: DetachedTerm::immediate(RawWord::small(state)),
-        }
+    fn state(value: i64) -> DetachedTerm {
+        DetachedTerm::immediate(RawWord::small(value))
     }
 
     #[test]
@@ -786,23 +804,34 @@ mod tests {
             registry.change_new_procs(Some(session), true, 1, Some(tracer));
         }
         let same = |_: &DetachedTerm| false;
-        let kept_handle = registry.intern_module_tracer(module_tracer(Some(kept), 1), same);
-        let gone_handle = registry.intern_module_tracer(module_tracer(Some(gone), 2), same);
+        let kept_handle = registry
+            .intern_module_tracer(Some(kept), false, 7, &state(1), same)
+            .unwrap();
+        let gone_handle = registry
+            .intern_module_tracer(Some(gone), false, 7, &state(2), same)
+            .unwrap();
 
         // A name that does not match the live session changes nothing.
-        assert!(!registry.destroy_session(11, gone));
+        assert!(registry.destroy_session(11, gone).is_none());
         assert_eq!(registry.new_procs.len(), 2);
         assert!(registry.module_tracer(gone_handle).is_some());
 
-        assert!(registry.destroy_session(12, gone));
+        let retired = registry.destroy_session(12, gone).expect("live session");
+        assert_eq!(retired.session.weak_id, gone);
+        assert_eq!(retired.module_tracers.len(), 1);
         assert!(registry.new_procs.iter().all(|t| t.session == Some(kept)));
         assert!(registry.module_tracer(gone_handle).is_none());
         assert_eq!(
             registry.module_tracer(kept_handle).map(|t| t.session),
             Some(Some(kept))
         );
-        // A later tracer does not take the freed handle.
-        let next = registry.intern_module_tracer(module_tracer(Some(kept), 3), same);
-        assert_ne!(next, gone_handle);
+        // A later tracer does not take the freed handle, and a destroyed
+        // session gains none.
+        let next = registry.intern_module_tracer(Some(kept), false, 7, &state(3), same);
+        assert_ne!(next, Some(gone_handle));
+        assert_eq!(
+            registry.intern_module_tracer(Some(gone), false, 7, &state(4), same),
+            None
+        );
     }
 }

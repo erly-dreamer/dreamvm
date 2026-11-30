@@ -18,8 +18,8 @@ fn weak_ids_start_at_one_and_never_reuse_destroyed_ids() {
     assert_eq!(s1, 1);
     assert_eq!(s2, 2);
 
-    assert!(reg.destroy_session(1, s1));
-    assert!(!reg.destroy_session(1, s1));
+    assert!(reg.destroy_session(1, s1).is_some());
+    assert!(reg.destroy_session(1, s1).is_none());
 
     let s3 = reg.create_session(1, 102, SessionTracer::None);
     assert_eq!(s3, 3);

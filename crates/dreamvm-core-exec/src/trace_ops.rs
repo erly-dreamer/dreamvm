@@ -3292,9 +3292,19 @@ fn eval_erlang_trace(
                     module.filter(|&m| crate::tracer_module::is_tracer_module(atoms, m))
                 {
                     let state = DetachedTerm::from_owner(env.heap, state);
-                    explicit_tracer = Some(crate::tracer_module::intern(
-                        kctx.dir, session, false, module, state,
-                    ));
+                    // `None`: the session was destroyed since it was looked up.
+                    let Some(handle) =
+                        crate::tracer_module::intern(kctx.dir, session, false, module, state)
+                    else {
+                        return Err(raise_beam_error(
+                            env,
+                            pc,
+                            reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        ));
+                    };
+                    explicit_tracer = Some(handle);
                 } else {
                     return Err(raise_bif_cause(
                         env,
@@ -4086,9 +4096,7 @@ fn meta_tracer_of(
                 .as_atom()
                 .filter(|&m| crate::tracer_module::is_tracer_module(atoms, m))?;
             let state = DetachedTerm::from_owner(env.heap, state);
-            Some(crate::tracer_module::intern(
-                dir, session, true, module, state,
-            ))
+            crate::tracer_module::intern(dir, session, true, module, state)
         }
         _ => None,
     }

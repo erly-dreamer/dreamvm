@@ -218,7 +218,7 @@ pub(crate) fn lookup_session(
                 false,
                 module,
                 state,
-            ))
+            )?)
         }
     };
     Some((weak_id, tracer))
@@ -925,11 +925,14 @@ fn session_destroy(
         .trace_registry
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let destroyed = registry.destroy_session(name_atom, weak_id);
-    if destroyed {
+    let retired = registry.destroy_session(name_atom, weak_id);
+    if retired.is_some() {
         kctx.dir.monitor_flags.publish(&registry);
     }
     drop(registry);
+    // The retired session's detached terms are dropped outside the lock.
+    let destroyed = retired.is_some();
+    drop(retired);
     if destroyed {
         clear_session_on_all_processes(env, kctx, weak_id);
         if let Some(cs) = env.code_server {

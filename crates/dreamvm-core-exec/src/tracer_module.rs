@@ -389,30 +389,28 @@ fn remove(dir: &PidSlotDirectory, tracer: &ModuleTracer, handle: RawWord, tracee
 }
 
 /// The handle of the tracer `{module, state}` of `session`, a meta trace's when
-/// `meta`; an equal one in use already keeps its handle.
+/// `meta`; an equal one in use already keeps its handle. `None` when `session`
+/// was destroyed meanwhile. The liveness check and the entry share one
+/// registry lock with `trace_session_destroy`, so a destroyed session never
+/// keeps a tracer; `state` is dropped after the lock is released.
 pub(crate) fn intern(
     dir: &PidSlotDirectory,
     session: Option<i64>,
     meta: bool,
     module: u32,
     state: DetachedTerm,
-) -> RawWord {
+) -> Option<RawWord> {
     let same = |existing: &DetachedTerm| {
         let mut heap = RegionOwner::with_capacity(64, 0);
         let a = existing.materialize_into(&mut heap);
         let b = state.materialize_into(&mut heap);
         crate::beam_ops::eq_exact(&heap, a, b)
     };
-    dir.trace_registry
+    let handle = dir
+        .trace_registry
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .intern_module_tracer(
-            ModuleTracer {
-                session,
-                meta,
-                module,
-                state: state.clone(),
-            },
-            same,
-        )
+        .intern_module_tracer(session, meta, module, &state, same);
+    drop(state);
+    handle
 }
