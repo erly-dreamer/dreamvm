@@ -216,7 +216,8 @@ per-message replies.
 - `cast(&self, msg: G::Cast) -> Result<(), GrainError>`
 - `migrate_to(&self, target_node: &NodeName) -> Result<ClusterGrainResidence, GrainError>` (`async`, `feature = "cluster"`):
   freezes the source activation, transfers state and `RequestDedupRing` entries
-  in `<= 64 KiB` frames to `target_node` at a higher epoch (using compact
+  to `target_node` at a higher epoch in chunks carrying at most
+  `MAX_TELEPORT_CHUNK_BYTES` (64 KiB) of state data each (using compact
   fast-lane binary snapshots for eligible pure-data BEAM heaps and portable ETF
   otherwise), forwards concurrent arrivals in strict FIFO order behind
   `HandoffFlushed`, and installs a `GrainMoved` redirect hint on the source node.

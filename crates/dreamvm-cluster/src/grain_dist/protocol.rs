@@ -178,7 +178,8 @@ impl GrainCacheHint {
     }
 }
 
-/// Streaming live-handoff and state-teleportation wire frames (`<= 64 KiB` state chunks).
+/// Streaming live-handoff and state-teleportation wire frames; each state chunk carries at
+/// most [`MAX_TELEPORT_CHUNK_BYTES`] of state data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandoffFrame {
     /// Opens a live handoff stream from `from_epoch` to `new_epoch`.
@@ -202,7 +203,7 @@ pub enum HandoffFrame {
         /// Optional BLAKE3 code digest enabling `[RawWord]` fast-lane verification.
         code_blake3_hash: Option<[u8; 32]>,
     },
-    /// One bounded (`<= 64 KiB`) slice of serialized grain state.
+    /// One slice of serialized grain state, at most [`MAX_TELEPORT_CHUNK_BYTES`] long.
     StateChunk {
         /// Handoff stream identifier.
         handoff_id: u64,
@@ -336,7 +337,7 @@ pub struct ReassembledTeleportState {
     pub state_bytes: Vec<u8>,
 }
 
-/// Incremental destination-side reassembler for `<= 64 KiB` [`HandoffFrame::StateChunk`] frames.
+/// Incremental destination-side reassembler for [`HandoffFrame::StateChunk`] frames.
 #[derive(Debug)]
 pub struct TeleportReassembler {
     handoff_id: u64,
@@ -409,11 +410,12 @@ impl TeleportReassembler {
         self.chunks.len() == self.total_chunks as usize
     }
 
-    /// Push one [`HandoffFrame::StateChunk`], validating bounds (`<= 64 KiB`) and chunk index.
+    /// Push one [`HandoffFrame::StateChunk`], validating its data length
+    /// (`<= MAX_TELEPORT_CHUNK_BYTES`) and chunk index.
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] if `handoff_id` mismatches, `data.len() > 64 KiB`, `chunk_idx` is
+    /// Returns [`GrainError`] if `handoff_id` mismatches, `data` exceeds [`MAX_TELEPORT_CHUNK_BYTES`], `chunk_idx` is
     /// out of bounds, or total bytes exceed `total_state_bytes`.
     pub fn push_chunk(
         &mut self,

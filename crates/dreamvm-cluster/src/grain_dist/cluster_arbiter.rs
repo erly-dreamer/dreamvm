@@ -704,7 +704,8 @@ impl ClusterGrainCoordinator {
         }
     }
 
-    /// Execute source-side live handoff freeze, build `<= 64 KiB` chunked [`HandoffFrame`]s
+    /// Execute source-side live handoff freeze, build [`HandoffFrame`]s whose state chunks
+    /// carry at most [`MAX_TELEPORT_CHUNK_BYTES`] of state data each
     /// (including all pre-handoff `ForwardingBuffer` FIFO envelopes up to `HandoffFlushed`),
     /// update the local directory to the new residence, and return `(frames, move_hint)`.
     ///

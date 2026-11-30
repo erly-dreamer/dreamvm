@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use dreamvm_cluster::grain_dist::{
     ClusterGrainCoordinator, ConsistentHashRing, FailoverResolveOutcome, GrainCacheHint,
-    GrainWireMessage, MAX_TELEPORT_CHUNK_BYTES, RingMember, TargetHandoffSession,
+    GrainWireMessage, HandoffFrame, MAX_TELEPORT_CHUNK_BYTES, RingMember, TargetHandoffSession,
     TurnExecutionMode, VNODES_PER_MEMBER, deterministic_view_epoch,
 };
 use dreamvm_core_actor::grain::{
@@ -573,6 +573,14 @@ fn cache_hints_and_chunked_live_handoff_preserve_causal_fifo_across_64kib_frames
             final_output = Some(done);
         }
     }
+    // The flush hands the reassembled state out once: the same flush again is refused.
+    let GrainWireMessage::Handoff(flushed) =
+        GrainWireMessage::decode_etf(wire_frames.last().unwrap()).unwrap()
+    else {
+        panic!("expected HandoffFlushed");
+    };
+    assert!(matches!(flushed, HandoffFrame::HandoffFlushed { .. }));
+    assert!(target_session.accept_frame(flushed).is_err());
 
     let (reassembled, ordered_envelopes) = final_output.expect("HandoffFlushed must complete");
     assert_eq!(reassembled.key, key);
