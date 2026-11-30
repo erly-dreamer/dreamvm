@@ -101,7 +101,7 @@ fn probe(run_erl: &Path, root: &Path) -> BTreeMap<String, String> {
     seen.insert("usage-one-operand.status".into(), status_code(&out.status));
     seen.insert(
         "usage-one-operand.stderr".into(),
-        normalize(&String::from_utf8_lossy(&out.stderr), run_erl, &case),
+        normalize(&out.stderr, run_erl, &case),
     );
 
     let case = probe_dir(root, "usage-no-command");
@@ -112,7 +112,7 @@ fn probe(run_erl: &Path, root: &Path) -> BTreeMap<String, String> {
     seen.insert("usage-no-command.status".into(), status_code(&out.status));
     seen.insert(
         "usage-no-command.stderr".into(),
-        normalize(&String::from_utf8_lossy(&out.stderr), run_erl, &case),
+        normalize(&out.stderr, run_erl, &case),
     );
 
     // -- foreground, directory form --
@@ -133,7 +133,7 @@ fn probe(run_erl: &Path, root: &Path) -> BTreeMap<String, String> {
     );
     seen.insert(
         "foreground-directory.diagnostic".into(),
-        diagnostic(&String::from_utf8_lossy(&out.stderr)),
+        diagnostic(&out.stderr),
     );
     seen.insert("foreground-directory.pipes".into(), read_listing(&listing));
     seen.insert(
@@ -222,7 +222,7 @@ fn probe(run_erl: &Path, root: &Path) -> BTreeMap<String, String> {
     );
     seen.insert(
         "foreground-outliving-grandchild.diagnostic".into(),
-        diagnostic(&String::from_utf8_lossy(&out.stderr)),
+        diagnostic(&out.stderr),
     );
     // What the command printed before exiting must still reach the log.
     seen.insert(
@@ -242,17 +242,25 @@ fn probe(run_erl: &Path, root: &Path) -> BTreeMap<String, String> {
     // explicit name has nowhere to go, so run_erl refuses on stderr and exits.
     let case = probe_dir(root, "named-already-running");
     let pipe = case.join("pipes").join("busy");
+    // The holder's own command reports that it is running, which happens only
+    // after run_erl has created and opened the FIFO pair. It then waits for a
+    // release file (bounded to 30s) so it can be ended and reaped in order.
+    let started = case.join("holder-started");
+    let release = case.join("holder-release");
+    let _release_on_exit = CreateOnDrop(release.clone());
     let holder = support::spawn_bounded(
         Command::new(run_erl)
             .arg(&pipe)
             .arg(case.join("log"))
-            .arg("sleep 30"),
+            .arg(format!(
+                "touch {}; i=0; while [ ! -e {} ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done",
+                shell_quote(&started),
+                shell_quote(&release)
+            )),
     );
-    // The contender starts only once the holder owns the pair; the refusal text
-    // below shows the holder was still alive to refuse it.
     assert!(
-        wait_for(|| pipe.with_extension("w").exists()),
-        "the pipe holder never created its FIFO pair under {}",
+        wait_for(|| started.exists()),
+        "the pipe holder's command never started under {}",
         case.display()
     );
     let out = Command::new(run_erl)
@@ -260,12 +268,20 @@ fn probe(run_erl: &Path, root: &Path) -> BTreeMap<String, String> {
         .arg(case.join("log"))
         .arg("echo second")
         .expect_output("run a second run_erl on an owned pipe");
-    drop(holder);
+    // Release the holder and reap its launcher; its supervisor ends with its
+    // command, so nothing outlives the case.
+    std::fs::write(&release, "").expect("release the pipe holder");
+    let holder = holder.wait(LAUNCH_WALL);
+    assert!(
+        !holder.timed_out,
+        "the pipe holder outlived its release: {}",
+        holder.combined()
+    );
     seen.insert(
         "named-already-running.status".into(),
         status_code(&out.status),
     );
-    let refusal = normalize(&String::from_utf8_lossy(&out.stderr), run_erl, &case);
+    let refusal = normalize(&out.stderr, run_erl, &case);
     assert!(
         refusal.contains("Erlang already running on pipe "),
         "the second run_erl must refuse the owned pipe; stderr: {refusal}"
@@ -289,7 +305,7 @@ fn probe(run_erl: &Path, root: &Path) -> BTreeMap<String, String> {
         .arg(listing_command(&case.join("pipes"), &listing))
         .expect_output("run a detached named-pipe run_erl");
     seen.insert("daemon-named.status".into(), status_code(&out.status));
-    seen.insert("daemon-named.stderr".into(), out.stderr_text());
+    seen.insert("daemon-named.stderr".into(), out.stderr.trim().to_owned());
     wait_for_payload(&case);
     seen.insert("daemon-named.pipes".into(), read_listing(&listing));
 
@@ -317,6 +333,16 @@ fn wait_for_payload(case: &Path) {
         "the detached command never logged its payload under {}",
         case.display()
     );
+}
+
+/// Creates its file when dropped, so a holder waiting for it is released even
+/// when the probe panics first.
+struct CreateOnDrop(PathBuf);
+
+impl Drop for CreateOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "");
+    }
 }
 
 /// A `sh` command that records the pipe directory, then emits the payload.
@@ -356,24 +382,27 @@ fn status_code(status: &std::process::ExitStatus) -> String {
     }
 }
 
-/// The diagnostic sentence from a non-daemon `run_erl`, without the
-/// `error_logf` prefix line (program, `__LINE__`, pid, timestamp).
+/// The diagnostic sentence from a non-daemon `run_erl`, without the leading
+/// `error_logf` header (program, `__LINE__`, pid, timestamp).
 ///
-/// OTP writes the prefix and then the body (run_erl.c `error_logf`, whose
-/// `ctime` stamp ends in a newline), so the prefix is a line of its own. Only a
-/// line of exactly that shape is dropped; any other line is body.
+/// OTP writes the header and then the body (run_erl.c `error_logf`, whose
+/// `ctime` stamp ends in a newline), so the header is a line of its own. Only
+/// a first line of exactly that shape is dropped; every later line is body.
 fn diagnostic(stderr: &str) -> String {
-    stderr
-        .lines()
-        .filter(|line| !is_error_prefix(line))
+    let mut lines = stderr.lines().peekable();
+    if lines.peek().is_some_and(|line| is_error_header(line)) {
+        lines.next();
+    }
+    lines
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// `run_erl[:<line>] [<pid>] <timestamp>`.
-fn is_error_prefix(line: &str) -> bool {
+/// `run_erl[:<line>] [<pid>] <ctime stamp>`, e.g.
+/// `run_erl:381 [42] Mon Nov 30 12:00:00 2026`.
+fn is_error_header(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("run_erl") else {
         return false;
     };
@@ -387,7 +416,19 @@ fn is_error_prefix(line: &str) -> bool {
     else {
         return false;
     };
-    !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && !stamp.trim().is_empty()
+    // `Www Mmm dd hh:mm:ss yyyy`, with a blank-padded day counting as one field.
+    let fields: Vec<&str> = stamp.split_whitespace().collect();
+    let [weekday, month, day, time, year] = fields[..] else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && weekday.len() == 3
+        && month.len() == 3
+        && day.bytes().all(|b| b.is_ascii_digit())
+        && time.split(':').count() == 3
+        && year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Replace run-specific paths so two implementations' texts are comparable.
@@ -454,24 +495,25 @@ fn wait_for(mut ready: impl FnMut() -> bool) -> bool {
 }
 
 /// A launcher run bounded by [`LAUNCH_WALL`] in its own process group, so the
-/// probe reads as a list of cases rather than a list of error handlers. The
-/// label names the case at the call site.
+/// probe reads as a list of cases rather than a list of error handlers. A
+/// launcher that outlives the wall fails with the case's label.
 trait ProbeCommand {
-    fn expect_output(&mut self, label: &str) -> std::process::Output;
+    fn expect_output(&mut self, label: &str) -> support::Run;
 }
 
 impl ProbeCommand for Command {
-    fn expect_output(&mut self, _label: &str) -> std::process::Output {
-        support::output_bounded(self, LAUNCH_WALL)
-    }
-}
-
-trait ProbeOutput {
-    fn stderr_text(&self) -> String;
-}
-
-impl ProbeOutput for std::process::Output {
-    fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).trim().to_owned()
+    fn expect_output(&mut self, label: &str) -> support::Run {
+        let run = support::spawn_bounded(self).wait(LAUNCH_WALL);
+        assert!(
+            !run.timed_out,
+            "{label}: outlived {LAUNCH_WALL:?} and was killed:\n{}",
+            run.combined()
+        );
+        assert!(
+            !run.stderr.contains("[bounded:"),
+            "{label}: output capture was incomplete:\n{}",
+            run.combined()
+        );
+        run
     }
 }
