@@ -20,11 +20,11 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6839 cases. **5876 actually compared**, of which 4391 agree with C BEAM. 77 suites are fully compared and fully agreeing.
+268 suites, 6847 cases. **5897 actually compared**, of which 4412 agree with C BEAM. 78 suites are fully compared and fully agreeing.
 
-**963 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**950 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**23 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
+**22 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -260,7 +260,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `ms_transform_SUITE.erl` | `lib/stdlib/test/ms_transform_SUITE.erl` | 30 | 30 | 30 | 0 | 0 |
 | `peer_SUITE.erl` | `lib/stdlib/test/peer_SUITE.erl` | 62 | 55 | 14 | 41 | 7 |
 | `pool_SUITE.erl` | `lib/stdlib/test/pool_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
-| `proc_lib_SUITE.erl` (did not finish) | `lib/stdlib/test/proc_lib_SUITE.erl` | 13 | 0 | 0 | 0 | 13 |
+| `proc_lib_SUITE.erl` | `lib/stdlib/test/proc_lib_SUITE.erl` | 21 | 21 | 21 | 0 | 0 |
 | `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `qlc_SUITE.erl` | `lib/stdlib/test/qlc_SUITE.erl` | 69 | 69 | 69 | 0 | 0 |
 | `queue_SUITE.erl` | `lib/stdlib/test/queue_SUITE.erl` | 9 | 9 | 9 | 0 | 0 |
@@ -635,23 +635,6 @@ possibilities once on this suite: re-run it and read
 `/proc/<pid>/task/*/stat`. Threads in `R` at full CPU mean the reader side is
 still working and this is throughput; threads parked mean the missing wakeup
 the posture looks like.
-### `proc_lib_SUITE.erl`
-
-`lib/stdlib/test/proc_lib_SUITE.erl`
-
-- `dream` stopped: **exit**, after 13 case(s).
-
-**ADDRESS.** DREAM wedges on the `hibernate` case and the node never drains, so the run
-exits non-zero after 13 of the suite's cases. The stall dump this baseline
-keeps names it: the test process sits in `gen:do_call/4` under
-`gen_event:rpc/2 <- proc_lib_SUITE:hibernate/1`, while the process it is
-waiting on sits in `proc_lib_SUITE:hib_loop/1` with `proc_lib:wake_up/3` as
-its caller and an empty mailbox. A hibernated process is not being woken,
-so the call never gets its reply and the suite cannot advance past it.
-
-Same family as the `hibernate/3` gap that keeps `ets_SUITE` unrecorded. The
-13 cases recovered above are real and are kept, but they are not agreement:
-the run measured nothing end to end.
 ### `shell_SUITE.erl`
 
 `lib/stdlib/test/shell_SUITE.erl`
