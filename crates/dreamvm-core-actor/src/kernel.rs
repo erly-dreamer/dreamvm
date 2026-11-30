@@ -361,7 +361,9 @@ impl DetachedTerm {
     /// The budget covers the slab and the binary prefixes the copy makes, in
     /// words rounded up. The copy admits each object before allocating it, inside
     /// its single walk, so a term made of many references to one subterm costs at
-    /// most `max_words` words to refuse.
+    /// most `max_words` words to refuse. Doubling never grows the slab past
+    /// `max_words`, but its unused capacity is real memory: a later copy budgeted
+    /// from what a quota has left can be refused although both terms fit exactly.
     ///
     /// # Errors
     ///
