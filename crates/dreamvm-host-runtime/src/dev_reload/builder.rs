@@ -669,18 +669,20 @@ dreamvm = {{ path = {:?} }}
             unsafe { core::mem::transmute(vtable.host_rustler_alloc_erased_fn) };
         rustler::__private::install_host_resource_proxies(cur_dom, alloc_erased);
     }
-    if vtable.host_rustler_register_module_fn != 0 {
-        let reg_mod: fn(&'static str, &'static str, Option<rustler::__private::CoreModuleLoadFn>, u32) =
-            unsafe { core::mem::transmute(vtable.host_rustler_register_module_fn) };
-        for m in ::dreamvm_resources::inventory::iter::<rustler::__private::CoreRustlerModuleInit> {
-            reg_mod(m.module, m.native_impl, m.load, vtable.dylib_gen);
-        }
-    }
+    // Resources are staged first; each module row then publishes with its
+    // complete resource list.
     if vtable.host_rustler_register_resource_fn != 0 {
         let reg_res: fn(&'static str, &'static str, &'static str, fn(&mut rustler::core_rustler::runtime::CoreModuleNifLoader), u32) =
             unsafe { core::mem::transmute(vtable.host_rustler_register_resource_fn) };
         for r in ::dreamvm_resources::inventory::iter::<rustler::__private::CoreRustlerResourceInit> {
             reg_res(r.module, r.native_impl, r.registration.name(), r.register_fn, vtable.dylib_gen);
+        }
+    }
+    if vtable.host_rustler_register_module_fn != 0 {
+        let reg_mod: fn(&'static str, &'static str, Option<rustler::__private::CoreModuleLoadFn>, u32) =
+            unsafe { core::mem::transmute(vtable.host_rustler_register_module_fn) };
+        for m in ::dreamvm_resources::inventory::iter::<rustler::__private::CoreRustlerModuleInit> {
+            reg_mod(m.module, m.native_impl, m.load, vtable.dylib_gen);
         }
     }
 "#

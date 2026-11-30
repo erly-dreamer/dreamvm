@@ -124,7 +124,10 @@ struct DevRustlerResourceEntry {
 #[derive(Default)]
 struct DevRustlerRegistry {
     modules: HashMap<&'static str, DevRustlerModuleEntry>,
+    /// Resources of each published module row's generation.
     resources: Vec<DevRustlerResourceEntry>,
+    /// Resources of a generation whose module row is not yet published.
+    staged_resources: Vec<DevRustlerResourceEntry>,
 }
 
 static HAS_DEV_RUSTLER_INITS: core::sync::atomic::AtomicBool =
@@ -298,7 +301,10 @@ pub fn dev_reload_registry(
     registry
 }
 
-/// Registers or updates a `rustler::init!` module entry from a `dreamvm dev` `cdylib` generation.
+/// Publishes a `rustler::init!` module entry from a `dreamvm dev` `cdylib` generation
+/// together with the resources that generation staged for it, under one write guard.
+/// A generation stages its resources first, so a load sees a module row only with
+/// its complete resource list.
 #[doc(hidden)]
 pub fn register_dev_rustler_module_init(
     module: &'static str,
@@ -306,12 +312,19 @@ pub fn register_dev_rustler_module_init(
     load: Option<CoreModuleLoadFn>,
     dylib_gen: u32,
 ) {
-    let mut reg = DEV_RUSTLER_REGISTRY
+    let mut guard = DEV_RUSTLER_REGISTRY
         .write()
         .unwrap_or_else(|e| e.into_inner());
+    let reg = &mut *guard;
+    let owned_by = |r: &DevRustlerResourceEntry| r.module == module && r.native_impl == native_impl;
+    let (published, still_staged): (Vec<_>, Vec<_>) = core::mem::take(&mut reg.staged_resources)
+        .into_iter()
+        .partition(|r| owned_by(r) && r.dylib_gen == dylib_gen);
+    reg.staged_resources = still_staged;
     reg.resources.retain(|r| {
-        !(r.module == module && r.native_impl == native_impl && r.dylib_gen != dylib_gen)
+        !(owned_by(r) && (r.dylib_gen != dylib_gen || published.iter().any(|p| p.name == r.name)))
     });
+    reg.resources.extend(published);
     reg.modules.insert(
         module,
         DevRustlerModuleEntry {
@@ -324,7 +337,8 @@ pub fn register_dev_rustler_module_init(
     HAS_DEV_RUSTLER_INITS.store(true, Ordering::Release);
 }
 
-/// Registers or updates a `#[rustler::resource_impl]` entry from a `dreamvm dev` `cdylib` generation.
+/// Stages a `#[rustler::resource_impl]` entry from a `dreamvm dev` `cdylib` generation;
+/// [`register_dev_rustler_module_init`] for the same generation publishes it.
 #[doc(hidden)]
 pub fn register_dev_rustler_resource_init(
     module: &'static str,
@@ -336,12 +350,9 @@ pub fn register_dev_rustler_resource_init(
     let mut reg = DEV_RUSTLER_REGISTRY
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    reg.resources.retain(|r| {
-        !(r.module == module
-            && r.native_impl == native_impl
-            && (r.dylib_gen != dylib_gen || r.name == name))
-    });
-    reg.resources.push(DevRustlerResourceEntry {
+    reg.staged_resources
+        .retain(|r| !(r.module == module && r.native_impl == native_impl && r.name == name));
+    reg.staged_resources.push(DevRustlerResourceEntry {
         module,
         native_impl,
         name,
@@ -1611,28 +1622,48 @@ mod tests {
     }
 
     #[test]
-    fn dev_load_registers_only_the_selected_generation_resources() {
-        static STALE_REGISTERED: core::sync::atomic::AtomicBool =
+    fn dev_load_sees_each_generation_with_its_complete_resources() {
+        static GEN1_REGISTERED: core::sync::atomic::AtomicBool =
             core::sync::atomic::AtomicBool::new(false);
-        fn stale_register(_: &mut CoreModuleNifLoader) {
-            STALE_REGISTERED.store(true, Ordering::SeqCst);
+        static GEN2_REGISTERED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        fn gen1_register(_: &mut CoreModuleNifLoader) {
+            GEN1_REGISTERED.store(true, Ordering::SeqCst);
+        }
+        fn gen2_register(_: &mut CoreModuleNifLoader) {
+            GEN2_REGISTERED.store(true, Ordering::SeqCst);
         }
         const MODULE: &str = "Elixir.DevGenerationProbe";
         const IMPL: &str = "dev_generation_probe";
-        register_dev_rustler_module_init(MODULE, IMPL, None, 2);
-        register_dev_rustler_resource_init(MODULE, IMPL, "StaleResource", stale_register, 1);
+        let load = |lease: &dyn CoreVmRustlerLease| {
+            GEN1_REGISTERED.store(false, Ordering::SeqCst);
+            GEN2_REGISTERED.store(false, Ordering::SeqCst);
+            let mut owner = RegionOwner::with_capacity(256, 16);
+            let outcome = lease.on_module_load(
+                MODULE,
+                RawWord::pid(1, 0),
+                &mut owner,
+                RawWord::nil(),
+                false,
+            );
+            assert!(matches!(outcome, Some(Ok(()))));
+            (
+                GEN1_REGISTERED.load(Ordering::SeqCst),
+                GEN2_REGISTERED.load(Ordering::SeqCst),
+            )
+        };
 
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen1_register, 1);
+        register_dev_rustler_module_init(MODULE, IMPL, None, 1);
         let lease = attach_for_load(true);
-        let mut owner = RegionOwner::with_capacity(256, 16);
-        let outcome = lease.on_module_load(
-            MODULE,
-            RawWord::pid(1, 0),
-            &mut owner,
-            RawWord::nil(),
-            false,
-        );
-        assert!(matches!(outcome, Some(Ok(()))));
-        assert!(!STALE_REGISTERED.load(Ordering::SeqCst));
+        assert_eq!(load(lease.as_ref()), (true, false));
+
+        // Generation 2 has staged its resource but not published its module row.
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen2_register, 2);
+        assert_eq!(load(lease.as_ref()), (true, false));
+
+        register_dev_rustler_module_init(MODULE, IMPL, None, 2);
+        assert_eq!(load(lease.as_ref()), (false, true));
     }
 
     #[test]
