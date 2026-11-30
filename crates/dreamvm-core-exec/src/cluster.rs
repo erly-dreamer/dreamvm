@@ -8498,14 +8498,19 @@ impl CompletedRecords {
         self.done.remove(&pid.0)
     }
 
-    /// Stops watching `pid` and drops any completed record it already produced.
-    pub fn discard(&mut self, pid: RawWord) {
+    /// Stops watching `pid` and hands back any completed record it already
+    /// produced, for the caller to drop after releasing the lock.
+    #[must_use]
+    pub fn discard(&mut self, pid: RawWord) -> Option<CompletedActorRecord> {
         self.watched.remove(&pid.0);
-        self.done.remove(&pid.0);
+        self.done.remove(&pid.0)
     }
 
-    pub fn clear(&mut self) {
-        self.done.clear();
+    /// Removes every completed record, for the caller to drop after releasing
+    /// the lock.
+    #[must_use]
+    pub fn clear(&mut self) -> HashMap<u64, CompletedActorRecord> {
+        core::mem::take(&mut self.done)
     }
 }
 
@@ -14230,9 +14235,12 @@ impl SimCluster {
         self.results.lock().unwrap().take(pid)
     }
 
-    /// Stops watching `pid` and discards any recorded exit record.
+    /// Stops watching `pid` and discards any recorded exit record. The record is
+    /// dropped after the lock is released: dropping its terms can run a resource
+    /// destructor that reads these records.
     pub fn discard_completed_record(&self, pid: RawWord) {
-        self.results.lock().unwrap().discard(pid);
+        let removed = self.results.lock().unwrap().discard(pid);
+        drop(removed);
     }
 
     /// Returns `(watched_count, completed_count)` in this cluster's host result table.
@@ -14274,8 +14282,10 @@ impl SimCluster {
         })
     }
 
+    /// Drops every recorded exit record, after releasing the lock.
     pub fn clear_completed_records(&self) {
-        self.results.lock().unwrap().clear();
+        let removed = self.results.lock().unwrap().clear();
+        drop(removed);
     }
 
     /// Processes completed `-on_load` hooks, staged `code:load_binary/3` payloads, and lazy
@@ -16055,17 +16065,22 @@ impl MultiSchedulerPool {
         self.results.lock().unwrap().take(pid)
     }
 
-    /// Stops watching `pid` and discards any recorded exit record.
+    /// Stops watching `pid` and discards any recorded exit record. The record is
+    /// dropped after the lock is released: dropping its terms can run a resource
+    /// destructor that reads these records.
     pub fn discard_completed_record(&self, pid: RawWord) {
-        self.results.lock().unwrap().discard(pid);
+        let removed = self.results.lock().unwrap().discard(pid);
+        drop(removed);
     }
 
     fn watch_result(&self, pid: RawWord) {
         self.results.lock().unwrap().watch(pid);
     }
 
+    /// Drops every recorded exit record, after releasing the lock.
     pub fn clear_completed_records(&self) {
-        self.results.lock().unwrap().clear();
+        let removed = self.results.lock().unwrap().clear();
+        drop(removed);
     }
 
     /// Waits until `live_actors == 0` and all scheduler `spawn_inbox` queues have drained.
@@ -17409,6 +17424,63 @@ mod spawn_thread_refusal_tests {
             pool.results.lock().unwrap().watched.len(),
             watched_before,
             "a refused spawn must not leave a stale exit-result watch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod completed_record_tests {
+    use super::*;
+    use dreamvm_core_heap::cold_resources::{SharedColdResourceTable, alloc_cold_handle_in_heap};
+    use std::sync::atomic::AtomicBool;
+
+    struct OnDrop<F: Fn()>(F);
+
+    impl<F: Fn()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    /// A discarded exit record whose reason owns the last reference to a
+    /// resource runs that resource's destructor with the records unlocked.
+    #[test]
+    fn discarding_a_record_drops_it_outside_the_results_lock() {
+        let sim = SimCluster::new(1, 0);
+        let results = Arc::clone(&sim.results);
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let resources = SharedColdResourceTable::new();
+        let cold = {
+            let results = Arc::clone(&results);
+            let unlocked = Arc::clone(&unlocked);
+            resources.alloc_resource_immediate_drop(OnDrop(move || {
+                unlocked.store(results.try_lock().is_ok(), Ordering::SeqCst);
+            }))
+        };
+        let mut owner = RegionOwner::with_capacity(64, 0);
+        let (word, _) = owner
+            .with_heap_mut(|heap| alloc_cold_handle_in_heap(heap, &cold))
+            .unwrap();
+        let reason = DetachedTerm::from_owner(&mut owner, word);
+        drop((cold, owner));
+
+        let pid = RawWord::local_pid(0, 0, 7);
+        results.lock().unwrap().watch(pid);
+        let kept = results.lock().unwrap().record(
+            pid,
+            CompletedActorRecord {
+                normal_return: None,
+                uncaught_exception: None,
+                exit_reason: reason,
+                total_reds: 0,
+            },
+        );
+        assert!(kept.is_none(), "a watched pid keeps its record");
+
+        sim.discard_completed_record(pid);
+        assert!(
+            unlocked.load(Ordering::SeqCst),
+            "the resource destructor ran while the results lock was held"
         );
     }
 }
