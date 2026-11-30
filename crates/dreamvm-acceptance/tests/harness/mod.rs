@@ -497,14 +497,33 @@ impl DaemonGuard {
     /// Panics when the daemon exits first (with its exit status) or the bound
     /// elapses with the daemon still running.
     pub fn require_listening(&mut self, what: &str, port: u16) {
+        self.require_listening_logged(what, port, None);
+    }
+
+    /// [`require_listening`](Self::require_listening), appending the tail of the
+    /// daemon's log file `log` to the failure message.
+    pub fn require_listening_logged(&mut self, what: &str, port: u16, log: Option<&Path>) {
+        let log_tail = || {
+            log.and_then(|path| std::fs::read_to_string(path).ok())
+                .map(|text| {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let start = lines.len().saturating_sub(40);
+                    format!(
+                        "\n--- daemon log (last lines) ---\n{}",
+                        lines[start..].join("\n")
+                    )
+                })
+                .unwrap_or_default()
+        };
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(child) = self.child.as_mut()
                 && let Ok(Some(status)) = child.try_wait()
             {
                 panic!(
-                    "DREAM daemon {} exited ({status}) before binding its {what} port {port}",
-                    self.node
+                    "DREAM daemon {} exited ({status}) before binding its {what} port {port}{}",
+                    self.node,
+                    log_tail()
                 );
             }
             if tcp_connectable(port, Duration::from_millis(250)) {
@@ -512,8 +531,9 @@ impl DaemonGuard {
             }
             assert!(
                 Instant::now() < deadline,
-                "DREAM daemon {} never bound its {what} port {port} within 60s",
-                self.node
+                "DREAM daemon {} never bound its {what} port {port} within 60s{}",
+                self.node,
+                log_tail()
             );
         }
     }
@@ -682,12 +702,14 @@ fn assert_daemon_check(cmd: &mut Command) {
 /// Panics, naming the daemon's exit status when it died, if the endpoint is not
 /// connectable within the startup bound: the daemon was launched, so a failed
 /// startup is a test failure rather than a missing prerequisite.
-fn require_endpoint(mut single: SingleDaemon) -> SingleDaemon {
+fn require_endpoint(mut single: SingleDaemon, log: Option<&Path>) -> SingleDaemon {
     let port = single
         .daemon
         .endpoint_port
         .expect("serving daemon has an endpoint port");
-    single.daemon.require_listening("HTTPS endpoint", port);
+    single
+        .daemon
+        .require_listening_logged("HTTPS endpoint", port, log);
     single
 }
 
@@ -767,17 +789,20 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
         .spawn();
     let child = require(child.ok(), "could not start the single DREAM daemon")?;
 
-    Some(require_endpoint(SingleDaemon {
-        daemon: DaemonGuard {
-            node: SINGLE_NODE_NAME.to_string(),
-            dist_port: 0,
-            endpoint_port: Some(https_port),
-            child: Some(child),
+    Some(require_endpoint(
+        SingleDaemon {
+            daemon: DaemonGuard {
+                node: SINGLE_NODE_NAME.to_string(),
+                dist_port: 0,
+                endpoint_port: Some(https_port),
+                child: Some(child),
+            },
+            pki,
+            _dir: dir,
+            _epmd: Some(epmd),
         },
-        pki,
-        _dir: dir,
-        _epmd: Some(epmd),
-    }))
+        None,
+    ))
 }
 
 /// Node name used by the single-daemon variant. Hostname matches the
@@ -848,17 +873,20 @@ fn start_no_dist_acceptance_daemon(bin: PathBuf, ebins: Vec<PathBuf>) -> Option<
         .spawn();
     let child = require(child.ok(), "could not start the dist-less DREAM daemon")?;
 
-    Some(require_endpoint(SingleDaemon {
-        daemon: DaemonGuard {
-            node: NO_DIST_LABEL.to_string(),
-            dist_port: 0,
-            endpoint_port: Some(https_port),
-            child: Some(child),
+    Some(require_endpoint(
+        SingleDaemon {
+            daemon: DaemonGuard {
+                node: NO_DIST_LABEL.to_string(),
+                dist_port: 0,
+                endpoint_port: Some(https_port),
+                child: Some(child),
+            },
+            pki,
+            _dir: dir,
+            _epmd: None,
         },
-        pki,
-        _dir: dir,
-        _epmd: None,
-    }))
+        None,
+    ))
 }
 
 /// A single dist-less serving daemon booted at an explicit `+S N` scheduler
@@ -958,17 +986,20 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
         .spawn();
     let child = require(child.ok(), "could not start the captured DREAM daemon")?;
 
-    let single = require_endpoint(SingleDaemon {
-        daemon: DaemonGuard {
-            node: NO_DIST_LABEL.to_string(),
-            dist_port: 0,
-            endpoint_port: Some(https_port),
-            child: Some(child),
+    let single = require_endpoint(
+        SingleDaemon {
+            daemon: DaemonGuard {
+                node: NO_DIST_LABEL.to_string(),
+                dist_port: 0,
+                endpoint_port: Some(https_port),
+                child: Some(child),
+            },
+            pki,
+            _dir: dir,
+            _epmd: None,
         },
-        pki,
-        _dir: dir,
-        _epmd: None,
-    });
+        Some(&log_path),
+    );
     Some(CapturedDaemon { single, log_path })
 }
 

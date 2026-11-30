@@ -202,11 +202,13 @@ fn remote_group_leader_io_format_is_synchronous_like_c_beam() {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut formed = false;
     while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
         let mesh = lab
-            .rpc(n1, "erlang", "nodes", &[])
+            .rpc_within(n1, "erlang", "nodes", &[], left)
             .map(|v| v.contains(n2))
             .unwrap_or(false);
-        let p2 = lab.rpc(n2, "erlang", "node", &[]);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let p2 = lab.rpc_within(n2, "erlang", "node", &[], left);
         if mesh && p2.is_ok() {
             formed = true;
             break;

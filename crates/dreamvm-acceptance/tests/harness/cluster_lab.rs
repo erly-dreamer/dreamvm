@@ -58,7 +58,7 @@ fn transient_probe_name() -> String {
 const RPC_BUDGET: Duration = Duration::from_secs(60);
 
 /// Wall-clock bound on one fixture compile.
-const COMPILE_BUDGET: Duration = Duration::from_secs(120);
+const COMPILE_BUDGET: Duration = Duration::from_secs(45);
 
 /// Compile an `.erl` source fixture with the selected OTP's `erlc` into `out_ebin`,
 /// returning the ebin dir, or `None` (the caller self-skips) when the OTP
@@ -630,6 +630,11 @@ impl ClusterLab {
                     // Release only this daemon's port (and, for the owner, the
                     // EPMD port) immediately before spawn. Future daemon ports
                     // remain bound by the harness until their turn.
+                    assert!(
+                        Instant::now() < boot_deadline,
+                        "ClusterLab::boot: the boot deadline expired before spawning {}",
+                        spec.name
+                    );
                     if daemons.is_empty() {
                         epmd_reservation
                             .take()
@@ -704,6 +709,11 @@ impl ClusterLab {
                             spec.name
                         );
                     }
+                    assert!(
+                        Instant::now() < boot_deadline,
+                        "ClusterLab::boot: the boot deadline expired before spawning {}",
+                        spec.name
+                    );
                     match spawn_cbeam(
                         erl.as_deref().expect("CBeam nodes require erl"),
                         epmd_port,
@@ -809,8 +819,22 @@ impl ClusterLab {
     ///
     /// `args` are SIMPLE term tokens (atoms / base-10 integers / `"strings"`);
     /// the verb parses them. Returns `Err` on a failed dial / non-zero exit and
-    /// panics when the CLI child cannot be launched or outlives its bound.
+    /// when the CLI child outlives its bound.
     pub fn rpc(&self, node: &str, m: &str, f: &str, args: &[&str]) -> Result<String, String> {
+        self.rpc_within(node, m, f, args, RPC_BUDGET)
+    }
+
+    /// [`rpc`](Self::rpc) with an explicit wall-clock bound for the CLI child, so a
+    /// polling caller can pass the time left in its own deadline. A child that
+    /// outlives `budget` is killed and reported as `Err`.
+    pub fn rpc_within(
+        &self,
+        node: &str,
+        m: &str,
+        f: &str,
+        args: &[&str],
+        budget: Duration,
+    ) -> Result<String, String> {
         let probe_name = transient_probe_name();
         let mut cmd = Command::new(&self.bin);
         cmd.arg("cluster")
@@ -827,15 +851,21 @@ impl ClusterLab {
         for a in args {
             cmd.arg("--arg").arg(a);
         }
-        let out = dreamvm_test::toolchain::output_bounded(&mut cmd, RPC_BUDGET);
+        let out = dreamvm_test::toolchain::run_bounded(cmd, budget);
+        if out.timed_out {
+            return Err(format!(
+                "cluster rpc {m}:{f} on {node} outlived {budget:?}: {}",
+                out.stderr.trim()
+            ));
+        }
         if !out.status.success() {
             return Err(format!(
                 "cluster rpc {m}:{f} on {node} exited {:?}: {}",
                 out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                out.stderr.trim()
             ));
         }
-        let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let line = out.stdout.trim().to_owned();
         if line.is_empty() {
             return Err(format!("cluster rpc {m}:{f} on {node} produced no output"));
         }
@@ -845,22 +875,24 @@ impl ClusterLab {
     /// `ping` a node via the fixed `cluster ping` verb. Returns `true` on
     /// `pong`, `false` otherwise (a failed dial is `pang`).
     pub fn ping(&self, node: &str) -> bool {
-        let probe_name = transient_probe_name();
-        let out = Command::new(&self.bin)
-            .arg("cluster")
+        self.ping_within(node, RPC_BUDGET)
+    }
+
+    /// [`ping`](Self::ping) with an explicit wall-clock bound; a child that
+    /// outlives it is killed and counts as `pang`.
+    pub fn ping_within(&self, node: &str, budget: Duration) -> bool {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("cluster")
             .arg("ping")
             .arg(node)
             .arg("--name")
-            .arg(probe_name)
+            .arg(transient_probe_name())
             .arg("--cookie")
             .arg(COOKIE)
             .arg("--epmd-address")
-            .arg(&self.epmd_addr)
-            .output();
-        match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).trim() == "pong",
-            Err(_) => false,
-        }
+            .arg(&self.epmd_addr);
+        let out = dreamvm_test::toolchain::run_bounded(cmd, budget);
+        !out.timed_out && out.stdout.trim() == "pong"
     }
 
     /// Poll `ping` against `node` until it answers `pong`, or the timeout
@@ -868,7 +900,8 @@ impl ClusterLab {
     pub fn await_ping(&self, node: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.ping(node) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if self.ping_within(node, left.min(RPC_BUDGET)) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -883,8 +916,10 @@ impl ClusterLab {
         let deadline = Instant::now() + timeout;
         let (mut a, mut b) = (false, false);
         while Instant::now() < deadline {
-            a = self.ping(n1);
-            b = self.ping(n2);
+            let left = deadline.saturating_duration_since(Instant::now());
+            a = self.ping_within(n1, left.min(RPC_BUDGET));
+            let left = deadline.saturating_duration_since(Instant::now());
+            b = self.ping_within(n2, left.min(RPC_BUDGET));
             if a && b {
                 break;
             }
@@ -921,7 +956,11 @@ impl ClusterLab {
     /// is unambiguous (node names are `name@host`). A failed dial counts as "not
     /// connected" so the caller's poll just retries.
     pub fn peer_connected(&self, node: &str, peer: &str) -> bool {
-        match self.rpc(node, "erlang", "nodes", &[]) {
+        self.peer_connected_within(node, peer, RPC_BUDGET)
+    }
+
+    fn peer_connected_within(&self, node: &str, peer: &str, budget: Duration) -> bool {
+        match self.rpc_within(node, "erlang", "nodes", &[], budget) {
             Ok(reply) => reply.contains(peer),
             Err(_) => false,
         }
@@ -931,7 +970,14 @@ impl ClusterLab {
     pub fn await_peer_mesh(&self, first: &str, second: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.peer_connected(first, second) && self.peer_connected(second, first) {
+            let left = || {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(RPC_BUDGET)
+            };
+            if self.peer_connected_within(first, second, left())
+                && self.peer_connected_within(second, first, left())
+            {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -945,7 +991,14 @@ impl ClusterLab {
     pub fn await_peer_disconnected(&self, first: &str, second: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if !self.peer_connected(first, second) && !self.peer_connected(second, first) {
+            let left = || {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(RPC_BUDGET)
+            };
+            if !self.peer_connected_within(first, second, left())
+                && !self.peer_connected_within(second, first, left())
+            {
                 return true;
             }
             if Instant::now() >= deadline {
