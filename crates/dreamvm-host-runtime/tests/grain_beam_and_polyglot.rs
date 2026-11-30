@@ -3120,6 +3120,55 @@ wait_waiting(Pid, N) ->
     assert_eval_ok(&mut vm, "killed_grain", "run");
 }
 
+/// A freeze request that no move waits on leaves a grain serving: the call it drained from
+/// the mailbox runs, against the state the grain had.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+#[test]
+fn beam_unclaimed_freeze_keeps_the_grain_serving() {
+    let source = r#"
+-module(stray_freeze).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+handle_call({hold, Driver}, _From, S) ->
+    Driver ! {holding, self()},
+    receive go -> ok end,
+    {reply, S};
+handle_call(get, _From, S) ->
+    {reply, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(stray_freeze, #{durability => none}),
+    Self = self(),
+    Key = {stray_freeze, <<"k">>},
+    5 = dreamvm_grain:call(Key, {add, 5}),
+    spawn(fun() -> Self ! {held, dreamvm_grain:call(Key, {hold, Self}, 5000)} end),
+    Grain = receive {holding, G} -> G after 2000 -> erlang:error(no_hold) end,
+    Grain ! {'$dreamvm_grain_ctrl', {freeze_handoff, 987654321}},
+    Queued = spawn(fun() -> Self ! {queued, dreamvm_grain:call(Key, get, 5000)} end),
+    ok = wait_waiting(Queued, 10000),
+    Grain ! go,
+    5 = receive {held, R1} -> R1 after 2000 -> erlang:error(no_held) end,
+    5 = receive {queued, R2} -> R2 after 2000 -> erlang:error(no_queued) end,
+    5 = dreamvm_grain:call(Key, get),
+    ok.
+
+wait_waiting(Pid, 0) -> erlang:error({not_waiting, erlang:process_info(Pid, status)});
+wait_waiting(Pid, N) ->
+    case erlang:process_info(Pid, status) of
+        {status, waiting} -> ok;
+        _ -> erlang:yield(), wait_waiting(Pid, N - 1)
+    end.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("stray_freeze", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "stray_freeze", "run");
+}
+
 /// A journaled turn is committed before the snapshot it asked for: when that snapshot fails,
 /// the call still gets its reply, and the next commit writes the snapshot.
 #[test]
@@ -5295,10 +5344,12 @@ fn beam_activation_failure_and_wide_reminder_due_times() {
     assert_eq!(host.info().active_reminders, 3);
 }
 
-/// A storage adapter that reads host statistics while it lists a grain's branches.
+/// A storage adapter that reads host statistics while it lists a grain's branches and, when
+/// `registers` is set, registers a grain type while it lists stored reminders.
 struct InfoReadingStore {
     inner: InMemoryGrainStore,
     host: std::sync::OnceLock<Arc<GrainHost>>,
+    registers: bool,
 }
 
 mod info_reading_store {
@@ -5369,6 +5420,14 @@ mod info_reading_store {
             shard_idx: usize,
             shard_count: usize,
         ) -> Result<Vec<(GrainKey, ReminderRecord)>, StorageError> {
+            if self.registers
+                && let Some(host) = self.host.get()
+            {
+                host.register_sync_grain::<super::SyncPricingGrain>(std::sync::Arc::new(
+                    super::InMemoryGrainStore::new(),
+                ))
+                .map_err(|err| StorageError::Io(err.to_string()))?;
+            }
             self.inner.list_shard_reminders(shard_idx, shard_count)
         }
         fn put_branch(&self, key: &GrainKey, branch: &BranchRecord) -> Result<(), StorageError> {
@@ -5423,6 +5482,7 @@ fn beam_activation_lets_storage_read_host_info() {
     let store = Arc::new(InfoReadingStore {
         inner: InMemoryGrainStore::new(),
         host: std::sync::OnceLock::new(),
+        registers: false,
     });
     let _ = store.host.set(Arc::clone(&host));
     host.set_default_store(store);
@@ -5441,4 +5501,58 @@ fn beam_activation_lets_storage_read_host_info() {
         "{registered:?}"
     );
     assert_eq!(heal_call(&mut vm, "info_reading_counter", "add", 5), Ok(5));
+}
+
+/// A storage adapter may register another grain type while a type registers with it, from
+/// Rust or from Erlang.
+#[test]
+fn registering_a_type_lets_its_store_register_another() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let counter_erl = heal_counter_erl("registering_store_counter");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("registering_store_counter", &counter_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let store = Arc::new(InfoReadingStore {
+        inner: InMemoryGrainStore::new(),
+        host: std::sync::OnceLock::new(),
+        registers: true,
+    });
+    let _ = store.host.set(Arc::clone(&host));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    {
+        let host = Arc::clone(&host);
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let _ = done_tx.send(host.register_sync_grain::<SyncPricingGrain>(store));
+        });
+    }
+    assert_eq!(
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the Rust registration returned"),
+        Ok(())
+    );
+
+    host.set_default_store(store);
+    let registered = vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "register",
+            &[
+                Term::Atom(Atom::known("registering_store_counter")),
+                Term::Atom(Atom::known("snapshot")),
+            ],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
 }

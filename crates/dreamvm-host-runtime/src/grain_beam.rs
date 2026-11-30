@@ -2868,16 +2868,8 @@ fn impl_bif_register_type<'call>(
     let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) else {
         return env.ret_error_atom("notsup");
     };
-    let _registering = match host.claim_type_kind(&gt_atom, GrainKind::Beam) {
-        Ok(registering) => registering,
-        Err(err) => {
-            return match alloc_grain_error_term(env, &err) {
-                Ok(w) => env.ret_raw(w),
-                Err(e) => BifRet::err(e),
-            };
-        }
-    };
-
+    // The store may call back into this host, so it is opened and read before the kind is
+    // claimed, and the replaced type is dropped after the claim ends.
     let store: Arc<dyn GrainStorageAdapter> = if let Some(dir_path) = storage_dir {
         match host.beam.open_filesystem_store(Path::new(&dir_path)) {
             Ok(fs_store) => fs_store,
@@ -2903,18 +2895,28 @@ fn impl_bif_register_type<'call>(
         }
     };
 
-    host.beam
-        .types
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(
-            gt_atom,
-            BeamGrainType {
-                module_name: mod_str,
-                options,
-                store,
-            },
-        );
+    let replaced = match host.claim_type_kind(&gt_atom, GrainKind::Beam) {
+        Ok(_registering) => host
+            .beam
+            .types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                gt_atom,
+                BeamGrainType {
+                    module_name: mod_str,
+                    options,
+                    store,
+                },
+            ),
+        Err(err) => {
+            return match alloc_grain_error_term(env, &err) {
+                Ok(w) => env.ret_raw(w),
+                Err(e) => BifRet::err(e),
+            };
+        }
+    };
+    drop(replaced);
     host.schedule_stored_reminders(reminders);
     host.sync_cluster_lease_ttl();
     env.ret_atom_str("ok")
@@ -7803,20 +7805,17 @@ fn impl_actor_complete_handoff_freeze<'call>(
     }
 
     let code_hash = module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
-    let (tx_opt, state_slab) = {
+    let (tx, state_slab) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        let tx = cell.handoff_tokens.remove(&(htok_i64 as u64));
+        // A freeze no migration of this activation is waiting on changes nothing: the
+        // activation serves on, and its drained mail is signalled again. A migration that
+        // gave up on its freeze stopped the activation, which then has no token to complete.
+        let Some(tx) = cell.handoff_tokens.remove(&(htok_i64 as u64)) else {
+            resignal_drained(&atoms, &dir, &actor, &cell, drained_ids);
+            return env.ret_atom_str("keep_running");
+        };
         cell.restore_main_state();
         (tx, cell.state.clone())
-    };
-    // The migration that froze this activation gave up on it.
-    let Some(tx) = tx_opt else {
-        let err = GrainError::HandoffFailed("BEAM grain handoff abandoned".into());
-        for env in take_handoff_mail(&host, &atoms, &dir, &nodes, &actor, drained_ids) {
-            fail_grain_envelope(env, &err);
-        }
-        host.end_beam_handoff(&actor);
-        return env.ret_atom_str("ok");
     };
 
     // The state is packed before the activation gives up anything, so a state that cannot

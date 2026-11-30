@@ -7347,7 +7347,8 @@ impl GrainHost {
     /// Refuse to register `grain_type` as a `kind` grain when it already names a grain of
     /// another kind: each kind activates its keys on its own, so one key would get two
     /// activations. Registering the same kind again replaces the type. The caller holds the
-    /// returned guard until it has registered the type.
+    /// returned guard only while it inserts the type: nothing that may call back into the
+    /// host, such as a storage adapter or a replaced type's drop, runs under it.
     pub(crate) fn claim_type_kind(
         &self,
         grain_type: &Atom,
@@ -7405,18 +7406,23 @@ impl GrainHost {
         }
         let type_atom = Atom::from_utf8(G::GRAIN_TYPE.as_bytes())
             .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
-        let _registering = self.claim_type_kind(&type_atom, GrainKind::Sync)?;
+        // The store may call back into this host, so it is read before the kind is claimed,
+        // and the replaced type is dropped after the claim ends.
         let reminders = Self::stored_reminders(&type_atom, store.as_ref())?;
-        self.sync_types
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                type_atom,
-                Arc::new(SyncTypeEntry::<G> {
-                    store,
-                    _marker: PhantomData,
-                }),
-            );
+        let replaced = {
+            let _registering = self.claim_type_kind(&type_atom, GrainKind::Sync)?;
+            self.sync_types
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    type_atom,
+                    Arc::new(SyncTypeEntry::<G> {
+                        store,
+                        _marker: PhantomData,
+                    }),
+                )
+        };
+        drop(replaced);
         self.schedule_stored_reminders(reminders);
         self.sync_cluster_lease_ttl();
         Ok(())
@@ -7459,18 +7465,23 @@ impl GrainHost {
         }
         let type_atom = Atom::from_utf8(G::GRAIN_TYPE.as_bytes())
             .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
-        let _registering = self.claim_type_kind(&type_atom, GrainKind::Async)?;
+        // The store may call back into this host, so it is read before the kind is claimed,
+        // and the replaced type is dropped after the claim ends.
         let reminders = Self::stored_reminders(&type_atom, store.as_ref())?;
-        self.async_types
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                type_atom,
-                Arc::new(AsyncTypeEntry::<G> {
-                    store,
-                    _marker: PhantomData,
-                }),
-            );
+        let replaced = {
+            let _registering = self.claim_type_kind(&type_atom, GrainKind::Async)?;
+            self.async_types
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    type_atom,
+                    Arc::new(AsyncTypeEntry::<G> {
+                        store,
+                        _marker: PhantomData,
+                    }),
+                )
+        };
+        drop(replaced);
         self.schedule_stored_reminders(reminders);
         self.sync_cluster_lease_ttl();
         Ok(())

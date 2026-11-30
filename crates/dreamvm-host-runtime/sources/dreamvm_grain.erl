@@ -797,7 +797,8 @@ actor_loop(InitToken, Module, ReentrancyMode) ->
         {'$dreamvm_grain_ctrl', {freeze_handoff, HandoffToken}} ->
             DrainedEnvIds = drain_mailbox_envs([]),
             case '__actor_complete_handoff_freeze__'(InitToken, HandoffToken, DrainedEnvIds) of
-                %% The state could not be prepared for the move: the grain keeps serving.
+                %% No move waits on this freeze, or the state could not be prepared for
+                %% it: the grain keeps serving.
                 keep_running -> actor_loop(InitToken, Module, ReentrancyMode);
                 _ -> ok
             end
