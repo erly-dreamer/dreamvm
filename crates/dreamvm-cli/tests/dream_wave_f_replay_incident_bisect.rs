@@ -30,6 +30,7 @@ use dreamvm_core_exec::snapshot_cbor::{
     SnapshotOptions, capture_live_crashdump, format_pid_for_dump,
 };
 use dreamvm_host_runtime::logging::crashdump::write_crashdump;
+use dreamvm_test::toolchain::output_bounded;
 use serde_json::{Value, json};
 
 const REPLAY_BISECT_ERL: &str = r#"-module(wave_f_replay_mod).
@@ -214,7 +215,8 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
     );
 
     // 2. Export `.sim.cbor` scenario via `dreamvm debug export`:
-    let scenario_path = tmp.path().join("exported.sim.cbor");
+    // A space in the name exercises the quoting of the suggested commands.
+    let scenario_path = tmp.path().join("exported scenario.sim.cbor");
     let exp_out = cargo_bin_cmd!("dreamvm")
         .args([
             "debug",
@@ -246,6 +248,73 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
     assert!(
         next_replay.starts_with("dreamvm debug replay ") && next_replay.contains(" --pa "),
         "{next_replay}"
+    );
+    // The suggested replay runs as printed, quoting included.
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_dreamvm")).parent().unwrap();
+    let search_path = std::env::join_paths(std::iter::once(bin_dir.to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let mut suggested = Command::new("sh");
+    suggested
+        .arg("-c")
+        .arg(next_replay)
+        .env("PATH", &search_path)
+        .stdin(Stdio::null());
+    let replayed = output_bounded(&mut suggested, std::time::Duration::from_secs(60));
+    assert!(
+        replayed.status.success(),
+        "`{next_replay}` failed: {}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+
+    // An export whose write fails leaves the previous scenario intact. With the file size
+    // limit at zero (and `SIGXFSZ` ignored), writing the new scenario fails with `EFBIG`.
+    let exported = std::fs::read(&scenario_path).unwrap();
+    let mut limited = Command::new("sh");
+    limited
+        .arg("-c")
+        .arg(r#"ulimit -f 0 && trap '' XFSZ && exec "$0" "$@""#)
+        .arg(env!("CARGO_BIN_EXE_dreamvm"))
+        .args(["debug", "export", "--dump"])
+        .arg(&dump_path)
+        .arg("--pa")
+        .arg(tmp.path())
+        .args(["--module", "wave_f_replay_mod", "--out"])
+        .arg(&scenario_path)
+        .stdin(Stdio::null());
+    let failed = output_bounded(&mut limited, std::time::Duration::from_secs(60));
+    let failed_stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success() && failed_stderr.contains("failed writing"),
+        "the size-limited export must fail at its write: {failed_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&scenario_path).unwrap(),
+        exported,
+        "a failed export must not truncate the previous scenario"
+    );
+
+    // A code path without `.beam` files is refused before any replay runs.
+    let empty_ebin = tmp.path().join("empty_ebin");
+    std::fs::create_dir(&empty_ebin).unwrap();
+    let no_code = cargo_bin_cmd!("dreamvm")
+        .args([
+            "debug",
+            "export",
+            "--dump",
+            dump_path.to_str().unwrap(),
+            "--pa",
+        ])
+        .arg(&empty_ebin)
+        .arg("--out")
+        .arg(tmp.path().join("unused.sim.cbor"))
+        .output()
+        .expect("debug export without code");
+    let no_code_stderr = String::from_utf8_lossy(&no_code.stderr);
+    assert!(
+        !no_code.status.success() && no_code_stderr.contains("hold no .beam files"),
+        "{no_code_stderr}"
     );
 
     // Verify `dreamvm test --sim --scenario <exported.sim.cbor>` reproduces deterministically:

@@ -72,6 +72,12 @@ pub(crate) fn run(args: ExportArgs) -> ExitCode {
             return ExitCode::from(crate::EXIT_LOAD_ERROR);
         }
     };
+    if beam_blobs.is_empty() {
+        eprintln!(
+            "dreamvm debug export: the --pa paths hold no .beam files; pass the compiled modules that reproduce the incident"
+        );
+        return ExitCode::from(crate::EXIT_LOAD_ERROR);
+    }
     beam_blobs.insert(0, dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM.to_vec());
     let override_mfa = module
         .as_deref()
@@ -100,30 +106,30 @@ pub(crate) fn run(args: ExportArgs) -> ExitCode {
     }
 
     if want_json {
-        let pa_args: String = pa
-            .iter()
-            .map(|p| format!(" --pa {}", shell_word(p)))
+        let mut summary = json!({
+            "status": "exported",
+            "out": out.display().to_string(),
+            "scenario": artifact.scenario,
+            "master_seed": format!("0x{:016x}", artifact.master_seed),
+            "nodes": artifact.nodes,
+            "max_turns": artifact.max_turns,
+            "fault_count": artifact.faults.len(),
+            "trace_digest": format!("0x{:016x}", artifact.trace_digest),
+            "causal_steps_count": artifact.causal_steps.len(),
+        });
+        // Suggested commands are omitted when a path cannot be written as shell text.
+        let words: Option<Vec<String>> = std::iter::once(&out)
+            .chain(&pa)
+            .map(|p| shell_word(p))
             .collect();
-        let scenario = shell_word(&out);
-        println!(
-            "{}",
-            serde_json::to_string(&json!({
-                "status": "exported",
-                "out": out.display().to_string(),
-                "scenario": artifact.scenario,
-                "master_seed": format!("0x{:016x}", artifact.master_seed),
-                "nodes": artifact.nodes,
-                "max_turns": artifact.max_turns,
-                "fault_count": artifact.faults.len(),
-                "trace_digest": format!("0x{:016x}", artifact.trace_digest),
-                "causal_steps_count": artifact.causal_steps.len(),
-                "next_verbs": [
-                    format!("dreamvm test --sim --scenario {scenario}{pa_args}"),
-                    format!("dreamvm debug replay {scenario}{pa_args}"),
-                ]
-            }))
-            .unwrap_or_default()
-        );
+        if let Some((scenario, code_paths)) = words.as_deref().and_then(<[String]>::split_first) {
+            let pa_args: String = code_paths.iter().map(|p| format!(" --pa {p}")).collect();
+            summary["next_verbs"] = json!([
+                format!("dreamvm test --sim --scenario {scenario}{pa_args}"),
+                format!("dreamvm debug replay {scenario}{pa_args}"),
+            ]);
+        }
+        println!("{}", serde_json::to_string(&summary).unwrap_or_default());
     } else {
         println!(
             "exported deterministic scenario {} (seed=0x{:016x}, turns={}, faults={}) -> {}",
@@ -163,19 +169,25 @@ fn publish(out: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// `path` as one POSIX shell word, quoted when it holds characters a shell would split or
-/// expand.
-fn shell_word(path: &Path) -> String {
-    let text = path.to_string_lossy();
+/// `path` as one POSIX shell word that a command reads as a path, quoted when a shell would
+/// split or expand it, or `None` when the path is not valid UTF-8 and cannot be written exactly.
+fn shell_word(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    // A leading `-` would be read as an option.
+    let text = if text.starts_with('-') {
+        format!("./{text}")
+    } else {
+        text.to_owned()
+    };
     let plain = !text.is_empty()
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_-./:@%+=,".contains(c));
-    if plain {
-        text.into_owned()
+    Some(if plain {
+        text
     } else {
         format!("'{}'", text.replace('\'', r"'\''"))
-    }
+    })
 }
 
 #[cfg(test)]
@@ -184,19 +196,18 @@ mod tests {
 
     #[test]
     fn suggested_commands_quote_paths_a_shell_would_split() {
-        assert_eq!(
-            shell_word(Path::new("out/incident.sim.cbor")),
-            "out/incident.sim.cbor"
-        );
-        assert_eq!(
-            shell_word(Path::new("my dir/x.sim.cbor")),
-            "'my dir/x.sim.cbor'"
-        );
-        assert_eq!(
-            shell_word(Path::new("it's.sim.cbor")),
-            r"'it'\''s.sim.cbor'"
-        );
-        assert_eq!(shell_word(Path::new("$HOME/x")), "'$HOME/x'");
+        let word = |p: &str| shell_word(Path::new(p)).expect("UTF-8 path");
+        assert_eq!(word("out/incident.sim.cbor"), "out/incident.sim.cbor");
+        assert_eq!(word("my dir/x.sim.cbor"), "'my dir/x.sim.cbor'");
+        assert_eq!(word("it's.sim.cbor"), r"'it'\''s.sim.cbor'");
+        assert_eq!(word("$HOME/x"), "'$HOME/x'");
+        assert_eq!(word("-snapshot.sim.cbor"), "./-snapshot.sim.cbor");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let lossy = std::ffi::OsStr::from_bytes(b"bad\xff.sim.cbor");
+            assert_eq!(shell_word(Path::new(lossy)), None, "no lossy command text");
+        }
     }
 
     #[derive(clap::Parser, Debug)]
@@ -222,30 +233,5 @@ mod tests {
         )
         .expect("module and function together");
         assert_eq!(parsed.args.function.as_deref(), Some("run"));
-    }
-
-    #[test]
-    fn a_failed_publish_keeps_the_previous_export() {
-        let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join("incident.sim.cbor");
-        publish(&out, b"first").unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), b"first");
-
-        // A destination that is a non-empty directory cannot be replaced; the
-        // staged file is discarded and nothing else changes.
-        let blocked = tmp.path().join("blocked");
-        std::fs::create_dir_all(blocked.join("child")).unwrap();
-        assert!(publish(&blocked, b"second").is_err());
-        assert!(blocked.join("child").is_dir());
-        assert_eq!(std::fs::read(&out).unwrap(), b"first");
-        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(
-            leftovers.len(),
-            2,
-            "no staged file is left behind: {leftovers:?}"
-        );
     }
 }
