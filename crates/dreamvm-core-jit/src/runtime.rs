@@ -17,7 +17,9 @@ use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr_tracked};
 use dreamvm_core_word::{AtomTable, RawWord};
 
-use crate::helpers::{JitRustEnv, JitTurnCtx, RAW_KIND_MODULE_SWITCH, RawOutcomePair};
+use crate::helpers::{
+    JitRustEnv, JitTurnCtx, RAW_KIND_INTERPRET, RAW_KIND_MODULE_SWITCH, RawOutcomePair,
+};
 use crate::safe_aot_entry::StaticNativeArtifact;
 #[cfg(feature = "jit")]
 use crate::safe_loader::SealedNativeArtifact;
@@ -452,6 +454,7 @@ impl AotRuntimeEngine {
                   default_young_cap: usize,
                   default_old_cap: usize|
                   -> TurnOutcome {
+                let mut interpret_here = false;
                 loop {
                     let active_mod_id = match &actor.exec.home {
                         ExecutionHome::Beam(b) => b.active_mod_id,
@@ -466,6 +469,7 @@ impl AotRuntimeEngine {
                         let _ = bind_static_aot_module(active_mod, active_mod.aot_key(), make_fn());
                     }
                     let compiled_opt = if actor.parked_bif_mfa().is_none()
+                        && !interpret_here
                         && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
                         && !cs.has_every_process_breakpoints()
                     {
@@ -637,6 +641,10 @@ impl AotRuntimeEngine {
                         beam.module = Arc::clone(cur_arc);
                     }
 
+                    if raw_pair.kind == RAW_KIND_INTERPRET {
+                        interpret_here = true;
+                        continue;
+                    }
                     if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
                         if terminate_self.is_some()
                             || actor.hot.reds == 0
@@ -709,6 +717,7 @@ impl AotRuntimeEngine {
             } else {
                 u32::MAX
             };
+            let mut interpret_here = false;
             let outcome = loop {
                 let active_mod_id = match &actor.exec.home {
                     ExecutionHome::Beam(beam) => beam.active_mod_id,
@@ -718,6 +727,7 @@ impl AotRuntimeEngine {
                     break TurnOutcome::fault(FAULT_BAD_PC);
                 };
                 let compiled_opt = if actor.parked_bif_mfa().is_none()
+                    && !interpret_here
                     && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
                     && !code_server.has_every_process_breakpoints()
                 {
@@ -864,6 +874,10 @@ impl AotRuntimeEngine {
                     beam.module = Arc::clone(cur_arc);
                 }
 
+                if raw_pair.kind == RAW_KIND_INTERPRET {
+                    interpret_here = true;
+                    continue;
+                }
                 if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
                     if !self.preemption_enabled
                         && actor.hot.reds == 0

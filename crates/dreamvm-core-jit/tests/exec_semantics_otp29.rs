@@ -9,15 +9,21 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_core_code::CoverageMode;
+use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_code::beam_loader::{LoadOptions, load_beam_module_with};
+use dreamvm_core_code::{CoverageMode, Opcode};
+use dreamvm_core_exec::SimCluster;
+use dreamvm_core_word::RawWord;
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
-use micro_oracle_harness::{DualExecOutcome, MicroCoreHarness, parse_term_notation};
+use erly_etf::Term;
+use micro_oracle_harness::{
+    DualExecOutcome, MicroCoreHarness, detached_to_etf_with_code, parse_term_notation,
+};
 
 const SOURCE: &str = r#"-module(exec_semantics).
 -export([shift/0, record_size/0, wide_tuple/0, spawn_wrappers/0,
          external_arity/0, invalid_fullsweep/0, spawn_fullsweep/0,
-         foreign_save_calls/0, coverage/0]).
+         foreign_save_calls/0, coverage/0, seven/1]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -93,6 +99,9 @@ foreign_save_calls() ->
     Child ! read,
     receive Depth -> {Old,Depth} after 1000 -> timeout end.
 
+%% `test_heap` then a seven-element `put_tuple2`, which native code builds out of line.
+seven(X) -> {X, X, X, X, X, X, X}.
+
 coverage() ->
     code:reset_coverage(cov_shared_line),
     cov_shared_line:first(),
@@ -167,6 +176,16 @@ fn compare(function: &str) {
         ""
     };
     harness.load_beam_bytes(&bytes, "exec_semantics");
+    let expected = otp_eval(&otp, dir, &format!("{setup} exec_semantics:{function}()"));
+    assert_eq!(
+        harness.call_dual("exec_semantics", function, &[], true),
+        DualExecOutcome::Value(expected),
+        "{function} must match pinned OTP"
+    );
+}
+
+/// The value pinned OTP prints for `expr`, run with the modules compiled into `dir`.
+fn otp_eval(otp: &OtpInstallation, dir: &Path, expr: &str) -> Term {
     let output = output_bounded(
         Command::new(otp.executable("erl").unwrap())
             .current_dir(dir)
@@ -182,9 +201,7 @@ fn compare(function: &str) {
                 ".",
                 "-eval",
             ])
-            .arg(format!(
-                "{setup} io:format(\"~w\", [exec_semantics:{function}()]), halt()."
-            )),
+            .arg(format!("io:format(\"~w\", [begin {expr} end]), halt().")),
         Duration::from_secs(5),
     );
     assert!(
@@ -192,12 +209,7 @@ fn compare(function: &str) {
         "erl: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    let expected = parse_term_notation(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
-    assert_eq!(
-        harness.call_dual("exec_semantics", function, &[], true),
-        DualExecOutcome::Value(expected),
-        "{function} must match pinned OTP"
-    );
+    parse_term_notation(std::str::from_utf8(&output.stdout).unwrap()).unwrap()
 }
 
 #[test]
@@ -243,4 +255,64 @@ fn first_foreign_save_calls_update_survives() {
 #[test]
 fn functions_on_the_same_line_have_independent_coverage() {
     compare("coverage");
+}
+
+/// A turn can end at any instruction: the interpreter stops wherever its reductions
+/// run out, and native code stops after an instruction it runs out of line. The next
+/// turn must resume there even when the compiled code has no native entry at that pc.
+#[test]
+fn native_turn_resumes_at_an_instruction_without_native_entry() {
+    let otp = OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let bytes = compile(&otp, dir, "exec_semantics.erl", SOURCE, &[]);
+    let expected = otp_eval(&otp, dir, "exec_semantics:seven(5)");
+
+    let mut harness = MicroCoreHarness::new();
+    harness.load_beam_bytes(&bytes, "exec_semantics");
+    let mut cluster = SimCluster::with_code_and_atoms(
+        1,
+        0xC0DE_2905,
+        Arc::clone(&harness.code_server),
+        Arc::clone(&harness.atoms),
+    );
+    let pid = cluster.spawn_beam_mfa(
+        "exec_semantics",
+        "seven",
+        &[DetachedTerm::immediate(RawWord::small(5))],
+    );
+    for shard in &mut cluster.shards {
+        shard.drain_spawns_and_signals();
+    }
+    let (sched, _, slot) = pid.as_pid().unwrap();
+    let actor = cluster.shards[sched as usize].slots[slot as usize]
+        .as_mut()
+        .unwrap();
+    // Resume past the heap test, as a turn that ended there would.
+    let module = cluster
+        .code_server
+        .get_active(cluster.atoms.intern("exec_semantics"));
+    let module = module.unwrap();
+    let pc = actor.hot.pc as usize;
+    assert_eq!(module.insns[pc].op_byte(), Opcode::BTestHeap as u8);
+    assert_eq!(module.insns[pc + 1].op_byte(), Opcode::BPutTuple as u8);
+    actor.hot.pc += 1;
+
+    harness
+        .jit
+        .run_sim_cluster_until_quiescent(&mut cluster, 1_000, 100)
+        .unwrap();
+    let record = cluster.completed_record(pid).unwrap();
+    let returned = record.normal_return.as_ref().unwrap_or_else(|| {
+        panic!(
+            "seven/1 did not return: exit reason {:?}",
+            record.exit_reason
+        )
+    });
+    let lits = harness.code_server.global_literals();
+    assert_eq!(
+        detached_to_etf_with_code(returned, &harness.atoms, &lits, Some(&harness.code_server)),
+        expected
+    );
 }

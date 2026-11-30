@@ -57,6 +57,11 @@ pub const RAW_KIND_TRAP: u64 = TurnKind::Trap as u64;
 pub const RAW_KIND_FAULT: u64 = TurnKind::Fault as u64;
 /// Internal JIT turn outcome indicating `active_mod_id` switched to another module at `payload = pc`.
 pub const RAW_KIND_MODULE_SWITCH: u64 = 6;
+/// Internal JIT turn outcome: `payload = pc` lies in the compiled range but is not one of
+/// its native entry points, so the caller runs the rest of the turn in the interpreter
+/// from there. A turn can end at any instruction: the interpreter stops wherever its
+/// reductions run out, and native code stops after an out-of-line instruction.
+pub const RAW_KIND_INTERPRET: u64 = 7;
 
 impl RawOutcomePair {
     #[inline(always)]

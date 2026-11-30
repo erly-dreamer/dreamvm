@@ -78,9 +78,9 @@ const TRACKED_Y_REGS: usize = 8;
 
 use crate::helpers::{
     EXPORT_IC_RX_FAST_TAG, EXPORT_IC_RX_SYSV_TAG, EXPORT_IC_RX_TAG_MASK, JitHelperTable,
-    JitModView, JitTurnCtx, RAW_KIND_FAULT, RAW_KIND_MODULE_SWITCH, RAW_KIND_YIELD,
-    SENTINEL_EXIT_TURN, SENTINEL_GUARD_FAIL, SENTINEL_JUMP_LOCAL_TAG, SIZE_JIT_MOD_VIEW,
-    sentinel_jump_local,
+    JitModView, JitTurnCtx, RAW_KIND_FAULT, RAW_KIND_INTERPRET, RAW_KIND_MODULE_SWITCH,
+    RAW_KIND_YIELD, SENTINEL_EXIT_TURN, SENTINEL_GUARD_FAIL, SENTINEL_JUMP_LOCAL_TAG,
+    SIZE_JIT_MOD_VIEW, sentinel_jump_local,
 };
 #[cfg(feature = "jit")]
 use crate::helpers::{JitKernelHooks, JitRustEnv};
@@ -5519,6 +5519,7 @@ pub(crate) fn lower_pc_range_with_sandbox(
     let out_of_range_switch_blk = bx.create_block();
     bx.append_block_param(out_of_range_switch_blk, types::I32);
     let fault_bad_pc_blk = bx.create_block();
+    let interpret_blk = bx.create_block();
     let mut ext_target_blks = HashMap::with_capacity(ext_targets.len());
     for tpc in ext_targets {
         ext_target_blks.insert(tpc, bx.create_block());
@@ -5793,7 +5794,7 @@ pub(crate) fn lower_pc_range_with_sandbox(
                 let b = if is_dispatch[rel] {
                     block_at[rel].unwrap_or(fault_bad_pc_blk)
                 } else {
-                    fault_bad_pc_blk
+                    interpret_blk
                 };
                 table_calls.push(bx.func.dfg.block_call(b, &[]));
             }
@@ -5822,7 +5823,7 @@ pub(crate) fn lower_pc_range_with_sandbox(
                 let b = if is_dispatch[rel] {
                     block_at[rel].unwrap_or(fault_bad_pc_blk)
                 } else {
-                    fault_bad_pc_blk
+                    interpret_blk
                 };
                 table_calls.push(bx.func.dfg.block_call(b, &[]));
             }
@@ -5932,6 +5933,23 @@ pub(crate) fn lower_pc_range_with_sandbox(
     let k_fault = bx.ins().iconst(types::I64, RAW_KIND_FAULT as i64);
     let c_bad_pc = bx.ins().iconst(types::I64, FAULT_BAD_PC as i64);
     st.emit_turn_exit(bx, k_fault, c_bad_pc);
+
+    // An instruction that is not a native entry point hands the turn back to the
+    // interpreter at that pc, unchanged, instead of faulting the process.
+    bx.switch_to_block(interpret_blk);
+    st.emit_sync_to_actor(bx, None);
+    let interp_pc32 = bx.use_var(var_disp_pc);
+    bx.ins().store(
+        MemFlags::trusted(),
+        val_self_mod32,
+        val_ctx,
+        OFF_CTX_ACTIVE_MOD_ID,
+    );
+    bx.ins()
+        .store(MemFlags::trusted(), interp_pc32, val_actor, OFF_ACTOR_PC);
+    let k_interp = bx.ins().iconst(types::I64, RAW_KIND_INTERPRET as i64);
+    let interp_pc64 = bx.ins().uextend(types::I64, interp_pc32);
+    st.emit_turn_exit(bx, k_interp, interp_pc64);
 
     for (&tpc, &blk) in &st.ext_target_blks {
         bx.switch_to_block(blk);
@@ -17414,6 +17432,7 @@ impl JitEngine {
         let preemp = self.preemption_enabled();
         for _ in 0..100_000 {
             actor.hot.reds = if preemp { 128 } else { u32::MAX };
+            let mut interpret_here = false;
             let outcome = loop {
                 let active_mod_id = match &actor.exec.home {
                     ExecutionHome::Beam(beam) => beam.active_mod_id,
@@ -17448,9 +17467,11 @@ impl JitEngine {
                     };
                 let use_native = (can_compile_eager
                     || (tiered_warmup && active_mod.rx_entry_for_pc(actor.hot.pc) != 0))
-                    && actor.parked_bif_mfa().is_none();
+                    && actor.parked_bif_mfa().is_none()
+                    && !interpret_here;
 
                 if !use_native {
+                    let handed_back = core::mem::take(&mut interpret_here);
                     stats.interp_turns += 1;
                     let mut osr_yielded = false;
                     let out = {
@@ -17543,9 +17564,10 @@ impl JitEngine {
                         && actor.hot.reds > 0
                         && actor.parked_bif_mfa().is_none()
                         && (osr_yielded
-                            || code_server
-                                .get_by_id(post_id)
-                                .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0))
+                            || (!handed_back
+                                && code_server
+                                    .get_by_id(post_id)
+                                    .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0)))
                     {
                         continue;
                     }
@@ -17661,6 +17683,10 @@ impl JitEngine {
                     beam.module = Arc::clone(cur_arc);
                 }
 
+                if raw_pair.kind == RAW_KIND_INTERPRET {
+                    interpret_here = true;
+                    continue;
+                }
                 if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
                     if !preemp && actor.hot.reds == 0 && actor.parked_bif_mfa().is_none() {
                         actor.hot.reds = u32::MAX;
@@ -17756,6 +17782,7 @@ impl JitEngine {
                 if compile_err.is_some() {
                     return TurnOutcome::fault(FAULT_BAD_PC);
                 }
+                let mut interpret_here = false;
                 loop {
                     let active_mod_id = match &actor.exec.home {
                         ExecutionHome::Beam(b) => b.active_mod_id,
@@ -17791,9 +17818,11 @@ impl JitEngine {
                         };
                     let use_native = (can_compile_eager
                         || (tiered_warmup && active_mod.rx_entry_for_pc(actor.hot.pc) != 0))
-                        && actor.parked_bif_mfa().is_none();
+                        && actor.parked_bif_mfa().is_none()
+                        && !interpret_here;
 
                     if !use_native {
+                        let handed_back = core::mem::take(&mut interpret_here);
                         let mut osr_yielded = false;
                         let out = {
                             let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
@@ -17905,9 +17934,10 @@ impl JitEngine {
                             && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
                             && !cs.has_every_process_breakpoints()
                             && (osr_yielded
-                                || cs
-                                    .get_by_id(post_id)
-                                    .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0))
+                                || (!handed_back
+                                    && cs
+                                        .get_by_id(post_id)
+                                        .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0)))
                         {
                             continue;
                         }
@@ -18055,6 +18085,10 @@ impl JitEngine {
                         beam.module = Arc::clone(cur_arc);
                     }
 
+                    if raw_pair.kind == RAW_KIND_INTERPRET {
+                        interpret_here = true;
+                        continue;
+                    }
                     if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
                         let preemp = self.compiler.preemption_enabled();
                         if !preemp && actor.hot.reds == 0 && actor.parked_bif_mfa().is_none() {
@@ -18703,6 +18737,7 @@ impl SharedJitEngine {
                         }
                         None => fallback_budget,
                     };
+                    let mut interpret_here = false;
                     let outcome = loop {
                         let active_mod_id = match &actor.exec.home {
                             ExecutionHome::Beam(b) => b.active_mod_id,
@@ -18723,8 +18758,9 @@ impl SharedJitEngine {
                             shared_c.compile_in_background(cs, active_mod_id, claim);
                         }
 
-                        // A BIF call parked in the last turn resumes in the interpreter.
-                        let compiled_opt = if actor.parked_bif_mfa().is_none() {
+                        // A BIF call parked in the last turn resumes in the interpreter, as does
+                        // a pc the compiled code has no entry for.
+                        let compiled_opt = if actor.parked_bif_mfa().is_none() && !interpret_here {
                             active_mod
                                 .jit_keepalive_for_pc(actor.hot.pc)
                                 .and_then(|any| any.downcast_ref::<CompiledModule>())
@@ -18736,6 +18772,7 @@ impl SharedJitEngine {
                         };
 
                         let Some(compiled) = compiled_opt else {
+                            let handed_back = core::mem::take(&mut interpret_here);
                             let mut osr_yielded = false;
                             let out = {
                                 let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
@@ -18831,9 +18868,10 @@ impl SharedJitEngine {
                                     == 0
                                 && !cs.has_every_process_breakpoints()
                                 && (osr_yielded
-                                    || cs.get_by_id(post_id).is_some_and(|m| {
-                                        m.jit_keepalive_for_pc(actor.hot.pc).is_some()
-                                    }))
+                                    || (!handed_back
+                                        && cs.get_by_id(post_id).is_some_and(|m| {
+                                            m.jit_keepalive_for_pc(actor.hot.pc).is_some()
+                                        })))
                             {
                                 continue;
                             }
@@ -18955,6 +18993,10 @@ impl SharedJitEngine {
                             beam.module = Arc::clone(cur_arc);
                         }
 
+                        if raw_pair.kind == RAW_KIND_INTERPRET {
+                            interpret_here = true;
+                            continue;
+                        }
                         if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
                             let preemp = shared_c.preemption_enabled();
                             if !preemp && actor.hot.reds == 0 && actor.parked_bif_mfa().is_none() {
