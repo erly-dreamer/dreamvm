@@ -239,45 +239,13 @@ fn build_filter_from(
         return f;
     }
     let directive = otp_level_directive(default_directive).unwrap_or(default_directive);
-    let directive = default_filter_directive(directive);
-    EnvFilter::try_new(&directive).unwrap_or_else(|_| EnvFilter::new("info"))
+    EnvFilter::try_new(directive).unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
 fn build_filter(default_directive: &str) -> EnvFilter {
     let dream_log = std::env::var("DREAMVM_LOG").ok();
     let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
     build_filter_from(dream_log.as_deref(), rust_log.as_deref(), default_directive)
-}
-
-/// Add default target filters for noisy third-party internals.
-///
-/// The default VM level is an OTP level such as `notice`, which maps to tracing
-/// `info`. That is correct for DREAM and OTP logger events, but Cranelift's JIT
-/// backend logs the full CLIF body at INFO for every compiled function. That
-/// is diagnostic compiler chatter, not an operator notice, and it pollutes
-/// `dreamvm run` stderr and cold-run timing. Keep the default quiet while leaving
-/// `DREAMVM_LOG` / `RUST_LOG` explicit overrides untouched.
-fn default_filter_directive(directive: &str) -> String {
-    let lower = directive.to_ascii_lowercase();
-    if lower.contains("cranelift_jit::backend") {
-        return directive.to_owned();
-    }
-    // The global level is the last bare-level clause, wherever it appears;
-    // `target=level` clauses do not set it.
-    let global = lower
-        .split(',')
-        .map(str::trim)
-        .rfind(|clause| {
-            matches!(
-                *clause,
-                "off" | "error" | "warn" | "info" | "debug" | "trace"
-            )
-        })
-        .unwrap_or("");
-    if !matches!(global, "info" | "debug" | "trace") {
-        return directive.to_owned();
-    }
-    format!("{directive},cranelift_jit::backend=warn")
 }
 
 /// Map an OTP logger level name to the tracing level directive it means.
@@ -368,30 +336,6 @@ mod tests {
         // only assert it constructs without panicking; EnvFilter has no public
         // accessor for the parsed directives.
         let _ = build_filter("warn");
-    }
-
-    #[test]
-    fn default_filter_suppresses_cranelift_backend_info() {
-        assert_eq!(
-            default_filter_directive("info"),
-            "info,cranelift_jit::backend=warn"
-        );
-        assert_eq!(
-            default_filter_directive("info,cranelift_jit::backend=trace"),
-            "info,cranelift_jit::backend=trace"
-        );
-        assert_eq!(default_filter_directive("warn"), "warn");
-        assert_eq!(default_filter_directive("error"), "error");
-        assert_eq!(default_filter_directive("off"), "off");
-        // The global level decides, whatever its clause position.
-        assert_eq!(
-            default_filter_directive("my_app=warn,info"),
-            "my_app=warn,info,cranelift_jit::backend=warn"
-        );
-        assert_eq!(
-            default_filter_directive("my_app=trace,warn"),
-            "my_app=trace,warn"
-        );
     }
 
     /// The config default level is the OTP name "notice". EnvFilter parses a
