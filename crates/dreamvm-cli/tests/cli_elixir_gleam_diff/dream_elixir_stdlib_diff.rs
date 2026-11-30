@@ -1,5 +1,5 @@
 //! Differential sweep of the Elixir standard library on DREAM vs the pinned
-//! The pinned OTP + Elixir 1.20.2.
+//! OTP and Elixir installs.
 //!
 //! Elixir's `Enum` / `Stream` / `Map` / `Keyword` / `String` / `Integer` /
 //! `Float` / `List` / `Tuple` / `MapSet` / `Regex` modules are pure Elixir
@@ -7,7 +7,7 @@
 //! BIF/interp substrate (the same surface the Erlang stdlib sweeps exercised,
 //! reached here through Elixir's idioms which hit different BIF combinations).
 //! This test runs a battery of small `inspect`-printed expressions on both VMs
-//! and asserts byte-identical stdout.
+//! and asserts identical stdout, as the test harness decodes it (lossy UTF-8).
 //!
 //! ## The `~r` sigil regression this guards
 //!
@@ -28,12 +28,10 @@
 //! byte-for-byte with OTP -- see `dream_elixir_io_latin1_diff` -- so the render
 //! would match too; codepoint lists keep the failure message legible.)
 //!
-//! ## Why `#[ignore]`
+//! ## Cost
 //!
 //! Each run boots the full Elixir runtime on DREAM (~1.5s cold) plus the OTP
-//! reference. That is too heavy for the default `cargo test` inner loop; run
-//! explicitly with `cargo test -p dreamvm-cli --test dream_elixir_stdlib_diff
-//! -- --ignored`.
+//! reference; the nextest timeout for this target bounds a hang.
 
 #[allow(unused_imports)]
 use crate::support;

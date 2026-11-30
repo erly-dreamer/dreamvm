@@ -113,6 +113,19 @@ IO.puts("cons.enumerable => #{inspect(Protocol.consolidated?(Enumerable))}")
 IO.puts("delete.inspect => #{inspect(:code.delete(Inspect))}")
 "#;
 
+/// The probe's rows under the pinned toolchains, with the OTP root as `<OTP>`.
+const EXPECTED_PROBE: &str = "root_dir => ~c\"<OTP>\"
+lib_dir0 => ~c\"<OTP>/lib\"
+cons.user => true
+cons.string_chars => true
+cons.collectable => true
+dispatch.sum => 12.0
+dispatch.impl_for => ProtoCons.Summable.ProtoCons.Job
+cons.inspect => true
+loaded.inspect => true
+cons.enumerable => true
+delete.inspect => true";
+
 /// Extract the `=> `-bearing probe lines from stdout, in order, joined by `\n`.
 /// Filters out the mix compile noise (`Compiling ...`, `Generated ...`, etc.).
 fn collect_probe_lines(stdout: &str) -> String {
@@ -193,27 +206,37 @@ fn dream_protocol_consolidation_matches_otp() {
     );
 
     // The OTP install root differs per machine; both VMs run against the SAME
-    // pinned root, so normalise it to `<OTP>` and pin the shape.
+    // pinned root, so only the two directory rows are rewritten to `<OTP>`.
     let otp_str = otp_root.to_string_lossy().into_owned();
-    let norm = |s: &str| s.replace(&otp_str, "<OTP>");
+    let norm = |lines: &str| {
+        lines
+            .lines()
+            .map(|line| {
+                if line.starts_with("root_dir => ") || line.starts_with("lib_dir0 => ") {
+                    line.replace(&otp_str, "<OTP>")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
 
-    let oracle_lines = collect_probe_lines(&oracle.stdout);
-    let dream_lines = collect_probe_lines(&dream.stdout);
+    let oracle_lines = norm(&collect_probe_lines(&oracle.stdout));
+    let dream_lines = norm(&collect_probe_lines(&dream.stdout));
 
+    // The expected contract, from the pinned Elixir and OTP: the project-local
+    // protocol and the boot-preloaded ones are consolidated, dispatch works,
+    // and `Inspect` was reloaded from the consolidated copy. Requiring it
+    // keeps a fixture that lost a protocol, or two engines sharing one wrong
+    // answer, from passing on parity alone.
     assert_eq!(
-        norm(&dream_lines),
-        norm(&oracle_lines),
-        "DREAM protocol-consolidation contract diverged from OTP.\n\
-         --- OTP ---\n{}\n--- DREAM ---\n{}",
-        oracle_lines,
-        dream_lines
+        oracle_lines, EXPECTED_PROBE,
+        "the pinned OTP/Elixir reference no longer prints the expected contract"
     );
-
-    // Sanity: the project-local protocol IS consolidated (catches a fixture that
-    // silently lost its protocol, which would make the diff trivially pass).
-    assert!(
-        oracle_lines.contains("cons.user => true"),
-        "oracle did not consolidate the project-local protocol; probe:\n{}",
-        oracle_lines
+    assert_eq!(
+        dream_lines, oracle_lines,
+        "DREAM protocol-consolidation contract diverged from OTP.\n\
+         --- OTP ---\n{oracle_lines}\n--- DREAM ---\n{dream_lines}",
     );
 }

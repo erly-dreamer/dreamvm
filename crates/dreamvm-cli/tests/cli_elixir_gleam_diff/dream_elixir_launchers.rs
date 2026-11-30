@@ -508,10 +508,14 @@ fn dream_mix_test_exunit_suite_matches_otp() {
     // names the doctest count, the test count, and the pass tally. Both VMs
     // run with a fixed seed so the output is otherwise deterministic.
     let summary_line = |out: &str| -> String {
-        out.lines()
-            .find(|l| l.starts_with("Result:") || l.contains(" doctests, "))
-            .unwrap_or("<no summary line>")
-            .to_string()
+        let rows: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("Result:") || l.contains(" doctests, "))
+            .collect();
+        match rows.as_slice() {
+            [row] => (*row).to_string(),
+            _ => format!("<expected one summary line, found {}>", rows.len()),
+        }
     };
 
     // -- Pass 1: all-green -- the summary must match OTP's oracle. --

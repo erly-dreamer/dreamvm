@@ -22,11 +22,12 @@
 //! that DREAM's ExUnit summary line matches the oracle's -- i.e. the whole
 //! suite passes identically.
 //!
-//! Marked `#[ignore]` because it shells out to `mix compile` + `mix test`
-//! twice (tens of seconds). support::Run explicitly:
+//! This is an ordinary test of the consolidated `cli_elixir_gleam_diff` target.
+//! It runs `mix compile` + `mix test` twice (about 80s), so nextest gives it a
+//! longer timeout than the default. Run it alone with:
 //!
 //! ```text
-//! cargo test -p dreamvm-cli --test dream_elixir_mix_project_diff -- --ignored
+//! cargo nextest run -p dreamvm-cli --test cli_elixir_gleam_diff -E 'test(otp_zoo)'
 //! ```
 
 #[allow(unused_imports)]
@@ -70,12 +71,14 @@ const OTP_ZOO_DREAM_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Extract the ExUnit summary line (`Result: N passed (...)`) from `mix test`
 /// output, ignoring the noisy `[error]` crash report the restart test emits.
+/// A run reports exactly one summary, so none or several yield `None`.
 fn ex_unit_result_line(stdout: &str) -> Option<String> {
-    stdout
+    let mut rows = stdout
         .lines()
         .map(str::trim)
-        .find(|line| line.starts_with("Result:"))
-        .map(str::to_string)
+        .filter(|line| line.starts_with("Result:"));
+    let row = rows.next()?;
+    rows.next().is_none().then(|| row.to_string())
 }
 
 #[test]
@@ -120,8 +123,12 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         oracle.stdout,
         oracle.stderr
     );
-    let oracle_result = ex_unit_result_line(&oracle.stdout)
-        .unwrap_or_else(|| panic!("oracle output had no `Result:` line:\n{}", oracle.stdout));
+    let oracle_result = ex_unit_result_line(&oracle.stdout).unwrap_or_else(|| {
+        panic!(
+            "oracle output needs exactly one `Result:` line:\n{}",
+            oracle.stdout
+        )
+    });
 
     // --- DREAM: consume the same pinned Elixir .beam set on DREAM's VM ---
     let dream_dir = scratch.join("dream");
@@ -151,8 +158,12 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         dream.stdout,
         dream.stderr
     );
-    let dream_result = ex_unit_result_line(&dream.stdout)
-        .unwrap_or_else(|| panic!("dream output had no `Result:` line:\n{}", dream.stdout));
+    let dream_result = ex_unit_result_line(&dream.stdout).unwrap_or_else(|| {
+        panic!(
+            "dream output needs exactly one `Result:` line:\n{}",
+            dream.stdout
+        )
+    });
 
     assert_eq!(
         dream_result, oracle_result,
@@ -161,10 +172,11 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         dream.stdout, oracle.stdout
     );
 
-    // Sanity: the suite is non-trivial (catches a fixture that silently shrank).
-    assert!(
-        oracle_result.contains("passed") && oracle_result.contains("tests"),
-        "unexpected oracle summary shape: {oracle_result}"
+    // The fixture's authored inventory: a fixture that silently shrank, or an
+    // oracle that ran fewer tests, would pass parity alone.
+    assert_eq!(
+        oracle_result, "Result: 17 passed (2 doctests, 15 tests), 1 excluded",
+        "the otp_zoo fixture's suite size changed"
     );
 }
 
@@ -423,8 +435,12 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         oracle.stdout,
         oracle.stderr
     );
-    let oracle_result = ex_unit_result_line(&oracle.stdout)
-        .unwrap_or_else(|| panic!("oracle output had no `Result:` line:\n{}", oracle.stdout));
+    let oracle_result = ex_unit_result_line(&oracle.stdout).unwrap_or_else(|| {
+        panic!(
+            "oracle output needs exactly one `Result:` line:\n{}",
+            oracle.stdout
+        )
+    });
 
     // --- DREAM: same pinned Elixir .beam set + the cache-resolved deps ---
     let dream_dir = scratch.join("dream");
@@ -463,8 +479,12 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         dream.stdout,
         dream.stderr
     );
-    let dream_result = ex_unit_result_line(&dream.stdout)
-        .unwrap_or_else(|| panic!("dream output had no `Result:` line:\n{}", dream.stdout));
+    let dream_result = ex_unit_result_line(&dream.stdout).unwrap_or_else(|| {
+        panic!(
+            "dream output needs exactly one `Result:` line:\n{}",
+            dream.stdout
+        )
+    });
 
     assert_eq!(
         dream_result, oracle_result,
