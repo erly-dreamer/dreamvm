@@ -9,8 +9,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-30T21:24:23Z"
-git_commit       = "0278078fc87708f386ff3adb92784ff6b28e32b2"
+generated_at     = "2026-11-30T23:03:32Z"
+git_commit       = "2c69ea12c9e8363330ebf9dff35321196d39f131"
 
 [sources]
 "Elixir.DreamVM" = "8310532b8e378ba77baab0c93d1096eb502b7439d6a82475572847bbcf00ce5c"
@@ -18,6 +18,7 @@ git_commit       = "0278078fc87708f386ff3adb92784ff6b28e32b2"
 "Elixir.DreamVM.Grain" = "2f87d8fd164bb5b99e48e12fc5565bcd97daf1a11e92532bf3288ac3315e292e"
 "Elixir.DreamVM.Native" = "8310532b8e378ba77baab0c93d1096eb502b7439d6a82475572847bbcf00ce5c"
 "Elixir.DreamVM.Sim" = "8310532b8e378ba77baab0c93d1096eb502b7439d6a82475572847bbcf00ce5c"
+__dreamvm_dirty_typed_park = "d200f2286a0b970625f3c37de9f3103cd13234648ad1cc11f0517773846b67aa"
 __dreamvm_host = "d3a2dabbfcb3b46c8f52ccdee2cf845bfd7d2f2baf641e4f033aff17186742d6"
 boot_refusing_app = "3b4cd5532f180d247981953dfb5effee65a453eacf5431832131ecf240106189"
 dreamvm = "a30d0ebc18a8f953694a891307df09b5240ec8ad610e9bbbcb2be973bd9cdb27"

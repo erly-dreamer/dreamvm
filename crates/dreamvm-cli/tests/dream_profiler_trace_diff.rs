@@ -46,6 +46,7 @@ mod support;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 use support::{TempFile, executable_tempfile};
 
 // ---------------------------------------------------------------------------
@@ -443,5 +444,72 @@ fn dream_eprof_call_counts_match_otp() {
     assert_eq!(
         dream_calls, otp_calls,
         "eprof call count divergence for ordsets:add_element/2\notp={otp_out}\ndream={dream_out}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Every loaded module answers module_info, so whole-system profilers run
+// ---------------------------------------------------------------------------
+
+/// `eprof`, `cprof`, and `tprof` walk `code:all_loaded()` and call
+/// `M:module_info(functions)` on each module, as Elixir's `mix profile.*` tasks
+/// do through them. Every module the VM reports as loaded, DREAM's own
+/// included, must therefore be a well-formed BEAM module.
+const ALL_LOADED_PROFILERS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Undefined = [M || {M, _} <- code:all_loaded(), not answers_module_info(M)],
+    io:format("without_module_info=~p~n", [Undefined]),
+    {ok, ok} = eprof:profile([], fun() -> ok end),
+    stopped = eprof:stop(),
+    io:format("eprof=ok~n"),
+    _ = cprof:start(),
+    {_, _} = cprof:analyse(),
+    _ = cprof:stop(),
+    io:format("cprof=ok~n"),
+    {ok, {call_count, _}} =
+        tprof:profile(fun() -> ok end, #{type => call_count, report => return}),
+    io:format("tprof=ok~n"),
+    halt(0).
+
+answers_module_info(M) ->
+    try M:module_info(exports) of
+        Exports -> lists:member({module_info, 1}, Exports)
+    catch
+        error:undef -> false
+    end.
+"#;
+
+/// Every module in `code:all_loaded()` exports `module_info/0,1`, and `eprof`,
+/// `cprof`, and `tprof` profile the whole system without an `undef`, as on
+/// the pinned OTP.
+#[test]
+fn every_loaded_module_answers_module_info_for_profilers() {
+    let script = write_escript("all-loaded", ALL_LOADED_PROFILERS_PROBE);
+    let output = support::output_bounded(
+        Command::new(support::dream_bin())
+            .arg("escript")
+            .arg(&*script)
+            .env("RUST_LOG", "off")
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        support::scaled(Duration::from_secs(10)),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        line_value(&stdout, "without_module_info="),
+        Some("[]"),
+        "loaded modules without module_info/0,1\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for marker in ["eprof=ok", "cprof=ok", "tprof=ok"] {
+        assert!(
+            stdout.contains(marker),
+            "profiler probe missing {marker}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    assert!(
+        output.status.success(),
+        "profiler probe failed: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
     );
 }

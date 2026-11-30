@@ -777,12 +777,13 @@ fn pool_for(schedule: TypedDirtySchedule) -> &'static DirtyPool {
     }
 }
 
-/// Synthetic NIF-stub module name used to park `#[bif(typed, schedule = "dirty_...")]` callers
-/// on `DIRTY_NIF_WAIT_TRAP` without blocking BEAM scheduler threads.
+/// Module of the NIF stub that parks `#[bif(typed, schedule = "dirty_...")]` callers on
+/// `DIRTY_NIF_WAIT_TRAP` without blocking BEAM scheduler threads; the host runtime loads it
+/// as a compiled `.beam`, so it answers `module_info/0,1` like any other loaded module.
 #[doc(hidden)]
 pub const DIRTY_TYPED_PARK_MOD: &str = "__dreamvm_dirty_typed_park";
 
-/// Synthetic NIF-stub function name (`arity = 3`: `(callsite_id, job_id, args_tuple)`).
+/// Function of the park NIF stub (`arity = 3`: `(callsite_id, job_id, args_tuple)`).
 #[doc(hidden)]
 pub const DIRTY_TYPED_PARK_FUN: &str = "await_slot";
 

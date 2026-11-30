@@ -69,12 +69,18 @@ const BOOT_SUPPORT_MODULES: &[(&str, &[u8])] = &[
 ];
 
 /// Returns a deterministic SHA-256 fingerprint over all embedded boot-support `.beam` blobs
-/// preloaded by [`VmIsolate::preload_boot_support_modules`].
+/// preloaded by [`VmIsolate::preload_boot_support_modules`] and the dirty-job park module
+/// every VM loads when it is created, so a boot image that holds an older copy of either is
+/// not reused.
 #[doc(hidden)]
 #[must_use]
 pub fn boot_support_modules_fingerprint() -> [u8; 32] {
     let mut hasher = Sha256::new();
-    for &(_, blob) in BOOT_SUPPORT_MODULES {
+    let blobs = BOOT_SUPPORT_MODULES
+        .iter()
+        .map(|&(_, blob)| blob)
+        .chain([crate::support_modules::DIRTY_TYPED_PARK_BEAM]);
+    for blob in blobs {
         hasher.update((blob.len() as u64).to_le_bytes());
         hasher.update(blob);
     }
