@@ -90,7 +90,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 type EnvCacheKey = (Option<OsString>, Option<OsString>);
 
@@ -371,20 +371,18 @@ impl OtpInstallation {
                 {
                     return Ok(());
                 }
-                let output = scrubbed_erl(&erl)
-                    .args([
-                        "-noshell",
-                        "-boot",
-                        "no_dot_erlang",
-                        "-eval",
-                        "io:format(\"~s\", [erlang:system_info(emu_flavor)]), halt(0).",
-                    ])
-                    .output()
-                    .map_err(|_| OtpToolchainError::NotCanonicalBeam {
-                        root: self.root.clone(),
-                        flavor: "<erl did not run>".to_owned(),
-                    })?;
-                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+                let stdout = run_erl_probe(scrubbed_erl(&erl).args([
+                    "-noshell",
+                    "-boot",
+                    "no_dot_erlang",
+                    "-eval",
+                    "io:format(\"~s\", [erlang:system_info(emu_flavor)]), halt(0).",
+                ]))
+                .map_err(|_| OtpToolchainError::NotCanonicalBeam {
+                    root: self.root.clone(),
+                    flavor: "<erl did not run>".to_owned(),
+                })?;
+                stdout.trim().to_owned()
             }
         };
         if flavor == "jit" {
@@ -644,6 +642,24 @@ struct ErlQuery {
 
 /// An `erl` command that ignores the caller's emulator flags, so a stray
 /// `ERL_FLAGS` cannot change what discovery observes.
+/// How long an `erl` startup probe may run before its process group is killed.
+const ERL_PROBE_WALL: Duration = Duration::from_secs(60);
+
+/// Runs an `erl` startup probe in its own process group, bounded by
+/// [`ERL_PROBE_WALL`], and returns its stdout once it exits successfully.
+fn run_erl_probe(cmd: &mut Command) -> Result<String, String> {
+    let run = bounded::try_spawn_bounded(cmd)
+        .map_err(|error| error.to_string())?
+        .wait(ERL_PROBE_WALL);
+    if run.timed_out {
+        return Err(format!("`erl` did not finish within {ERL_PROBE_WALL:?}"));
+    }
+    if !run.status.success() {
+        return Err(format!("exit status {}: {}", run.status, run.stderr.trim()));
+    }
+    Ok(run.stdout)
+}
+
 pub(crate) fn scrubbed_erl(erl: &Path) -> Command {
     let mut command = Command::new(erl);
     command
@@ -773,21 +789,13 @@ fn resolve_erl_on_path(path: Option<&OsStr>) -> Result<PathBuf, String> {
 /// Boot `erl` once for both its root directory and its engine flavor.
 fn query_erl_from_path(path: Option<&OsStr>) -> Result<ErlQuery, String> {
     let erl = resolve_erl_on_path(path)?;
-    let output = scrubbed_erl(&erl)
-        .args([
-            "-noshell",
-            "-boot",
-            "no_dot_erlang",
-            "-eval",
-            r#"io:format("~s~n~s", [code:root_dir(), erlang:system_info(emu_flavor)]), halt(0)."#,
-        ])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("exit status {}: {}", output.status, stderr.trim()));
-    }
-    let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    let stdout = run_erl_probe(scrubbed_erl(&erl).args([
+        "-noshell",
+        "-boot",
+        "no_dot_erlang",
+        "-eval",
+        r#"io:format("~s~n~s", [code:root_dir(), erlang:system_info(emu_flavor)]), halt(0)."#,
+    ]))?;
     let (root, flavor) = stdout
         .split_once('\n')
         .ok_or_else(|| format!("unexpected `erl` answer: {}", stdout.trim()))?;
