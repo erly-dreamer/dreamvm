@@ -360,7 +360,11 @@ fn shadow_stack_set(
             .heap
             .with_turn_read(opts_w, |read, _| {
                 let h = match dreamvm_core_heap::term_cmp::map_get_general(
-                    read, opts_w, head_key, None,
+                    read,
+                    Some(atoms),
+                    opts_w,
+                    head_key,
+                    None,
                 )
                 .ok()
                 .flatten()
@@ -369,7 +373,11 @@ fn shadow_stack_set(
                     None => SHADOW_HEAD_CAP,
                 };
                 let t = match dreamvm_core_heap::term_cmp::map_get_general(
-                    read, opts_w, tail_key, None,
+                    read,
+                    Some(atoms),
+                    opts_w,
+                    tail_key,
+                    None,
                 )
                 .ok()
                 .flatten()
@@ -972,7 +980,7 @@ fn arm_context_current(
         let route_w = env
             .heap
             .with_turn_read(arg, |read, _| {
-                dreamvm_core_heap::term_cmp::map_get_general(read, arg, route_k, None)
+                dreamvm_core_heap::term_cmp::map_get_general(read, Some(atoms), arg, route_k, None)
                     .ok()
                     .flatten()
             })
@@ -1042,12 +1050,24 @@ fn arm_context_rule_or_pid(
             let (rw, tw) = env
                 .heap
                 .with_turn_read(opts_w, |read, _| {
-                    let r = dreamvm_core_heap::term_cmp::map_get_general(read, opts_w, rk, None)
-                        .ok()
-                        .flatten();
-                    let t = dreamvm_core_heap::term_cmp::map_get_general(read, opts_w, tk, None)
-                        .ok()
-                        .flatten();
+                    let r = dreamvm_core_heap::term_cmp::map_get_general(
+                        read,
+                        Some(atoms),
+                        opts_w,
+                        rk,
+                        None,
+                    )
+                    .ok()
+                    .flatten();
+                    let t = dreamvm_core_heap::term_cmp::map_get_general(
+                        read,
+                        Some(atoms),
+                        opts_w,
+                        tk,
+                        None,
+                    )
+                    .ok()
+                    .flatten();
                     (r, t)
                 })
                 .unwrap_or((None, None));

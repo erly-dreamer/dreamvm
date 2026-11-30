@@ -7,15 +7,11 @@
 use core::hint::cold_path;
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-use dreamvm_core_heap::compare::{
-    beam_cmp_in_heap_with_atom_table, beam_eq_exact_in_heap_with_atom_table,
-};
+use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_exact_in_heap};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_pairs_with_atoms_raw,
 };
-use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, hamt_get_in_heap_with_atoms, hamt_insert_raw_with_atoms,
-};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw};
 use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_slice};
 use dreamvm_core_word::{
     AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
@@ -1400,9 +1396,7 @@ pub fn bif_maps_from_list<'call>(
     let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(raw_pairs.len());
     if raw_pairs.len() > MAX_FLATMAP_ARITY {
         // A stable sort brings equal keys together in list order; the last one wins.
-        raw_pairs.sort_by(|(ka, _), (kb, _)| {
-            beam_cmp_in_heap_with_atom_table(&ctx.heap, atoms, *ka, *kb, true)
-        });
+        raw_pairs.sort_by(|(ka, _), (kb, _)| beam_cmp_in_heap(&ctx.heap, atoms, *ka, *kb, true));
         for (k, v) in raw_pairs {
             match unique.last_mut() {
                 Some(last) if heap_term_eq_exact(&ctx.heap, atoms, last.0, k) => last.1 = v,
@@ -1438,7 +1432,7 @@ pub fn bif_maps_from_list<'call>(
 
     let mut hamt = alloc_empty_hamt_raw(&mut ctx.heap);
     for (k, v) in unique {
-        match hamt_insert_raw_with_atoms(&mut ctx.heap, atoms, hamt, k, v) {
+        match hamt_insert_raw(&mut ctx.heap, atoms, hamt, k, v) {
             Ok(next) => hamt = next,
             Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
         }
@@ -1518,7 +1512,7 @@ fn bif_erts_internal_map_next_with_atoms<'call>(
             cur = cell[1];
             // OTP raises `badarg` for an ordered iterator key the map lacks.
             let found = if is_trie {
-                hamt_get_in_heap_with_atoms(&ctx.heap, atoms, map, key).ok()
+                hamt_get_in_heap(&ctx.heap, atoms, map, key).ok()
             } else {
                 pairs
                     .iter()
@@ -2613,7 +2607,7 @@ fn heap_term_eq_exact(
     a_root: RawWord,
     b_root: RawWord,
 ) -> bool {
-    beam_eq_exact_in_heap_with_atom_table(heap, atoms, a_root, b_root)
+    beam_eq_exact_in_heap(heap, atoms, a_root, b_root)
 }
 
 #[cfg(test)]

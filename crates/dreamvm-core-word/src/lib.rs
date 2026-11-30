@@ -23,7 +23,9 @@ pub use frozen_atoms::{
     FROZEN_ATOM_FLAG_ORDERED_SEALED, FROZEN_ATOMS_MAGIC, FrozenAtomBase, FrozenAtomError,
     FrozenAtomScanError, hash_atom_bytes, scan_beam_iff_atoms,
 };
-pub use fun_identity::{FunIdentity, FunIdentityTable, LocalFunEntry, local_fun_entry};
+pub use fun_identity::{
+    FunIdentity, FunIdentityTable, FunLambda, FunUniq, LocalFunEntry, local_fun_entry,
+};
 pub use local_ref::{
     MAX_REFERENCE, REF_ID_LIMIT, advance_ref_id_past, alloc_ref_id, current_ref_id_watermark,
     local_ref_from_numbers, local_ref_numbers,

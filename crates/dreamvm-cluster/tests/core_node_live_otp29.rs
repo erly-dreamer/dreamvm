@@ -1278,11 +1278,11 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
                         "nodeup"
                     );
                     let info_map = read.tuple_element_1based(w, 3).unwrap().raw();
-                    let nt_val = map_get_general(read, info_map, nt_key, None)
+                    let nt_val = map_get_general(read, None, info_map, nt_key, None)
                         .unwrap()
                         .expect("node_type in FlatMap");
                     assert_eq!(read_atom_str(&atoms_a, nt_val), "visible");
-                    let cid_val = map_get_general(read, info_map, cid_key, None)
+                    let cid_val = map_get_general(read, None, info_map, cid_key, None)
                         .unwrap()
                         .expect("connection_id in FlatMap");
                     assert!(cid_val.as_small().unwrap() >= 1);
@@ -1602,7 +1602,7 @@ async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
                 "nodedown"
             );
             let info_map = read.tuple_element_1based(w, 3).unwrap().raw();
-            let reason_val = map_get_general(read, info_map, reason_key, None)
+            let reason_val = map_get_general(read, None, info_map, reason_key, None)
                 .unwrap()
                 .expect("nodedown_reason in FlatMap");
             assert_eq!(read_atom_str(&atoms_a, reason_val), "net_tick_timeout");

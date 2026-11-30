@@ -189,7 +189,7 @@ fn overflow_scratch_spill_minor_gc_and_old_promotion_reclaim_all_origin_alloc_by
         assert_eq!(Binary::live_bytes(), base_bin + 320);
         owner
             .with_turn_read(root, |read, _| {
-                assert!(term_eq_exact(read, root, copied_ref));
+                assert!(term_eq_exact(read, None, root, copied_ref));
             })
             .unwrap();
         // Collect `copied_ref` away so only `owner`'s Old RefcBin survives:

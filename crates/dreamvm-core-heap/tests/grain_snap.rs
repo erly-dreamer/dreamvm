@@ -9,23 +9,19 @@ use dreamvm_core_heap::bigint::from_i128;
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, read_binary, sub_binary_slice_raw, sub_bitstring_slice_raw,
 };
-use dreamvm_core_heap::compare::beam_eq_exact_in_heap_with_atom_table;
+use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::etf_wire::{
     EtfDecodeOpts, EtfEncodeOpts, VmIdentity, decode_etf_v131_to_heap, encode_etf_v131,
 };
-use dreamvm_core_heap::flatmap::{
-    alloc_flatmap_pairs_with_atoms_raw, flatmap_or_hamt_get_in_heap_with_atoms,
-};
+use dreamvm_core_heap::flatmap::{alloc_flatmap_pairs_with_atoms_raw, flatmap_or_hamt_get_in_heap};
 use dreamvm_core_heap::grain_snap::{
     DREAM_GRAIN_SNAP_MAGIC, DREAM_GRAIN_SNAP_VERSION, FLAG_HAS_FAST_LANE, FLAG_HAS_PORTABLE_ETF,
     GrainSnapError, GrainSnapPackMode, SnapLane, crc32c, inspect_grain_snapshot_v1,
     pack_grain_snapshot_v1, restore_grain_snapshot_v1,
 };
-use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, hamt_get_in_heap_with_atoms, hamt_insert_raw_with_atoms,
-};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw};
 use dreamvm_core_heap::literal_pool::LiteralPool;
-use dreamvm_core_heap::term_cmp::map_get_general_with_atoms;
+use dreamvm_core_heap::term_cmp::map_get_general;
 use dreamvm_core_word::{
     ATOM_ERLANG, ATOM_OK, AtomLimit, AtomTable, CLOSURE_FLAG_EXT_FUN, FLATMAP_FLAG_ALL_ATOMS,
     NodeIdentityTable, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED,
@@ -134,10 +130,9 @@ fn pure_data_fast_lane_and_dual_lane_roundtrip_all_types() {
                     heap.alloc_tuple(&[dyn_key, RawWord::small(i)])
                 };
                 hamt =
-                    hamt_insert_raw_with_atoms(heap, Some(&atoms), hamt, k, RawWord::small(i * 10))
-                        .unwrap();
+                    hamt_insert_raw(heap, Some(&atoms), hamt, k, RawWord::small(i * 10)).unwrap();
             }
-            hamt = hamt_insert_raw_with_atoms(heap, Some(&atoms), hamt, dyn_key, big_pos).unwrap();
+            hamt = hamt_insert_raw(heap, Some(&atoms), hamt, dyn_key, big_pos).unwrap();
 
             let improper = heap.alloc_cons(shared_sub, big_neg);
             let proper = heap.alloc_word_list(&[hbin, rbin, sub_byte, sub_bits, shared_sub]);
@@ -240,7 +235,7 @@ fn pure_data_fast_lane_and_dual_lane_roundtrip_all_types() {
             )
             .unwrap()
             .root;
-            assert!(beam_eq_exact_in_heap_with_atom_table(
+            assert!(beam_eq_exact_in_heap(
                 heap,
                 Some(&atoms),
                 r_word,
@@ -255,12 +250,12 @@ fn pure_data_fast_lane_and_dual_lane_roundtrip_all_types() {
             let restored_fmap = read.tuple_element_1based(root_brand, 1).unwrap().raw();
             let restored_hamt = read.tuple_element_1based(root_brand, 2).unwrap().raw();
             assert!(
-                map_get_general_with_atoms(read, Some(&atoms), restored_fmap, dyn_key, None)
+                map_get_general(read, Some(&atoms), restored_fmap, dyn_key, None)
                     .unwrap()
                     .is_some()
             );
             assert!(
-                map_get_general_with_atoms(read, Some(&atoms), restored_hamt, dyn_key, None)
+                map_get_general(read, Some(&atoms), restored_hamt, dyn_key, None)
                     .unwrap()
                     .is_some()
             );
@@ -381,7 +376,7 @@ fn evacuates_space_literal_and_space_old_and_relocates_onto_non_empty_young() {
             let expected_sub = sub_binary_slice_raw(heap, expected_bin, 12, 40).unwrap();
             let expected_root =
                 heap.alloc_tuple(&[expected_old, expected_tup, expected_bin, expected_sub]);
-            assert!(beam_eq_exact_in_heap_with_atom_table(
+            assert!(beam_eq_exact_in_heap(
                 heap,
                 Some(&atoms),
                 restored.root,
@@ -437,7 +432,7 @@ fn cross_vm_delta_atom_remapping_preserves_flatmap_and_hamt_lookups() {
 
         let mut hamt = alloc_empty_hamt_raw(heap);
         for i in 0..40i64 {
-            hamt = hamt_insert_raw_with_atoms(
+            hamt = hamt_insert_raw(
                 heap,
                 Some(&atoms_a),
                 hamt,
@@ -446,12 +441,10 @@ fn cross_vm_delta_atom_remapping_preserves_flatmap_and_hamt_lookups() {
             )
             .unwrap();
         }
-        hamt = hamt_insert_raw_with_atoms(heap, Some(&atoms_a), hamt, a_alpha, RawWord::small(111))
-            .unwrap();
-        hamt = hamt_insert_raw_with_atoms(heap, Some(&atoms_a), hamt, a_beta, RawWord::small(222))
-            .unwrap();
+        hamt = hamt_insert_raw(heap, Some(&atoms_a), hamt, a_alpha, RawWord::small(111)).unwrap();
+        hamt = hamt_insert_raw(heap, Some(&atoms_a), hamt, a_beta, RawWord::small(222)).unwrap();
         let compound_key = heap.alloc_tuple(&[a_alpha, RawWord::small(1)]);
-        hamt = hamt_insert_raw_with_atoms(
+        hamt = hamt_insert_raw(
             heap,
             Some(&atoms_a),
             hamt,
@@ -514,20 +507,15 @@ fn cross_vm_delta_atom_remapping_preserves_flatmap_and_hamt_lookups() {
         assert_eq!(root_tail[5], b_beta_pre);
 
         assert_eq!(
-            flatmap_or_hamt_get_in_heap_with_atoms(
-                heap,
-                Some(&atoms_b),
-                all_atom_fmap,
-                b_alpha_pre
-            ),
+            flatmap_or_hamt_get_in_heap(heap, Some(&atoms_b), all_atom_fmap, b_alpha_pre),
             Ok(RawWord::small(10))
         );
         assert_eq!(
-            flatmap_or_hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), all_atom_fmap, b_beta_pre),
+            flatmap_or_hamt_get_in_heap(heap, Some(&atoms_b), all_atom_fmap, b_beta_pre),
             Ok(RawWord::small(20))
         );
         assert_eq!(
-            flatmap_or_hamt_get_in_heap_with_atoms(
+            flatmap_or_hamt_get_in_heap(
                 heap,
                 Some(&atoms_b),
                 all_atom_fmap,
@@ -536,39 +524,39 @@ fn cross_vm_delta_atom_remapping_preserves_flatmap_and_hamt_lookups() {
             Ok(RawWord::small(30))
         );
         assert_eq!(
-            flatmap_or_hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), mixed_fmap, b_alpha_pre),
+            flatmap_or_hamt_get_in_heap(heap, Some(&atoms_b), mixed_fmap, b_alpha_pre),
             Ok(RawWord::small(100))
         );
         assert_eq!(
-            flatmap_or_hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), mixed_fmap, b_gamma_pre),
+            flatmap_or_hamt_get_in_heap(heap, Some(&atoms_b), mixed_fmap, b_gamma_pre),
             Ok(RawWord::small(300))
         );
         assert_eq!(
-            hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), hamt, b_alpha_pre),
+            hamt_get_in_heap(heap, Some(&atoms_b), hamt, b_alpha_pre),
             Ok(RawWord::small(111))
         );
         assert_eq!(
-            hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), hamt, b_beta_pre),
+            hamt_get_in_heap(heap, Some(&atoms_b), hamt, b_beta_pre),
             Ok(RawWord::small(222))
         );
         let compound_b = heap.alloc_tuple(&[b_alpha_pre, RawWord::small(1)]);
         assert_eq!(
-            hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), hamt, compound_b),
+            hamt_get_in_heap(heap, Some(&atoms_b), hamt, compound_b),
             Ok(RawWord::small(333))
         );
     })
     .unwrap();
 
-    // Also verify TurnRead `map_get_general_with_atoms`.
+    // Also verify TurnRead `map_get_general`.
     dst.with_turn_read(restored.root, |read, r| {
         let all_atom = read.tuple_element_1based(r, 1).unwrap().raw();
         let hamt = read.tuple_element_1based(r, 3).unwrap().raw();
         assert_eq!(
-            map_get_general_with_atoms(read, Some(&atoms_b), all_atom, b_alpha_pre, None),
+            map_get_general(read, Some(&atoms_b), all_atom, b_alpha_pre, None),
             Ok(Some(RawWord::small(10)))
         );
         assert_eq!(
-            map_get_general_with_atoms(read, Some(&atoms_b), hamt, b_beta_pre, None),
+            map_get_general(read, Some(&atoms_b), hamt, b_beta_pre, None),
             Ok(Some(RawWord::small(222)))
         );
     })
@@ -1152,7 +1140,7 @@ fn nested_remapped_maps_on_non_empty_target_preserve_lookups_and_survive_gc() {
         // Shared inner HAMT with >32 entries + dynamic atom keys.
         let mut h_child = alloc_empty_hamt_raw(heap);
         for i in 0..40i64 {
-            h_child = hamt_insert_raw_with_atoms(
+            h_child = hamt_insert_raw(
                 heap,
                 Some(&atoms_a),
                 h_child,
@@ -1162,11 +1150,9 @@ fn nested_remapped_maps_on_non_empty_target_preserve_lookups_and_survive_gc() {
             .unwrap();
         }
         h_child =
-            hamt_insert_raw_with_atoms(heap, Some(&atoms_a), h_child, a_dx, RawWord::small(701))
-                .unwrap();
+            hamt_insert_raw(heap, Some(&atoms_a), h_child, a_dx, RawWord::small(701)).unwrap();
         h_child =
-            hamt_insert_raw_with_atoms(heap, Some(&atoms_a), h_child, a_dy, RawWord::small(702))
-                .unwrap();
+            hamt_insert_raw(heap, Some(&atoms_a), h_child, a_dy, RawWord::small(702)).unwrap();
 
         // Single-entry FlatMap whose sole key is `h_child`.
         let single_fmap =
@@ -1188,7 +1174,7 @@ fn nested_remapped_maps_on_non_empty_target_preserve_lookups_and_survive_gc() {
         // Outer HAMT containing `h_child` BOTH as a direct key and inside a value, plus >32 entries.
         let mut h_parent = alloc_empty_hamt_raw(heap);
         for i in 0..40i64 {
-            h_parent = hamt_insert_raw_with_atoms(
+            h_parent = hamt_insert_raw(
                 heap,
                 Some(&atoms_a),
                 h_parent,
@@ -1197,18 +1183,11 @@ fn nested_remapped_maps_on_non_empty_target_preserve_lookups_and_survive_gc() {
             )
             .unwrap();
         }
-        h_parent = hamt_insert_raw_with_atoms(
-            heap,
-            Some(&atoms_a),
-            h_parent,
-            h_child,
-            RawWord::small(900),
-        )
-        .unwrap();
-        let parent_val = heap.alloc_tuple(&[h_child, outer_fmap]);
         h_parent =
-            hamt_insert_raw_with_atoms(heap, Some(&atoms_a), h_parent, a_dz, parent_val).unwrap();
-        h_parent = hamt_insert_raw_with_atoms(
+            hamt_insert_raw(heap, Some(&atoms_a), h_parent, h_child, RawWord::small(900)).unwrap();
+        let parent_val = heap.alloc_tuple(&[h_child, outer_fmap]);
+        h_parent = hamt_insert_raw(heap, Some(&atoms_a), h_parent, a_dz, parent_val).unwrap();
+        h_parent = hamt_insert_raw(
             heap,
             Some(&atoms_a),
             h_parent,
@@ -1282,7 +1261,7 @@ fn nested_remapped_maps_on_non_empty_target_preserve_lookups_and_survive_gc() {
                 let expected_b = alloc_binary_raw(heap, b"pre-existing-live-data");
                 let expected_pre =
                     heap.alloc_tuple(&[RawWord::atom(ATOM_OK), RawWord::small(4242), expected_b]);
-                assert!(beam_eq_exact_in_heap_with_atom_table(
+                assert!(beam_eq_exact_in_heap(
                     heap,
                     Some(&atoms_b),
                     r_pre,
@@ -1296,52 +1275,41 @@ fn nested_remapped_maps_on_non_empty_target_preserve_lookups_and_survive_gc() {
                 let h_parent = t[4];
 
                 assert_eq!(
-                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_child, b_dx),
+                    hamt_get_in_heap(heap, Some(&atoms_b), h_child, b_dx),
                     Ok(RawWord::small(701))
                 );
                 assert_eq!(
-                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_child, b_dy),
+                    hamt_get_in_heap(heap, Some(&atoms_b), h_child, b_dy),
                     Ok(RawWord::small(702))
                 );
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap_with_atoms(
-                        heap,
-                        Some(&atoms_b),
-                        single_fmap,
-                        h_child
-                    ),
+                    flatmap_or_hamt_get_in_heap(heap, Some(&atoms_b), single_fmap, h_child),
                     Ok(b_dz)
                 );
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), outer_fmap, b_dz),
+                    flatmap_or_hamt_get_in_heap(heap, Some(&atoms_b), outer_fmap, b_dz),
                     Ok(RawWord::small(55))
                 );
-                let got_outer = flatmap_or_hamt_get_in_heap_with_atoms(
-                    heap,
-                    Some(&atoms_b),
-                    outer_fmap,
-                    h_child,
-                )
-                .unwrap();
+                let got_outer =
+                    flatmap_or_hamt_get_in_heap(heap, Some(&atoms_b), outer_fmap, h_child).unwrap();
                 let exp_outer = heap.alloc_tuple(&[b_dy, h_child]);
-                assert!(beam_eq_exact_in_heap_with_atom_table(
+                assert!(beam_eq_exact_in_heap(
                     heap,
                     Some(&atoms_b),
                     got_outer,
                     exp_outer,
                 ));
                 assert_eq!(
-                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_parent, h_child),
+                    hamt_get_in_heap(heap, Some(&atoms_b), h_parent, h_child),
                     Ok(RawWord::small(900))
                 );
                 assert_eq!(
-                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_parent, outer_fmap),
+                    hamt_get_in_heap(heap, Some(&atoms_b), h_parent, outer_fmap),
                     Ok(RawWord::small(901))
                 );
-                let got_parent =
-                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_parent, b_dz).unwrap();
+                let got_parent = hamt_get_in_heap(heap, Some(&atoms_b), h_parent, b_dz).unwrap();
                 let exp_parent = heap.alloc_tuple(&[h_child, outer_fmap]);
-                assert!(beam_eq_exact_in_heap_with_atom_table(
+                assert!(beam_eq_exact_in_heap(
                     heap,
                     Some(&atoms_b),
                     got_parent,
@@ -1384,7 +1352,7 @@ fn restored_snapshot_survives_minor_and_full_gc_across_all_types() {
         .unwrap();
         let mut hamt = alloc_empty_hamt_raw(heap);
         for i in 0..45i64 {
-            hamt = hamt_insert_raw_with_atoms(
+            hamt = hamt_insert_raw(
                 heap,
                 Some(&atoms),
                 hamt,
@@ -1393,7 +1361,7 @@ fn restored_snapshot_survives_minor_and_full_gc_across_all_types() {
             )
             .unwrap();
         }
-        hamt = hamt_insert_raw_with_atoms(heap, Some(&atoms), hamt, k_dyn, rbin).unwrap();
+        hamt = hamt_insert_raw(heap, Some(&atoms), hamt, k_dyn, rbin).unwrap();
         let tup = heap.alloc_tuple(&[hbin, rbin, sub_r, big, flt, fmap, hamt]);
         let tail = heap.alloc_cons(k_dyn, RawWord::NIL);
         root = heap.alloc_cons(tup, tail);
@@ -1461,9 +1429,7 @@ fn restored_snapshot_survives_minor_and_full_gc_across_all_types() {
         .0
         .unwrap();
     let final_ok = target
-        .with_heap_mut(|heap| {
-            beam_eq_exact_in_heap_with_atom_table(heap, Some(&atoms), roots[0], expected.root)
-        })
+        .with_heap_mut(|heap| beam_eq_exact_in_heap(heap, Some(&atoms), roots[0], expected.root))
         .unwrap()
         .0;
     assert!(final_ok);

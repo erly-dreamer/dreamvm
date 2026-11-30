@@ -53,11 +53,18 @@ fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
             .with_heap_mut(|heap| {
                 for i in 0..ENTRIES {
                     let key = RawWord::small(i as i64);
-                    let got = hamt_get_in_heap_with_hash(heap, root, key, COLLISION_HASH).unwrap();
+                    let got =
+                        hamt_get_in_heap_with_hash(heap, None, root, key, COLLISION_HASH).unwrap();
                     assert_eq!(got, RawWord::small((i as i64) + 10_000));
                 }
                 assert_eq!(
-                    hamt_get_in_heap_with_hash(heap, root, RawWord::small(99_999), COLLISION_HASH),
+                    hamt_get_in_heap_with_hash(
+                        heap,
+                        None,
+                        root,
+                        RawWord::small(99_999),
+                        COLLISION_HASH
+                    ),
                     Err(HeapErr::BadKey)
                 );
             })
@@ -83,6 +90,7 @@ fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
                 assert_eq!(
                     hamt_get_in_heap_with_hash(
                         heap,
+                        None,
                         prev_root,
                         RawWord::small((ENTRIES - 1) as i64),
                         COLLISION_HASH
@@ -93,6 +101,7 @@ fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
                 assert_eq!(
                     hamt_get_in_heap_with_hash(
                         heap,
+                        None,
                         r,
                         RawWord::small((ENTRIES - 1) as i64),
                         COLLISION_HASH
@@ -119,7 +128,8 @@ fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
                 for i in 0..ENTRIES {
                     let key = RawWord::small(i as i64);
                     assert_eq!(
-                        hamt_get_in_heap_with_hash(heap, prev_root, key, COLLISION_HASH).unwrap(),
+                        hamt_get_in_heap_with_hash(heap, None, prev_root, key, COLLISION_HASH)
+                            .unwrap(),
                         RawWord::small((i as i64) + 10_000)
                     );
                     let expected_new = if i == 0 || i == ENTRIES / 2 || i == ENTRIES - 1 {
@@ -128,7 +138,7 @@ fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
                         (i as i64) + 10_000
                     };
                     assert_eq!(
-                        hamt_get_in_heap_with_hash(heap, replaced_root, key, COLLISION_HASH)
+                        hamt_get_in_heap_with_hash(heap, None, replaced_root, key, COLLISION_HASH)
                             .unwrap(),
                         RawWord::small(expected_new)
                     );
@@ -189,6 +199,7 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
             .with_heap_mut(|heap| {
                 let got = hamt_get_in_heap_with_hash(
                     heap,
+                    None,
                     check_roots[0],
                     RawWord::small(6),
                     0x8000_0000_0001_0001,
@@ -200,7 +211,7 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
             .map(|((got, exp), _)| {
                 owner
                     .with_turn_read(got, |read, _| {
-                        assert!(term_eq_exact(read, got, exp));
+                        assert!(term_eq_exact(read, None, got, exp));
                     })
                     .unwrap();
             })
@@ -211,8 +222,14 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
             .with_heap_mut(|heap| {
                 let mut m = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(heap, &[]).unwrap();
                 for k in 1..=32i64 {
-                    m = map_put_raw(heap, m, RawWord::atom(k as u32), RawWord::small(k * 7))
-                        .unwrap();
+                    m = map_put_raw(
+                        heap,
+                        None,
+                        m,
+                        RawWord::atom(k as u32),
+                        RawWord::small(k * 7),
+                    )
+                    .unwrap();
                 }
                 m
             })
@@ -229,7 +246,7 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
 
         let (map33, ov33) = owner
             .with_heap_mut(|heap| {
-                map_put_raw(heap, map32, RawWord::atom(33), RawWord::small(33 * 7)).unwrap()
+                map_put_raw(heap, None, map32, RawWord::atom(33), RawWord::small(33 * 7)).unwrap()
             })
             .unwrap();
         let mut pair_roots = [map32, map33];
@@ -247,21 +264,21 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
                 let hdr = read.space_slice(m.raw().0)[m.raw().ptr_index()].0;
                 assert_eq!(hdr & HDR_SUBTAG_MASK, HDR_HAMT_NODE);
                 for k in 1..=33u32 {
-                    let val = hamt_get(read, m, read.brand(RawWord::atom(k))).unwrap();
+                    let val = hamt_get(read, None, m, read.brand(RawWord::atom(k))).unwrap();
                     assert_eq!(val.as_small(), Some((k as i64) * 7));
                 }
-                assert!(hamt_get(read, m, read.brand(RawWord::atom(34))).is_none());
+                assert!(hamt_get(read, None, m, read.brand(RawWord::atom(34))).is_none());
             })
             .unwrap();
 
         owner
             .with_heap_mut(|heap| {
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(heap, map32_old, RawWord::atom(33)),
+                    flatmap_or_hamt_get_in_heap(heap, None, map32_old, RawWord::atom(33)),
                     Err(HeapErr::BadKey)
                 );
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(heap, map33_old, RawWord::atom(33)),
+                    flatmap_or_hamt_get_in_heap(heap, None, map33_old, RawWord::atom(33)),
                     Ok(RawWord::small(33 * 7))
                 );
             })

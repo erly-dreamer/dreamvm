@@ -10,6 +10,7 @@ use std::time::Duration;
 static ORIGIN_TEST_GATE: RwLock<()> = RwLock::new(());
 
 use dreamvm_core_heap::binary::alloc_binary_raw;
+use dreamvm_core_heap::compare::{beam_cmp_in_source, beam_eq_exact_in_source};
 use dreamvm_core_heap::etf_wire::{
     ATOM_CACHE_HASH_MOD, DIST_FRAG_CONT_TAG, DIST_FRAG_HEADER_TAG, DIST_FRAGMENT_SIZE,
     DIST_HEADER_TAG, DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
@@ -20,7 +21,7 @@ use dreamvm_core_heap::etf_wire::{
     TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT, VmIdentity,
     decode_dist_atom_cache_section, decode_dist_body_to_heap, decode_etf_fast_probe,
     decode_etf_v131_to_detached, decode_etf_v131_to_detached_into, decode_etf_v131_to_heap,
-    encode_etf_fast_probe, encode_etf_v131, etf_map_key_cmp, etf_term_eq_exact,
+    encode_etf_fast_probe, encode_etf_v131,
 };
 use dreamvm_core_heap::{AllocCategory, Binary, Processes, RegionOwner};
 use dreamvm_core_word::{
@@ -156,6 +157,7 @@ fn detached_mixed_map_keeps_semantic_key_order_after_copy() {
             let transferred = slab.copy_root_to_heap(heap);
             assert!(dreamvm_core_heap::compare::beam_eq_exact_in_heap(
                 heap,
+                None,
                 direct,
                 transferred
             ));
@@ -769,6 +771,7 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
         .with_turn_read(decoded_map.root, |read, _| {
             let v1 = dreamvm_core_heap::term_cmp::map_get_general(
                 read,
+                None,
                 decoded_map.root,
                 RawWord::small(42),
                 None,
@@ -777,6 +780,7 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
             assert_eq!(v1, Some(RawWord::small(420)));
             let v2 = dreamvm_core_heap::term_cmp::map_get_general(
                 read,
+                None,
                 decoded_map.root,
                 RawWord::atom(k_atom),
                 None,
@@ -857,7 +861,7 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
                 EtfDecodeOpts::default(),
             )
             .unwrap();
-            assert!(etf_term_eq_exact(heap, list, dec.root));
+            assert!(beam_eq_exact_in_source(heap, None, list, dec.root));
             wire
         })
         .unwrap();
@@ -892,7 +896,7 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
                 )
                 .unwrap();
             }
-            // Also test a 2-key nested map inside a map key (`5,000` deep!) for `etf_map_key_cmp`!
+            // Also test a 2-key nested map inside a map key (`5,000` deep!) for `beam_cmp_in_source`!
             let mut deep_key_a = RawWord::small(1);
             let mut deep_key_b = RawWord::small(2);
             for _ in 0..5_000 {
@@ -1502,7 +1506,9 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
     assert!(erl_available());
 
     let atoms = AtomTable::with_bootstrap();
-    let nodes = NodeIdentityTable::new();
+    // Term order reads node names from the VM's node table, as a VM attaches it.
+    let nodes = std::sync::Arc::new(NodeIdentityTable::new());
+    atoms.attach_node_table(std::sync::Arc::clone(&nodes));
     let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
 
     // Deliberately intern `z` BEFORE `a` so `AtomId(z) < AtomId(a)` while UTF-8 `"a" < "z"`!
@@ -1539,6 +1545,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
         assert_eq!(
             dreamvm_core_heap::term_cmp::map_get_general(
                 &read,
+                None,
                 slab.root,
                 RawWord::atom(z_atom),
                 None
@@ -1549,6 +1556,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
         assert_eq!(
             dreamvm_core_heap::term_cmp::map_get_general(
                 &read,
+                None,
                 slab.root,
                 RawWord::atom(a_atom),
                 None
@@ -1557,8 +1565,14 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
             Some(RawWord::small(200))
         );
         assert_eq!(
-            dreamvm_core_heap::term_cmp::map_get_general(&read, slab.root, RawWord::small(1), None)
-                .unwrap(),
+            dreamvm_core_heap::term_cmp::map_get_general(
+                &read,
+                None,
+                slab.root,
+                RawWord::small(1),
+                None
+            )
+            .unwrap(),
             Some(RawWord::small(300))
         );
     }
@@ -1579,6 +1593,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
             assert_eq!(
                 dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap(
                     heap,
+                    None,
                     dec.root,
                     RawWord::atom(z_atom),
                 )
@@ -1588,6 +1603,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
             assert_eq!(
                 dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap(
                     heap,
+                    None,
                     dec.root,
                     RawWord::atom(a_atom),
                 )
@@ -1597,6 +1613,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
             assert_eq!(
                 dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap(
                     heap,
+                    None,
                     dec.root,
                     RawWord::small(1),
                 )
@@ -1628,6 +1645,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
             assert_eq!(
                 dreamvm_core_heap::term_cmp::map_get_general(
                     read,
+                    None,
                     dec_heap.root,
                     RawWord::atom(z_atom),
                     None,
@@ -1638,6 +1656,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
             assert_eq!(
                 dreamvm_core_heap::term_cmp::map_get_general(
                     read,
+                    None,
                     dec_heap.root,
                     RawWord::atom(a_atom),
                     None,
@@ -1646,25 +1665,43 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
                 Some(RawWord::small(200))
             );
             assert_eq!(
-                dreamvm_core_heap::term_cmp::map_get_general(read, dec_heap.root, f_one, None)
-                    .unwrap(),
+                dreamvm_core_heap::term_cmp::map_get_general(
+                    read,
+                    None,
+                    dec_heap.root,
+                    f_one,
+                    None
+                )
+                .unwrap(),
                 Some(RawWord::small(400))
             );
             assert_eq!(
-                dreamvm_core_heap::term_cmp::map_get_general(read, dec_heap.root, f_neg_z, None)
-                    .unwrap(),
+                dreamvm_core_heap::term_cmp::map_get_general(
+                    read,
+                    None,
+                    dec_heap.root,
+                    f_neg_z,
+                    None
+                )
+                .unwrap(),
                 Some(RawWord::small(500))
             );
             assert_eq!(
-                dreamvm_core_heap::term_cmp::map_get_general(read, dec_heap.root, f_pos_z, None)
-                    .unwrap(),
+                dreamvm_core_heap::term_cmp::map_get_general(
+                    read,
+                    None,
+                    dec_heap.root,
+                    f_pos_z,
+                    None
+                )
+                .unwrap(),
                 Some(RawWord::small(600))
             );
         })
         .unwrap();
 
     // 2. MAJOR-2: Rank 3..=6 (`Ref`, `Export`, `Port`, `Pid`) deterministic map order vs OTP 29,
-    //    `[RefA, RefB, RefA]` duplicate-key rejection, and heap-address-independent `etf_term_eq_exact`!
+    //    `[RefA, RefB, RefA]` duplicate-key rejection, and heap-address-independent `beam_eq_exact_in_source`!
     let otp_rank3_to_6_det = eval_erl_hex(
         "begin \
             MkRef = fun(N, Cr, I0, I1, I2) -> \
@@ -1751,7 +1788,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
                 otp_rank3_to_6_det
             );
 
-            // Heap-address-independent `etf_term_eq_exact` on Ref-keyed maps allocated in reverse order!
+            // Heap-address-independent `beam_eq_exact_in_source` on Ref-keyed maps allocated in reverse order!
             let alloc_lref = |h: &mut dreamvm_core_heap::HeapMut<'_>, id0: u32, id2: u32| {
                 let hdr = RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, u64::from(id2)).0);
                 let top = h.young_top;
@@ -1776,9 +1813,9 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
                 &[(rb_2, RawWord::small(2)), (ra_2, RawWord::small(1))],
             )
             .unwrap();
-            assert!(etf_term_eq_exact(heap, map1, map2));
+            assert!(beam_eq_exact_in_source(heap, None, map1, map2));
 
-            // 3. MAJOR-3: Equal >=2-key maps in `etf_map_key_cmp` MUST return `Ordering::Equal`!
+            // 3. MAJOR-3: Equal >=2-key maps in `beam_cmp_in_source` MUST return `Ordering::Equal`!
             let m_eq_a = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
                 heap,
                 &[
@@ -1797,7 +1834,7 @@ fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_m
             .unwrap();
             assert_ne!(m_eq_a, m_eq_b);
             assert_eq!(
-                etf_map_key_cmp(heap, Some(&atoms), m_eq_a, m_eq_b),
+                beam_cmp_in_source(heap, Some(&atoms), m_eq_a, m_eq_b, true),
                 core::cmp::Ordering::Equal
             );
         })
@@ -2020,7 +2057,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
                     None,
                 )
                 .unwrap();
-                assert!(etf_term_eq_exact(heap, decoded_ctrl, big_ctrl));
+                assert!(beam_eq_exact_in_source(heap, None, decoded_ctrl, big_ctrl));
             })
             .unwrap();
     }

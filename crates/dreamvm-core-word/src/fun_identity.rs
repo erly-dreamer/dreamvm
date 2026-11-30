@@ -1,23 +1,38 @@
-//! The identity of each module generation's funs, for term order.
+//! The identity of each module generation's funs, for term order, `=:=` and
+//! the map hash.
 //!
-//! ERTS orders two local funs by their fun entries: module name, then index,
-//! then `old_uniq`, before their free variables (`erts/emulator/beam/utils.c`).
-//! A DREAM local fun names its generation by `mod_id` rather than carrying
-//! those fields, so this table records them once per generation, when the code
-//! server publishes it. Entries are never removed: a fun of a purged generation
-//! still orders by the same identity. Reads are lock-free, so any comparison
-//! that has the VM's [`crate::AtomTable`] can resolve a fun from any thread.
+//! ERTS names a local fun by its fun entry, keyed by module, index, arity and
+//! the module's MD5 (`erl_fun.c`, `fun_cmp`), and orders two funs by their
+//! entries' module name, index and `old_uniq` before their free variables
+//! (`utils.c`). A DREAM local fun names its generation by `mod_id` rather than
+//! carrying those fields, so this table records them once per generation, when
+//! the code server publishes it. A fun decoded from the external term format
+//! carries the same fields itself, so both forms of one fun resolve to one
+//! identity. Entries are never removed: a fun of a purged generation keeps the
+//! same identity. Reads are lock-free, so any comparison that has the VM's
+//! [`crate::AtomTable`] can resolve a fun from any thread.
 
 use std::sync::OnceLock;
 
-/// What term order reads for the funs of one module generation.
+/// What term order, `=:=` and the map hash read of the funs of one module generation.
 #[derive(Clone, Debug)]
 pub struct FunIdentity {
     /// The module's name.
     pub module_atom: u32,
-    /// `(index, old_uniq)` of each lambda, by its position in the generation's
-    /// lambda table. ERTS keeps both as C `int`, and orders them as signed.
-    pub lambdas: Box<[(i32, i32)]>,
+    /// The module's MD5, the 16-byte `uniq` its funs carry in `NEW_FUN_EXT`.
+    pub uniq: [u8; 16],
+    /// Each lambda, by its position in the generation's lambda table.
+    pub lambdas: Box<[FunLambda]>,
+}
+
+/// One lambda of a module generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FunLambda {
+    /// `index` and `old_uniq` as ERTS keeps them: C `int`, ordered as signed.
+    pub index: i32,
+    pub old_uniq: i32,
+    /// The arity a call passes, without the free variables.
+    pub arity: u8,
 }
 
 const FIRST_SEGMENT: usize = 64;
@@ -73,16 +88,16 @@ impl FunIdentityTable {
         self.segments[segment].get()?.get(offset)?.get()
     }
 
-    /// `(module_atom, index, old_uniq)` of lambda `lambda` of generation `mod_id`.
+    /// The generation `mod_id` and its lambda `lambda`.
     #[must_use]
-    pub fn lambda(&self, mod_id: u32, lambda: u32) -> Option<(u32, i32, i32)> {
+    pub fn lambda(&self, mod_id: u32, lambda: u32) -> Option<(&FunIdentity, FunLambda)> {
         let identity = self.get(mod_id)?;
-        let &(index, old_uniq) = identity.lambdas.get(lambda as usize)?;
-        Some((identity.module_atom, index, old_uniq))
+        let lambda = *identity.lambdas.get(lambda as usize)?;
+        Some((identity, lambda))
     }
 }
 
-/// A local fun's entry, as term order and the hashes read it.
+/// A local fun's entry, as term order, `=:=` and the hashes read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalFunEntry {
     /// The module's name.
@@ -92,16 +107,32 @@ pub struct LocalFunEntry {
     /// `None` for a fun with no recorded generation (a VM without a code server),
     /// which orders by its module and lambda alone.
     pub old_uniq: Option<i32>,
+    /// Where the fun's 16-byte `uniq` lives, when it has one.
+    pub uniq: FunUniq,
+    /// The arity a call passes, when the fun's entry records it.
+    pub arity: Option<u8>,
     /// The free variables' offset in the fun's words, counted from its header.
     pub env_start: usize,
     pub env_len: usize,
 }
 
+/// The 16-byte `uniq` (module MD5) of a local fun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunUniq {
+    /// The fun has no recorded generation.
+    None,
+    /// Read from the fun's generation.
+    Bytes([u8; 16]),
+    /// The 16-byte binary a decoded fun carries.
+    Binary(crate::RawWord),
+}
+
 /// The entry of the local fun whose boxed closure words, from its `HDR_CLOSURE` header,
 /// are `words`: a decoded fun carries its entry, a generation's fun reads it from `funs`,
 /// and an atom-keyed one names its module directly. Callers provide a validated closure
-/// object; returns `None` for an external fun, a missing `FunIdentityTable` generation
-/// entry, a non-small wire `old_uniq`, or a slice shorter than the declared environment.
+/// object; returns `None` for an external fun, a missing `FunIdentityTable`
+/// generation entry, non-small wire metadata, or a slice shorter than the declared
+/// environment.
 #[must_use]
 pub fn local_fun_entry(
     words: &[crate::RawWord],
@@ -117,11 +148,14 @@ pub fn local_fun_entry(
     let lambda = (packed >> 32) as u32;
     let entry = if flags & crate::CLOSURE_FLAG_WIRE_FUN != 0 {
         // `[(arity << 32) | old_index, old_uniq, uniq, creator | free variables]`.
+        let arity = (words.get(2)?.as_small()? >> 32) as u8;
         let old_uniq = words.get(3)?.as_small()? as i32;
         LocalFunEntry {
             module_atom: packed as u32,
             index: lambda as i32,
             old_uniq: Some(old_uniq),
+            uniq: FunUniq::Binary(*words.get(4)?),
+            arity: Some(arity),
             env_start: 6,
             env_len: len.checked_sub(4)?,
         }
@@ -130,15 +164,19 @@ pub fn local_fun_entry(
             module_atom: (packed >> 32) as u32,
             index: (packed & 0xFF) as i32,
             old_uniq: None,
+            uniq: FunUniq::None,
+            arity: None,
             env_start: 2,
             env_len: len,
         }
     } else if flags & crate::CLOSURE_FLAG_HAS_MOD_ID != 0 {
-        let (module_atom, index, old_uniq) = funs?.lambda(packed as u32, lambda)?;
+        let (identity, lambda) = funs?.lambda(packed as u32, lambda)?;
         LocalFunEntry {
-            module_atom,
-            index,
-            old_uniq: Some(old_uniq),
+            module_atom: identity.module_atom,
+            index: lambda.index,
+            old_uniq: Some(lambda.old_uniq),
+            uniq: FunUniq::Bytes(identity.uniq),
+            arity: Some(lambda.arity),
             env_start: 2,
             env_len: len,
         }
@@ -147,6 +185,8 @@ pub fn local_fun_entry(
             module_atom: packed as u32,
             index: lambda as i32,
             old_uniq: None,
+            uniq: FunUniq::None,
+            arity: None,
             env_start: 2,
             env_len: len,
         }
@@ -157,6 +197,14 @@ pub fn local_fun_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lambda(index: i32, old_uniq: i32) -> FunLambda {
+        FunLambda {
+            index,
+            old_uniq,
+            arity: 0,
+        }
+    }
 
     #[test]
     fn segments_cover_ids_without_overlap() {
@@ -176,18 +224,22 @@ mod tests {
             70,
             FunIdentity {
                 module_atom: 5,
-                lambdas: vec![(0, -11), (1, -11)].into(),
+                uniq: [1; 16],
+                lambdas: vec![lambda(0, -11), lambda(1, -11)].into(),
             },
         );
         table.record(
             70,
             FunIdentity {
                 module_atom: 6,
+                uniq: [2; 16],
                 lambdas: vec![].into(),
             },
         );
-        assert_eq!(table.lambda(70, 1), Some((5, 1, -11)));
-        assert_eq!(table.lambda(70, 2), None);
-        assert_eq!(table.lambda(71, 0), None);
+        let (identity, second) = table.lambda(70, 1).unwrap();
+        assert_eq!((identity.module_atom, identity.uniq), (5, [1; 16]));
+        assert_eq!(second, lambda(1, -11));
+        assert!(table.lambda(70, 2).is_none());
+        assert!(table.lambda(71, 0).is_none());
     }
 }

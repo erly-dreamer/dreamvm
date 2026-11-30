@@ -3558,15 +3558,15 @@ mod zero_copy_aead_tests {
                 let k_line = RawWord::atom(atoms.intern("c_file_line_num"));
                 let k_arg = RawWord::atom(atoms.intern("c_function_arg_num"));
                 assert!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, meta_w, k_file).is_ok(),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, meta_w, k_file).is_ok(),
                     "error meta must be a map with c_file_name"
                 );
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, meta_w, k_line),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, meta_w, k_line),
                     Ok(RawWord::small(111))
                 );
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, meta_w, k_arg),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, meta_w, k_arg),
                     Ok(RawWord::small(0))
                 );
 
@@ -3594,7 +3594,7 @@ mod zero_copy_aead_tests {
                 };
                 let ptup = env.ctx.heap.object_tail(pbkdf2_reason, TAG_TUPLE).unwrap();
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, ptup[2], k_arg),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, ptup[2], k_arg),
                     Ok(RawWord::small(3))
                 );
 
@@ -3622,7 +3622,7 @@ mod zero_copy_aead_tests {
                 };
                 let etup = env.ctx.heap.object_tail(ecdh_reason, TAG_TUPLE).unwrap();
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, etup[2], k_arg),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, etup[2], k_arg),
                     Ok(RawWord::small(1))
                 );
             })
@@ -3695,7 +3695,7 @@ mod zero_copy_aead_tests {
                 .raw();
                 let k_enc = RawWord::atom(atoms.intern("encrypt"));
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, info, k_enc),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, info, k_enc),
                     Ok(RawWord::atom(ATOM_TRUE)),
                     "OTP crypto_get_data reports encrypt => true for undefined"
                 );
@@ -3743,7 +3743,7 @@ mod zero_copy_aead_tests {
                 .unwrap()
                 .raw();
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, info_after_reset, k_enc),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, info_after_reset, k_enc),
                     Ok(RawWord::atom(ATOM_FALSE))
                 );
 
@@ -3771,7 +3771,7 @@ mod zero_copy_aead_tests {
                 .unwrap()
                 .raw();
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, info_prop, k_enc),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, info_prop, k_enc),
                     Ok(RawWord::atom(ATOM_TRUE))
                 );
             })
@@ -3840,7 +3840,7 @@ mod zero_copy_aead_tests {
                         .raw();
                 let k_size = RawWord::atom(atoms.intern("size"));
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, info, k_size),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, info, k_size),
                     Ok(RawWord::small(0))
                 );
             })

@@ -7,8 +7,7 @@
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw};
 use dreamvm_core_heap::hamt::{
-    HamtBulk, HamtMerge, HamtWalk, MergeSlice, alloc_hamt_from_pairs_with_atoms,
-    map_put_raw_with_atoms,
+    HamtBulk, HamtMerge, HamtWalk, MergeSlice, alloc_hamt_from_pairs, map_put_raw,
 };
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
@@ -282,7 +281,7 @@ fn small_map(
     let pairs: Vec<(RawWord, RawWord)> = bulk.pairs(roots, PAIRS).collect();
     let mut map = alloc_flatmap_pairs_raw(heap, &[]).ok()?;
     for (k, v) in pairs {
-        map = map_put_raw_with_atoms(heap, atoms, map, k, v).ok()?;
+        map = map_put_raw(heap, atoms, map, k, v).ok()?;
     }
     Some(map)
 }
@@ -406,7 +405,7 @@ fn as_trie(
     }
     let pairs = crate::stdlib_ext::collect_map_pairs_in_heap(heap, map)?;
     Ok((
-        alloc_hamt_from_pairs_with_atoms(heap, Some(atoms), &pairs),
+        alloc_hamt_from_pairs(heap, Some(atoms), &pairs),
         pairs.len(),
     ))
 }

@@ -420,9 +420,10 @@ fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_reco
             for i in 0..40_u32 {
                 let key_name = format!("outer_hamt_key_{i}");
                 let atom_id = dst_atoms.lookup(&key_name).expect("outer key interned");
-                let found = map_get_general(read, outer_map.raw(), RawWord::atom(atom_id), None)
-                    .expect("valid HAMT")
-                    .unwrap_or_else(|| panic!("missing remapped outer HAMT key {key_name}"));
+                let found =
+                    map_get_general(read, None, outer_map.raw(), RawWord::atom(atom_id), None)
+                        .expect("valid HAMT")
+                        .unwrap_or_else(|| panic!("missing remapped outer HAMT key {key_name}"));
                 assert_eq!(found, RawWord::small(i64::from((i as u8).wrapping_add(10))));
             }
 
@@ -433,12 +434,13 @@ fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_reco
             for i in 0..36_u32 {
                 let key_name = format!("nested_hamt_key_{i}");
                 let atom_id = dst_atoms.lookup(&key_name).expect("nested key interned");
-                let found = map_get_general(read, nested_map.raw(), RawWord::atom(atom_id), None)
-                    .expect("valid nested HAMT")
-                    .unwrap_or_else(|| panic!("missing remapped nested HAMT key {key_name}"));
+                let found =
+                    map_get_general(read, None, nested_map.raw(), RawWord::atom(atom_id), None)
+                        .expect("valid nested HAMT")
+                        .unwrap_or_else(|| panic!("missing remapped nested HAMT key {key_name}"));
                 assert_eq!(found, RawWord::small(i64::from(i) * 100));
             }
-            let pid_found = map_get_general(read, nested_map.raw(), dst_ext_pid_word, None)
+            let pid_found = map_get_general(read, None, nested_map.raw(), dst_ext_pid_word, None)
                 .expect("valid nested HAMT for pid")
                 .expect("remapped ExternalId Pid key must hash to canonical CHAMP bucket");
             assert_eq!(pid_found, RawWord::small(222));
@@ -479,11 +481,11 @@ fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_reco
         .with_heap_mut(|h| {
             use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
             assert!(
-                beam_eq_exact_in_heap(h, remapped_flat_raw, exp_flat_w),
+                beam_eq_exact_in_heap(h, None, remapped_flat_raw, exp_flat_w),
                 "remapped all-atom FlatMap must re-sort keys to match destination AtomTable =:="
             );
             assert!(
-                beam_eq_exact_in_heap(h, remapped_tuple_flat_raw, exp_tuple_flat_w),
+                beam_eq_exact_in_heap(h, None, remapped_tuple_flat_raw, exp_tuple_flat_w),
                 "remapped compound-key FlatMap must re-sort keys in destination AtomTable order"
             );
         })

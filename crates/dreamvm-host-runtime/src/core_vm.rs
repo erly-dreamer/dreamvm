@@ -3333,7 +3333,7 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             for (k, v) in pairs {
                 let kw = alloc_etf_in_heap(heap, atoms, k);
                 let vw = alloc_etf_in_heap(heap, atoms, v);
-                if let Ok(next) = map_put_raw(heap, acc, kw, vw) {
+                if let Ok(next) = map_put_raw(heap, None, acc, kw, vw) {
                     acc = next;
                 }
             }

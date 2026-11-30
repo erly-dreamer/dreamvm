@@ -145,9 +145,10 @@ fn toggle_instrumentations(env: &mut InterpTurnEnv<'_, '_>, call: &Call<'_>) -> 
         .heap
         .with_turn_read(toggles, |read, _| {
             let size = dreamvm_core_heap::term_cmp::map_size(read, toggles)?;
-            let value = dreamvm_core_heap::term_cmp::map_get_general(read, toggles, key, None)
-                .ok()
-                .flatten();
+            let value =
+                dreamvm_core_heap::term_cmp::map_get_general(read, Some(atoms), toggles, key, None)
+                    .ok()
+                    .flatten();
             Some((size, value))
         })
         .flatten()
@@ -378,10 +379,9 @@ fn alloc_map_gc(env: &mut InterpTurnEnv<'_, '_>, base: usize) -> RawWord {
     }
     let atoms = env.atoms;
     let built = env.heap.with_heap_mut(|h| {
-        pairs.sort_by(|a, b| {
-            dreamvm_core_heap::compare::beam_cmp_in_heap_with_atom_table(h, atoms, a.0, b.0, true)
-        });
-        dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &pairs)
+        pairs
+            .sort_by(|a, b| dreamvm_core_heap::compare::beam_cmp_in_heap(h, atoms, a.0, b.0, true));
+        dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, atoms, &pairs)
     });
     let Some((mut map, overflow)) = built else {
         return RawWord::nil();

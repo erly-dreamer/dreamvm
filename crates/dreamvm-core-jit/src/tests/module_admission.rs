@@ -682,7 +682,7 @@ fn has_map_fields_and_partial_get_map_elements_jit_matches_interp() {
             pairs.push((RawWord::small(100 + i), RawWord::small(i)));
         }
         let m = heap
-            .with_heap_mut(|h| dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &pairs))
+            .with_heap_mut(|h| dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, None, &pairs))
             .unwrap()
             .0;
         vec![m]

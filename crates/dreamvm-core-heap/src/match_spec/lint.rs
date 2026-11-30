@@ -17,10 +17,8 @@ use dreamvm_core_word::{
 
 use super::{list_items, tuple_elems};
 use crate::ets_full::TermSource;
-use crate::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, flatmap_or_hamt_get_in_heap_with_atoms,
-};
-use crate::hamt::map_put_raw_with_atoms;
+use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, flatmap_or_hamt_get_in_heap};
+use crate::hamt::map_put_raw;
 use crate::region::{HeapErr, HeapMut};
 
 /// `DMC_ERR_STR_LEN - 1`: the longest message the formatter keeps.
@@ -307,7 +305,7 @@ fn rename_variables(
             }
             let mut map = alloc_flatmap_pairs_raw(heap, &[]).map_err(|_| LintError::SystemLimit)?;
             for (k, v) in renamed {
-                match flatmap_or_hamt_get_in_heap_with_atoms(heap, Some(atoms), map, k) {
+                match flatmap_or_hamt_get_in_heap(heap, Some(atoms), map, k) {
                     Err(HeapErr::BadKey) => {}
                     Ok(_) => {
                         return Err(LintError::Diagnostics(vec![
@@ -316,7 +314,7 @@ fn rename_variables(
                     }
                     Err(_) => return Err(LintError::SystemLimit),
                 }
-                map = map_put_raw_with_atoms(heap, Some(atoms), map, k, v)
+                map = map_put_raw(heap, Some(atoms), map, k, v)
                     .map_err(|_| LintError::SystemLimit)?;
             }
             map

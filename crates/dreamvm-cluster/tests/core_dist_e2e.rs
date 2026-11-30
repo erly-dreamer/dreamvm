@@ -2124,7 +2124,7 @@ fn etf_stream_decoder_prime_chunk_splits_champ_hamt_and_early_drop_reg_send() {
     }
     let (champ_map, flt) = owner_a
         .with_heap_mut(|h| {
-            let m = dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &champ_pairs);
+            let m = dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, None, &champ_pairs);
             let f = h.alloc_float(3.125);
             (m, f)
         })

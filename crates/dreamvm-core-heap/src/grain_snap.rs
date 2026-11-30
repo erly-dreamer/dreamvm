@@ -25,15 +25,13 @@ use dreamvm_core_word::{
 };
 
 use crate::binary::ON_HEAP_BIN_LIMIT;
-use crate::compare::beam_cmp_in_heap_with_atom_table;
+use crate::compare::beam_cmp_in_heap;
 use crate::etf_wire::{
     EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts, VmIdentity, decode_etf_v131_to_heap,
     encode_etf_v131,
 };
 use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_keys};
-use crate::hamt::{
-    HAMT_MAX_PATH, HamtNodeView, alloc_hamt_from_pairs_with_atoms, decode_hamt_node,
-};
+use crate::hamt::{HAMT_MAX_PATH, HamtNodeView, alloc_hamt_from_pairs, decode_hamt_node};
 use crate::region::{
     RegionOwner, TurnRead, compute_flatmap_flags, decode_header_layout, vheap_charge,
 };
@@ -1592,13 +1590,7 @@ fn rekey_remapped_maps_in_young(
                                 pairs.sort_unstable_by_key(|(k, _)| k.0);
                             } else {
                                 pairs.sort_by(|(ka, _), (kb, _)| {
-                                    beam_cmp_in_heap_with_atom_table(
-                                        heap,
-                                        Some(atoms),
-                                        *ka,
-                                        *kb,
-                                        true,
-                                    )
+                                    beam_cmp_in_heap(heap, Some(atoms), *ka, *kb, true)
                                 });
                             }
                         }
@@ -1641,18 +1633,16 @@ fn rekey_remapped_maps_in_young(
                     let young_ro = &target.young[..target.young_top];
                     let old_ro = &target.old[..target.old_top];
                     let read = TurnRead::new([young_ro, old_ro, &target.lit, &[]], &target.bins);
-                    crate::compare::beam_cmp_with_atom_table(read, Some(atoms), *ka, *kb, true)
+                    crate::compare::beam_cmp(read, Some(atoms), *ka, *kb, true)
                         .then(Ordering::Equal)
                 });
 
-                // Reserve worst-case CHAMP trie capacity so `alloc_hamt_from_pairs_with_atoms`
+                // Reserve worst-case CHAMP trie capacity so `alloc_hamt_from_pairs`
                 // never overflows or triggers `collect_minor` mid-rekey.
                 let est_words = pairs.len().saturating_mul(64).saturating_add(128);
                 target.reserve_young(est_words);
                 let (new_ptr, overflow) = target
-                    .with_heap_mut(|heap| {
-                        alloc_hamt_from_pairs_with_atoms(heap, Some(atoms), &pairs)
-                    })
+                    .with_heap_mut(|heap| alloc_hamt_from_pairs(heap, Some(atoms), &pairs))
                     .ok_or(GrainSnapError::HeapInvalid)?;
                 if overflow.is_some() {
                     return Err(GrainSnapError::HeapInvalid);

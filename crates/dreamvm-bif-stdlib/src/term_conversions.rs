@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use dreamvm_core_bif::registry::CoreBifEnv;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::etf_wire::alloc_local_ref_from_numbers;
-use dreamvm_core_heap::ets_full::hash_term_exact_with_funs;
-use dreamvm_core_heap::term_cmp::term_eq_exact_with_atoms;
+use dreamvm_core_heap::ets_full::hash_term_exact;
+use dreamvm_core_heap::term_cmp::term_eq_exact;
 use dreamvm_core_word::RawWord;
 
 /// OTP's `ERTS_MAX_TUPLE_SIZE`: a tuple that would exceed it raises `badarg`.
@@ -154,11 +154,11 @@ fn impl_erlang_subtract_2<'call>(
     let funs = env.atoms.fun_table();
     let mut pending: HashMap<u64, Vec<(RawWord, usize)>> = HashMap::new();
     for removal in removals {
-        let h = hash_term_exact_with_funs(&read, removal, funs);
+        let h = hash_term_exact(&read, removal, funs);
         let bucket = pending.entry(h).or_default();
         match bucket
             .iter_mut()
-            .find(|(value, _)| term_eq_exact_with_atoms(&read, Some(env.atoms), *value, removal))
+            .find(|(value, _)| term_eq_exact(&read, Some(env.atoms), *value, removal))
         {
             Some((_, count)) => *count += 1,
             None => bucket.push((removal, 1)),
@@ -166,13 +166,13 @@ fn impl_erlang_subtract_2<'call>(
     }
     let mut kept = Vec::with_capacity(elements.len());
     for element in elements {
-        let h = hash_term_exact_with_funs(&read, element, funs);
+        let h = hash_term_exact(&read, element, funs);
         let hit = pending
             .get_mut(&h)
             .and_then(|bucket| {
-                bucket.iter_mut().find(|(value, _)| {
-                    term_eq_exact_with_atoms(&read, Some(env.atoms), *value, element)
-                })
+                bucket
+                    .iter_mut()
+                    .find(|(value, _)| term_eq_exact(&read, Some(env.atoms), *value, element))
             })
             .filter(|(_, count)| *count > 0);
         match hit {

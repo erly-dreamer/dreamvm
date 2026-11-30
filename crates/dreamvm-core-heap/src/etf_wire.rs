@@ -3,27 +3,25 @@
 //! Encodes and decodes heap terms and detached slabs without building an
 //! intermediate term tree. Compound term traversal uses explicit work stacks.
 
-use core::cmp::Ordering;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN,
-    EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, FunIdentityTable,
-    HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG,
-    IMM_PORT_TAG, NATIVE_FUN_WIRE_MAGIC, NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX,
-    SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
-    local_fun_entry,
+    EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_BIG_INT, HDR_CLOSURE,
+    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    HeaderSubtag, HeaderWord, NATIVE_FUN_WIRE_MAGIC, NIL_RAW, NodeIdentityTable, NodeSlot, RawWord,
+    SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    TAG_TUPLE,
 };
 
 use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw, copy_packed_byte_range};
 use crate::cold_resources::{
     ColdCustodyTable, ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, cold_handle_header,
 };
-use crate::compare::{ClosureEq, closures_eq_head};
+use crate::compare::{beam_cmp_in_source, beam_eq_exact_in_source};
 use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_keys};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{
@@ -565,111 +563,12 @@ fn pack_le_bytes_to_u64_limbs(mag_le: &[u8]) -> Vec<RawWord> {
     limbs
 }
 
-enum IntView<'a> {
-    Small(i64),
-    Big(bool, &'a [RawWord]),
-}
-
-fn as_int_view<'a>(src: &'a impl RawWordSource, w: RawWord) -> Option<IntView<'a>> {
-    if let Some(s) = w.as_small() {
-        return Some(IntView::Small(s));
-    }
-    let tail = src.read_tail(w, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
-        return None;
-    }
-    let limb_count = RawWord::header_payload(hdr);
-    let is_neg = ((hdr >> 7) & 1) != 0;
-    let limbs = tail.get(1..1 + limb_count)?;
-    Some(IntView::Big(is_neg, limbs))
-}
-
 fn active_limb_slice(limbs: &[RawWord]) -> &[RawWord] {
     let mut n = limbs.len();
     while n > 0 && limbs.get(n - 1).is_some_and(|w| w.0 == 0) {
         n -= 1;
     }
     limbs.get(..n).unwrap_or(&[])
-}
-
-fn cmp_bigint_mag(a: &[RawWord], b: &[RawWord]) -> Ordering {
-    let sa = active_limb_slice(a);
-    let sb = active_limb_slice(b);
-    if sa.len() != sb.len() {
-        return sa.len().cmp(&sb.len());
-    }
-    for (wa, wb) in sa.iter().zip(sb.iter()).rev() {
-        let c = wa.0.cmp(&wb.0);
-        if c != Ordering::Equal {
-            return c;
-        }
-    }
-    Ordering::Equal
-}
-
-fn cmp_int_views(a: &IntView<'_>, b: &IntView<'_>) -> Ordering {
-    match (a, b) {
-        (IntView::Small(ia), IntView::Small(ib)) => ia.cmp(ib),
-        (IntView::Small(ia), IntView::Big(nb, lb)) => {
-            let sb_slice = active_limb_slice(lb);
-            if sb_slice.is_empty() {
-                return ia.cmp(&0);
-            }
-            if *ia < 0 && !*nb {
-                return Ordering::Less;
-            }
-            if *ia >= 0 && *nb {
-                return Ordering::Greater;
-            }
-            let mag_a = [RawWord(ia.unsigned_abs())];
-            let mc = cmp_bigint_mag(&mag_a, sb_slice);
-            if *nb { mc.reverse() } else { mc }
-        }
-        (IntView::Big(na, la), IntView::Small(ib)) => {
-            cmp_int_views(&IntView::Small(*ib), &IntView::Big(*na, la)).reverse()
-        }
-        (IntView::Big(na, la), IntView::Big(nb, lb)) => {
-            let sa = active_limb_slice(la);
-            let sb = active_limb_slice(lb);
-            match (sa.is_empty(), sb.is_empty()) {
-                (true, true) => return Ordering::Equal,
-                (true, false) => {
-                    return if *nb {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    };
-                }
-                (false, true) => {
-                    return if *na {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    };
-                }
-                (false, false) => {}
-            }
-            if *na != *nb {
-                return if *na {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-            }
-            let mc = cmp_bigint_mag(sa, sb);
-            if *na { mc.reverse() } else { mc }
-        }
-    }
-}
-
-fn read_float_word(src: &impl RawWordSource, w: RawWord) -> Option<f64> {
-    let tail = src.read_tail(w, TAG_BOXED)?;
-    let pair = tail.first_chunk::<2>()?;
-    if (pair[0].0 & HDR_SUBTAG_MASK) != HDR_FLOAT {
-        return None;
-    }
-    Some(f64::from_bits(pair[1].0))
 }
 
 fn read_bin_range<'a>(
@@ -772,30 +671,6 @@ fn read_bitstring_data<'a>(src: &'a impl RawWordSource, w: RawWord) -> Option<Bi
     }
 }
 
-fn cmp_bitstrings(a: &BitstringData<'_>, b: &BitstringData<'_>) -> Ordering {
-    let min_bits = a.bit_len.min(b.bit_len);
-    let full_bytes = min_bits / 8;
-    let sa = a.bytes.as_ref();
-    let sb = b.bytes.as_ref();
-    if let (Some(pa), Some(pb)) = (sa.get(..full_bytes), sb.get(..full_bytes)) {
-        let c = pa.cmp(pb);
-        if c != Ordering::Equal {
-            return c;
-        }
-    }
-    let rem_bits = min_bits % 8;
-    if rem_bits > 0 {
-        let mask = 0xFFu8 << (8 - rem_bits);
-        let ba = sa.get(full_bytes).copied().unwrap_or(0) & mask;
-        let bb = sb.get(full_bytes).copied().unwrap_or(0) & mask;
-        let c = ba.cmp(&bb);
-        if c != Ordering::Equal {
-            return c;
-        }
-    }
-    a.bit_len.cmp(&b.bit_len)
-}
-
 /// Iteratively collects all `(key, val)` pairs from a `FlatMap` or `HAMT` (`0` recursion).
 pub fn collect_map_pairs_iter(
     src: &impl RawWordSource,
@@ -837,188 +712,6 @@ pub fn collect_map_pairs_iter(
     }
 }
 
-/// Exact structural equality (`=:=`) using an iterative term walk over `RawWordSource`.
-pub fn etf_term_eq_exact(src: &impl RawWordSource, a_root: RawWord, b_root: RawWord) -> bool {
-    etf_term_eq_exact_with_funs(src, None, a_root, b_root)
-}
-
-/// Iterative exact structural equality (`=:=`) over `RawWordSource`, resolving local closures via `funs`.
-pub fn etf_term_eq_exact_with_funs(
-    src: &impl RawWordSource,
-    funs: Option<&FunIdentityTable>,
-    a_root: RawWord,
-    b_root: RawWord,
-) -> bool {
-    etf_term_eq_exact_with_ctx(src, funs, None, a_root, b_root)
-}
-
-fn etf_term_eq_exact_with_ctx(
-    src: &impl RawWordSource,
-    funs: Option<&FunIdentityTable>,
-    ctx: Option<EtfContext<'_>>,
-    a_root: RawWord,
-    b_root: RawWord,
-) -> bool {
-    if a_root == b_root {
-        return true;
-    }
-    let mut stack = vec![(a_root, b_root)];
-    while let Some((mut a, mut b)) = stack.pop() {
-        while is_cons_like(a) && is_cons_like(b) {
-            if a == b {
-                break;
-            }
-            let (Some(pa), Some(pb)) = (
-                src.read_tail(a, TAG_CONS).and_then(|s| s.get(..2)),
-                src.read_tail(b, TAG_CONS).and_then(|s| s.get(..2)),
-            ) else {
-                return false;
-            };
-            if pa[0] != pb[0] {
-                stack.push((pa[0], pb[0]));
-            }
-            a = pa[1];
-            b = pb[1];
-        }
-        if a == b {
-            continue;
-        }
-        if is_tuple_like(a) && is_tuple_like(b) {
-            let (Some(ta), Some(tb)) = (src.read_tail(a, TAG_TUPLE), src.read_tail(b, TAG_TUPLE))
-            else {
-                return false;
-            };
-            let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
-                return false;
-            };
-            if (ha.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || ha != hb {
-                return false;
-            }
-            let arity = RawWord::header_payload(ha.0);
-            let (Some(ea), Some(eb)) = (ta.get(1..1 + arity), tb.get(1..1 + arity)) else {
-                return false;
-            };
-            for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
-                if x != y {
-                    stack.push((x, y));
-                }
-            }
-            continue;
-        }
-        if let (Some(fa), Some(fb)) = (read_float_word(src, a), read_float_word(src, b)) {
-            if fa.to_bits() != fb.to_bits() {
-                return false;
-            }
-            continue;
-        }
-        if let (Some(ia), Some(ib)) = (as_int_view(src, a), as_int_view(src, b)) {
-            if cmp_int_views(&ia, &ib) != Ordering::Equal {
-                return false;
-            }
-            continue;
-        }
-        if let (Some(ba), Some(bb)) = (read_bitstring_data(src, a), read_bitstring_data(src, b)) {
-            if ba.bit_len == bb.bit_len && cmp_bitstrings(&ba, &bb) == Ordering::Equal {
-                continue;
-            }
-            return false;
-        }
-        if is_boxed_like(a)
-            && is_boxed_like(b)
-            && let (Some(ta), Some(tb)) = (src.read_tail(a, TAG_BOXED), src.read_tail(b, TAG_BOXED))
-            && let (Some(&ha), Some(&hb)) = (ta.first(), tb.first())
-        {
-            let sa = ha.0 & HDR_SUBTAG_MASK;
-            let sb = hb.0 & HDR_SUBTAG_MASK;
-            if matches!(sa, HDR_FLATMAP | HDR_HAMT_NODE)
-                && matches!(sb, HDR_FLATMAP | HDR_HAMT_NODE)
-            {
-                let (Some(mut pa), Some(mut pb)) = (
-                    collect_map_pairs_iter(src, a),
-                    collect_map_pairs_iter(src, b),
-                ) else {
-                    return false;
-                };
-                if pa.len() != pb.len() {
-                    return false;
-                }
-                sort_pairs_iter(src, None, ctx, funs, &mut pa);
-                sort_pairs_iter(src, None, ctx, funs, &mut pb);
-                for ((ka, va), (kb, vb)) in pa.into_iter().zip(pb).rev() {
-                    stack.push((va, vb));
-                    stack.push((ka, kb));
-                }
-                continue;
-            }
-            if sa == HDR_NATIVE_REC && sb == HDR_NATIVE_REC {
-                if ha != hb || ta.get(1) != tb.get(1) {
-                    return false;
-                }
-                let (Some((ka, va)), Some((kb, vb))) =
-                    (native_record_fields(src, ta), native_record_fields(src, tb))
-                else {
-                    return false;
-                };
-                if ka != kb {
-                    return false;
-                }
-                stack.extend(va.iter().copied().zip(vb.iter().copied()).rev());
-                continue;
-            }
-            if sa == sb && (sa == HDR_LOCAL_REF || sa == HDR_COLD_HANDLE) {
-                if ha == hb && ta.get(1) == tb.get(1) {
-                    continue;
-                }
-                return false;
-            }
-            if sa == sb && sa == HDR_EXTERNAL_ID {
-                if external_ids_equal(ta, tb) {
-                    continue;
-                }
-                return false;
-            }
-            if sa == sb && sa == HDR_CLOSURE {
-                match closures_eq_head(ta, tb, funs) {
-                    ClosureEq::Equal => continue,
-                    ClosureEq::NotEqual => return false,
-                    ClosureEq::CheckWireUniq {
-                        uniq_a,
-                        uniq_b,
-                        env_a,
-                        env_b,
-                    } => {
-                        let (Some(ba), Some(bb)) = (
-                            read_bitstring_data(src, uniq_a),
-                            read_bitstring_data(src, uniq_b),
-                        ) else {
-                            return false;
-                        };
-                        if ba.bit_len != bb.bit_len || cmp_bitstrings(&ba, &bb) != Ordering::Equal {
-                            return false;
-                        }
-                        for (&x, &y) in env_a.iter().zip(env_b.iter()).rev() {
-                            if x != y {
-                                stack.push((x, y));
-                            }
-                        }
-                        continue;
-                    }
-                    ClosureEq::PushEnv(ea, eb) => {
-                        for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
-                            if x != y {
-                                stack.push((x, y));
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-    true
-}
-
 fn native_record_fields<'a>(
     src: &'a impl RawWordSource,
     tail: &'a [RawWord],
@@ -1037,138 +730,6 @@ fn native_record_fields<'a>(
     Some((keys.get(..len)?, vals))
 }
 
-fn map_key_rank(src: &impl RawWordSource, w: RawWord) -> u8 {
-    if w.as_small().is_some() {
-        return 0;
-    }
-    if w.0 == NIL_RAW {
-        return 10;
-    }
-    if w.0 == EMPTY_TUPLE_RAW || is_tuple_like(w) {
-        return 7;
-    }
-    if is_cons_like(w) {
-        return 11;
-    }
-    match w.0 & IMM_BYTE_MASK {
-        IMM_ATOM_TAG => return 2,
-        IMM_PORT_TAG => return 5,
-        IMM_PID_TAG => return 6,
-        _ => {}
-    }
-    if let Some(tail) = src.read_tail(w, TAG_BOXED)
-        && let Some(&hdr) = tail.first()
-    {
-        let sub = hdr.0 & HDR_SUBTAG_MASK;
-        return match sub {
-            HDR_BIG_INT => 0,
-            HDR_FLOAT => 1,
-            HDR_LOCAL_REF | HDR_COLD_HANDLE => 3,
-            HDR_CLOSURE => 4,
-            HDR_NATIVE_REC => 8,
-            HDR_FLATMAP | HDR_HAMT_NODE => 9,
-            HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => 12,
-            HDR_EXTERNAL_ID => match HeaderWord(hdr.0).flags() & 0b11 {
-                EXT_KIND_REF => 3,
-                EXT_KIND_PORT => 5,
-                _ => 6,
-            },
-            _ => 13,
-        };
-    }
-    13
-}
-
-/// Bottom-up merge sort of map pairs. Key comparisons use the iterative ETF
-/// term walker, including when a key itself contains a map.
-fn sort_pairs_iter(
-    src: &impl RawWordSource,
-    atoms: Option<&AtomTable>,
-    ctx: Option<EtfContext<'_>>,
-    funs: Option<&FunIdentityTable>,
-    pairs: &mut [(RawWord, RawWord)],
-) {
-    if pairs.len() <= 1 {
-        return;
-    }
-    // Iterative bottom-up merge sort over `pairs`.
-    let n = pairs.len();
-    let mut width = 1usize;
-    let mut scratch = Vec::with_capacity(n);
-    while width < n {
-        scratch.clear();
-        let mut left = 0usize;
-        while left < n {
-            let mid = (left + width).min(n);
-            let right = (left + 2 * width).min(n);
-            let mut i = left;
-            let mut j = mid;
-            while i < mid && j < right {
-                if let (Some(&pi), Some(&pj)) = (pairs.get(i), pairs.get(j)) {
-                    if etf_map_key_cmp_with_ctx(src, atoms, ctx, funs, pi.0, pj.0)
-                        != Ordering::Greater
-                    {
-                        scratch.push(pi);
-                        i += 1;
-                    } else {
-                        scratch.push(pj);
-                        j += 1;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if let Some(rem_l) = pairs.get(i..mid) {
-                scratch.extend_from_slice(rem_l);
-            }
-            if let Some(rem_r) = pairs.get(j..right) {
-                scratch.extend_from_slice(rem_r);
-            }
-            left += 2 * width;
-        }
-        pairs.copy_from_slice(&scratch);
-        width *= 2;
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum NodeCmpKey {
-    Named(String, u32),
-    LocalFallback,
-    SlotFallback(u32),
-}
-
-fn resolve_node_cmp_key_local(ctx: Option<EtfContext<'_>>) -> NodeCmpKey {
-    if let Some(c) = ctx {
-        NodeCmpKey::Named(c.local_id.node_name.clone(), c.local_id.creation)
-    } else {
-        NodeCmpKey::LocalFallback
-    }
-}
-
-fn resolve_node_cmp_key_slot(ctx: Option<EtfContext<'_>>, slot: NodeSlot) -> NodeCmpKey {
-    if let Some(c) = ctx
-        && let Some((name, cr)) = c.nodes.resolve(slot)
-    {
-        NodeCmpKey::Named(name, cr)
-    } else {
-        NodeCmpKey::SlotFallback(slot.0)
-    }
-}
-
-fn cmp_atom_ids(atoms: Option<&AtomTable>, ia: u32, ib: u32) -> Ordering {
-    if ia == ib {
-        return Ordering::Equal;
-    }
-    if let Some(tbl) = atoms
-        && let (Some(sa), Some(sb)) = (tbl.resolve(ia), tbl.resolve(ib))
-    {
-        sa.as_bytes().cmp(sb.as_bytes())
-    } else {
-        ia.cmp(&ib)
-    }
-}
-
 /// Equality of two `HDR_EXTERNAL_ID` objects given from their headers on.
 ///
 /// Pids and ports compare their two words. References compare node and ids, with
@@ -1183,507 +744,6 @@ pub fn external_ids_equal(ta: &[RawWord], tb: &[RawWord]) -> bool {
         (None, None) => ta.first() == tb.first() && ta.get(1) == tb.get(1),
         _ => false,
     }
-}
-
-fn identity_node_cmp_key(
-    ctx: Option<EtfContext<'_>>,
-    node: crate::compare::IdentityNode,
-) -> NodeCmpKey {
-    match node {
-        crate::compare::IdentityNode::Local => resolve_node_cmp_key_local(ctx),
-        crate::compare::IdentityNode::Remote(slot) => resolve_node_cmp_key_slot(ctx, slot),
-    }
-}
-
-fn read_ref_cmp_tuple(
-    src: &impl RawWordSource,
-    w: RawWord,
-    ctx: Option<EtfContext<'_>>,
-) -> Option<(NodeCmpKey, [u32; 5])> {
-    let (node, ids) = crate::compare::ref_cmp_key(src.read_tail(w, TAG_BOXED)?)?;
-    Some((identity_node_cmp_key(ctx, node), ids))
-}
-
-fn read_port_cmp_tuple(
-    src: &impl RawWordSource,
-    w: RawWord,
-    ctx: Option<EtfContext<'_>>,
-) -> Option<(NodeCmpKey, u64)> {
-    let (node, number) = crate::compare::port_cmp_key(w, src.read_tail(w, TAG_BOXED))?;
-    Some((identity_node_cmp_key(ctx, node), number))
-}
-
-fn read_pid_cmp_tuple(
-    src: &impl RawWordSource,
-    w: RawWord,
-    ctx: Option<EtfContext<'_>>,
-) -> Option<(u32, u32, NodeCmpKey)> {
-    let (serial, number, node) = crate::compare::pid_cmp_key(w, src.read_tail(w, TAG_BOXED))?;
-    Some((serial, number, identity_node_cmp_key(ctx, node)))
-}
-
-enum CmpState {
-    ComparePair(RawWord, RawWord),
-    SortMapPair {
-        pa: Vec<(RawWord, RawWord)>,
-        pb: Vec<(RawWord, RawWord)>,
-        phase: MapSortPhase,
-        width: usize,
-        left: usize,
-        i: usize,
-        j: usize,
-        scratch: Vec<(RawWord, RawWord)>,
-    },
-}
-
-#[derive(Clone, Copy)]
-enum MapSortPhase {
-    SortA,
-    SortB,
-}
-
-/// Iterative exact map-key ordering for terms in the same source.
-///
-/// Atoms use their names when the table resolves them, and their IDs otherwise.
-/// This helper orders node identities by local identity or node slot. Wire
-/// emission has the VM context and uses node names and creations instead.
-pub fn etf_map_key_cmp(
-    src: &impl RawWordSource,
-    atoms: Option<&AtomTable>,
-    a_root: RawWord,
-    b_root: RawWord,
-) -> Ordering {
-    etf_map_key_cmp_with_ctx(src, atoms, None, None, a_root, b_root)
-}
-
-fn etf_map_key_cmp_with_ctx(
-    src: &impl RawWordSource,
-    atoms: Option<&AtomTable>,
-    ctx: Option<EtfContext<'_>>,
-    funs: Option<&FunIdentityTable>,
-    a_root: RawWord,
-    b_root: RawWord,
-) -> Ordering {
-    let atoms = atoms.or_else(|| ctx.map(|c| c.atoms));
-    let funs = funs.or_else(|| atoms.and_then(AtomTable::fun_table));
-    if a_root == b_root {
-        return Ordering::Equal;
-    }
-    let mut stack: Vec<CmpState> = vec![CmpState::ComparePair(a_root, b_root)];
-    let mut last_ord = Ordering::Equal;
-
-    while let Some(state) = stack.pop() {
-        match state {
-            CmpState::SortMapPair {
-                mut pa,
-                mut pb,
-                phase,
-                mut width,
-                mut left,
-                mut i,
-                mut j,
-                mut scratch,
-            } => {
-                // Consume the comparison result from the top of the stack, or advance merge step.
-                let active_len = match phase {
-                    MapSortPhase::SortA => pa.len(),
-                    MapSortPhase::SortB => pb.len(),
-                };
-                if width > 0 && left < active_len {
-                    let arr = match phase {
-                        MapSortPhase::SortA => &pa,
-                        MapSortPhase::SortB => &pb,
-                    };
-                    if let (Some(&pi), Some(&pj)) = (arr.get(i), arr.get(j)) {
-                        if last_ord != Ordering::Greater {
-                            scratch.push(pi);
-                            i += 1;
-                        } else {
-                            scratch.push(pj);
-                            j += 1;
-                        }
-                    }
-                    // Continue merging without returning to parent until a new pair comparison is needed.
-                    let mut next_needed: Option<(RawWord, RawWord)> = None;
-                    while width < active_len {
-                        while left < active_len {
-                            let mid2 = (left + width).min(active_len);
-                            let right2 = (left + 2 * width).min(active_len);
-                            let arr2 = match phase {
-                                MapSortPhase::SortA => &pa,
-                                MapSortPhase::SortB => &pb,
-                            };
-                            if i < mid2
-                                && j < right2
-                                && let (Some(&pi), Some(&pj)) = (arr2.get(i), arr2.get(j))
-                            {
-                                next_needed = Some((pi.0, pj.0));
-                                break;
-                            }
-                            if let Some(rl) = arr2.get(i..mid2) {
-                                scratch.extend_from_slice(rl);
-                            }
-                            if let Some(rr) = arr2.get(j..right2) {
-                                scratch.extend_from_slice(rr);
-                            }
-                            left += 2 * width;
-                            i = left;
-                            j = (left + width).min(active_len);
-                        }
-                        if next_needed.is_some() {
-                            break;
-                        }
-                        let dst = match phase {
-                            MapSortPhase::SortA => &mut pa,
-                            MapSortPhase::SortB => &mut pb,
-                        };
-                        dst.clear();
-                        dst.extend_from_slice(&scratch);
-                        scratch.clear();
-                        width *= 2;
-                        left = 0;
-                        i = 0;
-                        j = width.min(active_len);
-                    }
-                    if let Some((ka, kb)) = next_needed {
-                        stack.push(CmpState::SortMapPair {
-                            pa,
-                            pb,
-                            phase,
-                            width,
-                            left,
-                            i,
-                            j,
-                            scratch,
-                        });
-                        stack.push(CmpState::ComparePair(ka, kb));
-                        continue;
-                    }
-                }
-
-                match phase {
-                    MapSortPhase::SortA => {
-                        if pb.len() > 1 {
-                            let blen = pb.len();
-                            let mut init_left = 0usize;
-                            let mut init_i = 0usize;
-                            let mut init_j = 1usize.min(blen);
-                            let mut need = None;
-                            while init_left < blen {
-                                let mid = (init_left + 1).min(blen);
-                                let right = (init_left + 2).min(blen);
-                                if init_i < mid
-                                    && init_j < right
-                                    && let (Some(&p0), Some(&p1)) = (pb.get(init_i), pb.get(init_j))
-                                {
-                                    need = Some((p0.0, p1.0));
-                                    break;
-                                }
-                                if let Some(rl) = pb.get(init_i..mid) {
-                                    scratch.extend_from_slice(rl);
-                                }
-                                init_left += 2;
-                                init_i = init_left;
-                                init_j = (init_left + 1).min(blen);
-                            }
-                            if let Some((ka, kb)) = need {
-                                stack.push(CmpState::SortMapPair {
-                                    pa,
-                                    pb,
-                                    phase: MapSortPhase::SortB,
-                                    width: 1,
-                                    left: init_left,
-                                    i: init_i,
-                                    j: init_j,
-                                    scratch,
-                                });
-                                stack.push(CmpState::ComparePair(ka, kb));
-                                continue;
-                            }
-                        }
-                        // Reset `last_ord` after internal sort steps before comparing sorted map pairs!
-                        last_ord = Ordering::Equal;
-                        for ((_, va), (_, vb)) in pa.iter().zip(pb.iter()).rev() {
-                            if va != vb {
-                                stack.push(CmpState::ComparePair(*va, *vb));
-                            }
-                        }
-                        for ((ka, _), (kb, _)) in pa.iter().zip(pb.iter()).rev() {
-                            if ka != kb {
-                                stack.push(CmpState::ComparePair(*ka, *kb));
-                            }
-                        }
-                    }
-                    MapSortPhase::SortB => {
-                        last_ord = Ordering::Equal;
-                        for ((_, va), (_, vb)) in pa.iter().zip(pb.iter()).rev() {
-                            if va != vb {
-                                stack.push(CmpState::ComparePair(*va, *vb));
-                            }
-                        }
-                        for ((ka, _), (kb, _)) in pa.iter().zip(pb.iter()).rev() {
-                            if ka != kb {
-                                stack.push(CmpState::ComparePair(*ka, *kb));
-                            }
-                        }
-                    }
-                }
-            }
-            CmpState::ComparePair(mut a, mut b) => {
-                while is_cons_like(a) && is_cons_like(b) {
-                    if a == b {
-                        break;
-                    }
-                    let (Some(pa), Some(pb)) = (
-                        src.read_tail(a, TAG_CONS).and_then(|s| s.get(..2)),
-                        src.read_tail(b, TAG_CONS).and_then(|s| s.get(..2)),
-                    ) else {
-                        last_ord = a.0.cmp(&b.0);
-                        break;
-                    };
-                    if pa[1] != pb[1] {
-                        stack.push(CmpState::ComparePair(pa[1], pb[1]));
-                    }
-                    a = pa[0];
-                    b = pb[0];
-                }
-                if a == b {
-                    last_ord = Ordering::Equal;
-                    continue;
-                }
-                let ra = map_key_rank(src, a);
-                let rb = map_key_rank(src, b);
-                let ord_opt: Option<Ordering> = match ra {
-                    _ if ra != rb => Some(ra.cmp(&rb)),
-                    0 => match (as_int_view(src, a), as_int_view(src, b)) {
-                        (Some(ia), Some(ib)) => Some(cmp_int_views(&ia, &ib)),
-                        _ => Some(a.0.cmp(&b.0)),
-                    },
-                    1 => match (read_float_word(src, a), read_float_word(src, b)) {
-                        (Some(fa), Some(fb)) => Some(fa.total_cmp(&fb)),
-                        _ => Some(a.0.cmp(&b.0)),
-                    },
-                    2 => {
-                        let ia = a.as_atom().unwrap_or(0);
-                        let ib = b.as_atom().unwrap_or(0);
-                        Some(cmp_atom_ids(atoms, ia, ib))
-                    }
-                    3 => match (
-                        read_ref_cmp_tuple(src, a, ctx),
-                        read_ref_cmp_tuple(src, b, ctx),
-                    ) {
-                        (Some(ka), Some(kb)) => Some(ka.cmp(&kb)),
-                        _ => Some(Ordering::Equal),
-                    },
-                    4 => {
-                        if let (Some(ta), Some(tb)) =
-                            (src.read_tail(a, TAG_BOXED), src.read_tail(b, TAG_BOXED))
-                            && let (Some(&ha), Some(&hb)) = (ta.first(), tb.first())
-                        {
-                            let fa = ((ha.0 >> 7) & 0xFF) as u8;
-                            let fb = ((hb.0 >> 7) & 0xFF) as u8;
-                            let ext_a = (fa & CLOSURE_FLAG_EXT_FUN) != 0;
-                            let ext_b = (fb & CLOSURE_FLAG_EXT_FUN) != 0;
-                            if ext_a && ext_b {
-                                let pa = ta.get(1).map_or(0, |w| w.0);
-                                let pb = tb.get(1).map_or(0, |w| w.0);
-                                let ar_a = ta.get(2).and_then(|w| w.as_small()).unwrap_or(0);
-                                let ar_b = tb.get(2).and_then(|w| w.as_small()).unwrap_or(0);
-                                let c = cmp_atom_ids(atoms, (pa >> 32) as u32, (pb >> 32) as u32)
-                                    .then_with(|| cmp_atom_ids(atoms, pa as u32, pb as u32))
-                                    .then_with(|| ar_a.cmp(&ar_b));
-                                Some(c)
-                            } else if ext_a != ext_b {
-                                Some(ext_a.cmp(&ext_b))
-                            } else {
-                                let (c, ea, eb) =
-                                    match (local_fun_entry(ta, funs), local_fun_entry(tb, funs)) {
-                                        (Some(ia), Some(ib)) => (
-                                            cmp_atom_ids(atoms, ia.module_atom, ib.module_atom)
-                                                .then_with(|| ia.index.cmp(&ib.index))
-                                                .then_with(|| match (ia.old_uniq, ib.old_uniq) {
-                                                    (Some(a), Some(b)) => a.cmp(&b),
-                                                    _ => Ordering::Equal,
-                                                })
-                                                .then_with(|| ia.env_len.cmp(&ib.env_len)),
-                                            ta.get(ia.env_start..ia.env_start + ia.env_len),
-                                            tb.get(ib.env_start..ib.env_start + ib.env_len),
-                                        ),
-                                        _ => {
-                                            let la = RawWord::header_payload(ha.0);
-                                            let lb = RawWord::header_payload(hb.0);
-                                            (
-                                                (fa, ta.get(1).map(|w| w.0))
-                                                    .cmp(&(fb, tb.get(1).map(|w| w.0)))
-                                                    .then(la.cmp(&lb)),
-                                                ta.get(2..2 + la),
-                                                tb.get(2..2 + lb),
-                                            )
-                                        }
-                                    };
-                                if c != Ordering::Equal {
-                                    Some(c)
-                                } else {
-                                    last_ord = Ordering::Equal;
-                                    if let (Some(ea), Some(eb)) = (ea, eb) {
-                                        for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
-                                            if x != y {
-                                                stack.push(CmpState::ComparePair(x, y));
-                                            }
-                                        }
-                                    }
-                                    None
-                                }
-                            }
-                        } else {
-                            Some(Ordering::Equal)
-                        }
-                    }
-                    5 => match (
-                        read_port_cmp_tuple(src, a, ctx),
-                        read_port_cmp_tuple(src, b, ctx),
-                    ) {
-                        (Some(ka), Some(kb)) => Some(ka.cmp(&kb)),
-                        _ => Some(Ordering::Equal),
-                    },
-                    6 => match (
-                        read_pid_cmp_tuple(src, a, ctx),
-                        read_pid_cmp_tuple(src, b, ctx),
-                    ) {
-                        (Some(ka), Some(kb)) => Some(ka.cmp(&kb)),
-                        _ => Some(Ordering::Equal),
-                    },
-                    7 => {
-                        if a.0 == EMPTY_TUPLE_RAW {
-                            Some(Ordering::Less)
-                        } else if b.0 == EMPTY_TUPLE_RAW {
-                            Some(Ordering::Greater)
-                        } else if let (Some(ta), Some(tb)) =
-                            (src.read_tail(a, TAG_TUPLE), src.read_tail(b, TAG_TUPLE))
-                        {
-                            let aa = ta.first().map_or(0, |h| RawWord::header_payload(h.0));
-                            let ab = tb.first().map_or(0, |h| RawWord::header_payload(h.0));
-                            if aa != ab {
-                                Some(aa.cmp(&ab))
-                            } else {
-                                last_ord = Ordering::Equal;
-                                if let (Some(ea), Some(eb)) = (ta.get(1..1 + aa), tb.get(1..1 + ab))
-                                {
-                                    for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
-                                        if x != y {
-                                            stack.push(CmpState::ComparePair(x, y));
-                                        }
-                                    }
-                                }
-                                None
-                            }
-                        } else {
-                            Some(Ordering::Equal)
-                        }
-                    }
-                    8 => {
-                        if let (Some(ta), Some(tb)) =
-                            (src.read_tail(a, TAG_BOXED), src.read_tail(b, TAG_BOXED))
-                            && let (Some([ha, pa, ..]), Some([hb, pb, ..])) =
-                                (ta.get(..2), tb.get(..2))
-                            && let (Some((ka, va)), Some((kb, vb))) =
-                                (native_record_fields(src, ta), native_record_fields(src, tb))
-                        {
-                            let c = cmp_atom_ids(atoms, (pa.0 >> 32) as u32, (pb.0 >> 32) as u32)
-                                .then_with(|| cmp_atom_ids(atoms, pa.0 as u32, pb.0 as u32))
-                                .then_with(|| {
-                                    RawWord::native_rec_is_exported(ha.0)
-                                        .cmp(&RawWord::native_rec_is_exported(hb.0))
-                                })
-                                .then_with(|| ka.len().cmp(&kb.len()));
-                            if c == Ordering::Equal {
-                                last_ord = Ordering::Equal;
-                                for (&x, &y) in
-                                    va.iter().zip(vb).rev().chain(ka.iter().zip(kb).rev())
-                                {
-                                    if x != y {
-                                        stack.push(CmpState::ComparePair(x, y));
-                                    }
-                                }
-                                None
-                            } else {
-                                Some(c)
-                            }
-                        } else {
-                            Some(a.0.cmp(&b.0))
-                        }
-                    }
-                    9 => {
-                        if let (Some(pa), Some(pb)) = (
-                            collect_map_pairs_iter(src, a),
-                            collect_map_pairs_iter(src, b),
-                        ) {
-                            if pa.len() != pb.len() {
-                                Some(pa.len().cmp(&pb.len()))
-                            } else if pa.is_empty() {
-                                Some(Ordering::Equal)
-                            } else if pa.len() == 1 {
-                                last_ord = Ordering::Equal;
-                                let (ka, va) = pa
-                                    .first()
-                                    .copied()
-                                    .unwrap_or((RawWord::nil(), RawWord::nil()));
-                                let (kb, vb) = pb
-                                    .first()
-                                    .copied()
-                                    .unwrap_or((RawWord::nil(), RawWord::nil()));
-                                if va != vb {
-                                    stack.push(CmpState::ComparePair(va, vb));
-                                }
-                                if ka != kb {
-                                    stack.push(CmpState::ComparePair(ka, kb));
-                                }
-                                None
-                            } else {
-                                let alen = pa.len();
-                                let scratch = Vec::with_capacity(alen.max(pb.len()));
-                                if let (Some(&p0), Some(&p1)) = (pa.first(), pa.get(1)) {
-                                    stack.push(CmpState::SortMapPair {
-                                        pa,
-                                        pb,
-                                        phase: MapSortPhase::SortA,
-                                        width: 1,
-                                        left: 0,
-                                        i: 0,
-                                        j: 1,
-                                        scratch,
-                                    });
-                                    stack.push(CmpState::ComparePair(p0.0, p1.0));
-                                }
-                                None
-                            }
-                        } else {
-                            Some(Ordering::Equal)
-                        }
-                    }
-                    10 => Some(Ordering::Equal),
-                    12 => match (read_bitstring_data(src, a), read_bitstring_data(src, b)) {
-                        (Some(ba), Some(bb)) => Some(cmp_bitstrings(&ba, &bb)),
-                        _ => Some(a.0.cmp(&b.0)),
-                    },
-                    _ => Some(a.0.cmp(&b.0)),
-                };
-                if let Some(c) = ord_opt {
-                    if c != Ordering::Equal {
-                        // The first decisive field completes this comparison.
-                        while let Some(CmpState::ComparePair(_, _)) = stack.last() {
-                            stack.pop();
-                        }
-                        if stack.is_empty() {
-                            return c;
-                        }
-                    }
-                    last_ord = c;
-                }
-            }
-        }
-    }
-    last_ord
 }
 
 // ============================================================================
@@ -2045,7 +1105,9 @@ fn encode_term_body_with_cache(
                             let len32 = u32::try_from(pairs.len())
                                 .map_err(|_| EtfEncodeErr::SystemLimit)?;
                             if opts.deterministic && pairs.len() > 1 {
-                                sort_pairs_iter(src, Some(atoms), Some(ctx), None, &mut pairs);
+                                pairs.sort_by(|(ka, _), (kb, _)| {
+                                    beam_cmp_in_source(src, Some(atoms), *ka, *kb, true)
+                                });
                             }
                             out.push(TAG_MAP_EXT);
                             out.extend_from_slice(&len32.to_be_bytes());
@@ -3067,13 +2129,7 @@ pub(crate) fn build_hamt_in_heap_with_atoms(
     atoms: Option<&AtomTable>,
     pairs: &[(RawWord, RawWord)],
 ) -> RawWord {
-    build_hamt_iter_with_atoms(
-        &mut HeapMutArena::new(heap, None, None, None),
-        atoms,
-        None,
-        pairs,
-        atoms.and_then(AtomTable::fun_table),
-    )
+    build_hamt_iter(&mut HeapMutArena::new(heap, None, None, None), atoms, pairs)
 }
 
 impl RawWordSource for HeapMutArena<'_, '_> {
@@ -4676,16 +3732,17 @@ fn finalize_decoded_map(
     ctx: EtfContext<'_>,
     pairs: &mut [(RawWord, RawWord)],
 ) -> Result<RawWord, EtfDecodeErr> {
-    let funs = ctx.atoms.fun_table();
+    let atoms = Some(ctx.atoms);
     if pairs.len() > 1 {
         if pairs.len() <= MAX_FLATMAP_ARITY && pairs.iter().all(|(key, _)| key.is_atom()) {
             pairs.sort_unstable_by_key(|(key, _)| key.0);
         } else {
-            sort_pairs_iter(arena, None, Some(ctx), funs, pairs);
+            pairs.sort_by(|(ka, _), (kb, _)| beam_cmp_in_source(&*arena, atoms, *ka, *kb, true));
         }
+        // Only `=:=` keys tie in term order, so a repeated key sits next to its copy.
         for pair_win in pairs.array_windows::<2>() {
             let [(k0, _), (k1, _)] = pair_win;
-            if etf_term_eq_exact_with_ctx(arena, funs, Some(ctx), *k0, *k1) {
+            if beam_eq_exact_in_source(&*arena, atoms, *k0, *k1) {
                 return Err(EtfDecodeErr::BadArg);
             }
         }
@@ -4693,13 +3750,7 @@ fn finalize_decoded_map(
     if pairs.len() <= MAX_FLATMAP_ARITY {
         arena.alloc_flatmap(pairs)
     } else {
-        Ok(build_hamt_iter_with_atoms(
-            arena,
-            Some(ctx.atoms),
-            Some(ctx),
-            pairs,
-            funs,
-        ))
+        Ok(build_hamt_iter(arena, atoms, pairs))
     }
 }
 
@@ -4722,22 +3773,15 @@ enum HamtBuildTask {
 
 /// Builds DREAM's 32-way CHAMP large-map trie over `pairs` (unique keys) without recursion
 /// and with zero `TAG_CONS` leaf allocations.
-fn build_hamt_iter_with_atoms(
+fn build_hamt_iter(
     arena: &mut impl DecodeArena,
     atoms: Option<&AtomTable>,
-    ctx: Option<EtfContext<'_>>,
     pairs: &[(RawWord, RawWord)],
-    funs: Option<&FunIdentityTable>,
 ) -> RawWord {
+    let funs = atoms.and_then(AtomTable::fun_table);
     let mut entries: Vec<(u64, RawWord, RawWord)> = pairs
         .iter()
-        .map(|&(k, v)| {
-            (
-                crate::hamt::dream_map_hash64_with_funs(arena, k, funs),
-                k,
-                v,
-            )
-        })
+        .map(|&(k, v)| (crate::hamt::dream_map_hash64(arena, k, funs), k, v))
         .collect();
 
     let mut tasks = vec![HamtBuildTask::Build {
@@ -4788,7 +3832,7 @@ fn build_hamt_iter_with_atoms(
                     let pair_cnt = end.saturating_sub(start);
                     if let Some(slice) = entries.get_mut(start..end) {
                         slice.sort_by(|(_, ka, _), (_, kb, _)| {
-                            etf_map_key_cmp_with_ctx(arena, atoms, ctx, funs, *ka, *kb)
+                            beam_cmp_in_source(&*arena, atoms, *ka, *kb, true)
                         });
                     }
                     let mut coll_words = Vec::with_capacity(1 + 2 * pair_cnt);
@@ -5631,13 +4675,17 @@ mod wire_decode_tests {
                 let high = decode(1 << 14);
                 let high_again = decode(1 << 14);
                 assert!(crate::compare::beam_eq_exact_in_heap(
-                    heap, high, high_again
+                    heap, None, high, high_again
                 ));
-                assert!(!crate::compare::beam_eq_exact_in_heap(heap, low, high));
-                assert!(!etf_term_eq_exact(heap, low, high));
+                assert!(!crate::compare::beam_eq_exact_in_heap(
+                    heap, None, low, high
+                ));
+                assert!(!crate::compare::beam_eq_exact_in_source(
+                    heap, None, low, high
+                ));
                 assert_eq!(
-                    crate::compare::beam_cmp_in_heap(heap, low, high, true),
-                    Ordering::Less
+                    crate::compare::beam_cmp_in_heap(heap, None, low, high, true),
+                    core::cmp::Ordering::Less
                 );
             })
             .unwrap();
@@ -5723,9 +4771,11 @@ mod wire_decode_tests {
         owner
             .with_heap_mut(|heap| {
                 assert!(crate::compare::beam_eq_exact_in_heap(
-                    heap, roots[0], roots[1]
+                    heap, None, roots[0], roots[1]
                 ));
-                assert!(etf_term_eq_exact(heap, roots[0], roots[1]));
+                assert!(crate::compare::beam_eq_exact_in_source(
+                    heap, None, roots[0], roots[1]
+                ));
                 let encoded = encode_etf_v131(
                     heap,
                     roots[0],
@@ -6027,7 +5077,10 @@ mod wire_decode_tests {
             RawWord::local_pid(0, 0, 1),
             &[RawWord::small(2)],
         );
-        assert_eq!(etf_map_key_cmp(&arena, Some(&atoms), a, b), Ordering::Less);
+        assert_eq!(
+            crate::compare::beam_cmp_in_source(&arena, Some(&atoms), a, b, true),
+            core::cmp::Ordering::Less
+        );
         let uniq = slab.words[a.ptr_index() + 4];
         let partial = slab.alloc_obj(
             TAG_BOXED,

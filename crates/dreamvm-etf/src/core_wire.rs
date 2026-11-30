@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use dreamvm_core_heap::ProcWordVec;
+use dreamvm_core_heap::compare::beam_cmp_in_source;
 use dreamvm_core_heap::etf_wire::{
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
     EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, ExportEntries,
@@ -25,7 +26,7 @@ use dreamvm_core_heap::etf_wire::{
     TAG_SMALL_ATOM_UTF8_EXT, TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT,
     TAG_STRING_EXT, TAG_V4_PORT_EXT, collect_map_pairs_iter, decode_etf_fast_probe,
     decode_etf_v131_to_detached_checked, decode_etf_v131_to_heap_checked, encode_etf_fast_probe,
-    etf_map_key_cmp, local_ref_wire_numbers,
+    local_ref_wire_numbers,
 };
 use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_proc_vec};
 use dreamvm_core_word::{
@@ -640,7 +641,7 @@ impl CoreTermEncoder {
                     let len32 = u32::try_from(pairs.len()).map_err(|_| CoreEtfErr::SystemLimit)?;
                     if deterministic && pairs.len() > 1 {
                         pairs.sort_by(|(ka, _), (kb, _)| {
-                            etf_map_key_cmp(src, Some(ctx.atoms), *ka, *kb)
+                            beam_cmp_in_source(src, Some(ctx.atoms), *ka, *kb, true)
                         });
                     }
                     out.push(TAG_MAP_EXT);

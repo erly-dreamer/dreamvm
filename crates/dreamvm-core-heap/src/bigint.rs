@@ -2299,7 +2299,7 @@ mod p10_mul_tests {
                 let p = bigint_mul(heap, a, RawWord::small(1_000_000_007)).unwrap();
                 let expected = mul_schoolbook_u64(&a_limbs, &[1_000_000_007]);
                 let p_expected = from_sign_and_limbs(heap, false, &expected);
-                assert!(crate::compare::beam_eq_exact_in_heap(heap, p, p_expected));
+                assert!(crate::compare::beam_eq_exact_in_heap(heap, None, p, p_expected));
 
                 // Karatsuba (`>= 32` limbs) + schoolbook across `0..=500` limbs, sparse powers
                 // of two, all-ones carry chains, negative signs, and unbalanced splits.
@@ -2358,7 +2358,7 @@ mod p10_mul_tests {
                             };
                             let want = from_sign_and_limbs(heap, neg_a ^ neg_b, &ref_limbs);
                             assert!(
-                                crate::compare::beam_eq_exact_in_heap(heap, got, want),
+                                crate::compare::beam_eq_exact_in_heap(heap, None, got, want),
                                 "mismatch for ({na}, {nb}) pattern={pattern} signs=({neg_a}, {neg_b})"
                             );
                         }

@@ -1623,7 +1623,7 @@ impl<'a> LowerCtx<'a> {
             LiteralSnapshot::from_words(&self.lit_words),
         );
         let (mut root, ov) = owner
-            .with_heap_mut(|heap| alloc_hamt_from_pairs(heap, kv))
+            .with_heap_mut(|heap| alloc_hamt_from_pairs(heap, Some(self.atoms), kv))
             .expect("valid scratch HAMT owner");
         if ov.is_some() {
             owner.collect_minor(core::slice::from_mut(&mut root), ov.as_ref());

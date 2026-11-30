@@ -660,12 +660,13 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
             for i in 0..40 {
                 let extra_k = RawWord::atom(atoms.intern(&format!("socket_extra_{i}")));
                 socket_hamt =
-                    hamt_insert_raw(&mut ctx.heap, socket_hamt, extra_k, RawWord::small(i))
+                    hamt_insert_raw(&mut ctx.heap, None, socket_hamt, extra_k, RawWord::small(i))
                         .expect("hamt insert");
             }
             let v_alpha = alloc_binary_raw(&mut ctx.heap, b"hamt_view");
             socket_hamt = hamt_insert_raw(
                 &mut ctx.heap,
+                None,
                 socket_hamt,
                 RawWord::atom(atoms.intern("alpha")),
                 v_alpha,
@@ -673,6 +674,7 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
             .expect("insert alpha");
             socket_hamt = hamt_insert_raw(
                 &mut ctx.heap,
+                None,
                 socket_hamt,
                 RawWord::atom(atoms.intern("flag")),
                 RawWord::atom(ATOM_FALSE),
@@ -680,6 +682,7 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
             .expect("insert flag");
             socket_hamt = hamt_insert_raw(
                 &mut ctx.heap,
+                None,
                 socket_hamt,
                 RawWord::atom(atoms.intern("zebra")),
                 RawWord::small(500),
@@ -689,13 +692,19 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
             let mut payload_hamt = alloc_empty_hamt_raw(&mut ctx.heap);
             for i in 0..40 {
                 let bk = alloc_binary_raw(&mut ctx.heap, format!("noise_{i}").as_bytes());
-                payload_hamt = hamt_insert_raw(&mut ctx.heap, payload_hamt, bk, RawWord::small(i))
-                    .expect("insert noise");
+                payload_hamt =
+                    hamt_insert_raw(&mut ctx.heap, None, payload_hamt, bk, RawWord::small(i))
+                        .expect("insert noise");
             }
             let delta_k = alloc_binary_raw(&mut ctx.heap, b"delta");
-            payload_hamt =
-                hamt_insert_raw(&mut ctx.heap, payload_hamt, delta_k, RawWord::small(55))
-                    .expect("insert delta");
+            payload_hamt = hamt_insert_raw(
+                &mut ctx.heap,
+                None,
+                payload_hamt,
+                delta_k,
+                RawWord::small(55),
+            )
+            .expect("insert delta");
 
             let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
             let ev_w = alloc_binary_raw(&mut ctx.heap, b"custom-bump");
@@ -829,11 +838,11 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
                 .expect("mount tuple tail");
             let assigns_map = tup_tail[3];
             assert_eq!(
-                flatmap_or_hamt_get_in_heap(&ctx.heap, assigns_map, RawWord::atom(zeta_id)),
+                flatmap_or_hamt_get_in_heap(&ctx.heap, None, assigns_map, RawWord::atom(zeta_id)),
                 Ok(RawWord::small(55))
             );
             let alpha_found =
-                flatmap_or_hamt_get_in_heap(&ctx.heap, assigns_map, RawWord::atom(alpha_id))
+                flatmap_or_hamt_get_in_heap(&ctx.heap, None, assigns_map, RawWord::atom(alpha_id))
                     .expect("alpha found in flatmap");
             assert_ne!(alpha_found, RawWord::small(55));
             res
@@ -880,6 +889,7 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
         assert_eq!(
             map_get_general(
                 &read,
+                None,
                 assigns_map,
                 RawWord::atom(zeta_id),
                 Some(&mut ic_zeta)
@@ -888,6 +898,7 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
         );
         let alpha_w = map_get_general(
             &read,
+            None,
             assigns_map,
             RawWord::atom(alpha_id),
             Some(&mut ic_alpha),

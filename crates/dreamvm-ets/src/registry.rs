@@ -1474,7 +1474,7 @@ impl CoreEtsTable {
             let key = tuple_element_1based(heap, orig_row, self.keypos_1based)?;
             if !unique_keys
                 .iter()
-                .any(|&existing| beam_eq_exact_in_heap(heap, existing, key))
+                .any(|&existing| beam_eq_exact_in_heap(heap, Some(atoms), existing, key))
             {
                 unique_keys.push(key);
             }
@@ -1489,7 +1489,7 @@ impl CoreEtsTable {
                 let mut replacement = orig;
                 let mut did_replace = false;
                 for (m_orig, m_new, used) in &mut matched {
-                    if !*used && beam_eq_exact_in_heap(heap, orig, *m_orig) {
+                    if !*used && beam_eq_exact_in_heap(heap, Some(atoms), orig, *m_orig) {
                         *used = true;
                         replacement = *m_new;
                         did_replace = true;
@@ -3903,7 +3903,9 @@ fn ordered_key_bounds(
     }
     match (boundness, least, most) {
         (3, ..) => KeyBounds::Impossible,
-        (2, Some(l), Some(m)) if term_eq_exact_cross(heap, l, heap, m) => KeyBounds::Bound(l),
+        (2, Some(l), Some(m)) if term_eq_exact_cross(heap, l, heap, m, Some(atoms)) => {
+            KeyBounds::Bound(l)
+        }
         (1 | 2, Some(least), Some(most)) => KeyBounds::Partly { least, most },
         _ => KeyBounds::Unbound,
     }
@@ -4664,7 +4666,7 @@ fn head_pat_matches_body_expr_exact(
         }
         if let Some(const_lit) = expr_is_const_literal(heap, atoms, be) {
             if pattern_has_no_match_vars(heap, atoms, hp)
-                && beam_eq_exact_in_heap(heap, hp, const_lit)
+                && beam_eq_exact_in_heap(heap, Some(atoms), hp, const_lit)
             {
                 continue;
             }
@@ -4819,7 +4821,7 @@ fn validate_select_replace_keeps_key(
             let body_key = tuple_element_1based(heap, const_val, keypos_1based)?;
             if contains_map(heap, body_key)
                 || !pattern_has_no_match_vars(heap, atoms, head_key)
-                || !beam_eq_exact_in_heap(heap, head_key, body_key)
+                || !beam_eq_exact_in_heap(heap, Some(atoms), head_key, body_key)
             {
                 return Err(HeapErr::BadArg);
             }
@@ -5070,11 +5072,7 @@ fn rewrite_expr_whole_row_iter(
                         &pairs,
                     )?
                 } else {
-                    dreamvm_core_heap::hamt::alloc_hamt_from_pairs_with_atoms(
-                        heap,
-                        Some(atoms),
-                        &pairs,
-                    )
+                    dreamvm_core_heap::hamt::alloc_hamt_from_pairs(heap, Some(atoms), &pairs)
                 };
                 vals.push(map_w);
             }

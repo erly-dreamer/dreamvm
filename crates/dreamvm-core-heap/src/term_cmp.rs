@@ -9,9 +9,7 @@ use dreamvm_core_word::{
     AtomTable, BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_MASK,
 };
 
-use crate::compare::{
-    beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact, beam_eq_exact_with_atom_table,
-};
+use crate::compare::{beam_cmp, beam_eq_arith, beam_eq_exact};
 use crate::region::TurnRead;
 
 /// Exact `i64 <-> f64` numeric comparison without precision loss above `2^53`.
@@ -22,25 +20,24 @@ pub fn cmp_i64_f64(i: i64, f: f64) -> Ordering {
 
 /// Exact structural equality (`=:=`), preserving `1 =/= 1.0` and `+0.0 =/= -0.0` (OTP 27+/29).
 #[inline]
-pub fn term_eq_exact<'a, 'turn>(read: &'a TurnRead<'a, 'turn>, a: RawWord, b: RawWord) -> bool {
-    beam_eq_exact(*read, a, b)
-}
-
-/// Exact structural equality (`=:=`) resolving local closures via `AtomTable::fun_table()`.
-#[inline]
-pub fn term_eq_exact_with_atoms<'a, 'turn>(
+pub fn term_eq_exact<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     atoms: Option<&AtomTable>,
     a: RawWord,
     b: RawWord,
 ) -> bool {
-    beam_eq_exact_with_atom_table(*read, atoms, a, b)
+    beam_eq_exact(*read, atoms, a, b)
 }
 
 /// Arithmetic-coercing structural equality (`==`), where `1 == 1.0` and `+0.0 == -0.0`.
 #[inline]
-pub fn term_eq_arith<'a, 'turn>(read: &'a TurnRead<'a, 'turn>, a: RawWord, b: RawWord) -> bool {
-    beam_eq_arith(*read, a, b)
+pub fn term_eq_arith<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    atoms: Option<&AtomTable>,
+    a: RawWord,
+    b: RawWord,
+) -> bool {
+    beam_eq_arith(*read, atoms, a, b)
 }
 
 /// Global Erlang term order (`number < atom < reference < fun < port < pid < tuple < map < nil < list < bitstring`).
@@ -54,7 +51,7 @@ pub fn term_cmp_erlang<'a, 'turn>(
     if ((a.0 | b.0) & TAG_MASK) == 0 {
         return (a.0 as i64).cmp(&(b.0 as i64));
     }
-    beam_cmp_with_atom_table(*read, atoms, a, b, false)
+    beam_cmp(*read, atoms, a, b, false)
 }
 
 /// OTP map-key order (`Integer < Float`, `-0.0 < +0.0`).
@@ -68,7 +65,7 @@ pub fn map_key_cmp<'a, 'turn>(
     if ((a.0 | b.0) & TAG_MASK) == 0 {
         return (a.0 as i64).cmp(&(b.0 as i64));
     }
-    beam_cmp_with_atom_table(*read, atoms, a, b, true)
+    beam_cmp(*read, atoms, a, b, true)
 }
 
 /// The number of entries in a map, read from its header (a flatmap) or head node (a trie);
@@ -92,23 +89,13 @@ pub fn collect_map_pairs(read: &TurnRead<'_, '_>, map: RawWord) -> Vec<(RawWord,
 /// Exact-equality (`=:=`) map lookup supporting `FlatMap`, large-map trie, and compound keys.
 pub fn map_get_general<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
-    map: RawWord,
-    key: RawWord,
-    ic_slot: Option<&mut u32>,
-) -> Result<Option<RawWord>, crate::region::HeapErr> {
-    map_get_general_with_atoms(read, None, map, key, ic_slot)
-}
-
-/// [`map_get_general`] resolving local closure keys via `AtomTable::fun_table()`.
-pub fn map_get_general_with_atoms<'a, 'turn>(
-    read: &'a TurnRead<'a, 'turn>,
     atoms: Option<&AtomTable>,
     map: RawWord,
     key: RawWord,
     ic_slot: Option<&mut u32>,
 ) -> Result<Option<RawWord>, crate::region::HeapErr> {
     use crate::flatmap::map_get_atom;
-    use crate::hamt::hamt_get_with_atoms;
+    use crate::hamt::hamt_get;
     use crate::region::HeapErr;
 
     if map.tag() != TAG_BOXED {
@@ -148,13 +135,13 @@ pub fn map_get_general_with_atoms<'a, 'turn>(
                 return Err(HeapErr::BadMap);
             };
             for (&k, &v) in keys.iter().zip(vals.iter()) {
-                if term_eq_exact_with_atoms(read, atoms, k, key) {
+                if term_eq_exact(read, atoms, k, key) {
                     return Ok(Some(v));
                 }
             }
             Ok(None)
         }
-        HDR_HAMT_NODE => Ok(hamt_get_with_atoms(
+        HDR_HAMT_NODE => Ok(hamt_get(
             read,
             atoms,
             BrandWord::from_raw_unchecked_brand(map),

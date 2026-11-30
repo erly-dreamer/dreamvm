@@ -554,7 +554,7 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &Term) -> 
             for (k, v) in pairs {
                 let kw = alloc_etf_in_heap(heap, atoms, k);
                 let vw = alloc_etf_in_heap(heap, atoms, v);
-                acc = map_put_raw(heap, acc, kw, vw).expect("valid ETF map insert");
+                acc = map_put_raw(heap, None, acc, kw, vw).expect("valid ETF map insert");
             }
             acc
         }

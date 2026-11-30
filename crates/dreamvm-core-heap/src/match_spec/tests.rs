@@ -221,6 +221,7 @@ fn structured_tuple_projection_resolves_compound_constant() {
                 .unwrap();
             assert!(crate::compare::beam_eq_exact_in_heap(
                 heap,
+                None,
                 interpreted,
                 expected
             ));
@@ -228,7 +229,7 @@ fn structured_tuple_projection_resolves_compound_constant() {
                 .eval_row_to_heap(&row, &mut state, Some(&atoms), &host, heap)
                 .unwrap();
             assert!(
-                crate::compare::beam_eq_exact_in_heap(heap, structured, interpreted),
+                crate::compare::beam_eq_exact_in_heap(heap, None, structured, interpreted),
                 "structured tuple projection differs from the interpreter"
             );
         })
@@ -238,7 +239,7 @@ fn structured_tuple_projection_resolves_compound_constant() {
 #[test]
 fn table_specs_compare_local_and_wire_funs_by_identity() {
     use dreamvm_core_word::{
-        CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_WIRE_FUN, FunIdentity, FunIdentityTable,
+        CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_WIRE_FUN, FunIdentity, FunIdentityTable, FunLambda,
     };
 
     let atoms = AtomTable::new();
@@ -248,7 +249,13 @@ fn table_specs_compare_local_and_wire_funs_by_identity() {
         42,
         FunIdentity {
             module_atom: module,
-            lambdas: vec![(7, 11)].into(),
+            uniq: [0; 16],
+            lambdas: vec![FunLambda {
+                index: 7,
+                old_uniq: 11,
+                arity: 1,
+            }]
+            .into(),
         },
     );
     atoms.attach_fun_table(funs);

@@ -30,16 +30,14 @@ use dreamvm_core_heap::cold_resources::{
     ResourceDtor, SharedColdResourceTable, alloc_cold_handle_in_heap,
     alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
 };
-use dreamvm_core_heap::compare::{
-    beam_cmp_in_heap_with_atom_table, beam_eq_arith_in_heap, beam_eq_exact_in_heap,
-};
+use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_arith_in_heap, beam_eq_exact_in_heap};
 use dreamvm_core_heap::etf_wire::{RawWordSource, collect_map_pairs_iter, local_ref_wire_numbers};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
     alloc_flatmap_pairs_with_atoms_raw, alloc_flatmap_sharing_keys,
     alloc_flatmap_with_descriptor_raw, flatmap_keys_word,
 };
-use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs_with_atoms, map_put_raw};
+use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, map_put_raw};
 use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
@@ -916,7 +914,7 @@ impl<'a> NifTerm<'a> {
             return false;
         }
         let st = self.env.0.state.borrow();
-        beam_eq_exact_in_heap(&st.heap, self.raw, other.raw)
+        beam_eq_exact_in_heap(&st.heap, Some(st.atoms), self.raw, other.raw)
     }
 
     /// Arithmetic Erlang equality (`==`, where `1 == 1.0` and `+0.0 == -0.0`).
@@ -926,7 +924,7 @@ impl<'a> NifTerm<'a> {
             return false;
         }
         let st = self.env.0.state.borrow();
-        beam_eq_arith_in_heap(&st.heap, self.raw, other.raw)
+        beam_eq_arith_in_heap(&st.heap, Some(st.atoms), self.raw, other.raw)
     }
 
     /// Exact total Erlang ordering (`Integer < Float`, `-0.0 < +0.0`, consistent with `=:=`).
@@ -937,7 +935,7 @@ impl<'a> NifTerm<'a> {
             "cannot compare NifTerms from distinct Envs"
         );
         let st = self.env.0.state.borrow();
-        beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), self.raw, other.raw, true)
+        beam_cmp_in_heap(&st.heap, Some(st.atoms), self.raw, other.raw, true)
     }
 
     /// Standard Erlang `<` / `>` / `==` comparison across all 11 Erlang term ranks (`exact = false`).
@@ -948,7 +946,7 @@ impl<'a> NifTerm<'a> {
             "cannot compare NifTerms from distinct Envs"
         );
         let st = self.env.0.state.borrow();
-        beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), self.raw, other.raw, false)
+        beam_cmp_in_heap(&st.heap, Some(st.atoms), self.raw, other.raw, false)
     }
 
     pub fn atom_to_string(self) -> NifResult<String> {
@@ -1150,12 +1148,14 @@ impl<'a> NifTerm<'a> {
             pairs.push((k.in_env(env).raw, v.in_env(env).raw));
         }
         let mut st = env.0.state.borrow_mut();
-        for (i, (ki, _)) in pairs.iter().enumerate() {
-            for (kj, _) in pairs.iter().skip(i + 1) {
-                if beam_eq_exact_in_heap(&st.heap, *ki, *kj) {
-                    return Err(NifError::BadArg);
-                }
-            }
+        let mut keys: Vec<RawWord> = pairs.iter().map(|&(k, _)| k).collect();
+        keys.sort_by(|a, b| beam_cmp_in_heap(&st.heap, Some(st.atoms), *a, *b, true));
+        // Only `=:=` keys tie in term order, so a repeated key sits next to its copy.
+        if keys
+            .array_windows::<2>()
+            .any(|[a, b]| beam_eq_exact_in_heap(&st.heap, Some(st.atoms), *a, *b))
+        {
+            return Err(NifError::BadArg);
         }
         let raw = build_map_from_unique_pairs(&mut st, pairs)?;
         Ok(Self { env, raw })
@@ -1169,7 +1169,8 @@ impl<'a> NifTerm<'a> {
     pub fn map_get(self, key: impl Encoder) -> NifResult<NifTerm<'a>> {
         let key_term = key.encode(self.env);
         let st = self.env.0.state.borrow();
-        let val = map_lookup_in_state(&st.heap, self.raw, key_term.raw)?.ok_or(NifError::BadArg)?;
+        let val = map_lookup_in_state(&st.heap, st.atoms, self.raw, key_term.raw)?
+            .ok_or(NifError::BadArg)?;
         Ok(NifTerm {
             env: self.env,
             raw: val,
@@ -1189,7 +1190,7 @@ impl<'a> NifTerm<'a> {
         let mut st = self.env.0.state.borrow_mut();
         let mut pairs = collect_map_pairs_in_heap(&st.heap, self.raw)?;
         let orig_len = pairs.len();
-        pairs.retain(|(k, _)| !beam_eq_exact_in_heap(&st.heap, *k, key_term.raw));
+        pairs.retain(|(k, _)| !beam_eq_exact_in_heap(&st.heap, Some(st.atoms), *k, key_term.raw));
         if pairs.len() == orig_len {
             return Ok(self);
         }
@@ -1204,7 +1205,7 @@ impl<'a> NifTerm<'a> {
         let mut pairs = collect_map_pairs_in_heap(&st.heap, self.raw)?;
         let Some((_, slot)) = pairs
             .iter_mut()
-            .find(|(k, _)| beam_eq_exact_in_heap(&st.heap, *k, key_term.raw))
+            .find(|(k, _)| beam_eq_exact_in_heap(&st.heap, Some(st.atoms), *k, key_term.raw))
         else {
             return Err(NifError::BadArg);
         };
@@ -1279,6 +1280,7 @@ fn collect_map_pairs_in_heap(
 
 fn map_lookup_in_state(
     heap: &HeapMut<'_>,
+    atoms: &AtomTable,
     map: RawWord,
     key: RawWord,
 ) -> NifResult<Option<RawWord>> {
@@ -1300,14 +1302,16 @@ fn map_lookup_in_state(
             let keys = kt_tail.get(1..1 + arity).ok_or(NifError::BadArg)?;
             let vals = tail.get(2..2 + arity).ok_or(NifError::BadArg)?;
             for (&k, &v) in keys.iter().zip(vals.iter()) {
-                if beam_eq_exact_in_heap(heap, k, key) {
+                if beam_eq_exact_in_heap(heap, Some(atoms), k, key) {
                     return Ok(Some(v));
                 }
             }
             Ok(None)
         }
         // One trie layout and hash for every large map: core-heap's OTP `HAMT`.
-        HDR_HAMT_NODE => Ok(dreamvm_core_heap::hamt::hamt_get_in_heap(heap, map, key).ok()),
+        HDR_HAMT_NODE => {
+            Ok(dreamvm_core_heap::hamt::hamt_get_in_heap(heap, Some(atoms), map, key).ok())
+        }
         _ => Err(NifError::BadArg),
     }
 }
@@ -1349,14 +1353,15 @@ fn map_put_in_state(
             }
         };
         if all_imm_canon {
-            return map_put_raw(&mut st.heap, map, key, val).map_err(NifError::from_heap_err);
+            return map_put_raw(&mut st.heap, Some(st.atoms), map, key, val)
+                .map_err(NifError::from_heap_err);
         }
     }
 
     let mut pairs = collect_map_pairs_in_heap(&st.heap, map)?;
     if let Some((_, existing_val)) = pairs
         .iter_mut()
-        .find(|(k, _)| beam_eq_exact_in_heap(&st.heap, *k, key))
+        .find(|(k, _)| beam_eq_exact_in_heap(&st.heap, Some(st.atoms), *k, key))
     {
         *existing_val = val;
         if flatmap_keys_word(&st.heap, map).is_some() {
@@ -1385,7 +1390,7 @@ fn build_map_from_unique_pairs(
             pairs.sort_unstable_by_key(|(k, _)| k.0);
         } else {
             pairs.sort_by(|(ka, _), (kb, _)| {
-                beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), *ka, *kb, true)
+                beam_cmp_in_heap(&st.heap, Some(st.atoms), *ka, *kb, true)
             });
         }
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
@@ -1398,7 +1403,7 @@ fn build_map_from_unique_pairs(
 
     let mut map = dreamvm_core_heap::hamt::alloc_empty_hamt_raw(&mut st.heap);
     for (k, v) in pairs {
-        map = dreamvm_core_heap::hamt::hamt_insert_raw(&mut st.heap, map, k, v)
+        map = dreamvm_core_heap::hamt::hamt_insert_raw(&mut st.heap, Some(st.atoms), map, k, v)
             .map_err(NifError::from_heap_err)?;
     }
     Ok(map)
@@ -3059,7 +3064,7 @@ fn copy_dag_iterative(
                         return Err(NifError::BadArg);
                     };
                     let out = if is_hamt || pairs.len() > MAX_FLATMAP_ARITY {
-                        alloc_hamt_from_pairs_with_atoms(heap, Some(dst_atoms), &pairs)
+                        alloc_hamt_from_pairs(heap, Some(dst_atoms), &pairs)
                     } else {
                         alloc_flatmap_pairs_with_atoms_raw(heap, Some(dst_atoms), &pairs)
                             .map_err(NifError::from_heap_err)?
@@ -3718,15 +3723,17 @@ where
             encoded.push((k.encode(env).raw, v.encode(env).raw));
         }
         let mut st = env.0.state.borrow_mut();
+        // A stable sort brings `=:=` encodings together in iteration order; the last wins.
+        encoded.sort_by(|(a, _), (b, _)| beam_cmp_in_heap(&st.heap, Some(st.atoms), *a, *b, true));
         let mut unique_pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(encoded.len());
         for (k, v) in encoded {
-            if let Some((_, existing_v)) = unique_pairs
-                .iter_mut()
-                .find(|(ek, _)| beam_eq_exact_in_heap(&st.heap, *ek, k))
-            {
-                *existing_v = v;
-            } else {
-                unique_pairs.push((k, v));
+            match unique_pairs.last_mut() {
+                Some((last, existing_v))
+                    if beam_eq_exact_in_heap(&st.heap, Some(st.atoms), *last, k) =>
+                {
+                    *existing_v = v;
+                }
+                _ => unique_pairs.push((k, v)),
             }
         }
         match build_map_from_unique_pairs(&mut st, unique_pairs) {

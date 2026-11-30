@@ -516,13 +516,10 @@ pub mod term_size;
 #[forbid(unsafe_code)]
 pub mod term_printer;
 
-pub use compare::{beam_eq_exact_in_heap_with_atom_table, beam_eq_exact_with_atom_table};
-pub use ets_full::hash_term_exact_with_funs;
-pub use hamt::{
-    hamt_get_in_heap_with_atoms, hamt_get_with_atoms, hamt_insert_raw_with_atoms,
-    hamt_remove_raw_with_atoms,
-};
-pub use term_cmp::term_eq_exact_with_atoms;
+pub use compare::{beam_eq_exact, beam_eq_exact_in_heap};
+pub use ets_full::hash_term_exact;
+pub use hamt::{hamt_get, hamt_get_in_heap, hamt_insert_raw, hamt_remove_raw};
+pub use term_cmp::term_eq_exact;
 
 pub use match_spec::{
     CompiledMatchSpecAccel, MATCH_SPEC_JIT_HOT_THRESHOLD, MS_JIT_FALLBACK_INTERP,

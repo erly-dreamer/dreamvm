@@ -408,7 +408,7 @@ pub(crate) fn intern(
         let mut heap = RegionOwner::with_capacity(64, 0);
         let a = existing.materialize_into(&mut heap);
         let b = state.materialize_into(&mut heap);
-        crate::beam_ops::eq_exact(&heap, a, b)
+        crate::beam_ops::eq_exact(&heap, None, a, b)
     };
     let handle = dir
         .trace_registry

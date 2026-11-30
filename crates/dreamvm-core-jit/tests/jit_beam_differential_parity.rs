@@ -11,7 +11,7 @@ static ORIGIN_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::beam_ops::{BeamExecResult, execute_beam_mfa};
-use dreamvm_core_heap::ets_full::term_eq_exact_cross_with_atoms;
+use dreamvm_core_heap::ets_full::term_eq_exact_cross;
 use dreamvm_core_heap::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_jit::JitEngine;
 use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord};
@@ -103,7 +103,7 @@ fn terms_exact_eq(
                 .exec
                 .heap
                 .with_turn_read(b, |read_b, _| {
-                    term_eq_exact_cross_with_atoms(read_a, a, read_b, b, Some(atoms))
+                    term_eq_exact_cross(read_a, a, read_b, b, Some(atoms))
                 })
                 .expect("turn read of the JIT term")
         })

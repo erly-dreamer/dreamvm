@@ -22,7 +22,7 @@ use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ResourceArc, ResourceDtor, alloc_cold_handle_in_heap,
     read_cold_handle_in_heap,
 };
-use dreamvm_core_heap::compare::{beam_cmp_in_heap_with_atom_table, beam_eq_exact_in_heap};
+use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_exact_in_heap};
 use dreamvm_core_heap::etf_wire::collect_map_pairs_iter;
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
@@ -291,9 +291,7 @@ pub fn build_map_from_unique_pairs(
         if pairs.iter().all(|(k, _)| k.is_atom()) {
             pairs.sort_unstable_by_key(|(k, _)| k.0);
         } else {
-            pairs.sort_by(|(ka, _), (kb, _)| {
-                beam_cmp_in_heap_with_atom_table(heap, Some(atoms), *ka, *kb, true)
-            });
+            pairs.sort_by(|(ka, _), (kb, _)| beam_cmp_in_heap(heap, Some(atoms), *ka, *kb, true));
         }
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
@@ -305,7 +303,7 @@ pub fn build_map_from_unique_pairs(
 
     let mut map = alloc_empty_hamt_raw(heap);
     for (k, v) in pairs {
-        map = hamt_insert_raw(heap, map, k, v).map_err(BifErr::from_heap_err)?;
+        map = hamt_insert_raw(heap, Some(atoms), map, k, v).map_err(BifErr::from_heap_err)?;
     }
     Ok(map)
 }
@@ -952,21 +950,19 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         if pairs.len() > MAX_CONTAINER_LEN {
             return Err(BifErr::SystemLimit);
         }
-        let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(pairs.len());
-        for &(kr, vr) in pairs {
-            if is_immediate_word(kr) {
-                if let Some((_, existing_v)) = unique.iter_mut().find(|(ek, _)| *ek == kr) {
+        // A stable sort brings `=:=` keys together in input order; the last one wins.
+        let heap = &self.ctx.heap;
+        let atoms = Some(self.atoms);
+        let mut sorted = pairs.to_vec();
+        sorted.sort_by(|(a, _), (b, _)| beam_cmp_in_heap(heap, atoms, *a, *b, true));
+        let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(sorted.len());
+        for (kr, vr) in sorted {
+            match unique.last_mut() {
+                Some((last, existing_v)) if beam_eq_exact_in_heap(heap, atoms, *last, kr) => {
                     *existing_v = vr;
-                    continue;
                 }
-            } else if let Some((_, existing_v)) = unique
-                .iter_mut()
-                .find(|(ek, _)| beam_eq_exact_in_heap(&self.ctx.heap, *ek, kr))
-            {
-                *existing_v = vr;
-                continue;
+                _ => unique.push((kr, vr)),
             }
-            unique.push((kr, vr));
         }
         build_map_from_unique_pairs(&mut self.ctx.heap, self.atoms, unique)
     }

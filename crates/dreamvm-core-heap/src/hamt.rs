@@ -28,7 +28,7 @@ use dreamvm_core_word::{
 };
 
 use crate::ProcWordVec;
-use crate::compare::{ClosureHashParts, closure_hash_parts};
+use crate::compare::{FunKey, WordSrc};
 use crate::etf_wire::RawWordSource;
 use crate::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_with_atoms_raw, alloc_flatmap_with_descriptor_raw,
@@ -444,16 +444,10 @@ pub fn binary_key_hash(bytes: &[u8]) -> u64 {
     splitmix64(hash_bytes_state(bytes, bytes.len().wrapping_mul(8)))
 }
 
-/// Zero-transcode 64-bit value hash for DREAM's 32-way CHAMP `HAMT`.
+/// Zero-transcode 64-bit value hash for DREAM's 32-way CHAMP `HAMT`. `=:=` terms hash
+/// alike when `funs` is the VM's fun table, which identifies a loaded fun with its decoded copy.
 #[inline]
-pub fn dream_map_hash64(src: &impl RawWordSource, key: RawWord) -> u64 {
-    dream_map_hash64_with_funs(src, key, None)
-}
-
-/// Zero-transcode 64-bit value hash for DREAM's 32-way CHAMP `HAMT`, resolving local
-/// closures through `funs` when present.
-#[inline]
-pub fn dream_map_hash64_with_funs(
+pub fn dream_map_hash64(
     src: &impl RawWordSource,
     key: RawWord,
     funs: Option<&FunIdentityTable>,
@@ -785,35 +779,10 @@ fn dream_map_hash64_compound(
                             }
                             HDR_CLOSURE => {
                                 state = mix_step(state, HASH_TAG_CLOSURE);
-                                match closure_hash_parts(tail, funs) {
-                                    ClosureHashParts::Ext { packed, arity } => {
-                                        state = mix_step(state, 1);
-                                        state = mix_step(state, packed);
-                                        state = mix_step(state, arity);
-                                    }
-                                    ClosureHashParts::Local {
-                                        module_atom,
-                                        index,
-                                        old_uniq,
-                                        env,
-                                    } => {
-                                        state = mix_step(state, 2);
-                                        state = mix_step(state, u64::from(module_atom));
-                                        state = mix_step(state, index as u64);
-                                        state = mix_step(state, old_uniq as u64);
-                                        state = mix_step(state, env.len() as u64);
-                                        for &e in env.iter().rev() {
-                                            stack.push(HashWork::Term(e));
-                                        }
-                                    }
-                                    ClosureHashParts::Raw { hdr, packed, env } => {
-                                        state = mix_step(state, 3);
-                                        state = mix_step(state, hdr);
-                                        state = mix_step(state, packed);
-                                        for &e in env.iter().rev() {
-                                            stack.push(HashWork::Term(e));
-                                        }
-                                    }
+                                let key = FunKey::of(WordSrc(src), tail, funs);
+                                key.hash_words(|w| state = mix_step(state, w));
+                                for &e in key.env().iter().rev() {
+                                    stack.push(HashWork::Term(e));
                                 }
                             }
                             HDR_NATIVE_REC => {
@@ -843,13 +812,23 @@ fn dream_map_hash64_compound(
                                 state = mix_step(state, tail.get(1).map_or(0, |w| w.0));
                             }
                             HDR_EXTERNAL_ID => {
-                                let total = crate::region::decode_header_layout(hdr)
-                                    .map_or(1, |l| l.total_words);
                                 state = mix_step(state, HASH_TAG_EXT_ID);
-                                state = mix_step(state, hdr);
-                                if let Some(words) = tail.get(1..total) {
-                                    for &w in words {
-                                        state = mix_step(state, w.0);
+                                if let Some((slot, ids, _)) =
+                                    dreamvm_core_word::erly_bridge::external_ref_parts(tail)
+                                {
+                                    // `=:=` references hash alike whichever id count they carry.
+                                    state = mix_step(state, u64::from(slot.0));
+                                    for id in ids {
+                                        state = mix_step(state, u64::from(id));
+                                    }
+                                } else {
+                                    let total = crate::region::decode_header_layout(hdr)
+                                        .map_or(1, |l| l.total_words);
+                                    state = mix_step(state, hdr);
+                                    if let Some(words) = tail.get(1..total) {
+                                        for &w in words {
+                                            state = mix_step(state, w.0);
+                                        }
                                     }
                                 }
                             }
@@ -878,20 +857,10 @@ fn dream_map_hash64_compound(
 // 32-Way Dual-Bitmap CHAMP Lookup (`0` Leaf Pointer Chases)
 // ============================================================================
 
-/// Inline CHAMP lookup in a large map, resolving head inline `(K, V)` pairs in the same cache line
-/// without chasing a `TAG_CONS` leaf pointer.
+/// Inline CHAMP lookup of a key by `=:=` in a large map, resolving head inline `(K, V)` pairs
+/// in the same cache line without chasing a `TAG_CONS` leaf pointer.
 #[inline(always)]
 pub fn hamt_get<'a, 'turn>(
-    read: &TurnRead<'a, 'turn>,
-    map: BrandWord<'turn>,
-    key: BrandWord<'turn>,
-) -> Option<BrandWord<'turn>> {
-    hamt_get_with_atoms(read, None, map, key)
-}
-
-/// [`hamt_get`] resolving local closure keys via `AtomTable::fun_table()`.
-#[inline(always)]
-pub fn hamt_get_with_atoms<'a, 'turn>(
     read: &TurnRead<'a, 'turn>,
     atoms: Option<&AtomTable>,
     map: BrandWord<'turn>,
@@ -906,7 +875,7 @@ pub fn hamt_get_with_atoms<'a, 'turn>(
     if (hdr & 0x1FF) != CHAMP_HEAD_LOW9 {
         return None;
     }
-    let hash = dream_map_hash64_with_funs(read, key.raw(), atoms.and_then(AtomTable::fun_table));
+    let hash = dream_map_hash64(read, key.raw(), atoms.and_then(AtomTable::fun_table));
     let bit = 1u32 << (hash & HAMT_MASK);
     let datamap = (hdr >> 32) as u32;
     let kv_words = 2 * (datamap.count_ones() as usize);
@@ -944,9 +913,7 @@ fn hamt_keys_eq_with_atoms(
     a: RawWord,
     b: RawWord,
 ) -> bool {
-    a == b
-        || (((a.0 | b.0) & 0b110) != 0
-            && crate::term_cmp::term_eq_exact_with_atoms(read, atoms, a, b))
+    a == b || (((a.0 | b.0) & 0b110) != 0 && crate::term_cmp::term_eq_exact(read, atoms, a, b))
 }
 
 #[inline(never)]
@@ -1011,34 +978,20 @@ pub fn hamt_head_size(head: &[RawWord]) -> Option<usize> {
     usize::try_from(head.get(1)?.as_small()?).ok()
 }
 
-/// CHAMP lookup inside a `HeapMut` (supports `Young`, `Old`, `Literal`, and `OverflowScratch`).
+/// CHAMP lookup of a key by `=:=` inside a `HeapMut` (supports `Young`, `Old`, `Literal`,
+/// and `OverflowScratch`).
 pub fn hamt_get_in_heap(
-    heap: &HeapMut<'_>,
-    map_raw: RawWord,
-    target_key: RawWord,
-) -> Result<RawWord, HeapErr> {
-    hamt_get_in_heap_with_atoms(heap, None, map_raw, target_key)
-}
-
-/// [`hamt_get_in_heap`] resolving local closure keys via `AtomTable::fun_table()`.
-pub fn hamt_get_in_heap_with_atoms(
     heap: &HeapMut<'_>,
     atoms: Option<&AtomTable>,
     map_raw: RawWord,
     target_key: RawWord,
 ) -> Result<RawWord, HeapErr> {
-    let hash = dream_map_hash64_with_funs(heap, target_key, atoms.and_then(AtomTable::fun_table));
-    hamt_get_in_heap_with_hash_and_atoms(heap, atoms, map_raw, target_key, hash)
-}
-
-#[cfg(test)]
-#[inline(always)]
-pub(crate) fn hamt_keys_eq_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
-    hamt_keys_eq_in_heap_with_atoms(heap, None, a, b)
+    let hash = dream_map_hash64(heap, target_key, atoms.and_then(AtomTable::fun_table));
+    hamt_get_in_heap_with_hash(heap, atoms, map_raw, target_key, hash)
 }
 
 #[inline(always)]
-pub(crate) fn hamt_keys_eq_in_heap_with_atoms(
+pub(crate) fn hamt_keys_eq_in_heap(
     heap: &HeapMut<'_>,
     atoms: Option<&AtomTable>,
     a: RawWord,
@@ -1047,20 +1000,12 @@ pub(crate) fn hamt_keys_eq_in_heap_with_atoms(
     if ((a.0 | b.0) & 0b110) == 0 {
         a == b
     } else {
-        crate::compare::beam_eq_exact_in_heap_with_atom_table(heap, atoms, a, b)
+        crate::compare::beam_eq_exact_in_heap(heap, atoms, a, b)
     }
 }
 
+/// [`hamt_get_in_heap`] with the key's precomputed [`dream_map_hash64`].
 pub fn hamt_get_in_heap_with_hash(
-    heap: &HeapMut<'_>,
-    node: RawWord,
-    target_key: RawWord,
-    hash: u64,
-) -> Result<RawWord, HeapErr> {
-    hamt_get_in_heap_with_hash_and_atoms(heap, None, node, target_key, hash)
-}
-
-pub fn hamt_get_in_heap_with_hash_and_atoms(
     heap: &HeapMut<'_>,
     atoms: Option<&AtomTable>,
     mut node: RawWord,
@@ -1079,7 +1024,7 @@ pub fn hamt_get_in_heap_with_hash_and_atoms(
             HamtNodeView::Collision { inline_kvs, .. } => {
                 let (pairs, _) = inline_kvs.as_chunks::<2>();
                 for &[k, v] in pairs {
-                    if hamt_keys_eq_in_heap_with_atoms(heap, atoms, k, target_key) {
+                    if hamt_keys_eq_in_heap(heap, atoms, k, target_key) {
                         return Ok(v);
                     }
                 }
@@ -1098,7 +1043,7 @@ pub fn hamt_get_in_heap_with_hash_and_atoms(
                     let Some(pair) = inline_kvs.get(2 * slot..2 * slot + 2) else {
                         return Err(HeapErr::BadMap);
                     };
-                    return if hamt_keys_eq_in_heap_with_atoms(heap, atoms, pair[0], target_key) {
+                    return if hamt_keys_eq_in_heap(heap, atoms, pair[0], target_key) {
                         Ok(pair[1])
                     } else {
                         Err(HeapErr::BadKey)
@@ -1362,14 +1307,9 @@ pub fn alloc_empty_hamt_raw(heap: &mut HeapMut<'_>) -> RawWord {
     alloc_hamt_node(heap, champ_header(true, 0, 0), &[RawWord::small(0)])
 }
 
-/// Builds a 32-way CHAMP trie from unique `(key, val)` pairs.
-pub fn alloc_hamt_from_pairs(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
-    alloc_hamt_from_pairs_with_atoms(heap, None, pairs)
-}
-
-/// [`alloc_hamt_from_pairs`] resolving local closure keys via `AtomTable::fun_table()`
-/// and ordering collision buckets consistently with `atoms`.
-pub fn alloc_hamt_from_pairs_with_atoms(
+/// Allocates a large map from unique `(key, value)` pairs, ordering collision buckets in
+/// term order.
+pub fn alloc_hamt_from_pairs(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
     pairs: &[(RawWord, RawWord)],
@@ -1381,26 +1321,15 @@ pub fn alloc_hamt_from_pairs_with_atoms(
 // Zero-`Vec` Path-Copying CHAMP Insert, Update, & Canonical Remove (`O(log_32 N)`)
 // ============================================================================
 
-/// Path-copying persistent insert into a 32-way CHAMP trie (`0` `Vec` allocs on CHAMP nodes,
-/// `0` `TAG_CONS` leaf allocations).
+/// Path-copying insert of `key => val` into a large map, replacing a `=:=` key.
 pub fn hamt_insert_raw(
-    heap: &mut HeapMut<'_>,
-    root: RawWord,
-    key: RawWord,
-    val: RawWord,
-) -> Result<RawWord, HeapErr> {
-    hamt_insert_raw_with_atoms(heap, None, root, key, val)
-}
-
-/// [`hamt_insert_raw`] resolving local closure keys via `AtomTable::fun_table()`.
-pub fn hamt_insert_raw_with_atoms(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
     root: RawWord,
     key: RawWord,
     val: RawWord,
 ) -> Result<RawWord, HeapErr> {
-    let hash = dream_map_hash64_with_funs(heap, key, atoms.and_then(AtomTable::fun_table));
+    let hash = dream_map_hash64(heap, key, atoms.and_then(AtomTable::fun_table));
     Ok(hamt_insert_rec(heap, atoms, root, key, val, hash, 0, None)?
         .map_or(root, |(new_root, _)| new_root))
 }
@@ -1426,21 +1355,8 @@ pub fn hamt_insert_with_custom_hash_raw(
     Ok(inserted.map_or(root, |(new_root, _)| new_root))
 }
 
-/// Unified functional `maps:put(Key, Val, Map)`:
-/// - Updates or grows `FlatMap` up to `32` keys using stack buffers (`0` `Vec` allocs).
-/// - Automatically promotes **`FlatMap(32) -> CHAMP HAMT(33)`** when inserting a 33rd distinct key.
-/// - Path-copies 32-way CHAMP `HAMT` for all maps of size `>= 33`.
+/// `Map#{Key => Value}` on a flat or large map, replacing a `=:=` key.
 pub fn map_put_raw(
-    heap: &mut HeapMut<'_>,
-    map: RawWord,
-    key: RawWord,
-    val: RawWord,
-) -> Result<RawWord, HeapErr> {
-    map_put_raw_with_atoms(heap, None, map, key, val)
-}
-
-/// [`map_put_raw`] resolving local closure keys via `AtomTable::fun_table()`.
-pub fn map_put_raw_with_atoms(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
     map: RawWord,
@@ -1455,7 +1371,7 @@ pub fn map_put_raw_with_atoms(
     };
     let hdr = hdr_w.0;
     match hdr & HDR_SUBTAG_MASK {
-        HDR_HAMT_NODE => hamt_insert_raw_with_atoms(heap, atoms, map, key, val),
+        HDR_HAMT_NODE => hamt_insert_raw(heap, atoms, map, key, val),
         HDR_FLATMAP => {
             let arity = RawWord::header_payload(hdr);
             if arity > MAX_FLATMAP_ARITY {
@@ -1495,7 +1411,7 @@ pub fn map_put_raw_with_atoms(
                 keys.iter().position(|&probe| probe == key)
             } else {
                 keys.iter()
-                    .position(|&probe| hamt_keys_eq_in_heap_with_atoms(heap, atoms, probe, key))
+                    .position(|&probe| hamt_keys_eq_in_heap(heap, atoms, probe, key))
             };
             if let Some(idx) = existing_idx {
                 if vals_buf[idx] == val {
@@ -1520,11 +1436,7 @@ pub fn map_put_raw_with_atoms(
                 alloc_flatmap_pairs_with_atoms_raw(heap, atoms, &pairs[..new_len])
             } else {
                 cold_path();
-                Ok(alloc_hamt_from_pairs_with_atoms(
-                    heap,
-                    atoms,
-                    &pairs[..new_len],
-                ))
+                Ok(alloc_hamt_from_pairs(heap, atoms, &pairs[..new_len]))
             }
         }
         _ => Err(HeapErr::BadMap),
@@ -1579,7 +1491,7 @@ fn hamt_insert_rec(
         let kv_off = 2 * data_slot;
         let old_k = kvs_buf[kv_off];
         let old_v = kvs_buf[kv_off + 1];
-        if hamt_keys_eq_in_heap_with_atoms(heap, atoms, old_k, key) {
+        if hamt_keys_eq_in_heap(heap, atoms, old_k, key) {
             if old_v == val {
                 return Ok(None);
             }
@@ -1591,7 +1503,7 @@ fn hamt_insert_rec(
         } else {
             // Migrate inline `(old_k, old_v)` + `(key, val)` into a child subnode (`datamap -> nodemap`)!
             let old_hash = forced_leaf_hash.unwrap_or_else(|| {
-                dream_map_hash64_with_funs(heap, old_k, atoms.and_then(AtomTable::fun_table))
+                dream_map_hash64(heap, old_k, atoms.and_then(AtomTable::fun_table))
             });
             let sub = merge_two_leaves(
                 heap,
@@ -1677,7 +1589,7 @@ fn hamt_insert_collision(
     for i in 0..pair_cnt {
         let leaf_key = kvs[2 * i];
         let leaf_val = kvs[2 * i + 1];
-        match crate::compare::beam_cmp_in_heap_with_atom_table(heap, atoms, key, leaf_key, true) {
+        match crate::compare::beam_cmp_in_heap(heap, atoms, key, leaf_key, true) {
             core::cmp::Ordering::Equal if leaf_val == val => return Ok(None),
             core::cmp::Ordering::Equal => {
                 kvs[2 * i] = key;
@@ -1697,26 +1609,15 @@ fn hamt_insert_collision(
     Ok(Some((pack_collision_node(heap, &kvs), true)))
 }
 
-/// Path-copying persistent update of an existing key in a 32-way CHAMP trie (`0` `Vec` allocs on
-/// CHAMP nodes, `0` `TAG_CONS` leaf allocations).
+/// `Map#{Key := Value}` on a large map: `None` when no key is `=:=` to `key`.
 pub fn hamt_update_existing_raw(
-    heap: &mut HeapMut<'_>,
-    root: RawWord,
-    key: RawWord,
-    val: RawWord,
-) -> Result<Option<RawWord>, HeapErr> {
-    hamt_update_existing_raw_with_atoms(heap, None, root, key, val)
-}
-
-/// [`hamt_update_existing_raw`] resolving local closure keys via `AtomTable::fun_table()`.
-pub fn hamt_update_existing_raw_with_atoms(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
     root: RawWord,
     key: RawWord,
     val: RawWord,
 ) -> Result<Option<RawWord>, HeapErr> {
-    let hash = dream_map_hash64_with_funs(heap, key, atoms.and_then(AtomTable::fun_table));
+    let hash = dream_map_hash64(heap, key, atoms.and_then(AtomTable::fun_table));
     match hamt_update_existing_rec(heap, atoms, root, key, val, hash, 0)? {
         UpdateExisting::Absent => Ok(None),
         UpdateExisting::Unchanged => Ok(Some(root)),
@@ -1774,7 +1675,7 @@ fn hamt_update_existing_rec(
     if (datamap & bit) != 0 {
         let data_slot = (datamap & (bit - 1)).count_ones() as usize;
         let kv_off = 2 * data_slot;
-        if !hamt_keys_eq_in_heap_with_atoms(heap, atoms, kvs_buf[kv_off], key) {
+        if !hamt_keys_eq_in_heap(heap, atoms, kvs_buf[kv_off], key) {
             return Ok(UpdateExisting::Absent);
         }
         if kvs_buf[kv_off + 1] == val {
@@ -1829,7 +1730,7 @@ fn hamt_update_existing_collision(
             .to_vec()
     };
     for i in 0..pair_cnt {
-        if hamt_keys_eq_in_heap_with_atoms(heap, atoms, kvs[2 * i], key) {
+        if hamt_keys_eq_in_heap(heap, atoms, kvs[2 * i], key) {
             if kvs[2 * i + 1] == val {
                 return Ok(UpdateExisting::Unchanged);
             }
@@ -1841,25 +1742,14 @@ fn hamt_update_existing_collision(
     Ok(UpdateExisting::Absent)
 }
 
-/// Path-copying persistent removal from a 32-way CHAMP trie whose size stays above 32;
-/// compacts single-entry inner/collision subtries upward into their parent's `datamap` so trie
-/// structure stays canonical.
+/// Path-copying removal of the key `=:=` to `key` from a large map: `None` when absent.
 pub fn hamt_remove_raw(
-    heap: &mut HeapMut<'_>,
-    root: RawWord,
-    key: RawWord,
-) -> Result<Option<RawWord>, HeapErr> {
-    hamt_remove_raw_with_atoms(heap, None, root, key)
-}
-
-/// [`hamt_remove_raw`] resolving local closure keys via `AtomTable::fun_table()`.
-pub fn hamt_remove_raw_with_atoms(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
     root: RawWord,
     key: RawWord,
 ) -> Result<Option<RawWord>, HeapErr> {
-    let hash = dream_map_hash64_with_funs(heap, key, atoms.and_then(AtomTable::fun_table));
+    let hash = dream_map_hash64(heap, key, atoms.and_then(AtomTable::fun_table));
     Ok(match hamt_remove_rec(heap, atoms, root, key, hash, 0)? {
         Removal::Absent => None,
         Removal::Replaced(_, node) => Some(node),
@@ -1867,19 +1757,10 @@ pub fn hamt_remove_raw_with_atoms(
     })
 }
 
-/// Path-copying persistent `maps:take/2` on a 32-way CHAMP trie returning `(removed_val, new_map)`,
-/// or `None` when `key` is absent.
+/// Removes the key `=:=` to `key` from a large map and returns the new map and the removed
+/// value, ordering mixed keys in term order when a `33`-entry trie demotes to a `32`-key
+/// `FlatMap`.
 pub fn hamt_take_raw(
-    heap: &mut HeapMut<'_>,
-    root: RawWord,
-    key: RawWord,
-) -> Result<Option<(RawWord, RawWord)>, HeapErr> {
-    hamt_take_with_atoms_raw(heap, None, root, key)
-}
-
-/// [`hamt_take_raw`] with an optional [`dreamvm_core_word::AtomTable`] for canonical mixed-key
-/// `FlatMap` ordering when a `33`-entry trie demotes to `32` keys.
-pub fn hamt_take_with_atoms_raw(
     heap: &mut HeapMut<'_>,
     atoms: Option<&dreamvm_core_word::AtomTable>,
     root: RawWord,
@@ -1889,7 +1770,7 @@ pub fn hamt_take_with_atoms_raw(
         let tail = heap.object_tail(root, TAG_BOXED).ok_or(HeapErr::BadMap)?;
         hamt_head_size(tail).ok_or(HeapErr::BadMap)?
     };
-    let hash = dream_map_hash64_with_funs(heap, key, atoms.and_then(AtomTable::fun_table));
+    let hash = dream_map_hash64(heap, key, atoms.and_then(AtomTable::fun_table));
     if size > MAX_FLATMAP_ARITY + 1 {
         return Ok(match hamt_remove_rec(heap, atoms, root, key, hash, 0)? {
             Removal::Absent => None,
@@ -1897,7 +1778,7 @@ pub fn hamt_take_with_atoms_raw(
             Removal::Emptied(_) | Removal::Singleton { .. } => return Err(HeapErr::BadMap),
         });
     }
-    let removed_val = match hamt_get_in_heap_with_hash_and_atoms(heap, atoms, root, key, hash) {
+    let removed_val = match hamt_get_in_heap_with_hash(heap, atoms, root, key, hash) {
         Ok(v) => v,
         Err(HeapErr::BadKey) => return Ok(None),
         Err(e) => return Err(e),
@@ -1907,7 +1788,7 @@ pub fn hamt_take_with_atoms_raw(
     let mut n = 0usize;
     let mut overflow = false;
     walk.next_leaves(heap, root, usize::MAX, |k, v| {
-        if !hamt_keys_eq_in_heap_with_atoms(heap, atoms, k, key) {
+        if !hamt_keys_eq_in_heap(heap, atoms, k, key) {
             if n < MAX_FLATMAP_ARITY {
                 pairs[n] = (k, v);
                 n += 1;
@@ -1954,7 +1835,7 @@ fn hamt_remove_rec(
                     .to_vec();
                 let mut found = None;
                 for i in 0..pair_cnt {
-                    if hamt_keys_eq_in_heap_with_atoms(heap, atoms, kvs[2 * i], key) {
+                    if hamt_keys_eq_in_heap(heap, atoms, kvs[2 * i], key) {
                         found = Some((i, kvs[2 * i + 1]));
                         break;
                     }
@@ -2000,7 +1881,7 @@ fn hamt_remove_rec(
     let removed_val = if (datamap & bit) != 0 {
         let data_slot = (datamap & (bit - 1)).count_ones() as usize;
         let kv_off = 2 * data_slot;
-        if !hamt_keys_eq_in_heap_with_atoms(heap, atoms, kvs_buf[kv_off], key) {
+        if !hamt_keys_eq_in_heap(heap, atoms, kvs_buf[kv_off], key) {
             return Ok(Removal::Absent);
         }
         let v = kvs_buf[kv_off + 1];
@@ -2109,9 +1990,7 @@ fn merge_two_leaves(
         shift += HAMT_BITS;
     }
     let mut node = if shift >= HAMT_MAX_SHIFT {
-        let kvs = if crate::compare::beam_cmp_in_heap_with_atom_table(heap, atoms, k2, k1, true)
-            .is_lt()
-        {
+        let kvs = if crate::compare::beam_cmp_in_heap(heap, atoms, k2, k1, true).is_lt() {
             [k2, v2, k1, v1]
         } else {
             [k1, v1, k2, v2]
@@ -2276,7 +2155,7 @@ impl HamtBulk {
         k: RawWord,
         v: RawWord,
     ) -> Result<(), HeapErr> {
-        let hash = dream_map_hash64_with_funs(heap, k, atoms.and_then(AtomTable::fun_table));
+        let hash = dream_map_hash64(heap, k, atoms.and_then(AtomTable::fun_table));
         self.add_with_hash(heap, atoms, roots, base, (k, v), hash)
     }
 
@@ -2293,7 +2172,7 @@ impl HamtBulk {
         let first = at;
         while at != NO_ENTRY {
             let pair = base + 2 * self.entries[at as usize].pair as usize;
-            if hamt_keys_eq_in_heap_with_atoms(heap, atoms, roots[pair], k) {
+            if hamt_keys_eq_in_heap(heap, atoms, roots[pair], k) {
                 roots[pair + 1] = v;
                 return Ok(());
             }
@@ -2514,11 +2393,7 @@ impl HamtBulk {
                             let ka = roots[base + 2 * (col.order[col.i] as usize)];
                             let kb = roots[base + 2 * (col.order[col.j] as usize)];
                             spent += 1;
-                            if crate::compare::beam_cmp_in_heap_with_atom_table(
-                                heap, atoms, ka, kb, true,
-                            )
-                            .is_le()
-                            {
+                            if crate::compare::beam_cmp_in_heap(heap, atoms, ka, kb, true).is_le() {
                                 col.scratch.push(col.order[col.i]);
                                 col.i += 1;
                             } else {
@@ -2971,9 +2846,7 @@ impl HamtMerge {
                         left -= 1;
                         let (ka, va) = state.la[state.ia];
                         let (kb, vb) = state.lb[state.ib];
-                        let cmp = crate::compare::beam_cmp_in_heap_with_atom_table(
-                            heap, atoms, ka, kb, true,
-                        );
+                        let cmp = crate::compare::beam_cmp_in_heap(heap, atoms, ka, kb, true);
                         if cmp.is_lt() {
                             state.merged.extend_from_slice(&[ka, va]);
                             state.ia += 1;
@@ -3063,7 +2936,7 @@ impl HamtMerge {
                                     let sb = top.b.slot_at(heap, bit)?;
                                     if let (SideSlot::Pair(ka, va), SideSlot::Pair(kb, vb)) =
                                         (sa, sb)
-                                        && hamt_keys_eq_in_heap_with_atoms(heap, atoms, ka, kb)
+                                        && hamt_keys_eq_in_heap(heap, atoms, ka, kb)
                                     {
                                         size_delta -= 1;
                                         top.res_datamap |= bit;
@@ -3127,12 +3000,12 @@ fn sort_collision_pairs_if_needed(
     atoms: Option<&AtomTable>,
     pairs: &mut [(RawWord, RawWord)],
 ) {
-    let ordered = pairs.windows(2).all(|w| {
-        crate::compare::beam_cmp_in_heap_with_atom_table(heap, atoms, w[0].0, w[1].0, true).is_le()
-    });
+    let ordered = pairs
+        .windows(2)
+        .all(|w| crate::compare::beam_cmp_in_heap(heap, atoms, w[0].0, w[1].0, true).is_le());
     if !ordered {
         pairs.sort_by(|&(ka, _), &(kb, _)| {
-            crate::compare::beam_cmp_in_heap_with_atom_table(heap, atoms, ka, kb, true)
+            crate::compare::beam_cmp_in_heap(heap, atoms, ka, kb, true)
         });
     }
 }
@@ -3145,8 +3018,7 @@ fn classify_side(
 ) -> Result<(), HeapErr> {
     if side.is_pair {
         if lvl < HAMT_MAX_LEVEL {
-            let hash =
-                dream_map_hash64_with_funs(heap, side.w0, atoms.and_then(AtomTable::fun_table));
+            let hash = dream_map_hash64(heap, side.w0, atoms.and_then(AtomTable::fun_table));
             let bit = 1u32 << ((hash.unbounded_shr((HAMT_BITS as usize * lvl) as u32)) & HAMT_MASK);
             side.datamap = bit;
             side.nodemap = 0;
@@ -3220,7 +3092,7 @@ mod tests {
                 let kvs_eq = kva
                     .iter()
                     .zip(kvb)
-                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, x, y));
+                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, None, x, y));
                 let kva_owned = kva.to_vec();
                 let kvb_owned = kvb.to_vec();
                 let sa_owned = sa.to_vec();
@@ -3229,7 +3101,7 @@ mod tests {
                 kva_owned
                     .iter()
                     .zip(&kvb_owned)
-                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, x, y))
+                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, None, x, y))
                     && sa_owned
                         .iter()
                         .zip(&sb_owned)
@@ -3253,7 +3125,7 @@ mod tests {
                 kva_owned
                     .iter()
                     .zip(&kvb_owned)
-                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, x, y))
+                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, None, x, y))
             }
             _ => false,
         }
@@ -3262,7 +3134,8 @@ mod tests {
     fn trie_of(heap: &mut HeapMut<'_>, keys: impl Iterator<Item = i64>) -> RawWord {
         let mut trie = alloc_empty_hamt_raw(heap);
         for k in keys {
-            trie = hamt_insert_raw(heap, trie, RawWord::small(k), RawWord::small(-k)).unwrap();
+            trie =
+                hamt_insert_raw(heap, None, trie, RawWord::small(k), RawWord::small(-k)).unwrap();
         }
         trie
     }
@@ -3324,14 +3197,17 @@ mod tests {
                 let hbin = alloc_binary_raw(heap, slice);
 
                 let h_slice = binary_key_hash(slice);
-                let h_heap = dream_map_hash64(heap, hbin);
-                let h_sub = dream_map_hash64(heap, sub);
+                let h_heap = dream_map_hash64(heap, hbin, None);
+                let h_sub = dream_map_hash64(heap, sub, None);
                 assert_eq!(h_slice, h_heap);
                 assert_eq!(h_slice, h_sub);
 
                 let pos0 = heap.alloc_float(0.0);
                 let neg0 = heap.alloc_float(-0.0);
-                assert_ne!(dream_map_hash64(heap, pos0), dream_map_hash64(heap, neg0));
+                assert_ne!(
+                    dream_map_hash64(heap, pos0, None),
+                    dream_map_hash64(heap, neg0, None)
+                );
             })
             .unwrap();
     }
@@ -3371,16 +3247,16 @@ mod tests {
 
                 let aligned = &payload[17..30];
                 assert_eq!(
-                    dream_map_hash64(heap, lit_aligned),
+                    dream_map_hash64(heap, lit_aligned, None),
                     binary_key_hash(aligned)
                 );
                 assert_eq!(
-                    dream_map_hash64(heap, refc_aligned),
+                    dream_map_hash64(heap, refc_aligned, None),
                     binary_key_hash(aligned)
                 );
                 let plain_aligned = alloc_binary_raw(heap, aligned);
                 assert_eq!(
-                    dream_map_hash64(heap, plain_aligned),
+                    dream_map_hash64(heap, plain_aligned, None),
                     binary_key_hash(aligned)
                 );
 
@@ -3391,34 +3267,35 @@ mod tests {
                     shifted.push((lo << 3) | (hi >> 5));
                 }
                 assert_eq!(
-                    dream_map_hash64(heap, lit_shifted),
+                    dream_map_hash64(heap, lit_shifted, None),
                     binary_key_hash(&shifted)
                 );
                 assert_eq!(
-                    dream_map_hash64(heap, refc_shifted),
+                    dream_map_hash64(heap, refc_shifted, None),
                     binary_key_hash(&shifted)
                 );
                 assert_eq!(
-                    dream_map_hash64(heap, lit_bits),
-                    dream_map_hash64(heap, refc_bits)
+                    dream_map_hash64(heap, lit_bits, None),
+                    dream_map_hash64(heap, refc_bits, None)
                 );
 
                 // A trie keyed by the literal-backed window resolves through an
                 // exact-equal plain binary key, and the reverse.
                 let mut trie = alloc_empty_hamt_raw(heap);
                 for k in 0..40i64 {
-                    trie =
-                        hamt_insert_raw(heap, trie, RawWord::small(k), RawWord::small(-k)).unwrap();
+                    trie = hamt_insert_raw(heap, None, trie, RawWord::small(k), RawWord::small(-k))
+                        .unwrap();
                 }
-                let with_lit = hamt_insert_raw(heap, trie, lit_aligned, RawWord::small(7)).unwrap();
+                let with_lit =
+                    hamt_insert_raw(heap, None, trie, lit_aligned, RawWord::small(7)).unwrap();
                 assert_eq!(
-                    hamt_get_in_heap(heap, with_lit, plain_aligned).unwrap(),
+                    hamt_get_in_heap(heap, None, with_lit, plain_aligned).unwrap(),
                     RawWord::small(7)
                 );
                 let with_plain =
-                    hamt_insert_raw(heap, trie, plain_aligned, RawWord::small(9)).unwrap();
+                    hamt_insert_raw(heap, None, trie, plain_aligned, RawWord::small(9)).unwrap();
                 assert_eq!(
-                    hamt_get_in_heap(heap, with_plain, lit_aligned).unwrap(),
+                    hamt_get_in_heap(heap, None, with_plain, lit_aligned).unwrap(),
                     RawWord::small(9)
                 );
             })
@@ -3433,11 +3310,11 @@ mod tests {
                 let keys = 1..=300i64;
                 let full = trie_of(heap, keys.clone());
                 assert_eq!(
-                    hamt_remove_raw(heap, full, RawWord::small(301)).unwrap(),
+                    hamt_remove_raw(heap, None, full, RawWord::small(301)).unwrap(),
                     None
                 );
                 for gone in [1, 2, 17, 64, 150, 299, 300] {
-                    let removed = hamt_remove_raw(heap, full, RawWord::small(gone))
+                    let removed = hamt_remove_raw(heap, None, full, RawWord::small(gone))
                         .unwrap()
                         .expect("present key");
                     let rebuilt = trie_of(heap, keys.clone().filter(|&k| k != gone));
@@ -3445,7 +3322,7 @@ mod tests {
                 }
                 let mut trie = full;
                 for k in 34..=300 {
-                    trie = hamt_remove_raw(heap, trie, RawWord::small(k))
+                    trie = hamt_remove_raw(heap, None, trie, RawWord::small(k))
                         .unwrap()
                         .unwrap();
                 }
@@ -3480,6 +3357,7 @@ mod tests {
                 .with_heap_mut(|heap| {
                     map_put_raw(
                         heap,
+                        None,
                         map_root,
                         RawWord::atom(i as u32),
                         RawWord::small(i * 10),
@@ -3512,7 +3390,7 @@ mod tests {
             .with_heap_mut(|heap| {
                 for i in 1..=200i64 {
                     assert_eq!(
-                        flatmap_or_hamt_get_in_heap(heap, map_root, RawWord::atom(i as u32))
+                        flatmap_or_hamt_get_in_heap(heap, None, map_root, RawWord::atom(i as u32))
                             .unwrap(),
                         RawWord::small(i * 10)
                     );
@@ -3535,7 +3413,7 @@ mod tests {
                 }
                 for k in 1..=4i64 {
                     assert_eq!(
-                        hamt_get_in_heap_with_hash(heap, h, RawWord::small(k), 0xCAFE_BABE)
+                        hamt_get_in_heap_with_hash(heap, None, h, RawWord::small(k), 0xCAFE_BABE)
                             .unwrap(),
                         RawWord::small(k * 100)
                     );
@@ -3555,7 +3433,7 @@ mod tests {
                     for b in s.bytes().rev() {
                         list = heap.alloc_cons(RawWord::small(i64::from(b)), list);
                     }
-                    h = hamt_insert_raw(heap, h, list, RawWord::small(idx)).unwrap();
+                    h = hamt_insert_raw(heap, None, h, list, RawWord::small(idx)).unwrap();
                 }
                 for idx in 0..40i64 {
                     let s = format!("/usr/lib/erlang/lib/app_{idx}/ebin");
@@ -3563,7 +3441,10 @@ mod tests {
                     for b in s.bytes().rev() {
                         list = heap.alloc_cons(RawWord::small(i64::from(b)), list);
                     }
-                    assert_eq!(hamt_get_in_heap(heap, h, list), Ok(RawWord::small(idx)));
+                    assert_eq!(
+                        hamt_get_in_heap(heap, None, h, list),
+                        Ok(RawWord::small(idx))
+                    );
                 }
             })
             .unwrap();
@@ -3576,12 +3457,13 @@ mod tests {
             .with_heap_mut(|heap| {
                 let mut h = alloc_empty_hamt_raw(heap);
                 for k in 0..40i64 {
-                    h = hamt_insert_raw(heap, h, RawWord::small(k), RawWord::small(k)).unwrap();
+                    h = hamt_insert_raw(heap, None, h, RawWord::small(k), RawWord::small(k))
+                        .unwrap();
                 }
 
                 let before_absent = heap.young_top;
                 assert_eq!(
-                    hamt_update_existing_raw(heap, h, RawWord::small(999), RawWord::small(1))
+                    hamt_update_existing_raw(heap, None, h, RawWord::small(999), RawWord::small(1))
                         .unwrap(),
                     None
                 );
@@ -3589,36 +3471,37 @@ mod tests {
 
                 let before_same = heap.young_top;
                 assert_eq!(
-                    hamt_update_existing_raw(heap, h, RawWord::small(0), RawWord::small(0))
+                    hamt_update_existing_raw(heap, None, h, RawWord::small(0), RawWord::small(0))
                         .unwrap(),
                     Some(h)
                 );
                 assert_eq!(heap.young_top, before_same);
 
                 let float_zero = heap.alloc_float(0.0);
-                let updated = hamt_update_existing_raw(heap, h, RawWord::small(0), float_zero)
-                    .unwrap()
-                    .expect("present key");
+                let updated =
+                    hamt_update_existing_raw(heap, None, h, RawWord::small(0), float_zero)
+                        .unwrap()
+                        .expect("present key");
                 assert_ne!(updated, h);
                 assert_eq!(
-                    hamt_get_in_heap(heap, updated, RawWord::small(0)).unwrap(),
+                    hamt_get_in_heap(heap, None, updated, RawWord::small(0)).unwrap(),
                     float_zero
                 );
                 assert_eq!(
-                    hamt_get_in_heap(heap, h, RawWord::small(0)).unwrap(),
+                    hamt_get_in_heap(heap, None, h, RawWord::small(0)).unwrap(),
                     RawWord::small(0)
                 );
 
                 let before_miss = heap.young_top;
                 assert_eq!(
-                    hamt_take_raw(heap, updated, RawWord::small(999)).unwrap(),
+                    hamt_take_raw(heap, None, updated, RawWord::small(999)).unwrap(),
                     None
                 );
                 assert_eq!(heap.young_top, before_miss);
 
                 let mut cur = updated;
                 for k in (32..=39i64).rev() {
-                    let (val, next) = hamt_take_raw(heap, cur, RawWord::small(k))
+                    let (val, next) = hamt_take_raw(heap, None, cur, RawWord::small(k))
                         .unwrap()
                         .expect("present key");
                     assert_eq!(val, RawWord::small(k));
@@ -3632,12 +3515,12 @@ mod tests {
                     cur = next;
                 }
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(heap, cur, RawWord::small(0)).unwrap(),
+                    flatmap_or_hamt_get_in_heap(heap, None, cur, RawWord::small(0)).unwrap(),
                     float_zero
                 );
                 for k in 1..32i64 {
                     assert_eq!(
-                        flatmap_or_hamt_get_in_heap(heap, cur, RawWord::small(k)).unwrap(),
+                        flatmap_or_hamt_get_in_heap(heap, None, cur, RawWord::small(k)).unwrap(),
                         RawWord::small(k)
                     );
                 }
@@ -3796,7 +3679,7 @@ mod tests {
                 );
                 for k in 0..256i64 {
                     assert_eq!(
-                        hamt_get_in_heap(heap, map, RawWord::small(k)).unwrap(),
+                        hamt_get_in_heap(heap, None, map, RawWord::small(k)).unwrap(),
                         RawWord::small(k * 10)
                     );
                 }
@@ -3947,7 +3830,7 @@ mod tests {
                 for k in 0..80i64 {
                     let key_tup = heap.alloc_tuple2(RawWord::small(k), RawWord::small(k + 1000));
                     let val_tup = heap.alloc_tuple2(RawWord::small(k * 2), RawWord::small(k * 3));
-                    trie = hamt_insert_raw(heap, trie, key_tup, val_tup).unwrap();
+                    trie = hamt_insert_raw(heap, None, trie, key_tup, val_tup).unwrap();
                 }
                 trie
             })
@@ -3986,9 +3869,9 @@ mod tests {
                 );
                 for k in 0..80i64 {
                     let probe = heap.alloc_tuple2(RawWord::small(k), RawWord::small(k + 1000));
-                    let val = hamt_get_in_heap(heap, merged_same, probe).unwrap();
+                    let val = hamt_get_in_heap(heap, None, merged_same, probe).unwrap();
                     let expected = heap.alloc_tuple2(RawWord::small(k * 2), RawWord::small(k * 3));
-                    assert!(hamt_keys_eq_in_heap(heap, val, expected));
+                    assert!(hamt_keys_eq_in_heap(heap, None, val, expected));
                 }
             })
             .unwrap();

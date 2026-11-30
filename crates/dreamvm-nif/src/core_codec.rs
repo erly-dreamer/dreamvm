@@ -42,13 +42,12 @@ use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
     alloc_untracked_cold_handle_in_heap, decode_cold_handle,
 };
-use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
+use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_exact_in_heap};
 use dreamvm_core_heap::etf_wire::local_ref_wire_numbers;
 use dreamvm_core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
-    alloc_flatmap_pairs_with_atoms_raw, find_atom_key_fast,
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_with_atoms_raw, find_atom_key_fast,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, alloc_hamt_from_pairs, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TrackedBinBox,
@@ -415,7 +414,7 @@ impl FlatMapFieldCache {
         }
         if subtag == HDR_HAMT_NODE {
             let target_key = RawWord::atom(field_atom);
-            return map_get_general(read, raw, target_key, None)
+            return map_get_general(read, None, raw, target_key, None)
                 .map(|opt| opt.map(BrandWord::from_raw_unchecked_brand))
                 .map_err(|_| CoreDecodeError::WrongType {
                     expected: "map",
@@ -1484,23 +1483,24 @@ fn write_native_record_in_heap(
 
 fn write_map_pairs_in_heap(
     heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
     pairs: &[(RawWord, RawWord)],
 ) -> Result<RawWord, CoreEncodeError> {
-    for (i, (ki, _)) in pairs.iter().enumerate() {
-        for (kj, _) in pairs.iter().skip(i + 1) {
-            if beam_eq_exact_in_heap(heap, *ki, *kj) {
-                return Err(CoreEncodeError::MapDuplicateKey);
-            }
-        }
+    let atoms = Some(atoms);
+    let mut sorted = pairs.to_vec();
+    sorted.sort_by(|(a, _), (b, _)| beam_cmp_in_heap(heap, atoms, *a, *b, true));
+    // Only `=:=` keys tie in term order, so a repeated key sits next to its copy.
+    if sorted
+        .array_windows::<2>()
+        .any(|[(a, _), (b, _)]| beam_eq_exact_in_heap(heap, atoms, *a, *b))
+    {
+        return Err(CoreEncodeError::MapDuplicateKey);
     }
-    if pairs.len() <= MAX_FLATMAP_ARITY {
-        return alloc_flatmap_pairs_raw(heap, pairs).map_err(|_| CoreEncodeError::SystemLimit);
+    if sorted.len() <= MAX_FLATMAP_ARITY {
+        return alloc_flatmap_pairs_with_atoms_raw(heap, atoms, &sorted)
+            .map_err(|_| CoreEncodeError::SystemLimit);
     }
-    let mut map = alloc_empty_hamt_raw(heap);
-    for &(k, v) in pairs {
-        map = hamt_insert_raw(heap, map, k, v).map_err(|_| CoreEncodeError::SystemLimit)?;
-    }
-    Ok(map)
+    Ok(alloc_hamt_from_pairs(heap, atoms, &sorted))
 }
 
 fn write_bigint_in_heap(heap: &mut HeapMut<'_>, val: &BigInt) -> RawWord {
@@ -1703,7 +1703,7 @@ impl TermSink for HeapMutSink<'_, '_> {
         &mut self,
         pairs: &[(RawWord, RawWord)],
     ) -> Result<RawWord, CoreEncodeError> {
-        write_map_pairs_in_heap(self.heap, pairs)
+        write_map_pairs_in_heap(self.heap, self.atoms, pairs)
     }
 
     fn write_cold_resource(
@@ -1960,7 +1960,7 @@ impl TermSink for BifCtxSink<'_, '_> {
         &mut self,
         pairs: &[(RawWord, RawWord)],
     ) -> Result<RawWord, CoreEncodeError> {
-        write_map_pairs_in_heap(&mut self.ctx.heap, pairs)
+        write_map_pairs_in_heap(&mut self.ctx.heap, self.atoms, pairs)
     }
 
     fn write_cold_resource(
@@ -4758,7 +4758,7 @@ fn copy_turn_read_to_slab_remapped(
                         } else {
                             let mut map = alloc_empty_hamt_raw(h);
                             for &(k, v) in &remapped_pairs {
-                                map = hamt_insert_raw(h, map, k, v)
+                                map = hamt_insert_raw(h, target_atoms, map, k, v)
                                     .map_err(|_| CoreEncodeError::SystemLimit)?;
                             }
                             Ok(map)

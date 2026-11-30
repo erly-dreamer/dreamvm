@@ -35,7 +35,7 @@ use dreamvm_core_word::{
 
 use crate::beam_ops::{
     alloc_float_gc, alloc_tuple_gc, build_stacktrace, check_tagged_tuple, cmp_terms,
-    dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact_with_atoms,
+    dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
     eval_bif_site_with_kernel, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
     exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
     exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
@@ -659,7 +659,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                     let a1 = ctx.brand_raw(arg1);
                     let r = match bif_id {
                         Bif2Id::Element => bif_element(ctx, a0, a1),
-                        Bif2Id::MapGet => bif_map_get(ctx, a0, a1),
+                        Bif2Id::MapGet => bif_map_get(ctx, env.atoms, a0, a1),
                     };
                     r.into_result().map(|val| val.raw())
                 }) else {
@@ -704,7 +704,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                     let a2 = ctx.brand_raw(arg2);
                     let r = match bif_id {
                         Bif3Id::BinaryPart => bif_binary_part(ctx, a0, a1, a2),
-                        Bif3Id::MapPut => bif_map_put(ctx, a0, a1, a2),
+                        Bif3Id::MapPut => bif_map_put(ctx, env.atoms, a0, a1, a2),
                     };
                     r.into_result().map(|val| val.raw())
                 }) else {
@@ -1588,13 +1588,13 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let lhs = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
                 let rhs = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
                 let pass = if x == Opcode::BIsEqExact as u8 {
-                    eq_exact_with_atoms(env.heap, env.atoms, lhs, rhs)
+                    eq_exact(env.heap, env.atoms, lhs, rhs)
                 } else if x == Opcode::BIsNeExact as u8 {
-                    !eq_exact_with_atoms(env.heap, env.atoms, lhs, rhs)
+                    !eq_exact(env.heap, env.atoms, lhs, rhs)
                 } else if x == Opcode::BIsEq as u8 {
-                    eq_arith(env.heap, lhs, rhs)
+                    eq_arith(env.heap, env.atoms, lhs, rhs)
                 } else if x == Opcode::BIsNe as u8 {
-                    !eq_arith(env.heap, lhs, rhs)
+                    !eq_arith(env.heap, env.atoms, lhs, rhs)
                 } else if x == Opcode::BIsLt as u8 {
                     cmp_terms(env.heap, env.atoms, lhs, rhs) == Ordering::Less
                 } else {

@@ -4,16 +4,15 @@
 use crate::yielding_maps;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_core_heap::compare::beam_eq_exact_in_heap_with_atom_table;
+use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw, find_atom_key_fast,
 };
 use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, hamt_insert_raw_with_atoms, hamt_take_with_atoms_raw,
-    hamt_update_existing_raw_with_atoms,
+    alloc_empty_hamt_raw, hamt_insert_raw, hamt_take_raw, hamt_update_existing_raw,
 };
 use dreamvm_core_heap::region::{HeapErr, compute_flatmap_flags};
-use dreamvm_core_heap::term_cmp::{map_key_cmp, term_eq_exact_with_atoms};
+use dreamvm_core_heap::term_cmp::{map_key_cmp, term_eq_exact};
 use dreamvm_core_word::{
     ATOM_ERROR, AtomTable, FLATMAP_FLAG_ALL_ATOMS, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK,
     HDR_TUPLE, HeaderWord, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
@@ -32,7 +31,7 @@ fn find_flatmap_key_in_heap(
         keys.iter().position(|&k| k == key)
     } else {
         keys.iter()
-            .position(|&k| beam_eq_exact_in_heap_with_atom_table(heap, atoms, k, key))
+            .position(|&k| beam_eq_exact_in_heap(heap, atoms, k, key))
     }
 }
 
@@ -60,24 +59,21 @@ fn cbif_maps_update<'call>(
     };
 
     match hdr & HDR_SUBTAG_MASK {
-        HDR_HAMT_NODE => match hamt_update_existing_raw_with_atoms(
-            &mut env.ctx.heap,
-            Some(env.atoms),
-            map_w,
-            key_w,
-            val_w,
-        ) {
-            Ok(Some(updated)) => BifRet::ok(BifVal::from_raw_unchecked_call(updated)),
-            Ok(None) => {
-                env.bad_culprit = key_w;
-                BifRet::err(BifErr::BadKey)
+        HDR_HAMT_NODE => {
+            match hamt_update_existing_raw(&mut env.ctx.heap, Some(env.atoms), map_w, key_w, val_w)
+            {
+                Ok(Some(updated)) => BifRet::ok(BifVal::from_raw_unchecked_call(updated)),
+                Ok(None) => {
+                    env.bad_culprit = key_w;
+                    BifRet::err(BifErr::BadKey)
+                }
+                Err(HeapErr::BadMap) => {
+                    env.bad_culprit = map_w;
+                    BifRet::err(BifErr::BadMap)
+                }
+                Err(_) => BifRet::err(BifErr::SystemLimit),
             }
-            Err(HeapErr::BadMap) => {
-                env.bad_culprit = map_w;
-                BifRet::err(BifErr::BadMap)
-            }
-            Err(_) => BifRet::err(BifErr::SystemLimit),
-        },
+        }
         HDR_FLATMAP => {
             let arity = RawWord::header_payload(hdr);
             if arity > MAX_FLATMAP_ARITY {
@@ -188,17 +184,15 @@ fn cbif_maps_take<'call>(
     };
 
     match hdr & HDR_SUBTAG_MASK {
-        HDR_HAMT_NODE => {
-            match hamt_take_with_atoms_raw(&mut env.ctx.heap, Some(env.atoms), map_w, key_w) {
-                Ok(Some((val_w, rem_map))) => alloc_take_tuple(env, val_w, rem_map),
-                Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_ERROR))),
-                Err(HeapErr::BadMap) => {
-                    env.bad_culprit = map_w;
-                    BifRet::err(BifErr::BadMap)
-                }
-                Err(_) => BifRet::err(BifErr::SystemLimit),
+        HDR_HAMT_NODE => match hamt_take_raw(&mut env.ctx.heap, Some(env.atoms), map_w, key_w) {
+            Ok(Some((val_w, rem_map))) => alloc_take_tuple(env, val_w, rem_map),
+            Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_ERROR))),
+            Err(HeapErr::BadMap) => {
+                env.bad_culprit = map_w;
+                BifRet::err(BifErr::BadMap)
             }
-        }
+            Err(_) => BifRet::err(BifErr::SystemLimit),
+        },
         HDR_FLATMAP => {
             let arity = RawWord::header_payload(hdr);
             if arity > MAX_FLATMAP_ARITY {
@@ -334,7 +328,7 @@ fn cbif_maps_from_keys<'call>(
         let mut write = 0usize;
         for read_idx in 0..slice.len() {
             let k = slice[read_idx];
-            if write > 0 && term_eq_exact_with_atoms(&read, Some(env.atoms), slice[write - 1], k) {
+            if write > 0 && term_eq_exact(&read, Some(env.atoms), slice[write - 1], k) {
                 slice[write - 1] = k;
             } else {
                 slice[write] = k;
@@ -362,7 +356,7 @@ fn cbif_maps_from_keys<'call>(
     } else {
         let mut acc = alloc_empty_hamt_raw(heap);
         for &k in unique_keys {
-            match hamt_insert_raw_with_atoms(heap, Some(env.atoms), acc, k, val_w) {
+            match hamt_insert_raw(heap, Some(env.atoms), acc, k, val_w) {
                 Ok(next) => acc = next,
                 Err(_) => return BifRet::err(BifErr::SystemLimit),
             }
@@ -503,7 +497,7 @@ mod tests {
             .raw();
             assert_ne!(upd, fm);
             assert_eq!(
-                flatmap_or_hamt_get_in_heap(&env.ctx.heap, upd, k0).unwrap(),
+                flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, upd, k0).unwrap(),
                 f0
             );
             assert_eq!(
@@ -552,11 +546,11 @@ mod tests {
             assert_eq!(tup_tail[1], f0);
             let rem = tup_tail[2];
             assert_eq!(
-                flatmap_or_hamt_get_in_heap(&env.ctx.heap, rem, k1).unwrap(),
+                flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, rem, k1).unwrap(),
                 RawWord::small(10)
             );
             assert_eq!(
-                flatmap_or_hamt_get_in_heap(&env.ctx.heap, rem, k0),
+                flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, rem, k0),
                 Err(HeapErr::BadKey)
             );
 
@@ -565,6 +559,7 @@ mod tests {
             for i in 0..40i64 {
                 m = map_put_raw(
                     &mut env.ctx.heap,
+                    None,
                     m,
                     RawWord::small(i),
                     RawWord::small(i * 2),
@@ -605,11 +600,11 @@ mod tests {
             .unwrap()
             .raw();
             assert_eq!(
-                flatmap_or_hamt_get_in_heap(&env.ctx.heap, h_upd, RawWord::small(0)).unwrap(),
+                flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, h_upd, RawWord::small(0)).unwrap(),
                 f0
             );
             assert_eq!(
-                flatmap_or_hamt_get_in_heap(&env.ctx.heap, m, RawWord::small(0)).unwrap(),
+                flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, m, RawWord::small(0)).unwrap(),
                 RawWord::small(0)
             );
 
@@ -666,12 +661,13 @@ mod tests {
                 }
             }
             assert_eq!(
-                flatmap_or_hamt_get_in_heap(&env.ctx.heap, cur, RawWord::small(0)).unwrap(),
+                flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, cur, RawWord::small(0)).unwrap(),
                 f0
             );
             for k in 1..32i64 {
                 assert_eq!(
-                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, cur, RawWord::small(k)).unwrap(),
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, cur, RawWord::small(k))
+                        .unwrap(),
                     RawWord::small(k * 2)
                 );
             }

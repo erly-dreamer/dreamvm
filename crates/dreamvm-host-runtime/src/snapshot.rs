@@ -40,7 +40,7 @@ use dreamvm_core_heap::origin_alloc::{Ets, OriginAlloc};
 use dreamvm_core_heap::persistent_term::PersistentSnapshotEntry;
 use dreamvm_core_heap::region::{OldSpace, TrackedBinBox, validate_no_match_ctx_in_old_slice};
 use dreamvm_core_word::{
-    AtomTable, FrozenAtomBase, FunIdentity, REF_ID_LIMIT, RawWord, advance_ref_id_past,
+    AtomTable, FrozenAtomBase, FunIdentity, FunLambda, REF_ID_LIMIT, RawWord, advance_ref_id_past,
     current_ref_id_watermark,
 };
 #[cfg(feature = "ets")]
@@ -52,7 +52,7 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -993,10 +993,12 @@ impl PrevalidatedBootImage {
         for (mod_id, fi) in &self.fun_identities {
             write_u32(out, *mod_id);
             write_u32(out, fi.module_atom);
+            out.extend_from_slice(&fi.uniq);
             write_u32(out, fi.lambdas.len() as u32);
-            for &(idx, ou) in fi.lambdas.iter() {
-                write_i32(out, idx);
-                write_i32(out, ou);
+            for lambda in &fi.lambdas {
+                write_i32(out, lambda.index);
+                write_i32(out, lambda.old_uniq);
+                out.push(lambda.arity);
             }
         }
 
@@ -1178,7 +1180,7 @@ impl PrevalidatedBootImage {
             fun_entries.push(((m, uniq), id));
         }
 
-        let fi_len = cur.read_len(12)?;
+        let fi_len = cur.read_len(28)?;
         let mut fun_identities = Vec::with_capacity(fi_len);
         for _ in 0..fi_len {
             let mod_id = cur.read_u32()?;
@@ -1188,15 +1190,21 @@ impl PrevalidatedBootImage {
                 )));
             }
             let module_atom = cur.read_u32()?;
-            let l_len = cur.read_len(8)?;
+            let uniq = cur.read_arr16()?;
+            let l_len = cur.read_len(9)?;
             let mut lambdas = Vec::with_capacity(l_len);
             for _ in 0..l_len {
-                lambdas.push((cur.read_i32()?, cur.read_i32()?));
+                lambdas.push(FunLambda {
+                    index: cur.read_i32()?,
+                    old_uniq: cur.read_i32()?,
+                    arity: cur.read_u8()?,
+                });
             }
             fun_identities.push((
                 mod_id,
                 FunIdentity {
                     module_atom,
+                    uniq,
                     lambdas: lambdas.into_boxed_slice(),
                 },
             ));

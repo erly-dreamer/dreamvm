@@ -4774,7 +4774,9 @@ mod tests {
             let a = check.copy_term_from(&mut owner, gc_roots[0]);
             let b = check.copy_term_from(&mut oracle, oracle_root);
             let cmp = check
-                .with_turn_read(a, |read, _| crate::compare::beam_cmp(*read, a, b, true))
+                .with_turn_read(a, |read, _| {
+                    crate::compare::beam_cmp(*read, None, a, b, true)
+                })
                 .unwrap();
             assert_eq!(
                 cmp,
@@ -4801,11 +4803,13 @@ mod tests {
             .with_turn_read(young_empty, |read, _| {
                 assert!(crate::compare::beam_eq_exact(
                     *read,
+                    None,
                     young_empty,
                     RawWord::EMPTY_TUPLE
                 ));
                 assert!(crate::compare::beam_eq_exact(
                     *read,
+                    None,
                     overflow_empty,
                     RawWord::EMPTY_TUPLE
                 ));

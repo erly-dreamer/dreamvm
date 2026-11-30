@@ -8420,7 +8420,7 @@ fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref: RawWord) -> 
                 }
                 let ref_w = read.tuple_element_1based(bw, 2)?.raw();
                 let atoms_ref = env.atoms;
-                Some(dreamvm_core_heap::compare::beam_eq_exact_with_atom_table(
+                Some(dreamvm_core_heap::compare::beam_eq_exact(
                     *read, atoms_ref, ref_w, mon_ref,
                 ))
             })

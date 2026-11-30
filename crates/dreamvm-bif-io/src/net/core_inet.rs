@@ -3600,9 +3600,15 @@ fn decode_ipv6_tuple(heap: &HeapMut<'_>, w: RawWord) -> Result<Ipv6Addr, BifErr>
 fn map_lookup(heap: &HeapMut<'_>, atoms: &AtomTable, map_w: RawWord, key: &str) -> Option<RawWord> {
     let key_w = RawWord::atom(atoms.intern(key));
     let read = turn_read_for(heap);
-    map_get_general(&read, unwrap_object_word(heap, map_w), key_w, None)
-        .ok()
-        .flatten()
+    map_get_general(
+        &read,
+        Some(atoms),
+        unwrap_object_word(heap, map_w),
+        key_w,
+        None,
+    )
+    .ok()
+    .flatten()
 }
 
 /// Decodes a `socket:sockaddr()` map as OTP's `esock_decode_sockaddr` does:

@@ -14,31 +14,27 @@ use dreamvm_core_heap::bigint::{
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, alloc_sub_bin_raw, sub_binary_slice_raw, sub_bitstring_slice_raw,
 };
+use dreamvm_core_heap::compare::beam_eq_exact_in_source;
 use dreamvm_core_heap::compare::{
-    beam_cmp, beam_cmp_in_heap, beam_cmp_in_heap_with_atom_table, beam_cmp_probe,
-    beam_cmp_with_atom_table, beam_eq_arith, beam_eq_arith_in_heap, beam_eq_exact,
-    beam_eq_exact_in_heap, beam_eq_exact_in_heap_with_atom_table, beam_eq_exact_probe,
-    beam_eq_exact_with_atom_table,
+    beam_cmp, beam_cmp_in_heap, beam_cmp_probe, beam_eq_arith, beam_eq_arith_in_heap,
+    beam_eq_exact, beam_eq_exact_in_heap, beam_eq_exact_probe,
 };
-use dreamvm_core_heap::etf_wire::etf_term_eq_exact_with_funs;
 use dreamvm_core_heap::ets_full::{
-    DetachedRow, EtsTable, EtsTableType, hash_term_exact, hash_term_exact_with_funs,
-    term_eq_exact_cross_with_atoms,
+    DetachedRow, EtsTable, EtsTableType, hash_term_exact, term_eq_exact_cross,
 };
 use dreamvm_core_heap::flatmap::{alloc_flatmap_pairs_raw, alloc_flatmap_pairs_with_atoms_raw};
 use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, dream_map_hash64, dream_map_hash64_with_funs, hamt_get_in_heap,
-    hamt_get_in_heap_with_atoms, hamt_insert_raw, hamt_insert_raw_with_atoms,
-    hamt_remove_raw_with_atoms, map_put_raw,
+    alloc_empty_hamt_raw, dream_map_hash64, hamt_get_in_heap, hamt_insert_raw, hamt_remove_raw,
+    map_put_raw,
 };
 use dreamvm_core_heap::portable_hash::phash2_turn_read;
-use dreamvm_core_heap::term_cmp::map_get_general_with_atoms;
+use dreamvm_core_heap::term_cmp::map_get_general;
 use dreamvm_core_heap::{HeapErr, HeapMut, RegionOwner};
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_WIRE_FUN,
-    ERR_SENTINEL_TAG, FunIdentity, FunIdentityTable, HDR_BIG_INT, HDR_SUBTAG_MASK, HeaderSubtag,
-    HeaderWord, RawWord, SMALL_MAX, SMALL_MIN, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
-    TAG_FORWARD, TAG_OVERFLOW, TAG_SMALL,
+    ERR_SENTINEL_TAG, FunIdentity, FunIdentityTable, FunLambda, HDR_BIG_INT, HDR_SUBTAG_MASK,
+    HeaderSubtag, HeaderWord, RawWord, SMALL_MAX, SMALL_MIN, SPACE_OLD, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_FORWARD, TAG_OVERFLOW, TAG_SMALL,
 };
 
 struct XorShift64(u64);
@@ -142,29 +138,24 @@ fn mixed_flatmap_exact_equality_matches_composite_keys_in_either_order() {
                 &[(z_key, RawWord::small(2)), (a_key, RawWord::small(1))],
             )
             .unwrap();
-            assert!(beam_eq_exact_in_heap_with_atom_table(
-                heap,
-                Some(&atoms),
-                by_index,
-                by_name
-            ));
-            assert!(beam_eq_exact_in_heap(heap, by_name, by_index));
-            assert!(!beam_eq_exact_in_heap(heap, by_index, wrong));
+            assert!(beam_eq_exact_in_heap(heap, Some(&atoms), by_index, by_name));
+            assert!(beam_eq_exact_in_heap(heap, None, by_name, by_index));
+            assert!(!beam_eq_exact_in_heap(heap, None, by_index, wrong));
             assert_eq!(
-                beam_cmp_in_heap_with_atom_table(heap, Some(&atoms), by_name, by_index, true),
+                beam_cmp_in_heap(heap, Some(&atoms), by_name, by_index, true),
                 Ordering::Equal
             );
 
             let row = DetachedRow::from_heap_mut(heap, by_name).unwrap();
             let other = DetachedRow::from_heap_mut(heap, wrong).unwrap();
-            assert!(term_eq_exact_cross_with_atoms(
+            assert!(term_eq_exact_cross(
                 &*heap,
                 by_index,
                 &row,
                 row.root,
                 Some(&atoms)
             ));
-            assert!(!term_eq_exact_cross_with_atoms(
+            assert!(!term_eq_exact_cross(
                 &row,
                 row.root,
                 &other,
@@ -173,7 +164,7 @@ fn mixed_flatmap_exact_equality_matches_composite_keys_in_either_order() {
             ));
             let nested_a = alloc_flatmap_pairs_raw(heap, &[(by_index, a), (wrong, z)]).unwrap();
             let nested_b = alloc_flatmap_pairs_raw(heap, &[(wrong, z), (by_name, a)]).unwrap();
-            assert!(beam_eq_exact_in_heap(heap, nested_a, nested_b));
+            assert!(beam_eq_exact_in_heap(heap, None, nested_a, nested_b));
         })
         .unwrap();
 }
@@ -314,8 +305,8 @@ fn bigint_randomized_i128_and_knuth_d_multilimb_properties() {
                 .unwrap();
             owner
                 .with_turn_read(recon, |read, _| {
-                    assert!(beam_eq_exact(*read, recon, ra));
-                    assert_eq!(beam_cmp(*read, abs_r, abs_b, false), Ordering::Less);
+                    assert!(beam_eq_exact(*read, None, recon, ra));
+                    assert_eq!(beam_cmp(*read, None, abs_r, abs_b, false), Ordering::Less);
                 })
                 .unwrap();
         }
@@ -541,23 +532,29 @@ fn bigint_lossless_f64_conversion_and_comparison() {
 
     owner
         .with_turn_read(RawWord::nil(), |read, _| {
-            assert_eq!(beam_cmp(*read, p58, f_p58, false), Ordering::Equal);
-            assert!(beam_eq_arith(*read, p58, f_p58));
-            assert!(!beam_eq_exact(*read, p58, f_p58));
-            assert_eq!(beam_cmp(*read, p58, f_p58, true), Ordering::Less);
+            assert_eq!(beam_cmp(*read, None, p58, f_p58, false), Ordering::Equal);
+            assert!(beam_eq_arith(*read, None, p58, f_p58));
+            assert!(!beam_eq_exact(*read, None, p58, f_p58));
+            assert_eq!(beam_cmp(*read, None, p58, f_p58, true), Ordering::Less);
 
             // `(1 << 58) + 1 > float(1 << 58)`!
-            assert_eq!(beam_cmp(*read, p58_plus_1, f_p58, false), Ordering::Greater);
-            assert!(!beam_eq_arith(*read, p58_plus_1, f_p58));
-
-            // 100-bit `BigInt` vs `2.0^100`
-            assert_eq!(beam_cmp(*read, p100, f_p100, false), Ordering::Equal);
-            assert!(beam_eq_arith(*read, p100, f_p100));
             assert_eq!(
-                beam_cmp(*read, p100_plus_1, f_p100, false),
+                beam_cmp(*read, None, p58_plus_1, f_p58, false),
                 Ordering::Greater
             );
-            assert_eq!(beam_cmp(*read, p100_minus_1, f_p100, false), Ordering::Less);
+            assert!(!beam_eq_arith(*read, None, p58_plus_1, f_p58));
+
+            // 100-bit `BigInt` vs `2.0^100`
+            assert_eq!(beam_cmp(*read, None, p100, f_p100, false), Ordering::Equal);
+            assert!(beam_eq_arith(*read, None, p100, f_p100));
+            assert_eq!(
+                beam_cmp(*read, None, p100_plus_1, f_p100, false),
+                Ordering::Greater
+            );
+            assert_eq!(
+                beam_cmp(*read, None, p100_minus_1, f_p100, false),
+                Ordering::Less
+            );
 
             assert_eq!(bigint_to_f64(read, read.brand(fmax_below)), Some(f64::MAX));
             assert_eq!(bigint_to_f64(read, read.brand(fmax_over)), None);
@@ -669,15 +666,18 @@ fn compare_deep_10000_element_lists_and_tuples_without_stack_overflow() {
 
     owner
         .with_turn_read(RawWord::nil(), |read, _| {
-            assert!(beam_eq_exact(*read, list_a, list_a));
-            assert!(!beam_eq_exact(*read, list_a, list_b));
-            assert_eq!(beam_cmp(*read, list_a, list_b, false), Ordering::Less);
-            assert_eq!(beam_cmp(*read, list_b, list_a, true), Ordering::Greater);
+            assert!(beam_eq_exact(*read, None, list_a, list_a));
+            assert!(!beam_eq_exact(*read, None, list_a, list_b));
+            assert_eq!(beam_cmp(*read, None, list_a, list_b, false), Ordering::Less);
+            assert_eq!(
+                beam_cmp(*read, None, list_b, list_a, true),
+                Ordering::Greater
+            );
 
-            assert!(beam_eq_exact(*read, tup_a, tup_a));
-            assert!(!beam_eq_exact(*read, tup_a, tup_b));
-            assert_eq!(beam_cmp(*read, tup_a, tup_b, false), Ordering::Less);
-            assert_eq!(beam_cmp(*read, tup_b, tup_a, true), Ordering::Greater);
+            assert!(beam_eq_exact(*read, None, tup_a, tup_a));
+            assert!(!beam_eq_exact(*read, None, tup_a, tup_b));
+            assert_eq!(beam_cmp(*read, None, tup_a, tup_b, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, None, tup_b, tup_a, true), Ordering::Greater);
         })
         .unwrap();
 }
@@ -748,11 +748,11 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
 
             let mut hamt_a = alloc_flatmap_pairs_raw(heap, &[]).unwrap();
             for k in 1..=36i64 {
-                hamt_a =
-                    map_put_raw(heap, hamt_a, RawWord::small(k), RawWord::small(k * 2)).unwrap();
+                hamt_a = map_put_raw(heap, None, hamt_a, RawWord::small(k), RawWord::small(k * 2))
+                    .unwrap();
             }
             let hamt_b =
-                map_put_raw(heap, hamt_a, RawWord::small(36), RawWord::small(999)).unwrap();
+                map_put_raw(heap, None, hamt_a, RawWord::small(36), RawWord::small(999)).unwrap();
 
             let nil_w = RawWord::nil();
             let cons_w = heap.alloc_cons(RawWord::small(1), RawWord::nil());
@@ -807,7 +807,7 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
             assert!(beam_eq_exact_probe(*read, one_int, one_int));
             assert!(!beam_eq_exact_probe(*read, one_int, one_float));
             assert!(!beam_eq_exact_probe(*read, pos_zero, neg_zero));
-            assert!(beam_eq_arith(*read, pos_zero, neg_zero));
+            assert!(beam_eq_arith(*read, None, pos_zero, neg_zero));
 
             // Global rank chain:
             // Number < Atom < Reference < Fun < Port < Pid < Tuple < Map < Nil < Cons < Bitstring
@@ -825,13 +825,13 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
                 bs_1_3,
             ];
             for w in ranked.windows(2) {
-                assert_eq!(beam_cmp(*read, w[0], w[1], false), Ordering::Less);
-                assert_eq!(beam_cmp(*read, w[1], w[0], false), Ordering::Greater);
+                assert_eq!(beam_cmp(*read, None, w[0], w[1], false), Ordering::Less);
+                assert_eq!(beam_cmp(*read, None, w[1], w[0], false), Ordering::Greater);
             }
 
             // Atom UTF-8 ordering vs index ordering
             assert_eq!(
-                beam_cmp_with_atom_table(
+                beam_cmp(
                     *read,
                     Some(&atoms),
                     RawWord::atom(atom_alpha),
@@ -842,41 +842,52 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
             );
 
             // Tuple arity first: `{}` < `{1}`
-            assert_eq!(beam_cmp(*read, tup0, tup1, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, None, tup0, tup1, false), Ordering::Less);
 
             // Improper list `[1 | alpha] < [1]` (`Atom < Nil`)
             assert_eq!(
-                beam_cmp(*read, improper_cons, cons_w, false),
+                beam_cmp(*read, None, improper_cons, cons_w, false),
                 Ordering::Less
             );
 
             // Maps: keys use exact order even under `<` / `==`; values follow `exact` flag!
             assert_eq!(
-                beam_cmp(*read, map_int_key, map_float_key, false),
+                beam_cmp(*read, None, map_int_key, map_float_key, false),
                 Ordering::Less
             );
             assert_eq!(
-                beam_cmp(*read, map_neg_zero_key, map_pos_zero_key, false),
+                beam_cmp(*read, None, map_neg_zero_key, map_pos_zero_key, false),
                 Ordering::Less
             );
-            assert!(!beam_eq_arith(*read, map_int_key, map_float_key));
-            assert!(!beam_eq_arith(*read, map_neg_zero_key, map_pos_zero_key));
-            assert!(beam_eq_arith(*read, map_int_val, map_float_val));
-            assert!(!beam_eq_exact(*read, map_int_val, map_float_val));
+            assert!(!beam_eq_arith(*read, None, map_int_key, map_float_key));
+            assert!(!beam_eq_arith(
+                *read,
+                None,
+                map_neg_zero_key,
+                map_pos_zero_key
+            ));
+            assert!(beam_eq_arith(*read, None, map_int_val, map_float_val));
+            assert!(!beam_eq_exact(*read, None, map_int_val, map_float_val));
             assert_eq!(
-                beam_cmp(*read, map_int_val, map_float_val, false),
+                beam_cmp(*read, None, map_int_val, map_float_val, false),
                 Ordering::Equal
             );
             assert_eq!(
-                beam_cmp(*read, map_int_val, map_float_val, true),
+                beam_cmp(*read, None, map_int_val, map_float_val, true),
                 Ordering::Less
             );
-            assert_eq!(beam_cmp(*read, hamt_a, hamt_b, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, None, hamt_a, hamt_b, false), Ordering::Less);
 
             // Bitstrings: `<<1:3>> > <<1:4>>`, `<<1:3>> > <<0:4>>`, `<<1:3>> < <<2:4>>`
-            assert_eq!(beam_cmp(*read, bs_1_3, bs_1_4, false), Ordering::Greater);
-            assert_eq!(beam_cmp(*read, bs_1_3, bs_0_4, false), Ordering::Greater);
-            assert_eq!(beam_cmp(*read, bs_1_3, bs_2_4, false), Ordering::Less);
+            assert_eq!(
+                beam_cmp(*read, None, bs_1_3, bs_1_4, false),
+                Ordering::Greater
+            );
+            assert_eq!(
+                beam_cmp(*read, None, bs_1_3, bs_0_4, false),
+                Ordering::Greater
+            );
+            assert_eq!(beam_cmp(*read, None, bs_1_3, bs_2_4, false), Ordering::Less);
 
             // Live differential oracle against pinned OTP 29 `erl`!
             let erl_out = run_erl(
@@ -896,8 +907,8 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
                  ]), halt().",
             );
             let mut dream_fields = Vec::new();
-            dream_fields.push(beam_eq_exact(*read, pos_zero, neg_zero).to_string());
-            dream_fields.push(beam_eq_arith(*read, pos_zero, neg_zero).to_string());
+            dream_fields.push(beam_eq_exact(*read, None, pos_zero, neg_zero).to_string());
+            dream_fields.push(beam_eq_arith(*read, None, pos_zero, neg_zero).to_string());
             let mut f58_owner = RegionOwner::with_capacity(8, 8);
             let (f58_word, _) = f58_owner
                 .with_heap_mut(|h| h.alloc_float((1u64 << 58) as f64))
@@ -905,10 +916,11 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
             f58_owner
                 .with_turn_read(RawWord::nil(), |tr, _| {
                     dream_fields.push(
-                        beam_eq_arith(*tr, RawWord::small((1i64 << 58) + 1), f58_word).to_string(),
+                        beam_eq_arith(*tr, None, RawWord::small((1i64 << 58) + 1), f58_word)
+                            .to_string(),
                     );
                     dream_fields.push(
-                        (beam_cmp(*tr, RawWord::small((1i64 << 58) + 1), f58_word, false)
+                        (beam_cmp(*tr, None, RawWord::small((1i64 << 58) + 1), f58_word, false)
                             == Ordering::Greater)
                             .to_string(),
                     );
@@ -926,17 +938,17 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
             dream_fields.push(band_res.as_small().unwrap().to_string());
             dream_fields.push(bsr_res.as_small().unwrap().to_string());
             dream_fields.push(
-                (beam_cmp(*read, map_int_key, map_float_key, false) == Ordering::Less).to_string(),
+                (beam_cmp(*read, None, map_int_key, map_float_key, false) == Ordering::Less)
+                    .to_string(),
             );
-            dream_fields.push(beam_eq_arith(*read, map_int_val, map_float_val).to_string());
-            dream_fields.push(beam_eq_exact(*read, map_int_val, map_float_val).to_string());
+            dream_fields.push(beam_eq_arith(*read, None, map_int_val, map_float_val).to_string());
+            dream_fields.push(beam_eq_exact(*read, None, map_int_val, map_float_val).to_string());
             dream_fields
-                .push((beam_cmp(*read, bs_1_3, bs_1_4, false) == Ordering::Less).to_string());
+                .push((beam_cmp(*read, None, bs_1_3, bs_1_4, false) == Ordering::Less).to_string());
             dream_fields
-                .push((beam_cmp(*read, bs_1_3, bs_2_4, false) == Ordering::Less).to_string());
+                .push((beam_cmp(*read, None, bs_1_3, bs_2_4, false) == Ordering::Less).to_string());
             dream_fields.push(
-                (beam_cmp_with_atom_table(*read, Some(&atoms), improper_cons, cons_w, false)
-                    == Ordering::Less)
+                (beam_cmp(*read, Some(&atoms), improper_cons, cons_w, false) == Ordering::Less)
                     .to_string(),
             );
 
@@ -1104,76 +1116,80 @@ fn regression_closures_refs_and_external_ids_compare_by_value_not_heap_pointer()
         .with_turn_read(RawWord::nil(), |read, _| {
             // `LocalRef` equality & ordering must be independent of heap address and generation!
             assert_ne!(ref1_old.0, ref1_dup.0);
-            assert!(beam_eq_exact(*read, ref1_old, ref1_dup));
-            assert!(beam_eq_arith(*read, ref1_old, ref1_dup));
-            assert_eq!(beam_cmp(*read, ref1_old, ref1_dup, false), Ordering::Equal);
-            assert_eq!(beam_cmp(*read, ref1_old, ref1_dup, true), Ordering::Equal);
+            assert!(beam_eq_exact(*read, None, ref1_old, ref1_dup));
+            assert!(beam_eq_arith(*read, None, ref1_old, ref1_dup));
             assert_eq!(
-                beam_cmp(*read, ref1_old, ref2_fresh_young, false),
+                beam_cmp(*read, None, ref1_old, ref1_dup, false),
+                Ordering::Equal
+            );
+            assert_eq!(
+                beam_cmp(*read, None, ref1_old, ref1_dup, true),
+                Ordering::Equal
+            );
+            assert_eq!(
+                beam_cmp(*read, None, ref1_old, ref2_fresh_young, false),
                 Ordering::Less
             );
 
             // Maps with equal `LocalRef` keys at different heap addresses must compare equal!
-            assert!(beam_eq_exact(*read, map_refs_ab, map_refs_ba));
-            assert!(beam_eq_arith(*read, map_refs_ab, map_refs_ba));
+            assert!(beam_eq_exact(*read, None, map_refs_ab, map_refs_ba));
+            assert!(beam_eq_arith(*read, None, map_refs_ab, map_refs_ba));
 
             // `LocalFun` heap-copy independence & environment `==` vs `=:=`
             assert_ne!(local_fun_1.0, local_fun_1_dup.0);
-            assert!(beam_eq_exact(*read, local_fun_1, local_fun_1_dup));
-            assert!(beam_eq_arith(*read, local_fun_1, local_fun_1_dup));
+            assert!(beam_eq_exact(*read, None, local_fun_1, local_fun_1_dup));
+            assert!(beam_eq_arith(*read, None, local_fun_1, local_fun_1_dup));
             assert_eq!(
-                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_1, local_fun_1_dup, false),
+                beam_cmp(*read, Some(&atoms), local_fun_1, local_fun_1_dup, false),
                 Ordering::Equal
             );
 
-            assert!(beam_eq_arith(*read, local_fun_1, local_fun_1_flt));
-            assert!(!beam_eq_exact(*read, local_fun_1, local_fun_1_flt));
+            assert!(beam_eq_arith(*read, None, local_fun_1, local_fun_1_flt));
+            assert!(!beam_eq_exact(*read, None, local_fun_1, local_fun_1_flt));
             assert_eq!(
-                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_1, local_fun_1_flt, false),
+                beam_cmp(*read, Some(&atoms), local_fun_1, local_fun_1_flt, false),
                 Ordering::Equal
             );
             assert_eq!(
-                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_1, local_fun_1_flt, true),
+                beam_cmp(*read, Some(&atoms), local_fun_1, local_fun_1_flt, true),
                 Ordering::Less
             );
             assert_eq!(
-                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_1, local_fun_2, false),
+                beam_cmp(*read, Some(&atoms), local_fun_1, local_fun_2, false),
                 Ordering::Less
             );
             assert_eq!(
-                beam_cmp_with_atom_table(*read, Some(&atoms), map_fun_int, map_fun_flt, false),
+                beam_cmp(*read, Some(&atoms), map_fun_int, map_fun_flt, false),
                 Ordering::Less
             );
 
             // `LocalFun < ExternalFun`, and `ExternalFun` sorts by `(Mod_UTF8, Fun_UTF8, Arity)`!
-            assert!(beam_eq_exact(*read, ext_fun_aaa_f1, ext_fun_aaa_f1_dup));
-            assert!(beam_eq_arith(*read, ext_fun_aaa_f1, ext_fun_aaa_f1_dup));
+            assert!(beam_eq_exact(
+                *read,
+                None,
+                ext_fun_aaa_f1,
+                ext_fun_aaa_f1_dup
+            ));
+            assert!(beam_eq_arith(
+                *read,
+                None,
+                ext_fun_aaa_f1,
+                ext_fun_aaa_f1_dup
+            ));
             assert_eq!(
-                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_2, ext_fun_aaa_f1, false),
+                beam_cmp(*read, Some(&atoms), local_fun_2, ext_fun_aaa_f1, false),
                 Ordering::Less
             );
             assert_eq!(
-                beam_cmp_with_atom_table(*read, Some(&atoms), ext_fun_aaa_f1, ext_fun_zzz, false),
+                beam_cmp(*read, Some(&atoms), ext_fun_aaa_f1, ext_fun_zzz, false),
                 Ordering::Less
             );
             assert_eq!(
-                beam_cmp_with_atom_table(
-                    *read,
-                    Some(&atoms),
-                    ext_fun_aaa_f1,
-                    ext_fun_aaa_f2,
-                    false
-                ),
+                beam_cmp(*read, Some(&atoms), ext_fun_aaa_f1, ext_fun_aaa_f2, false),
                 Ordering::Less
             );
             assert_eq!(
-                beam_cmp_with_atom_table(
-                    *read,
-                    Some(&atoms),
-                    ext_fun_aaa_f2,
-                    ext_fun_aaa_g1,
-                    false
-                ),
+                beam_cmp(*read, Some(&atoms), ext_fun_aaa_f2, ext_fun_aaa_g1, false),
                 Ordering::Less
             );
 
@@ -1231,8 +1247,8 @@ fn regression_closures_refs_and_external_ids_compare_by_value_not_heap_pointer()
                 RawWord::EMPTY_TUPLE,
             ];
             for w in chain.windows(2) {
-                assert_eq!(beam_cmp(*read, w[0], w[1], false), Ordering::Less);
-                assert_eq!(beam_cmp(*read, w[1], w[0], false), Ordering::Greater);
+                assert_eq!(beam_cmp(*read, None, w[0], w[1], false), Ordering::Less);
+                assert_eq!(beam_cmp(*read, None, w[1], w[0], false), Ordering::Greater);
             }
         })
         .unwrap();
@@ -1256,7 +1272,7 @@ fn regression_deep_10000_singleton_map_keys_and_tag_overflow_in_heap_comparison(
             for _ in 0..400 {
                 ka_400 = alloc_flatmap_pairs_raw(heap, &[(ka_400, RawWord::small(0))]).unwrap();
             }
-            assert!(beam_eq_exact_in_heap(heap, ka_400, ka_dup));
+            assert!(beam_eq_exact_in_heap(heap, None, ka_400, ka_dup));
 
             for _ in 0..DEPTH {
                 ka = alloc_flatmap_pairs_raw(heap, &[(ka, RawWord::small(7))]).unwrap();
@@ -1274,10 +1290,10 @@ fn regression_deep_10000_singleton_map_keys_and_tag_overflow_in_heap_comparison(
                 beam_cmp_probe(*read, RawWord::small(-5), RawWord::small(3), false),
                 Ordering::Less
             );
-            assert!(beam_eq_exact(*read, map_a, map_a));
-            assert!(!beam_eq_exact(*read, map_a, map_b));
-            assert_eq!(beam_cmp(*read, map_a, map_b, false), Ordering::Less);
-            assert_eq!(beam_cmp(*read, map_b, map_a, true), Ordering::Greater);
+            assert!(beam_eq_exact(*read, None, map_a, map_a));
+            assert!(!beam_eq_exact(*read, None, map_a, map_b));
+            assert_eq!(beam_cmp(*read, None, map_a, map_b, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, None, map_b, map_a, true), Ordering::Greater);
         })
         .unwrap();
 
@@ -1304,16 +1320,16 @@ fn regression_deep_10000_singleton_map_keys_and_tag_overflow_in_heap_comparison(
             let t_ov_z = heap.alloc_tuple2(b_ov_eq, RawWord::atom(atom_z));
             assert_eq!(t_ov_eq.tag(), TAG_OVERFLOW);
 
-            assert!(beam_eq_exact_in_heap(heap, b_young, b_ov_eq));
-            assert!(beam_eq_arith_in_heap(heap, b_young, b_ov_eq));
-            assert!(!beam_eq_exact_in_heap(heap, b_young, b_ov_gt));
+            assert!(beam_eq_exact_in_heap(heap, None, b_young, b_ov_eq));
+            assert!(beam_eq_arith_in_heap(heap, None, b_young, b_ov_eq));
+            assert!(!beam_eq_exact_in_heap(heap, None, b_young, b_ov_gt));
             assert_eq!(
-                beam_cmp_in_heap(heap, b_young, b_ov_gt, false),
+                beam_cmp_in_heap(heap, None, b_young, b_ov_gt, false),
                 Ordering::Less
             );
-            assert!(beam_eq_exact_in_heap(heap, t_young, t_ov_eq));
+            assert!(beam_eq_exact_in_heap(heap, None, t_young, t_ov_eq));
             assert_eq!(
-                beam_cmp_in_heap_with_atom_table(heap, Some(&atoms), t_young, t_ov_z, false),
+                beam_cmp_in_heap(heap, Some(&atoms), t_young, t_ov_z, false),
                 Ordering::Less
             );
         })
@@ -1353,7 +1369,7 @@ fn regression_adversarial_gc_limbs_bnot_zero_garbage_cross_bin_and_otp29_edges()
             // Exact 3 words (`header + 2 limbs`), NOT 6 words!
             assert_eq!(used_after - used_before, 3);
             let roundtrip_big = bigint_bnot(heap, not_big).unwrap();
-            assert!(beam_eq_exact_in_heap(heap, roundtrip_big, big_in));
+            assert!(beam_eq_exact_in_heap(heap, None, roundtrip_big, big_in));
 
             // `SMALL_MIN div -1` promotes to 1-limb `BigInt`; `SMALL_MIN rem -1 == 0` stays `Small`.
             let q_min = bigint_div(heap, RawWord::small(SMALL_MIN), RawWord::small(-1)).unwrap();
@@ -1457,31 +1473,43 @@ fn regression_adversarial_gc_limbs_bnot_zero_garbage_cross_bin_and_otp29_edges()
 
     cmp_owner
         .with_turn_read(RawWord::nil(), |read, _| {
-            assert!(beam_eq_exact(*read, heap_bin_16, sub_of_refc_16));
-            assert!(beam_eq_arith(*read, heap_bin_16, sub_of_refc_16));
+            assert!(beam_eq_exact(*read, None, heap_bin_16, sub_of_refc_16));
+            assert!(beam_eq_arith(*read, None, heap_bin_16, sub_of_refc_16));
             assert_eq!(
-                beam_cmp(*read, heap_bin_16, sub_of_refc_16, false),
+                beam_cmp(*read, None, heap_bin_16, sub_of_refc_16, false),
                 Ordering::Equal
             );
-            assert!(!beam_eq_exact(*read, sub_of_refc_16, malformed_sub));
-            let _ = beam_cmp(*read, sub_of_refc_16, malformed_sub, false);
+            assert!(!beam_eq_exact(*read, None, sub_of_refc_16, malformed_sub));
+            let _ = beam_cmp(*read, None, sub_of_refc_16, malformed_sub, false);
 
             // OTP 29: `#{0 => 1} < #{-0.0 => 1} < #{0.0 => 1}`
-            assert_eq!(beam_cmp(*read, m_0, m_neg0, false), Ordering::Less);
-            assert_eq!(beam_cmp(*read, m_neg0, m_pos0, false), Ordering::Less);
-            assert_eq!(beam_cmp(*read, m_0, m_pos0, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, None, m_0, m_neg0, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, None, m_neg0, m_pos0, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, None, m_0, m_pos0, false), Ordering::Less);
 
             // `1 << 1024 > f64::MAX` & `-(1 << 1024) < -f64::MAX`
-            assert_eq!(beam_cmp(*read, p1024, f_max, false), Ordering::Greater);
-            assert_eq!(beam_cmp(*read, neg_p1024, neg_f_max, false), Ordering::Less);
-            assert!(!beam_eq_arith(*read, p1024, f_max));
+            assert_eq!(
+                beam_cmp(*read, None, p1024, f_max, false),
+                Ordering::Greater
+            );
+            assert_eq!(
+                beam_cmp(*read, None, neg_p1024, neg_f_max, false),
+                Ordering::Less
+            );
+            assert!(!beam_eq_arith(*read, None, p1024, f_max));
 
             // Exact 53-bit mantissa boundary
-            assert!(beam_eq_arith(*read, p53, f_p53));
-            assert_eq!(beam_cmp(*read, p53_plus_1, f_p53, false), Ordering::Greater);
+            assert!(beam_eq_arith(*read, None, p53, f_p53));
+            assert_eq!(
+                beam_cmp(*read, None, p53_plus_1, f_p53, false),
+                Ordering::Greater
+            );
 
             // Improper list `[1 | 2] < [1, 0]` (`Small(2) < Cons([0])`)
-            assert_eq!(beam_cmp(*read, imp_1_2, list_1_0, false), Ordering::Less);
+            assert_eq!(
+                beam_cmp(*read, None, imp_1_2, list_1_0, false),
+                Ordering::Less
+            );
         })
         .unwrap();
 }
@@ -1614,27 +1642,21 @@ fn cross_node_pid_serial_number_node_creation_order_matches_live_otp29() {
 
             // Pairwise strict total-order + exact/arith anti-symmetry checks across all 9 PIDs.
             for (i, (_, pa)) in by_erlang.iter().enumerate() {
-                assert!(term_eq_exact(read, *pa, *pa));
-                assert!(term_eq_arith(read, *pa, *pa));
+                assert!(term_eq_exact(read, None, *pa, *pa));
+                assert!(term_eq_arith(read, None, *pa, *pa));
                 assert_eq!(
                     term_cmp_erlang(read, Some(&atoms), *pa, *pa),
                     Ordering::Equal
                 );
                 for (_, pb) in &by_erlang[i + 1..] {
-                    assert!(!term_eq_exact(read, *pa, *pb));
-                    assert!(!term_eq_arith(read, *pa, *pb));
+                    assert!(!term_eq_exact(read, None, *pa, *pb));
+                    assert!(!term_eq_arith(read, None, *pa, *pb));
                     assert_eq!(
                         term_cmp_erlang(read, Some(&atoms), *pa, *pb),
                         Ordering::Less
                     );
                     assert_eq!(
-                        dreamvm_core_heap::compare::beam_cmp_with_atom_table(
-                            *read,
-                            Some(&atoms),
-                            *pa,
-                            *pb,
-                            false
-                        ),
+                        dreamvm_core_heap::compare::beam_cmp(*read, Some(&atoms), *pa, *pb, false),
                         Ordering::Less
                     );
                     assert_eq!(
@@ -1666,7 +1688,20 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
         mod_id,
         FunIdentity {
             module_atom: mod_atom,
-            lambdas: vec![(0, 111), (index, old_uniq)].into(),
+            uniq: [0x11; 16],
+            lambdas: vec![
+                FunLambda {
+                    index: 0,
+                    old_uniq: 111,
+                    arity: 0,
+                },
+                FunLambda {
+                    index,
+                    old_uniq,
+                    arity: 1,
+                },
+            ]
+            .into(),
         },
     );
     atoms.attach_fun_table(funs);
@@ -1716,69 +1751,81 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
             // 1. Two `WIRE_FUN`s differing only in `creator_pid` / `old_index` are `=:=` even without `AtomTable`.
             assert!(beam_eq_exact_in_heap(
                 heap,
+                None,
                 wire_fun_a,
                 wire_fun_diff_creator
             ));
-            assert!(etf_term_eq_exact_with_funs(
+            assert!(beam_eq_exact_in_source(
                 &*heap,
                 None,
                 wire_fun_a,
                 wire_fun_diff_creator
             ));
             assert_eq!(
-                dream_map_hash64(&*heap, wire_fun_a),
-                dream_map_hash64(&*heap, wire_fun_diff_creator)
+                dream_map_hash64(&*heap, wire_fun_a, None),
+                dream_map_hash64(&*heap, wire_fun_diff_creator, None)
             );
             assert_eq!(
-                hash_term_exact(&*heap, wire_fun_a),
-                hash_term_exact(&*heap, wire_fun_diff_creator)
+                hash_term_exact(&*heap, wire_fun_a, None),
+                hash_term_exact(&*heap, wire_fun_diff_creator, None)
             );
 
             // 2. Different `uniq` or different captured free variables are `=/=`.
-            assert!(!beam_eq_exact_in_heap(heap, wire_fun_a, wire_fun_diff_uniq));
-            assert!(!etf_term_eq_exact_with_funs(
+            assert!(!beam_eq_exact_in_heap(
+                heap,
+                None,
+                wire_fun_a,
+                wire_fun_diff_uniq
+            ));
+            assert!(!beam_eq_exact_in_source(
                 &*heap,
                 None,
                 wire_fun_a,
                 wire_fun_diff_uniq
             ));
-            assert!(!beam_eq_exact_in_heap(heap, wire_fun_a, wire_fun_diff_env));
+            assert!(!beam_eq_exact_in_heap(
+                heap,
+                None,
+                wire_fun_a,
+                wire_fun_diff_env
+            ));
 
             // 3. Loaded `HAS_MOD_ID` closure and decoded `WIRE_FUN` match when `AtomTable::fun_table()` is supplied.
-            assert!(beam_eq_exact_in_heap_with_atom_table(
+            assert!(beam_eq_exact_in_heap(
                 heap,
                 Some(&atoms),
                 loaded_fun,
                 wire_fun_a
             ));
-            assert!(etf_term_eq_exact_with_funs(
+            assert!(beam_eq_exact_in_source(
                 &*heap,
-                atoms.fun_table(),
+                Some(&atoms),
                 loaded_fun,
                 wire_fun_a
             ));
             assert_eq!(
-                dream_map_hash64_with_funs(&*heap, loaded_fun, atoms.fun_table()),
-                dream_map_hash64_with_funs(&*heap, wire_fun_a, atoms.fun_table())
+                dream_map_hash64(&*heap, loaded_fun, atoms.fun_table()),
+                dream_map_hash64(&*heap, wire_fun_a, atoms.fun_table())
             );
             assert_eq!(
-                hash_term_exact_with_funs(&*heap, loaded_fun, atoms.fun_table()),
-                hash_term_exact_with_funs(&*heap, wire_fun_a, atoms.fun_table())
+                hash_term_exact(&*heap, loaded_fun, atoms.fun_table()),
+                hash_term_exact(&*heap, wire_fun_a, atoms.fun_table())
             );
 
             // 4. HAMT lookup, update, & remove with `AtomTable`: `HAS_MOD_ID` <-> `WIRE_FUN`.
             let empty_hamt = alloc_empty_hamt_raw(heap);
-            let h1 = hamt_insert_raw(heap, empty_hamt, wire_fun_a, RawWord::small(777)).unwrap();
+            let h1 =
+                hamt_insert_raw(heap, None, empty_hamt, wire_fun_a, RawWord::small(777)).unwrap();
             assert_eq!(
-                hamt_get_in_heap(heap, h1, wire_fun_diff_creator),
+                hamt_get_in_heap(heap, None, h1, wire_fun_diff_creator),
                 Ok(RawWord::small(777))
             );
-            assert!(hamt_get_in_heap(heap, h1, wire_fun_diff_uniq).is_err());
+            assert!(hamt_get_in_heap(heap, None, h1, wire_fun_diff_uniq).is_err());
 
             // Populate >32 keys so HAMT stays above `MAX_FLATMAP_ARITY` across `remove`.
             let mut h_loaded = empty_hamt;
             for k in 0..34i64 {
-                h_loaded = hamt_insert_raw_with_atoms(
+                h_loaded = hamt_insert_raw(
                     heap,
                     Some(&atoms),
                     h_loaded,
@@ -1787,7 +1834,7 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
                 )
                 .unwrap();
             }
-            h_loaded = hamt_insert_raw_with_atoms(
+            h_loaded = hamt_insert_raw(
                 heap,
                 Some(&atoms),
                 h_loaded,
@@ -1796,11 +1843,11 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
             )
             .unwrap();
             assert_eq!(
-                hamt_get_in_heap_with_atoms(heap, Some(&atoms), h_loaded, wire_fun_a),
+                hamt_get_in_heap(heap, Some(&atoms), h_loaded, wire_fun_a),
                 Ok(RawWord::small(888))
             );
             // Overwrite via `WIRE_FUN`, then read back via `HAS_MOD_ID`.
-            let h_overwritten = hamt_insert_raw_with_atoms(
+            let h_overwritten = hamt_insert_raw(
                 heap,
                 Some(&atoms),
                 h_loaded,
@@ -1809,19 +1856,16 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
             )
             .unwrap();
             assert_eq!(
-                hamt_get_in_heap_with_atoms(heap, Some(&atoms), h_overwritten, loaded_fun),
+                hamt_get_in_heap(heap, Some(&atoms), h_overwritten, loaded_fun),
                 Ok(RawWord::small(999))
             );
             // Remove via `WIRE_FUN`, verify `HAS_MOD_ID` is absent.
-            let h_removed =
-                hamt_remove_raw_with_atoms(heap, Some(&atoms), h_overwritten, wire_fun_a)
-                    .unwrap()
-                    .expect("key must exist for removal");
-            assert!(
-                hamt_get_in_heap_with_atoms(heap, Some(&atoms), h_removed, loaded_fun).is_err()
-            );
+            let h_removed = hamt_remove_raw(heap, Some(&atoms), h_overwritten, wire_fun_a)
+                .unwrap()
+                .expect("key must exist for removal");
+            assert!(hamt_get_in_heap(heap, Some(&atoms), h_removed, loaded_fun).is_err());
 
-            // Retain `h_loaded` to verify `TurnRead` `map_get_general_with_atoms`.
+            // Retain `h_loaded` to verify `TurnRead` `map_get_general`.
             hamt_with_loaded = h_loaded;
 
             // 5. ETS Set / Bag / OrderedSet find `wire_fun_a` when inserted as `loaded_fun`!
@@ -1855,19 +1899,19 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
         })
         .unwrap();
 
-    // 6. `TurnRead` `beam_eq_exact`, `beam_eq_exact_with_atom_table`, and `phash2`.
+    // 6. `TurnRead` `beam_eq_exact`, `beam_eq_exact`, and `phash2`.
     owner
         .with_turn_read(RawWord::nil(), |read, _| {
-            assert!(beam_eq_exact(*read, wire_fun_a, wire_fun_diff_creator));
-            assert!(!beam_eq_exact(*read, wire_fun_a, wire_fun_diff_uniq));
-            assert!(beam_eq_exact_with_atom_table(
+            assert!(beam_eq_exact(
                 *read,
-                Some(&atoms),
-                loaded_fun,
-                wire_fun_a
+                None,
+                wire_fun_a,
+                wire_fun_diff_creator
             ));
+            assert!(!beam_eq_exact(*read, None, wire_fun_a, wire_fun_diff_uniq));
+            assert!(beam_eq_exact(*read, Some(&atoms), loaded_fun, wire_fun_a));
             assert_eq!(
-                map_get_general_with_atoms(read, Some(&atoms), hamt_with_loaded, wire_fun_a, None),
+                map_get_general(read, Some(&atoms), hamt_with_loaded, wire_fun_a, None),
                 Ok(Some(RawWord::small(888)))
             );
             let h_loaded = phash2_turn_read(read, &atoms, loaded_fun).unwrap();

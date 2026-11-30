@@ -12,7 +12,7 @@ use dreamvm_core_heap::cold_resources::{
     ResourceArc, ResourceMonitor, SharedColdResourceTable, alloc_untracked_cold_handle_in_heap,
     read_cold_handle, read_cold_handle_in_heap,
 };
-use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_exact, beam_eq_exact_in_heap};
+use dreamvm_core_heap::compare::{beam_cmp, beam_eq_exact, beam_eq_exact_in_heap};
 use dreamvm_core_heap::ets_full::{
     CounterOp, EtsTable, EtsTableOptions, EtsTableType, EtsWriteConcurrency, WalkFrom,
     hash_term_exact,
@@ -696,8 +696,8 @@ fn ets_full_boxed_identity_structural_hash_and_tag_overflow_spill_survive_minor_
                 let big_key =
                     dreamvm_core_heap::bigint::from_i128(heap, (SMALL_MAX as i128) * 1000 + 7);
                 let m0 = alloc_flatmap_pairs_raw(heap, &[]).unwrap();
-                let m1 = map_put_raw(heap, m0, k_b, RawWord::small(22)).unwrap();
-                let map_key = map_put_raw(heap, m1, k_a, RawWord::small(11)).unwrap();
+                let m1 = map_put_raw(heap, None, m0, k_b, RawWord::small(22)).unwrap();
+                let map_key = map_put_raw(heap, None, m1, k_a, RawWord::small(11)).unwrap();
 
                 let mut outer = b"PREFIX-".to_vec();
                 outer.extend_from_slice(b"structural-key-payload");
@@ -722,12 +722,12 @@ fn ets_full_boxed_identity_structural_hash_and_tag_overflow_spill_survive_minor_
                 let k_w = h
                     .object_tail(roots[0], dreamvm_core_word::TAG_TUPLE)
                     .unwrap()[1];
-                h1 = hash_term_exact(&*h, k_w);
+                h1 = hash_term_exact(&*h, k_w, None);
             })
             .unwrap();
         reader
             .with_heap_mut(|h| {
-                h2 = hash_term_exact(&*h, lookup_key);
+                h2 = hash_term_exact(&*h, lookup_key, None);
             })
             .unwrap();
         assert_eq!(h1, h2);
@@ -744,7 +744,7 @@ fn ets_full_boxed_identity_structural_hash_and_tag_overflow_spill_survive_minor_
                         .unwrap();
                     tmp.with_turn_read(r, |tr, tb| {
                         assert_eq!(
-                            beam_cmp_with_atom_table(*tr, None, tb.raw(), tb.raw(), true),
+                            beam_cmp(*tr, None, tb.raw(), tb.raw(), true),
                             Ordering::Equal
                         );
                     });
@@ -755,7 +755,7 @@ fn ets_full_boxed_identity_structural_hash_and_tag_overflow_spill_survive_minor_
                 assert!(e2.is_direct_ptr());
                 let view = dreamvm_core_heap::binary::read_binary(read, read.brand(e2)).unwrap();
                 assert_eq!(view.as_slice(), &[0x9E; 96]);
-                assert!(beam_eq_exact(*read, e1, e1));
+                assert!(beam_eq_exact(*read, None, e1, e1));
             })
             .unwrap();
     }
@@ -1273,8 +1273,8 @@ fn ets_deep_5000_singleton_map_chain_hashes_and_looks_up_in_o1_rust_stack() {
                         m1 = alloc_flatmap_pairs_raw(heap, &[(m1, RawWord::small(0))]).unwrap();
                         m2 = alloc_flatmap_pairs_raw(heap, &[(m2, RawWord::small(0))]).unwrap();
                     }
-                    let h1 = hash_term_exact(&*heap, m1);
-                    let h2 = hash_term_exact(&*heap, m2);
+                    let h1 = hash_term_exact(&*heap, m1, None);
+                    let h2 = hash_term_exact(&*heap, m2, None);
                     assert_eq!(h1, h2);
 
                     let row = heap.alloc_tuple2(m1, RawWord::small(777));
@@ -1473,7 +1473,12 @@ fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_
                     RawWord::atom(ATOM_EXIT_UPPER),
                     RawWord::atom(ATOM_EXIT_UPPER),
                 ]);
-                assert!(beam_eq_exact_in_heap(heap, b1_res[0], expected_exit_tup));
+                assert!(beam_eq_exact_in_heap(
+                    heap,
+                    None,
+                    b1_res[0],
+                    expected_exit_tup
+                ));
 
                 // Multi-expression body `[{'div', 10, '$2'}, ok]` -> `[ok]` and `select_delete` `[{'div', 10, '$2'}, true]` -> 1
                 let ms_b2 = compile_clause(heap, pat_g1, &[], &[div_zero, RawWord::atom(ATOM_OK)]);
@@ -1538,7 +1543,7 @@ fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_
                 let exp_bsl = dreamvm_core_heap::bigint::bigint_bsl_i64(heap, big_b, 5).unwrap();
                 let exp_bnot = dreamvm_core_heap::bigint::bigint_bnot(heap, big_a).unwrap();
                 let exp_tup = heap.alloc_tuple(&[exp_div, exp_rem, exp_bxor, exp_bsl, exp_bnot]);
-                assert!(beam_eq_exact_in_heap(heap, big_sel[0], exp_tup));
+                assert!(beam_eq_exact_in_heap(heap, None, big_sel[0], exp_tup));
             })
             .unwrap();
     }

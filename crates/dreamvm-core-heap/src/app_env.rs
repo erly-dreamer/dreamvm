@@ -34,7 +34,7 @@ impl AppEnvSnapshot {
     fn find(&self, heap: &HeapMut<'_>, key: RawWord, hash: u64) -> Option<usize> {
         self.buckets.get(&hash)?.iter().copied().find(|&idx| {
             let row = &self.entries[idx].key;
-            term_eq_exact_cross(row, row.root, heap, key)
+            term_eq_exact_cross(row, row.root, heap, key, None)
         })
     }
 }
@@ -72,7 +72,7 @@ impl AppEnvTable {
         if snap.entries.is_empty() {
             return None;
         }
-        let h = hash_term_exact(&*heap, key);
+        let h = hash_term_exact(&*heap, key, None);
         let idx = snap.find(heap, key, h)?;
         let row = &snap.entries[idx].value;
         Some(row.copy_to_heap(heap, row.root))
@@ -100,12 +100,12 @@ impl AppEnvTable {
     ) -> Result<RawWord, HeapErr> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
-        let h = hash_term_exact(&*heap, key);
+        let h = hash_term_exact(&*heap, key, None);
 
         let existing_pos = prev.find(heap, key, h);
         if let Some(pos) = existing_pos {
             let row = &prev.entries[pos].value;
-            if term_eq_exact_cross(row, row.root, &*heap, value) {
+            if term_eq_exact_cross(row, row.root, &*heap, value, None) {
                 return Ok(RawWord::atom(ATOM_OK));
             }
         }
@@ -141,7 +141,7 @@ impl AppEnvTable {
         if prev.entries.is_empty() {
             return false;
         }
-        let h = hash_term_exact(heap, key);
+        let h = hash_term_exact(heap, key, None);
         let Some(pos) = prev.find(heap, key, h) else {
             return false;
         };

@@ -158,7 +158,7 @@ pub fn asm_probe_hamt_get_level1<'a, 'turn>(
     map: BrandWord<'turn>,
     key: BrandWord<'turn>,
 ) -> Option<BrandWord<'turn>> {
-    hamt_get(read, map, key)
+    hamt_get(read, None, map, key)
 }
 
 #[inline(never)]

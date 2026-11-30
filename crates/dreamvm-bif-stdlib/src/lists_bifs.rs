@@ -4,8 +4,8 @@
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, lists_key_search};
 use dreamvm_core_bif::yielding::decline_call;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_core_heap::ets_full::hash_term_exact_with_funs;
-use dreamvm_core_heap::term_cmp::term_eq_exact_with_atoms;
+use dreamvm_core_heap::ets_full::hash_term_exact;
+use dreamvm_core_heap::term_cmp::term_eq_exact;
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
 };
@@ -346,11 +346,11 @@ fn cbif_lists_subtract<'call>(
         let funs = env.atoms.fun_table();
         let mut counts: HashMap<u64, Vec<(RawWord, usize)>> = HashMap::new();
         for &r in &rhs {
-            let h = hash_term_exact_with_funs(&read, r, funs);
+            let h = hash_term_exact(&read, r, funs);
             let bucket = counts.entry(h).or_default();
             if let Some(entry) = bucket
                 .iter_mut()
-                .find(|(w, _)| term_eq_exact_with_atoms(&read, Some(env.atoms), *w, r))
+                .find(|(w, _)| term_eq_exact(&read, Some(env.atoms), *w, r))
             {
                 entry.1 += 1;
             } else {
@@ -359,12 +359,12 @@ fn cbif_lists_subtract<'call>(
         }
         let mut out = Vec::with_capacity(lhs.len());
         for l in lhs {
-            let h = hash_term_exact_with_funs(&read, l, funs);
+            let h = hash_term_exact(&read, l, funs);
             let mut removed = false;
             if let Some(bucket) = counts.get_mut(&h)
-                && let Some(entry) = bucket.iter_mut().find(|(w, rem)| {
-                    *rem > 0 && term_eq_exact_with_atoms(&read, Some(env.atoms), *w, l)
-                })
+                && let Some(entry) = bucket
+                    .iter_mut()
+                    .find(|(w, rem)| *rem > 0 && term_eq_exact(&read, Some(env.atoms), *w, l))
             {
                 entry.1 -= 1;
                 removed = true;

@@ -25,8 +25,8 @@ use dreamvm_core_heap::cold_resources::{
     ColdResourceTable, MagicRefPayload, SharedColdResourceTable, alloc_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{
-    beam_cmp_in_heap_with_atom_table, beam_cmp_with_atom_table, beam_eq_arith,
-    beam_eq_arith_in_heap, beam_eq_exact, beam_eq_exact_in_heap,
+    beam_cmp, beam_cmp_in_heap, beam_eq_arith, beam_eq_arith_in_heap, beam_eq_exact,
+    beam_eq_exact_in_heap,
 };
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap;
@@ -533,7 +533,7 @@ fn boxed_key_hamt_gc_survival_and_flatmap_ops() {
         let mut pairs = env.collect_map_pairs(map).ok_or(BifErr::BadMap)?;
         let Some((_, slot)) = pairs
             .iter_mut()
-            .find(|(ek, _)| beam_eq_exact_in_heap(&env.ctx.heap, *ek, key))
+            .find(|(ek, _)| beam_eq_exact_in_heap(&env.ctx.heap, None, *ek, key))
         else {
             return Err(BifErr::BadKey);
         };
@@ -658,15 +658,18 @@ fn boxed_key_hamt_gc_survival_and_flatmap_ops() {
             assert!(env.is_map(map_raw));
             assert_eq!(env.map_len(map_raw), Some(45));
 
-            let v5 = flatmap_or_hamt_get_in_heap(&env.ctx.heap, map_raw, probe5).unwrap();
+            let v5 = flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, map_raw, probe5).unwrap();
             assert_eq!(env.as_i64(v5), Some(5555));
 
-            let v10 = flatmap_or_hamt_get_in_heap(&env.ctx.heap, map_raw, probe10).unwrap();
+            let v10 = flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, map_raw, probe10).unwrap();
             assert_eq!(env.as_i64(v10), Some(10_000));
 
-            assert!(flatmap_or_hamt_get_in_heap(&env.ctx.heap, map_raw, probe44_old).is_err());
+            assert!(
+                flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, map_raw, probe44_old).is_err()
+            );
 
-            let v44_new = flatmap_or_hamt_get_in_heap(&env.ctx.heap, map_raw, probe44_new).unwrap();
+            let v44_new =
+                flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, map_raw, probe44_new).unwrap();
             assert_eq!(env.as_i64(v44_new), Some(4444));
 
             let mut visited = 0usize;
@@ -678,9 +681,9 @@ fn boxed_key_hamt_gc_survival_and_flatmap_ops() {
             assert_eq!(visited, 45);
 
             assert_eq!(env.map_len(flat), Some(1));
-            let fv = flatmap_or_hamt_get_in_heap(&env.ctx.heap, flat, fk1).unwrap();
+            let fv = flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, flat, fk1).unwrap();
             assert!(env.is_atom_str(fv, "updated"));
-            assert!(flatmap_or_hamt_get_in_heap(&env.ctx.heap, flat, fk2).is_err());
+            assert!(flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, flat, fk2).is_err());
         })
         .unwrap();
 }
@@ -809,14 +812,14 @@ fn otp29_differential_order_eq_and_phash2() {
                 let bin_abc = env.alloc_bytes(b"abc").unwrap();
                 let bs_sub = alloc_bitstring(&mut env.ctx.heap, &[0b1010_0000], 3);
 
-                assert!(beam_eq_arith_in_heap(&env.ctx.heap, int_one, flt_one));
-                assert!(!beam_eq_exact_in_heap(&env.ctx.heap, int_one, flt_one));
+                assert!(beam_eq_arith_in_heap(&env.ctx.heap, None, int_one, flt_one));
+                assert!(!beam_eq_exact_in_heap(&env.ctx.heap, None, int_one, flt_one));
                 assert_eq!(
-                    beam_cmp_in_heap_with_atom_table(&env.ctx.heap, Some(&atoms), int_one, flt_one, false),
+                    beam_cmp_in_heap(&env.ctx.heap, Some(&atoms), int_one, flt_one, false),
                     Ordering::Equal
                 );
                 assert_eq!(
-                    beam_cmp_in_heap_with_atom_table(&env.ctx.heap, Some(&atoms), int_one, flt_one, true),
+                    beam_cmp_in_heap(&env.ctx.heap, Some(&atoms), int_one, flt_one, true),
                     Ordering::Less
                 );
 
@@ -846,21 +849,21 @@ fn otp29_differential_order_eq_and_phash2() {
                 for i in 0..ordered.len() {
                     let ti = ordered[i];
                     assert_eq!(
-                        beam_cmp_in_heap_with_atom_table(&env.ctx.heap, Some(&atoms), ti, ti, false),
+                        beam_cmp_in_heap(&env.ctx.heap, Some(&atoms), ti, ti, false),
                         Ordering::Equal
                     );
-                    assert!(beam_eq_exact_in_heap(&env.ctx.heap, ti, ti));
+                    assert!(beam_eq_exact_in_heap(&env.ctx.heap, None, ti, ti));
                     for &tj in &ordered[(i + 1)..] {
                         assert_eq!(
-                            beam_cmp_in_heap_with_atom_table(&env.ctx.heap, Some(&atoms), ti, tj, false),
+                            beam_cmp_in_heap(&env.ctx.heap, Some(&atoms), ti, tj, false),
                             Ordering::Less,
                             "rank order failed at young_cap={young_cap} idx={i}"
                         );
                         assert_eq!(
-                            beam_cmp_in_heap_with_atom_table(&env.ctx.heap, Some(&atoms), tj, ti, false),
+                            beam_cmp_in_heap(&env.ctx.heap, Some(&atoms), tj, ti, false),
                             Ordering::Greater
                         );
-                        assert!(!beam_eq_exact_in_heap(&env.ctx.heap, ti, tj));
+                        assert!(!beam_eq_exact_in_heap(&env.ctx.heap, None, ti, tj));
                     }
                 }
 
@@ -989,7 +992,12 @@ fn otp29_referenced_byte_size_match_ctx_i61_boundaries_cross_heap_and_resources(
             let bs_clean = alloc_bitstring(&mut env.ctx.heap, &[0b1010_0000], 3);
             let refc_sub = sub_bitstring_slice_raw(&mut env.ctx.heap, refc_bin, 16, 32).unwrap();
 
-            assert!(beam_eq_exact_in_heap(&env.ctx.heap, bs_masked, bs_clean));
+            assert!(beam_eq_exact_in_heap(
+                &env.ctx.heap,
+                None,
+                bs_masked,
+                bs_clean
+            ));
             let read = env.turn_read();
             assert_eq!(
                 make_hash2_turn_read(&read, &atoms, bs_masked)
@@ -1069,16 +1077,16 @@ fn otp29_referenced_byte_size_match_ctx_i61_boundaries_cross_heap_and_resources(
             let flt_one = env_a.alloc_f64(1.0).unwrap();
 
             let read = env_a.turn_read();
-            assert!(beam_eq_exact(read, key_a, key_a));
-            assert!(!beam_eq_exact(read, key_a, key_z));
+            assert!(beam_eq_exact(read, None, key_a, key_a));
+            assert!(!beam_eq_exact(read, None, key_a, key_z));
             assert_eq!(
-                beam_cmp_with_atom_table(read, Some(&atoms_a), key_a, key_z, false),
+                beam_cmp(read, Some(&atoms_a), key_a, key_z, false),
                 Ordering::Less
             );
-            assert!(beam_eq_arith(read, int_one, flt_one));
-            assert!(!beam_eq_exact(read, int_one, flt_one));
+            assert!(beam_eq_arith(read, None, int_one, flt_one));
+            assert!(!beam_eq_exact(read, None, int_one, flt_one));
             assert_eq!(
-                beam_cmp_with_atom_table(read, Some(&atoms_a), int_one, flt_one, true),
+                beam_cmp(read, Some(&atoms_a), int_one, flt_one, true),
                 Ordering::Less
             );
         })

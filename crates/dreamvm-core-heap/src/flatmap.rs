@@ -304,8 +304,8 @@ fn update_map_exact_slow(
         .map(|h| h.0 & HDR_SUBTAG_MASK)
         == Some(HDR_HAMT_NODE)
     {
-        let _ = crate::hamt::hamt_get_in_heap(heap, map, target)?;
-        return crate::hamt::hamt_insert_raw(heap, map, target, new_val);
+        let _ = crate::hamt::hamt_get_in_heap(heap, None, map, target)?;
+        return crate::hamt::hamt_insert_raw(heap, None, map, target, new_val);
     }
     let (flags, keys_word, mut vals, val_idx) = inspect_flatmap_lookup(heap, map, target)?;
     if let Some(encoded) = try_encode_ic(keys_word, val_idx) {
@@ -333,17 +333,9 @@ fn update_map_exact_slow(
     Ok(heap.overflow_mut().alloc_flatmap(flags, keys_word, &vals))
 }
 
-/// General `erlang:map_get/2` lookup supporting both `FlatMap` (`<= 32` keys) and `HAMT` (`>= 33` keys).
+/// General `erlang:map_get/2` lookup by `=:=` supporting both `FlatMap` (`<= 32` keys) and
+/// `HAMT` (`>= 33` keys).
 pub fn flatmap_or_hamt_get_in_heap(
-    heap: &HeapMut<'_>,
-    map_raw: RawWord,
-    target_key: RawWord,
-) -> Result<RawWord, HeapErr> {
-    flatmap_or_hamt_get_in_heap_with_atoms(heap, None, map_raw, target_key)
-}
-
-/// [`flatmap_or_hamt_get_in_heap`] resolving local closure keys via `AtomTable::fun_table()`.
-pub fn flatmap_or_hamt_get_in_heap_with_atoms(
     heap: &HeapMut<'_>,
     atoms: Option<&AtomTable>,
     map_raw: RawWord,
@@ -356,7 +348,7 @@ pub fn flatmap_or_hamt_get_in_heap_with_atoms(
         return Err(HeapErr::BadMap);
     };
     if (hdr_word.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE {
-        return crate::hamt::hamt_get_in_heap_with_atoms(heap, atoms, map_raw, target_key);
+        return crate::hamt::hamt_get_in_heap(heap, atoms, map_raw, target_key);
     }
     if (hdr_word.0 & HDR_SUBTAG_MASK) != HDR_FLATMAP {
         return Err(HeapErr::BadMap);
@@ -392,9 +384,7 @@ pub fn flatmap_or_hamt_get_in_heap_with_atoms(
             .ok_or(HeapErr::BadKey)?
     } else {
         keys.iter()
-            .position(|&k| {
-                crate::compare::beam_eq_exact_in_heap_with_atom_table(heap, atoms, k, target_key)
-            })
+            .position(|&k| crate::compare::beam_eq_exact_in_heap(heap, atoms, k, target_key))
             .ok_or(HeapErr::BadKey)?
     };
     Ok(map_words[2 + val_idx])
@@ -446,7 +436,7 @@ fn inspect_flatmap_lookup(
             .ok_or(HeapErr::BadKey)?
     } else {
         keys.iter()
-            .position(|&k| crate::compare::beam_eq_exact_in_heap(heap, k, target_key))
+            .position(|&k| crate::compare::beam_eq_exact_in_heap(heap, None, k, target_key))
             .ok_or(HeapErr::BadKey)?
     };
     Ok((flags, keys_word, map_words[2..2 + arity].to_vec(), val_idx))
@@ -479,7 +469,7 @@ pub fn alloc_key_tuple_raw(heap: &mut HeapMut<'_>, keys: &[RawWord]) -> (u8, Raw
     } else if slice.iter().all(|k| (k.0 & 0b110) == 0 && !k.is_atom()) {
         slice.sort_unstable_by(|a, b| a.immediate_key_cmp(*b));
     } else {
-        slice.sort_by(|a, b| crate::compare::beam_cmp_in_heap(heap, *a, *b, true));
+        slice.sort_by(|a, b| crate::compare::beam_cmp_in_heap(heap, None, *a, *b, true));
     }
     (
         compute_flatmap_flags(slice),
@@ -498,7 +488,7 @@ pub fn alloc_flatmap_pairs_raw(
 
 /// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs with a single sort over
 /// stack buffers (`0` `Vec` allocs): all-atom maps sort by `RawWord::atom(idx).0` ascending;
-/// mixed maps sort by canonical `beam_cmp_in_heap_with_atom_table(..., exact = true)`.
+/// mixed maps sort by canonical `beam_cmp_in_heap(..., exact = true)`.
 pub fn alloc_flatmap_pairs_with_atoms_raw(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
@@ -528,7 +518,7 @@ pub fn alloc_flatmap_pairs_with_atoms_raw(
         kv_slice.sort_unstable_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
     } else {
         kv_slice.sort_by(|(ka, _), (kb, _)| {
-            crate::compare::beam_cmp_in_heap_with_atom_table(heap, atoms, *ka, *kb, true)
+            crate::compare::beam_cmp_in_heap(heap, atoms, *ka, *kb, true)
         });
     }
     let mut keys = [RawWord::nil(); MAX_FLATMAP_ARITY];

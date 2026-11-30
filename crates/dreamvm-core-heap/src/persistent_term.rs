@@ -33,9 +33,7 @@ use dreamvm_core_word::{
 };
 
 use crate::cold_resources::{ColdHandleId, ColdRef, cold_handle_key};
-use crate::ets_full::{
-    DetachedRow, EtsColdVec, EtsWordVec, hash_term_exact_with_funs, term_eq_exact_cross_with_atoms,
-};
+use crate::ets_full::{DetachedRow, EtsColdVec, EtsWordVec, hash_term_exact, term_eq_exact_cross};
 use crate::flatmap::alloc_flatmap_pairs_raw;
 use crate::literal_pool::LiteralPool;
 use crate::literal_release::{shift_literal_block, shift_literal_ptr};
@@ -114,10 +112,10 @@ impl PersistentTermSnapshot {
     /// `atoms` carries the VM's fun-identity table, so a closure key hashes and
     /// compares as `=:=` compares it, not by its generation's packed coordinates.
     fn find(&self, heap: &HeapMut<'_>, key: RawWord, atoms: &AtomTable) -> (u64, Option<usize>) {
-        let hash = hash_term_exact_with_funs(heap, key, atoms.fun_table());
+        let hash = hash_term_exact(heap, key, atoms.fun_table());
         let pos = self.buckets.get(&hash).and_then(|indices| {
             indices.iter().copied().find(|&idx| {
-                term_eq_exact_cross_with_atoms(heap, self.entries[idx].key, heap, key, Some(atoms))
+                term_eq_exact_cross(heap, self.entries[idx].key, heap, key, Some(atoms))
             })
         });
         (hash, pos)
@@ -290,13 +288,8 @@ impl CorePersistentTermTable {
             let (hash, existing) = prev.find(heap, key, atoms);
             if let Some(pos) = existing {
                 // `put_common`: an `EQ` value changes nothing and keeps its identity.
-                if term_eq_exact_cross_with_atoms(
-                    &*heap,
-                    prev.entries[pos].value,
-                    &*heap,
-                    value,
-                    Some(atoms),
-                ) {
+                if term_eq_exact_cross(&*heap, prev.entries[pos].value, &*heap, value, Some(atoms))
+                {
                     return Ok(PersistentPutNewResult::Ok);
                 }
                 if only_new {
@@ -601,7 +594,9 @@ mod tests {
     use super::*;
     use crate::cold_resources::{SharedColdResourceTable, alloc_cold_handle_in_heap};
     use crate::region::RegionOwner;
-    use dreamvm_core_word::{CLOSURE_FLAG_HAS_MOD_ID, FunIdentity, FunIdentityTable, SPACE_YOUNG};
+    use dreamvm_core_word::{
+        CLOSURE_FLAG_HAS_MOD_ID, FunIdentity, FunIdentityTable, FunLambda, SPACE_YOUNG,
+    };
 
     fn table_and_heap() -> (CorePersistentTermTable, RegionOwner, AtomTable) {
         let table = CorePersistentTermTable::new();
@@ -791,14 +786,24 @@ mod tests {
             70,
             FunIdentity {
                 module_atom: m_atom,
-                lambdas: Box::new([(0, -11)]),
+                uniq: [0x5A; 16],
+                lambdas: Box::new([FunLambda {
+                    index: 0,
+                    old_uniq: -11,
+                    arity: 0,
+                }]),
             },
         );
         funs.record(
             71,
             FunIdentity {
                 module_atom: m_atom,
-                lambdas: Box::new([(0, -11)]),
+                uniq: [0x5A; 16],
+                lambdas: Box::new([FunLambda {
+                    index: 0,
+                    old_uniq: -11,
+                    arity: 0,
+                }]),
             },
         );
 

@@ -2,7 +2,8 @@
 
 use std::process::{Command, Stdio};
 
-use dreamvm_core_heap::etf_wire::{EtfContext, VmIdentity, etf_term_eq_exact};
+use dreamvm_core_heap::compare::beam_eq_exact_in_source;
+use dreamvm_core_heap::etf_wire::{EtfContext, VmIdentity};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::erly_bridge::erly_ref_to_external_identity;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord, SPACE_DETACHED, TAG_BOXED};
@@ -145,8 +146,9 @@ fn otp_differential_compressed_and_minor_version_and_deterministic() {
     let (slab, used) = binary_to_term_to_detached(&otp_re_encoded, ctx)
         .expect("decode otp compressed to detached");
     assert_eq!(used, otp_re_encoded.len());
-    assert!(etf_term_eq_exact(
+    assert!(beam_eq_exact_in_source(
         &slab.as_turn_read(),
+        None,
         slab.root,
         slab.root
     ));

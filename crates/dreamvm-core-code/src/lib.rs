@@ -6691,10 +6691,15 @@ impl CodeServer {
             mod_id,
             dreamvm_core_word::FunIdentity {
                 module_atom: name_atom,
+                uniq: module.md5,
                 lambdas: module
                     .lambdas
                     .iter()
-                    .map(|lambda| (lambda.index as i32, lambda.old_uniq as i32))
+                    .map(|lambda| dreamvm_core_word::FunLambda {
+                        index: lambda.index as i32,
+                        old_uniq: lambda.old_uniq as i32,
+                        arity: lambda.arity,
+                    })
                     .collect(),
             },
         );

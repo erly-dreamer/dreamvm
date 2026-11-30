@@ -36,10 +36,10 @@ use super::list_items;
 use super::{Host, SeqToken, TraceAnswer, TraceChange, TraceFlagItem};
 use crate::bigint::OwnedBigInt;
 use crate::cold_resources::ColdRef;
-use crate::compare::{collect_map_pairs, extract_bitstring};
+use crate::compare::extract_bitstring;
 use crate::ets_full::{
     CmpSrc, DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec, TermSource, copy_heap_to_slab_iter,
-    copy_term_source_to_heap, term_cmp_cross, term_eq_exact_cross_with_atoms,
+    copy_term_source_to_heap, term_cmp_cross, term_eq_exact_cross,
 };
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{HeapErr, HeapMut, RegionOwner, TrackedBinBox, alloc_tracked_bin_box};
@@ -479,7 +479,7 @@ impl State<'_, '_> {
         self.build(&operands, |heap, ops| {
             let mut map = crate::flatmap::alloc_flatmap_pairs_raw(heap, &[])?;
             for i in 0..n {
-                map = crate::hamt::map_put_raw_with_atoms(heap, atoms, map, ops[i], ops[n + i])?;
+                map = crate::hamt::map_put_raw(heap, atoms, map, ops[i], ops[n + i])?;
             }
             Ok(map)
         })
@@ -545,7 +545,7 @@ impl State<'_, '_> {
 
     fn exact_eq(&self, a: RawWord, b: RawWord) -> bool {
         let src = self.src();
-        term_eq_exact_cross_with_atoms(src, a, src, b, self.run.atoms)
+        term_eq_exact_cross(src, a, src, b, self.run.atoms)
     }
 
     // --- Special forms -------------------------------------------------------
@@ -1033,7 +1033,7 @@ impl State<'_, '_> {
                     return Err(Bad::Error);
                 }
                 let src = self.src();
-                map_lookup_exact(src, y, src, x, self.run.atoms).ok_or(Bad::Error)
+                crate::ets_full::map_lookup_exact(src, y, src, x, self.run.atoms).ok_or(Bad::Error)
             }
             Bif::IsMapKey => {
                 if !self.is_map(y) {
@@ -1041,7 +1041,7 @@ impl State<'_, '_> {
                 }
                 let src = self.src();
                 Ok(boolean(
-                    map_lookup_exact(src, y, src, x, self.run.atoms).is_some(),
+                    crate::ets_full::map_lookup_exact(src, y, src, x, self.run.atoms).is_some(),
                 ))
             }
             Bif::BinaryPart => {
@@ -1324,10 +1324,10 @@ fn match_pattern(
                     *slot = cur_val;
                     true
                 } else {
-                    term_eq_exact_cross_with_atoms(row, *slot, row, cur_val, atoms)
+                    term_eq_exact_cross(row, *slot, row, cur_val, atoms)
                 }
             }
-            Pat::Literal(lit) => term_eq_exact_cross_with_atoms(consts, *lit, row, cur_val, atoms),
+            Pat::Literal(lit) => term_eq_exact_cross(consts, *lit, row, cur_val, atoms),
             Pat::Tuple(pats) => {
                 if pats.is_empty() {
                     cur_val.0 == RawWord::EMPTY_TUPLE.0
@@ -1381,7 +1381,7 @@ fn match_pattern(
                     .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE));
                 is_map
                     && pairs.iter().rev().all(|(key, p)| {
-                        match map_lookup_exact(row, cur_val, consts, *key, atoms) {
+                        match crate::ets_full::map_lookup_exact(row, cur_val, consts, *key, atoms) {
                             Some(v) => {
                                 stack.push((p, v));
                                 true
@@ -1402,23 +1402,6 @@ fn match_pattern(
             None => return true,
         }
     }
-}
-
-fn map_lookup_exact<'a, 'b, SM: TermSource<'a>, SK: TermSource<'b>>(
-    map_src: SM,
-    map: RawWord,
-    key_src: SK,
-    key: RawWord,
-    atoms: Option<&AtomTable>,
-) -> Option<RawWord> {
-    if atoms.is_none() || key_src.ptr_tag(key).is_none() {
-        return crate::ets_full::map_lookup_exact(map_src, map, key_src, key);
-    }
-    collect_map_pairs(CmpSrc(map_src), map)
-        .into_iter()
-        .find_map(|(k, v)| {
-            term_eq_exact_cross_with_atoms(map_src, k, key_src, key, atoms).then_some(v)
-        })
 }
 
 /// Copies `value` out of a run into `heap`.
@@ -1604,7 +1587,7 @@ fn match_fast_tuple_head(
         if !b.repeat {
             *slot = val;
         } else if (*slot != val || val.is_direct_ptr())
-            && !term_eq_exact_cross_with_atoms(row, *slot, row, val, atoms)
+            && !term_eq_exact_cross(row, *slot, row, val, atoms)
         {
             return false;
         }
@@ -1726,7 +1709,7 @@ fn eval_fast_guard(
                     a.0 == b.0
                 } else {
                     let src = RowAndConsts { row, consts };
-                    term_eq_exact_cross_with_atoms(src, a, src, b, atoms)
+                    term_eq_exact_cross(src, a, src, b, atoms)
                 };
                 return if *op == Bif::ExactEq { eq } else { !eq };
             }

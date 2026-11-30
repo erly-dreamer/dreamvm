@@ -322,9 +322,16 @@ fn detached_slab_enums_hamt_fallback_and_resources() {
             let mut m = alloc_empty_hamt_raw(hm);
             for idx in 0..40_u32 {
                 let k = RawWord::atom(atoms.intern(&format!("extra_k_{idx}")));
-                m = hamt_insert_raw(hm, m, k, RawWord::small(i64::from(idx))).unwrap();
+                m = hamt_insert_raw(hm, None, m, k, RawWord::small(i64::from(idx))).unwrap();
             }
-            hamt_insert_raw(hm, m, RawWord::atom(present_atom), RawWord::small(1337)).unwrap()
+            hamt_insert_raw(
+                hm,
+                None,
+                m,
+                RawWord::atom(present_atom),
+                RawWord::small(1337),
+            )
+            .unwrap()
         })
         .unwrap();
     let atom_count_after_setup = atoms.with_read_slice(|s| s.len());

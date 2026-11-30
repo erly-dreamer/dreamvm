@@ -622,8 +622,14 @@ mod tests {
 
                 let mut champ = alloc_empty_hamt_raw(heap);
                 for k in 1..=64i64 {
-                    champ = hamt_insert_raw(heap, champ, RawWord::small(k), RawWord::small(k * 3))
-                        .unwrap();
+                    champ = hamt_insert_raw(
+                        heap,
+                        None,
+                        champ,
+                        RawWord::small(k),
+                        RawWord::small(k * 3),
+                    )
+                    .unwrap();
                 }
                 (small, refc, sub, flat, champ)
             })

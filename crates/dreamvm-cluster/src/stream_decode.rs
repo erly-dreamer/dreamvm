@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_exact};
+use dreamvm_core_heap::compare::{beam_cmp, beam_eq_exact};
 use dreamvm_core_heap::etf_wire::{
     DEFAULT_MAX_INFLIGHT_FRAG_STREAMS, DIST_FRAG_CONT_TAG, DIST_FRAG_HEADER_TAG, DIST_HEADER_TAG,
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
@@ -2085,12 +2085,10 @@ fn finalize_slab_map(
 ) -> Result<RawWord, EtfDecodeErr> {
     if pairs.len() > 1 {
         let read = slab.as_turn_read();
-        pairs.sort_by(|&(ka, _), &(kb, _)| {
-            beam_cmp_with_atom_table(read, Some(atoms), ka, kb, true)
-        });
+        pairs.sort_by(|&(ka, _), &(kb, _)| beam_cmp(read, Some(atoms), ka, kb, true));
         for win in pairs.array_windows::<2>() {
             let [(k0, _), (k1, _)] = win;
-            if beam_eq_exact(read, *k0, *k1) {
+            if beam_eq_exact(read, Some(atoms), *k0, *k1) {
                 return Err(EtfDecodeErr::BadArg);
             }
         }
@@ -2098,11 +2096,15 @@ fn finalize_slab_map(
     if pairs.len() <= MAX_FLATMAP_ARITY {
         Ok(alloc_slab_flatmap(slab, pairs))
     } else {
-        Ok(build_slab_champ_hamt(slab, pairs))
+        Ok(build_slab_champ_hamt(slab, atoms, pairs))
     }
 }
 
-fn build_slab_champ_hamt(slab: &mut DetachedEtfSlab, pairs: &[(RawWord, RawWord)]) -> RawWord {
+fn build_slab_champ_hamt(
+    slab: &mut DetachedEtfSlab,
+    atoms: &AtomTable,
+    pairs: &[(RawWord, RawWord)],
+) -> RawWord {
     enum Task {
         Build {
             shift: u32,
@@ -2123,7 +2125,7 @@ fn build_slab_champ_hamt(slab: &mut DetachedEtfSlab, pairs: &[(RawWord, RawWord)
         let read = slab.as_turn_read();
         pairs
             .iter()
-            .map(|&(k, v)| (dream_map_hash64(&read, k), k, v))
+            .map(|&(k, v)| (dream_map_hash64(&read, k, atoms.fun_table()), k, v))
             .collect()
     };
 
@@ -2181,7 +2183,7 @@ fn build_slab_champ_hamt(slab: &mut DetachedEtfSlab, pairs: &[(RawWord, RawWord)
                         let read = slab.as_turn_read();
                         if let Some(slice) = entries.get_mut(start..end) {
                             slice.sort_by(|(_, ka, _), (_, kb, _)| {
-                                beam_cmp_with_atom_table(read, None, *ka, *kb, true)
+                                beam_cmp(read, Some(atoms), *ka, *kb, true)
                             });
                         }
                     }

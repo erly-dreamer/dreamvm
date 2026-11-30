@@ -54,8 +54,9 @@ use dreamvm_core_heap::flatmap::{
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::{HeapErr, HeapMut, OffHeapBinTable, OverflowScratch, RegionOwner};
 use dreamvm_core_word::{
-    ERR_SENTINEL_TAG, HDR_HEAP_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN,
-    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, ERR_SENTINEL_TAG, HDR_HEAP_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX,
+    SMALL_MIN, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    TAG_TUPLE,
 };
 
 /// Lifetime-branded value handle valid only within an active `'call` BIF scope.
@@ -577,21 +578,25 @@ pub fn bif_element<'call>(
 #[inline(always)]
 pub fn bif_map_get<'call>(
     ctx: &BifCtx<'call>,
+    atoms: Option<&AtomTable>,
     key: BifVal<'call>,
     map: BifVal<'call>,
 ) -> BifRet<'call> {
-    BifRet::from_heap_result(flatmap_or_hamt_get_in_heap(&ctx.heap, map.raw, key.raw))
+    BifRet::from_heap_result(flatmap_or_hamt_get_in_heap(
+        &ctx.heap, atoms, map.raw, key.raw,
+    ))
 }
 
 /// `maps:put/3` — functional map insert with automatic `FlatMap(32) -> HAMT(33)` promotion.
 #[inline(always)]
 pub fn bif_map_put<'call>(
     ctx: &mut BifCtx<'call>,
+    atoms: Option<&AtomTable>,
     key: BifVal<'call>,
     val: BifVal<'call>,
     map: BifVal<'call>,
 ) -> BifRet<'call> {
-    BifRet::from_heap_result(map_put_raw(&mut ctx.heap, map.raw, key.raw, val.raw))
+    BifRet::from_heap_result(map_put_raw(&mut ctx.heap, atoms, map.raw, key.raw, val.raw))
 }
 
 /// Inline-cached `%{map | key => new_val}` exact update (`4 × movups` XMM copy on fast path).

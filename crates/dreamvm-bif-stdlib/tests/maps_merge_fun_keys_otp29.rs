@@ -14,14 +14,15 @@ use dreamvm_bif_stdlib::yielding_maps::Merge;
 use dreamvm_core_bif::RegionOwnerBifExt;
 use dreamvm_core_bif::yielding::{BifColdOutcome, CoreYieldStep, take_pending_cold_outcome};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
-use dreamvm_core_heap::ets_full::term_eq_exact_cross_with_atoms;
+use dreamvm_core_heap::ets_full::term_eq_exact_cross;
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, hamt_get_in_heap_with_atoms, hamt_head_size, map_put_raw_with_atoms,
+    alloc_empty_hamt_raw, hamt_get_in_heap, hamt_head_size, map_put_raw,
 };
 use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_HAS_MOD_ID, FunIdentity, FunIdentityTable, RawWord, TAG_BOXED,
+    AtomTable, CLOSURE_FLAG_HAS_MOD_ID, FunIdentity, FunIdentityTable, FunLambda, RawWord,
+    TAG_BOXED,
 };
 
 /// A local fun of generation `mod_id`'s lambda 0, as `make_fun3` lays it out.
@@ -40,14 +41,24 @@ fn yielding_merge_keeps_one_association_for_equal_funs_across_generations() {
         70,
         FunIdentity {
             module_atom: m_atom,
-            lambdas: Box::new([(0, -11)]),
+            uniq: [0x5A; 16],
+            lambdas: Box::new([FunLambda {
+                index: 0,
+                old_uniq: -11,
+                arity: 0,
+            }]),
         },
     );
     funs.record(
         71,
         FunIdentity {
             module_atom: m_atom,
-            lambdas: Box::new([(0, -11)]),
+            uniq: [0x5A; 16],
+            lambdas: Box::new([FunLambda {
+                index: 0,
+                old_uniq: -11,
+                arity: 0,
+            }]),
         },
     );
 
@@ -58,29 +69,22 @@ fn yielding_merge_keeps_one_association_for_equal_funs_across_generations() {
             let fun_gen2 = local_fun(&mut ctx.heap, 71);
             // Premise: the two funs are `=:=` through the identity context,
             // while their raw words (different generations) are not.
-            assert!(term_eq_exact_cross_with_atoms(
+            assert!(term_eq_exact_cross(
                 &ctx.heap,
                 fun_gen1,
                 &ctx.heap,
                 fun_gen2,
                 Some(&atoms)
             ));
-            assert!(!term_eq_exact_cross_with_atoms(
+            assert!(!term_eq_exact_cross(
                 &ctx.heap, fun_gen1, &ctx.heap, fun_gen2, None
             ));
 
             // A contextual trie holding the generation-1 fun plus 33 fillers.
             let mut m1 = alloc_empty_hamt_raw(&mut ctx.heap);
-            m1 = map_put_raw_with_atoms(
-                &mut ctx.heap,
-                Some(&atoms),
-                m1,
-                fun_gen1,
-                RawWord::small(1),
-            )
-            .unwrap();
+            m1 = map_put_raw(&mut ctx.heap, Some(&atoms), m1, fun_gen1, RawWord::small(1)).unwrap();
             for k in 1000..=1032i64 {
-                m1 = map_put_raw_with_atoms(
+                m1 = map_put_raw(
                     &mut ctx.heap,
                     Some(&atoms),
                     m1,
@@ -133,8 +137,8 @@ fn yielding_merge_keeps_one_association_for_equal_funs_across_generations() {
         .with_heap_mut(|heap| {
             let tail = heap.object_tail(merged, TAG_BOXED).expect("merged map");
             let size = hamt_head_size(tail);
-            let found_gen1 = hamt_get_in_heap_with_atoms(heap, Some(&atoms), merged, fun_gen1);
-            let found_gen2 = hamt_get_in_heap_with_atoms(heap, Some(&atoms), merged, fun_gen2);
+            let found_gen1 = hamt_get_in_heap(heap, Some(&atoms), merged, fun_gen1);
+            let found_gen2 = hamt_get_in_heap(heap, Some(&atoms), merged, fun_gen2);
             (size, found_gen1, found_gen2)
         })
         .unwrap();

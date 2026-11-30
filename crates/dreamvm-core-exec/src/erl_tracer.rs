@@ -133,8 +133,9 @@ fn trace(env: &mut InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>) -> Optio
 /// `Opts` (argument 5) value for `key`, if `Opts` is a map that has it.
 fn opt(env: &mut InterpTurnEnv<'_, '_>, key: RawWord) -> Option<RawWord> {
     let opts = env.regs[4];
+    let atoms = env.atoms;
     env.heap
-        .with_heap_mut(|h| flatmap_or_hamt_get_in_heap(h, opts, key))
+        .with_heap_mut(|h| flatmap_or_hamt_get_in_heap(h, atoms, opts, key))
         .and_then(|(found, _)| found.ok())
 }
 

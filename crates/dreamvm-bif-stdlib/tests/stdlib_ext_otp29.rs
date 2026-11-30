@@ -1109,12 +1109,12 @@ fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_ot
                 .into_result()
                 .unwrap();
             let ks = bif_maps_keys(ctx, m).into_result().unwrap().raw();
-            let vz = dreamvm_core_bif::bif_map_get(ctx, BifVal::atom(zzz), m)
+            let vz = dreamvm_core_bif::bif_map_get(ctx, None, BifVal::atom(zzz), m)
                 .into_result()
                 .unwrap()
                 .as_small()
                 .unwrap();
-            let va = dreamvm_core_bif::bif_map_get(ctx, BifVal::atom(aaa), m)
+            let va = dreamvm_core_bif::bif_map_get(ctx, None, BifVal::atom(aaa), m)
                 .into_result()
                 .unwrap()
                 .as_small()
@@ -1507,7 +1507,7 @@ fn maps_from_list_nested_map_key_uses_atom_table_comparator() {
         .with_bif_ctx(|ctx| {
             // Build two structurally equal flatmaps whose two keys are late-interned atoms
             // constructed in opposite input orders so `heap_term_eq_exact` sorts both maps'
-            // keys via `beam_cmp_in_heap_with_atom_table`.
+            // keys via `beam_cmp_in_heap`.
             let p1 = ctx.tuple2(BifVal::atom(zz_atom), BifVal::small(1));
             let p2 = ctx.tuple2(BifVal::atom(aa_atom), BifVal::small(2));
             let t1 = ctx.cons(p2, BifVal::nil());
