@@ -5671,6 +5671,18 @@ impl ForwardedGrainEnv {
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 const GRAIN_DIST_PROC_NAME: &str = "__dreamvm_grain_dist";
 
+/// How long a handoff sender waits for each frame's reply before it abandons the move.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+const HANDOFF_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An inbound transfer and when its last frame arrived. A transfer that has gone twice the
+/// sender's frame timeout without a frame was abandoned by its sender and is dropped.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+struct IncomingHandoff {
+    session: TargetHandoffSession,
+    last_frame: Instant,
+}
+
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 /// Compute the deterministic non-zero `node_slot` shared across cluster peers for `node`.
 #[must_use]
@@ -5919,6 +5931,35 @@ impl ClusterGrainRpcResp {
     }
 }
 
+/// Layout version of a teleported grain's state bundle. It changes whenever the bundle's
+/// contents do, so a node never reads a bundle laid out by a different version.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+const TELEPORT_BUNDLE_VERSION: u32 = 2;
+
+/// A teleport state bundle: `{Version, Body}`, with `Body` the encoded `bundle`.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+fn encode_teleport_bundle<T: BeamEncode>(bundle: &T) -> Result<Vec<u8>, GrainError> {
+    encode_grain_bytes(&(
+        TELEPORT_BUNDLE_VERSION,
+        Bytes::from(encode_grain_bytes(bundle)?),
+    ))
+}
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+fn decode_teleport_bundle<T>(bytes: &[u8]) -> Result<T, GrainError>
+where
+    T: for<'de> BeamDecode<'de>,
+{
+    let (version, body): (u32, Bytes) = decode_grain_bytes(bytes)?;
+    if version != TELEPORT_BUNDLE_VERSION {
+        return Err(GrainError::HandoffFailed(format!(
+            "teleport bundle version {version} is not the supported version \
+             {TELEPORT_BUNDLE_VERSION}"
+        )));
+    }
+    decode_grain_bytes(body.as_slice())
+}
+
 /// Deduplication entries as a teleport bundle carries them: `(turn kind, ID, reply)`.
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 type TeleportDedup = Vec<(u8, u128, Bytes)>;
@@ -6048,7 +6089,7 @@ struct ClusterHostState {
     pending_rpcs: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Vec<u8>>>>,
     forwarded_call_waiters: Mutex<HashMap<u64, ReplyResponder>>,
     /// Inbound transfers this node accepted with `BeginHandoff`, by handoff ID.
-    incoming_handoffs: Mutex<HashMap<u64, TargetHandoffSession>>,
+    incoming_handoffs: Mutex<HashMap<u64, IncomingHandoff>>,
     handoff_hints: Mutex<HashMap<GrainKey, GrainCacheHint>>,
     lease_ticker_started: AtomicBool,
 }
@@ -9733,19 +9774,27 @@ impl GrainHost {
                 .incoming_handoffs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            map.retain(|_, h| h.last_frame.elapsed() < 2 * HANDOFF_FRAME_TIMEOUT);
             if matches!(&frame, HandoffFrame::BeginHandoff { .. }) {
                 let session = TargetHandoffSession::begin(&frame)?;
-                map.insert(handoff_id, session);
+                map.insert(
+                    handoff_id,
+                    IncomingHandoff {
+                        session,
+                        last_frame: Instant::now(),
+                    },
+                );
                 None
             } else {
                 // A sender waits until `BeginHandoff` is accepted before it sends the
                 // transfer's other frames, so a frame for an unknown transfer is refused.
-                let Some(session) = map.get_mut(&handoff_id) else {
+                let Some(incoming) = map.get_mut(&handoff_id) else {
                     return Err(GrainError::HandoffFailed(format!(
                         "no handoff {handoff_id} in progress"
                     )));
                 };
-                match session.accept_frame(frame) {
+                incoming.last_frame = Instant::now();
+                match incoming.session.accept_frame(frame) {
                     Ok(Some(done)) => {
                         map.remove(&handoff_id);
                         Some(done)
@@ -9768,7 +9817,7 @@ impl GrainHost {
             let (last_turn_seq, dedup_entries, inner_kind, raw_state_bytes) =
                 if reassembled.payload_kind == SnapshotPayloadKind::OpaqueBytes {
                     let (seq, raw_dedup, kind_u8, raw_bytes): (u64, TeleportDedup, u8, Bytes) =
-                        decode_grain_bytes(&reassembled.state_bytes)?;
+                        decode_teleport_bundle(&reassembled.state_bytes)?;
                     let entries = dedup_from_teleport(raw_dedup)?;
                     let k = SnapshotPayloadKind::from_u8(kind_u8)
                         .unwrap_or(SnapshotPayloadKind::PortableEtf);
@@ -9912,7 +9961,7 @@ impl GrainHost {
         let (last_turn_seq, dedup_entries, raw_state_bytes) =
             if reassembled.payload_kind == SnapshotPayloadKind::OpaqueBytes {
                 let (seq, raw_dedup, raw_bytes): (u64, TeleportDedup, Bytes) =
-                    decode_grain_bytes(&reassembled.state_bytes)?;
+                    decode_teleport_bundle(&reassembled.state_bytes)?;
                 let entries = dedup_from_teleport(raw_dedup)?;
                 (seq, entries, raw_bytes.into_vec())
             } else {
@@ -10677,7 +10726,9 @@ impl GrainHost {
     /// When the target refuses the grain or the transfer fails before its final frame, a grain
     /// without durability resumes here with its state, and a durable grain reactivates from
     /// the snapshot the move stored. If the confirmation never arrives, the outcome is
-    /// unknown and the grain is not resumed here.
+    /// unknown and the grain is not resumed here. A BEAM grain that does not pause for the
+    /// move within five seconds is stopped here: its waiting calls get the error and the
+    /// next call reactivates it from storage, so one without durability loses its state.
     ///
     /// # Errors
     ///
@@ -10787,7 +10838,7 @@ impl GrainHost {
             };
 
             let dedup_pairs = dedup_for_teleport(&frozen.dedup_entries);
-            let bundle_bytes = encode_grain_bytes(&(
+            let bundle_bytes = encode_teleport_bundle(&(
                 frozen.last_turn_seq,
                 dedup_pairs,
                 Bytes::from(frozen.state_bytes.clone()),
@@ -10824,7 +10875,7 @@ impl GrainHost {
                     &cs,
                     target_node,
                     &ClusterGrainRpcReq::Wire(Bytes::from(begin_wire)),
-                    Duration::from_secs(5),
+                    HANDOFF_FRAME_TIMEOUT,
                 )
                 .await?
             {
@@ -10843,7 +10894,7 @@ impl GrainHost {
                         &cs,
                         target_node,
                         &ClusterGrainRpcReq::Wire(Bytes::from(chunk_wire)),
-                        Duration::from_secs(5),
+                        HANDOFF_FRAME_TIMEOUT,
                     )
                     .await?
                 {
@@ -10923,7 +10974,7 @@ impl GrainHost {
                         &cs,
                         target_node,
                         &ClusterGrainRpcReq::Wire(Bytes::from(fwd_wire)),
-                        Duration::from_secs(5),
+                        HANDOFF_FRAME_TIMEOUT,
                     )
                     .await?
                 {
@@ -10945,7 +10996,7 @@ impl GrainHost {
                     &cs,
                     target_node,
                     &ClusterGrainRpcReq::Wire(Bytes::from(flush_wire)),
-                    Duration::from_secs(5),
+                    HANDOFF_FRAME_TIMEOUT,
                 )
                 .await?;
             flush_unanswered = false;
@@ -11146,7 +11197,7 @@ impl GrainHost {
             };
 
             let dedup_pairs = dedup_for_teleport(&frozen.dedup_entries);
-            let bundle_bytes = encode_grain_bytes(&(
+            let bundle_bytes = encode_teleport_bundle(&(
                 frozen.last_turn_seq,
                 dedup_pairs,
                 frozen.payload_kind as u8,
@@ -11183,7 +11234,7 @@ impl GrainHost {
                     cs,
                     target_node,
                     &ClusterGrainRpcReq::Wire(Bytes::from(begin_wire)),
-                    Duration::from_secs(5),
+                    HANDOFF_FRAME_TIMEOUT,
                 )
                 .await?
             {
@@ -11202,7 +11253,7 @@ impl GrainHost {
                         cs,
                         target_node,
                         &ClusterGrainRpcReq::Wire(Bytes::from(chunk_wire)),
-                        Duration::from_secs(5),
+                        HANDOFF_FRAME_TIMEOUT,
                     )
                     .await?
                 {
@@ -11279,7 +11330,7 @@ impl GrainHost {
                         cs,
                         target_node,
                         &ClusterGrainRpcReq::Wire(Bytes::from(fwd_wire)),
-                        Duration::from_secs(5),
+                        HANDOFF_FRAME_TIMEOUT,
                     )
                     .await?
                 {
@@ -11299,7 +11350,7 @@ impl GrainHost {
                     cs,
                     target_node,
                     &ClusterGrainRpcReq::Wire(Bytes::from(flush_wire)),
-                    Duration::from_secs(5),
+                    HANDOFF_FRAME_TIMEOUT,
                 )
                 .await?;
             match flush_resp {
@@ -11364,6 +11415,28 @@ impl GrainHost {
             .insert(key.clone(), move_hint);
 
         Ok(final_res)
+    }
+}
+
+#[cfg(all(test, feature = "cluster", feature = "tokio"))]
+mod teleport_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn a_bundle_of_another_version_is_refused() {
+        let bundle = (7_u64, Bytes::from(vec![1, 2, 3]));
+        let bytes = encode_teleport_bundle(&bundle).expect("encode");
+        assert_eq!(decode_teleport_bundle::<(u64, Bytes)>(&bytes), Ok(bundle));
+
+        let other = encode_grain_bytes(&(
+            TELEPORT_BUNDLE_VERSION + 1,
+            Bytes::from(encode_grain_bytes(&(7_u64, Bytes::from(vec![1, 2, 3]))).expect("body")),
+        ))
+        .expect("encode");
+        assert!(matches!(
+            decode_teleport_bundle::<(u64, Bytes)>(&other),
+            Err(GrainError::HandoffFailed(msg)) if msg.contains("version")
+        ));
     }
 }
 
