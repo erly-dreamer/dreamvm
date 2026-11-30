@@ -909,41 +909,6 @@ impl CorePeerHandle {
             })
     }
 
-    /// Enqueues `cmds` all together or not at all, so a refused batch leaves no
-    /// prefix behind for a retry to repeat.
-    fn enqueue_all_with(
-        &self,
-        cmds: Vec<CorePeerCmd>,
-        admission: TxAdmission,
-    ) -> Result<(), DistNodeError> {
-        if cmds.len() > self.cmd_tx.max_capacity() {
-            return Err(DistNodeError::CoreDist(CoreDistErr::Encode(
-                EtfEncodeErr::SystemLimit,
-            )));
-        }
-        let ests: Vec<usize> = if admission == TxAdmission::Uncounted {
-            vec![0; cmds.len()]
-        } else {
-            cmds.iter().map(estimate_cmd_bytes).collect()
-        };
-        let total = ests
-            .iter()
-            .fold(0usize, |acc, &est| acc.saturating_add(est));
-        let queued = self.reserve_tx_bytes(total, admission)?;
-        match self.cmd_tx.try_reserve_many(cmds.len()) {
-            Ok(permits) => {
-                for ((permit, cmd), est_bytes) in permits.zip(cmds).zip(ests) {
-                    permit.send(QueuedPeerCmd { est_bytes, cmd });
-                }
-                Ok(())
-            }
-            Err(err) => {
-                let closed = matches!(err, mpsc::error::TrySendError::Closed(()));
-                Err(self.refuse_reserved(total, queued, admission, closed))
-            }
-        }
-    }
-
     /// Adds `est_bytes` to the queued-byte tally, refusing it while busy for
     /// [`TxAdmission::Refuse`]. Returns the tally observed before the addition.
     fn reserve_tx_bytes(
@@ -1120,7 +1085,9 @@ pub(crate) fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
         | CorePeerCmd::UnlinkId { .. }
         | CorePeerCmd::DemonitorP { .. }
         | CorePeerCmd::SpawnReply { .. } => 32,
-        CorePeerCmd::RawRoutedFrame { body, .. } => body.len().saturating_add(16),
+        CorePeerCmd::RawRoutedFrames { bodies, .. } => bodies.iter().fold(0usize, |acc, body| {
+            acc.saturating_add(body.len()).saturating_add(16)
+        }),
     }
 }
 
@@ -1210,9 +1177,11 @@ pub(crate) enum CorePeerCmd {
         reason: DetachedTerm,
         seq_token: Option<DetachedSeqTraceToken>,
     },
-    RawRoutedFrame {
+    /// Hub-routed frames queued as one command, so a batch is admitted, sent, or
+    /// refused whole.
+    RawRoutedFrames {
         sender: SenderKey,
-        body: Vec<u8>,
+        bodies: Vec<Vec<u8>>,
     },
 }
 
@@ -1748,16 +1717,22 @@ impl CoreSharedState {
     fn sync_hub_membership_after_peer_change(&self) {
         let policy = self.topology();
         if !policy.is_hub_tier() {
-            // Routes opened under an earlier `hub_tier` policy end with it.
+            // Views and routes learned under an earlier `hub_tier` policy end
+            // with it; re-entering the tier starts from fresh snapshots.
+            {
+                let mut hub = self.hub_state.lock().unwrap_or_else(|e| e.into_inner());
+                hub.core_views.clear();
+                hub.uplink_views.clear();
+            }
             self.evict_unreachable_routed_peers();
             return;
         }
         if let Some(body) = self.build_core_hub_snapshot(true) {
             for h in self.connected_peer_handles() {
                 let _ = h.enqueue_with(
-                    CorePeerCmd::RawRoutedFrame {
+                    CorePeerCmd::RawRoutedFrames {
                         sender: SenderKey::Anonymous,
-                        body: body.clone(),
+                        bodies: vec![body.clone()],
                     },
                     TxAdmission::Uncounted,
                 );
@@ -1818,9 +1793,9 @@ impl CoreSharedState {
                     for h in self.connected_peer_handles() {
                         if !core_nodes.iter().any(|c| c == &h.peer_name) {
                             let _ = h.enqueue_with(
-                                CorePeerCmd::RawRoutedFrame {
+                                CorePeerCmd::RawRoutedFrames {
                                     sender: SenderKey::Anonymous,
-                                    body: merged_body.clone(),
+                                    bodies: vec![merged_body.clone()],
                                 },
                                 TxAdmission::Uncounted,
                             );
@@ -1937,11 +1912,28 @@ impl CoreSharedState {
             return Ok(());
         }
         let (handle, sender) = self.routed_tx_target(dst, sender_key_u64)?;
-        let cmds = inner_frames
-            .iter()
-            .map(|inner| self.routed_tx_command(dst, sender_key_u64, sender, inner))
-            .collect::<Result<Vec<_>, _>>()?;
-        handle.enqueue_all_with(cmds, admission)
+        let cmd = self.routed_tx_command(dst, sender_key_u64, sender, &inner_frames)?;
+        if admission == TxAdmission::Uncounted {
+            self.enqueue_uncounted_or_close(&handle, cmd)
+        } else {
+            handle.enqueue_with(cmd, admission)
+        }
+    }
+
+    /// Like [`Self::route_inner_frames`] for a sender that waits for queue
+    /// capacity: the batch is one command, so cancelling the wait queues none of it.
+    async fn route_pending_frames(
+        &self,
+        dst: &NodeName,
+        sender_key_u64: u64,
+        inner_frames: Vec<Vec<u8>>,
+    ) -> Result<(), DistNodeError> {
+        if inner_frames.is_empty() {
+            return Ok(());
+        }
+        let (handle, sender) = self.routed_tx_target(dst, sender_key_u64)?;
+        let cmd = self.routed_tx_command(dst, sender_key_u64, sender, &inner_frames)?;
+        handle.enqueue_pending_send(cmd).await
     }
 
     fn routed_tx_target(
@@ -1973,20 +1965,26 @@ impl CoreSharedState {
         dst: &NodeName,
         sender_key_u64: u64,
         sender: SenderKey,
-        inner: &[u8],
+        inner_frames: &[Vec<u8>],
     ) -> Result<CorePeerCmd, DistNodeError> {
-        let body = encode_hub_routed_body(
-            MAX_HUB_ROUTE_TTL,
-            self.local_name().as_str(),
-            self.local_creation(),
-            dst.as_str(),
-            sender_key_u64,
-            inner,
-        )
-        .ok_or(DistNodeError::CoreDist(CoreDistErr::Encode(
-            EtfEncodeErr::SystemLimit,
-        )))?;
-        Ok(CorePeerCmd::RawRoutedFrame { sender, body })
+        let local = self.local_name();
+        let bodies = inner_frames
+            .iter()
+            .map(|inner| {
+                encode_hub_routed_body(
+                    MAX_HUB_ROUTE_TTL,
+                    local.as_str(),
+                    self.local_creation(),
+                    dst.as_str(),
+                    sender_key_u64,
+                    inner,
+                )
+                .ok_or(DistNodeError::CoreDist(CoreDistErr::Encode(
+                    EtfEncodeErr::SystemLimit,
+                )))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(CorePeerCmd::RawRoutedFrames { sender, bodies })
     }
 
     fn with_routed_peer_tx<F>(
@@ -2095,12 +2093,26 @@ impl CoreSharedState {
     /// is closed rather than skipped: a distribution channel delivers in order or
     /// breaks, and the break reaches links and monitors as a `nodedown`.
     fn relay_routed_frame(&self, hop: &CorePeerHandle, sender: SenderKey, body: Vec<u8>) {
-        let cmd = CorePeerCmd::RawRoutedFrame { sender, body };
-        if let Err(DistNodeError::PeerChannelUnavailable { .. }) =
-            hop.enqueue_with(cmd, TxAdmission::Uncounted)
-        {
-            self.close_peer_connection(hop, CoreNodeDownCause::ConnectionClosed);
+        let cmd = CorePeerCmd::RawRoutedFrames {
+            sender,
+            bodies: vec![body],
+        };
+        let _ = self.enqueue_uncounted_or_close(hop, cmd);
+    }
+
+    /// Queues uncounted signal traffic (exits, replies, relayed frames), which has
+    /// no sender to suspend. When the connection's command queue is full it is
+    /// closed instead, so a signal is never lost while the stream carries on.
+    fn enqueue_uncounted_or_close(
+        &self,
+        handle: &CorePeerHandle,
+        cmd: CorePeerCmd,
+    ) -> Result<(), DistNodeError> {
+        let result = handle.enqueue_with(cmd, TxAdmission::Uncounted);
+        if let Err(DistNodeError::PeerChannelUnavailable { .. }) = result {
+            self.close_peer_connection(handle, CoreNodeDownCause::ConnectionClosed);
         }
+        result
     }
 
     /// Closes `handle`'s connection from synchronous code. Later sends to it fail
@@ -2443,9 +2455,9 @@ impl CoreDreamNode {
         };
         handle
             .enqueue_with(
-                CorePeerCmd::RawRoutedFrame {
+                CorePeerCmd::RawRoutedFrames {
                     sender: SenderKey::Anonymous,
-                    body: vec![],
+                    bodies: vec![vec![]],
                 },
                 TxAdmission::Admit,
             )
@@ -2902,6 +2914,12 @@ impl CoreDreamNode {
     }
 
     /// Updates `net_ticktime` on future and live peer connections.
+    ///
+    /// QUIC connections accept a tick intensity of `4..=1000` (a configured
+    /// intensity outside it is clamped) and a tick interval
+    /// (`net_ticktime / tick_intensity`) of at least 1 ms. A value outside that
+    /// range leaves live QUIC connections on their current timing and makes new
+    /// QUIC connections fail with [`DistNodeError::InvalidConfig`].
     pub fn set_net_ticktime(&self, net_ticktime: Duration) {
         self.shared.tick_config.send_if_modified(|tick| {
             let changed = tick.net_ticktime != net_ticktime;
@@ -3272,7 +3290,7 @@ impl CoreDreamNode {
         // Our outbound dial yielded to the greater-named peer's simultaneous inbound
         // connection (`nok` or remarked `alive`). Wait boundedly for that inbound
         // handshake to complete and admit the peer, mirroring `net_kernel:reply_waiting`.
-        let deadline = tokio::time::Instant::now() + self.handshake_timeout;
+        let deadline = tokio::time::Instant::now().checked_add(self.handshake_timeout);
         loop {
             let notified = self.shared.peer_admitted_notify.notified();
             tokio::pin!(notified);
@@ -3280,7 +3298,7 @@ impl CoreDreamNode {
             if self.is_connected(peer) {
                 return Ok(true);
             }
-            if time::timeout_at(deadline, notified).await.is_err() {
+            if until_deadline(deadline, notified).await.is_err() {
                 return if self.is_connected(peer) {
                     Ok(true)
                 } else {
@@ -3445,28 +3463,41 @@ impl CoreDreamNode {
     /// # Errors
     /// Returns [`DistNodeError`] only on unexpected internal channel errors.
     pub async fn disconnect_node(&self, peer: &NodeName) -> Result<bool, DistNodeError> {
-        let Some(disconnect) = self.begin_disconnect(peer) else {
+        let Some(done) = self.begin_disconnect(peer, &tokio::runtime::Handle::current()) else {
             return Ok(false);
         };
-        disconnect.finish(self).await;
+        let _ = done.await;
         Ok(true)
     }
 
     /// Takes `peer` out of this node's connections at once, as
-    /// `erlang:disconnect_node/1` does before it returns; the returned
-    /// [`Disconnect`] then closes the connection and reports the `nodedown`, so
-    /// the caller must finish it. `None` when `peer` is not connected.
-    pub(crate) fn begin_disconnect(&self, peer: &NodeName) -> Option<Disconnect> {
+    /// `erlang:disconnect_node/1` does before it returns, and starts closing the
+    /// connection on `rt`. The close reports the `nodedown` whether or not the
+    /// returned handle is awaited. `None` when `peer` is not connected.
+    pub(crate) fn begin_disconnect(
+        &self,
+        peer: &NodeName,
+        rt: &tokio::runtime::Handle,
+    ) -> Option<JoinHandle<()>> {
         let entry = self
             .shared
             .peers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(peer)?;
-        Some(Disconnect {
-            peer: peer.clone(),
-            entry,
-        })
+        let shared = Arc::clone(&self.shared);
+        let peer = peer.clone();
+        Some(rt.spawn(async move {
+            let visible = entry.handle.visible;
+            let conn_id = entry.handle.connection_id;
+            shutdown_peer_entry(entry, Some(CoreNodeDownCause::Disconnect)).await;
+            shared.notify_nodedown(&peer, visible, conn_id, CoreNodeDownCause::Disconnect);
+            shared.push_node_event(CoreNodeEvent::NodeDown {
+                peer: peer.clone(),
+                cause: CoreNodeDownCause::Disconnect,
+            });
+            shared.on_hub_direct_peer_removed(&peer);
+        }))
     }
 }
 
@@ -3505,31 +3536,6 @@ impl Drop for PendingDial<'_> {
         if pending.get(self.peer) == Some(&self.token) {
             pending.remove(self.peer);
         }
-    }
-}
-
-/// A connection taken out of its node by [`CoreDreamNode::begin_disconnect`].
-#[must_use = "a disconnect closes the connection only when finished"]
-pub(crate) struct Disconnect {
-    peer: NodeName,
-    entry: PeerPoolEntry,
-}
-
-impl Disconnect {
-    /// Closes the connection and reports its `nodedown`.
-    pub(crate) async fn finish(self, node: &CoreDreamNode) {
-        let Self { peer, entry } = self;
-        let peer = &peer;
-        let visible = entry.handle.visible;
-        let conn_id = entry.handle.connection_id;
-        shutdown_peer_entry(entry, Some(CoreNodeDownCause::Disconnect)).await;
-        node.shared
-            .notify_nodedown(peer, visible, conn_id, CoreNodeDownCause::Disconnect);
-        node.shared.push_node_event(CoreNodeEvent::NodeDown {
-            peer: peer.clone(),
-            cause: CoreNodeDownCause::Disconnect,
-        });
-        node.shared.on_hub_direct_peer_removed(peer);
     }
 }
 
@@ -3761,17 +3767,9 @@ impl CoreDreamNode {
             Err(_) if self.should_route_via_core(peer) => {
                 let (sender_key, frames) = self.encode_routed_vm_send(peer, &cmd)?;
                 drop(cmd);
-                if frames.is_empty() {
-                    return Ok(());
-                }
-                let (handle, sender) = self.shared.routed_tx_target(peer, sender_key)?;
-                for inner in frames {
-                    let cmd = self
-                        .shared
-                        .routed_tx_command(peer, sender_key, sender, &inner)?;
-                    handle.enqueue_pending_send(cmd).await?;
-                }
-                Ok(())
+                self.shared
+                    .route_pending_frames(peer, sender_key, frames)
+                    .await
             }
             Err(err) => Err(err),
         }
@@ -4455,14 +4453,12 @@ impl CoreDreamNode {
             guard.values().map(|e| e.handle.clone()).collect()
         };
         for h in handles {
-            let _ = h.enqueue_cmd(
-                CorePeerCmd::NotifyLocalProcessExit {
-                    local_pid,
-                    reason: reason.clone(),
-                    seq_token: seq_token.clone(),
-                },
-                false,
-            );
+            let cmd = CorePeerCmd::NotifyLocalProcessExit {
+                local_pid,
+                reason: reason.clone(),
+                seq_token: seq_token.clone(),
+            };
+            let _ = self.shared.enqueue_uncounted_or_close(&h, cmd);
         }
         let routed_outbound: Vec<(NodeName, Vec<Vec<u8>>)> = {
             let mut map = self
@@ -4918,9 +4914,10 @@ async fn run_initiator_handshake(
 ) -> Result<InitiatorDialOutcome, DistNodeError> {
     let (mut handshake, initial_bytes) =
         Handshake::initiate(local, peer.clone(), cookie, 0, framing);
+    // One setup deadline covers `send_name` through the challenge reply, as in
+    // `dist_util:handshake_we_started/1`.
     let mut stage = HandshakeStage::start(hs_timeout);
     write_all_stream(&mut stream, &initial_bytes, stage.deadline).await?;
-    stage.advance();
 
     let mut read_buf = [0u8; 4096];
     let mut missing_flags = DFlags::from_bits(0);
@@ -4937,6 +4934,8 @@ async fn run_initiator_handshake(
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
+                    // After `send_name`, the initiator's only write here is its
+                    // challenge reply, after which OTP restarts the setup timer.
                     write_all_stream(&mut stream, &bytes, stage.deadline).await?;
                     stage.advance();
                 }
@@ -4978,7 +4977,6 @@ async fn run_initiator_handshake(
                         match rev {
                             HandshakeEvent::WriteBytes(bytes) => {
                                 write_all_stream(&mut stream, &bytes, stage.deadline).await?;
-                                stage.advance();
                             }
                             HandshakeEvent::Closed { reason } => {
                                 return Err(map_hs_close_reason(reason));
@@ -5048,32 +5046,43 @@ async fn run_initiator_handshake(
     })
 }
 
-/// The deadline of the current handshake stage. Like OTP's `dist_util` setup
-/// timer, each stage gets the whole handshake timeout and the deadline restarts
-/// when this side sends its next handshake message, so a peer cannot stretch a
-/// stage by trickling bytes.
+/// The deadline of the current handshake phase. Like OTP's `dist_util` setup
+/// timer, each phase gets the whole handshake timeout and the deadline restarts
+/// only where `dist_util` calls `reset_timer/1`, so a peer cannot stretch a phase
+/// by trickling bytes. `None` is a timeout too large to represent: no deadline.
 struct HandshakeStage {
     timeout: Duration,
-    deadline: time::Instant,
+    deadline: Option<time::Instant>,
 }
 
 impl HandshakeStage {
     fn start(timeout: Duration) -> Self {
         Self {
             timeout,
-            deadline: time::Instant::now() + timeout,
+            deadline: time::Instant::now().checked_add(timeout),
         }
     }
 
     fn advance(&mut self) {
-        self.deadline = time::Instant::now() + self.timeout;
+        self.deadline = time::Instant::now().checked_add(self.timeout);
+    }
+}
+
+/// Runs `fut` until `deadline`, or to completion without one.
+async fn until_deadline<F: std::future::Future>(
+    deadline: Option<time::Instant>,
+    fut: F,
+) -> Result<F::Output, time::error::Elapsed> {
+    match deadline {
+        Some(deadline) => time::timeout_at(deadline, fut).await,
+        None => Ok(fut.await),
     }
 }
 
 async fn read_exact_stream(
     stream: &mut CoreStream,
     mut buf: &mut [u8],
-    deadline: time::Instant,
+    deadline: Option<time::Instant>,
 ) -> Result<(), DistNodeError> {
     while !buf.is_empty() {
         let n = read_stream(stream, buf, deadline).await?;
@@ -5166,6 +5175,9 @@ async fn run_acceptor_handshake(
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
+                    // The acceptor's writes are its status, challenge, and
+                    // challenge ack; `dist_util` restarts the timer after each
+                    // of the first two, and the ack ends the handshake.
                     write_all_stream(&mut stream, &bytes, stage.deadline).await?;
                     stage.advance();
                 }
@@ -5254,7 +5266,7 @@ async fn run_acceptor_handshake(
 async fn read_stream(
     stream: &mut CoreStream,
     buf: &mut [u8],
-    deadline: time::Instant,
+    deadline: Option<time::Instant>,
 ) -> Result<usize, DistNodeError> {
     let fut = async {
         match stream {
@@ -5263,7 +5275,7 @@ async fn read_stream(
             CoreStream::Tls(tls) => tls.read(buf).await,
         }
     };
-    Ok(time::timeout_at(deadline, fut).await.map_err(|_| {
+    Ok(until_deadline(deadline, fut).await.map_err(|_| {
         DistNodeError::Io(std::io::Error::new(
             ErrorKind::TimedOut,
             "handshake read timeout",
@@ -5274,7 +5286,7 @@ async fn read_stream(
 async fn write_all_stream(
     stream: &mut CoreStream,
     buf: &[u8],
-    deadline: time::Instant,
+    deadline: Option<time::Instant>,
 ) -> Result<(), DistNodeError> {
     let fut = async {
         match stream {
@@ -5283,7 +5295,7 @@ async fn write_all_stream(
             CoreStream::Tls(tls) => tls.write_all(buf).await,
         }
     };
-    time::timeout_at(deadline, fut).await.map_err(|_| {
+    until_deadline(deadline, fut).await.map_err(|_| {
         DistNodeError::Io(std::io::Error::new(
             ErrorKind::TimedOut,
             "handshake write timeout",
@@ -5299,6 +5311,39 @@ fn map_hs_close_reason(reason: CloseReason) -> DistNodeError {
 // ============================================================================
 // Peer Task & Non-Blocking Wire Framing Bridge
 // ============================================================================
+
+/// A connection's distribution engine, with `transport` applying its framing
+/// before the node's fun resolvers are installed. It interns the peer's
+/// `(name, creation)` in the node table, so it is built only once the
+/// connection is admitted.
+fn new_core_peer(
+    shared: &CoreSharedState,
+    peer_name: &NodeName,
+    peer_creation: u32,
+    negotiated_dflags: DFlags,
+    transport: impl FnOnce(&mut CoreDistPeer),
+) -> CoreDistPeer {
+    let mut core_peer = CoreDistPeer::new(
+        shared.vm_identity(),
+        peer_name.as_str(),
+        peer_creation,
+        negotiated_dflags,
+        &shared.atoms,
+        &shared.nodes,
+    );
+    transport(&mut core_peer);
+    core_peer.framer.local_funs = shared
+        .local_funs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    core_peer.export_stubs = shared
+        .export_stubs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    core_peer
+}
 
 fn admit_connected_peer(
     shared: &Arc<CoreSharedState>,
@@ -5324,25 +5369,6 @@ fn admit_connected_peer(
         },
     }
 
-    let mut core_peer = CoreDistPeer::new(
-        shared.vm_identity(),
-        peer_name.as_str(),
-        peer_creation,
-        negotiated_dflags,
-        &shared.atoms,
-        &shared.nodes,
-    );
-    core_peer.framer.local_funs = shared
-        .local_funs
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    core_peer.export_stubs = shared
-        .export_stubs
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let peer_slot = core_peer.peer_slot;
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::AcqRel);
     let wire_tx_bytes = Arc::new(AtomicUsize::new(0));
     let pending_cmd_bytes = Arc::new(AtomicUsize::new(0));
@@ -5350,24 +5376,6 @@ fn admit_connected_peer(
     let busy_senders = Arc::new(Mutex::new(Vec::new()));
     let (cmd_tx, cmd_rx) = mpsc::channel(MAX_PEER_CMD_QUEUE);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-
-    let handle = CorePeerHandle {
-        peer_name: peer_name.clone(),
-        connection_id: conn_id,
-        peer_slot,
-        peer_creation,
-        direction,
-        visible,
-        negotiated_dflags,
-        max_tx_queue_bytes,
-        wire_tx_bytes: Arc::clone(&wire_tx_bytes),
-        pending_cmd_bytes: Arc::clone(&pending_cmd_bytes),
-        closed: Arc::clone(&closed),
-        cmd_tx,
-        busy_senders: Arc::clone(&busy_senders),
-        #[cfg(feature = "quic")]
-        quic_stats: None,
-    };
 
     let decision = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -5391,6 +5399,25 @@ fn admit_connected_peer(
             });
             let emit_nodeup = !silent_handover;
             let displaced = displaced_entry.map(|old| (old, !silent_handover));
+            let core_peer =
+                new_core_peer(shared, &peer_name, peer_creation, negotiated_dflags, |_| {});
+            let handle = CorePeerHandle {
+                peer_name: peer_name.clone(),
+                connection_id: conn_id,
+                peer_slot: core_peer.peer_slot,
+                peer_creation,
+                direction,
+                visible,
+                negotiated_dflags,
+                max_tx_queue_bytes,
+                wire_tx_bytes: Arc::clone(&wire_tx_bytes),
+                pending_cmd_bytes: Arc::clone(&pending_cmd_bytes),
+                closed: Arc::clone(&closed),
+                cmd_tx,
+                busy_senders: Arc::clone(&busy_senders),
+                #[cfg(feature = "quic")]
+                quic_stats: None,
+            };
             let shared_task = Arc::clone(shared);
             let peer_name_task = peer_name.clone();
             let task = tokio::spawn(async move {
@@ -5734,7 +5761,7 @@ async fn finalize_peer_exit(
     wr: &mut CoreWriteHalf,
     shutdown_done: Option<oneshot::Sender<()>>,
 ) {
-    retire_peer_queue(closed, cmd_rx, wire_tx_bytes, pending_cmd_bytes);
+    retire_peer_queue(closed, cmd_rx, wire_tx_bytes, pending_cmd_bytes).await;
     wr.shutdown().await;
     let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
     let _ = core_peer.on_nodedown(&shared.dir, &shared.atoms, nd_reason);
@@ -5745,9 +5772,11 @@ async fn finalize_peer_exit(
 }
 
 /// Closes a retiring connection's command queue. Later enqueues fail with
-/// `NotConnected` and roll back their own byte reservation, while the commands
-/// still queued release theirs here, so no reservation is released twice.
-fn retire_peer_queue(
+/// `NotConnected` and roll back their own byte reservation, while every command
+/// still queued, or sent through a permit reserved before the close, releases
+/// its reservation here, so each is released exactly once. Permits are held
+/// only between a reservation and its send, so the drain ends promptly.
+async fn retire_peer_queue(
     closed: &AtomicBool,
     cmd_rx: &mut mpsc::Receiver<QueuedPeerCmd>,
     wire_tx_bytes: &AtomicUsize,
@@ -5755,7 +5784,7 @@ fn retire_peer_queue(
 ) {
     closed.store(true, Ordering::Release);
     cmd_rx.close();
-    while let Ok(queued) = cmd_rx.try_recv() {
+    while let Some(queued) = cmd_rx.recv().await {
         pending_cmd_bytes.fetch_sub(queued.est_bytes, Ordering::AcqRel);
     }
     wire_tx_bytes.store(0, Ordering::Release);
@@ -5784,26 +5813,6 @@ fn admit_quic_peer(
         },
     }
 
-    let mut core_peer = CoreDistPeer::new(
-        shared.vm_identity(),
-        peer_name.as_str(),
-        peer_creation,
-        negotiated_dflags,
-        &shared.atoms,
-        &shared.nodes,
-    );
-    crate::quic_bridge::QuicWireBridge::configure_peer(&mut core_peer);
-    core_peer.framer.local_funs = shared
-        .local_funs
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    core_peer.export_stubs = shared
-        .export_stubs
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let peer_slot = core_peer.peer_slot;
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::AcqRel);
     let wire_tx_bytes = Arc::new(AtomicUsize::new(0));
     let pending_cmd_bytes = Arc::new(AtomicUsize::new(0));
@@ -5812,23 +5821,6 @@ fn admit_quic_peer(
     let quic_stats = Arc::new(RwLock::new(conn.stats()));
     let (cmd_tx, cmd_rx) = mpsc::channel(MAX_PEER_CMD_QUEUE);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-
-    let handle = CorePeerHandle {
-        peer_name: peer_name.clone(),
-        connection_id: conn_id,
-        peer_slot,
-        peer_creation,
-        direction,
-        visible,
-        negotiated_dflags,
-        max_tx_queue_bytes,
-        wire_tx_bytes: Arc::clone(&wire_tx_bytes),
-        pending_cmd_bytes: Arc::clone(&pending_cmd_bytes),
-        closed: Arc::clone(&closed),
-        cmd_tx,
-        busy_senders: Arc::clone(&busy_senders),
-        quic_stats: Some(Arc::clone(&quic_stats)),
-    };
 
     let decision = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -5852,6 +5844,29 @@ fn admit_quic_peer(
             });
             let emit_nodeup = !silent_handover;
             let displaced = displaced_entry.map(|old| (old, !silent_handover));
+            let core_peer = new_core_peer(
+                shared,
+                &peer_name,
+                peer_creation,
+                negotiated_dflags,
+                crate::quic_bridge::QuicWireBridge::configure_peer,
+            );
+            let handle = CorePeerHandle {
+                peer_name: peer_name.clone(),
+                connection_id: conn_id,
+                peer_slot: core_peer.peer_slot,
+                peer_creation,
+                direction,
+                visible,
+                negotiated_dflags,
+                max_tx_queue_bytes,
+                wire_tx_bytes: Arc::clone(&wire_tx_bytes),
+                pending_cmd_bytes: Arc::clone(&pending_cmd_bytes),
+                closed: Arc::clone(&closed),
+                cmd_tx,
+                busy_senders: Arc::clone(&busy_senders),
+                quic_stats: Some(Arc::clone(&quic_stats)),
+            };
             let shared_task = Arc::clone(shared);
             let peer_name_task = peer_name.clone();
             let task = tokio::spawn(async move {
@@ -6027,7 +6042,9 @@ async fn run_quic_peer_task(
 
             Ok(()) = tick_rx.changed() => {
                 let tick = *tick_rx.borrow_and_update();
-                conn.set_net_ticktime(tick.net_ticktime, tick.quic_tick_intensity());
+                if let Err(err) = conn.set_net_ticktime(tick.net_ticktime, tick.quic_tick_intensity()) {
+                    tracing::warn!(peer = %peer_name, %err, "QUIC connection kept its tick time");
+                }
             }
 
             cmd_opt = cmd_rx.recv() => {
@@ -6099,7 +6116,7 @@ async fn run_quic_peer_task(
         }
     }
 
-    retire_peer_queue(&closed, &mut cmd_rx, &wire_tx_bytes, &pending_cmd_bytes);
+    retire_peer_queue(&closed, &mut cmd_rx, &wire_tx_bytes, &pending_cmd_bytes).await;
     *quic_stats.write().unwrap_or_else(|e| e.into_inner()) = conn.stats();
     let _ = time::timeout(Duration::from_millis(500), conn.close()).await;
     let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
@@ -7303,9 +7320,13 @@ fn apply_peer_cmd(
             }
             Ok(())
         }
-        CorePeerCmd::RawRoutedFrame { sender, body } => core_peer
-            .tx_queue
-            .push_raw_body_for_sender(body, false, sender),
+        CorePeerCmd::RawRoutedFrames { sender, bodies } => {
+            bodies.into_iter().try_for_each(|body| {
+                core_peer
+                    .tx_queue
+                    .push_raw_body_for_sender(body, false, sender)
+            })
+        }
     }
 }
 
@@ -7744,9 +7765,9 @@ mod tests {
         };
         handle
             .enqueue_with(
-                CorePeerCmd::RawRoutedFrame {
+                CorePeerCmd::RawRoutedFrames {
                     sender: SenderKey::Anonymous,
-                    body: vec![],
+                    bodies: vec![vec![]],
                 },
                 TxAdmission::Admit,
             )
@@ -8447,30 +8468,44 @@ mod tests {
         assert_eq!(node.listen_addr(), None);
     }
 
-    #[test]
-    fn retiring_a_queue_keeps_in_flight_reservations_balanced() {
+    #[tokio::test]
+    async fn retiring_a_queue_keeps_in_flight_reservations_balanced() {
         let atoms = AtomTable::with_bootstrap();
         let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
         let handle = test_handle(NodeName::parse("peer@127.0.0.1").unwrap(), cmd_tx);
         handle
             .enqueue_with(reg_send(&atoms), TxAdmission::Admit)
             .unwrap();
-        // A second sender has reserved its bytes and not yet sent, as
-        // `enqueue_with` does between its reservation and `try_send`.
+        // One sender holds a permit across the close, as `enqueue_pending_send`
+        // does between its reservation and its send; another has reserved bytes
+        // and not yet tried its send, as `enqueue_with` does.
+        let permit = handle.cmd_tx.reserve().await.unwrap();
+        handle.pending_cmd_bytes.fetch_add(7, Ordering::AcqRel);
         handle.pending_cmd_bytes.fetch_add(5, Ordering::AcqRel);
 
-        retire_peer_queue(
+        let retire = retire_peer_queue(
             &handle.closed,
             &mut cmd_rx,
             &handle.wire_tx_bytes,
             &handle.pending_cmd_bytes,
         );
+        tokio::pin!(retire);
+        tokio::select! {
+            biased;
+            () = &mut retire => panic!("retirement waits for the outstanding permit"),
+            () = std::future::ready(()) => {}
+        }
         let late = handle.cmd_tx.try_send(QueuedPeerCmd {
             est_bytes: 5,
             cmd: reg_send(&atoms),
         });
         assert!(matches!(late, Err(mpsc::error::TrySendError::Closed(_))));
         handle.pending_cmd_bytes.fetch_sub(5, Ordering::AcqRel);
+        permit.send(QueuedPeerCmd {
+            est_bytes: 7,
+            cmd: reg_send(&atoms),
+        });
+        retire.await;
 
         assert_eq!(handle.tx_queued_bytes(), 0);
         assert!(matches!(
@@ -8576,22 +8611,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_net_ticktime_reaches_a_quic_peer() {
         let tmp = tempfile::tempdir().unwrap();
-        let ca_key = rcgen::KeyPair::generate().unwrap();
-        let mut ca_params = rcgen::CertificateParams::default();
-        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = ca_params.self_signed(&ca_key).unwrap();
-        let key = rcgen::KeyPair::generate().unwrap();
-        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
-            .unwrap()
-            .signed_by(&key, &ca, &ca_key)
-            .unwrap();
-        let ca_path = tmp.path().join("ca.pem");
-        let cert_path = tmp.path().join("cert.pem");
-        let key_path = tmp.path().join("key.pem");
-        std::fs::write(&ca_path, ca.pem()).unwrap();
-        std::fs::write(&cert_path, cert.pem()).unwrap();
-        std::fs::write(&key_path, key.serialize_pem()).unwrap();
-        let tls = NodeTlsConfig::mutual_auth(&cert_path, &key_path, &ca_path);
+        let tls = quic_test_tls(tmp.path());
 
         let node = test_node("ticker@127.0.0.1")
             .with_erl_dist_port(0)
@@ -8677,36 +8697,79 @@ mod tests {
         core.shutdown().await;
     }
 
-    #[test]
-    fn routed_batch_is_admitted_whole_or_not_at_all() {
+    #[tokio::test]
+    async fn routed_batch_is_one_command_under_queue_pressure() {
         let relay = NodeName::parse("core@localhost").unwrap();
         let target = NodeName::parse("worker_b@localhost").unwrap();
         let node = test_node("worker_a@localhost")
             .with_topology(TopologyPolicy::hub_worker([relay.clone()], 1));
         let (cmd_tx, mut cmd_rx) = mpsc::channel(2);
+        let handle = test_handle(relay.clone(), cmd_tx);
         node.shared.peers.lock().unwrap().insert(
-            relay.clone(),
+            relay,
             PeerPoolEntry {
-                handle: test_handle(relay, cmd_tx),
+                handle: handle.clone(),
                 shutdown_tx: None,
                 task: None,
             },
         );
-        let frames = vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()];
-        assert!(
+        let atoms = &node.shared.atoms;
+        let frames = || vec![b"one".to_vec(), b"two".to_vec()];
+        let whole_batch = |queued: QueuedPeerCmd| matches!(queued.cmd, CorePeerCmd::RawRoutedFrames { ref bodies, .. } if bodies.len() == 2);
+
+        // One free slot takes a whole waiting batch at once.
+        handle
+            .enqueue_with(reg_send(atoms), TxAdmission::Admit)
+            .unwrap();
+        let pending = node.shared.route_pending_frames(&target, 1, frames());
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            sent = &mut pending => sent.unwrap(),
+            () = std::future::ready(()) => panic!("one slot holds the whole batch"),
+        }
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap().cmd,
+            CorePeerCmd::RegSend { .. }
+        ));
+        assert!(whole_batch(cmd_rx.try_recv().unwrap()));
+
+        // A full queue refuses a batch, and a cancelled wait leaves none of it.
+        handle
+            .enqueue_with(reg_send(atoms), TxAdmission::Admit)
+            .unwrap();
+        handle
+            .enqueue_with(reg_send(atoms), TxAdmission::Admit)
+            .unwrap();
+        assert!(matches!(
             node.shared
-                .route_inner_frames(&target, 1, frames, TxAdmission::Admit)
-                .is_err()
-        );
+                .route_inner_frames(&target, 1, frames(), TxAdmission::Admit),
+            Err(DistNodeError::TxQueueFull { .. })
+        ));
+        {
+            let pending = node.shared.route_pending_frames(&target, 1, frames());
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("a full queue cannot take the batch"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        for _ in 0..2 {
+            assert!(matches!(
+                cmd_rx.try_recv().unwrap().cmd,
+                CorePeerCmd::RegSend { .. }
+            ));
+        }
         assert!(
             cmd_rx.try_recv().is_err(),
-            "no prefix of the batch is queued"
+            "no part of either batch is queued"
         );
-        assert!(
-            node.shared
-                .route_inner_frames(&target, 1, vec![b"one".to_vec()], TxAdmission::Admit)
-                .is_ok()
-        );
+
+        node.shared
+            .route_inner_frames(&target, 1, frames(), TxAdmission::Admit)
+            .unwrap();
+        assert!(whole_batch(cmd_rx.try_recv().unwrap()));
     }
 
     #[test]
@@ -8722,5 +8785,391 @@ mod tests {
         }
         node.set_topology(TopologyPolicy::FullMesh);
         assert!(node.shared.routed_peers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reentering_hub_tier_forgets_earlier_membership_views() {
+        let relay = NodeName::parse("core@localhost").unwrap();
+        let remote = NodeName::parse("worker_b@localhost").unwrap();
+        let hub = || TopologyPolicy::hub_worker([NodeName::parse("core@localhost").unwrap()], 1);
+        let node = test_node("worker_a@localhost").with_topology(hub());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        node.shared.peers.lock().unwrap().insert(
+            relay.clone(),
+            PeerPoolEntry {
+                handle: test_handle(relay.clone(), cmd_tx),
+                shutdown_tx: None,
+                task: None,
+            },
+        );
+        node.shared
+            .hub_state
+            .lock()
+            .unwrap()
+            .uplink_views
+            .insert(relay, BTreeSet::from([remote.clone()]));
+        assert!(node.cluster_members().contains(&remote));
+
+        node.set_topology(TopologyPolicy::FullMesh);
+        node.set_topology(hub());
+        assert!(
+            !node.cluster_members().contains(&remote),
+            "membership comes from fresh snapshots after re-entry"
+        );
+    }
+
+    fn interned(nodes: &NodeIdentityTable, name: &NodeName) -> bool {
+        (0..)
+            .map_while(|slot| nodes.resolve(NodeSlot(slot)))
+            .any(|(interned, _)| interned == name.as_str())
+    }
+
+    #[tokio::test]
+    async fn refused_admission_interns_no_peer_identity() {
+        let node = test_node("zz_local@127.0.0.1");
+        let peer = NodeName::parse("aa_peer@127.0.0.1").unwrap();
+        // The incumbent outbound connection to this incarnation wins the
+        // simultaneous-connect arbitration, so the inbound one is refused.
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let mut incumbent = test_handle(peer.clone(), cmd_tx);
+        incumbent.peer_creation = 9;
+        node.shared.peers.lock().unwrap().insert(
+            peer.clone(),
+            PeerPoolEntry {
+                handle: incumbent,
+                shutdown_tx: None,
+                task: None,
+            },
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (dialed, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let _dialed = dialed.unwrap();
+        let admitted = admit_connected_peer(
+            &node.shared,
+            CoreStream::Plain(accepted.unwrap().0),
+            PeerInfo {
+                name: peer.clone(),
+                creation: 9,
+            },
+            DFlags::default(),
+            Vec::new(),
+            CorePeerDirection::Inbound,
+        );
+        assert!(!admitted);
+        assert!(
+            !interned(&node.shared.nodes, &peer),
+            "a refused incarnation takes no node slot"
+        );
+    }
+
+    /// Waits until `observer` reports `peer` down and `peer` no longer sees it.
+    async fn assert_connection_breaks(
+        observer: &CoreDreamNode,
+        peer: &CoreDreamNode,
+        cause: CoreNodeDownCause,
+    ) {
+        let peer_name = peer.shared.local_name();
+        let observer_name = observer.shared.local_name();
+        let mut saw_nodedown = false;
+        let both_down = time::timeout(Duration::from_secs(5), async {
+            loop {
+                saw_nodedown |= observer.drain_events().iter().any(|event| {
+                    matches!(event, CoreNodeEvent::NodeDown { peer, cause: c }
+                        if *peer == peer_name && *c == cause)
+                });
+                if saw_nodedown && !peer.is_connected(&observer_name) {
+                    break;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(both_down.is_ok(), "both ends must see the connection break");
+    }
+
+    /// Queues fillers until `handle`'s command channel has `free` slots left.
+    fn fill_command_queue_to(handle: &CorePeerHandle, atoms: &AtomTable, free: usize) {
+        while handle.cmd_tx.capacity() > free {
+            handle
+                .enqueue_with(reg_send(atoms), TxAdmission::Uncounted)
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn full_uplink_closes_instead_of_dropping_a_routed_exit() {
+        let core_name = NodeName::parse("core@127.0.0.1").unwrap();
+        let core = test_node("core@127.0.0.1")
+            .with_erl_dist_port(0)
+            .with_topology(TopologyPolicy::hub_core([core_name.clone()]));
+        let addr = core.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        let worker = test_node("worker_a@127.0.0.1")
+            .with_erl_dist_port(addr.port())
+            .with_topology(TopologyPolicy::hub_worker([core_name.clone()], 1));
+        connect_pair(&core, &worker).await;
+        let _ = core.drain_events();
+
+        // A process on another worker, reached through the core, links to a
+        // local process.
+        let local_pid = RawWord::pid(5, 0);
+        {
+            let shared = &worker.shared;
+            let routed = NodeName::parse("worker_b@127.0.0.1").unwrap();
+            let slot = shared.nodes.intern(routed.as_str(), 1);
+            let mut map = shared.routed_peers.lock().unwrap();
+            let vp = shared.ensure_routed_peer_entry(&mut map, &routed, Some(slot));
+            vp.send_dop_link(local_pid, slot, 1, &shared.atoms, &shared.nodes)
+                .unwrap();
+            while vp.pop_next_wire_parts().is_some() {}
+        }
+        // The direct exit notice takes the last free slot, so only the routed
+        // exit finds the uplink full.
+        let uplink = worker.peer_handle(&core_name).unwrap();
+        fill_command_queue_to(&uplink, &worker.shared.atoms, 1);
+        let reason = DetachedTerm::immediate(RawWord::atom(worker.shared.atoms.intern("normal")));
+        worker.notify_local_process_exit(local_pid, reason, None);
+
+        assert!(uplink.is_closed(), "the routed exit must not be dropped");
+        assert_connection_breaks(&core, &worker, CoreNodeDownCause::ConnectionClosed).await;
+        worker.shutdown().await;
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_connection_closes_instead_of_dropping_a_direct_exit() {
+        let core = test_node("acceptor@127.0.0.1").with_erl_dist_port(0);
+        let addr = core.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        let worker = test_node("initiator@127.0.0.1").with_erl_dist_port(addr.port());
+        connect_pair(&core, &worker).await;
+        let _ = core.drain_events();
+
+        let handle = worker.peer_handle(&core.shared.local_name()).unwrap();
+        fill_command_queue(&handle, &worker.shared.atoms);
+        let reason = DetachedTerm::immediate(RawWord::atom(worker.shared.atoms.intern("normal")));
+        worker.notify_local_process_exit(RawWord::pid(5, 0), reason, None);
+
+        assert!(handle.is_closed(), "the exit notice must not be dropped");
+        assert_connection_breaks(&core, &worker, CoreNodeDownCause::ConnectionClosed).await;
+        worker.shutdown().await;
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropped_disconnect_still_reports_nodedown() {
+        let acceptor = test_node("acceptor@127.0.0.1").with_erl_dist_port(0);
+        let addr = acceptor
+            .listen((Ipv4Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let initiator = test_node("initiator@127.0.0.1").with_erl_dist_port(addr.port());
+        connect_pair(&acceptor, &initiator).await;
+        let peer = acceptor.shared.local_name();
+        let _ = initiator.drain_events();
+
+        {
+            let disconnect = initiator.disconnect_node(&peer);
+            tokio::pin!(disconnect);
+            tokio::select! {
+                biased;
+                _ = &mut disconnect => panic!("closing waits for the peer task"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        assert!(
+            !initiator.is_connected(&peer),
+            "removed before the first await"
+        );
+        let reported = time::timeout(Duration::from_secs(5), async {
+            loop {
+                if initiator.drain_events().iter().any(|event| {
+                    matches!(event, CoreNodeEvent::NodeDown { peer: p, cause: CoreNodeDownCause::Disconnect } if *p == peer)
+                }) {
+                    break;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            reported.is_ok(),
+            "a dropped disconnect still reports nodedown"
+        );
+        initiator.shutdown().await;
+        acceptor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_name_without_mandatory_flags_is_refused_before_arbitration() {
+        let acceptor = test_node("zz_acceptor@127.0.0.1")
+            .with_erl_dist_port(0)
+            .with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
+        let addr = acceptor
+            .listen((Ipv4Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let peer = NodeName::parse("aa_peer@127.0.0.1").unwrap();
+        // An outbound dial to the peer is pending; this node's name is greater,
+        // so a valid inbound connection would be refused with `nok`.
+        acceptor
+            .shared
+            .pending_outbound_dials
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), 1);
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let name = peer.as_str().as_bytes();
+        let mut body = vec![b'N'];
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(name);
+        stream
+            .write_all(&u16::try_from(body.len()).unwrap().to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&body).await.unwrap();
+
+        let (accepted, status) = tokio::join!(acceptor.accept_one(), async {
+            let mut len = [0u8; 2];
+            stream.read_exact(&mut len).await?;
+            let mut status = vec![0u8; usize::from(u16::from_be_bytes(len))];
+            stream.read_exact(&mut status).await?;
+            Ok::<_, std::io::Error>(status)
+        });
+        assert!(accepted.is_err());
+        assert_eq!(status.unwrap(), b"snot_allowed");
+        assert!(
+            acceptor
+                .shared
+                .pending_outbound_dials
+                .lock()
+                .unwrap()
+                .contains_key(&peer),
+            "the rejected frame does not touch the pending dial"
+        );
+        acceptor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unbounded_handshake_timeout_connects() {
+        let acceptor = test_node("acceptor@127.0.0.1")
+            .with_erl_dist_port(0)
+            .with_timeouts(Duration::from_secs(1), Duration::MAX);
+        let addr = acceptor
+            .listen((Ipv4Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let initiator = test_node("initiator@127.0.0.1")
+            .with_erl_dist_port(addr.port())
+            .with_timeouts(Duration::from_secs(1), Duration::MAX);
+        connect_pair(&acceptor, &initiator).await;
+        initiator.shutdown().await;
+        acceptor.shutdown().await;
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn missing_pem_keeps_its_typed_io_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing.pem");
+        let tls = NodeTlsConfig::mutual_auth(&missing, &missing, &missing);
+        let err = tls.build_server_config().unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                DistNodeError::TlsConfig(erly_dist::tokio::tls::ConfigError::Io { path, .. })
+                    if *path == missing
+            ),
+            "{err:?}"
+        );
+        let source = std::error::Error::source(&err).unwrap();
+        assert!(
+            std::error::Error::source(source)
+                .unwrap()
+                .is::<std::io::Error>()
+        );
+    }
+
+    #[cfg(feature = "quic")]
+    fn quic_test_tls(dir: &std::path::Path) -> NodeTlsConfig {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let sans = vec![
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+            "localhost".to_owned(),
+        ];
+        let cert = rcgen::CertificateParams::new(sans)
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let (ca_path, cert_path, key_path) = (
+            dir.join("ca.pem"),
+            dir.join("cert.pem"),
+            dir.join("key.pem"),
+        );
+        std::fs::write(&ca_path, ca.pem()).unwrap();
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        NodeTlsConfig::mutual_auth(cert_path, key_path, ca_path)
+    }
+
+    #[cfg(feature = "quic")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_dials_reach_ipv4_then_ipv6_peers() {
+        struct ByName(Vec<(NodeName, SocketAddr)>);
+        impl CorePeerResolver for ByName {
+            fn address_of(
+                &self,
+                peer: &NodeName,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SocketAddr>> + Send>>
+            {
+                let addr = self.0.iter().find(|(n, _)| n == peer).map(|(_, a)| *a);
+                Box::pin(async move { addr })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tls = quic_test_tls(tmp.path());
+        let quic = || NodeQuicConfig::new(tls.clone());
+        let v4 = test_node("v4@127.0.0.1")
+            .with_erl_dist_port(0)
+            .with_quic(quic());
+        let v4_addr = v4.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        let v6 = test_node("v6@localhost")
+            .with_erl_dist_port(0)
+            .with_quic(quic());
+        let v6_addr = v6
+            .listen((std::net::Ipv6Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let dialer = test_node("dialer@127.0.0.1").with_quic(quic());
+        let (v4_name, v6_name) = (v4.shared.local_name(), v6.shared.local_name());
+        dialer.set_peer_resolver(Arc::new(ByName(vec![
+            (v4_name.clone(), v4_addr),
+            (v6_name.clone(), v6_addr),
+        ])));
+
+        let bound = Duration::from_secs(10);
+        let (dialed, accepted) = tokio::join!(dialer.connect_node(&v4_name), v4.accept_one());
+        assert!(dialed.unwrap(), "{accepted:?}");
+        let (dialed, _accepted) = tokio::join!(
+            time::timeout(bound, dialer.connect_node(&v6_name)),
+            time::timeout(bound, v6.accept_one())
+        );
+        assert!(
+            matches!(dialed, Ok(Ok(true))),
+            "an IPv6 dial after an IPv4 one: {dialed:?}"
+        );
+        for node in [&dialer, &v4, &v6] {
+            node.shutdown().await;
+        }
     }
 }

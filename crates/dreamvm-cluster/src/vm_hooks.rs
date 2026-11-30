@@ -1423,10 +1423,9 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Ok(peer) = NodeName::parse(&name_str) else {
             return Ok(atoms.intern("false"));
         };
-        let Some(disconnect) = node.begin_disconnect(&peer) else {
+        if node.begin_disconnect(&peer, rt).is_none() {
             return Ok(atoms.intern("false"));
-        };
-        rt.spawn(async move { disconnect.finish(&node).await });
+        }
         Ok(atoms.intern("true"))
     }
 
