@@ -1,6 +1,6 @@
 //! `dreamvm escript` differential sweep: `ssh_file` SSH key parse/encode +
-//! `CertificationRequest` DER round-trip + remaining `pkix_*` surface edges
-//! -- DREAM vs the mise-pinned OTP.
+//! `CertificationRequest` DER round-trip + certificate decoding + remaining
+//! `pkix_*` surface edges -- DREAM vs the mise-pinned OTP.
 //!
 //! ## What this proves
 //!
@@ -36,10 +36,15 @@
 //!
 //! - `pkix_test_data/1` structural sanity: chain structure, `cacerts` count,
 //!   and `pkix_path_validation/3` of the generated three-cert chain. That
-//!   chain is generated fresh per run; the frozen DERs in
-//!   `crates/dreamvm-bif-crypto/tests/fixtures/pkix_constraints/` are not
-//!   consumed here (their recorded coverage lives in that directory's
-//!   PROVENANCE).
+//!   chain is generated fresh per run.
+//!
+//! - `pkix_decode_cert/2` in both `plain` and `otp` modes on committed
+//!   certificates: the RSA `pubkey_sweep/cert_rsa.pem` and every ECDSA v3
+//!   certificate in `pkix_constraints/` (key usage, basic constraints with
+//!   path length, name constraints, DNS and IP subject alternative names, key
+//!   identifiers, and an unknown critical extension). The complete decoded
+//!   terms must be equal, so this covers the BER decoding BIFs under OTP's
+//!   own `public_key` and ASN.1 runtime code.
 //!
 //! ## API fact-check (pinned OTP 29)
 //!
@@ -63,6 +68,11 @@ use support::TempDir;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+/// Wall bound for each escript leg (OTP and DREAM); both legs together stay
+/// below the nextest cap so a wedged leg reports its own output.
+const WALL: Duration = Duration::from_secs(60);
 
 fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("pubkey-ssh-csr-{tag}"))
@@ -92,10 +102,32 @@ fn ssh_keys_fixture_dir() -> PathBuf {
 const PROBE: &str = r#"#!/usr/bin/env escript
 %%!
 main([SshKeyDir]) ->
-  PubkeyFixDir = filename:join(filename:dirname(SshKeyDir), "pubkey_sweep"),
-  pubkey_sweep(PubkeyFixDir),
+  FixturesDir = filename:dirname(SshKeyDir),
+  pubkey_sweep(filename:join(FixturesDir, "pubkey_sweep")),
   ssh_file_sweep(SshKeyDir),
+  cert_decode_sweep(FixturesDir),
   halt(0).
+
+%% ======================================================
+%% pkix_decode_cert/2 on committed certificates, plain and otp
+%% ======================================================
+cert_decode_sweep(FixturesDir) ->
+  {ok, Pem} = file:read_file(filename:join([FixturesDir, "pubkey_sweep", "cert_rsa.pem"])),
+  [{'Certificate', RsaDer, not_encrypted}] = public_key:pem_decode(Pem),
+  PkixDir = filename:join(FixturesDir, "pkix_constraints"),
+  %% Every DER in pkix_constraints is a certificate except these two CRLs.
+  Files = lists:sort(filelib:wildcard("*.der", PkixDir)) -- ["crl_empty.der", "crl_revoked.der"],
+  Certs = [{"cert_rsa", RsaDer}
+           | [{filename:rootname(F), read_file(filename:join(PkixDir, F))} || F <- Files]],
+  io:format("cert_decode_count=~p~n", [length(Certs)]),
+  lists:foreach(fun({Name, Der}) ->
+    io:format("cert_plain_~s=~w~n", [Name, public_key:pkix_decode_cert(Der, plain)]),
+    io:format("cert_otp_~s=~w~n",   [Name, public_key:pkix_decode_cert(Der, otp)])
+  end, Certs).
+
+read_file(Path) ->
+  {ok, Bin} = file:read_file(Path),
+  Bin.
 
 %% ======================================================
 %% ssh_file:decode/encode -- auth_keys and known_hosts
@@ -253,13 +285,9 @@ fn write_probe(dir: &Path) -> PathBuf {
     path
 }
 
-/// Run the probe and return sorted `tag=value` lines.
+/// Run the probe, bounded by [`WALL`], and return sorted `tag=value` lines.
 fn run_probe(mut cmd: Command, script: &Path, ssh_dir: &Path, tag: &str) -> Vec<String> {
-    let out = cmd
-        .arg(script)
-        .arg(ssh_dir)
-        .output()
-        .unwrap_or_else(|e| panic!("spawn {tag} probe: {e}"));
+    let out = support::output_bounded(cmd.arg(script).arg(ssh_dir), WALL);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut lines: Vec<String> = stdout
         .lines()
@@ -293,10 +321,13 @@ fn run_probe(mut cmd: Command, script: &Path, ssh_dir: &Path, tag: &str) -> Vec<
 /// - `pkix_subject_id/1` + `pkix_issuer_id/2` on a self-signed cert
 /// - `pkix_hash_type/1` for sha256, sha384, sha512, sha1 OIDs
 /// - `pem_entry_encode/3` with AES-256-CBC + 16-byte salt
+/// - `pkix_decode_cert/2` (`plain` and `otp`) on 29 committed certificates
 ///
 /// The four `*_roundtrip` tags are agreement targets, not free observations:
 /// the OTP oracle must report `true` on each, and the tag-equality check
-/// carries that expectation to DREAM.
+/// carries that expectation to DREAM. The certificate tags are pinned the
+/// same way: the OTP oracle must decode every committed certificate and show
+/// the fields named below before its complete terms are compared with DREAM's.
 #[test]
 fn dream_pubkey_ssh_csr_matches_otp() {
     let Some(otp) = support::canonical_otp() else {
@@ -359,6 +390,39 @@ fn dream_pubkey_ssh_csr_matches_otp() {
             otp_set.get(tag),
             Some(&"true"),
             "OTP oracle reported a failed round-trip for {tag}"
+        );
+    }
+    assert_eq!(otp_set.get("cert_decode_count"), Some(&"29"));
+    // Pinned OTP 29.1.2 output fragments (`~w` form) for the committed
+    // certificates: RSA serial and key record, an unknown critical extension,
+    // name constraints, and an IP subject alternative name.
+    for (tag, fragment) in [
+        (
+            "cert_otp_cert_rsa",
+            "{'OTPCertificate',{'OTPTBSCertificate',v3,\
+             659998779632894102553752473141981333735570170997,",
+        ),
+        ("cert_otp_cert_rsa", "{'RSAPublicKey',2337044751"),
+        (
+            "cert_plain_cert_rsa",
+            "{'Certificate',{'TBSCertificate',v3,\
+             659998779632894102553752473141981333735570170997,",
+        ),
+        (
+            "cert_otp_unknown_critical_ext_chain1",
+            "{'Extension',{1,3,6,1,4,1,99999,1},true,",
+        ),
+        (
+            "cert_otp_nameconstraint_permitted_chain0",
+            "{'NameConstraints',[{'GeneralSubtree',\
+             {dNSName,[101,120,97,109,112,108,101,46,99,111,109]},0,asn1_NOVALUE}",
+        ),
+        ("cert_otp_ip_leaf", "{iPAddress,<<192,168,0,1>>}"),
+    ] {
+        let value = otp_set.get(tag).copied().unwrap_or_default();
+        assert!(
+            value.contains(fragment),
+            "OTP oracle {tag} lacks pinned fragment {fragment}: {value}"
         );
     }
 
