@@ -1,6 +1,9 @@
 //! Zero-ceremony `#[bif(typed)]` runtime helpers: zero-alloc `TurnDecoder` argument
 //! projection, autoref return lowering (`BeamEncode`, `Result<T, E>`, `CallbackResult<T>`,
 //! `BifRet<'call>`), and `SPACE_DETACHED` `dirty_cpu` / `dirty_io` worker-pool offload.
+//!
+//! The same worker pools and caller park serve [`run_dirty_job`], which runs a native
+//! function's blocking host call off the scheduler and finishes it on the caller's own.
 
 use core::cell::Cell;
 use std::collections::{HashMap, VecDeque};

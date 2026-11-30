@@ -120,10 +120,12 @@ are not yet portable to DREAM's other targets. In particular, Elixir
 
 ### Network namespace paths
 
-A `netns` option (on `socket:open/4`, `prim_net:getifaddrs/1`, and classic
-`gen_tcp`, `gen_udp`, and `inet:getifaddrs/1` sockets) enters the namespace on
-the calling scheduler thread. A path whose `open(2)` blocks, such as a FIFO,
-stalls that scheduler, and the other processes on it, until the open returns.
+A `netns` option on classic `gen_tcp`, `gen_udp`, and `inet:getifaddrs/1`
+sockets enters the namespace on the calling scheduler thread. A path whose
+`open(2)` blocks, such as a FIFO, stalls that scheduler, and the other
+processes on it, until the open returns. `socket:open/4` and
+`prim_net:getifaddrs/1` open the namespace off the scheduler, except on the
+VMs that run file I/O on the scheduler (see [Performance](#performance)).
 
 ### Explicit Mix partition executable
 
@@ -259,11 +261,21 @@ boundary costs, and profiling workflows, see
 [Profiling](operations/profiling.md). Do not use an old milestone ratio or a
 microbenchmark as a general workload claim.
 
-File I/O runs on the scheduler of the process that asks for it. This covers
-`file` reads and writes and `socket:sendfile/2,3,4,5` from a disk file. OTP
-runs these on its dirty I/O schedulers instead. On a slow filesystem, a read
-that waits on the disk can delay the other processes on that scheduler until
-it returns.
+File reads and writes, opens, closes, syncs, truncation, file information,
+directory listings, and `socket:sendfile/2,3,4,5` from a disk file run off the
+scheduler while the calling process waits, as OTP runs them on its dirty I/O
+schedulers. Under the `dreamvm` command, a VM with a single scheduler
+(`+S 1`), and one started from a saved boot snapshot, as `dreamvm daemon` and
+built executables are, still runs them on the scheduler of the process that
+asks for them. The other `file` operations OTP runs on its dirty I/O
+schedulers run on the asking process's scheduler everywhere:
+`file:position/2`, `file:allocate/3`, `file:advise/4`, renaming, linking,
+deleting, making directories, reading links, changing permissions, owners, or times, and the
+working directory calls. In an isolate whose files are confined to a host
+directory (`VfsProvider::PreopenDir`), opens, whole-file reads, file
+information, and listings also stay on the scheduler. On a slow filesystem,
+one of these that waits on the disk can delay the other processes on that
+scheduler until it returns.
 
 ## Not currently supported
 

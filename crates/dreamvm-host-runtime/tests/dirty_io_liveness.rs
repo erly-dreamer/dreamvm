@@ -42,7 +42,8 @@ getifaddrs_while_beating(Path) ->
 %% Answers {Result, LongestGapMs}.
 while_beating(Fun) ->
     Self = self(),
-    Beater = spawn(fun() -> beat(erlang:monotonic_time(millisecond), 0) end),
+    Beater = spawn(fun() -> Self ! beating, beat(erlang:monotonic_time(millisecond), 0) end),
+    receive beating -> ok end,
     spawn(fun() -> Self ! {done, Fun()} end),
     receive {done, Result} -> ok end,
     Beater ! {stop, Self},
@@ -50,7 +51,8 @@ while_beating(Fun) ->
 
 beat(Last, Gap) ->
     receive
-        {stop, From} -> From ! {gap, Gap}
+        {stop, From} ->
+            From ! {gap, max(Gap, erlang:monotonic_time(millisecond) - Last)}
     after 5 ->
         Now = erlang:monotonic_time(millisecond),
         beat(Now, max(Gap, Now - Last))

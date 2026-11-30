@@ -129,3 +129,62 @@ pub fn add_elixir_support_path(
     code_path.add_pathz(ebin.clone());
     Some(ebin)
 }
+
+/// Loads `__dreamvm_dirty_typed_park:await_slot/3`, the export a caller of an
+/// off-scheduler native job parks in until the job finishes, unless the code
+/// server (restored from a boot snapshot, say) already has it.
+#[cfg(feature = "beam-core")]
+pub(crate) fn register_dirty_typed_park(
+    cs: &mut dreamvm_core_code::CodeServer,
+    atoms: &dreamvm_core_word::AtomTable,
+) {
+    let mod_atom = atoms.intern(dreamvm_nif::typed_bif::DIRTY_TYPED_PARK_MOD);
+    if cs.active_id_of(mod_atom).is_none() {
+        let _ = cs.register_module(dirty_typed_park_module(atoms));
+    }
+}
+
+/// A one-function module whose `await_slot/3` calls the native park.
+#[cfg(feature = "beam-core")]
+fn dirty_typed_park_module(atoms: &dreamvm_core_word::AtomTable) -> dreamvm_core_code::CodeModule {
+    use dreamvm_core_code::{
+        BifIC, CodeModule, FunLabelDesc, FunctionDesc, Insn, InsnTypeHints, Opcode,
+    };
+    use dreamvm_core_heap::origin_alloc::{Code, OriginAlloc};
+    use dreamvm_core_word::RawWord;
+    use std::sync::Arc;
+
+    let mod_atom = atoms.intern(dreamvm_nif::typed_bif::DIRTY_TYPED_PARK_MOD);
+    let fun_atom = atoms.intern(dreamvm_nif::typed_bif::DIRTY_TYPED_PARK_FUN);
+    let arity = 3_u8;
+    let insns = [Insn::pack_ri32(Opcode::BNop, 1, 0, 0), Insn::ret(0)];
+    let mut m = CodeModule::new(mod_atom, &insns, Arc::from([RawWord::nil()]), &[], 0);
+    let mut fns = Vec::with_capacity_in(1, OriginAlloc::<Code>::new());
+    fns.push(FunctionDesc {
+        fun_atom,
+        arity,
+        is_exported: true,
+        func_info_pc: 0,
+        entry_pc: 0,
+    });
+    m.functions = fns.into_boxed_slice();
+    let mut exps = Vec::with_capacity_in(1, OriginAlloc::<Code>::new());
+    exps.push(FunLabelDesc {
+        fun_atom,
+        arity: u32::from(arity),
+        label: 1,
+        entry_pc: 0,
+    });
+    m.exports_table = exps.into_boxed_slice();
+    let mut hints = Vec::with_capacity_in(2, OriginAlloc::<Code>::new());
+    hints.push(InsnTypeHints::default());
+    hints.push(InsnTypeHints::default());
+    m.insn_type_hints = hints.into_boxed_slice();
+    let mut bics = Vec::with_capacity_in(1, OriginAlloc::<Code>::new());
+    bics.push(BifIC::new(0));
+    m.bif_ics = bics.into_boxed_slice();
+    m.exports.insert((fun_atom, arity), 0);
+    m.x_regs_needed = u32::from(arity);
+    m.mark_func_jit_refused(0);
+    m
+}

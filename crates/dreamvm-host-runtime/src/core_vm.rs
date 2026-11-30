@@ -1358,6 +1358,10 @@ impl VmIsolate {
         atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
         install_code_path_hooks(&mut cs, &code_path);
         seed_core_boot_persistent_terms(&cs, &atoms);
+        let pooled = config.multi_threaded && config.schedulers > 1;
+        if pooled {
+            crate::support_modules::register_dirty_typed_park(&mut cs, &atoms);
+        }
 
         let shared_resources = cs.resources.clone();
         let res_key = shared_resources.table_id();
@@ -1375,7 +1379,7 @@ impl VmIsolate {
         let slice_budget = SliceBudgetHandle::new(config.slice_policy);
         let initial_multi_slice_budget = slice_budget.load_turn_budget();
         let sched_count = config.schedulers.max(1);
-        let (cluster, dir) = if config.multi_threaded && sched_count > 1 {
+        let (cluster, dir) = if pooled {
             let pool = MultiSchedulerPool::new(
                 sched_count,
                 cs,
@@ -1485,6 +1489,11 @@ impl VmIsolate {
             #[cfg(feature = "ports")]
             port_host: Arc::clone(&port_host),
             rustler_lease: rustler_lease.clone(),
+            // Only a scheduler pool keeps running while a process waits on a
+            // job; a stepped cluster stops once no process can run, so its
+            // native jobs run inline.
+            _dirty_bif_waker: pooled
+                .then(|| register_core_vm_dirty_waker(res_key, &dir, &atoms, &shared_resources)),
             #[cfg(feature = "ports")]
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
@@ -1633,6 +1642,8 @@ impl VmIsolate {
             #[cfg(feature = "ports")]
             port_host: Arc::clone(&port_host),
             rustler_lease: rustler_lease.clone(),
+            // A restored VM steps a single cluster, so its native jobs run inline.
+            _dirty_bif_waker: None,
             #[cfg(feature = "ports")]
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
@@ -4090,6 +4101,29 @@ fn install_socket_notification_sink(
     })));
 }
 
+/// Lets a process parked on an off-scheduler native job (a dirty
+/// `#[bif(typed)]` function, or a file or socket call that can wait on the
+/// host) resume when the job finishes.
+fn register_core_vm_dirty_waker(
+    res_key: usize,
+    dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
+    atoms: &Arc<AtomTable>,
+    shared_resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+) -> dreamvm_nif::typed_bif::DirtyBifWakerGuard {
+    // The directory owns these subsystems, so the waker holds it weakly.
+    let dir = Arc::downgrade(dir);
+    dreamvm_nif::typed_bif::register_dirty_bif_waker(
+        res_key,
+        Arc::clone(atoms),
+        Arc::new(shared_resources.clone()),
+        Arc::new(move |pid| {
+            dir.upgrade().is_some_and(|dir| {
+                dir.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
+            })
+        }),
+    )
+}
+
 fn attach_rustler_lease_to_core_vm(
     res_key: usize,
     cs: &Arc<CodeServer>,
@@ -4263,6 +4297,9 @@ struct CoreVmSubsystems {
     #[cfg(feature = "ports")]
     port_host: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
+    /// Keeps processes that wait on an off-scheduler native job parked until
+    /// it finishes; `None` runs such jobs inline.
+    _dirty_bif_waker: Option<dreamvm_nif::typed_bif::DirtyBifWakerGuard>,
     #[cfg(feature = "ports")]
     atoms: Arc<AtomTable>,
     resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
@@ -4469,6 +4506,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
         }
+        dreamvm_nif::typed_bif::on_actor_exit_dirty_bif(self.resources.table_id(), dead_pid);
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
         self.with_ext((), |ext| {
