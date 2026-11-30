@@ -78,8 +78,10 @@ dreamvm build
   dreamvm build --locked --target x86_64-unknown-linux-musl
   ```
 
-  When `--target` is omitted, DREAM resolves Cargo's host triple explicitly so
-  ambient Cargo target settings do not alter the output target unexpectedly.
+  Without `--target`, the build uses `DREAMVM_TARGET`, then `[build] target`
+  (a profile's first), then Cargo's host triple, which DREAM resolves
+  explicitly so ambient Cargo target settings do not alter the output target
+  unexpectedly. The same triple selects the `[targets.<triple>]` overlays.
 
 ## Scratch directories and package caches
 

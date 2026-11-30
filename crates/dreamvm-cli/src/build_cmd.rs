@@ -131,6 +131,10 @@ impl Default for ResolvedRustBuild {
 pub(crate) struct ResolvedBuildPolicy {
     /// The `[profiles.<name>]` layer selected by `--profile`, `prod` by default.
     pub profile: String,
+    /// The Rust target triple to build for (`--target`, `DREAMVM_TARGET`,
+    /// `[build] target`, then Cargo's host), which also selected the
+    /// `[targets.<triple>]` overlays.
+    pub target: String,
     /// `[build] output`, relative to the manifest directory.
     pub output: Option<PathBuf>,
     pub codegen: BuildCodegen,
@@ -145,6 +149,7 @@ impl Default for ResolvedBuildPolicy {
     fn default() -> Self {
         Self {
             profile: "prod".to_owned(),
+            target: dreamvm_host_runtime::config::unified::host_target_triple().to_owned(),
             output: None,
             codegen: BuildCodegen::Jit,
             shake: TreeShakeMode::None,
@@ -268,7 +273,11 @@ pub(crate) struct NativeSection {
 /// One native Rust crate linked into the generated runner binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CrateEntry {
+    /// The Cargo package name, as `[dependencies]` names it.
     pub name: String,
+    /// The library target's crate name, as Rust code names it: `[lib] name`,
+    /// or the package name with `-` replaced by `_`.
+    pub crate_name: String,
     pub version: Option<String>,
     pub git: Option<String>,
     pub path: Option<PathBuf>,
@@ -353,10 +362,6 @@ impl CrateEntry {
             }
             (None, None, None, _) => String::new(),
         }
-    }
-
-    fn rust_name(&self) -> String {
-        self.name.replace('-', "_")
     }
 }
 
@@ -469,6 +474,9 @@ impl BuildManifest {
         })?;
         let eff = &resolved.effective;
         enforce_application_bundle_limits(eff.applications.len(), 0, 0, 0)?;
+        parse_target_triple(&resolved.active_target).map_err(|error| {
+            BuildError::BadEntry(format!("{error} (set by DREAMVM_TARGET or [build] target)"))
+        })?;
 
         let mut beam_projects = Vec::with_capacity(eff.beam_projects.len());
         for spec in &eff.beam_projects {
@@ -602,6 +610,7 @@ impl BuildManifest {
             },
             build: ResolvedBuildPolicy {
                 profile: resolved.active_profile.clone(),
+                target: resolved.active_target.clone(),
                 output: eff.build_output.clone(),
                 codegen: eff.codegen,
                 shake: eff.shake,
@@ -758,8 +767,14 @@ pub(crate) fn discover_rust_crates(
                 .strip_prefix(manifest_dir)
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|_| pkg_dir.to_path_buf());
+            let crate_name = pkg_doc
+                .get("lib")
+                .and_then(|lib| lib.get("name"))
+                .and_then(toml::Value::as_str)
+                .map_or_else(|| pkg_name.replace('-', "_"), str::to_owned);
             discovered.push(CrateEntry {
                 name: pkg_name.to_owned(),
+                crate_name,
                 version: None,
                 git: None,
                 path: Some(rel_path),
@@ -1372,7 +1387,8 @@ fn materialize_runtime_archives_from(
             MaterializedRuntimeArchives::default()
         }
         ManifestRuntimeProfile::Otp => {
-            let otp_sha256 = write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
+            let otp = carried_archive(otp_archive, "OTP", "embedded-otp")?;
+            let otp_sha256 = write_carried_archive(&otp_path, otp)?;
             remove_generated_file(&elixir_path)?;
             MaterializedRuntimeArchives {
                 otp_sha256: Some(otp_sha256),
@@ -1381,9 +1397,10 @@ fn materialize_runtime_archives_from(
             }
         }
         ManifestRuntimeProfile::Elixir => {
-            let otp_sha256 = write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
-            let elixir_sha256 =
-                write_carried_archive(&elixir_path, elixir_archive, "Elixir", "embedded-elixir")?;
+            let otp = carried_archive(otp_archive, "OTP", "embedded-otp")?;
+            let elixir = carried_archive(elixir_archive, "Elixir", "embedded-elixir")?;
+            let otp_sha256 = write_carried_archive(&otp_path, otp)?;
+            let elixir_sha256 = write_carried_archive(&elixir_path, elixir)?;
             MaterializedRuntimeArchives {
                 otp_sha256: Some(otp_sha256),
                 elixir_sha256: Some(elixir_sha256),
@@ -1439,17 +1456,22 @@ fn write_generated_cargo_config(
         })
 }
 
-fn write_carried_archive(
-    path: &Path,
-    bytes: Option<&[u8]>,
+/// The carried runtime archive `bytes`, or why this executable cannot build
+/// the selected `[project] runtime`. Every archive a runtime needs is checked
+/// before any is written.
+fn carried_archive<'a>(
+    bytes: Option<&'a [u8]>,
     runtime_name: &str,
     feature: &str,
-) -> Result<String, String> {
-    let bytes = bytes.ok_or_else(|| {
+) -> Result<&'a [u8], String> {
+    bytes.ok_or_else(|| {
         format!(
             "[project] runtime needs {runtime_name}, but this distribution executable was built without `{feature}`; use a DREAM distribution that carries that [project] runtime"
         )
-    })?;
+    })
+}
+
+fn write_carried_archive(path: &Path, bytes: &[u8]) -> Result<String, String> {
     write_bytes_if_changed(path, bytes)
         .map(|_| ())
         .map_err(|error| {
@@ -1498,8 +1520,8 @@ fn materialize_cached_runtime_archives_from(
             MaterializedRuntimeArchives::default()
         }
         ManifestRuntimeProfile::Otp => {
-            let (path, sha256) =
-                write_cached_archive(&runtimes_dir, "otp", otp_archive, "OTP", "embedded-otp")?;
+            let otp = carried_archive(otp_archive, "OTP", "embedded-otp")?;
+            let (path, sha256) = write_cached_archive(&runtimes_dir, "otp", otp)?;
             otp_cached_path = Some(path);
             MaterializedRuntimeArchives {
                 otp_sha256: Some(sha256),
@@ -1508,15 +1530,11 @@ fn materialize_cached_runtime_archives_from(
             }
         }
         ManifestRuntimeProfile::Elixir => {
-            let (otp_path, otp_sha256) =
-                write_cached_archive(&runtimes_dir, "otp", otp_archive, "OTP", "embedded-otp")?;
-            let (elixir_path, elixir_sha256) = write_cached_archive(
-                &runtimes_dir,
-                "elixir",
-                elixir_archive,
-                "Elixir",
-                "embedded-elixir",
-            )?;
+            let otp = carried_archive(otp_archive, "OTP", "embedded-otp")?;
+            let elixir = carried_archive(elixir_archive, "Elixir", "embedded-elixir")?;
+            let (otp_path, otp_sha256) = write_cached_archive(&runtimes_dir, "otp", otp)?;
+            let (elixir_path, elixir_sha256) =
+                write_cached_archive(&runtimes_dir, "elixir", elixir)?;
             otp_cached_path = Some(otp_path);
             elixir_cached_path = Some(elixir_path);
             MaterializedRuntimeArchives {
@@ -1528,38 +1546,40 @@ fn materialize_cached_runtime_archives_from(
     };
 
     let config = &mut provenance.cargo_env;
-    if let Some(otp_path) = otp_cached_path {
+    for (var, cached_path) in [
+        ("DREAMVM_EMBED_OTP_ARCHIVE", otp_cached_path),
+        ("DREAMVM_EMBED_ELIXIR_ARCHIVE", elixir_cached_path),
+    ] {
+        let Some(cached_path) = cached_path else {
+            continue;
+        };
+        // Cargo reads this path from TOML, which holds only Unicode text.
+        let value = cached_path.to_str().ok_or_else(|| {
+            format!(
+                "the build scratch directory {} is not valid UTF-8, which Cargo configuration cannot name; choose another with --scratch-dir or DREAMVM_BUILD_SCRATCH_DIR",
+                scratch_root.display()
+            )
+        })?;
         config.push_str(&format!(
-            "DREAMVM_EMBED_OTP_ARCHIVE = {{ value = {}, force = true }}\n",
-            toml_string(&otp_path.display().to_string())
-        ));
-    }
-    if let Some(elixir_path) = elixir_cached_path {
-        config.push_str(&format!(
-            "DREAMVM_EMBED_ELIXIR_ARCHIVE = {{ value = {}, force = true }}\n",
-            toml_string(&elixir_path.display().to_string())
+            "{var} = {{ value = {}, force = true }}\n",
+            toml_string(value)
         ));
     }
     Ok(provenance)
 }
 
+/// Publishes `bytes` as `<prefix>-<sha256>.zip` in the shared runtime cache.
+/// A cached file is reused only when it holds exactly `bytes`; anything else
+/// at that name is replaced.
 fn write_cached_archive(
     runtimes_dir: &Path,
     prefix: &str,
-    bytes: Option<&[u8]>,
-    runtime_name: &str,
-    feature: &str,
+    bytes: &[u8],
 ) -> Result<(PathBuf, String), String> {
-    let bytes = bytes.ok_or_else(|| {
-        format!(
-            "[project] runtime needs {runtime_name}, but this distribution executable was built without `{feature}`; use a DREAM distribution that carries that [project] runtime"
-        )
-    })?;
     let sha256 = sha256_hex(bytes);
     let target = runtimes_dir.join(format!("{prefix}-{sha256}.zip"));
-    if std::fs::metadata(&target)
-        .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
-    {
+    let holds_bytes = |path: &Path| std::fs::read(path).is_ok_and(|cached| cached == bytes);
+    if holds_bytes(&target) {
         return Ok((target, sha256));
     }
     std::fs::create_dir_all(runtimes_dir).map_err(|error| {
@@ -1582,12 +1602,8 @@ fn write_cached_archive(
     })?;
     match staged.persist(&target) {
         Ok(_) => Ok((target, sha256)),
-        Err(_)
-            if std::fs::metadata(&target)
-                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64) =>
-        {
-            Ok((target, sha256))
-        }
+        // A concurrent build may have published the same archive first.
+        Err(_) if holds_bytes(&target) => Ok((target, sha256)),
         Err(error) => Err(format!(
             "cannot publish cached runtime archive {}: {}",
             target.display(),
@@ -1776,7 +1792,7 @@ pub(crate) fn generate_main_rs(
         uses.push_str("mod aot_modules;\n");
     }
     for entry in &manifest.native.crates {
-        uses.push_str(&format!("use {} as _;\n", entry.rust_name()));
+        uses.push_str(&format!("use {} as _;\n", entry.crate_name));
     }
 
     let mut natives = String::new();
@@ -1949,8 +1965,9 @@ pub struct BuildArgs {
     /// `manifest.toml`) and refuse dependency changes.
     #[arg(long)]
     locked: bool,
-    /// Pre-warm the assembled bundle at build time and embed a 64-byte-aligned
-    /// `.rodata` heap and code snapshot (`boot_snapshot.rs`) for sub-200 us startup.
+    /// Pre-warm the assembled bundle at build time and embed the resulting
+    /// heap and code as a `.rodata` boot snapshot (`boot_snapshot.rs`), so a
+    /// bounded `run` restores it instead of loading and booting the bundle.
     #[arg(long)]
     snapshot: bool,
     /// Run cross-module static spec and behaviour verification over compiled BEAM
@@ -2054,12 +2071,16 @@ pub fn run(args: BuildArgs) -> ExitCode {
         shake: args.shake,
         ..Default::default()
     };
-    let host_target = resolve_rust_target(args.target.as_deref()).ok();
+    // Cargo's host is the fallback target when no setting names one.
+    let host_target = match resolve_rust_target(args.target.as_deref()) {
+        Ok(target) => target,
+        Err(code) => return ExitCode::from(code),
+    };
     let manifest = match BuildManifest::parse_with_overrides(
         manifest_text,
         &cli_overrides,
         &env_overrides,
-        host_target.clone(),
+        Some(host_target),
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -2078,7 +2099,6 @@ pub fn run(args: BuildArgs) -> ExitCode {
         scratch_dir: args.scratch_dir.as_deref(),
         package_cache: args.package_cache.as_deref(),
         output: args.output.as_deref(),
-        target: args.target.as_deref(),
         profile: args.profile.as_deref(),
         locked: args.locked,
         snapshot: args.snapshot,
@@ -2142,7 +2162,6 @@ struct BuildOptions<'a> {
     scratch_dir: Option<&'a Path>,
     package_cache: Option<&'a Path>,
     output: Option<&'a Path>,
-    target: Option<&'a str>,
     profile: Option<&'a str>,
     locked: bool,
     snapshot: bool,
@@ -2156,7 +2175,7 @@ fn generate_and_build(
     manifest_path: &Path,
     options: BuildOptions<'_>,
 ) -> Result<(), u8> {
-    let target = resolve_rust_target(options.target)?;
+    let target = manifest.build.target.clone();
     let manifest_dir = manifest_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -4349,6 +4368,7 @@ mod tests {
         m.native.crates = vec![
             CrateEntry {
                 name: "ex_tokenize_native".to_owned(),
+                crate_name: "ex_tokenize_native".to_owned(),
                 version: Some("1.3.0".to_owned()),
                 git: None,
                 path: None,
@@ -4362,6 +4382,7 @@ mod tests {
             },
             CrateEntry {
                 name: "acme_hsm".to_owned(),
+                crate_name: "acme_hsm".to_owned(),
                 version: None,
                 git: Some("https://example.com/acme_hsm.git".to_owned()),
                 path: None,
@@ -4641,6 +4662,43 @@ mod tests {
         .expect("parse");
         let binary = rust_outer_binary(&manifest, dir.path()).expect("a binary target");
         assert_eq!(binary.bin, "server");
+    }
+
+    /// Cargo builds for the same target that selected the `[targets]`
+    /// overlays, whichever setting named it.
+    #[test]
+    fn the_build_target_is_the_one_that_selected_the_overlays() {
+        let text = "[project]\nruntime = \"none\"\n[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n\
+                    [targets.\"aarch64-unknown-linux-gnu\".rust]\nbin = \"server\"\n";
+        let host = Some("x86_64-unknown-linux-gnu".to_owned());
+        let parse = |env: &UnifiedEnvOverrides| {
+            BuildManifest::parse_with_overrides(
+                text,
+                &UnifiedCliOverrides::default(),
+                env,
+                host.clone(),
+            )
+        };
+
+        let configured = parse(&UnifiedEnvOverrides::default()).expect("parse");
+        assert_eq!(configured.build.target, "aarch64-unknown-linux-gnu");
+        assert_eq!(configured.rust.bin.as_deref(), Some("server"));
+
+        let from_env = parse(&UnifiedEnvOverrides {
+            target: Some("x86_64-unknown-linux-musl".to_owned()),
+            ..UnifiedEnvOverrides::default()
+        })
+        .expect("parse");
+        assert_eq!(from_env.build.target, "x86_64-unknown-linux-musl");
+        assert_eq!(from_env.rust.bin, None);
+
+        let error = parse(&UnifiedEnvOverrides {
+            target: Some("../escape".to_owned()),
+            ..UnifiedEnvOverrides::default()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("is not a Rust target triple"), "{error}");
     }
 
     #[test]
@@ -5227,6 +5285,40 @@ mod tests {
         assert!(main.contains(
             "dreamvm_runner::NativeCrate { name: \"ported-nif-rustler\".to_string(), source: \"path:native/rustler\".to_string(), rustler_shim: true }"
         ));
+        assert!(main.contains("use ported_nif_rustler as _;\n"), "{main}");
+    }
+
+    #[test]
+    fn a_renamed_library_target_is_linked_by_its_crate_name() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        std::fs::create_dir_all(root.join("native/acme/src")).unwrap();
+        std::fs::write(
+            root.join("native/acme/Cargo.toml"),
+            "[workspace]\n[package]\nname = \"acme-native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [lib]\nname = \"acme_core\"\n[dependencies]\nrustler = \"=0.37.4\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("native/acme/src/lib.rs"), "").unwrap();
+
+        let mut manifest = BuildManifest::parse(
+            "[project]\nruntime = \"elixir\"\n[build]\nsnapshot = false\n[rust]\nmanifest = \"native/acme/Cargo.toml\"\n",
+        )
+        .unwrap();
+        discover_rust_crates(&mut manifest, root).unwrap();
+        let toml = generate_cargo_toml(&manifest, root, &root.join("build/dreamvm"));
+        assert!(toml.contains("acme-native = { path = \"../../native/acme\" }"), "{toml}");
+        let main = generate_main_rs(
+            &manifest,
+            "x86_64-unknown-linux-gnu",
+            "manifest",
+            "lock",
+            &MaterializedRuntimeArchives::default(),
+            &[],
+            None,
+        );
+        assert!(main.contains("use acme_core as _;\n"), "{main}");
+        assert!(!main.contains("use acme_native"), "{main}");
     }
 
     #[test]
@@ -5703,6 +5795,75 @@ mod tests {
 
         assert!(error.contains("[project] runtime needs OTP"));
         assert!(error.contains("built without `embedded-otp`"));
+
+        let error = materialize_runtime_archives_from(
+            temp.path(),
+            ManifestRuntimeProfile::Elixir,
+            Some(b"otp"),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("built without `embedded-elixir`"), "{error}");
+        assert!(
+            !temp.path().join(".dreamvm/runtime/otp.zip").exists(),
+            "a runtime that cannot be built must not publish part of its archives"
+        );
+    }
+
+    #[test]
+    fn cached_runtime_archives_replace_a_cached_file_with_other_bytes() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let runtimes = scratch.path().join("runtimes");
+        std::fs::create_dir_all(&runtimes).unwrap();
+        let cached = runtimes.join(format!("otp-{}.zip", sha256_hex(b"otp-bytes")));
+        std::fs::write(&cached, b"otp-bytez").unwrap();
+
+        let archives = materialize_cached_runtime_archives_from(
+            scratch.path(),
+            ManifestRuntimeProfile::Otp,
+            Some(b"otp-bytes"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&cached).unwrap(), b"otp-bytes");
+        assert_eq!(
+            archives.otp_sha256.as_deref(),
+            Some(sha256_hex(b"otp-bytes").as_str())
+        );
+
+        let missing = materialize_cached_runtime_archives_from(
+            scratch.path(),
+            ManifestRuntimeProfile::Elixir,
+            Some(b"other-otp-bytes"),
+            None,
+        )
+        .unwrap_err();
+        assert!(missing.contains("built without `embedded-elixir`"), "{missing}");
+        assert!(
+            !runtimes
+                .join(format!("otp-{}.zip", sha256_hex(b"other-otp-bytes")))
+                .exists(),
+            "a runtime that cannot be built must not publish part of its archives"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_runtime_archives_refuse_a_scratch_path_cargo_cannot_name() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = cargo_test_tempdir().expect("tempdir");
+        let scratch = temp
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"scratch-\xff"));
+        let error = materialize_cached_runtime_archives_from(
+            &scratch,
+            ManifestRuntimeProfile::Otp,
+            Some(b"otp-bytes"),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("is not valid UTF-8"), "{error}");
     }
 
     /// Exercise the ejected project as an external Cargo consumer. The source
