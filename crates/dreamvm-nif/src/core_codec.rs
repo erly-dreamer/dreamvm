@@ -1374,9 +1374,12 @@ pub trait TermSink {
         _module: u32,
         _name: u32,
         _is_exported: bool,
-        _field_atoms: &[u32],
-        _vals: &[RawWord],
+        field_atoms: &[u32],
+        vals: &[RawWord],
     ) -> Result<RawWord, CoreEncodeError> {
+        if field_atoms.len() != vals.len() {
+            return Err(CoreEncodeError::SystemLimit);
+        }
         Err(CoreEncodeError::InlineCapacityExceeded)
     }
 }

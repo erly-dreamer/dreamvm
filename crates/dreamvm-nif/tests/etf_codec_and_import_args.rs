@@ -650,3 +650,36 @@ fn retire_import_argument_contains_duplicate_and_nested_panic_disposal() {
         "the first panic payload must be preserved"
     );
 }
+
+/// A hand-written encoder that names one record field but supplies no values.
+struct MismatchedRecord;
+
+impl BeamEncode for MismatchedRecord {
+    fn encode_beam<S: dreamvm_nif::TermSink>(
+        &self,
+        sink: &mut S,
+    ) -> Result<dreamvm_core_word::RawWord, dreamvm_nif::CoreEncodeError> {
+        let module = sink.atoms().intern("shapes");
+        let field = sink.atoms().intern("x");
+        sink.write_native_record(module, module, true, &[field], &[])
+    }
+}
+
+#[test]
+fn rejected_native_record_leaves_immediate_import_arguments_inline() {
+    let atoms = AtomTable::with_bootstrap();
+    let local_node = Atom::known("nonode@nohost");
+    let mut builder = ImportArgBuilder::new(2, &atoms, None, None, &local_node, 0);
+    builder.push_encode(&1_i64).expect("push first immediate");
+    assert_eq!(
+        builder.push_encode(&MismatchedRecord),
+        Err(dreamvm_nif::CoreEncodeError::SystemLimit)
+    );
+    builder.push_encode(&2_i64).expect("push second immediate");
+    let pack = builder.finish_encode().expect("finish pack");
+    assert_eq!(pack.len(), 2);
+    assert!(
+        pack.inline_immediates().is_some(),
+        "a refused record must not spill the immediate arguments"
+    );
+}
