@@ -1460,6 +1460,7 @@ dependencies = [
  "erly-symbols",
  "erly-syntax",
  "inventory",
+ "jiff",
  "nix",
  "rustix",
  "serde",
