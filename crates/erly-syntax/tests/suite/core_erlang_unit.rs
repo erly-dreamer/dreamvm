@@ -186,12 +186,12 @@ fn render_rejects_unspellable_map_forms() {
         &module_with_body("m", "f", map(c_var_atom("Base"), proper_list(vec![pair]))),
         "c_map_pair.op",
     );
-    for (body, expected) in [(map(c_var_atom("Base"), nil()), "c_map")] {
-        let module = from_term(&module_with_body("m", "f", body)).unwrap();
-        assert!(matches!(
-            render(&module), Err(CoreErlangError::BadShape { node, .. }) if node == expected
-        ));
-    }
+    // A map update with a base needs at least one pair to be spellable.
+    let module = from_term(&module_with_body("m", "f", map(c_var_atom("Base"), nil()))).unwrap();
+    assert!(matches!(
+        render(&module),
+        Err(CoreErlangError::BadShape { node: "c_map", .. })
+    ));
 }
 
 #[test]
