@@ -635,7 +635,10 @@ fn make_repro(tmp: &Path) -> std::path::PathBuf {
 fn commit_state(repo: &Path, state: &str) -> String {
     std::fs::write(repo.join("state.txt"), format!("{state}\n")).expect("write state");
     git_in(repo, &["add", "state.txt"]);
-    git_in(repo, &["commit", "--allow-empty", "-m", &format!("state {state}")]);
+    git_in(
+        repo,
+        &["commit", "--allow-empty", "-m", &format!("state {state}")],
+    );
     git_in(repo, &["rev-parse", "HEAD"])
 }
 

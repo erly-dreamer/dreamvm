@@ -156,7 +156,13 @@ fn git_commit_line(repo: &Path, good_sha: &str, bad_sha: &str) -> Result<Vec<Str
     let range = format!("{good_sha}..{bad_sha}");
     let out = Command::new("git")
         .current_dir(repo)
-        .args(["rev-list", "--reverse", "--topo-order", "--ancestry-path", &range])
+        .args([
+            "rev-list",
+            "--reverse",
+            "--topo-order",
+            "--ancestry-path",
+            &range,
+        ])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("failed running git rev-list: {e}"))?;
@@ -235,7 +241,9 @@ fn run_probe_at_commit(
         let combined = {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            format!("{}\n{}", stdout.trim(), stderr.trim()).trim().to_owned()
+            format!("{}\n{}", stdout.trim(), stderr.trim())
+                .trim()
+                .to_owned()
         };
         let Some(code) = out.status.code() else {
             return ProbeVerdict::Skip(format!(
@@ -247,12 +255,10 @@ fn run_probe_at_commit(
             0 => ProbeVerdict::Good,
             125 => ProbeVerdict::Skip(combined),
             126 => ProbeVerdict::SurfaceDiverged(combined),
-            _ => ProbeVerdict::Bad(
-                combined
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .map_or_else(|| format!("probe exited with status {code}"), |l| l.trim().to_owned()),
-            ),
+            _ => ProbeVerdict::Bad(combined.lines().find(|l| !l.trim().is_empty()).map_or_else(
+                || format!("probe exited with status {code}"),
+                |l| l.trim().to_owned(),
+            )),
         };
     }
 

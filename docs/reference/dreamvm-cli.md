@@ -348,6 +348,11 @@ DREAM's pinned content-addressed build cache (`DREAMVM_BUILD_TOOL_CACHE`).
 Release builds enable ThinLTO (`lto = "thin"`) by default. When
 `[rust] companion_modules` is set, `dreamvm build` synthesizes matching
 companion `.beam` discovery stubs for linked `#[bif]` exports.
+The scan reads the `.rs` files of the linked crates as text: it does not
+evaluate `cfg` attributes or follow `mod` declarations, so a `#[bif]` behind a
+disabled `cfg` still gets a stub export. Write each `#[bif(module = ...)]` as a
+string literal (or rely on the crate's `bif_module!("name")` default); a module
+given as a constant path stops the build with an error naming the file.
 
 See [Application assembly](../guides/assembly.md) and the
 [unified configuration reference](configuration.md) for the full manifest

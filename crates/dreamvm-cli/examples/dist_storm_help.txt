@@ -24,6 +24,9 @@ FLAGS
                            and exit non-zero (cap-hit is the finding). (default 120)
 
 OUTPUT
-  KEY: value lines on stdout (mode, count, ok, mismatch, elapsed_us,
-  msgs_per_sec, bytes_per_sec, rtt_p50/p95/p99_us). Exit 0 on a clean run,
+  KEY: value lines on stdout (mode, count, payload_bytes, ok, mismatch,
+  capped, completed, elapsed_us, msgs_per_sec, bytes_per_sec,
+  rtt_p50/p95/p99_us). count is the requested number of round trips;
+  completed is how many finished, and capped is true when the deadline cut
+  the run short. Exit 0 on a clean run,
   1 on connect/timeout/deadline/mismatch, 2 on bad args.

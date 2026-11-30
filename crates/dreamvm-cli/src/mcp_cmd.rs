@@ -843,8 +843,8 @@ fn preload_sim_beams(atoms: &AtomTable, cs: &mut CodeServer, path: &Path) -> Res
     }
     let mut loaded: BTreeMap<u32, PathBuf> = BTreeMap::new();
     for file in files {
-        let bytes = std::fs::read(&file)
-            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        let bytes =
+            std::fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
         let module = beam_loader::load_beam_module(&bytes, atoms)
             .map_err(|e| format!("cannot load {} as a BEAM module: {e:?}", file.display()))?;
         if let Some(first) = loaded.insert(module.name_atom, file.clone()) {
