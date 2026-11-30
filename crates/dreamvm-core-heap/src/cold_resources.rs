@@ -2022,6 +2022,60 @@ const SHARED_COLD_SHARD_MASK: u32 = (SHARED_COLD_SHARDS as u32) - 1;
 #[repr(align(64))]
 struct ColdShard(RwLock<ColdResourceTable>);
 
+// Debug builds count the table callbacks (`with_resource`, `with_magic_ref`) running on
+// this thread. A callback holds a shard read guard, so any shard acquisition from inside
+// one, read or write, can deadlock behind a queued writer.
+#[cfg(debug_assertions)]
+thread_local! {
+    static CALLBACK_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// Marks the current thread as inside a table callback until dropped (debug builds only).
+struct CallbackScope;
+
+impl CallbackScope {
+    #[inline(always)]
+    fn enter() -> Self {
+        #[cfg(debug_assertions)]
+        CALLBACK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for CallbackScope {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        CALLBACK_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+impl ColdShard {
+    #[inline(always)]
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ColdResourceTable> {
+        Self::assert_outside_callback();
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline(always)]
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, ColdResourceTable> {
+        Self::assert_outside_callback();
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline(always)]
+    fn assert_outside_callback() {
+        #[cfg(debug_assertions)]
+        CALLBACK_DEPTH.with(|depth| {
+            assert_eq!(
+                depth.get(),
+                0,
+                "a cold-table callback entered a cold table shard, which deadlocks behind a queued writer"
+            );
+        });
+    }
+}
+
 struct SharedColdInner {
     next_shard: AtomicUsize,
     pending_sink: Arc<Mutex<PendingFinalizerQueue>>,
@@ -2090,7 +2144,7 @@ impl SharedColdResourceTable {
         self.inner
             .shards
             .iter()
-            .map(|s| s.0.read().unwrap_or_else(|e| e.into_inner()).live_count())
+            .map(|s| s.read().live_count())
             .sum()
     }
 
@@ -2099,11 +2153,7 @@ impl SharedColdResourceTable {
         self.inner
             .shards
             .iter()
-            .map(|s| {
-                s.0.read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .slot_capacity()
-            })
+            .map(|s| s.read().slot_capacity())
             .sum()
     }
 
@@ -2122,10 +2172,7 @@ impl SharedColdResourceTable {
         alloc: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
     ) -> ColdRef {
         let shard_idx = self.pick_alloc_shard();
-        let mut shard = self.inner.shards[shard_idx]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut shard = self.inner.shards[shard_idx].write();
         let mut id = alloc(&mut shard);
         let local_slot = id.slot_idx;
         id.slot_idx = Self::encode_slot(shard_idx, local_slot);
@@ -2261,10 +2308,7 @@ impl SharedColdResourceTable {
         generation: u32,
     ) -> Option<Arc<dyn NativeCallableObj>> {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
-        let guard = self.inner.shards[shard_idx]
-            .0
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.shards[shard_idx].read();
         guard.get_native_callable(local_slot, generation)
     }
 
@@ -2289,9 +2333,7 @@ impl SharedColdResourceTable {
     pub fn is_live(&self, id: ColdHandleId) -> bool {
         let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
         self.inner.shards[shard_idx]
-            .0
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .custody_of(local_slot, id.generation, id.kind)
             .is_some_and(|weak| weak.strong_count() > 0)
     }
@@ -2300,17 +2342,17 @@ impl SharedColdResourceTable {
     /// or its last custody dropped).
     pub fn custody(&self, id: ColdHandleId) -> Option<ColdRef> {
         let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
-        let weak = self.inner.shards[shard_idx]
-            .0
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .custody_of(local_slot, id.generation, id.kind)?;
+        let weak =
+            self.inner.shards[shard_idx]
+                .read()
+                .custody_of(local_slot, id.generation, id.kind)?;
         // Upgrade after the read lock is released: no `ColdRef` may drop under a shard lock.
         weak.upgrade().map(ColdRef)
     }
 
     /// Runs `f` on the magic reference payload under the shard read lock.
-    /// The callback must avoid reentry into the table or dropping its custody claims.
+    /// The callback must not enter any cold table or drop custody claims; debug builds
+    /// panic when it enters a shard.
     #[inline]
     pub fn with_magic_ref<R>(
         &self,
@@ -2319,15 +2361,15 @@ impl SharedColdResourceTable {
         f: impl FnOnce(&MagicRefPayload) -> R,
     ) -> Option<R> {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
-        let guard = self.inner.shards[shard_idx]
-            .0
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        Some(f(guard.get_magic_ref(local_slot, generation)?))
+        let guard = self.inner.shards[shard_idx].read();
+        let payload = guard.get_magic_ref(local_slot, generation)?;
+        let _scope = CallbackScope::enter();
+        Some(f(payload))
     }
 
     /// Runs `f` on the typed payload under the shard read lock.
-    /// The callback must avoid reentry into the table or dropping its custody claims.
+    /// The callback must not enter any cold table or drop custody claims; debug builds
+    /// panic when it enters a shard.
     #[inline]
     pub fn with_resource<T: Any + Send + Sync + 'static, R>(
         &self,
@@ -2336,11 +2378,9 @@ impl SharedColdResourceTable {
         f: impl FnOnce(&T) -> R,
     ) -> Option<R> {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
-        let guard = self.inner.shards[shard_idx]
-            .0
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.shards[shard_idx].read();
         let val = guard.get::<T>(local_slot, generation)?;
+        let _scope = CallbackScope::enter();
         Some(f(val))
     }
 
@@ -2353,10 +2393,7 @@ impl SharedColdResourceTable {
     ) -> Option<ResourceArc<T>> {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
         let (mut res_arc, weak) = {
-            let shard = self.inner.shards[shard_idx]
-                .0
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let shard = self.inner.shards[shard_idx].read();
             let res_arc = shard.get_resource_arc::<T>(local_slot, generation)?;
             let weak = shard.custody_of(local_slot, generation, ColdKind::Resource);
             (res_arc, weak)
@@ -2386,10 +2423,7 @@ impl SharedColdResourceTable {
     > {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
         let ((mut res_arc, layout), weak) = {
-            let shard = self.inner.shards[shard_idx]
-                .0
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let shard = self.inner.shards[shard_idx].read();
             let pair =
                 shard.get_erased_resource_arc_checked_layout(local_slot, generation, expected)?;
             let weak = shard.custody_of(local_slot, generation, ColdKind::Resource);
@@ -2416,10 +2450,7 @@ impl SharedColdResourceTable {
     ) -> Result<ResourceArc<T>, ColdResourceLookupError> {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
         let (mut res_arc, weak) = {
-            let shard = self.inner.shards[shard_idx]
-                .0
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let shard = self.inner.shards[shard_idx].read();
             let res_arc =
                 shard.get_resource_arc_checked_layout::<T>(local_slot, generation, expected)?;
             let weak = shard.custody_of(local_slot, generation, ColdKind::Resource);
@@ -2442,7 +2473,7 @@ impl SharedColdResourceTable {
     pub fn live_dev_resources(&self) -> Vec<LiveDevResourceSlot> {
         let mut out = Vec::new();
         for (shard_idx, shard) in self.inner.shards.iter().enumerate() {
-            let guard = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            let guard = shard.read();
             for mut item in guard.live_dev_resources() {
                 item.handle.slot_idx = Self::encode_slot(shard_idx, item.handle.slot_idx);
                 out.push(item);
@@ -2454,27 +2485,21 @@ impl SharedColdResourceTable {
     pub fn add_monitor(&self, slot_idx: u32, generation: u32, monitor: ResourceMonitor) -> bool {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
         self.inner.shards[shard_idx]
-            .0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
             .add_monitor(local_slot, generation, monitor)
     }
 
     pub fn remove_monitor(&self, slot_idx: u32, generation: u32, ref_raw: RawWord) -> bool {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
         self.inner.shards[shard_idx]
-            .0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
             .remove_monitor(local_slot, generation, ref_raw)
     }
 
     pub fn retire(&self, slot_idx: u32, generation: u32) -> bool {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
         let (retired, immediate) = self.inner.shards[shard_idx]
-            .0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
             .retire_extracting_immediate(local_slot, generation);
         if let Some(fin) = immediate {
             let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
@@ -2486,9 +2511,7 @@ impl SharedColdResourceTable {
         let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
         id.slot_idx = local_slot;
         let (retired, immediate) = self.inner.shards[shard_idx]
-            .0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
             .retire_handle_extracting_immediate(id);
         if let Some(fin) = immediate {
             let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
@@ -2546,10 +2569,7 @@ impl SharedColdResourceTable {
         id: ColdHandleId,
     ) -> Result<BootColdDescriptor, ColdSnapshotError> {
         let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
-        let guard = self.inner.shards[shard_idx]
-            .0
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.shards[shard_idx].read();
         let Some(slot) = guard.slots.get(local_slot as usize) else {
             return Err(ColdSnapshotError::DeadHandle(id));
         };
@@ -2764,10 +2784,7 @@ impl SharedColdResourceTable {
         backing_bytes: usize,
     ) -> ColdRef {
         let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
-        let mut shard = self.inner.shards[shard_idx]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut shard = self.inner.shards[shard_idx].write();
         let target_idx = local_slot as usize;
         while shard.slots.len() <= target_idx {
             let idx_u32 = shard.slots.len() as u32;
@@ -3108,6 +3125,32 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    #[cfg(debug_assertions)]
+    fn a_callback_entering_a_shard_panics_in_debug_builds() {
+        let table = SharedColdResourceTable::new();
+        let other = SharedColdResourceTable::new();
+        let cold = table.alloc_resource(1_u64);
+        let id = cold.id();
+        let counters = table.alloc_magic_ref(MagicRefPayload::Counters(Arc::from([])));
+        // Even a read of another table can deadlock behind that table's queued writer.
+        let entered = catch_unwind(AssertUnwindSafe(|| {
+            table.with_resource::<u64, _>(id.slot_idx, id.generation, |_| other.live_count())
+        }));
+        assert!(entered.is_err());
+        let entered = catch_unwind(AssertUnwindSafe(|| {
+            let id = counters.id();
+            table.with_magic_ref(id.slot_idx, id.generation, |_| table.is_live(id))
+        }));
+        assert!(entered.is_err());
+        // The scope unwound with the panic, so later acquisitions are allowed.
+        assert!(table.is_live(id));
+        assert_eq!(
+            table.with_resource::<u64, _>(id.slot_idx, id.generation, |v| *v),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn immediate_drop_panics_are_contained_during_table_teardown() {
         struct PanicsOnDrop;
 
@@ -3130,12 +3173,7 @@ mod tests {
         let (shard, slot) = SharedColdResourceTable::decode_slot(id.slot_idx);
         // Model the interval after the last strong claim is gone and before
         // its destructor can acquire the shard lock to retire the slot.
-        table.inner.shards[shard]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .slots[slot as usize]
-            .custody = Weak::new();
+        table.inner.shards[shard].write().slots[slot as usize].custody = Weak::new();
 
         assert!(
             table
