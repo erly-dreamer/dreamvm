@@ -2446,61 +2446,57 @@ fn dynamic_peer_name_tls_acceptor_completes_handshake() {
 // Post-handshake pipelined bytes are not discarded
 // ---------------------------------------------------------------------------
 
-/// A message the acceptor sends immediately after accepting reaches the
-/// initiator, whether it co-arrives with the final `challenge_ack` in one
-/// read (the handshake remainder) or in a later read.
+/// A tick the acceptor writes in the same TLS record as the final
+/// `challenge_ack` is not lost: it is accounted before the first poll.
 ///
-/// The test cannot force which read carries the message, so it asserts
-/// delivery within a bounded poll window, not that any particular poll
-/// delivers it. When the message does ride the final handshake read, it is
-/// lost unless the remainder is handed to the connection.
+/// The scripted acceptor coalesces the ack and a 4-byte tick into one
+/// `write_all`, so the initiator's handshake read returns both and the tick
+/// is the handshake remainder.
 ///
-/// Fail-when-reverted (probabilistic): with `into_connection()` instead of
-/// `into_connection_with_remainder()`, a message in the same read buffer as
-/// the final handshake frame is silently discarded and the poll window
-/// expires without finding it.
+/// Fail-when-reverted: with `into_connection()` instead of
+/// `into_connection_with_remainder()` (or without feeding the remainder),
+/// the tick is discarded and `ticks_received` stays 0.
 #[test]
-fn bytes_sent_right_after_handshake_reach_the_initiator() {
-    use erly_dist::{DistEvent, DistMessage};
-    use erly_etf::Term;
-    use erly_symbols::{Atom, Pid};
-
+fn tick_in_the_ack_record_is_accounted_before_the_first_poll() {
     let certs = generate_test_certs();
-    let port = free_port();
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let server_config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(certs.server_cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certs.server_key_der.clone())),
+        )
+        .expect("server config"),
+    );
 
-    let acceptor_id = acceptor_identity("server@127.0.0.1");
-    let opts = accept_opts(insecure_server_config(&certs));
-    let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
 
-    // The payload the acceptor will send to the initiator immediately after
-    // the handshake completes.
-    let payload_str = "pipelined_hello";
-
-    // The initiator signals once it has the message, so the acceptor keeps
-    // its end open exactly as long as needed.
-    let (received_tx, received_rx) = std::sync::mpsc::channel::<()>();
+    // The initiator signals once it has checked the count, so the acceptor
+    // keeps its end open exactly as long as needed.
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let server_handle = thread::spawn(move || {
-        let mut server_conn = listener.accept().expect("accept");
-        // Send a message to the initiator immediately after handshake
-        // completes. When OS scheduling cooperates, this write may arrive in
-        // the same read as the final `challenge_ack`, exercising the
-        // remainder path.
-        let from_node: Atom = "server@127.0.0.1".parse().expect("atom");
-        let from_pid = Pid::new(from_node, 0, 0, 1);
-        let to_name: Atom = "test_proc".parse().expect("atom");
-        let payload: Atom = payload_str.parse().expect("atom");
-        let msg = DistMessage::RegSend {
-            from: from_pid,
-            to_name,
-            message: Term::Atom(payload),
-            trace_token: None,
-        };
-        server_conn.send(msg).expect("server send");
-        // Hold the connection open until the initiator has the message (or
-        // gives up: the channel then disconnects).
-        let _ = received_rx.recv_timeout(Duration::from_secs(30));
-        server_conn
+        let (tcp, _) = listener.accept().expect("accept");
+        tcp.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set read timeout");
+        tcp.set_write_timeout(Some(Duration::from_secs(10)))
+            .expect("set write timeout");
+        let server = rustls::ServerConnection::new(server_config).expect("server connection");
+        let mut tls = rustls::StreamOwned::new(server, tcp);
+        // challenge_ack and one tick (an empty frame) in a single record.
+        super::blocking_unit::do_harness_handshake_over(
+            &mut tls,
+            4,
+            COOKIE,
+            "client@127.0.0.1",
+            "server@127.0.0.1",
+            &[0; 4],
+        );
+        let _ = done_rx.recv_timeout(Duration::from_secs(30));
     });
 
     let (local_id, _) = local_identity("client@127.0.0.1");
@@ -2514,38 +2510,11 @@ fn bytes_sent_right_after_handshake_reach_the_initiator() {
         tls: insecure_tls_config(),
     };
 
-    let mut client_conn =
-        connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect");
-
-    // Poll in small slices up to a generous deadline so the test stays
-    // correct under heavy parallel load: a single poll with a short window
-    // misses the message when scheduling delays the server thread. "Never
-    // arrived" is the regression.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    let mut found = false;
-    while std::time::Instant::now() < deadline && !found {
-        let events = client_conn
-            .poll(Duration::from_millis(50))
-            .expect("poll should not error");
-        for event in events {
-            if let DistEvent::Message(decoded) = event
-                && let DistMessage::RegSend {
-                    message: Term::Atom(a),
-                    ..
-                } = &*decoded
-                && a.as_str() == payload_str
-            {
-                found = true;
-            }
-        }
-    }
-    let _ = received_tx.send(());
-    assert!(
-        found,
-        "message sent right after the handshake must reach the initiator within 3 s"
-    );
-
+    let client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect");
+    let ticks = client_conn.stats().inner.ticks_received;
+    let _ = done_tx.send(());
     server_handle.join().expect("server thread join");
+    assert_eq!(ticks, 1, "the tick pipelined with the ack must be counted");
 }
 
 // ---------------------------------------------------------------------------
@@ -2553,10 +2522,10 @@ fn bytes_sent_right_after_handshake_reach_the_initiator() {
 // ---------------------------------------------------------------------------
 
 /// The server-auth PEM-bytes config helpers (client and server) must produce
-/// `allowed_versions = [TLSv1.2]`,
-/// matching OTP's `inet_tls_dist` distribution default (dist_defaults/1,
-/// inet_tls_dist.erl:861-867, which injects `{versions, ['tlsv1.2']}` when
-/// the caller omits `versions`). TLS 1.3 is an explicit opt-in.
+/// `allowed_versions = [TLSv1.2]`. This is this crate's own conservative
+/// default: OTP's `inet_tls_dist` injects `['tlsv1.3', 'tlsv1.2']` when the
+/// caller omits `versions` (`dist_defaults/1`). TLS 1.3 is an explicit opt-in
+/// here.
 #[test]
 fn server_auth_pem_bytes_helpers_default_to_tls12_only() {
     use erly_dist::blocking::tls::{

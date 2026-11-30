@@ -130,24 +130,67 @@ const HARNESS_CREATION: u32 = 7;
 /// The harness sends:
 ///   status "ok" -> send_challenge -> (reads challenge_reply) -> challenge_ack
 fn do_harness_handshake(stream: &mut std::net::TcpStream, peer_name_str: &str) -> Vec<u8> {
-    // Read send_name from initiator (drain the handshake frame).
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("set read timeout");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .expect("set write timeout");
+    do_harness_handshake_over(stream, 2, COOKIE, "local@127.0.0.1", peer_name_str, &[])
+}
 
-    // Drain the send_name frame (we don't verify it in all tests).
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).expect("read len");
-    let frame_len = u16::from_be_bytes(len_buf) as usize;
-    let mut _frame = vec![0u8; frame_len];
-    stream.read_exact(&mut _frame).expect("read frame");
+/// The handshake itself, over any byte stream (the caller owns timeouts).
+///
+/// `header_len` is the handshake frame's length-prefix width: 2 for the
+/// plaintext `{packet, 2}` handshake, 4 for TLS distribution's `{packet, 4}`.
+///
+/// `ack_trailer` is written in the same `write_all` as the final
+/// `challenge_ack`, so a record-oriented transport carries both in one
+/// record.
+pub(super) fn do_harness_handshake_over<S: Read + Write>(
+    stream: &mut S,
+    header_len: usize,
+    cookie: &str,
+    initiator_name: &str,
+    peer_name_str: &str,
+    ack_trailer: &[u8],
+) -> Vec<u8> {
+    // Read send_name from the initiator and check its body: v6 `N`, flags (8),
+    // creation (4), name length (2), name.
+    let read_frame = |stream: &mut S, what: &str| -> Vec<u8> {
+        let mut header = vec![0u8; header_len];
+        stream.read_exact(&mut header).expect(what);
+        let len = header
+            .iter()
+            .fold(0usize, |n, b| (n << 8) | usize::from(*b));
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).expect(what);
+        body
+    };
+    // The builders produce `{packet, 2}` frames; re-frame for wider prefixes.
+    let reframe = |framed: Vec<u8>| -> Vec<u8> {
+        if header_len == 2 {
+            return framed;
+        }
+        let mut out = (framed.len() as u32 - 2).to_be_bytes().to_vec();
+        out.extend_from_slice(&framed[2..]);
+        out
+    };
+    let send_name = read_frame(stream, "read send_name");
+    assert_eq!(send_name[0], b'N', "send_name tag: {send_name:?}");
+    let creation = u32::from_be_bytes(send_name[9..13].try_into().expect("creation bytes"));
+    assert_eq!(creation, 1, "initiator creation: {send_name:?}");
+    let name_len = u16::from_be_bytes([send_name[13], send_name[14]]) as usize;
+    assert_eq!(
+        &send_name[15..],
+        initiator_name.as_bytes(),
+        "initiator node name: {send_name:?}"
+    );
+    assert_eq!(name_len, send_name.len() - 15, "send_name name length");
 
     // Send status "ok".
     stream
-        .write_all(&build_status(b"ok"))
+        .write_all(&reframe(build_status(b"ok")))
         .expect("write status");
 
     // Send send_challenge.
@@ -158,15 +201,11 @@ fn do_harness_handshake(stream: &mut std::net::TcpStream, peer_name_str: &str) -
         peer_name_str,
     );
     stream
-        .write_all(&challenge_bytes)
+        .write_all(&reframe(challenge_bytes))
         .expect("write send_challenge");
 
     // Read challenge_reply.
-    let mut len_buf2 = [0u8; 2];
-    stream.read_exact(&mut len_buf2).expect("read reply len");
-    let reply_len = u16::from_be_bytes(len_buf2) as usize;
-    let mut reply_frame = vec![0u8; reply_len];
-    stream.read_exact(&mut reply_frame).expect("read reply");
+    let reply_frame = read_frame(stream, "read challenge_reply");
     // challenge_reply body: [r][challenge:4][digest:16], with a digest over
     // the challenge this harness sent.
     assert_eq!(
@@ -177,7 +216,7 @@ fn do_harness_handshake(stream: &mut std::net::TcpStream, peer_name_str: &str) -
     assert_eq!(reply_frame[0], b'r', "challenge_reply tag: {reply_frame:?}");
     assert_eq!(
         reply_frame[5..],
-        test_digest(COOKIE, HARNESS_CHALLENGE),
+        test_digest(cookie, HARNESS_CHALLENGE),
         "initiator digest must cover the harness challenge with the shared cookie"
     );
 
@@ -191,10 +230,10 @@ fn do_harness_handshake(stream: &mut std::net::TcpStream, peer_name_str: &str) -
         reply_frame[3],
         reply_frame[4],
     ]);
-    let ack_digest = test_digest(COOKIE, initiator_challenge);
-    stream
-        .write_all(&build_challenge_ack(&ack_digest))
-        .expect("write challenge_ack");
+    let ack_digest = test_digest(cookie, initiator_challenge);
+    let mut ack = reframe(build_challenge_ack(&ack_digest));
+    ack.extend_from_slice(ack_trailer);
+    stream.write_all(&ack).expect("write challenge_ack");
 
     reply_frame
 }
@@ -723,6 +762,20 @@ fn write_buffer_full() {
     release_tx.send(()).expect("release the harness");
     conn.close().expect("close flushes the queued frames");
     let received = join_harness(handle);
+
+    // The stream must end on a frame boundary: a prefix of the refused frame
+    // would be retained silently by the decoder below.
+    let mut rest = &received[..];
+    while !rest.is_empty() {
+        assert!(
+            rest.len() >= 4,
+            "truncated frame header: {} bytes",
+            rest.len()
+        );
+        let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        assert!(rest.len() >= 4 + len, "truncated frame body");
+        rest = &rest[4 + len..];
+    }
 
     // Decode the received stream with the sans-io codec on the peer's side.
     let mut peer_codec = erly_dist::Connection::establish(DFlags::default(), HARNESS_CREATION, 1);
