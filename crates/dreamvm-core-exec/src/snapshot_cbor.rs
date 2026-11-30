@@ -529,8 +529,14 @@ pub fn capture_live_crashdump(
     dump
 }
 
-/// Encodes [`capture_live_crashdump`] to CBOR bytes, enforcing `opts.max_bytes` by falling back
-/// to a `Summary`-tier snapshot carrying an explicit `max_bytes` [`TruncationMarker`] when exceeded.
+/// Encodes [`capture_live_crashdump`] to CBOR bytes no longer than `opts.max_bytes`.
+///
+/// An oversized `Section` or `Full` snapshot falls back to a `Summary`-tier snapshot carrying an
+/// explicit `max_bytes` [`TruncationMarker`].
+///
+/// # Errors
+///
+/// Returns a message when encoding fails or when even the summary exceeds `opts.max_bytes`.
 pub fn encode_live_snapshot_cbor(
     dir: &PidSlotDirectory,
     code_server: Option<&CodeServer>,
@@ -557,5 +563,45 @@ pub fn encode_live_snapshot_cbor(
         buf.clear();
         write_crashdump(&dump, &mut buf)?;
     }
+    if buf.len() > opts.max_bytes {
+        return Err(format!(
+            "summary snapshot needs {} bytes, more than max_bytes {}",
+            buf.len(),
+            opts.max_bytes
+        ));
+    }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_encoded_snapshot_fits_max_bytes() {
+        let atoms = AtomTable::with_bootstrap();
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let encode = |tier, max_bytes| {
+            let opts = SnapshotOptions {
+                tier,
+                max_bytes,
+                ..SnapshotOptions::default()
+            };
+            encode_live_snapshot_cbor(&dir, None, &atoms, &opts)
+        };
+        let full = encode(SnapshotTier::Full, usize::MAX).unwrap().len();
+        for tier in [
+            SnapshotTier::Summary,
+            SnapshotTier::Section,
+            SnapshotTier::Full,
+        ] {
+            for max_bytes in (1..=full).step_by(full.div_ceil(256)) {
+                if let Ok(buf) = encode(tier, max_bytes) {
+                    assert!(buf.len() <= max_bytes, "{tier:?} at {max_bytes}");
+                }
+            }
+            assert!(encode(tier, 1).is_err(), "{tier:?}");
+            assert!(encode(tier, full).is_ok(), "{tier:?}");
+        }
+    }
 }

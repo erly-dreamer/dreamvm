@@ -177,6 +177,7 @@ const PROBE_ERL: &str = r#"
     trigger_sensitive_crash_incident/0,
     crash_inspectable_scorer/0,
     take_snapshot/1,
+    snapshot_refusals/0,
     latest_incident/0,
     resource_leaked_count/1,
     check_context_info_by_pid/0
@@ -241,6 +242,14 @@ crash_inspectable_scorer() ->
 
 take_snapshot(Opts) ->
     dreamvm:snapshot(Opts).
+
+%% An unknown option raises badarg, and a byte bound that even the summary
+%% exceeds is refused for every tier.
+snapshot_refusals() ->
+    Unknown = try dreamvm:snapshot(#{redact => strict}) catch error:Reason -> Reason end,
+    {error, Message} = dreamvm:snapshot(#{tier => summary, max_bytes => 1}),
+    {error, _} = dreamvm:snapshot(#{tier => full, max_bytes => 1}),
+    {Unknown, is_binary(Message)}.
 
 latest_incident() ->
     {ok, #{reason := Reason} = Incident} = dreamvm:incident_info(latest),
@@ -583,6 +592,11 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
         "bounded snapshot must emit explicit TruncationMarker; got {:?}",
         bounded_dump.truncations
     );
+
+    let refusals: (Atom, bool) = node
+        .eval_blocking("dbg1_probe", "snapshot_refusals", &[] as &[i64], timeout)
+        .expect("snapshot_refusals");
+    assert_eq!(refusals, (atom("badarg"), true));
 
     // Regression [P1]: `process_flag(sensitive, true)` redacts crash `exit_reason` (`"$redacted"`):
     let _: Atom = node

@@ -280,13 +280,17 @@ fn impl_dreamvm_native_resource_info_1<'call>(
 /// `dreamvm:snapshot/1`: capture a bounded live VM snapshot encoded in the canonical
 /// [`erly_crashdump::cbor::CrashDump`] CBOR schema (`{ok, CborBin}`).
 ///
-/// Options map keys (all optional):
+/// Options map keys (all optional; any other key is `badarg`):
 /// - `tier => summary | section | full`
 /// - `sections => [processes | schedulers | memory | modules | flight_ring | wait_profiles | incidents | shadow_stacks | native_actors]`
 /// - `max_procs => pos_integer()`
 /// - `max_flight_events => pos_integer()`
-/// - `max_bytes => pos_integer()`
+/// - `max_bytes => pos_integer()`: an oversized `section` or `full` snapshot falls back to
+///   `summary`; `{error, Message}` when even the summary does not fit
 /// - `incident_id => pos_integer()`
+/// - `slogan => binary()`: the dump's slogan line
+/// - `path => binary()`: write the snapshot to this file and return `ok` instead of
+///   `{ok, CborBin}`
 ///
 /// stability: experimental
 fn impl_dreamvm_snapshot_1<'call>(
@@ -320,16 +324,6 @@ fn impl_dreamvm_snapshot_1<'call>(
                         break;
                     };
                     opts.tier = t;
-                }
-                "redact" => {
-                    let Some(r_str) = env.atom_str(v) else {
-                        parse_ok = false;
-                        break;
-                    };
-                    if !matches!(r_str.as_str(), "strict" | "debug") {
-                        parse_ok = false;
-                        break;
-                    }
                 }
                 "path" => {
                     let Some(bytes) = env.as_aligned_bytes(v) else {
@@ -370,7 +364,7 @@ fn impl_dreamvm_snapshot_1<'call>(
                         break;
                     }
                 },
-                "sections" | "select" => {
+                "sections" => {
                     let Ok(Some(list)) = env.try_fold_list(v, Vec::new(), |mut acc, item| {
                         acc.push(env.atom_str(item).ok_or(())?);
                         Ok::<_, ()>(acc)

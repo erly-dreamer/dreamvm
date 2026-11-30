@@ -138,7 +138,7 @@ verify_shadow_and_auto_arm_inner() ->
     receive {'DOWN', Ref1, process, Pid1, {badarith, _}} -> ok end,
     {Pid2, Ref2} = spawn_monitor(?MODULE, crash_worker, [0]),
     receive {'DOWN', Ref2, process, Pid2, {badarith, _}} -> ok end,
-    {ok, SnapCbor} = dreamvm:snapshot(#{tier => section, select => [incidents, shadow_stacks]}),
+    {ok, SnapCbor} = dreamvm:snapshot(#{tier => section, sections => [incidents, shadow_stacks]}),
     SnapCbor.
 
 crash_worker(N) ->
