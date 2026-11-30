@@ -18,7 +18,9 @@ use super::store_mem::CachePadded;
 use super::types::{BranchId, GrainKey, ReminderId, RequestId, StorageError};
 
 pub const FS_WAL_SHARDS: usize = 64;
-const WAL_MAGIC: [u8; 4] = *b"GWAL";
+/// Frame magic; it changes with the frame layout, so a log written in an older layout is
+/// refused as corrupt instead of misread.
+const WAL_MAGIC: [u8; 4] = *b"GWL2";
 const WAL_HEADER_LEN: usize = 12; // 4B magic + 4B payload len + 4B crc32
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 const MIN_JOURNAL_RECORD_LEN: usize = 1 + 8 + 4; // Commit tag, sequence, reply length

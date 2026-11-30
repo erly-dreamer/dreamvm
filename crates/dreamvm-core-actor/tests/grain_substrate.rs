@@ -259,7 +259,7 @@ fn fs_wal_torn_tail_recovery_and_compaction_on_prune() {
             .append(true)
             .open(&wal_path)
             .expect("open wal");
-        f.write_all(b"GWAL\x10\x00\x00\x00\xde\xad\xbe\xeftruncated")
+        f.write_all(b"GWL2\x10\x00\x00\x00\xde\xad\xbe\xeftruncated")
             .expect("append torn tail");
     }
 
@@ -1439,7 +1439,7 @@ fn fs_wal_compaction_failure_preserves_successful_snapshot_commit() {
     drop(store);
     fs::remove_dir(&temp).expect("unblock compaction");
     // Simulate a crash while writing the replacement, before the rename.
-    fs::write(&temp, b"GWAL\x10").expect("leave partial compaction file");
+    fs::write(&temp, b"GWL2\x10").expect("leave partial compaction file");
     let reopened = FsWalGrainStore::open(&dir.0).expect("recover without compaction");
     let loaded = reopened.fence_bump_and_load(&key, 0).expect("load");
     assert_eq!(loaded.snapshot.as_ref(), Some(&snap));
@@ -1474,7 +1474,7 @@ fn fs_wal_rejects_journal_count_beyond_frame_before_reserving() {
     payload.extend_from_slice(b"id");
     payload.extend_from_slice(&1_u64.to_le_bytes());
     payload.extend_from_slice(&4096_u32.to_le_bytes()); // No records follow.
-    let mut frame = b"GWAL".to_vec();
+    let mut frame = b"GWL2".to_vec();
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
     frame.extend_from_slice(&payload);
