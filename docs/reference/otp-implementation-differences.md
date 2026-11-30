@@ -35,6 +35,7 @@ Use this page for two purposes:
 | `inet` drivers and `inet:getstat/1,2` | Classic `inet` port driver (`tcp_inet` / `udp_inet`) by default (`{inet_backend, socket}` selects `prim_socket`); `inet_drv.c` fixed-point average counters | Same `inet` default (`inet:inet_backend()` returns `inet`) backed by DREAM's native classic drivers, with `{inet_backend, socket}` routing to `prim_socket`; bounded running-average stats (`0 <= avg <= max`) | Standard `gen_tcp` / `gen_udp` / `ssl` APIs and backend defaults match; only `recv_avg`, `recv_dvi`, and `send_avg` smoothing formulas differ |
 | `prim_file:file_desc_to_ref/2` | Adopts the caller's raw descriptor integer directly | Duplicates the descriptor into an independent handle sharing the open file description | Both descriptors share file offset and status flags, closing either leaves the other open, and `prim_file:get_handle/1` reports the duplicate descriptor |
 | Headless `io:setopts/2` malformed requests | An improper or non-list `{setopts, Opts}` request crashes the non-tty `group` server (`standard_error` answers `{error, {request, {setopts, Opts}}}` on non-list and crashes on improper list) | The headless `user` server answers `{error, enotsup}` (and `standard_error` answers `{error, {request, {setopts, Opts}}}` on non-list or `{error, enotsup}` on improper list) and keeps serving | Per-device keys, shorthand expansions, value domains, duplicate-option precedence (`user` first-wins, `standard_error` last-wins), `standard_error` `{onlcr, true}` newline translation, atomic all-or-nothing validation, and every `ok`/`{error, enotsup}` reply match pinned OTP; only malformed non-list/improper-list requests degrade cleanly instead of crashing the server |
+| `re` compile error text | PCRE2's message and pattern offset | The default `fancy-regex` backend reports its own parser's message and position. In `c-pcre2` builds, a pattern that reaches PCRE2 reports PCRE2's message and offset. A `unicode` pattern that is not UTF-8 reports DREAM's message at the first invalid byte on either backend | The error shapes (`re:compile/2`'s `{error, {Message, Position}}`, `report_errors`' `{error, {compile, {Message, Position}}}`) and the run-path `badarg` match; only code that inspects the exact message text or position sees other values |
 | `open_port({fd, In, Out}, Opts)` | Sets or uses host descriptor flags directly on inherited streams | Preserves host `O_NONBLOCK` flags; admits already-`O_NONBLOCK` fds, sockets (`MSG_DONTWAIT`), regular files, and Linux `/proc/self/fd/<N>` private nonblocking reopens | Standard pipes, files, sockets, and PTY slaves work without mutating host flags; wrong-direction fds fail with `ebadf` and unsupported blocking streams (such as a blocking `/dev/ptmx` master fd) are rejected at admission with `einval` |
 | `socket:getopt_native/3` with a numeric size | Allocates and zero-fills the requested size before asking the kernel, so a negative size becomes a buffer of about 4 GiB | A negative size answers `{error, einval}` without allocating; a positive size reads into a buffer of at most 64 MiB | Results match pinned OTP: the kernel rejects a negative length with `einval`, and no socket option value comes near 64 MiB |
 
@@ -264,6 +265,16 @@ apply strict scrutiny here.
     or intermediate pure-Erlang GC cadence.
   - `backtrace_depth` defaults to `8` and truncates captured stacktraces as in
     OTP.
+  - For an invalid pattern, `re:compile/2` returns OTP's
+    `{error, {Message, Position}}` and `re:run/3` with `report_errors` returns
+    `{error, {compile, {Message, Position}}}`. The default regex backend fills
+    `Message` and `Position` with its own parser's message and the position
+    where that parser stopped, which can differ from PCRE2's wording and
+    offset. In builds with the `c-pcre2` feature, a pattern that reaches PCRE2
+    reports PCRE2's message and its offset into the caller's pattern, as OTP
+    does. A `unicode` pattern that is not valid UTF-8 is rejected before
+    either backend, with DREAM's message and the offset of the first invalid
+    byte.
   - Under `+D` suspended debugger inspection (`erl_debugger`), synchronous BIF
     slice boundaries yield at `pc + 1` in the caller with `x0` holding the BIF
     return value, and a process inspected at a tail-called BIF boundary has

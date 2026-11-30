@@ -76,9 +76,9 @@ frame's slots.
 
 The default `re` implementation uses the pure-Rust `fancy-regex` backend and
 supports common lookaround, backreference, named-group, and conditional forms.
-A small PCRE2-specific tail (`\X` graphemes, `(?R)` recursion, `(?(DEFINE))`,
-duplicate names, and the CR / `\R` newline modes) is rejected with an explicit
-error rather than answered wrongly.
+A small PCRE2-specific tail (`\X` graphemes, `(?R)` recursion and subroutine
+calls, `(?(DEFINE))`, and the CR and any-Unicode newline modes) is rejected
+with an explicit error rather than answered wrongly.
 
 Build with `--features c-pcre2` to enable the PCRE2 backend and close that
 tail; `--features c-openssl` does the same for the exotic crypto tail, and
