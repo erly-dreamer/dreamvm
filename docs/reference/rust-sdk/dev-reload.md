@@ -104,6 +104,13 @@ cannot read or parse, an `include!` whose path is not a string literal, or an
 inline module whose directory depends on `cfg_attr` stops the build with its
 location, since types it hides would escape the layout check.
 
+The scanner reads source as written and does not expand macros. A type that a
+user macro generates (from `macro_rules!` or a procedural macro) has no source
+digest, so a change to its layout that keeps its size and alignment is not
+detected, and a resource holding it can be preserved across the reload. After
+changing a macro-generated type that a resource contains, restart
+`dreamvm dev`.
+
 ### Native functions across generations
 
 Each generation replaces the native functions its crate registered. A function

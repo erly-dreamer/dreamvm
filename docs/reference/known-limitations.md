@@ -195,7 +195,16 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   distribution monitor cleanup on replies, cancellation, and node loss.
   With the BEAM engine enabled, `global` and `via` run their normal resolver
   callbacks before the operation resumes. A native-only runtime has no BEAM
-  resolver and reports those destinations as unroutable.
+  resolver and reports those destinations as unroutable;
+- under `dreamvm dev`, a Rust crate that is first built when its module calls
+  `:erlang.load_nif/2` (for example a dependency's crate without
+  `--force-build`) compiles during that call, which holds the scheduler running
+  it until the build finishes. The project's own crates, and dependencies under
+  `--force-build`, are built at startup instead;
+- `dreamvm dev` checks resource layouts across reloads from the crate's source
+  as written: a layout change inside a type that a user macro generates is not
+  detected, so restart `dreamvm dev` after changing one. See
+  [Dev reload and listener handoff](rust-sdk/dev-reload.md).
 
 The public Rust SDK surface remains subject to redesign before 1.0.
 
