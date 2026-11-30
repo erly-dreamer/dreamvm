@@ -2,7 +2,7 @@
 //! model shared across `dreamvm:snapshot/1`, `dreamvm inspect crashdump query`, and `dreamvm mcp`.
 
 use dreamvm_core_actor::{
-    FlightEvent, FlightRing, NativeKind, NativePending, PROC_FLAG_SUSPENDED, PROC_FLAG_WAITING,
+    FlightEvent, NativeKind, NativePending, PROC_FLAG_SUSPENDED, PROC_FLAG_WAITING,
     PidSlotDirectory,
 };
 use dreamvm_core_code::CodeServer;
@@ -48,12 +48,11 @@ impl Default for SnapshotOptions {
     }
 }
 
-/// Formats a `RawWord` local PID as `<0.slot.gen>` for OTP/CBOR crashdump identity compatibility.
+/// Formats a `RawWord` local PID as `<0.Number.Serial>`, the numbers `pid_to_list/1` shows.
 #[must_use]
 pub fn format_pid_for_dump(pid: RawWord) -> String {
-    if let Some((sched, generation, slot)) = pid.as_pid() {
-        let id = ((u32::from(sched) & 0x3F) << 21) | (slot & 0x1F_FFFF);
-        format!("<0.{id}.{generation}>")
+    if let Some((number, serial)) = pid.local_pid_numbers() {
+        format!("<0.{number}.{serial}>")
     } else {
         format!("0x{:x}", pid.0)
     }
@@ -107,17 +106,21 @@ pub fn capture_live_crashdump(
     let mut truncations: Vec<TruncationMarker> = Vec::new();
 
     // Atom count & table (omitted in Summary tier to stay compact).
-    let atom_names: Vec<String> = atoms.with_read_slice(|slice| {
-        slice
-            .iter()
-            .skip(1)
-            .map(std::string::ToString::to_string)
-            .collect()
+    let want_atom_names = opts.tier == SnapshotTier::Full && wants("atoms");
+    let (atom_count, atom_names) = atoms.with_read_slice(|slice| {
+        let names: Vec<String> = if want_atom_names {
+            slice
+                .iter()
+                .skip(1)
+                .map(std::string::ToString::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (slice.len().saturating_sub(1), names)
     });
-    dump.atom_count = Some(atom_names.len() as u64);
-    if opts.tier == SnapshotTier::Full && wants("atoms") {
-        dump.atoms = atom_names;
-    }
+    dump.atom_count = Some(atom_count as u64);
+    dump.atoms = atom_names;
 
     // Node identity.
     let local_node_atom = dir.local_node_atom();
@@ -223,7 +226,8 @@ pub fn capture_live_crashdump(
             }
         }
 
-        if total_live > proc_cap && (wants("processes") || wants("wait_profiles")) {
+        let emits_wait_profiles = wants("wait_profiles") && opts.tier != SnapshotTier::Summary;
+        if total_live > proc_cap && (wants("processes") || emits_wait_profiles) {
             truncations.push(TruncationMarker {
                 reason: "max_procs".to_string(),
                 omitted_bytes: ((total_live - proc_cap) * 128) as u64,
@@ -319,6 +323,7 @@ pub fn capture_live_crashdump(
     // FlightRing coverage + coherent events across active scheduler rings.
     let mut coverage = Vec::new();
     let mut merged_events: Vec<FlightEvent> = Vec::new();
+    let mut omitted_events = 0usize;
     let online = dir.online_schedulers();
     for (sched_idx, ring) in dir.shard_flight_rings.iter().take(online).enumerate() {
         let (written, first_ts, last_ts) = ring.coverage_bounds();
@@ -332,24 +337,35 @@ pub fn capture_live_crashdump(
             });
         }
         if wants("flight_ring") && opts.tier != SnapshotTier::Summary && written > 0 {
-            merged_events.extend(ring.snapshot_tail(opts.max_flight_events));
+            let mut events = ring.snapshot();
+            if events.len() > opts.max_flight_events {
+                let excess = events.len() - opts.max_flight_events;
+                events.drain(0..excess);
+                omitted_events += excess;
+            }
+            merged_events.extend(events);
         }
     }
     if !merged_events.is_empty() {
         merged_events.sort_by_key(|e| (e.seq, e.sched_id));
         if merged_events.len() > opts.max_flight_events {
-            let omitted = merged_events.len() - opts.max_flight_events;
-            merged_events.drain(0..omitted);
-            truncations.push(TruncationMarker {
-                reason: "max_flight_events".to_string(),
-                omitted_bytes: (omitted * core::mem::size_of::<FlightEvent>()) as u64,
-            });
+            let excess = merged_events.len() - opts.max_flight_events;
+            merged_events.drain(0..excess);
+            omitted_events += excess;
         }
         dump.flight_ring = merged_events.into_iter().map(format_flight_event).collect();
     }
+    if omitted_events > 0 {
+        truncations.push(TruncationMarker {
+            reason: "max_flight_events".to_string(),
+            omitted_bytes: (omitted_events * core::mem::size_of::<FlightEvent>()) as u64,
+        });
+    }
 
-    // Crash-frozen incidents.
-    if wants("incidents") {
+    // Crash-frozen incidents; shadow stacks are read from the same records, so either
+    // section selects the walk.
+    let want_incidents = wants("incidents");
+    if want_incidents || wants("shadow_stacks") {
         for rec in dir.incidents.recent() {
             if let Some(filter_id) = opts.incident_id
                 && rec.id.0 != filter_id
@@ -379,6 +395,9 @@ pub fn capture_live_crashdump(
                     elided_gap: rec.shadow_dropped,
                 });
             }
+            if !want_incidents {
+                continue;
+            }
             let mut annotations: Vec<IncidentAnnotationEntry> = rec
                 .annotations
                 .iter()
@@ -394,8 +413,6 @@ pub fn capture_live_crashdump(
                     .into_iter()
                     .map(format_pid_for_dump)
                     .collect()
-            } else if rec.recent_senders_status.is_inconclusive() {
-                vec![rec.recent_senders_status.verdict_label()]
             } else {
                 Vec::new()
             };
@@ -509,7 +526,6 @@ pub fn capture_live_crashdump(
         omitted_bytes,
     });
 
-    let _ = FlightRing::default;
     dump
 }
 

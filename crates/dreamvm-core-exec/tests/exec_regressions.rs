@@ -865,3 +865,64 @@ fn exit_hooks_see_the_completion_record_of_the_exiting_process() {
         "the exit hook ran without the record: {seen:?}"
     );
 }
+
+#[test]
+fn snapshot_pid_strings_use_the_numbers_pid_to_list_shows() {
+    use dreamvm_core_exec::snapshot_cbor::format_pid_for_dump;
+    let pid = RawWord::local_pid(3, 5, 7);
+    let (number, serial) = pid.local_pid_numbers().unwrap();
+    assert_eq!((number, serial), (7, (3 << 14) | 5));
+    assert_eq!(format_pid_for_dump(pid), "<0.7.49157>");
+}
+
+#[test]
+fn summary_wait_profile_selection_reports_no_process_cap_marker() {
+    let mut sim = sim();
+    for _ in 0..70 {
+        sim.spawn_beam_mfa(MODULE, "wait", &[]);
+    }
+    sim.run_until_quiescent(1_000, 100);
+    let dump = capture_live_crashdump(
+        &sim.dir,
+        Some(&sim.code_server),
+        &sim.atoms,
+        &SnapshotOptions {
+            tier: erly_crashdump::cbor::SnapshotTier::Summary,
+            sections: vec!["wait_profiles".into()],
+            ..SnapshotOptions::default()
+        },
+    );
+    assert!(dump.wait_profiles.is_empty());
+    assert!(dump.truncations.is_empty(), "{:?}", dump.truncations);
+}
+
+#[test]
+fn snapshot_flight_trimming_and_sender_status_stay_truthful() {
+    let mut sim = sim();
+    sim.spawn_beam_mfa(MODULE, "fault", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    let dump = capture_live_crashdump(
+        &sim.dir,
+        Some(&sim.code_server),
+        &sim.atoms,
+        &SnapshotOptions {
+            max_flight_events: 1,
+            ..SnapshotOptions::default()
+        },
+    );
+    assert_eq!(dump.flight_ring.len(), 1);
+    assert!(
+        dump.truncations
+            .iter()
+            .any(|t| t.reason == "max_flight_events"),
+        "{:?}",
+        dump.truncations
+    );
+    for incident in &dump.incidents {
+        assert!(
+            incident.recent_senders.iter().all(|s| s.starts_with("<0.")),
+            "{:?}",
+            incident.recent_senders
+        );
+    }
+}
