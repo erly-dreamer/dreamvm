@@ -3284,3 +3284,58 @@ fn beam_failed_turn_start_answers_its_caller() {
     );
     assert_eq!(eval_int(&mut vm, "journal_fail_probe", "ping"), 1);
 }
+
+const ACTIVATE_FAIL_PROBE_ERL: &str = r#"
+-module(activate_fail_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+-export([register/0, call/1]).
+
+activate(<<"custom">>, _) -> {error, {quota_exhausted, 3}};
+activate(<<"bad_schema">>, _) -> {error, {newer_schema, -1, 2}}.
+
+handle_call(ping, _From, S) -> {reply, pong, S}.
+
+register() -> dreamvm_grain:register_type(activate_fail_probe, #{}).
+
+call(Id) -> dreamvm_grain:call({activate_fail_probe, Id}, ping, 3000).
+"#;
+
+/// An activation failure without its own error keeps the callback's reason in the
+/// message, including a schema-shaped reason whose schemas are out of range.
+#[test]
+fn beam_activation_failure_keeps_its_reason() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[("activate_fail_probe", ACTIVATE_FAIL_PROBE_ERL)],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    host.set_default_store(Arc::new(InMemoryGrainStore::new()));
+    assert_eval_ok(&mut vm, "activate_fail_probe", "register");
+
+    for (id, reason) in [
+        ("custom", "{quota_exhausted,3}"),
+        ("bad_schema", "{newer_schema,-1,2}"),
+    ] {
+        let outcome = vm
+            .run_scheduled_etf(
+                "activate_fail_probe",
+                "call",
+                &[Term::Binary(id.as_bytes().to_vec())],
+            )
+            .expect("call");
+        assert_eq!(
+            outcome,
+            ExecOutcome::Value(Term::Tuple(vec![
+                Term::Atom(Atom::known("error")),
+                Term::Tuple(vec![
+                    Term::Atom(Atom::known("handoff_failed")),
+                    Term::Binary(format!("BEAM grain activation failed: {reason}").into_bytes()),
+                ]),
+            ])),
+            "{id}"
+        );
+    }
+}

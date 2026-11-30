@@ -27,8 +27,8 @@ use dreamvm_core_actor::grain::{
     ForwardingBuffer, FsWalGrainStore, GrainEpoch, GrainError, GrainKey, GrainOptions,
     GrainStorageAdapter, InFlightDedup, JournalFilter, JournalRecord, JournalReplayCursor,
     JournalTurnKind, LoadedGrainRecord, PartitionPolicy, PassivationOutcome, ReconcileRefusal,
-    ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, RequestDedupRing, RequestId,
-    SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError,
+    ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, ReplayTurn, RequestDedupRing,
+    RequestId, SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError,
     build_snapshot_record, filter_should_journal,
 };
 use dreamvm_core_actor::{
@@ -4236,14 +4236,15 @@ fn impl_bif_info_1<'call>(
         return BifRet::err(BifErr::BadArg);
     };
 
-    if let Some(beam_actor) = host
+    // Bound first so the resident index is unlocked before the status reply is built.
+    let resident = host
         .beam
         .residents
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&key)
-        .cloned()
-    {
+        .cloned();
+    if let Some(beam_actor) = resident {
         let rev = beam_actor
             .cell
             .lock()
@@ -4407,10 +4408,16 @@ fn impl_actor_claim_boot<'call>(
             .alloc_proper_list(&branch_specs)
             .map_err(|_| GrainError::CorruptSnapshot("br list".into()))?;
 
-        let replay_list = if let Some(loaded) = &loaded_opt {
-            build_replay_turns_list_on_bif(env, &nodes, &node_name, creation, loaded, false)?
-        } else {
-            RawWord::nil()
+        let replay_list = {
+            let cursor = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+            build_replay_turns_list_on_bif(
+                env,
+                &nodes,
+                &node_name,
+                creation,
+                cursor.pending_turns(),
+                false,
+            )?
         };
 
         let mod_a = env
@@ -4485,38 +4492,44 @@ fn alloc_branch_restore_on_bif(
             .map_err(|_| GrainError::CorruptSnapshot("atom limit".into()))?
     };
     let turns = match branch {
-        Some(br) => build_replay_turns_list_on_bif(
-            env,
-            nodes,
-            node_name,
-            creation,
-            &LoadedGrainRecord {
-                epoch: 1,
-                snapshot: br.snapshot.clone(),
-                journal: br.journal_entries.clone(),
-                reminders: Vec::new(),
-            },
-            true,
-        )?,
+        Some(br) => {
+            // A branch fold needs only the branch's turns, not their deduplication.
+            let (cursor, _) = JournalReplayCursor::from_loaded(
+                &LoadedGrainRecord {
+                    epoch: 1,
+                    snapshot: br.snapshot.clone(),
+                    journal: br.journal_entries.clone(),
+                    reminders: Vec::new(),
+                },
+                0,
+            )?;
+            build_replay_turns_list_on_bif(
+                env,
+                nodes,
+                node_name,
+                creation,
+                cursor.pending_turns(),
+                true,
+            )?
+        }
         None => RawWord::nil(),
     };
     Ok((restored, turns))
 }
 
-/// Project `loaded`'s trailing journal turns as `{TurnSeq, Schema, Kind, Payload}` tuples,
-/// with the turn's recorded effects as a fifth element when `with_effects` is set: a folded
-/// branch replays them from the tuple, while main replay takes them from the actor's cursor.
-fn build_replay_turns_list_on_bif<'call>(
+/// Project journal `turns` as `{TurnSeq, Schema, Kind, Payload}` tuples, with the turn's
+/// recorded effects as a fifth element when `with_effects` is set: a folded branch replays
+/// them from the tuple, while main replay takes them from the actor's cursor.
+fn build_replay_turns_list_on_bif<'call, 't>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     nodes: &NodeIdentityTable,
     node_name: &str,
     creation: u32,
-    loaded: &LoadedGrainRecord,
+    turns: impl Iterator<Item = &'t ReplayTurn>,
     with_effects: bool,
 ) -> Result<RawWord, GrainError> {
-    let (mut tmp_cursor, _) = JournalReplayCursor::from_loaded(loaded, DEFAULT_DEDUP_CAPACITY)?;
     let mut items = Vec::new();
-    while let Some(turn) = tmp_cursor.begin_next_replay_turn() {
+    for turn in turns {
         let kind_str = match turn.kind {
             JournalTurnKind::Call => "call",
             JournalTurnKind::Cast => "cast",
@@ -4530,7 +4543,7 @@ fn build_replay_turns_list_on_bif<'call>(
                 let map = (|| -> Result<RawWord, BifErr> {
                     let id_w = alloc_u128_on_bif(env, rem.reminder_id)?;
                     let name_w = env.alloc_bytes(rem.name.as_bytes())?;
-                    let due_w = env.alloc_i64(i64::try_from(rem.due_epoch_ms).unwrap_or(i64::MAX));
+                    let due_w = alloc_u128_on_bif(env, u128::from(rem.due_epoch_ms))?;
                     let pairs = [
                         (env.intern_atom("id")?, id_w),
                         (env.intern_atom("name")?, name_w),
@@ -4546,7 +4559,8 @@ fn build_replay_turns_list_on_bif<'call>(
         let kind_a = env
             .intern_atom(kind_str)
             .map_err(|_| GrainError::CorruptSnapshot("kind atom".into()))?;
-        let seq_w = env.alloc_i64(turn.turn_seq as i64);
+        let seq_w = alloc_u128_on_bif(env, u128::from(turn.turn_seq))
+            .map_err(|_| GrainError::CorruptSnapshot("turn seq".into()))?;
         let sch_w = env.alloc_i64(i64::from(turn.schema));
         let tup = if with_effects {
             let mut eff_bins = Vec::with_capacity(turn.effects.len());
@@ -4589,7 +4603,14 @@ fn abort_beam_actor_on_boot_error(
     }
 }
 
-fn parse_beam_fail_reason(env: &CoreBifEnv<'_, '_, '_>, raw: RawWord) -> GrainError {
+/// Map an activation failure reason to its [`GrainError`]. A reason without its own variant
+/// keeps its text in the `HandoffFailed` message.
+fn parse_beam_fail_reason(
+    env: &CoreBifEnv<'_, '_, '_>,
+    host: &GrainHost,
+    nodes: &NodeIdentityTable,
+    raw: RawWord,
+) -> GrainError {
     if let Some(a) = env.atom_str(raw)
         && a == "missing_merge_handler"
     {
@@ -4603,33 +4624,55 @@ fn parse_beam_fail_reason(env: &CoreBifEnv<'_, '_, '_>, raw: RawWord) -> GrainEr
             turn_seq: seq.max(0) as u64,
         };
     }
+    let schema = |w: RawWord| env.as_i64(w).and_then(|v| u32::try_from(v).ok());
     if let Some([tag, a, b]) = tuple3(env, raw)
-        && let (Some(t), Some(x), Some(y)) = (env.atom_str(tag), env.as_i64(a), env.as_i64(b))
+        && let (Some(t), Some(x), Some(y)) = (env.atom_str(tag), schema(a), schema(b))
     {
         match t.as_str() {
             "newer_schema" => {
-                return GrainError::NewerSchema {
-                    stored: x as u32,
-                    code: y as u32,
-                };
+                return GrainError::NewerSchema { stored: x, code: y };
             }
             "missing_upcast" => {
                 return GrainError::MissingUpcast {
-                    from_schema: x as u32,
-                    target_schema: y as u32,
+                    from_schema: x,
+                    target_schema: y,
                 };
             }
             "missing_journal_upcast" => {
                 return GrainError::MissingJournalUpcast {
-                    from_schema: x as u32,
-                    target_schema: y as u32,
+                    from_schema: x,
+                    target_schema: y,
                 };
             }
             _ => {}
         }
     }
-    GrainError::HandoffFailed("BEAM grain activation failed".into())
+    let mut reason = encode_word_to_etf(
+        env,
+        nodes,
+        &host.node_name_str(),
+        host.local_creation(),
+        raw,
+    )
+    .ok()
+    .and_then(|etf| erly_etf::decode_with_prefix(&etf).ok())
+    .map_or_else(
+        || "unprintable reason".to_owned(),
+        |term| erly_etf::io_lib::write_limited(&term, 12),
+    );
+    if reason.len() > MAX_FAIL_REASON_LEN {
+        let mut cut = MAX_FAIL_REASON_LEN;
+        while !reason.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        reason.truncate(cut);
+        reason.push_str("...");
+    }
+    GrainError::HandoffFailed(format!("BEAM grain activation failed: {reason}"))
 }
+
+/// Longest activation failure reason text kept in a [`GrainError::HandoffFailed`] message.
+const MAX_FAIL_REASON_LEN: usize = 1024;
 
 /// Report activation failure during BEAM grain actor boot.
 ///
@@ -4657,7 +4700,7 @@ fn impl_actor_fail_boot<'call>(
             .replay_diverged;
         let err = match diverged {
             Some(turn_seq) => GrainError::ReplayDiverged { turn_seq },
-            None => parse_beam_fail_reason(env, reason_raw),
+            None => parse_beam_fail_reason(env, &host, &nodes, reason_raw),
         };
         abort_beam_actor_on_boot_error(&host, &actor, &atoms, &dir, &nodes, err);
     }
@@ -4693,7 +4736,9 @@ fn impl_actor_set_branch_replay<'call>(
     let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
         return env.ret_atom_str("ok");
     };
-    let effects = collect_binary_list(env, eff_raw).unwrap_or_default();
+    let Some(effects) = collect_binary_list(env, eff_raw) else {
+        return BifRet::err(BifErr::BadArg);
+    };
     let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
     if cell.in_branch_replay {
         // The previous folded branch turn must have used all its recorded effects.
@@ -4747,7 +4792,9 @@ fn impl_actor_commit_merged_branches<'call>(
     let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, winner_raw) else {
         return BifRet::err(BifErr::SystemLimit);
     };
-    let raw_ids = collect_binary_list(env, ids_raw).unwrap_or_default();
+    let Some(raw_ids) = collect_binary_list(env, ids_raw) else {
+        return BifRet::err(BifErr::BadArg);
+    };
     let code_hash = module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
 
     let merged_ids: Vec<BranchId> = raw_ids
@@ -5745,8 +5792,8 @@ fn impl_actor_enter_branch<'call>(
                 Err(_) => return BifRet::err(BifErr::SystemLimit),
             }
         }
-        Some([_, reason]) => Err(parse_beam_fail_reason(env, reason)),
-        None => Err(parse_beam_fail_reason(env, entered_raw)),
+        Some([_, reason]) => Err(parse_beam_fail_reason(env, &host, &nodes, reason)),
+        None => Err(parse_beam_fail_reason(env, &host, &nodes, entered_raw)),
     };
     let entered = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);

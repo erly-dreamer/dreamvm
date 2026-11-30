@@ -42,6 +42,7 @@ fiber = [
 beam-core = [
     "runtime-base",
     "dreamvm-core-actor/beam",
+    "erly-etf/io-lib",
     "dep:ciborium",
     "dep:dreamvm-bif-stdlib",
     "dreamvm-bif-stdlib/regex",

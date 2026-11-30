@@ -223,6 +223,11 @@ impl JournalReplayCursor {
         self.pending_turns.len()
     }
 
+    /// The queued replay turns, oldest first.
+    pub fn pending_turns(&self) -> impl Iterator<Item = &ReplayTurn> {
+        self.pending_turns.iter()
+    }
+
     /// Last observed `turn_seq` (from snapshot or journal).
     #[must_use]
     pub const fn last_turn_seq(&self) -> u64 {
