@@ -194,11 +194,13 @@ fn shake_refuses_modules_whose_references_cannot_be_read() {
     }
 }
 
-/// A runtime application directory whose version contains a hyphen still
-/// belongs to the application named before its first hyphen, as OTP's code
-/// server reads it, so the hooks and descriptor of a reachable application stay.
+/// A runtime application keeps its hooks and descriptor wherever its
+/// directory lives: an ebin with a descriptor belongs to the application the
+/// descriptor names, and one without falls back to the directory name before
+/// its first hyphen, as OTP's code server reads it. Files outside `ebin/`,
+/// even with a `.beam` extension, are resources.
 #[test]
-fn shake_owns_runtime_modules_by_the_name_before_the_first_hyphen() {
+fn shake_owns_runtime_modules_by_their_application() {
     let erlc = erlc();
     let tmp = tempfile::tempdir().unwrap();
     let rt_ebin = tmp.path().join("rt/ebin");
@@ -207,6 +209,12 @@ fn shake_owns_runtime_modules_by_the_name_before_the_first_hyphen() {
         &rt_ebin,
         "rtx_nif",
         "-module(rtx_nif).\n-on_load(init/0).\ninit() -> erlang:load_nif(\"rtx\", 0).\n",
+    );
+    compile_erl(
+        &erlc,
+        &rt_ebin,
+        "rty_nif",
+        "-module(rty_nif).\n-on_load(init/0).\ninit() -> erlang:load_nif(\"rty\", 0).\n",
     );
     let app_root = tmp.path().join("rtx_user");
     let app_ebin = app_root.join("ebin");
@@ -219,7 +227,7 @@ fn shake_owns_runtime_modules_by_the_name_before_the_first_hyphen() {
     std::fs::write(
         app_ebin.join("rtx_user.app"),
         "{application, rtx_user, [{vsn, \"0.1.0\"}, {modules, [rtx_user]}, \
-         {applications, [kernel, stdlib, rtx]}, {mod, {rtx_user, []}}]}.\n",
+         {applications, [kernel, stdlib, rtx, rty]}, {mod, {rtx_user, []}}]}.\n",
     )
     .unwrap();
     let app = AppArchiveInput {
@@ -228,33 +236,138 @@ fn shake_owns_runtime_modules_by_the_name_before_the_first_hyphen() {
         zip_bytes: pack_application("rtx_user", "0.1.0", &app_root).unwrap(),
     };
 
+    let rtx_nif = std::fs::read(rt_ebin.join("rtx_nif.beam")).unwrap();
+    let rty_nif = std::fs::read(rt_ebin.join("rty_nif.beam")).unwrap();
+    let kept: [(&str, &[u8]); 5] = [
+        (
+            "lib/relocated-1/ebin/rtx.app",
+            b"{application, rtx, [{vsn, \"1\"}, {modules, [rtx_nif]}]}.",
+        ),
+        ("lib/relocated-1/ebin/rtx_nif.beam", &rtx_nif),
+        ("lib/relocated-1/priv/data.beam", b"resource bytes"),
+        ("lib/rty-1.0-rc1/ebin/rty_nif.beam", &rty_nif),
+        ("lib/rty-1.0-rc1/ebin/.beam", b"resource bytes"),
+    ];
     let mut otp = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut otp);
         let options =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        writer
-            .start_file("lib/rtx-1.0-rc1/ebin/rtx.app", options)
-            .unwrap();
-        writer
-            .write_all(b"{application, rtx, [{vsn, \"1.0-rc1\"}, {modules, [rtx_nif]}]}.")
-            .unwrap();
-        writer
-            .start_file("lib/rtx-1.0-rc1/ebin/rtx_nif.beam", options)
-            .unwrap();
-        writer
-            .write_all(&std::fs::read(rt_ebin.join("rtx_nif.beam")).unwrap())
-            .unwrap();
+        for (name, bytes) in kept {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
         writer.finish().unwrap();
     }
     let names = shake(&[app], Some(&otp.into_inner())).expect("shake");
-    for kept in [
-        "lib/rtx-1.0-rc1/ebin/rtx.app",
-        "lib/rtx-1.0-rc1/ebin/rtx_nif.beam",
-    ] {
+    for (name, _) in kept {
         assert!(
-            names.contains(&kept.to_owned()),
-            "{kept} belongs to the reachable rtx application: {names:?}"
+            names.contains(&name.to_owned()),
+            "{name} belongs to a reachable runtime application: {names:?}"
         );
     }
+}
+
+/// Moves `beam`'s literal table behind a decoy table of the same size whose
+/// literals name nothing. Like ERTS, DREAM's loader uses the last occurrence of
+/// a chunk, so the module still runs with its real literals.
+fn with_decoy_literal_table(beam: &[u8]) -> Vec<u8> {
+    let parsed = erly_beam::ParsedBeam::parse(beam).unwrap();
+    let count = parsed.literals().unwrap().unwrap().len() as u32;
+    let mut decoy = Vec::new();
+    decoy.extend_from_slice(&0u32.to_be_bytes());
+    decoy.extend_from_slice(&count.to_be_bytes());
+    for _ in 0..count {
+        let literal = [131, 119, 5, b'd', b'e', b'c', b'o', b'y'];
+        decoy.extend_from_slice(&(literal.len() as u32).to_be_bytes());
+        decoy.extend_from_slice(&literal);
+    }
+    let mut chunks = Vec::new();
+    for chunk in parsed.to_chunks() {
+        if &chunk.id == b"LitT" {
+            chunks.push(erly_beam::Chunk {
+                id: *b"LitT",
+                data: decoy.clone(),
+            });
+        }
+        chunks.push(chunk);
+    }
+    erly_beam::encode_chunks(&chunks).unwrap()
+}
+
+#[test]
+fn shake_reads_the_literal_table_the_loader_uses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("reach_probe");
+    reach_probe(&erlc(), &root);
+    let entry = root.join("ebin/reach_entry.beam");
+    std::fs::write(
+        &entry,
+        with_decoy_literal_table(&std::fs::read(&entry).unwrap()),
+    )
+    .unwrap();
+    let app = AppArchiveInput {
+        name: "reach_probe".to_owned(),
+        version: "0.1.0".to_owned(),
+        zip_bytes: pack_application("reach_probe", "0.1.0", &root).unwrap(),
+    };
+    let names = shake(&[app], None).expect("shake");
+    assert!(
+        names.contains(&"ebin/reach_fun_target.beam".to_owned()),
+        "the loader's literal table reaches reach_fun_target: {names:?}"
+    );
+}
+
+/// Deep shaking a gzip-wrapped module with nothing to strip ships it unchanged.
+#[test]
+fn deep_shake_keeps_unchanged_modules_byte_for_byte() {
+    let erlc = erlc();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("gz_probe");
+    let ebin = root.join("ebin");
+    compile_erl(
+        &erlc,
+        &ebin,
+        "gz_entry",
+        "-module(gz_entry).\n-export([start/2]).\nstart(_, _) -> {ok, self()}.\n",
+    );
+    let compiled = std::fs::read(ebin.join("gz_entry.beam")).unwrap();
+    let mut chunks = erly_beam::ParsedBeam::parse(&compiled).unwrap().to_chunks();
+    chunks.retain(|chunk| !matches!(&chunk.id, b"Abst" | b"Docs" | b"ExDc" | b"Dbgi"));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&erly_beam::encode_chunks(&chunks).unwrap())
+        .unwrap();
+    let gzipped = gz.finish().unwrap();
+    std::fs::write(ebin.join("gz_entry.beam"), &gzipped).unwrap();
+    std::fs::write(
+        ebin.join("gz_probe.app"),
+        "{application, gz_probe, [{vsn, \"0.1.0\"}, {modules, [gz_entry]}, \
+         {mod, {gz_entry, []}}]}.\n",
+    )
+    .unwrap();
+    let app = AppArchiveInput {
+        name: "gz_probe".to_owned(),
+        version: "0.1.0".to_owned(),
+        zip_bytes: pack_application("gz_probe", "0.1.0", &root).unwrap(),
+    };
+    let report = shake_bundle_archives(
+        ShakeMode::Deep,
+        RuntimeProfile::Minimal,
+        &[app],
+        None,
+        None,
+        &ShakeRoots::default(),
+    )
+    .expect("deep shake");
+    let mut archive = zip::ZipArchive::new(Cursor::new(&report.apps[0].zip_bytes)).unwrap();
+    let mut shipped = Vec::new();
+    archive
+        .by_name("ebin/gz_entry.beam")
+        .unwrap()
+        .read_to_end(&mut shipped)
+        .unwrap();
+    assert_eq!(
+        shipped, gzipped,
+        "an unchanged module must ship its original bytes"
+    );
 }

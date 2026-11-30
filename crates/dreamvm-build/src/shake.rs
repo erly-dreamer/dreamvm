@@ -31,7 +31,7 @@ use dreamvm_core_code::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, RuntimeProfile, validate_application_archive,
 };
 use dreamvm_core_word::AtomTable;
-use erly_beam::disasm::disassemble;
+use erly_beam::disasm::{ExecutableTables, disassemble_executable};
 use erly_beam::{DebugInfo, ParsedBeam, encode_chunks};
 use erly_etf::Term;
 use erly_release::app_resource::{
@@ -378,10 +378,12 @@ fn collect_term_atoms(term: &Term, out: &mut HashSet<String>) {
 
 /// Reads one module's reachability evidence: its name, every atom named by its
 /// atom table, imports, and literals, and whether it loads a NIF or runs an
-/// `-on_load` hook. A part that cannot be decoded is an error rather than an
-/// empty reference set, so no module is pruned on missing evidence.
+/// `-on_load` hook. Chunks are selected as the loader selects them (the last
+/// occurrence of each), so the evidence is what will run. A part that cannot be
+/// decoded is an error rather than an empty reference set, so no module is
+/// pruned on missing evidence.
 fn scan_beam_dependencies(raw_bytes: &[u8], app_name: Option<&str>) -> Result<ScannedBeam, String> {
-    let parsed = ParsedBeam::parse(raw_bytes).map_err(|e| e.to_string())?;
+    let parsed = ParsedBeam::parse_executable(raw_bytes).map_err(|e| e.to_string())?;
     let module_name = parsed
         .atoms()
         .first()
@@ -394,21 +396,37 @@ fn scan_beam_dependencies(raw_bytes: &[u8], app_name: Option<&str>) -> Result<Sc
         .iter()
         .map(|a| a.as_str().to_owned())
         .collect();
+    let imports = parsed.imports().map_err(|e| format!("import table: {e}"))?;
+    let literals = parsed
+        .literals()
+        .transpose()
+        .map_err(|e| format!("literal table: {e}"))?
+        .unwrap_or_default();
+    let lines = parsed
+        .lines()
+        .transpose()
+        .map_err(|e| format!("line table: {e}"))?;
     let mut loads_nif = false;
-    for imp in parsed.imports().map_err(|e| format!("import table: {e}"))? {
+    for imp in &imports {
         if imp.module.as_str() == "erlang" && imp.name.as_str() == "load_nif" && imp.arity == 2 {
             loads_nif = true;
         }
         atom_refs.insert(imp.module.as_str().to_owned());
     }
-    if let Some(lits) = parsed.literals() {
-        for lit in &lits.map_err(|e| format!("literal table: {e}"))? {
-            collect_term_atoms(lit, &mut atom_refs);
-        }
+    for lit in &literals {
+        collect_term_atoms(lit, &mut atom_refs);
     }
     // OTP's compiler turns `-on_load(F/0)` into an `on_load` instruction at the
     // start of `F` and drops the attribute (`beam_asm:on_load/2`).
-    let code = disassemble(&parsed).map_err(|e| format!("code: {e}"))?;
+    let code = disassemble_executable(
+        &parsed,
+        ExecutableTables {
+            imports: &imports,
+            literals: &literals,
+            lines: lines.as_ref(),
+        },
+    )
+    .map_err(|e| format!("code: {e}"))?;
     let has_on_load = code
         .functions
         .iter()
@@ -468,17 +486,35 @@ fn matches_keep_pattern(pattern: &str, module_name: &str) -> bool {
     false
 }
 
-/// The application owning a runtime archive member `lib/<app>-<vsn>/ebin/...`
-/// or `lib/<app>/ebin/...`: the directory name up to its first hyphen, as
-/// OTP's code server names a code path directory (`code_server:get_name/1`).
-fn runtime_entry_app_name(entry_name: &str) -> Option<String> {
-    let rest = entry_name.strip_prefix("lib/")?;
-    let (dir_seg, tail) = rest.split_once('/')?;
-    if !tail.starts_with("ebin/") {
-        return None;
+/// Splits a runtime archive member directly inside an application's
+/// `lib/<dir>/ebin` directory into that directory and the file name. Members
+/// anywhere else, including `.beam` files under `priv/` or below `ebin/`, are
+/// resources rather than modules or descriptors.
+fn runtime_ebin_member(entry_name: &str) -> Option<(&str, &str)> {
+    let (ebin, file) = entry_name.rsplit_once('/')?;
+    let app_dir = ebin.strip_prefix("lib/")?.strip_suffix("/ebin")?;
+    (!app_dir.is_empty() && !app_dir.contains('/')).then_some((ebin, file))
+}
+
+/// The module a file in an ebin directory defines: its stem, when it is a
+/// `.beam` file with a non-empty stem.
+fn module_stem(file: &str) -> Option<&str> {
+    file.strip_suffix(".beam").filter(|stem| !stem.is_empty())
+}
+
+/// The application owning the runtime `ebin` directory: the name its `.app`
+/// descriptor declares, or, without a descriptor, the directory name up to its
+/// first hyphen, as OTP's code server names a code path directory
+/// (`code_server:get_name/1`).
+fn runtime_ebin_owner(ebin: &str, described: &HashMap<String, String>) -> String {
+    if let Some(name) = described.get(ebin) {
+        return name.clone();
     }
-    let app = dir_seg.split_once('-').map_or(dir_seg, |(app, _)| app);
-    Some(app.to_owned())
+    let dir = ebin
+        .strip_prefix("lib/")
+        .and_then(|rest| rest.strip_suffix("/ebin"))
+        .unwrap_or(ebin);
+    dir.split_once('-').map_or(dir, |(app, _)| app).to_owned()
 }
 
 fn parsed_beam_defines_elixir_macros(parsed: &ParsedBeam<'_>) -> bool {
@@ -652,13 +688,14 @@ fn repack_runtime_zip(label: &str, entries: &[RawZipEntry]) -> Result<Vec<u8>, S
         .into_inner())
 }
 
-/// Runs conservative whole-program `.beam` reachability (`Modules`) and optional chunk/`LitT`
-/// stripping (`Deep`) across `apps` and optional carried `otp_zip` / `elixir_zip` archives.
+/// Runs conservative whole-program `.beam` reachability (`Modules`) and optional debug and
+/// documentation chunk stripping (`Deep`) across `apps` and optional carried `otp_zip` /
+/// `elixir_zip` archives.
 ///
 /// # Errors
 ///
-/// Returns [`ShakeError`] if an input archive cannot be read or a rewritten archive fails
-/// deterministic ZIP re-packing / validation.
+/// Returns [`ShakeError`] if an input archive cannot be read, a module's references cannot be
+/// decoded, or a rewritten archive fails deterministic ZIP re-packing / validation.
 pub fn shake_bundle_archives(
     mode: ShakeMode,
     profile: RuntimeProfile,
@@ -692,6 +729,8 @@ pub fn shake_bundle_archives(
     // 1. Index all `.beam` modules, `.app` manifests, and `.boot` `primLoad` roots across the universe.
     let mut scanned_by_mod: HashMap<String, ScannedBeam> = HashMap::new();
     let mut runtime_apps: HashMap<String, erly_release::app_resource::App> = HashMap::new();
+    // Runtime `lib/<dir>/ebin` directory to the application its `.app` declares.
+    let mut ebin_owners: HashMap<String, String> = HashMap::new();
     let mut bundled_apps_parsed: Vec<Option<erly_release::app_resource::App>> =
         Vec::with_capacity(apps.len());
     let mut boot_primload_roots: BTreeSet<String> = BTreeSet::new();
@@ -729,6 +768,7 @@ pub fn shake_bundle_archives(
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
+            let ebin_member = runtime_ebin_member(&entry.name);
             if ext.eq_ignore_ascii_case("boot") {
                 if let Ok(boot) = parse_boot_bytes(&entry.bytes) {
                     for insn in &boot.instructions {
@@ -748,21 +788,32 @@ pub fn shake_bundle_archives(
                         }
                     }
                 }
-            } else if ext.eq_ignore_ascii_case("app") {
-                if let Ok(app_res) = parse_app_resource(&entry.bytes) {
-                    runtime_apps.insert(app_res.name.as_str().to_owned(), app_res);
-                }
-            } else if ext.eq_ignore_ascii_case("beam") {
-                let owner_app = runtime_entry_app_name(&entry.name);
-                let sc = scan_beam_dependencies(&entry.bytes, owner_app.as_deref()).map_err(
-                    |detail| ShakeError::UnreadableBeam {
-                        archive: rt_label.to_owned(),
-                        entry: entry.name.clone(),
-                        detail,
-                    },
-                )?;
-                scanned_by_mod.entry(sc.module_name.clone()).or_insert(sc);
+            } else if let Some((ebin, file)) = ebin_member
+                && file.ends_with(".app")
+                && let Ok(app_res) = parse_app_resource(&entry.bytes)
+            {
+                ebin_owners.insert(ebin.to_owned(), app_res.name.as_str().to_owned());
+                runtime_apps.insert(app_res.name.as_str().to_owned(), app_res);
             }
+        }
+        // Modules are scanned once every descriptor is known, since archive
+        // order says nothing about where an ebin's `.app` file appears.
+        for entry in rt_entries {
+            let Some((ebin, file)) = runtime_ebin_member(&entry.name) else {
+                continue;
+            };
+            if module_stem(file).is_none() {
+                continue;
+            }
+            let owner_app = runtime_ebin_owner(ebin, &ebin_owners);
+            let sc = scan_beam_dependencies(&entry.bytes, Some(&owner_app)).map_err(|detail| {
+                ShakeError::UnreadableBeam {
+                    archive: rt_label.to_owned(),
+                    entry: entry.name.clone(),
+                    detail,
+                }
+            })?;
+            scanned_by_mod.entry(sc.module_name.clone()).or_insert(sc);
         }
     }
 
@@ -1087,20 +1138,15 @@ pub fn shake_bundle_archives(
             return Ok(None);
         };
         let mut kept: Vec<RawZipEntry> = Vec::with_capacity(entries.len());
-        let mut rt_surviving_by_app: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut surviving_by_ebin: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut pending_app_files: Vec<(usize, String)> = Vec::new();
 
         for mut entry in entries {
-            let ext = Path::new(&entry.name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            if ext.eq_ignore_ascii_case("beam") {
+            let (ebin, file) = runtime_ebin_member(&entry.name)
+                .map(|(ebin, file)| (ebin.to_owned(), file.to_owned()))
+                .unwrap_or_default();
+            if let Some(stem) = module_stem(&file) {
                 total_modules_before += 1;
-                let stem = Path::new(&entry.name)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
                 // Retain every `Stored` BEAM member (e.g. `no_dot_erlang.boot` `primLoad`
                 // modules): the boot-set contract needs them. This retention is necessary but
                 // not sufficient on its own; the embedding build path re-classifies the
@@ -1110,12 +1156,10 @@ pub fn shake_bundle_archives(
                     continue;
                 }
                 total_modules_after += 1;
-                if let Some(owner_app) = runtime_entry_app_name(&entry.name) {
-                    rt_surviving_by_app
-                        .entry(owner_app)
-                        .or_default()
-                        .insert(stem.to_owned());
-                }
+                surviving_by_ebin
+                    .entry(ebin)
+                    .or_default()
+                    .insert(stem.to_owned());
                 if mode == ShakeMode::Deep {
                     let (shaken_bytes, c_strip) =
                         shake_single_beam_deep(&entry.bytes, retain_macro_dbgi);
@@ -1123,32 +1167,27 @@ pub fn shake_bundle_archives(
                     entry.bytes = shaken_bytes;
                 }
                 kept.push(entry);
-            } else if ext.eq_ignore_ascii_case("app") {
-                if let Some(owner_app) = runtime_entry_app_name(&entry.name) {
-                    let idx = kept.len();
-                    kept.push(entry);
-                    pending_app_files.push((idx, owner_app));
-                } else {
-                    kept.push(entry);
-                }
+            } else if file.ends_with(".app") {
+                pending_app_files.push((kept.len(), ebin));
+                kept.push(entry);
             } else {
-                // Non-`.beam`/non-`.app` members (priv sidecars, include files, ...) are
-                // retained unconditionally: shaking prunes modules and rewrites descriptors,
-                // it does not delete unrelated payload files.
+                // Members outside an ebin directory and other non-module files (priv
+                // sidecars, include files, ...) are retained unconditionally: shaking
+                // prunes modules and rewrites descriptors, it does not delete payload files.
                 kept.push(entry);
             }
         }
 
         let mut drop_indices: HashSet<usize> = HashSet::new();
-        for (idx, owner_app) in pending_app_files {
-            if !reachable_apps.contains(&owner_app) && !rt_surviving_by_app.contains_key(&owner_app)
-            {
+        for (idx, ebin) in pending_app_files {
+            let owner_app = runtime_ebin_owner(&ebin, &ebin_owners);
+            if !reachable_apps.contains(&owner_app) && !surviving_by_ebin.contains_key(&ebin) {
                 drop_indices.insert(idx);
                 continue;
             }
             if let Ok(mut parsed_app) = parse_app_resource(&kept[idx].bytes) {
                 let empty = BTreeSet::new();
-                let surv = rt_surviving_by_app.get(&owner_app).unwrap_or(&empty);
+                let surv = surviving_by_ebin.get(&ebin).unwrap_or(&empty);
                 let prev_len = parsed_app.modules.len();
                 parsed_app.modules.retain(|m| surv.contains(m.as_str()));
                 if parsed_app.modules.len() < prev_len {
