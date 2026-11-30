@@ -6,7 +6,7 @@
          system_architecture/0, system_logger_readback/0,
          trace_modifiers_keep_tracer/0, seq_trace_timestamps/0,
          receive_trace_large_message/0, trace_flag_updates/0,
-         session_destroy_handles/0]).
+         session_destroy_handles/0, logger_self_fallback/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -233,3 +233,22 @@ session_destroy_handles() ->
 
 destroy_result(Handle) ->
     try erts_internal:trace_session_destroy(Handle) catch error:R -> R end.
+
+%% A report whose exited system logger falls back to the registered `logger`
+%% is dropped when that process sent it: the setting becomes `logger` and the
+%% process gets no message.
+logger_self_fallback() ->
+    Real = whereis(logger),
+    _ = Real =/= undefined andalso unregister(logger),
+    {Dead, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, Dead, _} -> ok end,
+    true = register(logger, self()),
+    Old = erlang:system_flag(system_logger, Dead),
+    _ = erlang:system_flag(cpu_topology, undefined),
+    Got = receive {log, _, _, _, _} -> received after 200 -> dropped end,
+    Result = {erlang:system_info(system_logger), Got},
+    true = unregister(logger),
+    _ = Real =/= undefined andalso register(logger, Real),
+    _ = erlang:system_flag(system_logger, Old),
+    {logger, dropped} = Result,
+    true.

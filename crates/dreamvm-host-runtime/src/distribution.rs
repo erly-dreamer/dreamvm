@@ -229,7 +229,9 @@ pub fn system_logger(
     atoms: &AtomTable,
 ) -> SystemLoggerLookup {
     let logger_atom = atoms.intern("logger");
-    Arc::new(move || dreamvm_core_exec::system_logger_target(&code.current(), &dir, logger_atom))
+    Arc::new(move || {
+        dreamvm_core_exec::system_logger_target(&code.current(), &dir, logger_atom, None)
+    })
 }
 
 /// Stages an export stub in `code`'s export table for `m:f/arity` (atom indices) that no

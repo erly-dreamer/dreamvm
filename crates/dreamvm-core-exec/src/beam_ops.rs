@@ -13878,8 +13878,16 @@ pub(crate) fn report_emulator_log(
         return;
     };
     let target = match env.code_server {
-        Some(cs) => crate::emulator_log::system_logger_target(cs, kctx.dir, atoms.intern("logger")),
-        None => kctx.dir.whereis_name(atoms.intern("logger")),
+        Some(cs) => crate::emulator_log::system_logger_target(
+            cs,
+            kctx.dir,
+            atoms.intern("logger"),
+            Some(env.self_pid),
+        ),
+        None => kctx
+            .dir
+            .whereis_name(atoms.intern("logger"))
+            .filter(|&pid| pid != env.self_pid),
     };
     let Some(target) = target else {
         return;

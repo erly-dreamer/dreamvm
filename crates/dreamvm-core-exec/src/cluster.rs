@@ -12200,15 +12200,6 @@ impl SchedulerShard {
         let Some(group_leader) = self.detached_group_leader(slot_idx) else {
             return;
         };
-        // Resolved only for a report that is sent: resolving replaces an
-        // exited logger with `logger`, as delivering to it does in OTP.
-        let Some(logger) = crate::emulator_log::system_logger_target(
-            &self.code_server,
-            &self.dir,
-            self.atoms.intern("logger"),
-        ) else {
-            return;
-        };
         let payload = crate::emulator_log::uncaught_exception_report(
             pid,
             exit_value,
@@ -12216,7 +12207,33 @@ impl SchedulerShard {
             &group_leader,
             &self.atoms,
         );
-        self.route_signal(logger, SignalEnvelope::Message { from: pid, payload });
+        self.send_emulator_report(pid, payload);
+    }
+
+    /// Sends an emulator report from `from` to the system logger. The target is
+    /// resolved only for a report that is sent, since resolving replaces an
+    /// exited logger with `logger`; a configured process that exits before the
+    /// report reaches it is replaced the same way and the report goes on to
+    /// `logger` (OTP's system message dispatcher, erl_trace.c).
+    fn send_emulator_report(&mut self, from: RawWord, payload: DetachedTerm) {
+        let logger_atom = self.atoms.intern("logger");
+        for _ in 0..2 {
+            let Some(logger) = crate::emulator_log::system_logger_target(
+                &self.code_server,
+                &self.dir,
+                logger_atom,
+                Some(from),
+            ) else {
+                return;
+            };
+            let report = SignalEnvelope::Message {
+                from,
+                payload: payload.clone(),
+            };
+            if self.route_signal(logger, report) {
+                return;
+            }
+        }
     }
 
     /// Sends the literal-area collector one `copy_literals` message for each literal
@@ -12273,13 +12290,6 @@ impl SchedulerShard {
         let Some(group_leader) = self.detached_group_leader(slot_idx) else {
             return;
         };
-        let Some(logger) = crate::emulator_log::system_logger_target(
-            &self.code_server,
-            &self.dir,
-            self.atoms.intern("logger"),
-        ) else {
-            return;
-        };
         let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {
             return;
         };
@@ -12291,7 +12301,7 @@ impl SchedulerShard {
             &group_leader,
             &self.atoms,
         );
-        self.route_signal(logger, SignalEnvelope::Message { from, payload });
+        self.send_emulator_report(from, payload);
     }
 
     /// Sends `{trace, Pid, out, Where}` when the process leaves the scheduler alive.

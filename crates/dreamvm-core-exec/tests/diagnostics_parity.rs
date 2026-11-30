@@ -149,6 +149,11 @@ fn session_destroy_answers_each_handle_like_otp() {
 }
 
 #[test]
+fn logger_drops_its_own_fallback_report() {
+    assert_holds("logger_self_fallback");
+}
+
+#[test]
 fn system_architecture_names_the_build_target() {
     let otp = run_on_otp("system_architecture");
     let (sim, result) = run_on_dream("system_architecture");

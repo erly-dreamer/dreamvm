@@ -240,15 +240,20 @@ impl Scratch {
 /// `undefined` drops them. A stored process that has exited is replaced by
 /// `logger` and the event goes there, as OTP's system message dispatcher does
 /// when it finds the stored process gone (`erl_trace.c`).
+///
+/// A report from `from` that would reach `from` itself through the registered
+/// name is dropped, as OTP drops one the `logger` process sent; a configured
+/// process gets its own reports.
 pub fn system_logger_target(
     code_server: &dreamvm_core_code::CodeServer,
     dir: &dreamvm_core_actor::PidSlotDirectory,
     logger_atom: u32,
+    from: Option<RawWord>,
 ) -> Option<RawWord> {
     use core::sync::atomic::Ordering;
     let configured = code_server.system_logger.load(Ordering::Acquire);
     let setting = RawWord(configured);
-    if setting.as_pid().is_some() {
+    let registered = if setting.as_pid().is_some() {
         if dir.is_alive(setting) {
             return Some(setting);
         }
@@ -258,13 +263,15 @@ pub fn system_logger_target(
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        return dir.whereis_name(logger_atom);
-    }
-    match setting.as_atom() {
-        _ if configured == 0 => dir.whereis_name(logger_atom),
-        Some(name) => dir.whereis_name(name),
-        None => None,
-    }
+        dir.whereis_name(logger_atom)
+    } else {
+        match setting.as_atom() {
+            _ if configured == 0 => dir.whereis_name(logger_atom),
+            Some(name) => dir.whereis_name(name),
+            None => None,
+        }
+    };
+    registered.filter(|&pid| Some(pid) != from)
 }
 
 /// `erlang:system_info(system_logger)`: the stored setting, `logger` by default.
