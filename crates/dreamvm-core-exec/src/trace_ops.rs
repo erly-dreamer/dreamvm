@@ -5794,7 +5794,12 @@ fn eval_system_flag(
             Some(Ok(prev.unwrap_or(RawWord::atom(ATOM_FALSE))))
         }
         "backtrace_depth" => {
-            let Some(d) = val_w.as_small().and_then(|n| u32::try_from(n).ok()) else {
+            // A nonnegative small, kept at most 64 (`MAX_BACKTRACE_SIZE`, bif.c).
+            let Some(d) = val_w
+                .as_small()
+                .filter(|&n| n >= 0)
+                .map(|n| n.min(64) as u32)
+            else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,

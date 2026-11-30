@@ -3438,15 +3438,10 @@ fn raise_caller_error_with_args(
     args_list: RawWord,
     extra_opts: Option<RawWord>,
 ) -> Result<usize, TurnOutcome> {
-    let is_none_atom = extra_opts.is_some()
-        && args_list
-            .as_atom()
-            .and_then(|a| env.atoms?.resolve(a))
-            .as_deref()
-            == Some("none");
-    if !is_none_atom && !eval_type_test(env.heap, TypeTestKind::List, args_list) {
-        return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
-    }
+    // The top frame reports `Args` when it is a list, and otherwise the
+    // function's arity (`none`, the documented choice, or any other term), as
+    // `erts_build_mfa_item` (beam_common.c) does with a non-list `Args`.
+    let args_is_list = eval_type_test(env.heap, TypeTestKind::List, args_list);
     // `error_3`: the options count only as a proper list of `{error_info, Map}`
     // tuples, the last of which is kept; anything else is plain `error/2`.
     let extra_opts = extra_opts.and_then(|opts| error_info_option(env, opts));
@@ -3471,7 +3466,7 @@ fn raise_caller_error_with_args(
         })
         .flatten();
     let final_frames = if let Some((m, f, caller_ar, caller_info, rest)) = split {
-        let third = if is_none_atom { caller_ar } else { args_reloc };
+        let third = if args_is_list { args_reloc } else { caller_ar };
         env.saved_words.push(rest);
         env.saved_words.push(third);
         // `erts_build_mfa_item`: the location comes first, then `{error_info, Map}`.
@@ -3560,6 +3555,44 @@ pub fn raise_func_info_clause(
         args_list,
         None,
     )
+}
+
+/// The topology `erlang:system_flag(cpu_topology, _)` defined, if any.
+fn defined_cpu_topology(
+    env: &InterpTurnEnv<'_, '_>,
+) -> Option<dreamvm_core_code::cpu_topology::CpuTopology> {
+    env.code_server.and_then(|cs| {
+        cs.defined_cpu_topology
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    })
+}
+
+/// The topology schedulers use: the defined one, else the detected one.
+fn used_cpu_topology(
+    env: &InterpTurnEnv<'_, '_>,
+) -> Option<dreamvm_core_code::cpu_topology::CpuTopology> {
+    defined_cpu_topology(env)
+        .or_else(|| dreamvm_core_code::cpu_topology::detected_cpu_topology().cloned())
+}
+
+/// `erlang:system_info(system_architecture)`: the build target in the
+/// `config.guess` form OTP reports, such as `x86_64-pc-linux-gnu`.
+fn system_architecture() -> String {
+    let arch = std::env::consts::ARCH;
+    let os = std::env::consts::OS;
+    let vendor = match os {
+        "macos" | "ios" => "apple",
+        "linux" if arch == "x86_64" || arch == "x86" => "pc",
+        _ => "unknown",
+    };
+    match os {
+        "macos" => format!("{arch}-{vendor}-darwin"),
+        "linux" if cfg!(target_env = "musl") => format!("{arch}-{vendor}-linux-musl"),
+        "linux" => format!("{arch}-{vendor}-linux-gnu"),
+        _ => format!("{arch}-{vendor}-{os}"),
+    }
 }
 
 /// The port table size of a node started without `+Q`, as OTP sizes it
@@ -3738,6 +3771,8 @@ pub(crate) fn alloc_utf8_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -
 }
 
 /// The process's `backtrace_depth` flag: how many frames a stacktrace keeps.
+/// The frames a stacktrace keeps: the process's armed `ShadowRing` depth when
+/// the debugger set one, else `erlang:system_flag(backtrace_depth, _)`.
 fn backtrace_depth(env: &InterpTurnEnv<'_, '_>) -> usize {
     if let Some(d) = env
         .cold_suspended
@@ -3845,12 +3880,15 @@ fn gather_trace_frames(
         }
         if frame.ret_dst == CALL_FRAME_BEAM_MARKER {
             let call_pc = frame.ret_pc.saturating_sub(1);
+            // A version the code server does not hold is the running code's
+            // only when the continuation names it; any other is left out.
             let (id, caller_mod) = match env
                 .code_server
                 .and_then(|cs| cs.get_by_id(frame.caller_mod_id))
             {
                 Some(m) => (Some(frame.caller_mod_id), m),
-                None => (running_id, env.module),
+                None if frame.caller_mod_id == *env.active_mod_id => (running_id, env.module),
+                None => continue,
             };
             if caller_mod.function_containing_pc(call_pc).is_some() {
                 frames.push((id, call_pc));
@@ -11453,26 +11491,11 @@ fn eval_system_info(
                 ("wordsize", "internal" | "external") => return Ok(RawWord::small(8)),
                 ("cpu_topology" | "internal_cpu_topology", "defined" | "detected" | "used") => {
                     let selected = match s1.as_str() {
-                        "defined" => env.code_server.and_then(|cs| {
-                            cs.defined_cpu_topology
-                                .read()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone()
-                        }),
+                        "defined" => defined_cpu_topology(env),
                         "detected" => {
                             dreamvm_core_code::cpu_topology::detected_cpu_topology().cloned()
                         }
-                        _ => env
-                            .code_server
-                            .and_then(|cs| {
-                                cs.defined_cpu_topology
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone()
-                            })
-                            .or_else(|| {
-                                dreamvm_core_code::cpu_topology::detected_cpu_topology().cloned()
-                            }),
+                        _ => used_cpu_topology(env),
                     };
                     return Ok(match selected {
                         None => RawWord::atom(ATOM_UNDEFINED),
@@ -11518,13 +11541,29 @@ fn eval_system_info(
         "wordsize" => RawWord::small(8),
         "otp_release" => alloc_ascii_charlist_gc(env, "29"),
         "version" => alloc_ascii_charlist_gc(env, "17.1.1"),
+        // The scheduler fields use the counts `schedulers`, `schedulers_online`
+        // and the dirty scheduler keys report (`erts_system_version`, erl_bif_info.c).
         "system_version" => {
-            alloc_ascii_charlist_gc(env, "Erlang/OTP 29 [erts-17.1.1] [64-bit] [smp:2:2]\n")
+            let [total, online, dirty_cpu, dirty_cpu_online, dirty_io] =
+                kctx.map_or([2, 2, 2, 2, 10], |k| {
+                    [
+                        k.dir.num_schedulers(),
+                        k.dir.online_schedulers(),
+                        k.dir.dirty_cpu_schedulers(),
+                        k.dir.dirty_cpu_schedulers_online(),
+                        k.dir.dirty_io_schedulers(),
+                    ]
+                });
+            let text = format!(
+                "Erlang/OTP 29 [erts-17.1.1] [64-bit] [smp:{total}:{online}] \
+                 [ds:{dirty_cpu}:{dirty_cpu_online}:{dirty_io}]\n"
+            );
+            alloc_ascii_charlist_gc(env, &text)
         }
         "machine" => alloc_ascii_charlist_gc(env, "BEAM"),
         "nif_version" => alloc_ascii_charlist_gc(env, "2.18"),
         "driver_version" => alloc_ascii_charlist_gc(env, "3.3"),
-        "system_architecture" => alloc_ascii_charlist_gc(env, "x86_64-pc-linux-gnu"),
+        "system_architecture" => alloc_ascii_charlist_gc(env, &system_architecture()),
         "compat_rel" => RawWord::small(29),
         "emu_flavor" => RawWord::atom(atoms.intern(
             if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
@@ -11596,7 +11635,10 @@ fn eval_system_info(
                 .unwrap_or_else(default_port_limit) as i64,
         ),
         "ets_limit" => RawWord::small(kctx.map_or(65_536, |k| k.dir.ets_limit()) as i64),
-        "ets_count" => RawWord::small(0),
+        "ets_count" => RawWord::small(
+            env.code_server
+                .map_or(0, |cs| cs.ets.all_table_identifiers().len() as i64),
+        ),
         "process_count" => RawWord::small(kctx.map_or(1, |k| k.dir.process_count().max(1) as i64)),
         "process_limit" => RawWord::small(i64::from(
             kctx.map_or(dreamvm_core_actor::ProcessLimit::DEFAULT.reported(), |k| {
@@ -11662,13 +11704,9 @@ fn eval_system_info(
             )
         }
         "alloc_util_allocators" => {
-            let names: Vec<RawWord> = ALLOC_UTIL_ALLOCATORS
-                .iter()
-                .map(|name| RawWord::atom(atoms.intern(name)))
-                .collect();
             let mut list = RawWord::nil();
-            for &name in names.iter().rev() {
-                list = alloc_cons_gc(env, name, list);
+            for name in ALLOC_UTIL_ALLOCATORS.iter().rev() {
+                list = alloc_cons_gc(env, RawWord::atom(atoms.intern(name)), list);
             }
             list
         }
@@ -11744,21 +11782,10 @@ fn eval_system_info(
                 }
             }
         }
-        "cpu_topology" => {
-            let used = env
-                .code_server
-                .and_then(|cs| {
-                    cs.defined_cpu_topology
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone()
-                })
-                .or_else(|| dreamvm_core_code::cpu_topology::detected_cpu_topology().cloned());
-            match used {
-                Some(topo) => materialize_cpu_shape(env, &topo.to_term_shape()),
-                None => RawWord::atom(ATOM_UNDEFINED),
-            }
-        }
+        "cpu_topology" => match used_cpu_topology(env) {
+            Some(topo) => materialize_cpu_shape(env, &topo.to_term_shape()),
+            None => RawWord::atom(ATOM_UNDEFINED),
+        },
         "heap_sizes" => {
             let mut list = RawWord::nil();
             for &sz in dreamvm_core_code::otp_heap_sizes().iter().rev() {
