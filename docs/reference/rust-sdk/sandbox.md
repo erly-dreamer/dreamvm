@@ -94,7 +94,7 @@ assert_eq!(fact_5, 120);
 | --- | --- |
 | `Undef { module, function, arity }` | Target MFA does not exist or is blocked by `SandboxPolicy` |
 | `FuelExhausted { budget_reds }` | Execution exceeded `max_fuel_reds` reductions; actor is reaped |
-| `MemoryQuotaExceeded` | Allocation exceeded `IsolateMemoryQuota` |
+| `MemoryQuotaExceeded` | Allocation exceeded `IsolateMemoryQuota`, including a raised reason too large to copy out within the remaining quota |
 | `AtomLimitExceeded` | New atom creation exceeded `atom_delta_limit` or atom byte quota |
 | `Exception { class, reason }` | Uncaught BEAM exception (`error`, `exit`, or `throw`) |
 | `Encode(EncodeError)` | Rust argument encoding failed |

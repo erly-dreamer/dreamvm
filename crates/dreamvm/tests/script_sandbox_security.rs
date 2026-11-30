@@ -42,6 +42,7 @@ const SEC_PROBE_ERL: &str = r#"
     decode_unseen_atom_term/1,
     raise_rule_error/1,
     raise_shared/1,
+    watch_raise_shared/1,
     allowed_helper/1
 ]).
 
@@ -139,6 +140,12 @@ decode_unseen_atom_term(Etf) when is_binary(Etf) ->
 
 raise_shared(N) ->
     erlang:error(shared(N, leaf)).
+
+watch_raise_shared(N) ->
+    {Pid, Ref} = spawn_monitor(fun() -> raise_shared(N) end),
+    receive
+        {'DOWN', Ref, process, Pid, Reason} -> Reason
+    end.
 
 shared(0, T) ->
     T;
@@ -309,10 +316,10 @@ fn pure_script_blocks_all_forbidden_surfaces_and_allows_pure_compute() {
             r#"script raised error:{bad_rule,7,[<<"tier">>,1.500000e+00]}"#
         );
 
-        // A reason built from shared subterms prints 2^20 leaves in full; the
+        // A reason built from shared subterms prints 2^14 leaves in full; the
         // message stops at its cap and the whole term stays in `reason`.
         let shared = sandbox
-            .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (20_i64,), 100_000)
+            .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (14_i64,), 100_000)
             .expect_err("raise_shared raises");
         let message = shared.to_string();
         assert!(message.starts_with("script raised error:{{{{"), "{message}");
@@ -935,4 +942,64 @@ fn results_handed_to_the_host_release_their_quota() {
     assert_eq!(bytes.len(), 4096);
     drop(bytes);
     assert_eq!(sandbox.memory_snapshot().binary_bytes, before);
+}
+
+#[test]
+fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
+    const QUOTA: usize = 4 * 1024 * 1024;
+    let build = |on_exhaustion| {
+        ScriptSandbox::builder()
+            .with_surface(SandboxSurface::SupervisedActors)
+            .with_memory_quota(IsolateMemoryQuota {
+                max_total_bytes: QUOTA,
+                on_exhaustion,
+                ..IsolateMemoryQuota::default()
+            })
+            .with_beam_module(sec_probe_beam())
+            .build()
+            .expect("build memory-bounded sandbox")
+    };
+    let mut sandbox = build(ExhaustionPolicy::RaiseSystemLimit);
+
+    // A reason that fits comes back whole.
+    let fits = sandbox
+        .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (2_i64,), 100_000)
+        .expect_err("raise_shared raises");
+    let ScriptEvalError::Exception { class, reason } = fits else {
+        panic!("expected an exception, got {fits:?}");
+    };
+    assert_eq!(class, "error");
+    assert_eq!(reason.display_limited(1024), "{{leaf,leaf},{leaf,leaf}}");
+
+    // 2^40 references to `leaf` cannot be copied out within 4 MiB: the copy
+    // stops at the quota instead of expanding the term.
+    let refused =
+        sandbox.eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (40_i64,), 100_000);
+    assert_eq!(refused, Err(ScriptEvalError::MemoryQuotaExceeded));
+    let peak = sandbox.memory_snapshot().processes_peak_bytes;
+    assert!(
+        peak <= QUOTA,
+        "refusing the reason peaked at {peak} process bytes"
+    );
+
+    // A process watching it sees it killed.
+    let watched: Atom = sandbox
+        .eval_call("sec_probe", "watch_raise_shared", (40_i64,), 100_000)
+        .expect("the watcher returns the DOWN reason");
+    assert_eq!(watched.as_str(), "killed");
+
+    // The sandbox keeps working.
+    assert_eq!(
+        sandbox
+            .eval_call::<_, i64>("sec_probe", "allowed_helper", (1_i64,), 100_000)
+            .expect("a call after a refused exception"),
+        11
+    );
+
+    // Under `TerminateIsolate` the refusal ends the isolate.
+    let mut terminating = build(ExhaustionPolicy::TerminateIsolate);
+    assert_eq!(
+        terminating.eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (40_i64,), 100_000),
+        Err(ScriptEvalError::MemoryQuotaExceeded)
+    );
 }

@@ -169,13 +169,17 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   default-deny virtual I/O, while hardware side-channel or crash isolation
   against actively hostile native workloads still requires a separate OS
   process/VM boundary;
-- when a sandboxed script raises, its exit reason is copied out of the
-  script's process term by term, so a reason built from many references to
-  the same subterm is expanded in full. That copy is counted against the
-  isolate's memory quota but is not stopped at the quota, so one raise of a
-  deeply shared term can make the host allocate far more than the quota
-  allows. Treat scripts that can raise arbitrary reasons as untrusted input
-  for host memory, or run them in a separate OS process;
+- terms that leave a process inside an isolate are copied term by term, as
+  in OTP, so a term built from many references to the same subterm is
+  expanded in full. When a script raises such a reason and the expanded copy
+  does not fit in what the memory quota has left, the copy stops at the quota:
+  the call fails with `MemoryQuotaExceeded`, and processes linked to or
+  monitoring the script see it exit with `killed`. Messages sent between
+  processes inside the isolate, exit signals sent with `exit/2`, and a
+  script's return value are still copied in full without that stop, and
+  decoding a result into Rust values copies every reference to the same
+  binary separately. Treat scripts that can build such terms as untrusted
+  input for host memory, or run them in a separate OS process;
 - filesystem code paths and minimal bundles are load-only unless the embedder
   names applications with `VmConfig::start_application`; OTP and Elixir
   runtime profiles start their base applications automatically;

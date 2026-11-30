@@ -318,7 +318,7 @@ pub use kernel::{
     PROC_FLAG_SUSPENDED, PROC_FLAG_SYSTEM, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn,
     PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
     SignalEnvelope, SignalFoldResult, SlabCustody, SpawnMemOpts, SpawnTarget, SuspendSignal,
-    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
+    TermTooLarge, alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
     enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
     enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
     fold_signal_into_actor, mod_id_bloom_mask, monitor_node_when_not_alive, pack_alias_ref_id,

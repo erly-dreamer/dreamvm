@@ -20,7 +20,8 @@ use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::quota::IsolateQuotaKind;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_UNDEF, AtomLimit, AtomTable, FrozenAtomBase, NodeIdentityTable, RawWord,
+    ATOM_ERROR, ATOM_EXIT, ATOM_UNDEF, AtomLimit, AtomTable, FrozenAtomBase, NodeIdentityTable,
+    RawWord,
 };
 use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, HeapMutSink, OwnedTerm,
@@ -109,7 +110,9 @@ pub enum ScriptEvalError {
         /// Reduction budget supplied to the call.
         budget_reds: u64,
     },
-    /// Evaluation exceeded the sandbox's [`IsolateMemoryQuota`].
+    /// Evaluation exceeded the sandbox's [`IsolateMemoryQuota`]. This includes
+    /// a script that raises a reason too large to copy out within the memory
+    /// the quota has left.
     #[error("script evaluation exceeded memory quota")]
     MemoryQuotaExceeded,
     /// Evaluation exceeded the sandbox's dynamic atom delta limit.
@@ -1102,6 +1105,15 @@ impl ScriptSandbox {
                 let word = exported.materialize_into(&mut owner);
                 let system_limit_atom = atoms.lookup("system_limit");
 
+                // A raised reason too large for the quota kills the process.
+                if hit_mem_refusal
+                    && cls_atom == ATOM_EXIT
+                    && word
+                        .as_atom()
+                        .is_some_and(|a| atoms.lookup("killed") == Some(a))
+                {
+                    return Err(ScriptEvalError::MemoryQuotaExceeded);
+                }
                 if cls_atom == ATOM_ERROR && word.as_atom() == Some(ATOM_UNDEF) {
                     if !top_level_callable {
                         return Err(ScriptEvalError::Undef {

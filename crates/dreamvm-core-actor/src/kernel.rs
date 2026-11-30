@@ -323,16 +323,21 @@ impl DetachedTerm {
     /// copied into a fresh buffer allocated by the caller. A term leaving a
     /// quota-bounded isolate goes out this way, so the isolate's buffers are
     /// released with the isolate's copy, where its quota sees the release.
-    /// Snapshot-borrowed binaries own no buffer and stay shared.
+    /// Snapshot-borrowed binaries own no buffer and stay shared. A binary the
+    /// term references many times is copied once.
     #[must_use]
     pub fn with_own_binaries(&self) -> Self {
         let Self::Slab(slab) = self else {
             return self.clone();
         };
         let mut copy = slab.clone();
+        let mut copies: HashMap<*const TrackedBinBox, Arc<TrackedBinBox>> = HashMap::new();
         for bin in copy.shared_bins.iter_mut() {
             if !bin.is_snapshot_borrowed() {
-                *bin = Arc::new(bin.prefix(bin.len()).expect("a whole-length prefix"));
+                let own = copies.entry(Arc::as_ptr(bin)).or_insert_with(|| {
+                    Arc::new(bin.prefix(bin.len()).expect("a whole-length prefix"))
+                });
+                *bin = Arc::clone(own);
             }
         }
         Self::Slab(copy)
@@ -348,7 +353,33 @@ impl DetachedTerm {
     /// If `word` does not name a valid term in `src`, a VM invariant violation; see
     /// [`Self::try_from_owner`] for callers that copy words they do not own.
     pub fn from_owner(src: &mut RegionOwner, word: RawWord) -> Self {
-        Self::detach(src, word, false).expect("a valid term in DetachedTerm::from_owner")
+        Self::from_owner_within(src, word, usize::MAX)
+            .expect("an unbounded copy is never too large")
+    }
+
+    /// [`Self::from_owner`], giving up once the copy passes `max_words` words.
+    /// The copy stops inside its single walk, so a term made of many references
+    /// to one subterm costs at most about `max_words` words to refuse.
+    ///
+    /// # Errors
+    ///
+    /// [`TermTooLarge`] when the copied term needs more than `max_words` words.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::from_owner`].
+    pub fn from_owner_within(
+        src: &mut RegionOwner,
+        word: RawWord,
+        max_words: usize,
+    ) -> Result<Self, TermTooLarge> {
+        match Self::detach(src, word, false, max_words) {
+            Ok(term) => Ok(term),
+            Err(DetachStop::TooLarge) => Err(TermTooLarge),
+            Err(DetachStop::Malformed) => {
+                panic!("a valid term in DetachedTerm::from_owner")
+            }
+        }
     }
 
     /// [`Self::from_owner`], returning an error for invalid coordinates, layouts
@@ -356,7 +387,7 @@ impl DetachedTerm {
     /// A failed copy leaves term bytes intact. Writable binaries visited before
     /// the error may have been frozen into shared backing.
     pub fn try_from_owner(src: &mut RegionOwner, word: RawWord) -> Result<Self, MalformedTerm> {
-        Self::detach(src, word, false)
+        Self::detach(src, word, false, usize::MAX).map_err(|_| MalformedTerm)
     }
 
     /// Copies `word` out of `src` for a message or a spawn's arguments, which share
@@ -364,14 +395,15 @@ impl DetachedTerm {
     /// `copy_literals`, erl_message.c and erl_process.c). The slab keeps `src`'s literal
     /// snapshot, and materializing it makes the receiver adopt that snapshot.
     pub fn from_owner_sharing_literals(src: &mut RegionOwner, word: RawWord) -> Self {
-        Self::detach(src, word, true).expect("a valid term in DetachedTerm::from_owner")
+        Self::detach(src, word, true, usize::MAX).expect("a valid term in DetachedTerm::from_owner")
     }
 
     fn detach(
         src: &mut RegionOwner,
         word: RawWord,
         share_literals: bool,
-    ) -> Result<Self, MalformedTerm> {
+        max_words: usize,
+    ) -> Result<Self, DetachStop> {
         let tag = word.tag();
         if !word.is_direct_ptr() && tag != TAG_OVERFLOW {
             return Ok(Self::Immediate(word));
@@ -395,6 +427,9 @@ impl DetachedTerm {
         if word.is_direct_ptr()
             && let Some(inline) = try_detach_inline_4(src, word, share_literals)
         {
+            if inline.heap_words() > max_words {
+                return Err(DetachStop::TooLarge);
+            }
             return Ok(inline);
         }
 
@@ -405,11 +440,12 @@ impl DetachedTerm {
             share_literals,
             shares_literal: false,
             keeps_active_area: false,
-            malformed: false,
+            max_words,
+            stop: None,
         };
         let root = copy_owner_to_slab(src, word, &mut out);
-        if out.malformed {
-            return Err(MalformedTerm);
+        if let Some(stop) = out.stop {
+            return Err(stop);
         }
         if out.shares_literal {
             out.custody.set_literals(&src.lit);
@@ -696,6 +732,20 @@ fn owner_ref_slice(src: &RegionOwner, ptr: RawWord) -> Option<&[RawWord]> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MalformedTerm;
 
+/// A term whose copy needs more words than the copy was allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermTooLarge;
+
+/// Why [`copy_owner_to_slab`] stopped before finishing its copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetachStop {
+    /// A word did not name a valid object in `src`: an invalid header or an
+    /// unknown off-heap binary.
+    Malformed,
+    /// The slab grew past [`SlabBuilder::max_words`].
+    TooLarge,
+}
+
 /// The slab [`copy_owner_to_slab`] builds, and how it treats literals.
 struct SlabBuilder {
     words: ProcWordVec,
@@ -707,12 +757,43 @@ struct SlabBuilder {
     shares_literal: bool,
     /// The slab took the carriers of the area being released, sharing a literal in it.
     keeps_active_area: bool,
-    /// A word did not name a valid object in `src`: an invalid header or an unknown
-    /// off-heap binary.
-    malformed: bool,
+    /// The most words the slab may hold.
+    max_words: usize,
+    /// Set when the copy stops early; the slab is then incomplete.
+    stop: Option<DetachStop>,
 }
 
 impl SlabBuilder {
+    /// Stops the copy with [`DetachStop::TooLarge`] once the slab has passed its
+    /// budget, returning whether it did.
+    #[inline(always)]
+    fn over_budget(&mut self) -> bool {
+        if self.words.len() > self.max_words {
+            self.stop = Some(DetachStop::TooLarge);
+            return true;
+        }
+        false
+    }
+
+    /// Makes room for `extra` more words, doubling the slab as `Vec` does but
+    /// never past the budget, so a refused copy holds at most its budget and the
+    /// object that passed it.
+    #[inline(always)]
+    fn make_room(&mut self, extra: usize) {
+        let len = self.words.len();
+        let need = len + extra;
+        if need > self.words.capacity() {
+            let target = (self.words.capacity() * 2).min(self.max_words).max(need);
+            self.words.reserve_exact(target - len);
+        }
+    }
+
+    #[inline]
+    fn malformed(&mut self) -> RawWord {
+        self.stop = Some(DetachStop::Malformed);
+        RawWord::nil()
+    }
+
     #[inline]
     fn shares(&self, word: RawWord) -> bool {
         self.share_literals && word.is_direct_ptr() && word.ptr_space() == SPACE_LITERAL
@@ -773,12 +854,14 @@ impl<T: Copy, const N: usize> SmallWorklist<T, N> {
 /// Iteratively copies `word` into `out` with zero `staged` `Vec`s, zero `heads`
 /// `Vec`s, and zero native call-stack recursion. Expands non-literal sharing
 /// (`copy_struct_litopt`) and shares literals when `out.share_literals` is set.
+/// Stops at the first malformed word or once the slab passes `out.max_words`.
 fn copy_owner_to_slab(src: &mut RegionOwner, root_word: RawWord, out: &mut SlabBuilder) -> RawWord {
     let mut work: SmallWorklist<(usize, RawWord), 16> =
         SmallWorklist::new((0usize, RawWord::nil()));
 
     let root = copy_owner_node_to_slab(src, root_word, out, &mut work);
-    while !out.malformed
+    while out.stop.is_none()
+        && !out.over_budget()
         && let Some((patch_idx, child_word)) = work.pop()
     {
         let copied = copy_owner_node_to_slab(src, child_word, out, &mut work);
@@ -805,14 +888,17 @@ fn copy_owner_node_to_slab(
         let mut cur = word;
         let mut prev_tail_slot: Option<usize> = None;
         while heap_ref_tag(cur) == Some(TAG_CONS) && !out.shares(cur) {
-            let Some(&[h, t]) = owner_ref_slice(src, cur).and_then(|s| s.first_chunk::<2>()) else {
-                out.malformed = true;
+            if out.over_budget() {
                 return RawWord::nil();
+            }
+            let Some(&[h, t]) = owner_ref_slice(src, cur).and_then(|s| s.first_chunk::<2>()) else {
+                return out.malformed();
             };
             let dst = out.words.len();
             if let Some(tail_slot) = prev_tail_slot {
                 out.words[tail_slot] = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst);
             }
+            out.make_room(2);
             out.words.push(h);
             out.words.push(t);
             if is_heap_ref(h) {
@@ -838,39 +924,34 @@ fn copy_owner_node_to_slab(
     }
 
     let Some(tail) = owner_ref_slice(src, word) else {
-        out.malformed = true;
-        return RawWord::nil();
+        return out.malformed();
     };
     let Some(&hdr) = tail.first() else {
-        out.malformed = true;
-        return RawWord::nil();
+        return out.malformed();
     };
     let Some(layout) = decode_header_layout(hdr.0) else {
-        out.malformed = true;
-        return RawWord::nil();
+        return out.malformed();
     };
     if layout.marks_refc_bin {
         let byte_len = RawWord::header_payload(hdr.0);
         let Some(&bin_w) = tail.get(1) else {
-            out.malformed = true;
-            return RawWord::nil();
+            return out.malformed();
         };
         let src_bin_id = bin_w.0 as u32;
         let Some(arc) = src.bins.freeze_to_shared(src_bin_id, byte_len) else {
-            out.malformed = true;
-            return RawWord::nil();
+            return out.malformed();
         };
         let slab_bin_id = out.shared_bins.len() as u32;
         out.shared_bins.push(arc);
         let dst_idx = out.words.len();
+        out.make_room(2);
         out.words.push(RawWord::refc_bin_header(byte_len));
         out.words.push(RawWord(slab_bin_id as u64));
         return RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
     }
 
     let Some(obj_slice) = tail.get(..layout.total_words) else {
-        out.malformed = true;
-        return RawWord::nil();
+        return out.malformed();
     };
     if layout.total_words == 2
         && let Some((slot, generation)) = cold_handle_key(&[obj_slice[0], obj_slice[1]])
@@ -880,6 +961,7 @@ fn copy_owner_node_to_slab(
         });
     }
     let dst_idx = out.words.len();
+    out.make_room(obj_slice.len());
     out.words.extend_from_slice(obj_slice);
     for off in layout.traced_start..layout.traced_end {
         let field = out.words[dst_idx + off];
@@ -7013,6 +7095,69 @@ mod kernel_tests {
         );
     }
 
+    /// `{T, T}` nested `depth` times around `[]`: `3 * depth` words on the heap,
+    /// `3 * (2^depth - 1)` once every reference gets its own copy.
+    fn shared_pairs(owner: &mut RegionOwner, depth: usize) -> RawWord {
+        let mut term = RawWord::nil();
+        for _ in 0..depth {
+            let idx = owner.alloc_young(3);
+            owner.young[idx] = RawWord::tuple_header(2);
+            owner.young[idx + 1] = term;
+            owner.young[idx + 2] = term;
+            term = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+        }
+        term
+    }
+
+    #[test]
+    fn budgeted_detach_stops_at_its_word_budget() {
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        let five = shared_pairs(&mut owner, 5);
+        let expanded = 3 * 31;
+        let fits = DetachedTerm::from_owner_within(&mut owner, five, expanded).expect("fits");
+        assert_eq!(fits.heap_words(), expanded);
+        assert_eq!(
+            DetachedTerm::from_owner_within(&mut owner, five, expanded - 1).map(|_| ()),
+            Err(TermTooLarge)
+        );
+
+        // Refusing a term of 2^60 references copies only about the budget.
+        let sixty = shared_pairs(&mut owner, 60);
+        assert_eq!(
+            DetachedTerm::from_owner_within(&mut owner, sixty, 4096).map(|_| ()),
+            Err(TermTooLarge)
+        );
+    }
+
+    #[test]
+    fn exported_binaries_copy_each_buffer_once() {
+        let mut owner = RegionOwner::with_capacity(16, 0);
+        let bytes = [7u8; 256];
+        let bin_id = owner
+            .bins
+            .alloc_writable(dreamvm_core_heap::region::alloc_tracked_bin_vec(&bytes, 0));
+        let idx = owner.alloc_young(5);
+        let binary = RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx);
+        owner.young[idx] = RawWord::refc_bin_header(bytes.len());
+        owner.young[idx + 1] = RawWord(u64::from(bin_id));
+        owner.young[idx + 2] = RawWord::tuple_header(2);
+        owner.young[idx + 3] = binary;
+        owner.young[idx + 4] = binary;
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx + 2);
+
+        let DetachedTerm::Slab(slab) = DetachedTerm::from_owner(&mut owner, tuple) else {
+            panic!("a binary detaches into a slab");
+        };
+        let DetachedTerm::Slab(own) = DetachedTerm::Slab(slab.clone()).with_own_binaries() else {
+            panic!("an export keeps its slab");
+        };
+        assert_eq!(own.shared_bins.len(), 2);
+        assert!(Arc::ptr_eq(&own.shared_bins[0], &own.shared_bins[1]));
+        assert!(!Arc::ptr_eq(&own.shared_bins[0], &slab.shared_bins[0]));
+        let own_bytes: &[u8] = (*own.shared_bins[0]).as_ref();
+        assert_eq!(own_bytes, bytes.as_slice());
+    }
+
     #[test]
     fn old_statistics_samples_do_not_rewind_deltas() {
         let stats = VmStatistics::new();
@@ -7532,8 +7677,8 @@ mod message_copy_tests {
             Err(MalformedTerm)
         ));
         assert!(matches!(
-            DetachedTerm::detach(&mut sender, ov_wrap, true),
-            Err(MalformedTerm)
+            DetachedTerm::detach(&mut sender, ov_wrap, true, usize::MAX),
+            Err(DetachStop::Malformed)
         ));
     }
 

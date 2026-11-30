@@ -17,10 +17,10 @@ use dreamvm_core_actor::{
     CopyLiteralsRequest, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind, FlightRing,
     HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OriginMonitor,
     OutboundMsg, PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope,
-    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge,
-    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
-    TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
-    gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
+    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, TermTooLarge,
+    ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken,
+    TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
+    fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -10863,16 +10863,27 @@ impl SchedulerShard {
                     let k = DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed));
                     (Some((ATOM_EXIT, k.clone())), k)
                 } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                    let uncaught = if code == FAULT_UNCAUGHT_EXCEPTION {
-                        let cls = actor.reg(0).as_atom().unwrap_or(ATOM_ERROR);
-                        let raw_rsn = actor.reg(1);
-                        let rsn = DetachedTerm::from_owner(&mut actor.exec.heap, raw_rsn);
-                        Some((cls, rsn))
-                    } else {
-                        None
-                    };
-                    let er = extract_actor_fault_reason(actor, &self.atoms, code);
-                    (uncaught, er)
+                    // Inside an isolate the reason's copies must fit in what its quota
+                    // has left. A reason that does not is refused like any other
+                    // allocation past the quota, and the process is killed. Without a
+                    // quota the copy is unbounded, as in OTP.
+                    let quota = dreamvm_core_heap::quota::with_current_isolate_quota(Arc::clone);
+                    let max_words = quota.as_ref().map_or(usize::MAX, |acct| {
+                        acct.remaining_total_bytes() / size_of::<RawWord>()
+                    });
+                    match detach_fault_reasons(actor, &self.atoms, code, max_words) {
+                        Ok(reasons) => reasons,
+                        Err(TermTooLarge) => {
+                            if let Some(acct) = quota {
+                                acct.record_total_bytes_refusal(
+                                    max_words.saturating_add(1) * size_of::<RawWord>(),
+                                    acct.total_live_bytes(),
+                                );
+                            }
+                            let k = DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed));
+                            (Some((ATOM_EXIT, k.clone())), k)
+                        }
+                    }
                 } else {
                     (None, DetachedTerm::immediate(RawWord::small(code as i64)))
                 };
@@ -12939,17 +12950,43 @@ fn is_normal_like_exit(reason: &DetachedTerm, atoms: &AtomTable) -> bool {
     .unwrap_or(false)
 }
 
+/// The uncaught exception and the exit reason of an actor that faulted with
+/// `code`, copied out of its heap in at most `max_words` words together.
+fn detach_fault_reasons(
+    actor: &mut Actor,
+    atoms: &AtomTable,
+    code: u32,
+    max_words: usize,
+) -> Result<(Option<(u32, DetachedTerm)>, DetachedTerm), TermTooLarge> {
+    let uncaught = if code == FAULT_UNCAUGHT_EXCEPTION {
+        let class = actor.reg(0).as_atom().unwrap_or(ATOM_ERROR);
+        let reason = actor.reg(1);
+        let reason = DetachedTerm::from_owner_within(&mut actor.exec.heap, reason, max_words)?;
+        Some((class, reason))
+    } else {
+        None
+    };
+    let used = uncaught
+        .as_ref()
+        .map_or(0, |(_, reason)| reason.heap_words());
+    let exit_reason = extract_actor_fault_reason(actor, atoms, code, max_words - used)?;
+    Ok((uncaught, exit_reason))
+}
+
+/// The exit reason of an actor that faulted with `code`, copied out of its heap
+/// in at most `max_words` words.
 pub(crate) fn extract_actor_fault_reason(
     actor: &mut Actor,
     atoms: &AtomTable,
     code: u32,
-) -> DetachedTerm {
+    max_words: usize,
+) -> Result<DetachedTerm, TermTooLarge> {
     if code == FAULT_UNCAUGHT_EXCEPTION {
         let class = actor.reg(0);
         let reason = actor.reg(1);
         let trace = actor.reg(2);
         if class == RawWord::atom(ATOM_EXIT) {
-            return DetachedTerm::from_owner(&mut actor.exec.heap, reason);
+            return DetachedTerm::from_owner_within(&mut actor.exec.heap, reason, max_words);
         }
         if class == RawWord::atom(ATOM_THROW) {
             let nocatch = atoms.intern("nocatch");
@@ -12965,7 +13002,7 @@ pub(crate) fn extract_actor_fault_reason(
             actor.exec.heap.young[idx1 + 2] = trace;
             actor.exec.heap.young_top = idx1 + 3;
             let outer = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx1);
-            return DetachedTerm::from_owner(&mut actor.exec.heap, outer);
+            return DetachedTerm::from_owner_within(&mut actor.exec.heap, outer, max_words);
         }
         actor.exec.heap.reserve_young(3);
         let idx = actor.exec.heap.young_top;
@@ -12974,9 +13011,9 @@ pub(crate) fn extract_actor_fault_reason(
         actor.exec.heap.young[idx + 2] = trace;
         actor.exec.heap.young_top = idx + 3;
         let pair = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-        return DetachedTerm::from_owner(&mut actor.exec.heap, pair);
+        return DetachedTerm::from_owner_within(&mut actor.exec.heap, pair, max_words);
     }
-    DetachedTerm::immediate(RawWord::small(code as i64))
+    Ok(DetachedTerm::immediate(RawWord::small(code as i64)))
 }
 
 // ============================================================================

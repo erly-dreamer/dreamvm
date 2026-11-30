@@ -445,6 +445,15 @@ impl IsolateQuotaAccount {
             });
     }
 
+    /// Bytes still free under `max_total_bytes`.
+    #[inline]
+    #[must_use]
+    pub fn remaining_total_bytes(&self) -> usize {
+        self.quota
+            .max_total_bytes
+            .saturating_sub(self.total_live_bytes())
+    }
+
     /// Checks whether `extra_bytes` would fit within `max_total_bytes` without recording a refusal.
     #[inline]
     #[must_use]

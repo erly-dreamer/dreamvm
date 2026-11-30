@@ -537,7 +537,8 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
             None => DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
             Some(code) => {
                 let actor = self.actors.get_mut(pid).expect("exiting actor is resident");
-                crate::cluster::extract_actor_fault_reason(actor, &self.atoms, code)
+                crate::cluster::extract_actor_fault_reason(actor, &self.atoms, code, usize::MAX)
+                    .expect("an unbounded copy is never too large")
             }
         };
         let is_normal = matches!(
