@@ -48,6 +48,15 @@
 //!   instead of propagating, because the outer `#[test]` stays
 //!   unit-returning.
 //!
+//! Return-type spelling picks the mode: a final path segment named `Result` is
+//! treated as fallible, so a differently named alias of `Result` takes the
+//! value path and its `Err` is compared like any other value. The generated
+//! function replaces the original, so the body cannot call itself.
+//!
+//! `#[should_panic]` is rejected with `&mut SimVm`, and must carry
+//! `expected = "..."` with `&mut LiveVm` or `otp`/`elixir`, because a panic
+//! in VM setup would otherwise satisfy it.
+//!
 //! # Main entry points
 //!
 //! - [`test`]: the `#[dreamvm_test::test]` attribute.
@@ -66,6 +75,7 @@
 //! `#[tokio::test]`) when a test needs an async body or custom construction.
 
 use proc_macro::TokenStream;
+use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::Span;
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
@@ -78,6 +88,9 @@ use syn::{
 
 const DEFAULT_SIM_SCHEDULERS: usize = 4;
 const DEFAULT_SIM_SEEDS: usize = 4;
+/// Largest scheduler count the simulation honors; larger requests would be
+/// silently reduced, so they are rejected here and by `SimVm::new`.
+const MAX_SIM_SCHEDULERS: usize = 1024;
 
 /// Give a synchronous test function a fresh `&mut Vm`, `&mut LiveVm`, or
 /// multi-seed `&mut SimVm`.
@@ -148,6 +161,10 @@ impl Parse for TestArgItem {
                 ));
             }
             match name.as_str() {
+                "schedulers" if value > MAX_SIM_SCHEDULERS => Err(syn::Error::new(
+                    lit.span(),
+                    format!("`schedulers` must be at most {MAX_SIM_SCHEDULERS}"),
+                )),
                 "schedulers" => Ok(Self::Schedulers(value, ident.span())),
                 "seeds" => Ok(Self::Seeds(value, ident.span())),
                 _ => Err(syn::Error::new(
@@ -276,6 +293,9 @@ fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn:
         }
     };
 
+    check_should_panic(&func.attrs, target, args.mode.map(|(mode, _)| mode))?;
+    let facade = facade_path();
+
     let attrs = &func.attrs;
     let vis = &func.vis;
     let ident = &sig.ident;
@@ -316,7 +336,7 @@ fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn:
                 #[test]
                 #(#attrs)*
                 #vis fn #ident() #output {
-                    ::dreamvm_test::#target_type::#boot_fn(|#vm_pat: #vm_ty| #block)
+                    #facade::#target_type::#boot_fn(|#vm_pat: #vm_ty| #block)
                 }
             })
         }
@@ -333,19 +353,28 @@ fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn:
             let schedulers = args.schedulers.map_or(DEFAULT_SIM_SCHEDULERS, |(n, _)| n);
             let seeds = args.seeds.map_or(DEFAULT_SIM_SEEDS, |(n, _)| n);
 
+            if let ReturnType::Type(_, ty) = output
+                && matches!(ty.as_ref(), Type::ImplTrait(_))
+            {
+                return Err(syn::Error::new(
+                    ty.span(),
+                    "a `&mut SimVm` test cannot return `impl Trait`; return a concrete \
+                     `PartialEq + Debug` type so the value can be compared across seeds",
+                ));
+            }
             match classify_sim_return(output) {
                 SimReturn::Unit => Ok(quote! {
                     #[test]
                     #(#attrs)*
                     #vis fn #ident() {
-                        ::dreamvm_test::SimVm::boot_test(#schedulers, #seeds, |#vm_pat: #vm_ty| #block)
+                        #facade::SimVm::boot_test(#schedulers, #seeds, |#vm_pat: #vm_ty| #block)
                     }
                 }),
                 SimReturn::Value(ty) => Ok(quote! {
                     #[test]
                     #(#attrs)*
                     #vis fn #ident() {
-                        let _ = ::dreamvm_test::SimVm::boot_test_value(
+                        let _ = #facade::SimVm::boot_test_value(
                             #schedulers,
                             #seeds,
                             |#vm_pat: #vm_ty| -> #ty #block,
@@ -356,7 +385,7 @@ fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn:
                     #[test]
                     #(#attrs)*
                     #vis fn #ident() -> ::std::result::Result<(), #err_ty> {
-                        ::dreamvm_test::SimVm::boot_test_result(
+                        #facade::SimVm::boot_test_result(
                             #schedulers,
                             #seeds,
                             |#vm_pat: #vm_ty| -> #ty #block,
@@ -367,7 +396,7 @@ fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn:
                     #[test]
                     #(#attrs)*
                     #vis fn #ident() {
-                        ::dreamvm_test::SimVm::boot_test_result(
+                        #facade::SimVm::boot_test_result(
                             #schedulers,
                             #seeds,
                             |#vm_pat: #vm_ty| -> #ty #block,
@@ -378,6 +407,53 @@ fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn:
             }
         }
     }
+}
+
+/// Path of the `dreamvm-test` facade as the consuming crate spells it, so a
+/// renamed Cargo dependency still resolves.
+fn facade_path() -> proc_macro2::TokenStream {
+    facade_path_for(crate_name("dreamvm-test").ok())
+}
+
+fn facade_path_for(found: Option<FoundCrate>) -> proc_macro2::TokenStream {
+    let name = match found {
+        Some(FoundCrate::Name(name)) => name,
+        Some(FoundCrate::Itself) | None => "dreamvm_test".to_owned(),
+    };
+    let ident =
+        syn::parse_str::<Ident>(&name).unwrap_or_else(|_| Ident::new_raw(&name, Span::call_site()));
+    quote!(::#ident)
+}
+
+/// `should_panic` on the outer libtest item cannot tell a panic in the VM
+/// setup (or an aborted seed replay) from the assertion under test, so only
+/// a message-qualified expectation on the stateless `Vm` is accepted.
+fn check_should_panic(
+    attrs: &[syn::Attribute],
+    target: TargetKind,
+    mode: Option<EnvMode>,
+) -> syn::Result<()> {
+    let Some(attr) = attrs.iter().find(|a| a.path().is_ident("should_panic")) else {
+        return Ok(());
+    };
+    if target == TargetKind::SimVm {
+        return Err(syn::Error::new(
+            attr.span(),
+            "`#[should_panic]` is not supported with `&mut SimVm`: a panic on the first \
+             seed would end the replay early. Assert the failure inside the body instead, \
+             e.g. with `std::panic::catch_unwind`",
+        ));
+    }
+    let qualified = matches!(&attr.meta, syn::Meta::List(list)
+        if list.tokens.to_string().contains("expected"));
+    if !qualified && (target == TargetKind::LiveVm || mode.is_some()) {
+        return Err(syn::Error::new(
+            attr.span(),
+            "a bare `#[should_panic]` would also pass when VM setup panics; \
+             write `#[should_panic(expected = \"...\")]` with the message the body panics with",
+        ));
+    }
+    Ok(())
 }
 
 enum SimReturn<'a> {
@@ -684,5 +760,101 @@ mod tests {
             error.to_string(),
             "#[dreamvm_test::test] requires an ordinary, non-generic Rust function"
         );
+    }
+
+    #[test]
+    fn rejects_scheduler_counts_the_simulation_would_reduce() {
+        assert!(syn::parse_str::<TestArgs>("schedulers = 1024").is_ok());
+        let err = syn::parse_str::<TestArgs>("schedulers = 1025").expect_err("above the cap");
+        assert!(err.to_string().contains("at most 1024"), "{err}");
+    }
+
+    #[test]
+    fn rejects_should_panic_that_cannot_tell_setup_from_the_body() {
+        for (args, item) in [
+            (
+                TestArgs::default(),
+                parse_quote!(
+                    #[should_panic]
+                    fn t(vm: &mut LiveVm) {}
+                ),
+            ),
+            (
+                parse_quote!(otp),
+                parse_quote!(
+                    #[should_panic]
+                    fn t(vm: &mut Vm) {}
+                ),
+            ),
+        ] {
+            let err = expand(args, item).expect_err("bare should_panic must fail");
+            assert!(err.to_string().contains("expected ="), "{err}");
+        }
+        for item in [
+            parse_quote!(
+                #[should_panic(expected = "boom")]
+                fn t(sim: &mut SimVm) {}
+            ),
+            parse_quote!(
+                #[should_panic]
+                fn t(sim: &mut SimVm) {}
+            ),
+        ] {
+            let err = expand(TestArgs::default(), item).expect_err("should_panic on SimVm");
+            assert!(err.to_string().contains("SimVm"), "{err}");
+        }
+        expand(
+            parse_quote!(otp),
+            parse_quote!(
+                #[should_panic(expected = "boom")]
+                fn t(vm: &mut Vm) {}
+            ),
+        )
+        .expect("qualified expectation expands");
+        expand(
+            TestArgs::default(),
+            parse_quote!(
+                #[should_panic]
+                fn t(vm: &mut Vm) {}
+            ),
+        )
+        .expect("stateless Vm has no setup that can panic");
+    }
+
+    #[test]
+    fn rejects_opaque_sim_return_types() {
+        let err = expand(
+            TestArgs::default(),
+            parse_quote!(
+                fn t(sim: &mut SimVm) -> impl PartialEq + std::fmt::Debug {
+                    1
+                }
+            ),
+        )
+        .expect_err("impl Trait cannot be a closure return type");
+        assert!(err.to_string().contains("impl Trait"), "{err}");
+    }
+
+    #[test]
+    fn facade_path_follows_a_renamed_dependency() {
+        use proc_macro_crate::FoundCrate;
+        assert_eq!(
+            super::facade_path_for(Some(FoundCrate::Name("my_test".into()))).to_string(),
+            ":: my_test"
+        );
+        assert_eq!(super::facade_path_for(None).to_string(), ":: dreamvm_test");
+    }
+
+    #[test]
+    fn expansion_names_the_facade_by_its_conventional_path() {
+        let tokens = expand(
+            TestArgs::default(),
+            parse_quote!(
+                fn t(vm: &mut Vm) {}
+            ),
+        )
+        .expect("expands")
+        .to_string();
+        assert!(tokens.contains(":: dreamvm_test :: Vm"), "{tokens}");
     }
 }

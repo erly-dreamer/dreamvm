@@ -275,11 +275,22 @@ pub struct SimVm {
     resources: Arc<SharedColdResourceTable>,
 }
 
+/// Largest scheduler count the simulation honors.
+const MAX_SIM_SCHEDULERS: usize = 1024;
+
 impl SimVm {
     /// Create a VM with `schedulers` simulated schedulers (at least one) and
     /// the scheduling `seed`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `schedulers` exceeds 1024, the most the simulation honors.
     #[must_use]
     pub fn new(schedulers: usize, seed: u64) -> Self {
+        assert!(
+            schedulers <= MAX_SIM_SCHEDULERS,
+            "SimVm supports at most {MAX_SIM_SCHEDULERS} schedulers, got {schedulers}"
+        );
         Self {
             sim: CoreSimVm::new(schedulers.max(1), seed),
             resources: Arc::new(SharedColdResourceTable::new()),
@@ -558,6 +569,17 @@ pub fn assert_resource_live_delta<T: NifResource, R>(
         std::any::type_name::<T>()
     );
     out
+}
+
+#[cfg(test)]
+mod scheduler_cap_tests {
+    use super::SimVm;
+
+    #[test]
+    #[should_panic(expected = "at most 1024 schedulers")]
+    fn refuses_a_scheduler_count_it_would_silently_reduce() {
+        let _ = SimVm::new(1025, 1);
+    }
 }
 
 #[cfg(test)]
