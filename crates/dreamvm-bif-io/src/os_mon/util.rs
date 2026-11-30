@@ -18,7 +18,7 @@
 //! user + nice_user + kernel + hard_irq + soft_irq, non-busy =
 //! wait (io_wait) + idle + steal.
 
-use crate::os_mon::proc::{self, CpuStat};
+use crate::os_mon::proc::CpuStat;
 
 /// A busy/non-busy state share, named like OTP's `util_state()` atoms.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -297,6 +297,10 @@ pub enum UtilResult {
 /// Compute `util_rel` for a new/old snapshot pair and the option flags.
 /// Pure (no global state) so the percentage math is unit-testable against a
 /// captured snapshot pair.
+///
+/// Both snapshots must list their CPUs by unique, ascending id, as
+/// [`read_proc_stat`](crate::os_mon::read_proc_stat) guarantees for the host
+/// file. Other orders give unspecified shares and fail a debug assertion.
 pub fn util_rel(new: &[CpuStat], old: &[CpuStat], detailed: bool, per_cpu: bool) -> UtilResult {
     let deltas = diff(new, old);
     match (detailed, per_cpu) {
@@ -307,29 +311,11 @@ pub fn util_rel(new: &[CpuStat], old: &[CpuStat], detailed: bool, per_cpu: bool)
     }
 }
 
-/// Read `/proc/stat` and advance a caller-owned previous sample.
-///
-/// The interpreter uses this path for `cpu_sup:util/0,1`, because OTP keeps a
-/// separate delta window for each calling process. Keeping the sample on the
-/// interpreter process also makes process exit reclaim it without a side
-/// registry or monitor callback.
-pub(crate) fn sample_with_previous(
-    previous: &mut std::sync::Arc<[CpuStat]>,
-    detailed: bool,
-    per_cpu: bool,
-) -> Option<UtilResult> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let new = proc::read_proc_stat().ok()?;
-    Some(sample_snapshot_with_previous(
-        new, previous, detailed, per_cpu,
-    ))
-}
-
 /// Advance a caller-owned sample using already parsed counters.
 ///
-/// This is the deterministic counterpart to [`sample_with_previous`].
+/// The `cpu_sup` worker keeps one previous sample per calling process, as
+/// OTP keeps a separate delta window for each caller; process exit reclaims
+/// it without a side registry or monitor callback.
 pub(crate) fn sample_snapshot_with_previous(
     new: Vec<CpuStat>,
     previous: &mut std::sync::Arc<[CpuStat]>,
@@ -344,7 +330,8 @@ pub(crate) fn sample_snapshot_with_previous(
 /// Sample a supplied `/proc/stat` parse result through the current VM state.
 ///
 /// This computes CPU utilization across consecutive `/proc/stat` samples without
-/// depending on host timing.
+/// depending on host timing. `new` must list its CPUs by unique, ascending id,
+/// as [`util_rel`] requires.
 pub fn sample_snapshot(new: Vec<CpuStat>, detailed: bool, per_cpu: bool) -> UtilResult {
     dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
         let new = std::sync::Arc::<[CpuStat]>::from(new);
@@ -864,14 +851,29 @@ mod shapers {
     }
 
     /// Build the `memsup:get_memory_data/0` result `{Total, Allocated, Worst}`.
+    ///
+    /// `worst` is the `{Pid, Bytes}` process sample, or `None` when
+    /// `memsup_system_only` is set and `Worst` is `undefined`. When memory
+    /// cannot be read the result is OTP's unavailable tuple, which memsup
+    /// builds in its own process: `{0, 0, {Worker, 0}}`, or `{0, 0, undefined}`
+    /// for a system-only configuration.
     #[must_use]
-    pub fn memsup_memory_data_tuple(worst: EtfTerm) -> EtfTerm {
-        match memory_total_alloc_bytes() {
-            Some((total, alloc)) => {
-                EtfTerm::Tuple(vec![integer_term(total), integer_term(alloc), worst])
-            }
-            None => EtfTerm::Tuple(vec![integer_term(0), integer_term(0), atom("undefined")]),
-        }
+    pub fn memsup_memory_data_tuple(worst: Option<EtfTerm>, worker: EtfTerm) -> EtfTerm {
+        memory_data_tuple(memory_total_alloc_bytes(), worst, worker)
+    }
+
+    fn memory_data_tuple(
+        sample: Option<(i64, i64)>,
+        worst: Option<EtfTerm>,
+        worker: EtfTerm,
+    ) -> EtfTerm {
+        let (total, alloc, worst) = match (sample, worst) {
+            (Some((total, alloc)), Some(worst)) => (total, alloc, worst),
+            (Some((total, alloc)), None) => (total, alloc, atom("undefined")),
+            (None, Some(_)) => (0, 0, EtfTerm::Tuple(vec![worker, integer_term(0)])),
+            (None, None) => (0, 0, atom("undefined")),
+        };
+        EtfTerm::Tuple(vec![integer_term(total), integer_term(alloc), worst])
     }
 
     fn read_meminfo_opt() -> Option<proc::MemInfo> {
@@ -931,17 +933,31 @@ mod shapers {
     /// against a calling process's previous sample. OTP's `cpu_sup:util/1`
     /// validates the option list before the request reaches the worker.
     ///
-    /// Where no sample can be taken (a non-Linux host, or an unreadable
-    /// `/proc/stat`), the result is OTP's documented unavailable value
-    /// `{all, 0, 0, []}`.
+    /// Off Linux the result is OTP's unavailable value `{all, 0, 0, []}`.
+    /// When `/proc/stat` cannot be read or holds no usable rows, OTP's port
+    /// sends nothing and its measurement server times out, so the reply is
+    /// `{error, timeout}` and the caller's previous sample is kept.
     #[doc(hidden)]
     pub fn cpu_sup_util_for_process(
         detailed: bool,
         per_cpu: bool,
         previous: &mut std::sync::Arc<[crate::os_mon::CpuStat]>,
     ) -> EtfTerm {
-        match util::sample_with_previous(previous, detailed, per_cpu) {
-            Some(result) => util_result_term(&result),
+        let sample = cfg!(target_os = "linux").then(proc::read_proc_stat);
+        util_reply(sample, previous, detailed, per_cpu)
+    }
+
+    fn util_reply(
+        sample: Option<std::io::Result<Vec<crate::os_mon::CpuStat>>>,
+        previous: &mut std::sync::Arc<[crate::os_mon::CpuStat]>,
+        detailed: bool,
+        per_cpu: bool,
+    ) -> EtfTerm {
+        match sample {
+            Some(Ok(new)) => util_result_term(&util::sample_snapshot_with_previous(
+                new, previous, detailed, per_cpu,
+            )),
+            Some(Err(_)) => EtfTerm::Tuple(vec![atom("error"), atom("timeout")]),
             None => util_dummy(),
         }
     }
@@ -1046,6 +1062,62 @@ mod shapers {
             assert_eq!(basic_memory_bytes(&no_total), None);
             let no_free = proc::parse_meminfo("MemTotal: 10 kB\nMemAvailable: 5 kB\n");
             assert_eq!(basic_memory_bytes(&no_free), None);
+        }
+
+        #[test]
+        fn unavailable_memory_follows_the_system_only_setting() {
+            let worker = atom("worker");
+            let worst = EtfTerm::Tuple(vec![atom("pid"), integer_term(7)]);
+            let tuple = |items: Vec<EtfTerm>| EtfTerm::Tuple(items);
+            assert_eq!(
+                memory_data_tuple(None, Some(worst.clone()), worker.clone()),
+                tuple(vec![
+                    integer_term(0),
+                    integer_term(0),
+                    tuple(vec![worker.clone(), integer_term(0)]),
+                ])
+            );
+            assert_eq!(
+                memory_data_tuple(None, None, worker.clone()),
+                tuple(vec![integer_term(0), integer_term(0), atom("undefined")])
+            );
+            assert_eq!(
+                memory_data_tuple(Some((10, 4)), Some(worst.clone()), worker),
+                tuple(vec![integer_term(10), integer_term(4), worst])
+            );
+        }
+
+        #[test]
+        fn util_read_failure_replies_timeout_and_keeps_the_baseline() {
+            let cpu = |id, user| crate::os_mon::CpuStat {
+                id,
+                user,
+                idle: 100,
+                ..Default::default()
+            };
+            let mut previous: std::sync::Arc<[crate::os_mon::CpuStat]> =
+                std::sync::Arc::from(vec![cpu(0, 10)]);
+            let failed = std::io::Error::new(std::io::ErrorKind::InvalidData, "empty");
+            assert_eq!(
+                util_reply(Some(Err(failed)), &mut previous, false, false),
+                EtfTerm::Tuple(vec![atom("error"), atom("timeout")])
+            );
+            assert_eq!(previous[0].user, 10, "a failed read keeps the baseline");
+            assert_eq!(
+                util_reply(None, &mut previous, false, false),
+                EtfTerm::Tuple(vec![
+                    atom("all"),
+                    integer_term(0),
+                    integer_term(0),
+                    EtfTerm::Nil
+                ])
+            );
+            let reply = util_reply(Some(Ok(vec![cpu(0, 110)])), &mut previous, false, false);
+            let EtfTerm::Tuple(desc) = &reply else {
+                panic!("a sample is a util_desc");
+            };
+            assert_eq!(desc[0], atom("all"));
+            assert_eq!(previous[0].user, 110, "a sample advances the baseline");
         }
 
         #[test]

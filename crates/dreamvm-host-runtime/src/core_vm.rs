@@ -5175,17 +5175,20 @@ impl CoreOsMonService {
                     let sys_only = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
                         s.memsup_system_only()
                     });
-                    let worst = if sys_only {
-                        Self::atom_etf("undefined")
-                    } else {
-                        let (node, creation) = local_node_atom(&self.atoms);
+                    let (node, creation) = local_node_atom(&self.atoms);
+                    let worst = (!sys_only).then(|| {
                         EtfTerm::Tuple(vec![
-                            EtfTerm::Pid(EtfPid::new(node, 0, 0, creation)),
+                            EtfTerm::Pid(EtfPid::new(node.clone(), 0, 0, creation)),
                             Self::uint_etf(Processes::live_bytes() as u64),
                         ])
-                    };
+                    });
+                    let worker = local_raw_word_to_erly_pid(self_pid, &node, creation)
+                        .unwrap_or_else(|_| EtfPid::new(node, 0, 0, creation));
                     (
-                        dreamvm_bif_io::os_mon::memsup_memory_data_tuple(worst),
+                        dreamvm_bif_io::os_mon::memsup_memory_data_tuple(
+                            worst,
+                            EtfTerm::Pid(worker),
+                        ),
                         None,
                     )
                 }

@@ -183,10 +183,11 @@ pub use dreamvm_resources::os_monitor::CpuCounters as CpuStat;
 /// OTP's `cpu_sup` `util_measure` discards the aggregate `cpu ` line and reads
 /// only the per-CPU rows; we mirror that by keeping lines whose tag is
 /// `cpu<digit>` and skipping the bare `cpu ` aggregate. Returns the rows in
-/// file order (ascending CPU index, as the kernel emits them). Counter
-/// columns a kernel does not provide (older kernels end before `steal`) read
-/// as zero; a row with a counter that is present but not an unsigned integer
-/// is skipped.
+/// file order (ascending CPU index, as the kernel emits them). Every row must
+/// carry the `user nice system idle` counters; the later `iowait irq softirq
+/// steal` columns are optional (older kernels end before them) and read as
+/// zero when absent. A row missing a required counter, or with a counter that
+/// is not an unsigned integer, is skipped.
 pub fn parse_proc_stat(contents: &str) -> Vec<CpuStat> {
     let mut cpus = Vec::new();
     for line in contents.lines() {
@@ -210,17 +211,19 @@ pub fn parse_proc_stat(contents: &str) -> Vec<CpuStat> {
         let Ok(id) = id_field.parse::<u64>() else {
             continue;
         };
-        // Eight positional counters; missing trailing fields read as 0
-        // (older kernels may omit `steal`).
+        // Eight positional counters: the first four (through `idle`) are
+        // required, the rest read as 0 when a kernel omits them.
         let mut counters = [0u64; 8];
+        let mut present = 0;
         let mut valid = true;
         for (slot, field) in counters.iter_mut().zip(fields) {
             match field.parse::<u64>() {
                 Ok(value) => *slot = value,
                 Err(_) => valid = false,
             }
+            present += 1;
         }
-        if !valid {
+        if !valid || present < 4 {
             continue;
         }
         let [
@@ -253,7 +256,8 @@ pub fn parse_proc_stat(contents: &str) -> Vec<CpuStat> {
 /// # Errors
 ///
 /// Returns the underlying [`io::Error`] if `/proc/stat` cannot be read, or an
-/// `InvalidData` error if it contains no per-CPU rows.
+/// `InvalidData` error if it contains no per-CPU rows or their CPU ids are not
+/// unique and ascending.
 pub fn read_proc_stat() -> io::Result<Vec<CpuStat>> {
     let contents = std::fs::read_to_string("/proc/stat")?;
     let cpus = parse_proc_stat(&contents);
@@ -261,6 +265,12 @@ pub fn read_proc_stat() -> io::Result<Vec<CpuStat>> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "no per-CPU lines in /proc/stat",
+        ));
+    }
+    if !cpus.windows(2).all(|pair| pair[0].id < pair[1].id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "/proc/stat CPU ids are not unique and ascending",
         ));
     }
     Ok(cpus)
@@ -394,6 +404,14 @@ btime 1700000000
         assert_eq!(cpus.len(), 1);
         assert_eq!(cpus[0].soft_irq, 7);
         assert_eq!(cpus[0].steal, 0, "absent steal defaults to 0");
+    }
+
+    #[test]
+    fn proc_stat_skips_a_row_truncated_before_idle() {
+        let cpus = parse_proc_stat("cpu0 1\ncpu1 1 2 3\ncpu2 1 2 3 4\n");
+        assert_eq!(cpus.len(), 1);
+        assert_eq!(cpus[0].id, 2);
+        assert_eq!(cpus[0].idle, 4);
     }
 
     #[test]
