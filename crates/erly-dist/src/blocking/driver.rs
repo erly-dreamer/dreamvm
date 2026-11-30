@@ -281,6 +281,11 @@ fn dead_peer_deadline(now: Instant, window: Duration) -> Instant {
 impl BlockingDistState {
     /// Construct a fresh `BlockingDistState` from handshake outputs.
     ///
+    /// The dead-peer deadline is `now + tick.net_ticktime`. If that sum is not
+    /// representable as an `Instant` it saturates to ten years after `now`,
+    /// and to `now` itself when even that overflows, so construction and
+    /// `poll` never panic on extreme caller clocks or tick settings.
+    ///
     /// The lifecycle queue is pre-seeded with `HandshakeBegin` +
     /// `HandshakeComplete` so callers see both events regardless of whether
     /// the connection came from `connect` or `accept`.
@@ -344,7 +349,8 @@ impl BlockingDistState {
         remaining: std::time::Duration,
     ) -> std::time::Duration {
         let tick_interval = self.tick.tick_interval();
-        let until_tick = (self.last_write_at + tick_interval).saturating_duration_since(now);
+        let until_tick =
+            tick_interval.saturating_sub(now.saturating_duration_since(self.last_write_at));
         remaining
             .min(tick_interval)
             .min(until_tick)
@@ -754,15 +760,21 @@ pub fn poll<T: BlockingTransport>(
             );
         }
 
+        // Terminal check: once closure has been published (and its events
+        // drained above) the connection does no further transport I/O: no
+        // flush, no tick, no read. Later polls report `Closed`; the typed
+        // dead-peer error above keeps precedence.
+        if state.closed_signaled {
+            return Err(DriverError::Closed);
+        }
+
         // Step 3: flush write buffer opportunistically.
         //
         // The socket is non-blocking, so this is a plain write: bytes the
         // socket refuses stay queued and `write_buf` is simply still
         // non-empty afterwards. No timeout arm -- an `Err` here is the
-        // socket's own failure. Once closure has been published the
-        // connection owes the transport no further writes (steps 3 and 4);
-        // later polls only drain events and observe the terminal read result.
-        if !state.closed_signaled && !state.write_buf.is_empty() {
+        // socket's own failure.
+        if !state.write_buf.is_empty() {
             match try_flush_write_buf(&mut state.write_buf, transport) {
                 Ok(()) => {
                     if state.write_buf.is_empty() {
@@ -807,12 +819,11 @@ pub fn poll<T: BlockingTransport>(
         use crate::DFlag;
         let tick_interval = state.tick.tick_interval();
         let now2 = state.tick.clock_now();
-        let tick_due = now2 >= state.last_write_at + tick_interval;
+        let tick_due = now2.saturating_duration_since(state.last_write_at) >= tick_interval;
         let peer_is_hidden = !state.negotiated_flags.contains(DFlag::Published);
         let nothing_read_since_last_tick =
             state.bytes_received == state.bytes_received_at_last_tick;
-        let should_tick = !state.closed_signaled
-            && tick_due
+        let should_tick = tick_due
             && (state.write_buf.is_empty() || (peer_is_hidden && nothing_read_since_last_tick));
         if should_tick {
             let tick_bytes = state
@@ -2095,14 +2106,16 @@ mod tests {
         assert_eq!(&*transport.written.borrow(), &payload[..6]);
     }
 
-    /// Once closure is published, `poll` writes nothing more: neither the
-    /// queued bytes nor a due tick reach the transport.
+    /// Once closure is published, `poll` does no transport I/O at all: the
+    /// queued flush, a due tick, and a pending inbound tick are all left
+    /// alone, and no event follows `Closed`.
     #[test]
-    fn poll_after_closure_does_not_write_to_the_transport() {
+    fn poll_after_closure_does_no_transport_io() {
         let t0 = Instant::now();
         let (clock, shared) = FakeClock::new(t0);
         let mut state = make_state(DFlags::default(), clock, t0);
-        let mut transport = ScriptedTransport::idle();
+        // An inbound tick frame is waiting on the transport.
+        let mut transport = ScriptedTransport::with_read(vec![0, 0, 0, 0]);
         let wakeup = test_wakeup_pipe();
         state.write_buf.extend_from_slice(&[1, 2, 3]);
         state.mark_closed(crate::NodeDownReason::ConnectionClosed);
@@ -2118,16 +2131,25 @@ mod tests {
         )
         .expect("the first poll delivers the Closed event");
         assert!(
-            first.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
-            "got {first:?}"
+            matches!(first.as_slice(), [DistEvent::Closed { .. }]),
+            "only Closed is delivered; got {first:?}"
         );
-        let _ = poll(
+        let second = poll(
             &mut state,
             &mut transport,
             wakeup.rx.as_fd(),
             Duration::from_millis(10),
         );
+        assert!(
+            matches!(second, Err(DriverError::Closed)),
+            "the second poll reports the closed connection; got {second:?}"
+        );
 
+        assert_eq!(
+            transport.read_queue.borrow().len(),
+            1,
+            "a closed connection must not read the transport"
+        );
         assert_eq!(
             &*transport.written.borrow(),
             &Vec::<u8>::new(),
@@ -2136,24 +2158,32 @@ mod tests {
         assert_eq!(&state.write_buf[..], &[1, 2, 3]);
     }
 
-    /// An unrepresentable `net_ticktime` saturates the dead-peer deadline
-    /// instead of panicking in `Instant` arithmetic.
-    #[test]
-    fn unrepresentable_net_ticktime_does_not_panic_the_constructor() {
-        let t0 = Instant::now();
-        let (clock, _shared) = FakeClock::new(t0);
-        let mut state = make_state(DFlags::default(), clock, t0);
-        state
-            .set_net_ticktime(Duration::MAX)
-            .expect("the tick ratio is valid");
-        assert!(state.not_responding_at >= t0);
+    /// The latest whole-second offset from `base` that `Instant` can hold.
+    fn latest_whole_second_instant(base: Instant) -> Instant {
+        let (mut lo, mut hi) = (0_u64, u64::MAX / 2);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if base.checked_add(Duration::from_secs(mid)).is_some() {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        base + Duration::from_secs(lo)
+    }
 
+    /// A clock at the edge of `Instant`'s range saturates the dead-peer
+    /// deadline in the constructor and `set_net_ticktime`, and `poll` (with
+    /// default tick settings) neither panics nor sends a spurious tick.
+    #[test]
+    fn extreme_clock_does_not_panic_the_constructor_or_poll() {
+        let far = latest_whole_second_instant(Instant::now());
+        let (clock, _shared) = FakeClock::new(far);
         let tick = TickConfig {
-            net_ticktime: Duration::MAX,
-            tick_intensity: 4,
+            clock_source: Some(Arc::new(clock)),
             ..Default::default()
         };
-        let fresh = BlockingDistState::new(
+        let mut state = BlockingDistState::new(
             Connection::establish(DFlags::default(), 1, 7),
             PeerInfo {
                 name: NodeName::parse("peer@127.0.0.1").expect("valid"),
@@ -2161,11 +2191,30 @@ mod tests {
             },
             DFlags::default(),
             tick,
-            t0,
+            far,
             NodeName::parse("local@127.0.0.1").expect("valid"),
             1,
         );
-        assert!(fresh.not_responding_at > t0);
+        assert_eq!(
+            state.not_responding_at, far,
+            "the deadline falls back to now"
+        );
+        state
+            .set_net_ticktime(Duration::MAX)
+            .expect("the tick ratio is valid");
+
+        let mut transport = ScriptedTransport::idle();
+        let wakeup = test_wakeup_pipe();
+        use std::os::unix::io::AsFd;
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("poll at the edge of the clock range");
+        assert!(events.is_empty(), "got {events:?}");
+        assert_eq!(&*transport.written.borrow(), &Vec::<u8>::new());
     }
 
     // -----------------------------------------------------------------------

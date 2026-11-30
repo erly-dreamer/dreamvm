@@ -38,13 +38,13 @@ use crate::rpc::{LocalCaller, Rpc};
 use crate::{Adapter, AdapterWaker, DFlag, DistEvent, NodeDownReason};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use erly_symbols::NodeName;
-use rand::{Rng as _, SeedableRng as _};
 
 use crate::pool::blocking::error::{ConnectError, PoolError};
 use crate::pool::blocking::types::{
     FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerSnapshot, PeerState, PoolConfig,
     PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
 };
+use crate::pool::types::sample_jitter;
 
 // ---------------------------------------------------------------------------
 // Long poll timeout inside worker.
@@ -457,7 +457,8 @@ where
                         at: now,
                     },
                 );
-                let new_state = make_reconnect_state(config, attempt, PeerFailure::Connect(e), now);
+                let new_state =
+                    make_reconnect_state(config, node, attempt, PeerFailure::Connect(e), now);
                 emit_state_transition(
                     events,
                     snapshot_slot,
@@ -524,7 +525,8 @@ where
                     at: now,
                 },
             );
-            let new_state = make_reconnect_state(config, attempt, PeerFailure::Connect(e), now);
+            let new_state =
+                make_reconnect_state(config, node, attempt, PeerFailure::Connect(e), now);
             emit_state_transition(
                 events,
                 snapshot_slot,
@@ -615,7 +617,7 @@ where
                         at: now,
                     },
                 );
-                let ns = make_reconnect_state(config, 1, PeerFailure::Down(reason), now);
+                let ns = make_reconnect_state(config, node, 1, PeerFailure::Down(reason), now);
                 emit_state_transition(
                     events,
                     snapshot_slot,
@@ -680,7 +682,7 @@ where
                     at: now,
                 },
             );
-            let ns = make_reconnect_state(config, 1, PeerFailure::Down(peer_reason), now);
+            let ns = make_reconnect_state(config, node, 1, PeerFailure::Down(peer_reason), now);
             emit_state_transition(
                 events,
                 snapshot_slot,
@@ -768,7 +770,7 @@ where
                     at: now,
                 },
             );
-            let ns = make_reconnect_state(config, 1, PeerFailure::Down(reason), now);
+            let ns = make_reconnect_state(config, node, 1, PeerFailure::Down(reason), now);
             emit_state_transition(
                 events,
                 snapshot_slot,
@@ -840,11 +842,12 @@ fn update_snapshot(
 
 fn make_reconnect_state(
     config: &PoolConfig,
+    node: &NodeName,
     attempt: u32,
     error: PeerFailure,
     now: Instant,
 ) -> WorkerState {
-    let jitter = sample_jitter_rand(config.jitter_seed, attempt);
+    let jitter = sample_jitter(config.jitter_seed, node, attempt);
     match compute_next_state(&config.reconnect, attempt, error.clone(), now, jitter) {
         NextReconnect::Reconnecting {
             attempt: a,
@@ -1825,6 +1828,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         peer_config.reconnect = reconnect.clone();
         let next_state = make_reconnect_state(
             &peer_config,
+            &node,
             active_attempt,
             PeerFailure::Down(PeerDownReason::Panicked(payload)),
             at,
@@ -2015,23 +2019,6 @@ fn compute_next_state(
                 last_error,
             }
         }
-    }
-}
-
-/// Uniform sample in `[0, 1)` for the reconnect delay.
-///
-/// Without a seed each call draws from the OS-seeded thread RNG. With a seed
-/// the sample is a pure function of `(seed, attempt)`: a reproducible
-/// sequence over a peer's attempts that does not depend on how worker
-/// threads interleave. (A single shared generator would reorder under
-/// thread scheduling and defeat the seed's purpose.)
-fn sample_jitter_rand(seed: Option<u64>, attempt: u32) -> f32 {
-    match seed {
-        Some(s) => {
-            let mut rng = rand::rngs::SmallRng::seed_from_u64(s.wrapping_add(u64::from(attempt)));
-            rng.random()
-        }
-        None => rand::rng().random(),
     }
 }
 
@@ -2764,33 +2751,27 @@ mod tests {
     }
 
     #[test]
-    fn seeded_jitter_is_reproducible_and_varies_by_attempt() {
-        assert_eq!(
-            sample_jitter_rand(Some(7), 3),
-            sample_jitter_rand(Some(7), 3)
-        );
-        let samples: Vec<f32> = (1..=8).map(|a| sample_jitter_rand(Some(7), a)).collect();
-        assert!(
-            samples.windows(2).any(|w| w[0] != w[1]),
-            "a seeded sequence must advance across attempts: {samples:?}"
-        );
-        assert!(samples.iter().all(|s| (0.0..1.0).contains(s)));
-    }
-
-    #[test]
     fn join_worker_until_times_out_on_held_worker() {
         let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        // The worker blocks until released; its own timeout only keeps a
+        // failing test from leaking the thread.
         let worker = thread::spawn(move || {
-            let _ = release_rx.recv();
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
         });
 
-        // The worker blocks on the channel until released, so the deadline
-        // is the only thing that can end the join.
-        assert_eq!(
-            join_worker_until(worker, Instant::now() + Duration::from_millis(20)),
-            WorkerJoin::TimedOut
-        );
+        let started = Instant::now();
+        let outcome = join_worker_until(worker, Instant::now() + Duration::from_millis(20));
+        let elapsed = started.elapsed();
         drop(release_tx);
+
+        // The deadline is the only thing that can end the join. The ceiling
+        // is far above the 20 ms deadline (loaded hosts) but well below the
+        // worker's 30 s hold, so a helper that waits for the worker fails.
+        assert_eq!(outcome, WorkerJoin::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the timed join must not wait for the worker: {elapsed:?}"
+        );
     }
 
     #[test]

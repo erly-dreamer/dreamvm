@@ -245,8 +245,8 @@ pub struct TlsConfig {
     pub server_name_override: Option<ServerName<'static>>,
     /// Allowed TLS protocol versions.
     ///
-    /// Default: `[TLSv1.2]` (matches OTP `inet_tls_dist` distribution
-    /// default; TLS 1.3 is opt-in). Set explicitly to include
+    /// Default for the config helpers: `[TLSv1.2]` (TLS 1.3 is opt-in; OTP's
+    /// own `inet_tls_dist` default is TLS 1.3 then 1.2). Set explicitly to include
     /// `&rustls::version::TLS13` to opt in. An empty list selects no
     /// protocols and is rejected by the config builders with
     /// [`ConfigError::InvalidPolicy`] rather than silently substituted.
@@ -287,8 +287,8 @@ pub struct TlsServerConfig {
     pub server_private_key: PrivateKeyDer<'static>,
     /// Allowed TLS protocol versions.
     ///
-    /// Default: `[TLSv1.2]` (matches OTP `inet_tls_dist` distribution
-    /// default; TLS 1.3 is opt-in). Set explicitly to include
+    /// Default for the config helpers: `[TLSv1.2]` (TLS 1.3 is opt-in; OTP's
+    /// own `inet_tls_dist` default is TLS 1.3 then 1.2). Set explicitly to include
     /// `&rustls::version::TLS13` to opt in. An empty list selects no
     /// protocols and is rejected by the config builders with
     /// [`ConfigError::InvalidPolicy`] rather than silently substituted.

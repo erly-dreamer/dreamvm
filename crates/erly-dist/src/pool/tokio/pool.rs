@@ -25,11 +25,11 @@ use erly_symbols::NodeName;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
-use rand::{Rng as _, SeedableRng as _};
 
 use crate::pool::tokio::actor::{ActorRequest, PeerActor, make_with_peer_request};
 use crate::pool::tokio::coordinator::{CoordinatorId, run_coordinator};
 use crate::pool::tokio::layout::PoolLayout;
+use crate::pool::types::sample_jitter;
 
 type Connector<A> = dyn Fn(&NodeName) -> Pin<Box<dyn Future<Output = Result<A, ConnectError>> + Send>>
     + Send
@@ -1412,7 +1412,7 @@ fn on_connect_failure_inner<A>(
     let failure = PeerFailure::Connect(error.clone());
 
     let mut inner_g = inner.lock().unwrap();
-    let jitter_rand = sample_jitter_rand(inner_g.config.jitter_seed);
+    let jitter_rand = sample_jitter(inner_g.config.jitter_seed, node, attempt);
     let Some(entry) = inner_g.peers.get_mut(node) else {
         return;
     };
@@ -1509,7 +1509,7 @@ fn on_peer_exit_inner<A>(
     let failure = PeerFailure::Down(reason.clone());
 
     let mut inner_g = inner.lock().unwrap();
-    let jitter_rand = sample_jitter_rand(inner_g.config.jitter_seed);
+    let jitter_rand = sample_jitter(inner_g.config.jitter_seed, &node, 1);
     let Some(entry) = inner_g.peers.get_mut(&node) else {
         return;
     };
@@ -1849,16 +1849,6 @@ fn compute_next_state(
     }
 }
 
-fn sample_jitter_rand(seed: Option<u64>) -> f32 {
-    match seed {
-        Some(s) => {
-            let mut rng = rand::rngs::SmallRng::seed_from_u64(s);
-            rng.random()
-        }
-        None => rand::rng().random(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Peer body wrapper
 // ---------------------------------------------------------------------------
@@ -2167,6 +2157,7 @@ mod tests {
 
     #[test]
     fn exponential_reconnect_attempt_saturates_at_u32_max() {
+        let now = Instant::now();
         let state = compute_next_state(
             &ReconnectPolicy::ExponentialBackoff {
                 initial: Duration::from_millis(1),
@@ -2177,12 +2168,21 @@ mod tests {
             },
             u32::MAX,
             PeerFailure::Connect(ConnectError::message("still down")),
-            Instant::now(),
+            now,
             0.0,
         );
 
         match state {
-            NextState::Reconnecting { attempt, .. } => assert_eq!(attempt, u32::MAX),
+            NextState::Reconnecting {
+                attempt,
+                next_try_at,
+                ..
+            } => {
+                assert_eq!(attempt, u32::MAX);
+                // An exponent past `i32::MAX` must stay at the cap, not wrap
+                // negative and collapse the delay.
+                assert_eq!(next_try_at - now, Duration::from_secs(1));
+            }
             NextState::Failed => panic!("unlimited retries should keep reconnecting"),
         }
     }

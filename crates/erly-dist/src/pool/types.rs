@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use erly_symbols::NodeName;
+use rand::{Rng as _, SeedableRng as _};
 
 use crate::pool::error::ConnectError;
 
@@ -509,6 +510,28 @@ pub enum SkipReason {
     Removed,
 }
 
+/// Uniform sample in `[0, 1)` for one reconnect delay.
+///
+/// Without a seed each call draws from the OS-seeded thread RNG. With a seed
+/// the sample is a pure function of `(seed, peer, attempt)`: reproducible for
+/// a fixed seed, different across a peer's attempts and across peers, and
+/// independent of how worker threads or tasks interleave.
+pub(crate) fn sample_jitter(seed: Option<u64>, node: &NodeName, attempt: u32) -> f32 {
+    match seed {
+        Some(seed) => {
+            // FNV-1a over the peer name keeps the mix stable across Rust
+            // releases (unlike `DefaultHasher`).
+            let mut mixed = seed ^ 0xcbf2_9ce4_8422_2325;
+            for byte in node.as_str().bytes() {
+                mixed = (mixed ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let mixed = mixed.wrapping_add(u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            rand::rngs::SmallRng::seed_from_u64(mixed).random()
+        }
+        None => rand::rng().random(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ShutdownResult
 // ---------------------------------------------------------------------------
@@ -572,5 +595,29 @@ mod tests {
         };
 
         assert_eq!(result.clone(), result);
+    }
+
+    #[test]
+    fn seeded_jitter_is_reproducible_and_varies_by_attempt_and_peer() {
+        let a = node("a@localhost");
+        let b = node("b@localhost");
+        assert_eq!(
+            sample_jitter(Some(7), &a, 3),
+            sample_jitter(Some(7), &a, 3),
+            "a fixed (seed, peer, attempt) reproduces its sample"
+        );
+        let by_attempt: Vec<f32> = (1..=8).map(|n| sample_jitter(Some(7), &a, n)).collect();
+        assert!(
+            by_attempt.windows(2).all(|w| w[0] != w[1]),
+            "consecutive attempts draw different samples: {by_attempt:?}"
+        );
+        let by_peer = [sample_jitter(Some(7), &a, 1), sample_jitter(Some(7), &b, 1)];
+        assert_ne!(by_peer[0], by_peer[1], "peers at one attempt must differ");
+        assert_ne!(
+            sample_jitter(Some(7), &a, 1),
+            sample_jitter(Some(8), &a, 1),
+            "the seed matters"
+        );
+        assert!(by_attempt.iter().all(|s| (0.0..1.0).contains(s)));
     }
 }
