@@ -4,7 +4,10 @@ main(_) ->
     Parent = self(),
     Controllers = [spawn(fun() -> ctrl(Parent) end) || _ <- lists:seq(1, 8)],
     [C ! go || C <- Controllers],
-    io:format("~p~n", [collect(8, 0)]).
+    Total = collect(8, 0),
+    %% 8 controllers x 20000 spawns x a 5-element record.
+    800000 = Total,
+    io:format("~p~n", [Total]).
 ctrl(Parent) ->
     receive go -> ok end,
     N = lists:foldl(fun(I, Acc) ->
