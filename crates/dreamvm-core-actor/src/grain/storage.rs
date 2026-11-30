@@ -86,6 +86,12 @@ pub enum JournalRecord {
     },
     /// Final turn commit marker with serialized reply bytes.
     TurnCommit { turn_seq: u64, reply_bytes: Vec<u8> },
+    /// Final marker of a turn whose handler failed. Replay skips the turn, so its state
+    /// changes never return; a retry of its request gets `reply_bytes` when it has one.
+    TurnAbort {
+        turn_seq: u64,
+        reply_bytes: Option<Vec<u8>>,
+    },
 }
 
 impl JournalRecord {
@@ -95,19 +101,20 @@ impl JournalRecord {
         match *self {
             Self::TurnStart { turn_seq, .. }
             | Self::EffectCompletion { turn_seq, .. }
-            | Self::TurnCommit { turn_seq, .. } => turn_seq,
+            | Self::TurnCommit { turn_seq, .. }
+            | Self::TurnAbort { turn_seq, .. } => turn_seq,
         }
     }
 
     /// Monotonic within-turn ordering key: `0` for `TurnStart`, `effect_idx + 1` for
-    /// `EffectCompletion`, `u32::MAX` for `TurnCommit`. Storage reserves the
+    /// `EffectCompletion`, `u32::MAX` for `TurnCommit` and `TurnAbort`. Storage reserves the
     /// two highest effect ordinals so they cannot overlap the commit position.
     #[must_use]
     pub const fn step_order(&self) -> u32 {
         match *self {
             Self::TurnStart { .. } => 0,
             Self::EffectCompletion { effect_idx, .. } => effect_idx.saturating_add(1),
-            Self::TurnCommit { .. } => u32::MAX,
+            Self::TurnCommit { .. } | Self::TurnAbort { .. } => u32::MAX,
         }
     }
 }
@@ -286,9 +293,10 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     fn has_state(&self, key: &GrainKey) -> Result<bool, StorageError>;
 
     /// Atomically bump `max_epoch` (fencing off any stale in-flight writer) and discard
-    /// `snapshot`, `journal`, `reminders`, and `branches` for `key`, retaining only the
-    /// `u64` monotonic `max_epoch` fence so future activations of `key` start fresh at a
-    /// strictly higher epoch with zero retained payload allocations.
+    /// `snapshot`, `journal`, `reminders`, and `branches` for `key`, so future activations
+    /// of `key` start fresh at a strictly higher epoch. The record keeps only the
+    /// monotonic `max_epoch` fence and the IDs of branches already merged, so a late write
+    /// of a merged branch still fails with [`StorageError::BranchSealed`].
     ///
     /// A grain host calls this while `key` is reserved against activation, so an
     /// implementation must not activate or call that same grain from inside `purge_grain`;

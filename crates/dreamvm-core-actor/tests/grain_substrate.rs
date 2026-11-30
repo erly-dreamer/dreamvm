@@ -1904,6 +1904,84 @@ fn fs_wal_rejects_a_frame_in_the_wrong_shard() {
     ));
 }
 
+/// An aborted turn survives a WAL reopen, is not replayed, and leaves only its reply in the
+/// request dedup ring; a turn after it replays as usual.
+#[test]
+fn aborted_turn_is_skipped_on_replay_and_keeps_its_reply() {
+    let dir = TempDirGuard::new("turn_abort");
+    let wal = FsWalGrainStore::open(&dir.0).unwrap();
+    let mem = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("abort", b"a");
+    let start = |turn_seq, request_id| JournalRecord::TurnStart {
+        turn_seq,
+        schema: 1,
+        request_id,
+        kind: JournalTurnKind::Call,
+        payload: vec![turn_seq as u8],
+    };
+    let journal = [
+        start(1, Some(RequestId(7))),
+        JournalRecord::EffectCompletion {
+            turn_seq: 1,
+            effect_idx: 0,
+            result_bytes: vec![9],
+        },
+        JournalRecord::TurnAbort {
+            turn_seq: 1,
+            reply_bytes: Some(b"refused".to_vec()),
+        },
+        start(2, Some(RequestId(8))),
+        JournalRecord::TurnAbort {
+            turn_seq: 2,
+            reply_bytes: None,
+        },
+        start(3, None),
+    ];
+    for store in [&mem as &dyn GrainStorageAdapter, &wal] {
+        store.fence_bump_and_load(&key, 0).unwrap();
+        store.append_journal(&key, 1, &journal).unwrap();
+    }
+    drop(wal);
+    let wal = FsWalGrainStore::open(&dir.0).unwrap();
+    for store in [&mem as &dyn GrainStorageAdapter, &wal] {
+        let loaded = store.fence_bump_and_load(&key, 1).unwrap();
+        assert_eq!(loaded.journal, journal);
+        let (mut cursor, mut dedup) = JournalReplayCursor::from_loaded(&loaded, 4).unwrap();
+        assert_eq!(dedup.lookup(RequestId(7)).as_deref(), Some(&b"refused"[..]));
+        assert!(dedup.lookup(RequestId(8)).is_none());
+        assert_eq!(cursor.last_turn_seq(), 3);
+        let resumed = cursor.begin_next_replay_turn().expect("tail turn");
+        assert_eq!((resumed.turn_seq, resumed.committed_reply), (3, None));
+        assert!(cursor.begin_next_replay_turn().is_none());
+    }
+
+    let abort = JournalRecord::TurnAbort {
+        turn_seq: 2,
+        reply_bytes: None,
+    };
+    let commit = JournalRecord::TurnCommit {
+        turn_seq: 2,
+        reply_bytes: Vec::new(),
+    };
+    let mut loaded = dreamvm_core_actor::grain::LoadedGrainRecord {
+        epoch: 1,
+        snapshot: None,
+        journal: Vec::new(),
+        reminders: Vec::new(),
+    };
+    for journal in [
+        vec![abort.clone()],
+        vec![start(2, None), commit, abort.clone()],
+        vec![start(2, None), abort.clone(), abort],
+    ] {
+        loaded.journal = journal;
+        assert!(matches!(
+            JournalReplayCursor::from_loaded(&loaded, 0),
+            Err(GrainError::Storage(StorageError::CorruptData(_)))
+        ));
+    }
+}
+
 #[test]
 fn replay_rejects_bad_turn_relationships_above_snapshot_frontier() {
     let start = JournalRecord::TurnStart {

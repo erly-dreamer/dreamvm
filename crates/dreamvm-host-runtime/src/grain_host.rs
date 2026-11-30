@@ -2265,10 +2265,7 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                 }
             }
             GrainEnvelope::EvictWithoutPassivate { done } => {
-                self.alive.store(false, Ordering::Release);
-                self.ctx
-                    .host
-                    .remove_sync_resident(&self.ctx.key, self.ctx.epoch, self.identity());
+                self.stop_activation();
                 if let Some(d) = done {
                     d.resolve(Ok(Vec::new()));
                 }
@@ -2391,6 +2388,81 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         )
     }
 
+    /// Commit the live main-copy turn. If its commit cannot be written the activation stops,
+    /// so no later turn follows the open one and the next activation resumes it.
+    fn commit_live_turn(&self, should_journal: bool, reply_bytes: &[u8]) -> Result<(), GrainError> {
+        let ctx = &self.ctx;
+        let committed = ctx
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finish_turn(
+                &ctx.key,
+                ctx.epoch,
+                ctx.options.durability,
+                should_journal,
+                ctx.store.as_ref(),
+                reply_bytes,
+            );
+        if committed.is_err() {
+            self.stop_activation();
+        }
+        committed.map(drop)
+    }
+
+    /// Close the live main-copy turn whose handler failed with `err`, journaling the abort
+    /// so recovery skips the turn. Returns the turn's error, or the storage error when the
+    /// abort cannot be written; the activation then stops and the next one resumes the turn.
+    fn abort_live_turn(&self, should_journal: bool, err: GrainError) -> GrainError {
+        let ctx = &self.ctx;
+        let aborted = ctx
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .abort_turn(
+                &ctx.key,
+                ctx.epoch,
+                ctx.options.durability,
+                should_journal,
+                ctx.store.as_ref(),
+                None,
+            );
+        match aborted {
+            Ok(_) => err,
+            Err(write_err) => {
+                self.stop_activation();
+                write_err
+            }
+        }
+    }
+
+    /// A failed branch write drops the turn's branch state: a main copy's next branch turn
+    /// starts again from the stored branch, and a branch activation stops.
+    fn drop_failed_branch_turn(&self) {
+        if self.branch.is_some() {
+            self.stop_activation();
+        } else if let Some((_, main)) = self
+            .main_aside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            *self
+                .ctx
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = main;
+        }
+    }
+
+    /// Stop this activation without passivating it: later calls activate the grain again.
+    fn stop_activation(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.ctx
+            .host
+            .remove_sync_resident(&self.ctx.key, self.ctx.epoch, self.identity());
+    }
+
     fn compact_primary_snapshot_if_requested(&self) -> Result<(), GrainError> {
         if !self.ctx.snapshot_on_commit.swap(false, Ordering::AcqRel) {
             return Ok(());
@@ -2473,21 +2545,24 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner),
             );
-            self.ctx.host.commit_minority_branch_turn(
-                self.ctx.store.as_ref(),
-                &self.ctx.key,
-                branch_id,
-                self.ctx.options.schema,
-                state_bytes,
-                should_journal.then_some((
-                    JournalTurnKind::Call,
-                    request_id,
-                    payload.to_vec(),
-                    recorded_effects,
-                    reply_bytes.clone(),
-                )),
-                current_epoch_ms(),
-            )?;
+            self.ctx
+                .host
+                .commit_minority_branch_turn(
+                    self.ctx.store.as_ref(),
+                    &self.ctx.key,
+                    branch_id,
+                    self.ctx.options.schema,
+                    state_bytes,
+                    should_journal.then_some((
+                        JournalTurnKind::Call,
+                        request_id,
+                        payload.to_vec(),
+                        recorded_effects,
+                        reply_bytes.clone(),
+                    )),
+                    current_epoch_ms(),
+                )
+                .inspect_err(|_| self.drop_failed_branch_turn())?;
             if let Some(req_id) = request_id {
                 self.ctx
                     .dedup_ring
@@ -2517,21 +2592,14 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 }],
             )?;
         }
-        let req: G::Call = decode_grain_bytes(payload)?;
-        let reply_val = G::handle_call(req, &self.ctx)?;
-        let reply_bytes = encode_grain_bytes(&reply_val)?;
-        self.ctx
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finish_turn(
-                &self.ctx.key,
-                self.ctx.epoch,
-                self.ctx.options.durability,
-                should_journal,
-                self.ctx.store.as_ref(),
-                &reply_bytes,
-            )?;
+        let handled = decode_grain_bytes(payload)
+            .and_then(|req| G::handle_call(req, &self.ctx))
+            .and_then(|reply| encode_grain_bytes(&reply));
+        let reply_bytes = match handled {
+            Ok(bytes) => bytes,
+            Err(err) => return Err(self.abort_live_turn(should_journal, err)),
+        };
+        self.commit_live_turn(should_journal, &reply_bytes)?;
         if let Some(req_id) = request_id {
             self.ctx
                 .dedup_ring
@@ -2582,21 +2650,25 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner),
             );
-            return self.ctx.host.commit_minority_branch_turn(
-                self.ctx.store.as_ref(),
-                &self.ctx.key,
-                branch_id,
-                self.ctx.options.schema,
-                state_bytes,
-                should_journal.then_some((
-                    JournalTurnKind::Cast,
-                    None,
-                    payload.to_vec(),
-                    recorded_effects,
-                    Vec::new(),
-                )),
-                current_epoch_ms(),
-            );
+            return self
+                .ctx
+                .host
+                .commit_minority_branch_turn(
+                    self.ctx.store.as_ref(),
+                    &self.ctx.key,
+                    branch_id,
+                    self.ctx.options.schema,
+                    state_bytes,
+                    should_journal.then_some((
+                        JournalTurnKind::Cast,
+                        None,
+                        payload.to_vec(),
+                        recorded_effects,
+                        Vec::new(),
+                    )),
+                    current_epoch_ms(),
+                )
+                .inspect_err(|_| self.drop_failed_branch_turn());
         }
 
         let turn_seq = self
@@ -2618,20 +2690,11 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 }],
             )?;
         }
-        let msg: G::Cast = decode_grain_bytes(payload)?;
-        G::handle_cast(msg, &self.ctx)?;
-        self.ctx
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finish_turn(
-                &self.ctx.key,
-                self.ctx.epoch,
-                self.ctx.options.durability,
-                should_journal,
-                self.ctx.store.as_ref(),
-                &[],
-            )?;
+        let handled = decode_grain_bytes(payload).and_then(|msg| G::handle_cast(msg, &self.ctx));
+        if let Err(err) = handled {
+            return Err(self.abort_live_turn(should_journal, err));
+        }
+        self.commit_live_turn(should_journal, &[])?;
         self.compact_primary_snapshot_if_requested()?;
         Ok(())
     }
@@ -2680,21 +2743,25 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner),
             );
-            return self.ctx.host.commit_minority_branch_turn(
-                self.ctx.store.as_ref(),
-                &self.ctx.key,
-                branch_id,
-                self.ctx.options.schema,
-                state_bytes,
-                should_journal.then_some((
-                    JournalTurnKind::Reminder,
-                    Some(RequestId(reminder_id.as_u128())),
-                    rem_payload,
-                    recorded_effects,
-                    Vec::new(),
-                )),
-                current_epoch_ms(),
-            );
+            return self
+                .ctx
+                .host
+                .commit_minority_branch_turn(
+                    self.ctx.store.as_ref(),
+                    &self.ctx.key,
+                    branch_id,
+                    self.ctx.options.schema,
+                    state_bytes,
+                    should_journal.then_some((
+                        JournalTurnKind::Reminder,
+                        Some(RequestId(reminder_id.as_u128())),
+                        rem_payload,
+                        recorded_effects,
+                        Vec::new(),
+                    )),
+                    current_epoch_ms(),
+                )
+                .inspect_err(|_| self.drop_failed_branch_turn());
         }
 
         let turn_seq = self
@@ -2716,19 +2783,10 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 }],
             )?;
         }
-        G::on_reminder(delivery, &self.ctx)?;
-        self.ctx
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finish_turn(
-                &self.ctx.key,
-                self.ctx.epoch,
-                self.ctx.options.durability,
-                should_journal,
-                self.ctx.store.as_ref(),
-                &[],
-            )?;
+        if let Err(err) = G::on_reminder(delivery, &self.ctx) {
+            return Err(self.abort_live_turn(should_journal, err));
+        }
+        self.commit_live_turn(should_journal, &[])?;
         let acknowledged = self.ctx.host.ack_reminder(
             self.ctx.store.as_ref(),
             &self.ctx.key,
@@ -3098,26 +3156,46 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
             let Some(turn) = next_replay else {
                 break;
             };
-            let reply_bytes = match turn.kind {
+            let handled = (|| match turn.kind {
                 JournalTurnKind::Call => {
                     let req: G::Call = decode_grain_bytes(&turn.payload)?;
                     let rep = G::handle_call(req, &ctx)?;
-                    encode_grain_bytes(&rep)?
+                    encode_grain_bytes(&rep)
                 }
                 JournalTurnKind::Cast => {
                     let msg: G::Cast = decode_grain_bytes(&turn.payload)?;
                     G::handle_cast(msg, &ctx)?;
-                    Vec::new()
+                    Ok(Vec::new())
                 }
                 JournalTurnKind::Reminder => {
                     G::on_reminder(
                         ReminderDelivery::decode_journal_payload(turn.request_id, &turn.payload)?,
                         &ctx,
                     )?;
-                    Vec::new()
+                    Ok(Vec::new())
                 }
-            };
+            })();
             let was_uncommitted = turn.committed_reply.is_none();
+            let reply_bytes = match handled {
+                Ok(bytes) => bytes,
+                // The interrupted last turn failed when it resumed: it aborts like a live
+                // turn. A committed turn that fails on replay fails the activation.
+                Err(_) if was_uncommitted => {
+                    ctx.cursor
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .abort_turn(
+                            &key,
+                            epoch,
+                            options.durability,
+                            true,
+                            self.store.as_ref(),
+                            None,
+                        )?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let (committed_seq, no_more_replay) = {
                 let mut c = ctx.cursor.lock().unwrap_or_else(PoisonError::into_inner);
                 let seq = c.finish_turn(
@@ -3842,27 +3920,43 @@ async fn wake_and_replay_async<G: GrainSpec>(
         let Some(turn) = next_turn else {
             break;
         };
-        let reply_bytes = match turn.kind {
-            JournalTurnKind::Call => {
-                let req: G::Call = decode_grain_bytes(&turn.payload)?;
-                let rep = G::handle_call(req, &boot_ctx).await?;
-                encode_grain_bytes(&rep)?
+        let handled = async {
+            match turn.kind {
+                JournalTurnKind::Call => {
+                    let req: G::Call = decode_grain_bytes(&turn.payload)?;
+                    let rep = G::handle_call(req, &boot_ctx).await?;
+                    encode_grain_bytes(&rep)
+                }
+                JournalTurnKind::Cast => {
+                    let msg: G::Cast = decode_grain_bytes(&turn.payload)?;
+                    G::handle_cast(msg, &boot_ctx).await?;
+                    Ok(Vec::new())
+                }
+                JournalTurnKind::Reminder => {
+                    G::on_reminder(
+                        ReminderDelivery::decode_journal_payload(turn.request_id, &turn.payload)?,
+                        &boot_ctx,
+                    )
+                    .await?;
+                    Ok(Vec::new())
+                }
             }
-            JournalTurnKind::Cast => {
-                let msg: G::Cast = decode_grain_bytes(&turn.payload)?;
-                G::handle_cast(msg, &boot_ctx).await?;
-                Vec::new()
-            }
-            JournalTurnKind::Reminder => {
-                G::on_reminder(
-                    ReminderDelivery::decode_journal_payload(turn.request_id, &turn.payload)?,
-                    &boot_ctx,
-                )
-                .await?;
-                Vec::new()
-            }
-        };
+        }
+        .await;
         let was_uncommitted = turn.committed_reply.is_none();
+        let reply_bytes = match handled {
+            Ok(bytes) => bytes,
+            // The interrupted last turn failed when it resumed: it aborts like a live turn.
+            // A committed turn that fails on replay fails the activation.
+            Err(_) if was_uncommitted => {
+                cursor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .abort_turn(key, epoch, options.durability, true, store.as_ref(), None)?;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let (committed_seq, no_more_replay) = {
             let mut c = cursor.lock().unwrap_or_else(PoisonError::into_inner);
             let seq = c.finish_turn(
@@ -4146,6 +4240,40 @@ async fn run_async_grain_actor<G: GrainSpec>(
                 }
             };
 
+            // A journaled turn left open must not be followed by another turn: the
+            // activation stops, and the next one resumes the turn.
+            let stop_on_open_turn = |err: &GrainError| {
+                *zombie_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(err.clone());
+                zombie_killed.store(true, Ordering::Release);
+            };
+
+            // Close a main-copy turn whose handler failed with a `TurnAbort` record, so
+            // recovery skips it. Returns the turn's error, or the storage error when the
+            // abort cannot be written.
+            let abort_failed_turn = |journal_mode: &TurnJournalMode,
+                                     should_journal: bool,
+                                     err: GrainError|
+             -> GrainError {
+                let TurnJournalMode::Cursor(c) = journal_mode else {
+                    return err;
+                };
+                let aborted = c.lock().unwrap_or_else(PoisonError::into_inner).abort_turn(
+                    &key,
+                    epoch,
+                    options.durability,
+                    should_journal,
+                    store.as_ref(),
+                    None,
+                );
+                match aborted {
+                    Ok(_) => err,
+                    Err(write_err) => {
+                        stop_on_open_turn(&write_err);
+                        write_err
+                    }
+                }
+            };
+
             let commit_reentrant_or_branch = |journal_mode: &TurnJournalMode,
                                               live_guard: &mut LiveTurnGuard,
                                               should_journal: bool,
@@ -4166,7 +4294,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     TurnJournalMode::Cursor(c) => {
                         let _commit_guard =
                             commit_lock.lock().unwrap_or_else(PoisonError::into_inner);
-                        let committed_seq = c
+                        let committed = c
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .finish_turn(
@@ -4176,7 +4304,8 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 should_journal,
                                 store.as_ref(),
                                 reply_bytes,
-                            )?;
+                            );
+                        let committed_seq = committed.inspect_err(stop_on_open_turn)?;
                         if let Some(req_id) = dedup_req_id {
                             dedup_ring
                                 .lock()
@@ -4402,9 +4531,14 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 )?;
                             }
                         }
-                        let req: G::Call = decode_grain_bytes(&payload)?;
-                        let rep = G::handle_call(req, &ctx).await?;
-                        let rep_bytes = encode_grain_bytes(&rep)?;
+                        let handled = async {
+                            let req: G::Call = decode_grain_bytes(&payload)?;
+                            let rep = G::handle_call(req, &ctx).await?;
+                            encode_grain_bytes(&rep)
+                        }
+                        .await;
+                        let rep_bytes = handled
+                            .map_err(|err| abort_failed_turn(&ctx.journal, should_journal, err))?;
                         commit_reentrant_or_branch(
                             &ctx.journal,
                             &mut live_guard,
@@ -4491,8 +4625,13 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 )?;
                             }
                         }
-                        let msg: G::Cast = decode_grain_bytes(&payload)?;
-                        G::handle_cast(msg, &ctx).await?;
+                        let handled = async {
+                            let msg: G::Cast = decode_grain_bytes(&payload)?;
+                            G::handle_cast(msg, &ctx).await
+                        }
+                        .await;
+                        handled
+                            .map_err(|err| abort_failed_turn(&ctx.journal, should_journal, err))?;
                         commit_reentrant_or_branch(
                             &ctx.journal,
                             &mut live_guard,
@@ -4585,7 +4724,9 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 )?;
                             }
                         }
-                        G::on_reminder(delivery, &ctx).await?;
+                        G::on_reminder(delivery, &ctx)
+                            .await
+                            .map_err(|err| abort_failed_turn(&ctx.journal, should_journal, err))?;
                         commit_reentrant_or_branch(
                             &ctx.journal,
                             &mut live_guard,
@@ -8334,7 +8475,8 @@ impl GrainHost {
     /// Evict `key` from in-memory residents (without writing a snapshot), clear its local
     /// scheduled reminders and cached minority branch, and purge its
     /// snapshot/journal/reminders/branches from its backing [`GrainStorageAdapter`] while
-    /// advancing its monotonic fencing epoch.
+    /// advancing its monotonic fencing epoch. The store keeps the IDs of branches already
+    /// merged, so a late write of one still fails with `StorageError::BranchSealed`.
     ///
     /// # Errors
     ///

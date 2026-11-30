@@ -215,11 +215,12 @@ mod async_sdk_tests {
     use dreamvm::codec::{Decode, Encode};
     use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
     use dreamvm::grain::{
-        BranchId, BranchMeta, BranchRecord, DurabilityMode, FsWalGrainStore, GrainCtx, GrainError,
-        GrainKey, GrainOptions, GrainSpec, GrainStorageAdapter, InMemoryGrainStore, JournalRecord,
-        JournalTurnKind, MergeFn, PartitionPolicy, ReentrancyPolicy, ReminderDelivery, ReminderId,
-        ReminderSchedule, RequestId, SnapshotPayloadKind, SnapshotRecord, SyncGrainCtx,
-        SyncGrainSpec, decode_grain_bytes, encode_grain_bytes,
+        BranchId, BranchMeta, BranchRecord, DurabilityMode, FaultAction, FaultOp, FsWalGrainStore,
+        GrainCtx, GrainError, GrainKey, GrainOptions, GrainSpec, GrainStorageAdapter,
+        InMemoryGrainStore, JournalRecord, JournalTurnKind, MergeFn, PartitionPolicy,
+        ReentrancyPolicy, ReminderDelivery, ReminderId, ReminderSchedule, RequestId,
+        SnapshotPayloadKind, SnapshotRecord, SyncGrainCtx, SyncGrainSpec, decode_grain_bytes,
+        encode_grain_bytes,
     };
 
     /// Bound on each wait for a held turn or for a caller that must run while it is held.
@@ -1793,6 +1794,9 @@ mod async_sdk_tests {
     static MID_PERSIST_EFFECTS: AtomicUsize = AtomicUsize::new(0);
     static ARM_MID_PERSIST_CRASH: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
+    /// The store of `MidPersistJournalGrain`, whose next write a simulated crash fails.
+    static MID_PERSIST_STORE: std::sync::OnceLock<Arc<InMemoryGrainStore>> =
+        std::sync::OnceLock::new();
 
     struct MidPersistJournalGrain;
 
@@ -1823,9 +1827,15 @@ mod async_sdk_tests {
                 MID_PERSIST_EFFECTS.fetch_add(1, Ordering::SeqCst);
                 Ok(25_i64)
             })?;
-            // 4. Optional simulated mid-turn crash BEFORE `TurnCommit`!
+            // 4. Optional simulated crash BEFORE `TurnCommit`: the commit write fails, so the
+            // activation stops with the turn still open.
             if ARM_MID_PERSIST_CRASH.swap(false, Ordering::SeqCst) {
-                return Err(GrainError::HandoffFailed("simulated mid-turn crash".into()));
+                MID_PERSIST_STORE.get().expect("store").faults().inject(
+                    Some(FaultOp::AppendJournal),
+                    None,
+                    1,
+                    FaultAction::FailIo("simulated crash before TurnCommit".into()),
+                );
             }
             // 5. Post-`persist()` mutation!
             Ok(ctx.update(|s| {
@@ -1849,7 +1859,9 @@ mod async_sdk_tests {
         let node = vm.node().clone();
         node.register_grain::<InterleaveJournalGrain>(Arc::clone(&store))
             .expect("register InterleaveJournalGrain");
-        node.register_grain::<MidPersistJournalGrain>(Arc::clone(&store))
+        let mid_persist_store =
+            Arc::clone(MID_PERSIST_STORE.get_or_init(|| Arc::new(InMemoryGrainStore::new())));
+        node.register_grain::<MidPersistJournalGrain>(mid_persist_store)
             .expect("register MidPersistJournalGrain");
 
         // --- Part A: Concurrent `Interleave` `Journal` compaction preserves BOTH `RequestId`s! ---

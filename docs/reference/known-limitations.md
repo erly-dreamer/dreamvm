@@ -211,16 +211,6 @@ the default `PartitionPolicy::Consistency`, which rejects minority turns.
 The default `PartitionPolicy::Consistency` is the recommended policy. With
 `Availability`, these cases can count an update twice or lose one:
 
-- An Erlang or Elixir grain whose main copy is active on a node that loses the
-  majority records its branch on top of the main copy's state, so a `merge/3`
-  that adds the branch to the main copy counts the main copy's state twice. A
-  main copy that is not active on the cut-off node is not affected: its branch
-  starts from `activate(Id, fresh)`. Rust `GrainSpec` and `SyncGrainSpec`
-  grains are not affected.
-- An Erlang or Elixir grain with `durability => journal` that merges its
-  branches when it activates saves the merged state before replaying its own
-  journal. If the node crashes before the next save, the grain can come back
-  with only the branch's updates.
 - A call or cast that a cut-off node accepted just before the network healed
   runs on its branch. If it commits after the branch was already merged, it
   fails with `StorageError::BranchSealed` instead of being merged.

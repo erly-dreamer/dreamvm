@@ -236,9 +236,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A turn that returns `Err` is not committed, but state already changed with
-`ctx.update` stays in the live grain until it is reactivated. Do every step that
-can fail first and change local state last, as `Withdraw` does above.
+A turn that returns `Err` is not committed, and recovery skips it, but state
+already changed with `ctx.update` stays in the live grain until it is
+reactivated. Do every step that can fail first and change local state last, as
+`Withdraw` does above.
 
 ### Key `GrainCtx` operations
 
@@ -461,9 +462,10 @@ handle_cast(passivate_now, Count) ->
   ran. A replayed turn that asks for different
   effects than it recorded fails activation with
   `{error, {replay_diverged, TurnSeq}}`. A turn interrupted before it committed
-  replays its recorded effects, runs the rest live, and commits once. If a live
-  effect's result cannot be journaled, the activation stops before the turn
-  commits, and the next activation resumes the turn.
+  replays its recorded effects, runs the rest live, and commits once, or fails
+  like any other turn. If a live effect's result, or the turn's commit, cannot
+  be journaled, the activation stops before the turn commits, and the next
+  activation resumes the turn.
 - `schedule_reminder(Name, Schedule, Payload)` and `cancel_reminder(ReminderId)`:
   manage durable timers from inside a grain turn.
 - `passivate()`: request cooperative passivation after the current turn commits.
@@ -476,6 +478,14 @@ handle_cast(passivate_now, Count) ->
   current code schema in bounded background batches.
 - `info()` and `info(GrainType)`: inspect active counts, activation rates,
   stale-epoch fencing counts, reminder backlogs, and hot grains.
+
+**Failed turns:** a callback that returns `{error, Reason}` or raises fails
+its turn. The caller gets `{error, Reason}` (`{error, {callback_exception,
+Class, Reason}}` for a raise), and the grain keeps the state it had before the
+turn: changes made with `put_state/1` are dropped, unless `persist/1` already
+wrote them to a snapshot or another reentrant turn changed the state meanwhile. Recovery skips the failed turn, and a call retried with the
+same `request_id` gets the same error reply without running again. A failed
+reminder occurrence is delivered again.
 
 **Avoiding lost updates during reentrant BEAM calls:** under
 `reentrancy => none`, only one turn runs at a time, so returning
@@ -593,10 +603,13 @@ state. Calls and casts the branch accepted before the heal still run once, on
 the branch. A branch cannot be moved with `migrate_to`, and draining a node
 leaves its branches in the store.
 
-A Rust grain's branch starts from the stored branch or `initial_state`, so
-`MERGE` sees only what happened while the node was cut off. If the cut-off
+A branch starts from the stored branch, or from `initial_state`
+(`activate(Id, fresh)` for an Erlang or Elixir grain), so `MERGE` and
+`merge/3` see only what happened while the node was cut off. If the cut-off
 node was running the grain's main copy, that copy keeps its own state aside
-while the branch serves, and resumes it after the heal.
+while the branch serves, so calls on the cut-off node see only the branch's
+state. The main copy resumes its own state after the heal, and passivating it
+while cut off saves the main copy, not the branch.
 
 After the heal, call `node.grain_host().reconcile_branches(&key)` (or
 `reconcile_sync_branches` for a `SyncGrainSpec`) on the node that hosts the
@@ -610,8 +623,10 @@ its branch was merged fails with `StorageError::BranchSealed` instead of
 recreating the branch. Calls that arrive after the merge starts wait for it, so
 they see the merged state.
 With `DurabilityMode::None` the merged state lives only in that activation, as
-any `None` grain's state does. Erlang and Elixir grains need no call: their
-main copy folds the stored branches with `merge/3` the next time it activates.
+any `None` grain's state does. Erlang and Elixir grains need no call: the next
+time their main copy activates, it replays its own journal, folds the stored
+branches into the result with `merge/3`, and saves the merged state and deletes
+the branches in one storage operation.
 
 On a standalone node, reconciliation activates the main copy first if it is
 not running. In a cluster it only merges into a main copy that is already

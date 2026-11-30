@@ -304,10 +304,15 @@ configurations without Tokio:
    Each `effect`, `call_grain`, `call_dynamic_grain`, `now_ms`, `persist`,
    `schedule_reminder`, and `cancel_reminder` records an
    `EffectCompletion { turn_seq, effect_idx, result_bytes }`, followed by
-   `TurnCommit { turn_seq, reply_bytes }`. On recovery, committed turns replay
-   deterministically from `latest_snapshot` without re-executing external
-   effects; if the final tail turn crashed before `TurnCommit`, logged effects
-   `0..=k` replay from storage and execution resumes live at step `k + 1`.
+   `TurnCommit { turn_seq, reply_bytes }`, or by
+   `TurnAbort { turn_seq, reply_bytes }` when the handler fails. On recovery,
+   committed turns replay deterministically from `latest_snapshot` without
+   re-executing external effects, and aborted turns are skipped (an Erlang or
+   Elixir call's `{error, Reason}` reply stays in the dedup ring); if the final
+   tail turn crashed before either record, logged effects `0..=k` replay from
+   storage and execution resumes live at step `k + 1`. If the commit or abort
+   record cannot be written, the activation stops, and the next activation
+   resumes the turn.
 3. **Wake and schema upcast order:** on wake, `GrainHost` compares stored
    `snap.schema` against `options.schema`. If `stored > code`, activation fails
    with `GrainError::NewerSchema { stored, code }`. If `stored < code`,

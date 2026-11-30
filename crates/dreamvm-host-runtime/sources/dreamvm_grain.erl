@@ -53,6 +53,7 @@
     '__actor_set_branch_replay__'/3,
     '__actor_commit_merged_branches__'/3,
     '__actor_init_state__'/2,
+    '__actor_enter_branch__'/3,
     '__actor_begin_replay_turn__'/2,
     '__actor_finish_replay_turn__'/4,
     '__actor_mark_ready__'/1,
@@ -539,16 +540,25 @@ boot_activate_and_replay(
         {error, _} = Err ->
             Err;
         {ok, BaseState} ->
-            case
-                reconcile_branches_if_any(
-                    InitToken, Module, IdTerm, TargetSchema, BaseState, BranchesSpec, []
-                )
-            of
-                {error, _} = BErr ->
-                    BErr;
-                {ok, PostMergeState} ->
-                    ok = '__actor_init_state__'(InitToken, PostMergeState),
-                    replay_committed_turns(InitToken, Module, TargetSchema, ReplayTurns)
+            ok = '__actor_init_state__'(InitToken, BaseState),
+            case replay_committed_turns(InitToken, Module, TargetSchema, ReplayTurns) of
+                ok when BranchesSpec =:= [] ->
+                    ok;
+                ok ->
+                    %% Branches merge into the fully recovered main copy, so the merged
+                    %% snapshot covers every journal turn it prunes.
+                    case
+                        reconcile_branches_if_any(
+                            InitToken, Module, IdTerm, TargetSchema, state(), BranchesSpec, []
+                        )
+                    of
+                        {ok, MergedState} ->
+                            '__actor_init_state__'(InitToken, MergedState);
+                        {error, _} = BErr ->
+                            BErr
+                    end;
+                {error, _} = RErr ->
+                    RErr
             end
     end.
 
@@ -644,39 +654,40 @@ reconcile_branches_if_any(
         false ->
             {error, missing_merge_handler};
         true ->
-            case restore_and_activate_one(Module, IdTerm, TargetSchema, BranchRestored) of
-                {error, _} = Err ->
-                    Err;
-                {ok, BranchBase} ->
-                    case
-                        fold_branch_turns(
-                            InitToken, Module, TargetSchema, BranchBase, BranchTurns
-                        )
-                    of
-                        {error, _} = FErr ->
-                            FErr;
-                        {ok, FoldedBranchState} ->
-                            try Module:merge(WinnerState, FoldedBranchState, BranchMeta) of
-                                {ok, NextWinner} ->
-                                    reconcile_branches_if_any(
-                                        InitToken,
-                                        Module,
-                                        IdTerm,
-                                        TargetSchema,
-                                        NextWinner,
-                                        Rest,
-                                        [BranchIdBin | MergedIdsAcc]
-                                    );
-                                {error, Reason} ->
-                                    {error, Reason};
-                                Other ->
-                                    {error, {bad_merge_return, Other}}
-                            catch
-                                Class:Reason:_Stack ->
-                                    {error, {merge_exception, Class, Reason}}
-                            end
+            case
+                restore_branch(InitToken, Module, IdTerm, TargetSchema, BranchRestored, BranchTurns)
+            of
+                {error, _} = FErr ->
+                    FErr;
+                {ok, FoldedBranchState} ->
+                    try Module:merge(WinnerState, FoldedBranchState, BranchMeta) of
+                        {ok, NextWinner} ->
+                            reconcile_branches_if_any(
+                                InitToken,
+                                Module,
+                                IdTerm,
+                                TargetSchema,
+                                NextWinner,
+                                Rest,
+                                [BranchIdBin | MergedIdsAcc]
+                            );
+                        {error, Reason} ->
+                            {error, Reason};
+                        Other ->
+                            {error, {bad_merge_return, Other}}
+                    catch
+                        Class:Reason:_Stack ->
+                            {error, {merge_exception, Class, Reason}}
                     end
             end
+    end.
+
+restore_branch(InitToken, Module, IdTerm, TargetSchema, BranchRestored, BranchTurns) ->
+    case restore_and_activate_one(Module, IdTerm, TargetSchema, BranchRestored) of
+        {ok, BranchBase} ->
+            fold_branch_turns(InitToken, Module, TargetSchema, BranchBase, BranchTurns);
+        {error, _} = Err ->
+            Err
     end.
 
 fold_branch_turns(_InitToken, _Module, _TargetSchema, CurState, []) ->
@@ -688,7 +699,7 @@ fold_branch_turns(
     CurState,
     [{TurnSeq, EntrySchema, KindAtom, RawPayload, Effects} | Rest]
 ) ->
-    case upcast_entry_chain(Module, EntrySchema, TargetSchema, RawPayload) of
+    case upcast_turn_payload(Module, KindAtom, EntrySchema, TargetSchema, RawPayload) of
         {error, _} = Err ->
             Err;
         {ok, Payload} ->
@@ -718,7 +729,7 @@ replay_committed_turns(
     TargetSchema,
     [{TurnSeq, EntrySchema, KindAtom, RawPayload} | Rest]
 ) ->
-    case upcast_entry_chain(Module, EntrySchema, TargetSchema, RawPayload) of
+    case upcast_turn_payload(Module, KindAtom, EntrySchema, TargetSchema, RawPayload) of
         {error, _} = Err ->
             Err;
         {ok, Payload} ->
@@ -734,7 +745,11 @@ replay_committed_turns(
                     noreply_keep_state ->
                         '__actor_finish_replay_turn__'(InitToken, keep_state, none, noreply);
                     {turn_error, Reason} ->
-                        {error, Reason}
+                        %% An interrupted turn that fails now aborts; a committed one cannot.
+                        case '__actor_finish_replay_turn__'(InitToken, turn_error, none, Reason) of
+                            failed -> {error, Reason};
+                            Aborted -> Aborted
+                        end
                 end,
             case Finished of
                 ok -> replay_committed_turns(InitToken, Module, TargetSchema, Rest);
@@ -742,7 +757,16 @@ replay_committed_turns(
             end
     end.
 
-%% A replayed callback that raises fails the activation with its exception.
+%% A reminder turn's schema covers its payload, not the reminder map around it.
+upcast_turn_payload(Module, reminder, Schema, TargetSchema, #{payload := Payload} = Reminder) ->
+    case upcast_entry_chain(Module, Schema, TargetSchema, Payload) of
+        {ok, UpPayload} -> {ok, Reminder#{payload := UpPayload}};
+        {error, _} = Err -> Err
+    end;
+upcast_turn_payload(Module, _KindAtom, Schema, TargetSchema, Payload) ->
+    upcast_entry_chain(Module, Schema, TargetSchema, Payload).
+
+%% A replayed callback that raises fails its turn with the exception.
 replay_turn_callback(Module, KindAtom, Payload, State) ->
     try
         invoke_turn_callback(Module, KindAtom, Payload, replay, State)
@@ -780,12 +804,21 @@ actor_loop(InitToken, Module, ReentrancyMode) ->
             ok
     end.
 
-execute_envelope(InitToken, Module, _ReentrancyMode, _ChainId, EnvId) ->
+execute_envelope(InitToken, Module, ReentrancyMode, ChainId, EnvId) ->
     case '__actor_begin_turn__'(InitToken, EnvId) of
         skip ->
             continue;
         stop_zombie ->
             stop;
+        {enter_branch, IdTerm, TargetSchema, BranchRestored, BranchTurns} ->
+            %% The main copy's node is in the minority: its branch turns run on the branch.
+            Entered = restore_branch(
+                InitToken, Module, IdTerm, TargetSchema, BranchRestored, BranchTurns
+            ),
+            case '__actor_enter_branch__'(InitToken, EnvId, Entered) of
+                retry -> execute_envelope(InitToken, Module, ReentrancyMode, ChainId, EnvId);
+                skip -> continue
+            end;
         {run, KindAtom, PayloadTerm, FromTerm, CurStateTerm, _ActiveChains} ->
             try invoke_turn_callback(Module, KindAtom, PayloadTerm, FromTerm, CurStateTerm) of
                 {reply_with_state, Reply, NewState} ->
@@ -919,6 +952,7 @@ drain_mailbox_envs(Acc) ->
 '__actor_set_branch_replay__'(_InitToken, _TurnSeq, _Effects) -> erlang:nif_error(undef).
 '__actor_commit_merged_branches__'(_InitToken, _Winner, _BranchIds) -> erlang:nif_error(undef).
 '__actor_init_state__'(_InitToken, _State) -> erlang:nif_error(undef).
+'__actor_enter_branch__'(_InitToken, _EnvId, _Entered) -> erlang:nif_error(undef).
 '__actor_begin_replay_turn__'(_InitToken, _TurnSeq) -> erlang:nif_error(undef).
 '__actor_finish_replay_turn__'(_InitToken, _Tag, _MaybeState, _Reply) -> erlang:nif_error(undef).
 '__actor_mark_ready__'(_InitToken) -> erlang:nif_error(undef).

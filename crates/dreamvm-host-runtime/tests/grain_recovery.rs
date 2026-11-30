@@ -2416,3 +2416,136 @@ mod schema_rewrite {
         assert_eq!(grain.call_blocking(0, Duration::from_secs(1)), Ok(1_200));
     }
 }
+
+/// A journaled turn whose handler fails is closed with an abort record, so the grain
+/// activates again and replay skips the failed turn.
+mod failed_journal_turns {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, GrainError, GrainKey, GrainOptions, GrainStorageAdapter,
+        InMemoryGrainStore, JournalRecord,
+    };
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec, SyncGrainCtx, SyncGrainSpec};
+
+    use super::standalone_host;
+
+    const JOURNAL: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+    fn refused() -> GrainError {
+        GrainError::InvalidKey("negative delta".into())
+    }
+
+    /// Adds its delta; a negative delta changes the state, then fails the turn.
+    struct SyncRefuser;
+
+    impl SyncGrainSpec for SyncRefuser {
+        const GRAIN_TYPE: &'static str = "sync_refuser";
+        const OPTIONS: GrainOptions = JOURNAL;
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+            if delta < 0 {
+                ctx.update(|n| *n += 1000);
+                return Err(refused());
+            }
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// The async twin of [`SyncRefuser`].
+    struct AsyncRefuser;
+
+    impl GrainSpec for AsyncRefuser {
+        const GRAIN_TYPE: &'static str = "async_refuser";
+        const OPTIONS: GrainOptions = JOURNAL;
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            if delta < 0 {
+                ctx.update(|n| *n += 1000);
+                return Err(refused());
+            }
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    fn aborts(store: &InMemoryGrainStore, key: &GrainKey) -> usize {
+        store
+            .fence_bump_and_load(key, 1)
+            .expect("load")
+            .journal
+            .iter()
+            .filter(|rec| matches!(rec, JournalRecord::TurnAbort { .. }))
+            .count()
+    }
+
+    #[test]
+    fn sync_failed_turn_aborts_and_the_grain_reactivates() {
+        let timeout = Duration::from_secs(1);
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_sync_grain::<SyncRefuser>(store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<SyncRefuser>("a").expect("ref");
+
+        assert_eq!(grain.call_blocking(5, timeout), Ok(5));
+        assert_eq!(grain.call_blocking(-1, timeout), Err(refused()));
+        assert_eq!(grain.call_blocking(-2, timeout), Err(refused()));
+
+        host.evict_without_passivate_blocking(grain.key(), timeout);
+        assert_eq!(aborts(&store, grain.key()), 2);
+        assert_eq!(
+            grain.call_blocking(1, timeout),
+            Ok(6),
+            "replay skips the failed turns"
+        );
+        host.evict_without_passivate_blocking(grain.key(), timeout);
+        assert_eq!(grain.call_blocking(0, timeout), Ok(6));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_failed_turn_aborts_and_the_grain_reactivates() {
+        let timeout = Duration::from_secs(1);
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncRefuser>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncRefuser>("a").expect("ref");
+
+        assert_eq!(grain.call(5).await, Ok(5));
+        assert_eq!(grain.call(-1).await, Err(refused()));
+        assert_eq!(grain.call(-1).await, Err(refused()));
+
+        host.evict_without_passivate_blocking(grain.key(), timeout);
+        assert_eq!(aborts(&store, grain.key()), 2);
+        assert_eq!(grain.call(1).await, Ok(6), "replay skips the failed turns");
+        host.evict_without_passivate_blocking(grain.key(), timeout);
+        assert_eq!(grain.call(0).await, Ok(6));
+    }
+}

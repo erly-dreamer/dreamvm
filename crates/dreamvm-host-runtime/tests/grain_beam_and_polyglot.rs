@@ -1759,7 +1759,8 @@ end
             "expected LeaseExpired or MinorityPartition, got {part_cons_err:?}"
         );
 
-        // Meanwhile `Availability` BEAM grain on isolated `vm1` continues serving minority branch writes!
+        // Meanwhile `Availability` BEAM grain on isolated `vm1` continues serving minority branch
+        // writes. Its branch starts fresh, holding only what happened while cut off.
         let (_, avail_branch_v): (Atom, i64) = vm1
             .node()
             .grain_host()
@@ -1770,7 +1771,7 @@ end
             )
             .await
             .expect("Availability BEAM grain must serve minority branch write");
-        assert_eq!(avail_branch_v, 145);
+        assert_eq!(avail_branch_v, 45);
         assert_eq!(shared_store.list_branches(&avail_key).unwrap().len(), 1);
 
         // Heal partition -> quorum lease renews, evict minority copy & wake on `vm1` -> `merge/3` runs!
@@ -1798,8 +1799,8 @@ end
             .unwrap()
             .decode()
             .unwrap();
-        // Majority winner `100` + minority branch state `145` folded via `merge/3` (`WSum + BSum`) = `245`!
-        assert_eq!(merged_sum, 245);
+        // Main copy `100` + minority branch `45` folded via `merge/3` (`WSum + BSum`) = `145`.
+        assert_eq!(merged_sum, 145);
         assert!(shared_store.list_branches(&avail_key).unwrap().is_empty());
 
         // --------------------------------------------------------------------
@@ -2021,7 +2022,7 @@ handle_reminder(_Reminder, N) ->
     case persistent_term:get({?MODULE, crash_once}, false) of
         true ->
             persistent_term:put({?MODULE, crash_once}, false),
-            erlang:error(crashed_mid_turn);
+            exit(self(), kill);
         false ->
             {ok, N + 1}
     end.
@@ -2578,6 +2579,88 @@ fn beam_replay_returns_recorded_error_outcomes() {
     assert_eq!(replayed, live, "replay rebuilt a different state");
 }
 
+const ABORT_PROBE_ERL: &str = r#"
+-module(abort_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+-export([register/0, live/0, after_recovery/0, value/0, runs/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+handle_call(refuse, _From, S) ->
+    persistent_term:put({?MODULE, runs}, runs() + 1),
+    ok = dreamvm_grain:put_state(S + 100),
+    {error, refused};
+handle_call(crash, _From, S) ->
+    ok = dreamvm_grain:put_state(S + 1000),
+    erlang:error(boom);
+handle_call(get, _From, S) -> {reply, S}.
+
+register() -> dreamvm_grain:register_type(abort_probe, #{durability => journal}).
+
+call(Req) -> dreamvm_grain:call({abort_probe, <<"a">>}, Req, #{request_id => 4242}).
+call_once(Req) -> dreamvm_grain:call({abort_probe, <<"a">>}, Req).
+
+live() ->
+    5 = call_once({add, 5}),
+    {error, refused} = call(refuse),
+    5 = call_once(get),
+    {error, {callback_exception, error, boom}} = call_once(crash),
+    6 = call_once({add, 1}),
+    ok.
+
+after_recovery() ->
+    6 = call_once(get),
+    {error, refused} = call(refuse),
+    7 = call_once({add, 1}),
+    ok.
+
+value() -> call_once(get).
+
+runs() -> persistent_term:get({?MODULE, runs}, 0).
+"#;
+
+/// A journaled turn that fails is closed with an abort record: the grain still activates
+/// after the failure, replay skips the failed turn, a retried request gets the failed turn's
+/// error reply without running again, and the failed turn's state changes never survive.
+#[test]
+fn beam_failed_journal_turn_aborts_and_the_grain_reactivates() {
+    use dreamvm_core_actor::grain::{GrainStorageAdapter, JournalRecord};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("abort_probe", ABORT_PROBE_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    let key = GrainKey::from_static("abort_probe", "a");
+
+    assert_eval_ok(&mut vm, "abort_probe", "register");
+    assert_eval_ok(&mut vm, "abort_probe", "live");
+    assert_eq!(eval_int(&mut vm, "abort_probe", "runs"), 1);
+
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    let aborts = store
+        .fence_bump_and_load(&key, 1)
+        .expect("load")
+        .journal
+        .iter()
+        .filter(|rec| matches!(rec, JournalRecord::TurnAbort { .. }))
+        .count();
+    assert_eq!(aborts, 2, "each failed turn is closed");
+    assert_eval_ok(&mut vm, "abort_probe", "after_recovery");
+    assert_eq!(
+        eval_int(&mut vm, "abort_probe", "runs"),
+        1,
+        "the retried request ran again"
+    );
+
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    assert_eq!(eval_int(&mut vm, "abort_probe", "value"), 7);
+}
+
 // ============================================================================
 // `Availability` branch activation on a node that is back in the majority
 // ============================================================================
@@ -2707,5 +2790,206 @@ fn beam_branch_activation_retires_once_its_node_is_back_in_the_majority() {
             Ok(141),
             "{durability}: 100 saved + 40 merged + 1"
         );
+    }
+}
+
+/// A journaled main copy replays its own journal before it merges a stored branch, so the
+/// merged snapshot covers the turns it prunes and an immediate second recovery, with no
+/// passivation in between, still finds both copies' updates.
+#[test]
+fn beam_journal_main_replays_before_it_merges_a_branch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let counter_erl = heal_counter_erl("boot_journal_counter");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("boot_journal_counter", &counter_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let grain_type = "boot_journal_counter";
+    let key = GrainKey::from_static(grain_type, "api");
+    let timeout = Duration::from_secs(2);
+    let registered = vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "register",
+            &[
+                Term::Atom(Atom::known(grain_type)),
+                Term::Atom(Atom::known("journal")),
+            ],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+
+    // The main copy's update lives only in its journal.
+    host.quorum().set_voters(3, 2);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 100), Ok(100));
+    host.evict_without_passivate_blocking(&key, timeout);
+
+    host.quorum().set_voters(3, 1);
+    assert_eq!(
+        heal_call(&mut vm, grain_type, "add", 40),
+        Ok(40),
+        "branch turn"
+    );
+    host.evict_without_passivate_blocking(&key, timeout);
+
+    host.quorum().set_voters(3, 2);
+    for recovery in ["merge", "first recovery", "second recovery"] {
+        assert_eq!(
+            heal_call(&mut vm, grain_type, "add", 0),
+            Ok(140),
+            "{recovery}"
+        );
+        host.evict_without_passivate_blocking(&key, timeout);
+    }
+}
+
+const REM_UP_V1_ERL: &str = r#"
+-module(rem_up_v1).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_reminder/2]).
+
+activate(_Id, fresh) -> {ok, []};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(arm, _From, S) ->
+    Now = erlang:system_time(millisecond),
+    {ok, _} = dreamvm_grain:schedule_reminder(t, {one_shot, Now}, tick),
+    {reply, ok, S};
+handle_call(hits, _From, S) -> {reply, S}.
+
+handle_reminder(#{payload := Payload}, S) -> {ok, [Payload | S]}.
+"#;
+
+const REM_UP_V2_ERL: &str = r#"
+-module(rem_up_v2).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_reminder/2, upcast_entry/2]).
+-export([seed/0, ticked/0, upgrade/0]).
+
+activate(_Id, fresh) -> {ok, []};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+upcast_entry(1, tick) -> {ok, tock};
+upcast_entry(1, Req) -> {ok, Req}.
+
+handle_call(arm, _From, S) ->
+    Now = erlang:system_time(millisecond),
+    {ok, _} = dreamvm_grain:schedule_reminder(t, {one_shot, Now}, tick),
+    {reply, ok, S};
+handle_call(hits, _From, S) -> {reply, S}.
+
+handle_reminder(#{payload := Payload}, S) -> {ok, [Payload | S]}.
+
+seed() ->
+    ok = dreamvm_grain:register_type(rem_up, #{
+        module => rem_up_v1, durability => journal, schema => 1
+    }),
+    ok = dreamvm_grain:call({rem_up, <<"replayed">>}, arm),
+    dreamvm_grain:call({rem_up, <<"rewritten">>}, arm).
+
+ticked() ->
+    [tick] = dreamvm_grain:call({rem_up, <<"replayed">>}, hits),
+    [tick] = dreamvm_grain:call({rem_up, <<"rewritten">>}, hits),
+    ok.
+
+%% One grain upcasts its reminder turn while it replays; `rewrite/1` upcasts the other's.
+upgrade() ->
+    ok = dreamvm_grain:register_type(rem_up, #{
+        module => rem_up_v2, durability => journal, schema => 2
+    }),
+    [tock] = dreamvm_grain:call({rem_up, <<"replayed">>}, hits),
+    {ok, 1} = dreamvm_grain:rewrite(rem_up),
+    [tock] = dreamvm_grain:call({rem_up, <<"rewritten">>}, hits),
+    ok.
+"#;
+
+/// A journaled reminder turn's schema covers its payload: replay and `rewrite/1` both hand
+/// `upcast_entry/2` the reminder payload, not the reminder map around it.
+#[test]
+fn beam_replay_and_rewrite_upcast_the_same_reminder_payload() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[("rem_up_v1", REM_UP_V1_ERL), ("rem_up_v2", REM_UP_V2_ERL)],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    host.set_default_store(Arc::new(InMemoryGrainStore::new()));
+
+    assert_eval_ok(&mut vm, "rem_up_v2", "seed");
+    assert_eq!(host.tick_due_reminders(now_epoch_ms() + 100), 2);
+    assert_eval_ok(&mut vm, "rem_up_v2", "ticked");
+    for id in ["replayed", "rewritten"] {
+        let key = GrainKey::from_static("rem_up", id);
+        host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    }
+    assert_eval_ok(&mut vm, "rem_up_v2", "upgrade");
+}
+
+/// A main copy whose node falls into the minority keeps its own state aside and runs its
+/// branch turns on the stored branch, or on `activate(Id, fresh)`, so `merge/3` counts each
+/// update once. Back in the majority it serves its own state again, and passivating while
+/// cut off saves the main copy, not the branch.
+#[test]
+fn beam_main_copy_cut_off_runs_its_branch_from_the_stored_branch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let snapshot_erl = heal_counter_erl("aside_snapshot_counter");
+    let journal_erl = heal_counter_erl("aside_journal_counter");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("aside_snapshot_counter", &snapshot_erl),
+            ("aside_journal_counter", &journal_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let timeout = Duration::from_secs(2);
+
+    for (grain_type, durability) in [
+        ("aside_snapshot_counter", "snapshot"),
+        ("aside_journal_counter", "journal"),
+    ] {
+        let registered = vm
+            .run_scheduled_etf(
+                "heal_driver",
+                "register",
+                &[
+                    Term::Atom(Atom::known(grain_type)),
+                    Term::Atom(Atom::known(durability)),
+                ],
+            )
+            .expect("register");
+        assert!(
+            matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+            "{registered:?}"
+        );
+        let key = GrainKey::from_static(grain_type, "api");
+        let add = |vm: &mut VmIsolate, n| heal_call(vm, grain_type, "add", n);
+
+        host.quorum().set_voters(3, 2);
+        assert_eq!(add(&mut vm, 100), Ok(100));
+        host.quorum().set_voters(3, 1);
+        assert_eq!(add(&mut vm, 40), Ok(40), "{durability}: fresh branch");
+        assert_eq!(add(&mut vm, 5), Ok(45), "{durability}: same branch");
+        host.quorum().set_voters(3, 2);
+        assert_eq!(add(&mut vm, 0), Ok(100), "{durability}: main state back");
+
+        // Passivating while cut off saves the main copy; the next activation merges once.
+        host.quorum().set_voters(3, 1);
+        assert_eq!(add(&mut vm, 0), Ok(45), "{durability}: stored branch");
+        host.passivate_grain_blocking(&key, timeout)
+            .expect("passivate");
+        host.quorum().set_voters(3, 2);
+        assert_eq!(add(&mut vm, 0), Ok(145), "{durability}: merged once");
     }
 }

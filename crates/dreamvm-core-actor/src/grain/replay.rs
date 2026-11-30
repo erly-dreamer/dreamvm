@@ -161,6 +161,23 @@ impl JournalReplayCursor {
                         dedup_ring.record(req_id, Arc::from(reply_bytes.as_slice()));
                     }
                 }
+                JournalRecord::TurnAbort {
+                    turn_seq,
+                    reply_bytes,
+                } => {
+                    // An aborted turn is not replayed; only its cached reply remains.
+                    let aborted = turns
+                        .pop_back()
+                        .filter(|turn| turn.turn_seq == *turn_seq && turn.committed_reply.is_none())
+                        .ok_or_else(|| {
+                            StorageError::CorruptData(format!(
+                                "unexpected TurnAbort for turn {turn_seq}"
+                            ))
+                        })?;
+                    if let (Some(req_id), Some(reply)) = (aborted.request_id, reply_bytes) {
+                        dedup_ring.record(req_id, Arc::from(reply.as_slice()));
+                    }
+                }
             }
         }
 
@@ -349,6 +366,45 @@ impl JournalReplayCursor {
                 &[JournalRecord::TurnCommit {
                     turn_seq: active.turn_seq,
                     reply_bytes: reply_bytes.to_vec(),
+                }],
+            )?;
+        }
+        let turn_seq = active.turn_seq;
+        self.active = None;
+        Ok(turn_seq)
+    }
+
+    /// Finish the current turn after its handler failed, appending `TurnAbort` for a
+    /// live or resumed turn that was journaled. Replay skips an aborted turn, and a retry of
+    /// its request gets `reply_bytes` when it is `Some`. When the append fails the turn
+    /// stays active: the activation must stop so the next one resumes the turn.
+    pub fn abort_turn(
+        &mut self,
+        key: &GrainKey,
+        epoch: GrainEpoch,
+        durability: DurabilityMode,
+        should_journal: bool,
+        store: &dyn GrainStorageAdapter,
+        reply_bytes: Option<&[u8]>,
+    ) -> Result<u64, GrainError> {
+        let active = self.active.as_ref().ok_or_else(|| {
+            GrainError::Storage(StorageError::CorruptData(
+                "abort_turn called with no active turn".into(),
+            ))
+        })?;
+        if active.committed {
+            return Err(GrainError::Storage(StorageError::CorruptData(format!(
+                "committed turn {} cannot abort",
+                active.turn_seq
+            ))));
+        }
+        if durability == DurabilityMode::Journal && should_journal {
+            store.append_journal(
+                key,
+                epoch.as_u64(),
+                &[JournalRecord::TurnAbort {
+                    turn_seq: active.turn_seq,
+                    reply_bytes: reply_bytes.map(<[u8]>::to_vec),
                 }],
             )?;
         }

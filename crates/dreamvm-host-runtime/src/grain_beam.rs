@@ -218,6 +218,11 @@ struct BeamTurnFrame {
     observed_rev: u64,
     snapshot_on_commit: bool,
     replay: TurnReplay,
+    /// The state this turn restores if it fails, and the state revision it was taken at.
+    undo_state: Option<Arc<DetachedTermSlab>>,
+    undo_rev: u64,
+    /// State writes this turn made since `undo_rev`.
+    own_writes: u64,
 }
 
 /// How a turn frame runs its effects.
@@ -266,6 +271,44 @@ impl BeamActorCell {
         ReplayStep::Live
     }
 
+    /// Put a main copy's own state back in place of its branch state.
+    fn restore_main_state(&mut self) {
+        if let Some((_, main)) = self.main_aside.take() {
+            self.state = main;
+            self.state_rev = self.state_rev.saturating_add(1);
+        }
+    }
+
+    /// Replace the state from inside the running turn (`put_state/1`, `persist/1`).
+    fn write_turn_state(&mut self, slab: Arc<DetachedTermSlab>) {
+        self.state = Some(slab);
+        self.state_rev = self.state_rev.saturating_add(1);
+        let rev = self.state_rev;
+        if let Some(top) = self.turn_stack.last_mut() {
+            top.observed_rev = rev;
+            top.own_writes += 1;
+        }
+    }
+
+    /// The running turn's state is stored from here on, so a later failure keeps it.
+    fn keep_turn_state(&mut self) {
+        let (state, rev) = (self.state.clone(), self.state_rev);
+        if let Some(top) = self.turn_stack.last_mut() {
+            top.undo_state = state;
+            top.undo_rev = rev;
+            top.own_writes = 0;
+        }
+    }
+
+    /// Drop the state changes of a failed turn. When another turn has written the state
+    /// since, the changes cannot be told apart and stay.
+    fn undo_failed_turn(&mut self, frame: &BeamTurnFrame) {
+        if frame.own_writes > 0 && self.state_rev == frame.undo_rev + frame.own_writes {
+            self.state = frame.undo_state.clone();
+            self.state_rev = self.state_rev.saturating_add(1);
+        }
+    }
+
     /// A replayed turn that finishes with recorded effects unused diverged too.
     fn check_replay_effects_used(&mut self) {
         if self.replay_idx < self.replay_effects.len() && self.replay_diverged.is_none() {
@@ -277,6 +320,9 @@ impl BeamActorCell {
 struct BeamActorCell {
     state: Option<Arc<DetachedTermSlab>>,
     state_rev: u64,
+    /// A main copy's state while its node is in the minority, with the branch whose state
+    /// its turns run on in `state`.
+    main_aside: Option<(BranchId, Option<Arc<DetachedTermSlab>>)>,
     turn_stack: Vec<BeamTurnFrame>,
     replay_effects: Vec<Vec<u8>>,
     replay_idx: usize,
@@ -1341,6 +1387,7 @@ fn spawn_beam_grain_actor_process(
         cell: Mutex::new(BeamActorCell {
             state: None,
             state_rev: 0,
+            main_aside: None,
             turn_stack: Vec::new(),
             replay_effects: Vec::new(),
             replay_idx: 0,
@@ -2911,12 +2958,7 @@ fn impl_bif_put_state<'call>(
     if cell.turn_stack.is_empty() && !cell.in_branch_replay {
         return env.ret_atom_str("bad_context");
     }
-    cell.state = Some(Arc::new(slab));
-    cell.state_rev = cell.state_rev.saturating_add(1);
-    let rev = cell.state_rev;
-    if let Some(top) = cell.turn_stack.last_mut() {
-        top.observed_rev = rev;
-    }
+    cell.write_turn_state(Arc::new(slab));
     env.ret_atom_str("ok")
 }
 
@@ -2963,12 +3005,7 @@ fn impl_bif_persist<'call>(
         if cell.turn_stack.is_empty() {
             return env.ret_atom_str("bad_context");
         }
-        cell.state = Some(Arc::new(slab));
-        cell.state_rev = cell.state_rev.saturating_add(1);
-        let rev = cell.state_rev;
-        if let Some(top) = cell.turn_stack.last_mut() {
-            top.observed_rev = rev;
-        }
+        cell.write_turn_state(Arc::new(slab));
     }
 
     // A replayed turn consumes its recorded persist effect instead of writing again.
@@ -3035,7 +3072,10 @@ fn impl_bif_persist<'call>(
                     current_epoch_ms(),
                 )
             }) {
-                Ok(()) => env.ret_atom_str("ok"),
+                Ok(()) => {
+                    keep_persisted_turn_state(&actor);
+                    env.ret_atom_str("ok")
+                }
                 Err(err) => match alloc_grain_error_term(env, &err) {
                     Ok(w) => env.ret_raw(w),
                     Err(e) => BifRet::err(e),
@@ -3093,7 +3133,10 @@ fn impl_bif_persist<'call>(
             })();
 
             match persist_res {
-                Ok(()) => env.ret_atom_str("ok"),
+                Ok(()) => {
+                    keep_persisted_turn_state(&actor);
+                    env.ret_atom_str("ok")
+                }
                 Err(err @ GrainError::StaleEpoch(_)) => {
                     abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
                     return_zombie_killed_tuple(env, &err)
@@ -3115,6 +3158,15 @@ fn impl_bif_persist<'call>(
             }
         }
     }
+}
+
+/// A snapshot `persist` stored the running turn's state, so the turn keeps it if it fails.
+fn keep_persisted_turn_state(actor: &BeamGrainActor) {
+    actor
+        .cell
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keep_turn_state();
 }
 
 /// The result a replayed turn gets for an effect it never recorded, `{error, replay_diverged}`:
@@ -4277,36 +4329,15 @@ fn impl_actor_claim_boot<'call>(
 
         let mut branch_specs = Vec::with_capacity(branches.len());
         for br in &branches {
-            let br_restored = if let Some(snap) = &br.snapshot {
-                let (sc, slab) = restore_snapshot_to_slab(
-                    &host, snap, code_hash, &atoms, &nodes, &node_name, creation,
-                )?;
-                let st_w = slab
-                    .copy_into_heap(&mut env.ctx.heap)
-                    .map_err(|_| GrainError::CorruptSnapshot("branch heap".into()))?;
-                let rs_a = env
-                    .intern_atom("raw_snapshot")
-                    .map_err(|_| GrainError::CorruptSnapshot("atom limit".into()))?;
-                let sc_w = env.alloc_i64(i64::from(sc));
-                env.alloc_tuple(&[rs_a, sc_w, st_w])
-                    .map_err(|_| GrainError::CorruptSnapshot("branch tuple".into()))?
-            } else {
-                env.intern_atom("fresh")
-                    .map_err(|_| GrainError::CorruptSnapshot("atom limit".into()))?
-            };
-
-            let br_turns = build_replay_turns_list_on_bif(
+            let (br_restored, br_turns) = alloc_branch_restore_on_bif(
                 env,
+                &host,
+                &atoms,
                 &nodes,
                 &node_name,
                 creation,
-                &LoadedGrainRecord {
-                    epoch: 1,
-                    snapshot: br.snapshot.clone(),
-                    journal: br.journal_entries.clone(),
-                    reminders: Vec::new(),
-                },
-                true,
+                code_hash,
+                Some(br),
             )?;
             let meta_pairs = [
                 (
@@ -4392,6 +4423,55 @@ fn impl_actor_claim_boot<'call>(
             }
         }
     }
+}
+
+/// Allocate `{Restored, Turns}` for restoring a branch: its snapshot as
+/// `{raw_snapshot, Schema, State}` (or `fresh` without a stored branch or snapshot) and its
+/// journal turns with their recorded effects.
+#[allow(clippy::too_many_arguments)]
+fn alloc_branch_restore_on_bif(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    host: &GrainHost,
+    atoms: &AtomTable,
+    nodes: &NodeIdentityTable,
+    node_name: &str,
+    creation: u32,
+    code_hash: [u8; 32],
+    branch: Option<&BranchRecord>,
+) -> Result<(RawWord, RawWord), GrainError> {
+    let restored = if let Some(snap) = branch.and_then(|b| b.snapshot.as_ref()) {
+        let (sc, slab) =
+            restore_snapshot_to_slab(host, snap, code_hash, atoms, nodes, node_name, creation)?;
+        let st_w = slab
+            .copy_into_heap(&mut env.ctx.heap)
+            .map_err(|_| GrainError::CorruptSnapshot("branch heap".into()))?;
+        let rs_a = env
+            .intern_atom("raw_snapshot")
+            .map_err(|_| GrainError::CorruptSnapshot("atom limit".into()))?;
+        let sc_w = env.alloc_i64(i64::from(sc));
+        env.alloc_tuple(&[rs_a, sc_w, st_w])
+            .map_err(|_| GrainError::CorruptSnapshot("branch tuple".into()))?
+    } else {
+        env.intern_atom("fresh")
+            .map_err(|_| GrainError::CorruptSnapshot("atom limit".into()))?
+    };
+    let turns = match branch {
+        Some(br) => build_replay_turns_list_on_bif(
+            env,
+            nodes,
+            node_name,
+            creation,
+            &LoadedGrainRecord {
+                epoch: 1,
+                snapshot: br.snapshot.clone(),
+                journal: br.journal_entries.clone(),
+                reminders: Vec::new(),
+            },
+            true,
+        )?,
+        None => RawWord::nil(),
+    };
+    Ok((restored, turns))
 }
 
 /// Project `loaded`'s trailing journal turns as `{TurnSeq, Schema, Kind, Payload}` tuples,
@@ -4628,6 +4708,8 @@ fn impl_actor_commit_merged_branches<'call>(
             cell.check_replay_effects_used();
         }
         cell.in_branch_replay = false;
+        cell.replay_effects.clear();
+        cell.replay_idx = 0;
         // A folded branch turn asked for other effects than it recorded.
         if let Some(turn_seq) = cell.replay_diverged {
             drop(cell);
@@ -4661,6 +4743,23 @@ fn impl_actor_commit_merged_branches<'call>(
     .collect();
 
     let commit_res = (|| -> Result<(), GrainError> {
+        // The merged snapshot prunes the journal through its last turn, so every journal
+        // turn must have replayed and finished first.
+        {
+            let cursor = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(turn_seq) = cursor.active_turn_seq() {
+                return Err(StorageError::CorruptData(format!(
+                    "branch merge refused: journal turn {turn_seq} has not finished"
+                ))
+                .into());
+            }
+            if cursor.remaining_turns() > 0 {
+                return Err(StorageError::CorruptData(
+                    "branch merge refused: journal turns have not replayed".into(),
+                )
+                .into());
+            }
+        }
         let mut snapshot = None;
         if actor.options.durability != DurabilityMode::None {
             let (kind, bytes) = pack_slab_snapshot_v1(
@@ -4781,6 +4880,7 @@ fn impl_actor_begin_replay_turn<'call>(
         cell.replay_idx = 0;
         cell.replay_turn_seq = turn.turn_seq;
         let cur_rev = cell.state_rev;
+        let undo_state = cell.state.clone();
         cell.turn_stack.push(BeamTurnFrame {
             env_id: 0,
             chain_id: ChainId(1),
@@ -4805,6 +4905,9 @@ fn impl_actor_begin_replay_turn<'call>(
             } else {
                 TurnReplay::Committed
             },
+            undo_state,
+            undo_rev: cur_rev,
+            own_writes: 0,
         });
         cell.state.clone()
     };
@@ -4825,7 +4928,9 @@ fn impl_actor_begin_replay_turn<'call>(
 }
 
 /// Finish a replayed journal turn inside a BEAM grain actor. `Reply` is `{reply, Term}` or
-/// `noreply`. An interrupted turn commits here with that reply. Returns `ok`, or
+/// `noreply`. An interrupted turn commits here with that reply. With the `turn_error` tag,
+/// `Reply` is the failure reason: an interrupted turn aborts with the reply
+/// `{error, Reason}`, and a committed turn returns `failed`. Returns `ok`, or
 /// `{error, {replay_diverged, TurnSeq}}` when the turn's effects differ from the recorded
 /// ones.
 ///
@@ -4848,7 +4953,9 @@ fn impl_actor_finish_replay_turn<'call>(
     let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
         return env.ret_atom_str("ok");
     };
-    let with_state = env.atom_str(tag_raw).as_deref() == Some("with_state");
+    let tag = env.atom_str(tag_raw);
+    let failed = tag.as_deref() == Some("turn_error");
+    let with_state = tag.as_deref() == Some("with_state");
     let new_slab = if with_state {
         let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, st_raw) else {
             return BifRet::err(BifErr::SystemLimit);
@@ -4858,6 +4965,18 @@ fn impl_actor_finish_replay_turn<'call>(
         None
     };
     let reply_bytes = match tuple2(env, reply_raw) {
+        _ if failed => {
+            let tup = match env.intern_atom("error") {
+                Ok(err_a) => env.alloc_tuple(&[err_a, reply_raw]),
+                Err(e) => Err(e),
+            };
+            match tup.and_then(|t| {
+                encode_word_to_etf(env, &nodes, &host.node_name_str(), host.local_creation(), t)
+            }) {
+                Ok(b) => b,
+                Err(e) => return BifRet::err(e),
+            }
+        }
         Some([tag, reply]) if env.atom_str(tag).as_deref() == Some("reply") => {
             match encode_word_to_etf(
                 env,
@@ -4878,7 +4997,15 @@ fn impl_actor_finish_replay_turn<'call>(
         let Some(frame) = cell.turn_stack.pop() else {
             return BifRet::err(BifErr::BadArg);
         };
-        cell.check_replay_effects_used();
+        if failed {
+            // A committed turn that fails on replay fails the activation.
+            if frame.replay != TurnReplay::Resumed {
+                return env.ret_atom_str("failed");
+            }
+            cell.undo_failed_turn(&frame);
+        } else {
+            cell.check_replay_effects_used();
+        }
         let diverged = cell.replay_diverged;
         cell.replay_effects.clear();
         cell.replay_idx = 0;
@@ -4897,21 +5024,34 @@ fn impl_actor_finish_replay_turn<'call>(
         };
     }
 
-    let committed = actor
-        .cursor
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .finish_turn(
-            &actor.key,
-            actor.epoch,
-            actor.options.durability,
-            frame.should_journal,
-            actor.store.as_ref(),
-            &reply_bytes,
-        );
+    // A retried call gets a failed turn's error reply; a failed reminder occurrence is
+    // delivered again.
+    let cache_reply = !failed || frame.kind == JournalTurnKind::Call;
+    let committed = {
+        let mut cursor = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if failed {
+            cursor.abort_turn(
+                &actor.key,
+                actor.epoch,
+                actor.options.durability,
+                frame.should_journal,
+                actor.store.as_ref(),
+                cache_reply.then_some(reply_bytes.as_slice()),
+            )
+        } else {
+            cursor.finish_turn(
+                &actor.key,
+                actor.epoch,
+                actor.options.durability,
+                frame.should_journal,
+                actor.store.as_ref(),
+                &reply_bytes,
+            )
+        }
+    };
     match committed {
         Ok(_) => {
-            if let Some(req_id) = frame.dedup_req_id {
+            if let Some(req_id) = frame.dedup_req_id.filter(|_| cache_reply) {
                 actor
                     .dedup_ring
                     .lock()
@@ -5022,7 +5162,7 @@ fn impl_actor_begin_turn<'call>(
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some((host, atoms, dir, _, nodes)) = host_and_vm_for_bif(env) else {
+    let Some((host, atoms, dir, cs_view, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("skip");
     };
     let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
@@ -5076,6 +5216,53 @@ fn impl_actor_begin_turn<'call>(
             }
         }
     };
+
+    // A main copy whose node falls into the minority keeps its main state aside: its branch
+    // turns run on the stored branch state (or `activate(Id, fresh)`), so the branch holds
+    // only what happened while the node was cut off. A nested turn runs on the side of the
+    // turn it is nested in.
+    let mut turn_mode = turn_mode;
+    if actor.branch.is_none() && !actor.is_stateless_worker {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        if !cell.turn_stack.is_empty() {
+            turn_mode = cell
+                .main_aside
+                .as_ref()
+                .map_or(LocalTurnMode::Primary, |(id, _)| {
+                    LocalTurnMode::MinorityBranch(*id)
+                });
+        } else {
+            match turn_mode {
+                LocalTurnMode::Primary => cell.restore_main_state(),
+                LocalTurnMode::MinorityBranch(branch_id)
+                    if cell
+                        .main_aside
+                        .as_ref()
+                        .is_none_or(|(id, _)| *id != branch_id) =>
+                {
+                    // Moving to a newer branch keeps the main copy aside, not the old branch.
+                    let main = match cell.main_aside.take() {
+                        Some((_, main)) => main,
+                        None => cell.state.take(),
+                    };
+                    cell.state = None;
+                    cell.main_aside = Some((branch_id, main));
+                    cell.envelopes.insert(env_id, inbound);
+                    drop(cell);
+                    let code_hash = module_code_hash(
+                        &cs_view,
+                        &atoms,
+                        &actor.module_name,
+                        actor.options.schema,
+                    );
+                    return ret_enter_branch(
+                        env, &host, &actor, &atoms, &dir, &nodes, code_hash, branch_id, env_id,
+                    );
+                }
+                LocalTurnMode::MinorityBranch(_) => {}
+            }
+        }
+    }
 
     let node_name = host.node_name_str();
     let creation = host.local_creation();
@@ -5262,6 +5449,7 @@ fn impl_actor_begin_turn<'call>(
     let (state_slab, chain_keys) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         let cur_rev = cell.state_rev;
+        let undo_state = cell.state.clone();
         cell.turn_stack.push(BeamTurnFrame {
             env_id,
             chain_id,
@@ -5275,6 +5463,9 @@ fn impl_actor_begin_turn<'call>(
             observed_rev: cur_rev,
             snapshot_on_commit: false,
             replay: TurnReplay::Live,
+            undo_state,
+            undo_rev: cur_rev,
+            own_writes: 0,
         });
         let keys: Vec<i64> = cell
             .turn_stack
@@ -5328,6 +5519,142 @@ fn impl_actor_begin_turn<'call>(
     match res {
         Ok(w) => env.ret_raw(w),
         Err(e) => BifRet::err(e),
+    }
+}
+
+/// Ask the actor to restore branch `branch_id` before it runs envelope `env_id`:
+/// `{enter_branch, Id, Schema, Restored, Turns}`, which it folds as reconciliation folds a
+/// branch and passes to `'__actor_enter_branch__'/3`.
+#[allow(clippy::too_many_arguments)]
+fn ret_enter_branch<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    host: &GrainHost,
+    actor: &BeamGrainActor,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    code_hash: [u8; 32],
+    branch_id: BranchId,
+    env_id: u64,
+) -> BifRet<'call> {
+    let node_name = host.node_name_str();
+    let creation = host.local_creation();
+    let spec = (|| -> Result<RawWord, GrainError> {
+        let stored = actor
+            .store
+            .list_branches(&actor.key)?
+            .into_iter()
+            .find(|b| b.branch_id == branch_id);
+        let (restored, turns) = alloc_branch_restore_on_bif(
+            env,
+            host,
+            atoms,
+            nodes,
+            &node_name,
+            creation,
+            code_hash,
+            stored.as_ref(),
+        )?;
+        let id_w = decode_grain_id_to_bif(env, nodes, &node_name, creation, &actor.key.grain_id)
+            .map_err(|_| GrainError::InvalidKey("invalid grain id".into()))?;
+        let schema_w = env.alloc_i64(i64::from(actor.options.schema));
+        let tag = env
+            .intern_atom("enter_branch")
+            .map_err(|_| GrainError::CorruptSnapshot("atom limit".into()))?;
+        env.alloc_tuple(&[tag, id_w, schema_w, restored, turns])
+            .map_err(|_| GrainError::CorruptSnapshot("branch spec".into()))
+    })();
+    match spec {
+        Ok(w) => env.ret_raw(w),
+        Err(err) => {
+            refuse_branch_entry(host, actor, atoms, dir, nodes, env_id, err);
+            env.ret_atom_str("skip")
+        }
+    }
+}
+
+/// The branch could not be restored: the main state comes back, and the envelope that
+/// needed the branch fails with `err`.
+fn refuse_branch_entry(
+    host: &GrainHost,
+    actor: &BeamGrainActor,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    env_id: u64,
+    err: GrainError,
+) {
+    let inbound = {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        cell.restore_main_state();
+        cell.envelopes.remove(&env_id)
+    };
+    match inbound {
+        Some(BeamInboundKind::Call {
+            caller: Some(c), ..
+        }) => c.resolve_bytes(host, atoms, dir, nodes, Err(err)),
+        Some(BeamInboundKind::Reminder { ack: Some(a), .. }) => a.resolve(Err(err)),
+        _ => {}
+    }
+}
+
+/// Install the branch state a main copy folded after `{enter_branch, ...}`. `Entered` is
+/// `{ok, State}` or `{error, Reason}`. Returns `retry` to run the envelope on the branch, or
+/// `skip` once a failed restore has failed the envelope.
+///
+/// stability: internal
+fn impl_actor_enter_branch<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let (Some(tok_i64), Some(eid_i64), Some(entered_raw)) = (
+        args.first().and_then(|v| env.as_i64(v.raw())),
+        args.get(1).and_then(|v| env.as_i64(v.raw())),
+        args.get(2).map(|v| v.raw()),
+    ) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some((host, atoms, dir, _, nodes)) = host_and_vm_for_bif(env) else {
+        return env.ret_atom_str("skip");
+    };
+    let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
+        return env.ret_atom_str("skip");
+    };
+    let entered = match tuple2(env, entered_raw) {
+        Some([tag, state]) if env.atom_str(tag).as_deref() == Some("ok") => {
+            match DetachedTermSlab::from_heap(&env.ctx.heap, state) {
+                Ok(slab) => Ok(slab),
+                Err(_) => return BifRet::err(BifErr::SystemLimit),
+            }
+        }
+        Some([_, reason]) => Err(parse_beam_fail_reason(env, reason)),
+        None => Err(parse_beam_fail_reason(env, entered_raw)),
+    };
+    let entered = {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        if cell.in_branch_replay {
+            cell.check_replay_effects_used();
+        }
+        cell.in_branch_replay = false;
+        cell.replay_effects.clear();
+        cell.replay_idx = 0;
+        // A folded branch turn that asked for other effects than it recorded fails the entry.
+        match (entered, cell.replay_diverged.take()) {
+            (Ok(slab), None) => {
+                cell.state = Some(Arc::new(slab));
+                cell.state_rev = cell.state_rev.saturating_add(1);
+                Ok(())
+            }
+            (_, Some(turn_seq)) => Err(GrainError::ReplayDiverged { turn_seq }),
+            (Err(err), None) => Err(err),
+        }
+    };
+    match entered {
+        Ok(()) => env.ret_atom_str("retry"),
+        Err(err) => {
+            refuse_branch_entry(&host, &actor, &atoms, &dir, &nodes, eid_i64 as u64, err);
+            env.ret_atom_str("skip")
+        }
     }
 }
 
@@ -5427,6 +5754,9 @@ fn impl_actor_commit_turn<'call>(
             return env.ret_atom_str("stop_zombie");
         };
         let frame = cell.turn_stack.remove(pos);
+        if is_error {
+            cell.undo_failed_turn(&frame);
+        }
 
         if with_state && frame.observed_rev != cell.state_rev {
             let err = GrainError::ReentrantStateConflict {
@@ -5445,16 +5775,8 @@ fn impl_actor_commit_turn<'call>(
 
     // 1. Handle `state_rev` lost-update conflict without clobbering the cell!
     if let Some(conflict) = conflict_err {
-        if frame.journal_mode_is_cursor() {
-            let mut cur = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = cur.finish_turn(
-                &actor.key,
-                actor.epoch,
-                DurabilityMode::None,
-                false,
-                actor.store.as_ref(),
-                &[],
-            );
+        if let Err(err) = abort_cursor_turn(&actor, &frame, None) {
+            return stop_on_unterminated_turn(env, &host, &actor, &atoms, &dir, &nodes, frame, err);
         }
         resolve_completed_callers(
             &host,
@@ -5483,6 +5805,14 @@ fn impl_actor_commit_turn<'call>(
             encode_word_to_etf(env, &nodes, &node_name, creation, tup)
                 .map_err(|_| GrainError::HandoffFailed("callback error encode failed".into()))
         };
+        // A retried call gets the error reply; a failed reminder occurrence is delivered again.
+        let reply = err_wrapped
+            .as_deref()
+            .ok()
+            .filter(|_| frame.kind == JournalTurnKind::Call);
+        if let Err(err) = abort_cursor_turn(&actor, &frame, reply) {
+            return stop_on_unterminated_turn(env, &host, &actor, &atoms, &dir, &nodes, frame, err);
+        }
         resolve_completed_callers(
             &host,
             &actor,
@@ -5694,7 +6024,30 @@ fn impl_actor_commit_turn<'call>(
     })();
 
     if let Err(err) = storage_res {
-        if matches!(err, GrainError::StaleEpoch(_)) {
+        // A main copy drops the failed turn's branch state: its next branch turn starts
+        // again from the stored branch.
+        if matches!(
+            frame.journal_mode,
+            BeamTurnJournalMode::MinorityBranch { .. }
+        ) && actor.branch.is_none()
+            && remaining_depth == 0
+        {
+            actor
+                .cell
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .restore_main_state();
+        }
+        // A journaled turn whose commit was not written must not be followed by another
+        // turn: the next activation resumes it.
+        let unterminated = frame.journal_mode_is_cursor()
+            && actor
+                .cursor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .active_turn_seq()
+                .is_some();
+        if unterminated || matches!(err, GrainError::StaleEpoch(_)) {
             resolve_completed_callers(
                 &host,
                 &actor,
@@ -5759,6 +6112,59 @@ impl BeamTurnFrame {
     }
 }
 
+/// Close a failed turn that journals through the cursor with a `TurnAbort` record, so
+/// recovery skips it and a retried request gets `reply`.
+fn abort_cursor_turn(
+    actor: &BeamGrainActor,
+    frame: &BeamTurnFrame,
+    reply: Option<&[u8]>,
+) -> Result<(), GrainError> {
+    if !frame.journal_mode_is_cursor() {
+        return Ok(());
+    }
+    actor
+        .cursor
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .abort_turn(
+            &actor.key,
+            actor.epoch,
+            actor.options.durability,
+            frame.should_journal,
+            actor.store.as_ref(),
+            reply,
+        )
+        .map(drop)
+}
+
+/// A failed turn's abort record could not be written: its caller gets the storage error and
+/// the activation stops, so no later turn follows the open one and the next activation
+/// resumes it.
+#[allow(clippy::too_many_arguments)]
+fn stop_on_unterminated_turn<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    host: &GrainHost,
+    actor: &BeamGrainActor,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    frame: BeamTurnFrame,
+    err: GrainError,
+) -> BifRet<'call> {
+    resolve_completed_callers(
+        host,
+        actor,
+        atoms,
+        dir,
+        nodes,
+        frame.dedup_req_id,
+        frame.caller,
+        Err(err.clone()),
+    );
+    abort_beam_actor_as_zombie(host, actor, atoms, dir, nodes, &err);
+    env.ret_atom_str("stop_zombie")
+}
+
 /// Check whether an idle BEAM grain actor should enter passivation freeze.
 ///
 /// stability: internal
@@ -5804,6 +6210,8 @@ fn impl_actor_check_idle_passivate<'call>(
             return env.ret_atom_str("not_idle");
         }
         cell.forwarding.begin_freeze();
+        // Passivation saves the main copy, never a branch state.
+        cell.restore_main_state();
         cell.state.clone()
     };
 
@@ -6067,6 +6475,7 @@ fn impl_actor_complete_handoff_freeze<'call>(
                 ));
             }
             envs.extend(cell.forwarding.drain_stub_queue());
+            cell.restore_main_state();
             (tx, cell.state.clone(), envs)
         };
 
@@ -6319,6 +6728,13 @@ register_bif!(
     3
 );
 register_bif!(
+    cbif_actor_enter_branch_3,
+    impl_actor_enter_branch,
+    "dreamvm_grain",
+    "__actor_enter_branch__",
+    3
+);
+register_bif!(
     cbif_actor_init_state_2,
     impl_actor_init_state,
     "dreamvm_grain",
@@ -6408,6 +6824,7 @@ pub(crate) fn link_anchor() -> usize {
         cbif_actor_fail_boot_2 as *const (),
         cbif_actor_set_branch_replay_3 as *const (),
         cbif_actor_commit_merged_3 as *const (),
+        cbif_actor_enter_branch_3 as *const (),
         cbif_actor_init_state_2 as *const (),
         cbif_actor_begin_replay_2 as *const (),
         cbif_actor_finish_replay_4 as *const (),

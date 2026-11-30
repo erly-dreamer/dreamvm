@@ -965,6 +965,15 @@ impl Encoder {
                 self.push_u64(*turn_seq);
                 self.push_bytes(reply_bytes);
             }
+            JournalRecord::TurnAbort {
+                turn_seq,
+                reply_bytes,
+            } => {
+                self.push_u8(4);
+                self.push_u64(*turn_seq);
+                self.push_u8(u8::from(reply_bytes.is_some()));
+                self.push_bytes(reply_bytes.as_deref().unwrap_or_default());
+            }
         }
     }
     fn push_reminder(&mut self, r: &ReminderRecord) {
@@ -1157,6 +1166,23 @@ impl<'a> Decoder<'a> {
                     reply_bytes,
                 })
             }
+            4 => {
+                let turn_seq = self.read_u64()?;
+                let has_reply = match self.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(StorageError::CorruptData(format!(
+                            "invalid abort reply tag {other}"
+                        )));
+                    }
+                };
+                let reply_bytes = self.read_bytes()?;
+                Ok(JournalRecord::TurnAbort {
+                    turn_seq,
+                    reply_bytes: has_reply.then_some(reply_bytes),
+                })
+            }
             other => Err(StorageError::CorruptData(format!(
                 "invalid journal record tag {other}"
             ))),
@@ -1290,6 +1316,9 @@ fn journal_record_len(record: &JournalRecord) -> u64 {
             } => 4 + 1 + usize::from(request_id.is_some()) * 16 + 1 + payload.len(),
             JournalRecord::EffectCompletion { result_bytes, .. } => 4 + result_bytes.len(),
             JournalRecord::TurnCommit { reply_bytes, .. } => reply_bytes.len(),
+            JournalRecord::TurnAbort { reply_bytes, .. } => {
+                1 + reply_bytes.as_ref().map_or(0, Vec::len)
+            }
         }) as u64
 }
 
