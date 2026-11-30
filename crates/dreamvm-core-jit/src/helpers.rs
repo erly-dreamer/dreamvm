@@ -541,6 +541,17 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         }
     }
 
+    /// Points native term reads at the heap's current young, old, and literal spaces. A
+    /// BIF can move any of them: a collection moves young and old, and a `persistent_term`
+    /// lookup can hand the heap a newer literal snapshot.
+    #[inline]
+    pub(crate) fn refresh_space_ptrs(&mut self) {
+        let young_ptr = self.rust_env.exec.heap.young.as_mut_ptr().cast_const();
+        let old_ptr = self.rust_env.exec.heap.old.as_ptr();
+        let lit_ptr = self.rust_env.exec.heap.lit.as_ptr();
+        self.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
+    }
+
     /// Re-derives all raw base pointers from `self.rust_env.exec` (pre-extending initialized
     /// `call_frames` and `catch_frames` slack) so Stacked/Tree Borrows always keep fresh
     /// `SharedRW` tags above `self.rust_env.exec` across helper returns!
@@ -560,10 +571,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         self.mod_views_ptr = self.mod_views_storage.as_ptr();
         self.mod_views_len = self.mod_views_storage.len();
 
-        let young_ptr = self.rust_env.exec.heap.young.as_mut_ptr().cast_const();
-        let old_ptr = self.rust_env.exec.heap.old.as_ptr();
-        let lit_ptr = self.rust_env.exec.heap.lit.as_ptr();
-        self.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
+        self.refresh_space_ptrs();
         self.reserve_module_x_regs();
         self.x_ext_ptr = self.rust_env.xregs.regs()[INLINE_X_REGS..].as_mut_ptr();
         self.fregs_ptr = self.rust_env.fregs.as_mut_ptr();
@@ -1157,12 +1165,7 @@ pub extern "C" fn rt_call_ext(
                     } else {
                         ctx.rust_env.exec.heap.young_alloc_limit() as u32
                     };
-                    let young_ptr = ctx.rust_env.exec.heap.young.as_mut_ptr().cast_const();
-                    let old_ptr = ctx.rust_env.exec.heap.old.as_ptr();
-                    if young_ptr != ctx.space_ptrs[0] || old_ptr != ctx.space_ptrs[1] {
-                        let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
-                        ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
-                    }
+                    ctx.refresh_space_ptrs();
                     // Fast BIFs such as `ets:insert/2` or `persistent_term:put/2` can call
                     // `BinStore::freeze_to_shared` (`Writable` -> `Shared`), freeing the previous
                     // `TrackedBinVec` backing buffer without moving `young_ptr` or `old_ptr`.
@@ -1591,12 +1594,7 @@ pub extern "C" fn rt_call_bif_site(
                     } else {
                         ctx.rust_env.exec.heap.young_alloc_limit() as u32
                     };
-                    let young_ptr = ctx.rust_env.exec.heap.young.as_mut_ptr().cast_const();
-                    let old_ptr = ctx.rust_env.exec.heap.old.as_ptr();
-                    if young_ptr != ctx.space_ptrs[0] || old_ptr != ctx.space_ptrs[1] {
-                        let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
-                        ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
-                    }
+                    ctx.refresh_space_ptrs();
                     ctx.cached_refc_bin_id = u64::MAX;
                     ctx.cached_refc_ptr = core::ptr::null();
                     ctx.cached_refc_len = 0;

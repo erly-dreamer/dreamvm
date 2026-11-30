@@ -23,7 +23,7 @@ use micro_oracle_harness::{
 const SOURCE: &str = r#"-module(exec_semantics).
 -export([shift/0, record_size/0, wide_tuple/0, spawn_wrappers/0,
          external_arity/0, invalid_fullsweep/0, spawn_fullsweep/0,
-         foreign_save_calls/0, coverage/0, seven/1]).
+         foreign_save_calls/0, coverage/0, seven/1, persistent_reads/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -101,6 +101,18 @@ foreign_save_calls() ->
 
 %% `test_heap` then a seven-element `put_tuple2`, which native code builds out of line.
 seven(X) -> {X, X, X, X, X, X, X}.
+
+%% Every put leaves the binding in a newer literal area than the reader's heap
+%% has seen; matching the value read back must read that area.
+persistent_reads() -> persistent_reads(id(300), 0).
+
+persistent_reads(0, Mismatches) -> Mismatches;
+persistent_reads(N, Mismatches) ->
+    persistent_term:put({?MODULE, k}, {value, integer_to_list(N)}),
+    case persistent_term:get({?MODULE, k}) of
+        {value, _} -> persistent_reads(N - 1, Mismatches);
+        _ -> persistent_reads(N - 1, Mismatches + 1)
+    end.
 
 coverage() ->
     code:reset_coverage(cov_shared_line),
@@ -255,6 +267,11 @@ fn first_foreign_save_calls_update_survives() {
 #[test]
 fn functions_on_the_same_line_have_independent_coverage() {
     compare("coverage");
+}
+
+#[test]
+fn native_match_reads_a_fresh_persistent_term_value() {
+    compare("persistent_reads");
 }
 
 /// A turn can end at any instruction: the interpreter stops wherever its reductions
