@@ -1011,10 +1011,13 @@ pub struct CoreSocketResource {
 }
 
 impl CoreSocketResource {
-    /// Wraps `backing` for publication. An owned socket must be switched to
-    /// nonblocking mode and, on Unix, duplicated for the readiness reactor;
+    /// Wraps `backing` for publication. An owned socket is duplicated for the
+    /// readiness reactor (on Unix) and then switched to nonblocking mode;
     /// either failure (such as `EMFILE`) is returned rather than publishing a
-    /// socket whose waits could never be served.
+    /// socket whose waits could never be served. The duplicate comes first
+    /// because the mode is shared with every descriptor for the same open
+    /// socket, including a caller's donor, which a refused open must leave
+    /// unchanged.
     fn new(
         backing: CoreSocketBacking,
         init: CoreSocketInit,
@@ -1023,9 +1026,6 @@ impl CoreSocketResource {
         armed: ArmedSockets,
     ) -> io::Result<Self> {
         let raw_fd = backing.as_raw_fd();
-        if let CoreSocketBacking::Owned(ref sock) = backing {
-            sock.set_nonblocking(true)?;
-        }
         #[cfg(unix)]
         let poll_fd = match backing {
             CoreSocketBacking::Owned(ref sock) => Some(PollTargetFd::Owned(Arc::new(
@@ -1036,6 +1036,9 @@ impl CoreSocketResource {
                 origin_inode: crate::net::raw_sockopt::fd_inode_identity(fd).ok(),
             }),
         };
+        if let CoreSocketBacking::Owned(ref sock) = backing {
+            sock.set_nonblocking(true)?;
+        }
         let write_state = if init.connected {
             ESOCK_STATE_CONNECTED
         } else {
@@ -1281,30 +1284,7 @@ impl CoreSocketResource {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.take()
         };
-        let mut pending_selects = {
-            let mut req_guard = self.requests();
-            let mut taken_selects = {
-                let mut s_guard = self
-                    .selects
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let taken = core::mem::take(&mut *s_guard);
-                self.sync_armed(&s_guard);
-                taken
-            };
-            // Requestors whose select already fired, or that wait their turn, are
-            // aborted too.
-            for requestor in req_guard.take_waiting() {
-                if !taken_selects
-                    .iter()
-                    .any(|s| s.select_ref == requestor.select_ref)
-                {
-                    taken_selects.push(requestor);
-                }
-            }
-            taken_selects
-        };
-        let _ = &mut pending_selects;
+        let pending_selects = self.take_all_waiters();
         let pending_monitors = {
             let mut m_guard = self
                 .monitors
@@ -1323,6 +1303,31 @@ impl CoreSocketResource {
         drop(taken_sendfile);
         drop(taken);
         (was_open, pending_selects, pending_monitors)
+    }
+
+    /// Empties the select list and every request queue, returning each
+    /// waiter to abort: armed selects, requestors whose select already fired,
+    /// and requestors waiting their turn.
+    fn take_all_waiters(&self) -> Vec<CorePendingSelect> {
+        let mut req_guard = self.requests();
+        let mut taken_selects = {
+            let mut s_guard = self
+                .selects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let taken = core::mem::take(&mut *s_guard);
+            self.sync_armed(&s_guard);
+            taken
+        };
+        for requestor in req_guard.take_waiting() {
+            if !taken_selects
+                .iter()
+                .any(|s| s.select_ref == requestor.select_ref)
+            {
+                taken_selects.push(requestor);
+            }
+        }
+        taken_selects
     }
 
     /// Closes and drops the underlying socket backing strictly outside the mutex guard (Guardrail #11).
@@ -1941,10 +1946,21 @@ impl CoreSocketRegistry {
                 .reactor_wake_tx
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // The pipe is nonblocking and owned here, so the only expected
-            // failure is `EAGAIN`: a full pipe, which already holds a wake.
-            if let Some(ref tx) = *guard {
-                let _ = rustix::io::write(tx, &[1u8]);
+            let Some(ref tx) = *guard else {
+                return;
+            };
+            // A wake stays pending only once a byte is in the pipe: written
+            // now, or already there when the nonblocking pipe is full.
+            loop {
+                match rustix::io::write(tx, &[1u8]) {
+                    Ok(_) | Err(rustix::io::Errno::AGAIN) => return,
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(err) => {
+                        self.reactor_wake_pending.store(false, Ordering::SeqCst);
+                        tracing::warn!(%err, "socket reactor wake failed; the next wake retries");
+                        return;
+                    }
+                }
             }
         }
     }
@@ -2574,6 +2590,28 @@ impl CoreSocketRegistry {
     }
 
     #[cfg(unix)]
+    /// Aborts every armed wait with `reason` after the reactor's poll call
+    /// itself failed, so waiters get `{error, Reason}` instead of waiting on a
+    /// poller that cannot report readiness. Their sockets stay open.
+    fn abort_all_waits(&self, reason: &'static str) {
+        let mut notes = Vec::new();
+        for id in self.armed.ids() {
+            let Some(arc) = self.get_socket(id) else {
+                self.armed.remove(id);
+                continue;
+            };
+            notes.extend(arc.take_all_waiters().into_iter().map(|w| {
+                CoreSocketNotification::Abort {
+                    target_pid: w.caller_pid,
+                    sock: id,
+                    select_ref: w.select_ref,
+                    reason,
+                }
+            }));
+        }
+        self.emit_notifications(&notes);
+    }
+
     fn fail_and_wake_invalid_poll(&self, id: ColdHandleId) {
         let Some(arc) = self.get_socket(id) else {
             self.armed.remove(id);
@@ -2619,6 +2657,10 @@ impl Drop for CoreSocketRegistry {
 
 #[cfg(target_os = "linux")]
 const CORE_REACTOR_WAKE_TOKEN: u64 = u64::MAX;
+
+/// The pause before the socket reactor polls again after its poll call failed.
+#[cfg(unix)]
+const CORE_REACTOR_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
 
 #[cfg(target_os = "linux")]
 fn add_core_watch_checked(
@@ -2929,7 +2971,18 @@ fn run_core_socket_reactor(
         let n = match poller.wait(&mut ready_events, wait_timeout_ms) {
             Ok(n) => n,
             Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-            Err(_) => break,
+            Err(e) => {
+                // Never leave waiters on a poller that failed: abort them,
+                // rebuild the poller, and keep serving later waits.
+                let Some(reg) = weak_reg.upgrade() else {
+                    break;
+                };
+                reg.abort_all_waits(io_reason(&e));
+                drop(reg);
+                force_rebuild_poller = true;
+                std::thread::sleep(CORE_REACTOR_FAILURE_BACKOFF);
+                continue;
+            }
         };
         if n > 0
             && let Some(_reg) = weak_reg.upgrade()
@@ -3095,7 +3148,22 @@ fn run_core_socket_reactor(
         match crate::net::raw_sockopt::poll_ordinals(&mut poll_fds, -1) {
             Ok(_) => {}
             Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-            Err(_) => break,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ENOMEM)) => {
+                std::thread::sleep(CORE_REACTOR_FAILURE_BACKOFF);
+                continue;
+            }
+            Err(e) => {
+                // Never leave waiters on a poll that keeps failing (such as
+                // `EINVAL` for more watches than the descriptor limit): abort
+                // them and keep serving later waits.
+                let Some(reg) = weak_reg.upgrade() else {
+                    break;
+                };
+                reg.abort_all_waits(io_reason(&e));
+                drop(reg);
+                std::thread::sleep(CORE_REACTOR_FAILURE_BACKOFF);
+                continue;
+            }
         }
         for (idx, (id, _, _)) in watched.iter().enumerate() {
             if let Some(pfd) = poll_fds.get(idx + 1)
@@ -4222,14 +4290,10 @@ fn nif_open_2_with_dup<'ctx, 'call, 'vm>(
     let backing = match owned {
         Some(Ok(owned)) => CoreSocketBacking::Owned(Socket::from(owned)),
         Some(Err(e)) => return alloc_io_error(env.ctx, env.atoms, &e),
-        None => {
-            // OTP `essio_open_with_fd` enables `O_NONBLOCK` best-effort when
-            // `fd >= 0` and admits any integer descriptor (including `fd < 0`)
-            // when `domain` and `type` are known, deferring `EBADF` to actual
-            // socket syscalls.
-            crate::net::raw_sockopt::set_nonblocking_best_effort_ordinal(fd);
-            CoreSocketBacking::Unowned(fd)
-        }
+        // OTP `essio_open_with_fd` admits any integer descriptor (including
+        // `fd < 0`) when `domain` and `type` are known, deferring `EBADF` to
+        // actual socket syscalls.
+        None => CoreSocketBacking::Unowned(fd),
     };
     // OTP's `essio_open_with_fd` restores CONNECTED only; BOUND and LISTENING
     // follow this handle's own bind and listen calls.
@@ -4257,6 +4321,12 @@ fn nif_open_2_with_dup<'ctx, 'call, 'vm>(
         Ok(cold) => cold,
         Err(e) => return alloc_io_error(env.ctx, env.atoms, &e),
     };
+    if !duplicate {
+        // OTP `essio_open_with_fd` enables `O_NONBLOCK` best-effort when
+        // `fd >= 0`; only once the handle is published, so a refused open
+        // leaves the caller's descriptor as it was.
+        crate::net::raw_sockopt::set_nonblocking_best_effort_ordinal(fd);
+    }
     let id = cold.id();
     if use_registry {
         reg.emit_notifications(&[CoreSocketNotification::Registry {
@@ -11244,6 +11314,8 @@ mod tests {
             );
             assert_eq!(reg.open_socket_count(), 0);
             assert_eq!(reg.total_opened_count(), 0);
+            // The duplicate shares the donor's mode; the refusal left it alone.
+            assert!(!is_nonblocking(&sock), "a refused open changed the donor");
         });
     }
 
@@ -11280,10 +11352,104 @@ mod tests {
             );
             assert!(!reg.reactor_started.load(Ordering::Acquire));
             assert_eq!(reg.total_opened_count(), 0);
+            assert!(!is_nonblocking(&sock), "a refused open changed the donor");
 
             let opened = nif!(env, cbif_prim_socket_nif_open_2, [fd, nodup]).unwrap();
             assert_eq!(elems(env, opened)[0], RawWord::atom(ATOM_OK));
             assert!(reg.reactor_started.load(Ordering::Acquire));
+            assert!(
+                is_nonblocking(&sock),
+                "an adopted descriptor is made nonblocking"
+            );
+        });
+    }
+
+    fn is_nonblocking(fd: impl std::os::fd::AsFd) -> bool {
+        rustix::fs::fcntl_getfl(fd)
+            .unwrap()
+            .contains(rustix::fs::OFlags::NONBLOCK)
+    }
+
+    /// When the reactor thread cannot be spawned, opening a socket reports
+    /// the host error and leaves the reactor unstarted, so the next open
+    /// starts it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_reports_a_reactor_thread_that_cannot_spawn_and_retries_it() {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+
+        with_socket_env(|env, reg| {
+            let sock = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            let fd = RawWord::small(i64::from(sock.as_raw_fd()));
+            let nodup =
+                alloc_map_from_raw_pairs(env.ctx, &[(atom(env, "dup"), RawWord::atom(ATOM_FALSE))]);
+
+            // No new threads for this user while the limit is lowered.
+            let limit = getrlimit(Resource::Nproc);
+            let mut lowered = limit;
+            lowered.current = Some(0);
+            setrlimit(Resource::Nproc, lowered).unwrap();
+            let refused = nif!(env, cbif_prim_socket_nif_open_2, [fd, nodup]);
+            setrlimit(Resource::Nproc, limit).unwrap();
+
+            let refused = refused.expect("open_2 answers");
+            assert_eq!(
+                elems(env, refused),
+                [atom(env, "error"), atom(env, "eagain")]
+            );
+            assert!(!reg.reactor_started.load(Ordering::Acquire));
+            assert_eq!(reg.total_opened_count(), 0);
+            assert!(!is_nonblocking(&sock), "a refused open changed the donor");
+
+            let opened = nif!(env, cbif_prim_socket_nif_open_2, [fd, nodup]).unwrap();
+            assert_eq!(elems(env, opened)[0], RawWord::atom(ATOM_OK));
+            assert!(reg.reactor_started.load(Ordering::Acquire));
+        });
+    }
+
+    /// A failed reactor poll aborts every armed wait with the poll's error
+    /// and frees the request queues, so the next wait arms normally.
+    #[test]
+    fn a_failed_reactor_poll_aborts_every_armed_wait() {
+        with_socket_env(|env, reg| {
+            let notes: Arc<Mutex<Vec<CoreSocketNotification>>> = Arc::default();
+            let sink = Arc::clone(&notes);
+            reg.set_notification_sink(Some(Arc::new(move |note| {
+                sink.lock().unwrap().push(note);
+            })));
+            let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+            let s = adopt(
+                env,
+                reg,
+                Socket::from(a),
+                libc::AF_UNIX,
+                libc::SOCK_STREAM,
+                0,
+            );
+            let zero = RawWord::small(0);
+            let first = env.ctx.heap.alloc_local_ref(41);
+            let waited = nif!(env, cbif_prim_socket_nif_recv_4, [s, zero, zero, first]).unwrap();
+            assert_eq!(waited, atom(env, "select"));
+
+            reg.abort_all_waits("einval");
+
+            let aborted: Vec<(u64, &str)> = notes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|n| match n {
+                    CoreSocketNotification::Abort {
+                        select_ref, reason, ..
+                    } => Some((*select_ref, *reason)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(aborted, [(41, "einval")]);
+            assert!(reg.armed.ids().is_empty());
+
+            let second = env.ctx.heap.alloc_local_ref(42);
+            let waited = nif!(env, cbif_prim_socket_nif_recv_4, [s, zero, zero, second]).unwrap();
+            assert_eq!(waited, atom(env, "select"));
         });
     }
 
