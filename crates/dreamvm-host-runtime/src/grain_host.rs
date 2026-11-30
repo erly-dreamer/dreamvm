@@ -4167,8 +4167,21 @@ fn abort_admitted_turn(turn: AdmittedTurn, err: &GrainError) {
     }
 }
 
+/// The next envelope for an async activation: mail handed back to it first, then its
+/// mailbox.
 #[cfg(feature = "tokio")]
-pub(crate) fn abort_envelope(env: GrainEnvelope, err: &GrainError) {
+async fn next_envelope(
+    handed_back: &mut VecDeque<GrainEnvelope>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
+) -> Option<GrainEnvelope> {
+    match handed_back.pop_front() {
+        Some(env) => Some(env),
+        None => rx.recv().await,
+    }
+}
+
+#[cfg(feature = "tokio")]
+fn abort_envelope(env: GrainEnvelope, err: &GrainError) {
     match env {
         GrainEnvelope::Call { reply, .. } => reply.resolve(Err(err.clone())),
         GrainEnvelope::Reminder {
@@ -4446,6 +4459,9 @@ async fn run_async_grain_actor<G: GrainSpec>(
     let active_live_turns: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let mut in_flight_turns: FuturesUnordered<TurnPollFuture> = FuturesUnordered::new();
     let mut pending_passivate: Option<(bool, u64, Option<ReplyResponder>)> = None;
+    // Mail a passivation that turned into a local reactivation handed back; it runs before
+    // anything that reached the mailbox later.
+    let mut handed_back: VecDeque<GrainEnvelope> = VecDeque::new();
     let mut pending_merges: Vec<(Vec<BranchState>, ReplyResponder)> = Vec::new();
     // Every sender is gone; the actor stops once the turns it accepted finish.
     let mut mailbox_closed = false;
@@ -4459,10 +4475,14 @@ async fn run_async_grain_actor<G: GrainSpec>(
     let abort_actor_waiters =
         |kill_err: &GrainError,
          rx: &mut tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
+         handed_back: &mut VecDeque<GrainEnvelope>,
          in_flight_turns: &mut FuturesUnordered<TurnPollFuture>| {
             host.remove_async_resident(&key, epoch, activation);
             rx.close();
             in_flight_turns.clear();
+            for env in handed_back.drain(..) {
+                abort_envelope(env, kill_err);
+            }
 
             let drained_dedup = in_flight_dedup
                 .lock()
@@ -5150,7 +5170,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         current_epoch: epoch.as_u64().saturating_add(1),
                     })
                 });
-            abort_actor_waiters(&kill_err, &mut rx, &mut in_flight_turns);
+            abort_actor_waiters(&kill_err, &mut rx, &mut handed_back, &mut in_flight_turns);
             return;
         }
 
@@ -5159,7 +5179,8 @@ async fn run_async_grain_actor<G: GrainSpec>(
             let g = gate.lock().unwrap_or_else(PoisonError::into_inner);
             g.active_turns() == 0 && g.queued_len() == 0
         };
-        if in_flight_turns.is_empty() && is_gate_idle {
+        // Freezing or passivating hands the mailbox on, so mail handed back runs first.
+        if in_flight_turns.is_empty() && is_gate_idle && handed_back.is_empty() {
             #[cfg(feature = "cluster")]
             if let Some(freeze_tx) = pending_handoff_freeze.take() {
                 let freeze_ctx = GrainCtx::<G> {
@@ -5219,17 +5240,22 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             continue;
                         }
                         // The move went through, or failed with the grain's state elsewhere,
-                        // unless the migrator hands back a mailbox to resume on.
+                        // unless the migrator hands back a mailbox to resume on. A migrator
+                        // dropped mid-move took the mailbox with it, so this activation must
+                        // not stay published.
                         match thaw_rx.await {
                             Ok(thawed) => {
                                 rx = thawed;
                                 continue;
                             }
-                            Err(_) => return,
+                            Err(_) => {
+                                host.remove_async_resident(&key, epoch, activation);
+                                return;
+                            }
                         }
                     }
                     Err(err) => {
-                        abort_actor_waiters(&err, &mut rx, &mut in_flight_turns);
+                        abort_actor_waiters(&err, &mut rx, &mut handed_back, &mut in_flight_turns);
                         let _ = freeze_tx.send(Err(err));
                         return;
                     }
@@ -5374,7 +5400,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     .await;
 
                     if let Err(err) = pass_res {
-                        abort_actor_waiters(&err, &mut rx, &mut in_flight_turns);
+                        abort_actor_waiters(&err, &mut rx, &mut handed_back, &mut in_flight_turns);
                         for env in forwarder.abort_freeze() {
                             abort_envelope(env, &err);
                         }
@@ -5407,11 +5433,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             return;
                         }
                         PassivationOutcome::ReactivateLocal { drained } => {
-                            for env in drained {
-                                if let Err(env) = host.reinject_local_envelope(&key, epoch, env) {
-                                    host.reroute_late_envelope(&key, env);
-                                }
-                            }
+                            handed_back.extend(drained);
                             if let Some(d) = done_resp {
                                 d.resolve(Ok(Vec::new()));
                             }
@@ -5470,7 +5492,8 @@ async fn run_async_grain_actor<G: GrainSpec>(
 
             // A pending merge is exclusive: earlier turns drain first, and later envelopes wait
             // in the mailbox, in order, until the merge is done.
-            maybe_env = rx.recv(), if !mailbox_closed && pending_merges.is_empty() => {
+            maybe_env = next_envelope(&mut handed_back, &mut rx),
+                if (!mailbox_closed || !handed_back.is_empty()) && pending_merges.is_empty() => {
                 let Some(env) = maybe_env else {
                     mailbox_closed = true;
                     continue;
@@ -5570,7 +5593,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             attempted_epoch: epoch.as_u64(),
                             current_epoch: epoch.as_u64().saturating_add(1),
                         });
-                        abort_actor_waiters(&evict_err, &mut rx, &mut in_flight_turns);
+                        abort_actor_waiters(&evict_err, &mut rx, &mut handed_back, &mut in_flight_turns);
                         if let Some(d) = done {
                             d.resolve(Ok(Vec::new()));
                         }
@@ -6638,15 +6661,16 @@ impl GrainHost {
             return Some(h);
         }
         let ptr_key = core::ptr::from_ref(atoms) as usize;
-        {
-            let map = STANDALONE_GRAIN_HOSTS
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some((w, existing)) = map.get(&ptr_key)
-                && w.strong_count() > 0
-            {
-                return Some(Arc::clone(existing));
-            }
+        let existing = STANDALONE_GRAIN_HOSTS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&ptr_key)
+            .filter(|(w, _)| w.strong_count() > 0)
+            .map(|(_, host)| Arc::clone(host));
+        if let Some(host) = existing {
+            #[cfg(feature = "tokio")]
+            host.adopt_current_runtime();
+            return Some(host);
         }
         #[cfg(feature = "beam-core")]
         if let Some((atoms_arc, _, _, _)) = crate::grain_beam::lookup_beam_vm_attachment(atoms) {
@@ -7117,12 +7141,9 @@ impl GrainHost {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] as [`Self::reconcile_branches`] does.
-    ///
-    /// # Panics
-    ///
-    /// Panics when called from inside a current-thread Tokio runtime, which has no other
-    /// thread to run the reconciliation while this one blocks. Await
+    /// Returns [`GrainError`] as [`Self::reconcile_branches`] does, and
+    /// [`GrainError::HandoffFailed`] when called from inside a current-thread Tokio runtime,
+    /// which has no other thread to run the reconciliation while this one blocks: await
     /// [`Self::reconcile_branches`] there instead.
     #[cfg(feature = "tokio")]
     pub fn reconcile_branches_blocking(
@@ -7138,13 +7159,16 @@ impl GrainHost {
             .or_else(|| tokio::runtime::Handle::try_current().ok())
             .ok_or_else(|| GrainError::HandoffFailed("tokio runtime handle unavailable".into()))?;
         let fut = self.reconcile_branches(key);
-        if tokio::runtime::Handle::try_current()
-            .ok()
-            .is_some_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-        {
-            tokio::task::block_in_place(|| th.block_on(fut))
-        } else {
-            th.block_on(fut)
+        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
+                tokio::task::block_in_place(|| th.block_on(fut))
+            }
+            Ok(_) => Err(GrainError::HandoffFailed(
+                "reconcile_branches_blocking cannot block a current-thread Tokio runtime; \
+                 await reconcile_branches instead"
+                    .into(),
+            )),
+            Err(_) => th.block_on(fut),
         }
     }
 
@@ -8488,25 +8512,6 @@ impl GrainHost {
         }
     }
 
-    /// Queue `env` again on `key`'s activation at `epoch`, or hand it back when that
-    /// activation is no longer the published one.
-    #[cfg(feature = "tokio")]
-    fn reinject_local_envelope(
-        self: &Arc<Self>,
-        key: &GrainKey,
-        epoch: GrainEpoch,
-        env: GrainEnvelope,
-    ) -> Result<(), GrainEnvelope> {
-        let residents = self
-            .async_residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match residents.get(key) {
-            Some(h) if h.epoch == epoch => h.tx.send(env).map_err(|unsent| unsent.0),
-            _ => Err(env),
-        }
-    }
-
     /// Advance the durable reminder wheel to `now_epoch_ms` and dispatch any due reminders
     /// (transparently waking passivated target grains!).
     pub fn tick_due_reminders(self: &Arc<Self>, now_epoch_ms: u64) -> usize {
@@ -8662,13 +8667,12 @@ impl GrainHost {
 
     /// Force immediate clean passivation of `key` (writing its fenced snapshot if durable).
     ///
-    /// Returns `Ok(())` without doing anything when `key` has no activation on this host,
-    /// including an activation that already stopped: a stopped activation has already
-    /// passivated, or failed and reported its error to the callers it held.
+    /// Returns `Ok(())` without doing anything when `key` has no activation on this host.
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] if passivation fails.
+    /// Returns [`GrainError`] if passivation fails, and [`GrainError::GrainNotFound`] when
+    /// the activation stopped before it could take the request.
     pub fn passivate_grain_blocking(
         self: &Arc<Self>,
         key: &GrainKey,
@@ -8684,22 +8688,20 @@ impl GrainHost {
                 .cloned();
             if let Some(handle) = maybe_handle {
                 let (done, slot) = ReplyResponder::new_sync();
-                if handle
+                handle
                     .tx
                     .send(GrainEnvelope::PassivateIfIdle {
                         force: true,
                         now_mono_ms: current_monotonic_ms(),
                         done: Some(done),
                     })
-                    .is_ok()
-                {
-                    if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
-                        h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                    }) {
-                        let _ = tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout))?;
-                    } else {
-                        let _ = wait_sync_reply(&slot, timeout)?;
-                    }
+                    .map_err(|_| GrainError::GrainNotFound)?;
+                if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
+                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                }) {
+                    let _ = tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout))?;
+                } else {
+                    let _ = wait_sync_reply(&slot, timeout)?;
                 }
                 return Ok(());
             }
@@ -10723,12 +10725,12 @@ impl GrainHost {
     /// For a Rust grain, `target_node` confirms the move only after the grain has restored its
     /// state and finished `on_activate`. That wait counts toward the five-second limit on the
     /// confirmation, so a slower `on_activate` fails the move.
-    /// When the target refuses the grain or the transfer fails before its final frame, a grain
-    /// without durability resumes here with its state, and a durable grain reactivates from
-    /// the snapshot the move stored. If the confirmation never arrives, the outcome is
-    /// unknown and the grain is not resumed here. A BEAM grain that does not pause for the
-    /// move within five seconds is stopped here: its waiting calls get the error and the
-    /// next call reactivates it from storage, so one without durability loses its state.
+    /// When the target refuses the grain or the transfer fails before its final frame, a Rust
+    /// grain without durability resumes here with its state, and a durable grain reactivates
+    /// from the snapshot the move stored. If the confirmation never arrives, the outcome is
+    /// unknown and the grain is not resumed here. A BEAM grain is not resumed: one that does
+    /// not pause for the move within five seconds, or that the target refuses, reactivates
+    /// from storage on its next call, so a BEAM grain without durability loses its state.
     ///
     /// # Errors
     ///

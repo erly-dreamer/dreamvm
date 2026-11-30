@@ -2445,6 +2445,7 @@ mod schema_rewrite {
 
 /// A journaled turn whose handler fails is closed with an abort record, so the grain
 /// activates again and replay skips the failed turn.
+#[cfg(feature = "tokio")]
 mod failed_journal_turns {
     use std::sync::Arc;
     use std::time::Duration;
@@ -3483,7 +3484,7 @@ mod async_fenced_effects {
 }
 
 /// A standalone host first looked up outside a Tokio runtime starts its automatic reminder
-/// maintenance on the runtime of a later lookup.
+/// maintenance on the runtime of a later lookup, including the lookup BEAM code makes.
 #[cfg(feature = "tokio")]
 #[test]
 fn standalone_host_runs_maintenance_on_a_later_runtime() {
@@ -3504,7 +3505,7 @@ fn standalone_host_runs_maintenance_on_a_later_runtime() {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let _ = GrainHost::get_or_init_for_atoms(&atoms);
+        assert!(GrainHost::for_atoms(&atoms).is_some());
     });
     let timeout = Duration::from_secs(1);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -3613,5 +3614,22 @@ mod async_lifecycle {
             .find(|row| &row.key == grain.key())
             .expect("the grain is listed");
         assert_eq!((row.kind, row.turns), ("rust_async", 2));
+    }
+}
+
+/// Blocking reconciliation inside a current-thread runtime is refused with an error that
+/// names the async method, instead of panicking.
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "current_thread")]
+async fn blocking_reconcile_on_a_current_thread_runtime_is_refused() {
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<ReminderGrain>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host
+        .sync_grain::<ReminderGrain>("current_thread")
+        .expect("grain reference");
+    match host.reconcile_branches_blocking(grain.key()) {
+        Err(GrainError::HandoffFailed(msg)) => assert!(msg.contains("reconcile_branches"), "{msg}"),
+        other => panic!("expected a refusal, got {other:?}"),
     }
 }

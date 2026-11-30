@@ -19,18 +19,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+use dreamvm_core_actor::grain::DedupEntry;
 use dreamvm_core_actor::grain::{
     ActivationMode, BranchId, BranchRecord, ChainId, DEFAULT_DEDUP_CAPACITY, DEFAULT_DRAIN_WINDOW,
-    DEFAULT_LEASE_TTL, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DedupAdmission, DurabilityMode,
-    ForwardingBuffer, FsWalGrainStore, GrainEpoch, GrainError, GrainKey, GrainOptions,
-    GrainStorageAdapter, InFlightDedup, JournalFilter, JournalRecord, JournalReplayCursor,
-    JournalTurnKind, LoadedGrainRecord, PartitionPolicy, PassivationOutcome, ReconcileRefusal,
-    ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, ReplayTurn, RequestDedupRing,
-    RequestId, SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError,
-    build_snapshot_record, filter_should_journal,
+    DEFAULT_LEASE_TTL, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DedupAdmission, DedupKey,
+    DurabilityMode, ForwardingBuffer, FsWalGrainStore, GrainEpoch, GrainError, GrainKey,
+    GrainOptions, GrainStorageAdapter, InFlightDedup, JournalFilter, JournalRecord,
+    JournalReplayCursor, JournalTurnKind, LoadedGrainRecord, PartitionPolicy, PassivationOutcome,
+    ReconcileRefusal, ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, ReplayTurn,
+    RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord, StaleEpoch,
+    StatelessWorkerPool, StorageError, build_snapshot_record, filter_should_journal,
 };
-#[cfg(all(feature = "cluster", feature = "tokio"))]
-use dreamvm_core_actor::grain::{DedupEntry, DedupKey};
 use dreamvm_core_actor::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnTarget,
 };
@@ -1126,24 +1126,12 @@ fn deliver_env_signal_to_actor(
     let mut owner = RegionOwner::with_capacity(16, 0);
     let tag = RawWord::atom(atoms.intern("$dreamvm_grain_env"));
     let cid_w = RawWord::small(chain_guard_key(chain_id));
-    let eid_w = seq_word(env_id);
+    let eid_w = RawWord::small((env_id & ((1u64 << 59) - 1)) as i64);
     let tup = owner
         .try_alloc_tuple(&[tag, cid_w, eid_w])
         .expect("tuple fits reserved young");
     let det = DetachedTerm::from_owner(&mut owner, tup);
     deliver_detached_to_pid(dir, pid, det);
-}
-
-/// A host sequence value (actor token, envelope ID or completion token) as the small
-/// integer the actor hands back. The host counter starts at 1 and counts up by one, so it
-/// cannot reach the end of the small-integer range; the stored and the sent value are the
-/// same number.
-fn seq_word(seq: u64) -> RawWord {
-    assert!(
-        seq <= dreamvm_core_word::SMALL_MAX as u64,
-        "host sequence {seq} left the small-integer range"
-    );
-    RawWord::small(seq as i64)
 }
 
 #[inline]
@@ -1452,7 +1440,7 @@ fn spawn_beam_grain_actor_process(
     }
 
     let mut owner = RegionOwner::with_capacity(8, 0);
-    let tok_w = seq_word(init_token);
+    let tok_w = RawWord::small((init_token & ((1u64 << 59) - 1)) as i64);
     let arg_list = owner
         .try_alloc_cons(tok_w, RawWord::nil())
         .expect("cons fits");
@@ -1580,20 +1568,44 @@ impl GrainHost {
             self.retire_healed_beam_branch(&branch);
         }
 
-        let mut residents = self.lock_unless_purging(&self.beam.residents, key);
-        if self.is_stopped() {
-            return Err(GrainError::GrainNotFound);
-        }
-        if let Some(existing) = residents.get(key) {
+        // The live resident, after retiring one that can no longer take turns.
+        let live_resident = |residents: &mut HashMap<GrainKey, Arc<BeamGrainActor>>| {
+            let existing = residents.get(key)?;
             if dir.is_alive(existing.pid) && !existing.zombie_killed.load(Ordering::Acquire) {
                 let cell = existing.cell.lock().unwrap_or_else(PoisonError::into_inner);
                 if cell.boot_abort_err.is_none() && cell.forwarding.is_active() {
                     drop(cell);
-                    return Ok(Arc::clone(existing));
+                    return Some(Arc::clone(existing));
                 }
             }
             residents.remove(key);
             self.directory().invalidate(key);
+            None
+        };
+        {
+            let mut residents = self.lock_unless_purging(&self.beam.residents, key);
+            if self.is_stopped() {
+                return Err(GrainError::GrainNotFound);
+            }
+            if let Some(existing) = live_resident(&mut residents) {
+                return Ok(existing);
+            }
+        }
+
+        // Stored branches come from the grain's storage adapter, which may call back into
+        // this host, so they are read while the resident map is unlocked. Activation itself
+        // happens under the lock, after checking that no other caller activated the grain.
+        let mut stored_branches = if beam_type.options.partition == PartitionPolicy::Availability {
+            beam_type.store.list_branches(key)?
+        } else {
+            Vec::new()
+        };
+        let mut residents = self.lock_unless_purging(&self.beam.residents, key);
+        if self.is_stopped() {
+            return Err(GrainError::GrainNotFound);
+        }
+        if let Some(existing) = live_resident(&mut residents) {
+            return Ok(existing);
         }
 
         // Enforce per-type activation concurrency cap (`max_concurrent_activations`).
@@ -1614,9 +1626,7 @@ impl GrainHost {
                 now_ms,
             )
         {
-            let existing_branch = beam_type
-                .store
-                .list_branches(key)?
+            let existing_branch = stored_branches
                 .into_iter()
                 .find(|b| b.branch_id == branch_id);
             let branch_loaded = existing_branch.map(|b| LoadedGrainRecord {
@@ -1678,19 +1688,10 @@ impl GrainHost {
             self.directory().invalidate_if_epoch_at_most(key, epoch);
             err
         };
-        let mut branches = Vec::new();
-        if beam_type.options.partition == PartitionPolicy::Availability
-            && self.quorum().has_quorum()
-        {
-            branches = match beam_type.store.list_branches(key) {
-                Ok(branches) => branches,
-                Err(err) => {
-                    dir.release_pid(pid);
-                    return Err(retire(err.into()));
-                }
-            };
-            branches.sort_by_key(|b| b.branch_id);
+        if !self.quorum().has_quorum() {
+            stored_branches.clear();
         }
+        stored_branches.sort_by_key(|b| b.branch_id);
 
         let reminders = act
             .loaded
@@ -1705,7 +1706,7 @@ impl GrainHost {
             epoch,
             &beam_type,
             act.loaded,
-            branches,
+            stored_branches,
             Some(reserved),
             None,
         )
@@ -1878,7 +1879,7 @@ impl GrainHost {
                 let p_atom = RawWord::atom(atoms.intern("passivate"));
                 let f_atom = RawWord::atom(atoms.intern(if force { "true" } else { "false" }));
                 let now_w = RawWord::small((now_mono_ms & ((1u64 << 59) - 1)) as i64);
-                let tok_w = seq_word(done_token);
+                let tok_w = RawWord::small((done_token & ((1u64 << 59) - 1)) as i64);
                 let tup = owner
                     .try_alloc_tuple(&[p_atom, f_atom, now_w, tok_w])
                     .expect("passivate tuple fits");
@@ -1995,7 +1996,7 @@ impl GrainHost {
         }
         let mut owner = RegionOwner::with_capacity(8, 0);
         let tag = RawWord::atom(atoms.intern("freeze_handoff"));
-        let tok_w = seq_word(h_tok);
+        let tok_w = RawWord::small((h_tok & ((1u64 << 59) - 1)) as i64);
         let tup = owner
             .try_alloc_tuple(&[tag, tok_w])
             .expect("freeze tuple fits");
@@ -2112,13 +2113,7 @@ fn abort_beam_actor_as_zombie(
         }
     }
     for fenv in drained_forwarding {
-        match fenv {
-            GrainEnvelope::Call { reply, .. } => reply.resolve(Err(err.clone())),
-            GrainEnvelope::Reminder {
-                ack_tx: Some(ack), ..
-            } => ack.resolve(Err(err.clone())),
-            _ => {}
-        }
+        fail_grain_envelope(fenv, err);
     }
 
     let evict = DetachedTerm::immediate(RawWord::atom(atoms.intern("evict_zombie")));
@@ -5832,6 +5827,18 @@ fn fail_inbound(
     }
 }
 
+/// Fail a host envelope without running it: its caller or reminder acknowledgement gets
+/// `err`.
+fn fail_grain_envelope(env: GrainEnvelope, err: &GrainError) {
+    match env {
+        GrainEnvelope::Call { reply, .. } => reply.resolve(Err(err.clone())),
+        GrainEnvelope::Reminder {
+            ack_tx: Some(ack), ..
+        } => ack.resolve(Err(err.clone())),
+        _ => {}
+    }
+}
+
 /// Fail a turn's reminder acknowledgement, if it has one, with `err`.
 fn fail_reminder_ack(reminder_ack: Option<(ReminderId, Option<ReplyResponder>)>, err: &GrainError) {
     if let Some((_, Some(ack))) = reminder_ack {
@@ -6752,17 +6759,32 @@ fn impl_actor_finalize_passivate<'call>(
 
     host.beam.unregister_actor(&actor);
 
+    // Mail that arrived while the grain passivated goes to its next activation; when that
+    // activation fails, the mail and the passivation request get its error.
+    let hand_on = |pre_envs: Vec<GrainEnvelope>, done_resp: Option<ReplyResponder>| {
+        let handed_on = match host.resolve_or_activate_beam(&actor.key) {
+            Ok(next_actor) => {
+                for ge in pre_envs {
+                    host.enqueue_envelope_to_beam_actor(&next_actor, ge);
+                }
+                Ok(Vec::new())
+            }
+            Err(err) => {
+                for ge in pre_envs {
+                    fail_grain_envelope(ge, &err);
+                }
+                Err(err)
+            }
+        };
+        if let Some(d) = done_resp {
+            d.resolve(handed_on);
+        }
+    };
+
     match outcome {
         PassivationOutcome::Passivated { expires_at_ms, .. } => {
             if !pre_envs.is_empty() {
-                if let Ok(next_actor) = host.resolve_or_activate_beam(&actor.key) {
-                    for ge in pre_envs {
-                        host.enqueue_envelope_to_beam_actor(&next_actor, ge);
-                    }
-                }
-                if let Some(d) = done_resp {
-                    d.resolve(Ok(Vec::new()));
-                }
+                hand_on(pre_envs, done_resp);
                 return env.ret_atom_str("reactivated");
             }
             host.record_passivation_pub(&actor.key, actor.epoch);
@@ -6778,14 +6800,7 @@ fn impl_actor_finalize_passivate<'call>(
         }
         PassivationOutcome::ReactivateLocal { drained } => {
             pre_envs.extend(drained);
-            if let Ok(next_actor) = host.resolve_or_activate_beam(&actor.key) {
-                for ge in pre_envs {
-                    host.enqueue_envelope_to_beam_actor(&next_actor, ge);
-                }
-            }
-            if let Some(d) = done_resp {
-                d.resolve(Ok(Vec::new()));
-            }
+            hand_on(pre_envs, done_resp);
             env.ret_atom_str("reactivated")
         }
     }
@@ -6910,13 +6925,13 @@ fn impl_actor_complete_handoff_freeze<'call>(
             };
             if let Some((drained, err)) = unsent {
                 for env in drained {
-                    crate::grain_host::abort_envelope(env, &err);
+                    fail_grain_envelope(env, &err);
                 }
             }
         } else {
             let err = GrainError::HandoffFailed("BEAM grain handoff abandoned".into());
             for env in all_drained {
-                crate::grain_host::abort_envelope(env, &err);
+                fail_grain_envelope(env, &err);
             }
         }
         env.ret_atom_str("ok")

@@ -3744,3 +3744,151 @@ fn beam_activation_failure_and_wide_reminder_due_times() {
     assert_eval_ok(&mut vm, "activation_probe", "arm_wide");
     assert_eq!(host.info().active_reminders, 2);
 }
+
+/// A storage adapter that reads host statistics while it lists a grain's branches.
+struct InfoReadingStore {
+    inner: InMemoryGrainStore,
+    host: std::sync::OnceLock<Arc<GrainHost>>,
+}
+
+mod info_reading_store {
+    use dreamvm_core_actor::grain::{
+        BranchRecord, GrainKey, GrainStorageAdapter, JournalRecord, ListKeysPage,
+        LoadedGrainRecord, ReminderId, ReminderRecord, SnapshotRecord, StorageError,
+    };
+    use erly_symbols::Atom;
+
+    use super::InfoReadingStore;
+
+    impl GrainStorageAdapter for InfoReadingStore {
+        fn fence_bump_and_load(
+            &self,
+            key: &GrainKey,
+            min_next_epoch: u64,
+        ) -> Result<LoadedGrainRecord, StorageError> {
+            self.inner.fence_bump_and_load(key, min_next_epoch)
+        }
+        fn put_snapshot(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            snapshot: &SnapshotRecord,
+            prune_journal_through: u64,
+        ) -> Result<(), StorageError> {
+            self.inner
+                .put_snapshot(key, epoch, snapshot, prune_journal_through)
+        }
+        fn replace_snapshot_and_journal(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            snapshot: Option<&SnapshotRecord>,
+            journal: &[JournalRecord],
+        ) -> Result<(), StorageError> {
+            self.inner
+                .replace_snapshot_and_journal(key, epoch, snapshot, journal)
+        }
+        fn append_journal(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            records: &[JournalRecord],
+        ) -> Result<(), StorageError> {
+            self.inner.append_journal(key, epoch, records)
+        }
+        fn put_reminder(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            reminder: &ReminderRecord,
+        ) -> Result<(), StorageError> {
+            self.inner.put_reminder(key, epoch, reminder)
+        }
+        fn ack_or_advance_reminder(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            reminder_id: ReminderId,
+            next_due_ms: Option<u64>,
+        ) -> Result<bool, StorageError> {
+            self.inner
+                .ack_or_advance_reminder(key, epoch, reminder_id, next_due_ms)
+        }
+        fn list_shard_reminders(
+            &self,
+            shard_idx: usize,
+            shard_count: usize,
+        ) -> Result<Vec<(GrainKey, ReminderRecord)>, StorageError> {
+            self.inner.list_shard_reminders(shard_idx, shard_count)
+        }
+        fn put_branch(&self, key: &GrainKey, branch: &BranchRecord) -> Result<(), StorageError> {
+            self.inner.put_branch(key, branch)
+        }
+        fn list_branches(&self, key: &GrainKey) -> Result<Vec<BranchRecord>, StorageError> {
+            if let Some(host) = self.host.get() {
+                let _ = host.info();
+            }
+            self.inner.list_branches(key)
+        }
+        fn merge_branches(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            snapshot: Option<(&SnapshotRecord, u64)>,
+            merged: &[BranchRecord],
+        ) -> Result<(), StorageError> {
+            self.inner.merge_branches(key, epoch, snapshot, merged)
+        }
+        fn has_state(&self, key: &GrainKey) -> Result<bool, StorageError> {
+            self.inner.has_state(key)
+        }
+        fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError> {
+            self.inner.purge_grain(key)
+        }
+        fn list_keys_by_type(
+            &self,
+            grain_type: &Atom,
+            cursor: u64,
+            limit: usize,
+        ) -> Result<ListKeysPage, StorageError> {
+            self.inner.list_keys_by_type(grain_type, cursor, limit)
+        }
+    }
+}
+
+/// A storage adapter may read the host's statistics while a BEAM grain activates.
+#[test]
+fn beam_activation_lets_storage_read_host_info() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let counter_erl = heal_counter_erl("info_reading_counter");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("info_reading_counter", &counter_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let store = Arc::new(InfoReadingStore {
+        inner: InMemoryGrainStore::new(),
+        host: std::sync::OnceLock::new(),
+    });
+    let _ = store.host.set(Arc::clone(&host));
+    host.set_default_store(store);
+    let registered = vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "register",
+            &[
+                Term::Atom(Atom::known("info_reading_counter")),
+                Term::Atom(Atom::known("snapshot")),
+            ],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+    assert_eq!(heal_call(&mut vm, "info_reading_counter", "add", 5), Ok(5));
+}

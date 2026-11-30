@@ -600,7 +600,10 @@ toward the five-second limit on the target's confirmation: keep `on_activate`
 short on grains you migrate, or the move fails. A BEAM grain must also pause
 for the move within five seconds; if it does not, the move fails, its
 waiting calls get the error, and the next call reactivates it from storage.
-A BEAM grain with `durability => none` loses its in-memory state that way. See
+A BEAM grain with `durability => none` loses its in-memory state when that
+happens, and also when the target node refuses it (for example, because the
+grain type is not registered there). Give a grain durability if it must
+survive a failed move. See
 [examples/11-distributed-cluster-and-grains](../../examples/11-distributed-cluster-and-grains/README.md)
 for a runnable 3-node cluster demonstrating quorum leases, live migration, and
 partition-branch reconciliation.
