@@ -120,7 +120,7 @@ pub fn write(term: &Term) -> String {
     write_limited(term, -1)
 }
 
-/// Render a term like [`write`], but in the unicode output encoding:
+/// Render a term like [`write`](fn@write), but in the unicode output encoding:
 /// `io_lib:write(Term, [{encoding, unicode}])`, the `~tw` form. An atom
 /// character above `ÿ` prints as itself, so `'ħ'` renders as `'ħ'`.
 pub fn write_unicode(term: &Term) -> String {
