@@ -1,7 +1,9 @@
 //! `dreamvm debug export`: export crash-frozen CBOR incidents (`FlightRing` + mailbox heads +
-//! `CausalToken` + `StateLineage`) into minimized `.sim.cbor` deterministic simulation fixtures.
+//! `CausalToken` + `StateLineage`) into `.sim.cbor` deterministic simulation fixtures, minimized
+//! unless `--no-shrink` is given.
 
-use std::path::PathBuf;
+use std::io::{BufReader, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
@@ -23,16 +25,17 @@ pub(crate) struct ExportArgs {
     /// Output `.sim.cbor` scenario path.
     #[arg(long, value_name = "OUT")]
     out: PathBuf,
-    /// `.beam` files or directories containing code that reproduces the incident (required for export).
-    #[arg(long = "pa", value_name = "PATH")]
+    /// `.beam` files or directories containing the code that reproduces the incident.
+    #[arg(long = "pa", value_name = "PATH", required = true)]
     pa: Vec<PathBuf>,
-    /// Optional entrypoint module override (`Module:Function/0`).
-    #[arg(long)]
+    /// Module of the zero-arity replay entry point (defaults to the one inferred from the
+    /// incident).
+    #[arg(long, value_name = "MODULE")]
     module: Option<String>,
-    /// Optional entrypoint function override (defaults to `sim_entry` when `--module` is set).
-    #[arg(long, default_value = "sim_entry")]
-    function: String,
-    /// Skip `ddmin` fault & schedule shrinking.
+    /// Function of the replay entry point in `--module` (defaults to `sim_entry`).
+    #[arg(long, value_name = "FUNCTION", requires = "module")]
+    function: Option<String>,
+    /// Skip `ddmin` fault and schedule shrinking, exporting the reproduced scenario unminimized.
     #[arg(long)]
     no_shrink: bool,
     /// Emit structured JSON summary on stdout.
@@ -52,17 +55,10 @@ pub(crate) fn run(args: ExportArgs) -> ExitCode {
         no_shrink,
         json: want_json,
     } = args;
-    let raw = match std::fs::read(&dump) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!(
-                "dreamvm debug export: failed reading {}: {e}",
-                dump.display()
-            );
-            return ExitCode::from(crate::EXIT_LOAD_ERROR);
-        }
-    };
-    let parsed = match read_crashdump(raw.as_slice()) {
+    let parsed = match std::fs::File::open(&dump)
+        .map_err(|e| e.to_string())
+        .and_then(|file| read_crashdump(BufReader::new(file)).map_err(|e| e.to_string()))
+    {
         Ok(d) => d,
         Err(e) => {
             eprintln!("dreamvm debug export: {}: {e}", dump.display());
@@ -77,7 +73,9 @@ pub(crate) fn run(args: ExportArgs) -> ExitCode {
         }
     };
     beam_blobs.insert(0, dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM.to_vec());
-    let override_mfa = module.as_deref().map(|m| (m, function.as_str()));
+    let override_mfa = module
+        .as_deref()
+        .map(|m| (m, function.as_deref().unwrap_or("sim_entry")));
     let artifact = match reconstruct_sim_scenario_from_incident(
         &parsed,
         incident_id,
@@ -96,24 +94,17 @@ pub(crate) fn run(args: ExportArgs) -> ExitCode {
         eprintln!("dreamvm debug export: CBOR encode error: {e}");
         return ExitCode::FAILURE;
     }
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        eprintln!(
-            "dreamvm debug export: failed creating directory {}: {e}",
-            parent.display()
-        );
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = std::fs::write(&out, &cbor_bytes) {
-        eprintln!(
-            "dreamvm debug export: failed writing {}: {e}",
-            out.display()
-        );
+    if let Err(e) = publish(&out, &cbor_bytes) {
+        eprintln!("dreamvm debug export: {e}");
         return ExitCode::FAILURE;
     }
 
     if want_json {
+        let pa_args: String = pa
+            .iter()
+            .map(|p| format!(" --pa {}", shell_word(p)))
+            .collect();
+        let scenario = shell_word(&out);
         println!(
             "{}",
             serde_json::to_string(&json!({
@@ -127,8 +118,8 @@ pub(crate) fn run(args: ExportArgs) -> ExitCode {
                 "trace_digest": format!("0x{:016x}", artifact.trace_digest),
                 "causal_steps_count": artifact.causal_steps.len(),
                 "next_verbs": [
-                    format!("dreamvm test --sim --scenario {}", out.display()),
-                    format!("dreamvm debug replay {}", out.display()),
+                    format!("dreamvm test --sim --scenario {scenario}{pa_args}"),
+                    format!("dreamvm debug replay {scenario}{pa_args}"),
                 ]
             }))
             .unwrap_or_default()
@@ -144,4 +135,117 @@ pub(crate) fn run(args: ExportArgs) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+/// Writes `bytes` to `out` through a file staged beside it, so a failed write leaves any
+/// previous export at `out` intact.
+fn publish(out: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed creating directory {}: {e}", parent.display()))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+        format!(
+            "cannot stage {} in {}: {e}",
+            out.display(),
+            parent.display()
+        )
+    })?;
+    staged
+        .write_all(bytes)
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|e| format!("failed writing {}: {e}", out.display()))?;
+    staged
+        .persist(out)
+        .map_err(|e| format!("failed writing {}: {}", out.display(), e.error))?;
+    Ok(())
+}
+
+/// `path` as one POSIX shell word, quoted when it holds characters a shell would split or
+/// expand.
+fn shell_word(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:@%+=,".contains(c));
+    if plain {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_commands_quote_paths_a_shell_would_split() {
+        assert_eq!(
+            shell_word(Path::new("out/incident.sim.cbor")),
+            "out/incident.sim.cbor"
+        );
+        assert_eq!(
+            shell_word(Path::new("my dir/x.sim.cbor")),
+            "'my dir/x.sim.cbor'"
+        );
+        assert_eq!(
+            shell_word(Path::new("it's.sim.cbor")),
+            r"'it'\''s.sim.cbor'"
+        );
+        assert_eq!(shell_word(Path::new("$HOME/x")), "'$HOME/x'");
+    }
+
+    #[derive(clap::Parser, Debug)]
+    struct Export {
+        #[command(flatten)]
+        args: ExportArgs,
+    }
+
+    #[test]
+    fn options_that_cannot_take_effect_are_rejected_by_name() {
+        use clap::Parser as _;
+        let base = ["export", "--dump", "d.cbor", "--out", "o.sim.cbor"];
+        let err = Export::try_parse_from(base).expect_err("--pa is required");
+        assert!(err.to_string().contains("--pa"), "{err}");
+
+        let with_pa = [&base[..], &["--pa", "ebin"]].concat();
+        let err = Export::try_parse_from([&with_pa[..], &["--function", "run"]].concat())
+            .expect_err("--function without --module would be ignored");
+        assert!(err.to_string().contains("--module"), "{err}");
+
+        let parsed = Export::try_parse_from(
+            [&with_pa[..], &["--module", "m", "--function", "run"]].concat(),
+        )
+        .expect("module and function together");
+        assert_eq!(parsed.args.function.as_deref(), Some("run"));
+    }
+
+    #[test]
+    fn a_failed_publish_keeps_the_previous_export() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("incident.sim.cbor");
+        publish(&out, b"first").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"first");
+
+        // A destination that is a non-empty directory cannot be replaced; the
+        // staged file is discarded and nothing else changes.
+        let blocked = tmp.path().join("blocked");
+        std::fs::create_dir_all(blocked.join("child")).unwrap();
+        assert!(publish(&blocked, b"second").is_err());
+        assert!(blocked.join("child").is_dir());
+        assert_eq!(std::fs::read(&out).unwrap(), b"first");
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            2,
+            "no staged file is left behind: {leftovers:?}"
+        );
+    }
 }

@@ -241,6 +241,12 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
     let exp_json: Value = serde_json::from_slice(&exp_out.stdout).expect("export json");
     assert_eq!(exp_json["status"], "exported");
     assert!(scenario_path.is_file());
+    // The suggested replay commands carry the code path the scenario needs.
+    let next_replay = exp_json["next_verbs"][1].as_str().expect("replay verb");
+    assert!(
+        next_replay.starts_with("dreamvm debug replay ") && next_replay.contains(" --pa "),
+        "{next_replay}"
+    );
 
     // Verify `dreamvm test --sim --scenario <exported.sim.cbor>` reproduces deterministically:
     let sim_repro = cargo_bin_cmd!("dreamvm")

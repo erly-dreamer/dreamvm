@@ -206,7 +206,8 @@ pub(crate) enum DebugSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Export a crash-frozen incident into a minimized `.sim.cbor` deterministic simulation fixture.
+    /// Export a crash-frozen incident into a `.sim.cbor` deterministic simulation fixture,
+    /// minimized unless `--no-shrink` is given.
     Export(crate::incident_cmd::ExportArgs),
     /// Binary-search git commits against a fixed `.sim.cbor` scenario and seed.
     Bisect(crate::bisect_cmd::BisectArgs),
