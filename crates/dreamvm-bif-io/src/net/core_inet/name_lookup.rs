@@ -298,3 +298,46 @@ fn name_info(
     });
     args.reply(reply)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(family: i32, socktype: i32, protocol: i32) -> AddrInfoOwned {
+        AddrInfoOwned {
+            family,
+            socktype,
+            protocol,
+            addr: SockAddrOwned::Other,
+        }
+    }
+
+    fn field(term: &Term, key: &str) -> Term {
+        let Term::Map(pairs) = term else {
+            panic!("address info is a map: {term:?}");
+        };
+        pairs
+            .iter()
+            .find(|(k, _)| *k == atom(key))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("address info has {key}: {term:?}"))
+    }
+
+    #[test]
+    fn address_info_names_types_and_families_as_socket_info_does() {
+        let rdm = addr_info_term(&node(libc::AF_UNIX, libc::SOCK_RDM, 0));
+        assert_eq!(field(&rdm, "socktype"), atom("rdm"));
+        assert_eq!(field(&rdm, "family"), atom("local"));
+        let any = addr_info_term(&node(libc::AF_INET, 0, 0));
+        assert_eq!(field(&any, "socktype"), atom("any"));
+        let unnamed = addr_info_term(&node(4242, 4243, 0));
+        assert_eq!(field(&unnamed, "family"), int(4242));
+        assert_eq!(field(&unnamed, "socktype"), int(4243));
+    }
+
+    #[test]
+    fn address_info_leaves_the_protocol_a_number_for_prim_net_to_name() {
+        let tcp = addr_info_term(&node(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP));
+        assert_eq!(field(&tcp, "protocol"), int(i64::from(libc::IPPROTO_TCP)));
+    }
+}

@@ -210,9 +210,9 @@ pub struct CoreSocketCounters {
     acc_waits: AtomicU64,
     /// Bytes already sent for the send packet still in progress.
     write_pkg_partial: AtomicU64,
-    /// Present once the socket has tried a sendfile, which `socket:info/1`
+    /// Allocated once the socket has tried a sendfile, which `socket:info/1`
     /// then lists alongside the others. A sendfile counts only here.
-    sendfile: std::sync::OnceLock<SendfileCounters>,
+    sendfile: std::sync::OnceLock<Box<SendfileCounters>>,
 }
 
 /// The `sendfile*` counters of `socket:info/1`, counted where OTP's Unix
@@ -367,7 +367,7 @@ impl CoreSocketCounters {
 
     /// The sendfile counters, which from now on `socket:info/1` lists.
     fn sendfile(&self) -> &SendfileCounters {
-        self.sendfile.get_or_init(SendfileCounters::default)
+        self.sendfile.get_or_init(Box::default)
     }
 
     /// A sendfile that failed, before or during its transfer.
@@ -397,7 +397,7 @@ impl CoreSocketCounters {
             acc_fails: load(&self.acc_fails),
             acc_tries: load(&self.acc_tries),
             acc_waits: load(&self.acc_waits),
-            sendfile: self.sendfile.get().map(SendfileCounters::snapshot),
+            sendfile: self.sendfile.get().map(|counters| counters.snapshot()),
         }
     }
 }
@@ -8041,6 +8041,9 @@ fn send_file_now<'call>(
                 .take();
             match result {
                 Ok(()) => {
+                    // A finished sendfile drops what a cancelled send left of
+                    // its packet, as OTP's `essio_sendfile_ok` does.
+                    res.counters.write_pkg_partial.store(0, Ordering::Relaxed);
                     let sent_w = alloc_u64_word(&mut env.ctx.heap, sent as u64);
                     alloc_ok_tuple(env.ctx, sent_w)
                 }

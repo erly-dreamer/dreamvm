@@ -96,6 +96,10 @@ norm(X) ->
 /// C string it becomes, so it ends at its first NUL. A string they cannot read
 /// is `{error, einval}` for the service lookups and `badarg` for
 /// `getaddrinfo`. The Windows-only natives raise `notsup` on other systems.
+///
+/// `getaddrinfo` returns each address's protocol as a number, and the
+/// `prim_net` wrapper names it from the socket protocol table, so renaming
+/// TCP in that table renames it in the result.
 const PRIM_NET_STRINGS_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
@@ -114,6 +118,10 @@ main(_) ->
     p("addrinfo_nul", fun() -> prim_net:getaddrinfo("127.0.0.1\0x", undefined) end),
     p("addrinfo_wide", fun() -> prim_net:getaddrinfo([256], undefined) end),
     p("windows_only", fun() -> prim_net:get_adapters_addresses(#{}) end),
+    Protocols = prim_socket:p_get(protocols),
+    persistent_term:put({prim_socket, protocols}, Protocols#{6 => [dream_probe_tcp]}),
+    p("addrinfo_protocol_table", fun() -> prim_net:getaddrinfo("127.0.0.1", undefined) end),
+    persistent_term:put({prim_socket, protocols}, Protocols),
     halt(0).
 
 p(Tag, F) ->
@@ -284,6 +292,7 @@ fn dream_prim_net_string_arguments_match_otp() {
         "addrinfo_nul",
         "addrinfo_wide",
         "windows_only",
+        "addrinfo_protocol_table",
     ];
     for tag in tags {
         assert!(
@@ -312,4 +321,10 @@ fn dream_prim_net_string_arguments_match_otp() {
             "OTP {tag} baseline changed"
         );
     }
+    assert!(
+        otp.get("addrinfo_protocol_table")
+            .is_some_and(|line| line.contains("dream_probe_tcp")),
+        "OTP getaddrinfo no longer names protocols from the socket protocol table: {:?}",
+        otp.get("addrinfo_protocol_table")
+    );
 }

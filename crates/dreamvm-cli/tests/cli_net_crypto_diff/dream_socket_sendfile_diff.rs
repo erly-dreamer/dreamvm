@@ -237,6 +237,10 @@ main(_) ->
             {N =:= PrefixBytes + FileSize, Hash =:= erlang:phash2(FileBytes)}
     after 15000 -> timeout
     end,
+    %% The fill's cancelled send left part of a packet; the finished sendfile
+    %% drops it, so a one-byte send afterwards is a one-byte packet.
+    ok = socket:send(C, <<"x">>),
+    #{counters := #{write_pkg_max := WritePkgMax}} = socket:info(C),
 
     %% Public validation and a continuation with no active native sendfile.
     BadTag = case socket:sendfile(C, {select_info, recv, make_ref()}, 0, 1, nowait) of
@@ -251,7 +255,7 @@ main(_) ->
     io:format("nowait|first=~0p|elapsed_lt_1000=~p|sent=~p|selects_gt_1=~p|recv=~0p|fill_cancel=~p~n",
               [FirstShape, Elapsed < 1000, TotalSent, Selects > 1, Recv, FillCancel]),
     %% Each select counts as one sendfile wait, and none as a write wait.
-    io:format("nowait_counters|~0p~n", [SendfileCounters]),
+    io:format("nowait_counters|~0p|write_pkg_max=~p~n", [SendfileCounters, WritePkgMax]),
     io:format("invalid|tag=~p|offset_badarg=~p|count_badarg=~p|nostate=~0p~n",
               [BadTag, is_badarg(BadOffset), is_badarg(BadCount), normalize_nostate(NoState)]),
 
@@ -419,6 +423,13 @@ fn dream_socket_sendfile_nowait_matches_otp() {
         otp_lines.len(),
         3,
         "sanity: pinned OTP nowait sendfile driver failed:\n{}",
+        otp_lines.join("\n")
+    );
+    assert!(
+        otp_lines
+            .iter()
+            .any(|l| l == "nowait_counters|{true,true,1,0,true}|write_pkg_max=1"),
+        "sanity: pinned OTP nowait counters baseline changed:\n{}",
         otp_lines.join("\n")
     );
     let dream_lines = run_driver(
