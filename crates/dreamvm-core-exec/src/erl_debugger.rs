@@ -338,10 +338,13 @@ fn function_breakpoints(
         .functions
         .get(idx + 1)
         .map_or(u32::MAX, |next| next.func_info_pc);
-    let mut lines: Vec<u32> = module
-        .debug_line_sites
+    // The loader records sites in code order, so a function's sites are one slice.
+    let sites = &module.debug_line_sites;
+    let first = sites.partition_point(|site| site.pc < start);
+    let last = sites.partition_point(|site| site.pc < end);
+    let mut lines: Vec<u32> = sites[first..last]
         .iter()
-        .filter(|site| site.pc >= start && site.pc < end && site.line > 0)
+        .filter(|site| site.line > 0)
         .map(|site| site.line)
         .collect();
     lines.sort_unstable();
@@ -374,16 +377,21 @@ fn alloc_map_gc(env: &mut InterpTurnEnv<'_, '_>, base: usize) -> RawWord {
         return crate::beam_ops::alloc_flatmap_gc(env, &pairs);
     }
     let atoms = env.atoms;
-    env.heap
-        .with_heap_mut(|h| {
-            pairs.sort_by(|a, b| {
-                dreamvm_core_heap::compare::beam_cmp_in_heap_with_atom_table(
-                    h, atoms, a.0, b.0, true,
-                )
-            });
-            dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &pairs)
-        })
-        .map_or(RawWord::nil(), |(map, _)| map)
+    let built = env.heap.with_heap_mut(|h| {
+        pairs.sort_by(|a, b| {
+            dreamvm_core_heap::compare::beam_cmp_in_heap_with_atom_table(h, atoms, a.0, b.0, true)
+        });
+        dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &pairs)
+    });
+    let Some((mut map, overflow)) = built else {
+        return RawWord::nil();
+    };
+    if let Some(ov) = overflow {
+        env.saved_words.push(map);
+        crate::interp::gc_turn_roots(env, Some(&ov), 0);
+        map = env.saved_words.pop().unwrap_or(map);
+    }
+    map
 }
 
 /// `erts_internal:notify_breakpoint_hit({M, F, A}, Line, Resume)`: sends
@@ -499,11 +507,12 @@ impl Inspection {
                 max_size: arg(2)?,
             },
             "stack_frames" => Self::StackFrames { max_size: arg(1)? },
-            _ => Self::PeekSlot {
+            "peek_stack_frame_slot" => Self::PeekSlot {
                 frame: arg(1)?,
                 slot: arg(2)?,
                 max_size: arg(3)?,
             },
+            _ => return None,
         })
     }
 
@@ -543,11 +552,12 @@ impl Inspection {
                 max_size: b,
             },
             2 => Self::StackFrames { max_size: a },
-            _ => Self::PeekSlot {
+            3 => Self::PeekSlot {
                 frame: a,
                 slot: b,
                 max_size: c,
             },
+            _ => return None,
         })
     }
 }
@@ -628,7 +638,10 @@ pub(crate) fn answer_inspection(
     if !suspended {
         return Some(RawWord::atom(atoms.intern("running")));
     }
-    let stop = Stop::of(env);
+    let stop = Stop::of(
+        env,
+        !matches!(query, Inspection::XregsCount | Inspection::PeekXreg { .. }),
+    );
     let undefined = RawWord::atom(ATOM_UNDEFINED);
     Some(match query {
         Inspection::XregsCount => RawWord::small(stop.registers.count() as i64),
@@ -735,7 +748,8 @@ enum Site {
 }
 
 impl Stop {
-    fn of(env: &InterpTurnEnv<'_, '_>) -> Self {
+    /// `with_frames` builds the activations and catches; a register-only query skips them.
+    fn of(env: &InterpTurnEnv<'_, '_>, with_frames: bool) -> Self {
         let pc = *env.pc;
         let entered = env.module.find_function_by_entry_pc(pc);
         // `hibernate/3` empties the stack and leaves the process at the entry it wakes in.
@@ -767,6 +781,13 @@ impl Stop {
             return Self {
                 registers,
                 frames,
+                catches: Vec::new(),
+            };
+        }
+        if !with_frames {
+            return Self {
+                registers: Registers::Live(live_registers(env.module, pc)),
+                frames: Vec::new(),
                 catches: Vec::new(),
             };
         }
@@ -1033,6 +1054,10 @@ fn code_address(site: Site) -> i64 {
     match site {
         Site::NormalExit => 1,
         Site::Hibernate => 2,
-        Site::Code { mod_id, pc, .. } => ((i64::from(mod_id) + 1) << 32) | i64::from(pc),
+        // Module ids count loaded modules, far below the 2^28 that would leave a small.
+        Site::Code { mod_id, pc, .. } => {
+            debug_assert!(mod_id < 1 << 27);
+            ((i64::from(mod_id) + 1) << 32) | i64::from(pc)
+        }
     }
 }

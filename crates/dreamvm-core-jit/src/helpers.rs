@@ -1576,6 +1576,10 @@ pub extern "C" fn rt_call_bif_site(
             );
             match outcome {
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Ok(val) => {
+                    dreamvm_core_exec::beam_ops::charge_bif_extra_reductions(
+                        &mut actor.reds,
+                        &mut ctx.rust_env.exec.cold_suspended,
+                    );
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
                     actor.young_limit = if ctx.rust_env.exec.heap.needs_gc {
                         0
@@ -1596,6 +1600,10 @@ pub extern "C" fn rt_call_bif_site(
                     return val.0;
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Collect(val, heap_start, ov) => {
+                    dreamvm_core_exec::beam_ops::charge_bif_extra_reductions(
+                        &mut actor.reds,
+                        &mut ctx.rust_env.exec.cold_suspended,
+                    );
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
                     let relocated = with_synced_env(actor, ctx, |env, _| {
                         let mut w = val;
@@ -1625,6 +1633,8 @@ pub extern "C" fn rt_call_bif_site(
                     return relocated.0;
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(_, _) => {
+                    // A failed guard BIF bills nothing; the general path reruns it.
+                    let _ = dreamvm_core_exec::beam_ops::take_bif_extra_reductions();
                     if site.fail_pc != NO_FAIL_PC {
                         actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
                         return SENTINEL_GUARD_FAIL;

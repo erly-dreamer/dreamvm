@@ -2,7 +2,7 @@
 //! (`erl_init:start/2` calls `erl_tracer:on_load/0`). Both follow
 //! `erts/emulator/nifs/common/erl_tracer_nif.c`.
 
-use dreamvm_core_actor::{DetachedTerm, PidSlotDirectory};
+use dreamvm_core_actor::{DetachedTerm, PidSlotDirectory, TurnOutcome};
 use dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap;
 use dreamvm_core_word::RawWord;
 
@@ -14,12 +14,28 @@ use crate::interp::InterpTurnEnv;
 pub(crate) fn try_eval_erl_tracer_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
     fname: &str,
     arity: u8,
-) -> Option<RawWord> {
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     match (fname, arity) {
-        ("enabled", 3) => Some(enabled(env, kctx.dir)),
-        ("trace", 5) => Some(trace(env, kctx)),
+        ("enabled", 3) => Some(Ok(enabled(env, kctx.dir))),
+        ("trace", 5) => Some(trace(env, kctx).ok_or_else(|| {
+            // `enif_cpu_time` raises `badarg` where the platform has no thread CPU clock.
+            let atoms = env.atoms.expect("a BIF call has an atom table");
+            let args = env.regs[..5].to_vec();
+            crate::beam_ops::raise_bif_error_with_frame(
+                env,
+                pc,
+                reds,
+                RawWord::atom(dreamvm_core_word::ATOM_BADARG),
+                atoms.intern("erl_tracer"),
+                atoms.intern("trace"),
+                &args,
+                None,
+            )
+        })),
         _ => None,
     }
 }
@@ -50,15 +66,16 @@ fn enabled(env: &mut InterpTurnEnv<'_, '_>, dir: &PidSlotDirectory) -> RawWord {
 /// Builds `{trace, Tracee, Tag, Msg}` (or `{seq_trace, Label, Msg}`, or `{trace, Tracee, Tag,
 /// Msg, Extra}` when `Opts` has `extra`), appends `match_spec_result`, `scheduler_id` and a
 /// `timestamp` (making the tag `trace_ts`) from `Opts`, and sends it to the tracer process or,
-/// as external term format, to the tracer port. Always answers `ok`.
-fn trace(env: &mut InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>) -> RawWord {
+/// as external term format, to the tracer port. Answers `ok`, or `None` for the `badarg` a
+/// `cpu_timestamp` raises where the platform has no thread CPU clock.
+fn trace(env: &mut InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>) -> Option<RawWord> {
     let Some(atoms) = env.atoms else {
-        return RawWord::nil();
+        return Some(RawWord::nil());
     };
     let ok = RawWord::atom(dreamvm_core_word::ATOM_OK);
     let tracer = env.regs[1];
     if tracer.as_pid().is_none() && tracer.as_port().is_none() {
-        return ok;
+        return Some(ok);
     }
     let a = |name: &str| RawWord::atom(atoms.intern(name));
     let timestamp = opt(env, a("timestamp"));
@@ -76,12 +93,12 @@ fn trace(env: &mut InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>) -> RawWo
             let us = dreamvm_core_heap::clock::erlang_now_us();
             Some(triple(env, us))
         }
-        Some(kind) if kind == a("cpu_timestamp") => Some(match thread_cpu_us() {
-            Some(us) => triple(env, us),
-            None => RawWord::atom(dreamvm_core_word::ATOM_BADARG),
-        }),
+        Some(kind) if kind == a("cpu_timestamp") => {
+            let us = thread_cpu_us()?;
+            Some(triple(env, us))
+        }
         // An unknown timestamp kind sends nothing (`erl_tracer_nif.c`, `goto error`).
-        Some(_) => return ok,
+        Some(_) => return Some(ok),
     };
     if let Some(ts) = ts {
         env.saved_words.push(ts);
@@ -110,7 +127,7 @@ fn trace(env: &mut InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>) -> RawWo
     } else {
         let _ = emit_beam_send_with_opts(env, Some(kctx), tracer, msg, false, false, false);
     }
-    ok
+    Some(ok)
 }
 
 /// `Opts` (argument 5) value for `key`, if `Opts` is a map that has it.

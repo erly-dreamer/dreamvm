@@ -1271,9 +1271,12 @@ pub fn sample_bif_cpu_clock_ns() -> u64 {
 }
 
 /// RAII scope activating `RealDriver` adaptive BIF sampling for a single scheduler turn.
+///
+/// The scope lives in the entering thread's TLS, so the guard is neither `Send` nor `Sync`.
 pub struct RealTurnBifGuard {
     prev: RealTurnBifState,
     finished: bool,
+    _thread_bound: core::marker::PhantomData<*const ()>,
 }
 
 impl RealTurnBifGuard {
@@ -1319,6 +1322,7 @@ pub fn enter_real_turn_bif_sampling(initial_tick: u32) -> RealTurnBifGuard {
     RealTurnBifGuard {
         prev,
         finished: false,
+        _thread_bound: core::marker::PhantomData,
     }
 }
 
@@ -1404,7 +1408,7 @@ pub fn emit_fairness_warning(w: &dreamvm_core_bif::registry::FairnessWarningNoti
             ewma_cpu_us = w.ewma_cpu_us,
             max_cpu_us = w.max_cpu_us,
             overruns = w.overrun_count,
-            "native NIF {}:{}/{} routinely exceeds 1 ms scheduler slice (ewma={} us, max={} us, overruns={}); annotate with #[rustler::nif(schedule = \"DirtyCpu\")] (or \"DirtyIo\" for blocking I/O)",
+            "native NIF {}:{}/{} routinely costs over 1 ms of CPU per call (ewma={} us, max={} us, overruns={}); annotate with #[rustler::nif(schedule = \"DirtyCpu\")] (or \"DirtyIo\" for blocking I/O)",
             w.module,
             w.function,
             w.arity,
@@ -1423,7 +1427,7 @@ pub fn emit_fairness_warning(w: &dreamvm_core_bif::registry::FairnessWarningNoti
             ewma_cpu_us = w.ewma_cpu_us,
             max_cpu_us = w.max_cpu_us,
             overruns = w.overrun_count,
-            "native BIF {}:{}/{} routinely exceeds 1 ms scheduler slice (ewma={} us, max={} us, overruns={}); offload to a supervised Async/Thread Service or chunked CoreYieldingBif",
+            "native BIF {}:{}/{} routinely costs over 1 ms of CPU per call (ewma={} us, max={} us, overruns={}); offload to a supervised Async/Thread Service or chunked CoreYieldingBif",
             w.module,
             w.function,
             w.arity,
@@ -1720,7 +1724,12 @@ fn eval_core_bif_slot(
                 gc_turn_roots(env, Some(&ov), 0);
                 trap.args.copy_from_slice(&env.saved_words[base..]);
                 env.saved_words.truncate(base);
-                let _ = crate::interp::take_isolate_quota_refusal(env);
+                if crate::interp::take_isolate_quota_refusal(env) {
+                    return Some(Err(CoreBifFailure::Fast(
+                        BifErr::SystemLimit,
+                        RawWord::nil(),
+                    )));
+                }
             }
             Some(Err(CoreBifFailure::Trap(trap)))
         }
@@ -1772,6 +1781,27 @@ pub fn take_bif_extra_reductions() -> u32 {
         }
         extra
     })
+}
+
+/// Charges only the reductions beyond the call's base one, for call sites whose base
+/// reduction is free (a guard BIF). Past the slice the rest is overdraft on `cold`.
+#[inline(always)]
+pub fn charge_bif_extra_reductions(
+    reds: &mut u32,
+    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+) {
+    let extra = take_bif_extra_reductions();
+    if extra == 0 {
+        return;
+    }
+    if extra <= *reds {
+        *reds -= extra;
+    } else {
+        let overdraft = u64::from(extra - *reds);
+        *reds = 0;
+        let cold = ensure_cold_state(cold);
+        cold.reductions_overdraft = cold.reductions_overdraft.saturating_add(overdraft);
+    }
 }
 
 /// Charges the BIF call that just returned to the turn's `reds`: its base/adaptive
@@ -1936,6 +1966,8 @@ pub fn try_eval_jit_core_bif_fast(
     }
 }
 
+/// Raises a failure the fast evaluator returned. `env` must be synchronized with the
+/// calling actor (its argument registers hold the call's `arity <= 6` arguments).
 pub fn finish_jit_core_bif_failure(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
@@ -1966,7 +1998,11 @@ pub fn finish_jit_core_bif_failure(
         }
     }
     charge_bif_call(env.reductions_left, env.cold_suspended);
-    let arity_u = (arity as usize).min(6);
+    debug_assert!(
+        arity <= 6,
+        "the fast JIT path declines calls wider than six"
+    );
+    let arity_u = usize::from(arity).min(6);
     let mut args_copy = [RawWord::nil(); 6];
     args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
     match raise_core_bif_failure(
@@ -2209,18 +2245,7 @@ pub fn eval_bif_site_with_kernel(
         let core_res = finish_yielding_inline(env, core_res);
         return match core_res {
             Ok(val) => {
-                let extra = take_bif_extra_reductions();
-                if extra != 0 {
-                    if extra <= *env.reductions_left {
-                        *env.reductions_left -= extra;
-                    } else {
-                        let overdraft = u64::from(extra - *env.reductions_left);
-                        *env.reductions_left = 0;
-                        let cold = ensure_cold_state(env.cold_suspended);
-                        cold.reductions_overdraft =
-                            cold.reductions_overdraft.saturating_add(overdraft);
-                    }
-                }
+                charge_bif_extra_reductions(env.reductions_left, env.cold_suspended);
                 let _ = dreamvm_core_bif::registry::take_error_cause();
                 Ok(val)
             }
@@ -6972,11 +6997,20 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         }
         if mname == "erl_tracer"
             && let Some(kc) = kctx.as_deref_mut()
-            && let Some(val) =
-                crate::erl_tracer::try_eval_erl_tracer_bif(env, kc, fname.as_str(), arity)
+            && let Some(traced) = crate::erl_tracer::try_eval_erl_tracer_bif(
+                env,
+                kc,
+                pc,
+                *reds,
+                fname.as_str(),
+                arity,
+            )
         {
             *reds = reds.saturating_sub(1);
-            return finish_bif_call_return(env, pc, reds, val, is_tail, kctx);
+            return match traced {
+                Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
         }
         if mname == "erts_literal_area_collector"
             && let Some(kc) = kctx.as_deref_mut()
