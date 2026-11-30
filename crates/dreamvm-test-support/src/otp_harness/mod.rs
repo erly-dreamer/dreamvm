@@ -373,7 +373,7 @@ pub(crate) fn epmd_available_for(otp_version: Option<&str>) -> bool {
     }
     let result = match probe_output(otp_command_for(otp_version, "epmd").arg("-version")) {
         Ok(out) => {
-            let available = out.status.success() || out.stderr.contains("usage: epmd");
+            let available = is_epmd_probe(&out);
             if !available {
                 matrix_required_unavailable(
                     otp_version,
@@ -383,9 +383,9 @@ pub(crate) fn epmd_available_for(otp_version: Option<&str>) -> bool {
                 true
             }
         }
-        Err(_) => matrix_required_unavailable(
+        Err(e) => matrix_required_unavailable(
             otp_version,
-            "`epmd` not found for selected OTP; install via `mise install`",
+            &format!("`epmd` could not run for selected OTP ({e}); install via `mise install`"),
         ),
     };
     cache
@@ -419,9 +419,9 @@ pub(crate) fn erl_available_for(otp_version: Option<&str>) -> bool {
             otp_version,
             "`erl` failed its startup probe for selected OTP",
         ),
-        Err(_) => matrix_required_unavailable(
+        Err(e) => matrix_required_unavailable(
             otp_version,
-            "`erl` not found for selected OTP; install via `mise install`",
+            &format!("`erl` could not run for selected OTP ({e}); install via `mise install`"),
         ),
     };
     cache
@@ -456,12 +456,14 @@ pub fn elixirc_available() -> bool {
             }
             available
         }
-        Err(_) => {
+        Err(e) => {
             let required = selected_otp_version().is_some() || selected_elixir_version().is_some();
             if required {
-                panic!("elixirc unavailable for selected matrix row; install via `mise install`");
+                panic!(
+                    "elixirc could not run for selected matrix row ({e}); install via `mise install`"
+                );
             }
-            eprintln!("hint: `elixirc` not found on PATH; install Elixir via `mise install`");
+            eprintln!("hint: `elixirc` could not run ({e}); install Elixir via `mise install`");
             false
         }
     };
@@ -475,11 +477,43 @@ pub fn elixirc_available() -> bool {
 /// Wall-clock bound for toolchain probes and fixture compilation.
 const TOOL_WALL: Duration = Duration::from_secs(60);
 
-/// Run a toolchain command to completion inside [`TOOL_WALL`] in its own
-/// process group. `Err` means the program could not be spawned; a command that
-/// outlives the bound is killed and reports a non-success status.
+/// Run a toolchain command to completion inside [`TOOL_WALL`].
 fn probe_output(cmd: &mut Command) -> std::io::Result<dreamvm_test::toolchain::Run> {
-    Ok(dreamvm_test::toolchain::try_spawn_bounded(cmd)?.wait(TOOL_WALL))
+    probe_output_within(cmd, TOOL_WALL)
+}
+
+/// Run a toolchain command to completion inside `wall` in its own process
+/// group. `Err` means the program could not be spawned
+/// ([`NotFound`](std::io::ErrorKind::NotFound) and the like) or outlived the
+/// bound and was killed ([`TimedOut`](std::io::ErrorKind::TimedOut)); a
+/// returned run always exited on its own.
+fn probe_output_within(
+    cmd: &mut Command,
+    wall: Duration,
+) -> std::io::Result<dreamvm_test::toolchain::Run> {
+    let run = dreamvm_test::toolchain::try_spawn_bounded(cmd)?.wait(wall);
+    if run.timed_out {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("command outlived {wall:?} and was killed"),
+        ));
+    }
+    Ok(run)
+}
+
+/// `epmd` has no `-version` flag: a probe is `epmd` when it exits successfully
+/// or fails with `epmd`'s own usage text.
+fn is_epmd_probe(run: &dreamvm_test::toolchain::Run) -> bool {
+    run.status.success() || run.stderr.contains("usage: epmd")
+}
+
+/// Connect timeout for one attempt: the time left before `deadline`, at most
+/// `cap`, and at least 50ms so a nearly spent budget still gets a real attempt.
+fn attempt_timeout(deadline: Instant, cap: Duration) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .min(cap)
+        .max(Duration::from_millis(50))
 }
 
 fn matrix_required_unavailable(otp_version: Option<&str>, message: &str) -> bool {
@@ -1224,13 +1258,132 @@ mod toolchain_admission_tests {
         assert_eq!(otp_major_from_version(""), None);
     }
 
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
     #[test]
-    fn a_failing_probe_reports_its_status_and_a_missing_program_errors() {
-        let failed = probe_output(Command::new("sh").args(["-c", "echo diag >&2; exit 3"]))
-            .expect("sh spawns");
-        assert!(!failed.status.success());
-        assert_eq!(failed.stderr.trim(), "diag");
-        assert!(probe_output(&mut Command::new("dreamvm-no-such-tool")).is_err());
+    fn epmd_admission_accepts_only_success_or_its_own_usage() {
+        let wrapper = probe_output(&mut sh("echo wrapper broke >&2; exit 1")).expect("sh runs");
+        assert!(!is_epmd_probe(&wrapper), "a wrapper diagnostic is not epmd");
+        let usage = probe_output(&mut sh("echo 'usage: epmd [-d]' >&2; exit 1")).expect("sh runs");
+        assert!(
+            is_epmd_probe(&usage),
+            "epmd's usage text is the expected failure"
+        );
+        let ok = probe_output(&mut sh("exit 0")).expect("sh runs");
+        assert!(is_epmd_probe(&ok));
+    }
+
+    #[test]
+    fn a_hung_probe_is_an_error_even_after_printing_usage() {
+        let err = probe_output_within(
+            &mut sh("echo 'usage: epmd' >&2; sleep 30"),
+            Duration::from_millis(300),
+        )
+        .map(|_| ())
+        .expect_err("a probe that outlives its bound must not yield a run");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let missing = probe_output(&mut Command::new("dreamvm-no-such-tool")).map(|_| ());
+        assert_eq!(
+            missing.expect_err("not spawned").kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn a_hung_or_failing_compiler_is_an_erlc_exit() {
+        match run_erlc(&mut sh("sleep 30"), Duration::from_millis(300)) {
+            Err(CompileAndLoadError::ErlcExit { exit: None, stderr }) => {
+                assert!(stderr.contains("outlived"), "{stderr}");
+            }
+            other => panic!("expected a timed-out ErlcExit, got {other:?}"),
+        }
+        match run_erlc(&mut sh("echo boom >&2; exit 3"), TOOL_WALL) {
+            Err(CompileAndLoadError::ErlcExit {
+                exit: Some(3),
+                stderr,
+            }) => {
+                assert_eq!(stderr.trim(), "boom");
+            }
+            other => panic!("expected ErlcExit 3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_peer_that_never_connects_reports_connect_not_rpc() {
+        let Some(mut fixture) = OtpFixture::start(&OtpNodeSpec::new("loadnoconnect")) else {
+            return;
+        };
+        fixture.peer_node_name =
+            NodeName::parse("no_such_peer@127.0.0.1").expect("valid node name");
+        let source = "-module(erly_harness_no_connect).\n-export([f/0]).\nf() -> ok.\n";
+        match fixture.compile_and_load_within(source, TOOL_WALL, Duration::from_millis(400)) {
+            Err(CompileAndLoadError::Connect) => {}
+            other => panic!("expected Connect, got {other:?}"),
+        }
+    }
+
+    /// Run `expr` in a bare `erl` with `dir` on the code path; `true` when it
+    /// halts cleanly.
+    fn erl_eval_succeeds(dir: &std::path::Path, expr: &str) -> bool {
+        let run = probe_output_within(
+            otp_command("erl")
+                .args(["-noshell", "-pa"])
+                .arg(dir)
+                .args(["-eval", &format!("{expr}, halt(0).")]),
+            Duration::from_secs(20),
+        )
+        .expect("erl runs the fixture probe within its bound");
+        run.status.success()
+    }
+
+    #[test]
+    fn the_etf_fixture_fails_instead_of_looping_on_a_false_verdict() {
+        if !erl_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = include_str!("../../sources/subsys_etf.erl")
+            .replace("(Back =:= Term)", "false")
+            .replace("<<131, _/binary>> -> true;", "<<131, _/binary>> -> false;")
+            .replace("[_First, _Second] -> true;", "[_First, _Second] -> false;");
+        let src = dir.path().join("subsys_etf.erl");
+        std::fs::write(&src, source).expect("write mutated fixture");
+        let compiled = probe_output(otp_command("erlc").arg("-o").arg(dir.path()).arg(&src))
+            .expect("erlc runs");
+        assert!(compiled.status.success(), "{}", compiled.stderr);
+        for call in ["run(3)", "encode_only(3)", "decode_only(3)"] {
+            assert!(
+                !erl_eval_succeeds(dir.path(), &format!("subsys_etf:{call}")),
+                "subsys_etf:{call} must fail on a false verdict"
+            );
+        }
+        // The unmutated verdicts pass.
+        let good = tempfile::tempdir().expect("tempdir");
+        let beam = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/subsys_etf.beam");
+        std::fs::copy(beam, good.path().join("subsys_etf.beam")).expect("copy fixture");
+        assert!(erl_eval_succeeds(good.path(), "subsys_etf:run(3)"));
+    }
+
+    #[test]
+    fn the_gc_soak_distinguishes_a_missing_counter_from_zero() {
+        if !erl_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let beam = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/soak_gc_churn.beam");
+        std::fs::copy(beam, dir.path().join("soak_gc_churn.beam")).expect("copy fixture");
+        assert!(erl_eval_succeeds(
+            dir.path(),
+            "0 = soak_gc_churn:get_minor([{minor_gcs, 0}])"
+        ));
+        assert!(!erl_eval_succeeds(
+            dir.path(),
+            "soak_gc_churn:get_minor([])"
+        ));
     }
 }
 
@@ -1679,15 +1832,17 @@ impl OtpFixture {
     /// Block until `application:which_applications/0` on the peer reports
     /// every app named in `required` as running, or `budget` elapses.
     ///
-    /// Opens one connection, polls at 50ms cadence, and only reconnects
-    /// when `which_applications` returns a connection-level error
-    /// (`NodeDown` or `Adapter`). Semantic decode errors (`BadRpc`,
-    /// `UnexpectedReply`, `DecodeKey`) indicate a peer-side problem that
-    /// will not clear on reconnect; they fail fast and return `false`
-    /// immediately rather than spinning until the budget expires.
-    /// The connect attempt uses a 1-second timeout so a failing peer
-    /// cannot burn more than ~1s per attempt rather than the full 10s
-    /// `connect_timeout` from `connect_options()`.
+    /// Opens one connection, polls at 5ms cadence, and only reconnects
+    /// when `which_applications` returns a connection-level error or a late
+    /// reply (`NodeDown`, `Adapter` or `RpcTimeout`). Semantic errors
+    /// (`BadRpc`, `UnexpectedReply`, `DecodeKey`, `ZeroCreation`) indicate a
+    /// peer-side problem that will not clear on reconnect; they print the
+    /// error to stderr and return `false` immediately rather than spinning
+    /// until the budget expires.
+    /// Each connect waits at most 1 second and each RPC at most the time
+    /// left in `budget`. The EPMD lookup and handshake inside a connect keep
+    /// their own fixed timeouts, so the call can overshoot `budget` by one
+    /// connect attempt.
     /// Returns `true` once all names appear; `false` on budget exhaustion
     /// or a non-connection error.
     ///
@@ -1707,7 +1862,6 @@ impl OtpFixture {
         // Build a tight-timeout variant of the default options so that a
         // single failed connect does not burn more than 1s of the budget.
         let mut opts = self.connect_options();
-        opts.connect_timeout = Duration::from_secs(1);
 
         // Outer loop: (re)connect, then hand off to the inner polling loop.
         // We reconnect only when the inner loop surfaces a connection error,
@@ -1716,6 +1870,7 @@ impl OtpFixture {
             if Instant::now() >= deadline {
                 return false;
             }
+            opts.connect_timeout = attempt_timeout(deadline, Duration::from_secs(1));
             let mut live = match AppRuntimeClient::connect(&local, &peer, &self.cookie, &opts) {
                 Ok(l) => l,
                 Err(_) => {
@@ -1726,7 +1881,13 @@ impl OtpFixture {
 
             // Inner loop: poll the open connection until apps appear, the
             // connection drops, or the deadline elapses.
+            let rpc_timeout = live.rpc_timeout();
             loop {
+                live.set_rpc_timeout(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(rpc_timeout),
+                );
                 match live.which_applications() {
                     Ok(apps) => {
                         if required
@@ -1748,10 +1909,11 @@ impl OtpFixture {
                         thread::sleep(READINESS_POLL_INTERVAL);
                         break; // back to outer loop to reconnect.
                     }
-                    Err(_) => {
+                    Err(e) => {
                         // Semantic reply or identity error (BadRpc,
                         // UnexpectedReply, DecodeKey, ZeroCreation). These will
                         // not resolve on reconnect -- fail fast.
+                        eprintln!("erly-otp-harness: wait_for_applications failed: {e}");
                         return false;
                     }
                 }
@@ -1789,7 +1951,6 @@ impl OtpFixture {
         }
         let deadline = Instant::now() + budget;
         let mut opts = self.connect_options();
-        opts.connect_timeout = Duration::from_secs(1);
 
         let name_atom = match Atom::from_utf8(name.as_bytes()) {
             Ok(a) => a,
@@ -1817,7 +1978,8 @@ impl OtpFixture {
         let whereis_atom = Atom::from_utf8(b"whereis").expect("static atom");
 
         // Every call connects and sends once before consulting `deadline` for
-        // retries. The RPC reply gets only the budget remaining at that point,
+        // retries; a retry that finishes connecting after `deadline` does not
+        // send. The RPC reply gets only the budget remaining at that point,
         // so `budget = Duration::ZERO` sends one lookup but waits no time for
         // its reply: the call returns `false` unless the reply is already
         // available.
@@ -1826,7 +1988,9 @@ impl OtpFixture {
             if attempted && Instant::now() >= deadline {
                 return false;
             }
+            let first_attempt = !attempted;
             attempted = true;
+            opts.connect_timeout = attempt_timeout(deadline, Duration::from_secs(1));
             let mut conn =
                 match erly_dist::blocking::connect(&local_id, &peer, self.cookie(), &opts) {
                     Ok(c) => c,
@@ -1835,6 +1999,9 @@ impl OtpFixture {
                         continue;
                     }
                 };
+            if !first_attempt && Instant::now() >= deadline {
+                return false;
+            }
             let mut rpc = Rpc::new(local_caller.clone(), false);
             let (pending_id, msg) =
                 rpc.call(erlang_atom.clone(), whereis_atom.clone(), args.clone());
@@ -1978,6 +2145,17 @@ impl OtpFixture {
     /// the loaded module stays loaded, processes that called into
     /// it stay alive.
     pub fn compile_and_load(&self, source: &str) -> Result<Atom, CompileAndLoadError> {
+        self.compile_and_load_within(source, TOOL_WALL, Duration::from_secs(20))
+    }
+
+    /// [`compile_and_load`](Self::compile_and_load) with explicit bounds on
+    /// the `erlc` run and on the connect-send-reply retry loop.
+    fn compile_and_load_within(
+        &self,
+        source: &str,
+        compile_wall: Duration,
+        load_budget: Duration,
+    ) -> Result<Atom, CompileAndLoadError> {
         let module_name_bytes =
             parse_module_attribute(source).ok_or(CompileAndLoadError::NoModuleAttribute)?;
         let module_atom = Atom::from_utf8(&module_name_bytes)
@@ -2008,20 +2186,14 @@ impl OtpFixture {
             let src_path = tmpdir.path().join(format!("{module_name_str}.erl"));
             std::fs::write(&src_path, source).map_err(CompileAndLoadError::WriteSource)?;
 
-            let output = probe_output(
+            run_erlc(
                 otp_command_for(self.otp_version.as_deref(), "erlc")
                     .arg("+deterministic")
                     .arg("-o")
                     .arg(tmpdir.path())
                     .arg(&src_path),
-            )
-            .map_err(CompileAndLoadError::ErlcSpawn)?;
-            if !output.status.success() {
-                return Err(CompileAndLoadError::ErlcExit {
-                    exit: output.status.code(),
-                    stderr: output.stderr,
-                });
-            }
+                compile_wall,
+            )?;
 
             let beam_path = tmpdir.path().join(format!("{module_name_str}.beam"));
             if !beam_path.exists() {
@@ -2044,7 +2216,6 @@ impl OtpFixture {
         // does not see a stale registration).
         let peer = self.peer_node_name();
         let mut opts = self.connect_options();
-        opts.connect_timeout = Duration::from_secs(5);
 
         // code:load_binary(Module, Filename, Binary). Filename is
         // file:filename() | filename:filename_all(); pass a charlist
@@ -2060,13 +2231,14 @@ impl OtpFixture {
         let load_binary_atom = Atom::from_utf8(b"load_binary").expect("static atom");
 
         static NEXT_COMPILE_LOAD_ID: AtomicU64 = AtomicU64::new(1);
-        let overall_deadline = Instant::now() + Duration::from_secs(20);
+        let overall_deadline = Instant::now() + load_budget;
         // The stage the most recent attempt failed in, reported on expiry.
         let mut last_failure = CompileAndLoadError::Connect;
         loop {
             if Instant::now() >= overall_deadline {
                 return Err(last_failure);
             }
+            opts.connect_timeout = attempt_timeout(overall_deadline, Duration::from_secs(5));
             let seq = NEXT_COMPILE_LOAD_ID.fetch_add(1, Ordering::Relaxed);
             let local_short = format!("harness_compile_load_{seq}");
             let local_id = self.local_identity(&local_short);
@@ -2086,6 +2258,9 @@ impl OtpFixture {
                 Ok(lc) => lc,
                 Err(_) => return Err(CompileAndLoadError::Connect),
             };
+            if Instant::now() >= overall_deadline {
+                return Err(last_failure);
+            }
             let mut rpc = Rpc::new(local_caller, false);
 
             let args = Term::List {
@@ -2128,6 +2303,29 @@ impl OtpFixture {
                 }
             }
         }
+    }
+}
+
+/// Run `erlc` to a successful exit inside `wall`. A compiler that outlives the
+/// bound is killed and reported as an `ErlcExit` with no exit code.
+fn run_erlc(cmd: &mut Command, wall: Duration) -> Result<(), CompileAndLoadError> {
+    let output = match probe_output_within(cmd, wall) {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(CompileAndLoadError::ErlcExit {
+                exit: None,
+                stderr: format!("erlc: {e}"),
+            });
+        }
+        Err(e) => return Err(CompileAndLoadError::ErlcSpawn(e)),
+    };
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(CompileAndLoadError::ErlcExit {
+            exit: output.status.code(),
+            stderr: output.stderr,
+        })
     }
 }
 
