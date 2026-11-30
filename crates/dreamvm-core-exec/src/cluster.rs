@@ -13692,19 +13692,6 @@ impl SimCluster {
                 let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                     return Err(SnapshotActorError::NonBeamHome { pid });
                 };
-                if let Some(seed_key) = rand_seed_key {
-                    let mut idx = 0usize;
-                    while idx < actor.exec.heap.process_dict_slice().len() {
-                        if actor.exec.heap.process_dict_slice()[idx].0 == seed_key {
-                            let _ = actor.exec.heap.remove_process_dict_at(idx);
-                        } else {
-                            idx += 1;
-                        }
-                    }
-                    if let Some(cold) = actor.exec.cold_suspended.as_deref_mut() {
-                        cold.pdict_used_slots = actor.exec.heap.process_dict_slice().len() as u32;
-                    }
-                }
                 actor.exec.heap.lit = lit_snap.clone();
                 let hot_x = &mut actor.hot.x;
                 let x_ext = &mut actor.exec.x_ext;
@@ -13801,7 +13788,17 @@ impl SimCluster {
                     bins,
                     cold_handles,
                     group_leader: actor.exec.heap.group_leader,
-                    process_dict: actor.exec.heap.process_dict_slice().to_vec(),
+                    // The image leaves out each process's cached `rand_seed`, so every
+                    // restored VM seeds its own `rand` state. The source process keeps
+                    // its seed: capture changes nothing a process can observe.
+                    process_dict: actor
+                        .exec
+                        .heap
+                        .process_dict_slice()
+                        .iter()
+                        .filter(|&&(key, _)| Some(key) != rand_seed_key)
+                        .copied()
+                        .collect(),
                     mailbox_entries: actor.exec.mailbox.entries.to_vec(),
                     mailbox_markers: actor.exec.mailbox.markers(),
                     mailbox_unread_count: actor.exec.mailbox.unread_count_raw(),

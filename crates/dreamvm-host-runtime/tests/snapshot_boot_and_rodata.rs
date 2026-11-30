@@ -44,6 +44,7 @@ const SNAP_PROBE_ERL: &str = r#"
     mint_ref_pair/0,
     sample_entropy/0,
     sample_resident_rand/0,
+    resident_rand_seed/0,
     fast_entry/1
 ]).
 
@@ -120,6 +121,9 @@ server_loop(State) ->
                 rand:uniform(1000000000)
             },
             From ! {rand_sample, R},
+            server_loop(State);
+        {From, rand_seed} ->
+            From ! {rand_seed, get(rand_seed)},
             server_loop(State)
     end.
 
@@ -223,6 +227,14 @@ sample_resident_rand() ->
     snap_server ! {self(), sample_rand},
     receive
         {rand_sample, Tuple} -> Tuple
+    after 2000 ->
+        error(timeout)
+    end.
+
+resident_rand_seed() ->
+    snap_server ! {self(), rand_seed},
+    receive
+        {rand_seed, Seed} -> Seed
     after 2000 ->
         error(timeout)
     end.
@@ -429,9 +441,25 @@ fn build_rodata_snapshot_fixture() -> &'static PrevalidatedBootImage {
         ExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("ok")))
     );
 
+    let seed_before = boot_vm
+        .run_scheduled_etf("snap_resident_probe", "resident_rand_seed", &[])
+        .expect("resident_rand_seed before capture");
+    assert!(
+        matches!(&seed_before, ExecOutcome::Value(Term::Tuple(_))),
+        "snap_server seeded rand during setup: {seed_before:?}"
+    );
     let captured = boot_vm
         .capture_snapshot_before_listen()
         .expect("capture_snapshot_before_listen must succeed");
+    // Capture leaves the image without the resident process's `rand_seed`,
+    // but the source process still sees its own seed afterwards.
+    assert_eq!(
+        boot_vm
+            .run_scheduled_etf("snap_resident_probe", "resident_rand_seed", &[])
+            .expect("resident_rand_seed after capture"),
+        seed_before,
+        "capture must not change what a source process observes"
+    );
 
     let rust_mod = captured.emit_rust_rodata_module("dreamvm_cli::__snapshot_rt");
     assert!(

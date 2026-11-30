@@ -1383,6 +1383,11 @@ impl PrevalidatedBootImage {
 impl VmIsolate {
     /// Captures a [`PrevalidatedBootImage`] at the pre-I/O readiness barrier (`before_listen`).
     ///
+    /// Capture compacts each resident process's heap in place, whether it
+    /// succeeds or fails. Nothing a process can observe changes, so this VM
+    /// keeps running afterwards. The image leaves out each process's cached
+    /// `rand_seed`, so every VM restored from it seeds `rand` afresh.
+    ///
     /// # Errors
     /// Returns [`SnapshotCaptureError`] if external sockets/ports/files are open, if `MultiSchedulerPool`
     /// is active, if any resident actor holds a live `HDR_MATCH_CTX` or non-BEAM home, or if any
