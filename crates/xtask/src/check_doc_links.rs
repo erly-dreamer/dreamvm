@@ -1643,7 +1643,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let page = dir.path().join("page.md");
         std::fs::write(&page, "# T\n").unwrap();
-        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o000)).unwrap();
         // A superuser reads through the mode, so only assert when it applies.
         if std::fs::read(&page).is_err() {
             assert!(read_text(&page).is_err());
