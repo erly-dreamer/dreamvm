@@ -696,8 +696,10 @@ pub struct GrainHostInfo {
     pub active_grains: usize,
     /// Active passivation/handoff forwarding stubs still within their drain window.
     pub forwarder_stubs: usize,
-    /// Activations started on this node since VM boot, counted when each one starts,
-    /// including one whose state then fails to load.
+    /// Single-activation grains started on this node since VM boot, including grains
+    /// moved here. An async Rust or BEAM activation counts when it launches, before its
+    /// state loads, so one whose load then fails still counts; a synchronous Rust activation
+    /// counts once its state has loaded. Stateless worker launches are not counted.
     pub total_activations: u64,
     /// Total clean passivations since VM boot.
     pub total_passivations: u64,
@@ -2344,9 +2346,11 @@ impl<G: GrainSpec> GrainRef<G> {
 
     /// Call this grain from a blocking OS thread with a bounded `timeout`.
     ///
-    /// Inside a multi-thread Tokio runtime the wait moves off the runtime's worker. Inside a
-    /// current-thread runtime the waiting thread is the one that would run the grain, so the
-    /// call waits out `timeout`; use [`Self::call`] there.
+    /// The calling thread waits for the reply; inside a multi-thread Tokio runtime the wait
+    /// moves off the runtime's worker. When the calling thread is the only one driving the
+    /// runtime the grain runs on (a current-thread runtime), the grain cannot run during
+    /// the wait and the call fails once `timeout` passes; from async code on that runtime,
+    /// use [`Self::call`].
     ///
     /// # Errors
     ///
@@ -12952,14 +12956,11 @@ mod sync_dispatch_tests {
 
 #[cfg(all(test, feature = "beam-core", feature = "cluster", feature = "tokio"))]
 mod beam_handoff_tests {
-    use std::process::Command;
     use std::time::Duration;
 
     use dreamvm_core_actor::grain::{GrainError, GrainKey};
-    use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 
     use super::{ChainId, GrainEnvelope, GrainHost, ReplyResponder, wait_sync_reply};
-    use crate::core_vm::{CodePath, ExecOutcome, VmIsolate, VmIsolateConfig};
 
     const PROBE: &str = r#"
 -module(handoff_probe).
@@ -13006,35 +13007,7 @@ run() ->
     /// casts are dispatched again.
     #[test]
     fn a_handoff_keeps_its_grain_and_mail_until_it_ends() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let src = tmp.path().join("handoff_probe.erl");
-        std::fs::write(&src, PROBE).expect("write source");
-        let otp = OtpInstallation::discover().expect("pinned OTP");
-        let erlc = otp.executable("erlc").expect("erlc");
-        let out = output_bounded(
-            Command::new(&erlc).arg("-o").arg(tmp.path()).arg(&src),
-            Duration::from_secs(15),
-        );
-        assert!(
-            out.status.success(),
-            "erlc failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-
-        let mut vm = VmIsolate::with_config(VmIsolateConfig {
-            schedulers: 2,
-            multi_threaded: true,
-            ..VmIsolateConfig::default()
-        });
-        vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().expect("OTP ebin dirs")));
-        vm.preload_boot_support_modules()
-            .expect("preload boot support modules");
-        vm.load_file(tmp.path().join("handoff_probe.beam"))
-            .expect("load probe");
-        match vm.run_scheduled_etf("handoff_probe", "run", &[]) {
-            Ok(ExecOutcome::Value(erly_etf::Term::Atom(ref a))) if a.as_str() == "ok" => {}
-            other => panic!("handoff_probe:run/0 returned {other:?}"),
-        }
+        let vm = crate::grain_beam::test_vm::boot_probe("handoff_probe", PROBE);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

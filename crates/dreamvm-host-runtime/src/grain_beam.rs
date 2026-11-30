@@ -6924,6 +6924,21 @@ fn impl_actor_check_idle_passivate<'call>(
     }
 }
 
+/// Take all of an activation's admitted mail: first the envelopes its process drained from
+/// its mailbox, in `mailbox_order`, then the rest in admission order.
+fn take_admitted_mail(
+    envelopes: &mut BTreeMap<u64, BeamInboundKind>,
+    mailbox_order: Vec<u64>,
+) -> impl Iterator<Item = BeamInboundKind> {
+    let drained: Vec<BeamInboundKind> = mailbox_order
+        .into_iter()
+        .filter_map(|id| envelopes.remove(&id))
+        .collect();
+    drained
+        .into_iter()
+        .chain(core::mem::take(envelopes).into_values())
+}
+
 /// Cancel `actor`'s passivation freeze: the mail buffered during it is admitted again, in
 /// arrival order, and signalled to the actor.
 fn resume_after_freeze(
@@ -7078,19 +7093,9 @@ fn impl_actor_finalize_passivate<'call>(
 
     let (pre_envs, expires_at_ms, done_resp) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut pre = Vec::new();
-        for eid in drained_ids {
-            if let Some(k) = cell.envelopes.remove(&eid) {
-                pre.push(convert_beam_env_to_grain_env(
-                    &host, &atoms, &dir, &nodes, k,
-                ));
-            }
-        }
-        for k in core::mem::take(&mut cell.envelopes).into_values() {
-            pre.push(convert_beam_env_to_grain_env(
-                &host, &atoms, &dir, &nodes, k,
-            ));
-        }
+        let mut pre: Vec<GrainEnvelope> = take_admitted_mail(&mut cell.envelopes, drained_ids)
+            .map(|k| convert_beam_env_to_grain_env(&host, &atoms, &dir, &nodes, k))
+            .collect();
         // This activation stops either way: it becomes a stub, so a call that reaches it
         // from here on goes to the next activation, and the mail buffered during the freeze
         // follows the mail it drained.
@@ -7187,19 +7192,9 @@ fn impl_actor_complete_handoff_freeze<'call>(
     let (tx_opt, state_slab, mut all_drained) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = cell.handoff_tokens.remove(&(htok_i64 as u64));
-        let mut envs = Vec::new();
-        for eid in drained_ids {
-            if let Some(k) = cell.envelopes.remove(&eid) {
-                envs.push(convert_beam_env_to_grain_env(
-                    &host, &atoms, &dir, &nodes, k,
-                ));
-            }
-        }
-        for k in core::mem::take(&mut cell.envelopes).into_values() {
-            envs.push(convert_beam_env_to_grain_env(
-                &host, &atoms, &dir, &nodes, k,
-            ));
-        }
+        let mut envs: Vec<GrainEnvelope> = take_admitted_mail(&mut cell.envelopes, drained_ids)
+            .map(|k| convert_beam_env_to_grain_env(&host, &atoms, &dir, &nodes, k))
+            .collect();
         envs.extend(cell.forwarding.drain_stub_queue());
         cell.restore_main_state();
         // Mail that reaches this activation from here on waits in its buffer until the
@@ -7333,4 +7328,147 @@ pub(crate) fn link_anchor() -> usize {
     ])
     .len()
         + handoff
+}
+
+#[cfg(test)]
+mod admitted_mail_tests {
+    use std::collections::BTreeMap;
+
+    use dreamvm_core_actor::grain::ChainId;
+
+    use super::{BeamInboundKind, take_admitted_mail};
+
+    fn cast(id: u64) -> BeamInboundKind {
+        BeamInboundKind::Cast {
+            chain_id: ChainId(u128::from(id)),
+            payload_etf: Vec::new(),
+        }
+    }
+
+    fn id_of(kind: &BeamInboundKind) -> u64 {
+        match kind {
+            BeamInboundKind::Cast { chain_id, .. } => chain_id.as_u128() as u64,
+            _ => unreachable!("only casts are admitted here"),
+        }
+    }
+
+    /// Drained mail leaves in mailbox order, then mail whose signal the process had not
+    /// read leaves in admission order, whatever order it was stored in.
+    #[test]
+    fn admitted_mail_leaves_in_mailbox_then_admission_order() {
+        let mut envelopes = BTreeMap::new();
+        for id in [40, 7, 23, 3, 31] {
+            envelopes.insert(id, cast(id));
+        }
+        let order: Vec<u64> = take_admitted_mail(&mut envelopes, vec![23, 40])
+            .map(|k| id_of(&k))
+            .collect();
+        assert_eq!(order, [23, 40, 3, 7, 31]);
+        assert!(envelopes.is_empty());
+    }
+}
+
+/// A multi-scheduler VM with one compiled probe module loaded, for tests that drive real
+/// BEAM grains.
+#[cfg(test)]
+pub(crate) mod test_vm {
+    use std::process::Command;
+    use std::time::Duration;
+
+    use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+
+    use crate::core_vm::{CodePath, ExecOutcome, VmIsolate, VmIsolateConfig};
+
+    /// Compile `source` as `module`, load it, and run `module:run/0`, which must return `ok`.
+    pub(crate) fn boot_probe(module: &str, source: &str) -> VmIsolate {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join(format!("{module}.erl"));
+        std::fs::write(&src, source).expect("write source");
+        let otp = OtpInstallation::discover().expect("pinned OTP");
+        let erlc = otp.executable("erlc").expect("erlc");
+        let out = output_bounded(
+            Command::new(&erlc).arg("-o").arg(tmp.path()).arg(&src),
+            Duration::from_secs(15),
+        );
+        assert!(
+            out.status.success(),
+            "erlc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 2,
+            multi_threaded: true,
+            ..VmIsolateConfig::default()
+        });
+        vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().expect("OTP ebin dirs")));
+        vm.preload_boot_support_modules()
+            .expect("preload boot support modules");
+        vm.load_file(tmp.path().join(format!("{module}.beam")))
+            .expect("load probe");
+        match vm.run_scheduled_etf(module, "run", &[]) {
+            Ok(ExecOutcome::Value(erly_etf::Term::Atom(ref a))) if a.as_str() == "ok" => {}
+            other => panic!("{module}:run/0 returned {other:?}"),
+        }
+        vm
+    }
+}
+
+#[cfg(test)]
+mod boot_abort_tests {
+    use dreamvm_core_actor::grain::{GrainEpoch, GrainError, GrainKey, GrainResidence};
+    use dreamvm_core_word::RawWord;
+
+    use super::abort_beam_actor_on_boot_error;
+    use crate::grain_host::GrainHost;
+
+    const PROBE: &str = r#"
+-module(boot_abort_probe).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+handle_call(get, _From, S) -> {reply, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(boot_abort_probe, #{durability => none}),
+    0 = dreamvm_grain:call({boot_abort_probe, <<"k">>}, get),
+    ok.
+"#;
+
+    /// A failed boot clears only its own activation's directory entry: a newer activation's
+    /// residence stays.
+    #[test]
+    fn a_failed_boot_leaves_a_newer_residence_in_place() {
+        let vm = super::test_vm::boot_probe("boot_abort_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        let key = GrainKey::from_static("boot_abort_probe", "k");
+        let actor = host
+            .beam
+            .residents
+            .lock()
+            .expect("residents")
+            .get(&key)
+            .cloned()
+            .expect("the grain is resident");
+        let newer = GrainResidence {
+            pid: RawWord::pid(1, 0),
+            node_slot: 0,
+            creation: 0,
+            epoch: GrainEpoch(actor.epoch.as_u64() + 1),
+            schema: 1,
+        };
+        host.directory().invalidate(&key);
+        host.directory().insert_or_adopt(key.clone(), newer);
+
+        let (atoms, dir, _, nodes) = host.beam.vm_handles().expect("VM handles");
+        abort_beam_actor_on_boot_error(
+            &host,
+            &actor,
+            &atoms,
+            &dir,
+            &nodes,
+            GrainError::GrainNotFound,
+        );
+        assert_eq!(host.directory().lookup(&key), Some(newer));
+    }
 }

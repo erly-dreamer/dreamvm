@@ -205,6 +205,10 @@ per-message replies.
 - `call_with_id<Req: GrainCall<G>>(&self, req_id: RequestId, req: Req) -> Result<Req::Reply, GrainError>` (`async`)
 - `call_blocking<Req: GrainCall<G>>(&self, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>`
 - `call_blocking_with_id<Req: GrainCall<G>>(&self, req_id: RequestId, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>`
+  (both wait on the calling thread; when that thread is the only one driving the
+  runtime the grain runs on, such as a current-thread Tokio runtime, the grain
+  cannot run meanwhile and the call fails after `timeout`, so async code on
+  that runtime uses `call`)
 - `cast(&self, msg: G::Cast) -> Result<(), GrainError>`
 - `migrate_to(&self, target_node: &NodeName) -> Result<ClusterGrainResidence, GrainError>` (`async`, `feature = "cluster"`):
   freezes the source activation, transfers state and `RequestDedupRing` entries
@@ -255,8 +259,11 @@ configurations without Tokio:
 
 - `info(&self) -> GrainHostInfo`: snapshots `registered_types`, `active_grains`,
   `forwarder_stubs` (active passivation or handoff forwarding stubs within
-  `drain_window`), `total_activations` (activations started, counted as each
-  starts, including one whose state then fails to load), `total_passivations`,
+  `drain_window`), `total_activations` (single-activation grains started,
+  including grains moved here: an async Rust or BEAM activation counts when it
+  launches, even if its state then fails to load, a synchronous Rust activation
+  once its state has loaded, and stateless worker launches not at all),
+  `total_passivations`,
   `stale_epoch_kills`, `active_reminders`, `activations_in_flight`,
   `fast_lane_restores` (wakes restored via fast-lane binary snapshots), and
   `etf_fallback_restores` (wakes restored via portable ETF v131).
