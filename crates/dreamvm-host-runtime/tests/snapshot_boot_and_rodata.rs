@@ -1,5 +1,6 @@
-//! Integration, fail-closed invariant, and `< 200 µs` cold-boot tests for `Batch SNAP-1`
-//! (`PrevalidatedBootImage`, `OldSpace::StaticBorrowed`, `.rodata` codegen, and `VmIsolate::from_snapshot`).
+//! Integration, fail-closed invariant, and release p50 cold-boot latency tests for boot
+//! snapshots (`PrevalidatedBootImage`, `OldSpace::StaticBorrowed`, `.rodata` codegen, and
+//! `VmIsolate::from_snapshot`).
 
 #![cfg(feature = "beam")]
 #![forbid(unsafe_code)]
@@ -275,72 +276,15 @@ impl CoreJitBackend for TestJitBackend {
     }
 }
 
-/// Converts a `PrevalidatedBootImage` into a true `'static` `.rodata`-backed `PrevalidatedBootImage`
-/// via `StaticBootImageSpec` (mirroring the `boot_snapshot.rs` codegen emitted by `dreamvm build --snapshot`).
-fn promote_to_static_rodata_image(image: &PrevalidatedBootImage) -> &'static PrevalidatedBootImage {
-    let rust_mod = image.emit_rust_rodata_module("dreamvm_cli::__snapshot_rt");
-    assert!(
-        rust_mod.contains("#![forbid(unsafe_code)]")
-            && rust_mod.contains("AlignedWords")
-            && rust_mod.contains("AlignedInsns")
-            && rust_mod.contains("pub static BOOT_SNAPSHOT"),
-        "generated boot_snapshot.rs missing expected constructs"
-    );
-
-    let bytes = image.to_bytes();
-    let decoded = PrevalidatedBootImage::from_bytes(&bytes).expect("valid snapshot bytes");
-
-    // Also build a `'static` rodata spec directly from leaked slices to test `OldSpace::StaticBorrowed`
-    // and `LiteralWordsSource::Static` zero-copy paths at runtime!
-    static ALIGN64_WORDS: AlignedWords<4> =
-        AlignedWords([RawWord::NIL, RawWord::NIL, RawWord::NIL, RawWord::NIL]);
-    static ALIGN64_INSNS: AlignedInsns<2> = AlignedInsns([Insn(0), Insn(0)]);
-    static ALIGN64_BYTES: AlignedBytes<8> = AlignedBytes([0u8; 8]);
-    assert_eq!(
-        (&raw const ALIGN64_WORDS as usize) % 64,
-        0,
-        "AlignedWords must be 64-byte cache-line aligned"
-    );
-    assert_eq!(
-        (&raw const ALIGN64_INSNS as usize) % 64,
-        0,
-        "AlignedInsns must be 64-byte cache-line aligned"
-    );
-    assert_eq!(
-        (&raw const ALIGN64_BYTES as usize) % 64,
-        0,
-        "AlignedBytes must be 64-byte cache-line aligned"
-    );
-
-    // Parse the binary payload sections to feed `StaticBootImageSpec` with `'static` slices.
-    let payload = &bytes[48..];
-    let spec =
-        leak_static_spec_from_payload(payload, decoded.module_count(), decoded.actor_count());
-    let static_img =
-        PrevalidatedBootImage::from_static_rodata(spec).expect("from_static_rodata must succeed");
-    assert!(static_img.is_static_rodata());
-    Box::leak(Box::new(static_img))
-}
-
-fn leak_static_spec_from_payload(
-    payload: &[u8],
-    expected_mods: usize,
-    expected_actors: usize,
-) -> StaticBootImageSpec {
-    // Walk the tail of `to_bytes` after `envelope_bytes` by scanning from the deterministic
-    // section layout encoded in `PrevalidatedBootImage::to_bytes`.
-    // Wait: we can find the exact split point by decoding from the end or testing offsets!
-    // Even simpler: `to_bytes` writes `[envelope_bytes][lit_words][mod_count + mods][actor_count + actors][bin_count + bins]`.
-    // Let's parse from the end backwards or scan cleanly:
-    // Actually let's parse forward or backward! Can we parse backward? No, strings/vecs are length-prefixed forward!
-    // Wait: `emit_rust_rodata_module` writes `static ENVELOPE_BYTES: AlignedBytes<N> = AlignedBytes([b0,b1,...]);`!
-    // Let's parse `N` right out of `ENVELOPE_BYTES: AlignedBytes<N>` or check `payload`!
-    // Wait: we don't have `rust_mod` here unless we pass it — let's parse `ENVELOPE_BYTES` length straight from `payload`?
-    // Even cleaner: pass `&rust_mod` and read `<N>` from `"static ENVELOPE_BYTES: AlignedBytes<"`!
-    let _ = (payload, expected_mods, expected_actors);
-    unreachable!("use leak_static_spec_from_bytes_and_codegen")
-}
-
+/// Rebuild a `'static` [`StaticBootImageSpec`] from a snapshot's binary
+/// serialization, reading only the envelope length from the generated
+/// `boot_snapshot.rs` text.
+///
+/// This exercises `from_static_rodata` and the zero-copy `StaticBorrowed`
+/// runtime paths over leaked `'static` slices. It does not compile the
+/// emitted arrays or initializer; `dreamvm build` with `snapshot = true`
+/// covers that end to end in the CLI acceptance tests. Module metadata comes
+/// from the envelope, so the spec's per-module `meta_bytes` stay empty.
 fn leak_static_spec_from_bytes_and_codegen(
     full_bytes: &[u8],
     rust_mod: &str,
@@ -507,7 +451,8 @@ fn build_rodata_snapshot_fixture() -> &'static PrevalidatedBootImage {
     assert_eq!((&raw const ALIGN64_BYTES as usize) % 64, 0);
 
     let raw_bytes = captured.to_bytes();
-    // Verify `from_bytes` round-trip too!
+    // The binary-decoded image is a restore source of its own: restore it and
+    // check the same resident state the static image is checked for below.
     let decoded_from_bytes =
         PrevalidatedBootImage::from_bytes(&raw_bytes).expect("PrevalidatedBootImage::from_bytes");
     assert_eq!(
@@ -515,18 +460,35 @@ fn build_rodata_snapshot_fixture() -> &'static PrevalidatedBootImage {
         captured.frozen_atom_count()
     );
     assert_eq!(decoded_from_bytes.actor_count(), captured.actor_count());
+    assert!(!decoded_from_bytes.is_static_rodata());
+    let mut decoded_vm =
+        VmIsolate::from_snapshot(&decoded_from_bytes).expect("restore the binary-decoded image");
+    assert_eq!(
+        decoded_vm
+            .run_scheduled_etf("snap_resident_probe", "verify_after_restore", &[etf_int(5)])
+            .expect("verify_after_restore on the binary-decoded image"),
+        verify_after_restore_expected(5)
+    );
 
     let spec = leak_static_spec_from_bytes_and_codegen(&raw_bytes, &rust_mod);
     let rodata_img =
         PrevalidatedBootImage::from_static_rodata(spec).expect("from_static_rodata must succeed");
     assert!(rodata_img.is_static_rodata());
-    let _ = promote_to_static_rodata_check_noop;
     Box::leak(Box::new(rodata_img))
 }
 
-fn promote_to_static_rodata_check_noop() {
-    let _ = promote_to_static_rodata_image;
-    let _ = leak_static_spec_from_payload;
+/// The tuple `verify_after_restore(N)` returns from a fresh restore of the
+/// fixture image.
+fn verify_after_restore_expected(n: i64) -> ExecOutcome {
+    ExecOutcome::Value(Term::Tuple(vec![
+        Term::Binary(b"DREAM".to_vec()),
+        Term::Binary(b"SNAP".to_vec()),
+        etf_int(119),
+        etf_int(41),
+        etf_int(-777),
+        Term::Binary(b"PAYLOAD".to_vec()),
+        Term::Tuple(vec![etf_int(1), etf_int(n * 2), etf_int(10)]),
+    ]))
 }
 
 #[test]
@@ -566,18 +528,7 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                 let out = vm_ref
                     .run_scheduled_etf("snap_resident_probe", "verify_after_restore", &[etf_int(n)])
                     .expect("verify_after_restore");
-                assert_eq!(
-                    out,
-                    ExecOutcome::Value(Term::Tuple(vec![
-                        Term::Binary(b"DREAM".to_vec()),
-                        Term::Binary(b"SNAP".to_vec()),
-                        etf_int(119),
-                        etf_int(41),
-                        etf_int(-777),
-                        Term::Binary(b"PAYLOAD".to_vec()),
-                        Term::Tuple(vec![etf_int(1), etf_int(n * 2), etf_int(10),]),
-                    ]))
-                );
+                assert_eq!(out, verify_after_restore_expected(n));
             }
 
             // 3. Verify resident `snap_server` STILL has `OldSpace::StaticBorrowed` after read-only
@@ -627,9 +578,13 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                 .expect("JIT parse_old_binary_loop");
             assert_eq!(jit_loop, ExecOutcome::Value(etf_int(2_500 * 115)));
 
-            let _ = vm_jit
+            let delayed = vm_jit
                 .run_scheduled_etf("snap_resident_probe", "parse_delayed_subbin_old", &[])
                 .expect("JIT parse_delayed_subbin_old");
+            assert_eq!(
+                delayed,
+                ExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("true")))
+            );
 
             let gc_out = vm1
                 .run_scheduled_etf("snap_resident_probe", "trigger_minor_and_full_gc", &[])
@@ -655,7 +610,10 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                 );
             }
 
-            // 6. Verify monotonic `min_next_ref_id` watermark & fresh OS CSPRNG entropy per clone!
+            // 6. Restored VMs mint distinct references and draw independent entropy.
+            //    The reference counter is process-wide, so this in-process test
+            //    cannot show the restore advancing it past the image watermark;
+            //    `advance_ref_id_past` has its own unit tests in the word crate.
             let ref_out = vm1
                 .run_scheduled_etf("snap_resident_probe", "mint_ref_pair", &[])
                 .expect("mint_ref_pair");
@@ -666,18 +624,33 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                 panic!("unexpected mint_ref_pair output: {ref_out:?}");
             }
 
-            let ent1 = vm1
-                .run_scheduled_etf("snap_resident_probe", "sample_entropy", &[])
-                .expect("entropy 1");
-            let ent2 = vm2
-                .run_scheduled_etf("snap_resident_probe", "sample_entropy", &[])
-                .expect("entropy 2");
+            // `sample_entropy/0` returns `{StrongRandomBytes, UniformInteger}`;
+            // compare the strong random bytes on their own.
+            let strong_bytes = |vm: &mut VmIsolate| -> Vec<u8> {
+                let out = vm
+                    .run_scheduled_etf("snap_resident_probe", "sample_entropy", &[])
+                    .expect("sample_entropy");
+                match &out {
+                    ExecOutcome::Value(Term::Tuple(parts)) => match parts.as_slice() {
+                        [
+                            Term::Binary(strong),
+                            Term::SmallInteger(_) | Term::Integer(_),
+                        ] => strong.clone(),
+                        _ => panic!("unexpected sample_entropy result: {out:?}"),
+                    },
+                    _ => panic!("unexpected sample_entropy outcome: {out:?}"),
+                }
+            };
+            let strong1 = strong_bytes(&mut vm1);
+            let strong2 = strong_bytes(&mut vm2);
+            assert_eq!(strong1.len(), 32);
+            assert_eq!(strong2.len(), 32);
             assert_ne!(
-                ent1, ent2,
-                "cloned VMs restored from the same snapshot must reseed independent CSPRNG entropy"
+                strong1, strong2,
+                "cloned VMs restored from the same snapshot must draw independent strong random bytes"
             );
 
-            // 7. `[P1-3]` Verify resident `snap_server` (which called `rand:uniform/1` pre-snapshot!)
+            // 7. Verify resident `snap_server` (which called `rand:uniform/1` pre-snapshot!)
             //    had its cached `'rand_seed'` stripped at snapshot capture so two restored VMs
             //    reseed independent PRNG state inside the resident process!
             let res_rand1 = vm1
@@ -847,9 +820,24 @@ park_loop(State) ->
             // 3. Corrupted magic, tampered SHA-256, and forged `HDR_MATCH_CTX` in `SPACE_OLD` -> rejected!
             let image = build_rodata_snapshot_fixture();
             let mut bytes = image.to_bytes();
+            // A preface shorter than its fixed length and a full-length
+            // preface with the wrong magic are both rejected as bad magic.
             assert!(matches!(
                 PrevalidatedBootImage::from_bytes(b"BAD_MAGIC_BYTES!"),
-                Err(SnapshotDecodeError::BadMagic | SnapshotDecodeError::CorruptPayload(_))
+                Err(SnapshotDecodeError::BadMagic)
+            ));
+            let mut wrong_magic = image.to_bytes();
+            wrong_magic[0] ^= 0xFF;
+            assert!(matches!(
+                PrevalidatedBootImage::from_bytes(&wrong_magic),
+                Err(SnapshotDecodeError::BadMagic)
+            ));
+            let mut old_version = image.to_bytes();
+            old_version[12..16].copy_from_slice(&(SNAPSHOT_FORMAT_VERSION - 1).to_le_bytes());
+            assert!(matches!(
+                PrevalidatedBootImage::from_bytes(&old_version),
+                Err(SnapshotDecodeError::UnsupportedVersion { found, expected })
+                    if found == SNAPSHOT_FORMAT_VERSION - 1 && expected == SNAPSHOT_FORMAT_VERSION
             ));
             let last = bytes.len() - 1;
             bytes[last] ^= 0xFF;
@@ -972,7 +960,7 @@ park_loop(State) ->
 }
 
 #[test]
-fn snapshot_restore_to_eval_latency_under_200_microseconds_in_release() {
+fn snapshot_restore_to_eval_p50_latency_under_200_microseconds_in_release() {
     std::thread::Builder::new()
         .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
         .spawn(|| {
@@ -1011,7 +999,7 @@ fn snapshot_restore_to_eval_latency_under_200_microseconds_in_release() {
             let p50_us = samples_ns[samples_ns.len() / 2] as f64 / 1_000.0;
             let p95_us = samples_ns[(samples_ns.len() * 95) / 100] as f64 / 1_000.0;
             eprintln!(
-                "SNAP-1 VmIsolate::from_snapshot -> fast_entry/1 latency (n=100): min={min_us:.1} us, p50={p50_us:.1} us, p95={p95_us:.1} us"
+                "VmIsolate::from_snapshot -> fast_entry/1 latency (n=100): min={min_us:.1} us, p50={p50_us:.1} us, p95={p95_us:.1} us"
             );
 
             if cfg!(not(debug_assertions)) {

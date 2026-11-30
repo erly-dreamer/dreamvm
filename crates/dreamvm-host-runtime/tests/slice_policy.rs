@@ -94,6 +94,16 @@ fn core_vm_multi_scheduler_live_slice_budget_update_succeeds() {
     vm.set_slice_reductions(NonZeroU32::new(5_000).unwrap())
         .expect("live update on multi pool");
     assert_eq!(vm.slice_budget_handle().load_turn_budget(), 5_000);
+    assert_eq!(
+        vm.slice_policy(),
+        SlicePolicy::Preemptive(NonZeroU32::new(5_000).unwrap())
+    );
+    // A guest call runs under the updated preemptive budget before the policy
+    // changes again.
+    let updated = vm
+        .run_scheduled_etf("slice_probe", "sum_to", &[Term::Integer(500)])
+        .expect("run multi 5000");
+    assert_eq!(updated, ExecOutcome::Value(Term::Integer(125_250)));
 
     vm.set_slice_policy(SlicePolicy::Cooperative)
         .expect("cooperative on multi pool");

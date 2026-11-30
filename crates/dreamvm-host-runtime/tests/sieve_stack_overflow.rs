@@ -46,30 +46,18 @@ fn prime_count(n: usize) -> usize {
 }
 
 /// Input size for the deep recursion regression.
-fn sieve_n() -> i64 {
-    std::env::var("SIEVE_OVERFLOW_N")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30_000)
-}
+const SIEVE_N: usize = 30_000;
 
 /// Host thread stack bound for scheduled bytecode execution.
-fn run_stack_bytes() -> usize {
-    std::env::var("SIEVE_OVERFLOW_STACK_KB")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|kb| kb * 1024)
-        .unwrap_or(8 * 1024 * 1024)
-}
+const RUN_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 #[test]
 fn deep_sieve_recursion_under_scheduler_does_not_overflow_the_stack() {
-    let n = sieve_n();
-    let expected = prime_count(n as usize);
+    let expected = prime_count(SIEVE_N);
 
     let actual_len = std::thread::Builder::new()
         .name("sieve-deep-recursion".into())
-        .stack_size(run_stack_bytes())
+        .stack_size(RUN_STACK_BYTES)
         .spawn(move || {
             let mut vm = VmIsolate::new();
             // `lists:seq/2` runs from OTP's lists.beam.
@@ -83,7 +71,7 @@ fn deep_sieve_recursion_under_scheduler_does_not_overflow_the_stack() {
                 "sieve",
             )
             .expect("sieve.beam must load");
-            let result = selected_value::run_i64(&mut vm, "sieve", "run", &[n])
+            let result = selected_value::run_i64(&mut vm, "sieve", "run", &[SIEVE_N as i64])
                 .expect("sieve:run/1 must not overflow the stack or raise");
             list_len(result)
         })
@@ -93,6 +81,6 @@ fn deep_sieve_recursion_under_scheduler_does_not_overflow_the_stack() {
 
     assert_eq!(
         actual_len, expected,
-        "scheduler-driven sieve:run({n}) must return pi(N)={expected} primes"
+        "scheduler-driven sieve:run({SIEVE_N}) must return pi(N)={expected} primes"
     );
 }
