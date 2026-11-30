@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6847 cases. **5897 actually compared**, of which 4412 agree with C BEAM. 78 suites are fully compared and fully agreeing.
+268 suites, 6847 cases. **5897 actually compared**, of which 4413 agree with C BEAM. 79 suites are fully compared and fully agreeing.
 
 **950 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -157,7 +157,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `error_logger_SUITE.erl` | `lib/kernel/test/error_logger_SUITE.erl` | 15 | 15 | 14 | 1 | 0 |
 | `error_logger_warn_SUITE.erl` | `lib/kernel/test/error_logger_warn_SUITE.erl` | 11 | 11 | 2 | 9 | 0 |
 | `file_SUITE.erl` | `lib/kernel/test/file_SUITE.erl` | 95 | 92 | 83 | 9 | 3 |
-| `file_name_SUITE.erl` | `lib/kernel/test/file_name_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
+| `file_name_SUITE.erl` | `lib/kernel/test/file_name_SUITE.erl` | 7 | 7 | 7 | 0 | 0 |
 | `gen_sctp_SUITE.erl` | `lib/kernel/test/gen_sctp_SUITE.erl` | 39 | 2 | 0 | 2 | 37 |
 | `gen_tcp_api_SUITE.erl` | `lib/kernel/test/gen_tcp_api_SUITE.erl` | 34 | 32 | 32 | 0 | 2 |
 | `gen_tcp_echo_SUITE.erl` | `lib/kernel/test/gen_tcp_echo_SUITE.erl` | 40 | 40 | 40 | 0 | 0 |
@@ -6887,14 +6887,6 @@ ADDRESS. File driver handle queries, term consulting, large-file offsets, and co
 4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
 ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
-
-### `file_name_SUITE.erl`
-
-`lib/kernel/test/file_name_SUITE.erl`
-
-- **`normalize`** - ADDRESS. `file_name_SUITE:normalize` fails because `prim_file:internal_normalize_utf8/1` is missing or raises `nif_error(undefined)` under DREAM.
-
-ADDRESS. Missing UTF-8 pathname normalization primitive `prim_file:internal_normalize_utf8/1`.
 
 ### `gen_sctp_SUITE.erl`
 
