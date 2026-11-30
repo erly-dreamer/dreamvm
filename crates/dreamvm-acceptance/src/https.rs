@@ -94,11 +94,18 @@ pub async fn https_get(
     }
 }
 
-/// Parse an HTTP/1.1 response from a raw byte buffer. Handles
+/// Parse an HTTP/1.1 response from a raw byte buffer read to EOF. Handles
 /// `Content-Length` framing and `Transfer-Encoding: chunked`; if neither
-/// header is present, assumes the body is everything after `\r\n\r\n` (the
+/// header is present, the body is everything after `\r\n\r\n` (the
 /// `Connection: close` request we issue makes this safe).
-fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
+///
+/// # Errors
+///
+/// A description of a response that is not completely framed: a body shorter
+/// than its declared length, a malformed or conflicting `Content-Length`, both
+/// framings at once, or a chunked body without its terminal chunk and trailer
+/// terminator.
+pub(crate) fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
     if buf.is_empty() {
         return Err(
             "server closed TLS stream without writing any bytes (handshake completed, \
@@ -144,19 +151,24 @@ fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
     let chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("Transfer-Encoding") && v.eq_ignore_ascii_case("chunked")
     });
-    let content_len: Option<usize> = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-        .and_then(|(_, v)| v.parse().ok());
+    let content_len = content_length(&headers)?;
 
     let body_buf = &buf[body_start..];
-    let body = if chunked {
-        dechunk(body_buf)?
-    } else if let Some(len) = content_len {
-        let take = len.min(body_buf.len());
-        body_buf[..take].to_vec()
-    } else {
-        body_buf.to_vec()
+    let body = match (chunked, content_len) {
+        (true, Some(_)) => {
+            return Err("both Transfer-Encoding: chunked and Content-Length present".to_string());
+        }
+        (true, None) => dechunk(body_buf)?,
+        (false, Some(len)) => {
+            if body_buf.len() < len {
+                return Err(format!(
+                    "truncated body: Content-Length {len}, received {}",
+                    body_buf.len()
+                ));
+            }
+            body_buf[..len].to_vec()
+        }
+        (false, None) => body_buf.to_vec(),
     };
 
     Ok(HttpResponse {
@@ -170,14 +182,40 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Decode an HTTP/1.1 chunked body. Stops at the 0-sized terminator.
+/// The declared `Content-Length`, `None` when absent. Repeated declarations
+/// (or a comma list) must all be the same plain decimal number.
+fn content_length(headers: &[(String, String)]) -> Result<Option<usize>, String> {
+    let mut declared: Option<usize> = None;
+    for (_, value) in headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+    {
+        for part in value.split(',').map(str::trim) {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid Content-Length {value:?}"));
+            }
+            let len: usize = part
+                .parse()
+                .map_err(|e| format!("invalid Content-Length {part:?}: {e}"))?;
+            if declared.is_some_and(|d| d != len) {
+                return Err(format!("conflicting Content-Length declarations: {value:?}"));
+            }
+            declared = Some(len);
+        }
+    }
+    Ok(declared)
+}
+
+/// Decode an HTTP/1.1 chunked body. The body is complete only once the
+/// 0-sized terminal chunk and the blank line ending its trailer section have
+/// been read.
 fn dechunk(buf: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(buf.len());
     let mut pos = 0;
-    while pos < buf.len() {
+    loop {
         // Read the size line up to \r\n.
         let line_end = find_subslice(&buf[pos..], b"\r\n")
-            .ok_or_else(|| "chunked: missing size CRLF".to_string())?;
+            .ok_or_else(|| "chunked: missing size CRLF (no terminal chunk)".to_string())?;
         let size_str = std::str::from_utf8(&buf[pos..pos + line_end])
             .map_err(|e| format!("chunked: bad size utf8: {e}"))?;
         // Drop any chunk extension after `;`.
@@ -186,19 +224,27 @@ fn dechunk(buf: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("chunked: bad size {size_str}: {e}"))?;
         pos += line_end + 2;
         if size == 0 {
-            break;
+            // Trailer fields, then the blank line that ends the body.
+            loop {
+                let end = find_subslice(&buf[pos..], b"\r\n")
+                    .ok_or_else(|| "chunked: trailer section not terminated".to_string())?;
+                pos += end + 2;
+                if end == 0 {
+                    return Ok(out);
+                }
+            }
         }
-        if pos + size > buf.len() {
-            return Err("chunked: truncated chunk body".to_string());
-        }
-        out.extend_from_slice(&buf[pos..pos + size]);
-        pos += size;
-        if pos + 2 > buf.len() || &buf[pos..pos + 2] != b"\r\n" {
+        let end = pos
+            .checked_add(size)
+            .filter(|end| *end <= buf.len())
+            .ok_or_else(|| "chunked: truncated chunk body".to_string())?;
+        out.extend_from_slice(&buf[pos..end]);
+        pos = end;
+        if buf.get(pos..pos + 2) != Some(b"\r\n".as_slice()) {
             return Err("chunked: missing trailing CRLF".to_string());
         }
         pos += 2;
     }
-    Ok(out)
 }
 
 /// Perform an HTTP/1.1 -> WebSocket upgrade against `path` on the given
@@ -226,4 +272,53 @@ pub async fn ws_connect(
     tokio::time::timeout(allowance, attempt)
         .await
         .map_err(|_| "timed out connecting and upgrading the WS".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(extra: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\n{extra}\r\n")
+    }
+
+    #[test]
+    fn fixed_length_body_must_be_complete() {
+        let ok = format!("{}hello", head("Content-Length: 5\r\n"));
+        assert_eq!(parse_http_response(ok.as_bytes()).unwrap().body, b"hello");
+        let short = format!("{}hel", head("Content-Length: 5\r\n"));
+        assert!(parse_http_response(short.as_bytes())
+            .unwrap_err()
+            .contains("truncated body"));
+    }
+
+    #[test]
+    fn length_declarations_must_be_valid_and_agree() {
+        for bad in [
+            "Content-Length: x\r\n",
+            "Content-Length: +5\r\n",
+            "Content-Length: 5\r\nContent-Length: 4\r\n",
+            "Content-Length: 5, 4\r\n",
+        ] {
+            let raw = format!("{}hello", head(bad));
+            assert!(parse_http_response(raw.as_bytes()).is_err(), "{bad}");
+        }
+        let same = format!("{}hello", head("Content-Length: 5\r\nContent-Length: 5\r\n"));
+        assert_eq!(parse_http_response(same.as_bytes()).unwrap().body, b"hello");
+    }
+
+    #[test]
+    fn chunked_body_needs_its_terminal_chunk_and_trailer_end() {
+        assert_eq!(dechunk(b"3\r\nabc\r\n0\r\n\r\n").unwrap(), b"abc");
+        assert_eq!(dechunk(b"3\r\nabc\r\n0\r\nX: y\r\n\r\n").unwrap(), b"abc");
+        for bad in [&b""[..], b"3\r\nabc\r\n", b"3\r\nabc\r\n0\r\n", b"3\r\nabc\r\n0\r\nX: y\r\n"] {
+            assert!(dechunk(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn chunk_size_beyond_the_buffer_is_an_error_not_an_overflow() {
+        let err = dechunk(b"ffffffffffffffff\r\nabc").unwrap_err();
+        assert!(err.contains("truncated chunk body"), "{err}");
+    }
 }

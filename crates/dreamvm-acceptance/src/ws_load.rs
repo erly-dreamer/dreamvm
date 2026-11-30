@@ -1129,7 +1129,7 @@ async fn http_client(
     while Instant::now() < deadline {
         let t0 = Instant::now();
         match https_get_into(cfg.port, request.as_bytes(), tls.clone(), &mut response).await {
-            Ok(body) if contains_bytes(body, b"\"ok\":true") => {
+            Ok(reply) if reply.status == 200 && contains_bytes(&reply.body, b"\"ok\":true") => {
                 samples.push(t0.elapsed().as_micros() as u64);
             }
             Ok(_) | Err(_) => errors += 1,
@@ -1688,8 +1688,11 @@ fn percentile_fn(sorted: &[u64]) -> impl Fn(f64) -> f64 + '_ {
 async fn https_get_body(port: u16, path: &str, tls: Arc<ClientConfig>) -> Result<String, String> {
     let request = https_get_request(path);
     let mut response = Vec::with_capacity(16 * 1024);
-    let body = https_get_into(port, request.as_bytes(), tls, &mut response).await?;
-    Ok(String::from_utf8_lossy(body).into_owned())
+    let reply = https_get_into(port, request.as_bytes(), tls, &mut response).await?;
+    if reply.status != 200 {
+        return Err(format!("GET {path}: status {}", reply.status));
+    }
+    Ok(reply.body_string())
 }
 
 fn https_get_request(path: &str) -> String {
@@ -1703,12 +1706,15 @@ fn https_get_request(path: &str) -> String {
     )
 }
 
-async fn https_get_into<'a>(
+/// One GET, read to EOF into the reused `response` buffer and framed by
+/// [`crate::https::parse_http_response`], so a truncated body, a bad length or
+/// an unfinished chunked body is an error rather than a sample.
+async fn https_get_into(
     port: u16,
     request: &[u8],
     tls: Arc<ClientConfig>,
-    response: &'a mut Vec<u8>,
-) -> Result<&'a [u8], String> {
+    response: &mut Vec<u8>,
+) -> Result<crate::https::HttpResponse, String> {
     let attempt = async {
         let mut stream = crate::ws::open_tls_with_config(port, tls).await?;
         stream
@@ -1727,11 +1733,7 @@ async fn https_get_into<'a>(
         if response.is_empty() {
             return Err("server closed TLS stream without writing any bytes".to_string());
         }
-        // Body is everything after the header terminator (Connection: close).
-        match response.windows(4).position(|window| window == b"\r\n\r\n") {
-            Some(i) => Ok(&response[i + 4..]),
-            None => Err("no header terminator in HTTP response".to_string()),
-        }
+        crate::https::parse_http_response(response)
     };
     match tokio::time::timeout(Duration::from_secs(300), attempt).await {
         Ok(res) => res,
