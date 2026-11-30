@@ -518,6 +518,10 @@ pub enum GrainError {
     HandoffFailed(String),
     InvalidKey(String),
     ReconcileRefused(ReconcileRefusal),
+    /// Replaying journal turn `turn_seq` asked for different effects than the turn recorded.
+    ReplayDiverged {
+        turn_seq: u64,
+    },
 }
 
 impl fmt::Display for GrainError {
@@ -561,6 +565,10 @@ impl fmt::Display for GrainError {
             Self::ReminderNotFound(id) => write!(f, "reminder {:?} not found", id),
             Self::HandoffFailed(msg) => write!(f, "grain handoff failed: {msg}"),
             Self::InvalidKey(msg) => write!(f, "invalid grain key: {msg}"),
+            Self::ReplayDiverged { turn_seq } => write!(
+                f,
+                "replayed journal turn {turn_seq} asked for different effects than it recorded"
+            ),
             Self::ReconcileRefused(ReconcileRefusal::OwnTurn) => {
                 f.write_str("cannot reconcile a grain's branches from inside one of its own turns")
             }

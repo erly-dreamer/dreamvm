@@ -389,3 +389,4 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, or cluster transport error during `migrate_to` |
 | `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-byte atom limit or `GrainId::decode_grain_id` rejected malformed key bytes |
 | `ReconcileRefused(ReconcileRefusal)` | `reconcile_branches` ran inside a turn of the same grain (`OwnTurn`), or in a cluster on a node where the main copy is not active (`MainCopyNotLocal`) |
+| `ReplayDiverged { turn_seq }` | Recovery replayed journal turn `turn_seq` of an Erlang or Elixir grain, and the callback asked for different effects than the turn recorded, so activation fails instead of running unrecorded effects |

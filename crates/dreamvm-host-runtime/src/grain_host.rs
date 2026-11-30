@@ -5415,6 +5415,9 @@ fn encode_rpc_err(err: &GrainError) -> ClusterGrainRpcResp {
             String::new(),
         ),
         GrainError::InvalidKey(detail) => ClusterGrainRpcResp::Err(13, 0, 0, detail.clone()),
+        GrainError::ReplayDiverged { turn_seq } => {
+            ClusterGrainRpcResp::Err(14, *turn_seq, 0, String::new())
+        }
         other => ClusterGrainRpcResp::Err(99, 0, 0, other.to_string()),
     }
 }
@@ -5450,6 +5453,7 @@ fn decode_rpc_err(code: u8, a: u64, b: u64, msg: String) -> GrainError {
         11 => GrainError::CorruptSnapshot(msg),
         12 => GrainError::ReminderNotFound(ReminderId((u128::from(a) << 64) | u128::from(b))),
         13 => GrainError::InvalidKey(msg),
+        14 => GrainError::ReplayDiverged { turn_seq: a },
         _ => GrainError::HandoffFailed(msg),
     }
 }

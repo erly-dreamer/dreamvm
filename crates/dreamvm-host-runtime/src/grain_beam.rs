@@ -245,19 +245,17 @@ impl BeamActorCell {
             return ReplayStep::Recorded(bytes.clone());
         }
         if replay == TurnReplay::Committed {
-            self.replay_diverged = true;
+            self.replay_diverged = Some(self.replay_turn_seq);
             return ReplayStep::Diverged;
         }
         ReplayStep::Live
     }
 
-    /// Whether a committed turn is replaying, so its outbound effects must not run.
-    fn replaying_committed_turn(&self) -> bool {
-        self.in_branch_replay
-            || self
-                .turn_stack
-                .last()
-                .is_some_and(|f| f.replay == TurnReplay::Committed)
+    /// A replayed turn that finishes with recorded effects unused diverged too.
+    fn check_replay_effects_used(&mut self) {
+        if self.replay_idx < self.replay_effects.len() && self.replay_diverged.is_none() {
+            self.replay_diverged = Some(self.replay_turn_seq);
+        }
     }
 }
 
@@ -268,8 +266,10 @@ struct BeamActorCell {
     replay_effects: Vec<Vec<u8>>,
     replay_idx: usize,
     in_branch_replay: bool,
-    /// Set when a replayed turn's effects differ from the ones it recorded.
-    replay_diverged: bool,
+    /// Journal sequence of the turn that is replaying.
+    replay_turn_seq: u64,
+    /// The first replayed turn whose effects differ from the ones it recorded.
+    replay_diverged: Option<u64>,
     boot_claimed: bool,
     ready: bool,
     boot_abort_err: Option<GrainError>,
@@ -1033,6 +1033,11 @@ pub(crate) fn alloc_grain_error_term<'call>(
             let why = env.intern_atom(reconcile_refusal_atom(*why))?;
             env.alloc_tuple(&[tag, why])?
         }
+        GrainError::ReplayDiverged { turn_seq } => {
+            let tag = env.intern_atom("replay_diverged")?;
+            let seq = env.alloc_i64(i64::try_from(*turn_seq).unwrap_or(i64::MAX));
+            env.alloc_tuple(&[tag, seq])?
+        }
     };
     env.alloc_tuple(&[err_atom, reason])
 }
@@ -1257,6 +1262,10 @@ fn alloc_error_on_heap_mut(
             let w = RawWord::atom(atoms.intern(reconcile_refusal_atom(*why)));
             heap.alloc_tuple(&[t, w])
         }
+        GrainError::ReplayDiverged { turn_seq } => {
+            let t = RawWord::atom(atoms.intern("replay_diverged"));
+            heap.alloc_tuple(&[t, small_clamped_u64(*turn_seq)])
+        }
     };
     Ok(heap.alloc_tuple(&[err_atom, reason]))
 }
@@ -1318,7 +1327,8 @@ fn spawn_beam_grain_actor_process(
             replay_effects: Vec::new(),
             replay_idx: 0,
             in_branch_replay: false,
-            replay_diverged: false,
+            replay_turn_seq: 0,
+            replay_diverged: None,
             boot_claimed: false,
             ready: false,
             boot_abort_err: None,
@@ -2676,49 +2686,68 @@ fn impl_bif_dispatch_cast<'call>(
         Ok(b) => b,
         Err(e) => return BifRet::err(e),
     };
-    let inherited_chain = match host.beam.actor_for_pid(env.self_pid) {
+    // A cast's outcome is a journaled effect of the sending turn: a replayed turn gets the
+    // recorded outcome back and sends nothing.
+    let sender = host.beam.actor_for_pid(env.self_pid);
+    let (inherited_chain, step) = match &sender {
         Some(actor) => {
-            let cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-            // A committed turn sent its casts when it first ran.
-            if cell.replaying_committed_turn() {
-                return env.ret_atom_str("ok");
-            }
-            cell.turn_stack.last().map(|f| f.chain_id)
+            let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                cell.turn_stack.last().map(|f| f.chain_id),
+                cell.replay_step(),
+            )
         }
-        None => None,
+        None => (None, ReplayStep::Live),
     };
-
-    if host.has_sync_type(&key.grain_type) && !host.is_cluster_active() {
-        return match host.dispatch_sync_cast_pub(&key, inherited_chain, msg_etf) {
-            Ok(()) => env.ret_atom_str("ok"),
-            Err(err) => match alloc_grain_error_term(env, &err) {
+    match step {
+        ReplayStep::Recorded(bytes) => {
+            return match decode_etf_into_bif(env, &nodes, &node_name, creation, &bytes) {
                 Ok(w) => env.ret_raw(w),
-                Err(e) => BifRet::err(e),
-            },
-        };
+                Err(_) => BifRet::err(BifErr::BadArg),
+            };
+        }
+        ReplayStep::Diverged => return ret_replay_diverged(env),
+        ReplayStep::Live => {}
+    }
+
+    let outcome = match send_grain_cast(&host, &atoms, &dir, &key, inherited_chain, msg_etf) {
+        Ok(()) => env.intern_atom("ok"),
+        Err(err) => alloc_grain_error_term(env, &err),
+    };
+    let outcome = match outcome {
+        Ok(w) => w,
+        Err(e) => return BifRet::err(e),
+    };
+    if let Some(actor) = sender {
+        let recorded = encode_word_to_etf(env, &nodes, &node_name, creation, outcome)
+            .map_err(|_| GrainError::CorruptSnapshot("cast outcome encode failed".into()))
+            .and_then(|bytes| record_live_effect_bytes(&actor, bytes, false));
+        if let Err(err) = recorded {
+            abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
+            return return_zombie_killed_tuple(env, &err);
+        }
+    }
+    env.ret_raw(outcome)
+}
+
+fn send_grain_cast(
+    host: &Arc<GrainHost>,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    key: &GrainKey,
+    inherited_chain: Option<ChainId>,
+    msg_etf: Vec<u8>,
+) -> Result<(), GrainError> {
+    if host.has_sync_type(&key.grain_type) && !host.is_cluster_active() {
+        return host.dispatch_sync_cast_pub(key, inherited_chain, msg_etf);
     }
 
     #[cfg(feature = "tokio")]
     if host.is_cluster_active() || host.has_async_type(&key.grain_type) {
-        return match host.dispatch_polyglot_cast(&key, inherited_chain, msg_etf) {
-            Ok(()) => env.ret_atom_str("ok"),
-            Err(err) => match alloc_grain_error_term(env, &err) {
-                Ok(w) => env.ret_raw(w),
-                Err(e) => BifRet::err(e),
-            },
-        };
+        return host.dispatch_polyglot_cast(key, inherited_chain, msg_etf);
     }
 
-    let actor = match host.resolve_or_activate_beam(&key) {
-        Ok(a) => a,
-        Err(err) => {
-            return match alloc_grain_error_term(env, &err) {
-                Ok(w) => env.ret_raw(w),
-                Err(e) => BifRet::err(e),
-            };
-        }
-    };
-
+    let actor = host.resolve_or_activate_beam(key)?;
     let cid = inherited_chain.unwrap_or_else(|| {
         ChainId(mint_128_token(
             key.stable_hash(),
@@ -2729,37 +2758,35 @@ fn impl_bif_dispatch_cast<'call>(
     actor
         .last_active_mono_ms
         .store(current_monotonic_ms(), Ordering::Release);
-    {
-        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        if cell.boot_abort_err.is_some() {
-            // Actor failed activation; drop fire-and-forget cast.
-        } else if cell.forwarding.is_active() {
-            let env_id = host.next_seq();
-            cell.envelopes.insert(
-                env_id,
-                BeamInboundKind::Cast {
-                    chain_id: cid,
-                    payload_etf: msg_etf,
-                },
-            );
-            if cell.ready {
-                drop(cell);
-                deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, env_id);
-            } else {
-                cell.pre_ready_env_ids.push((cid, env_id));
-            }
-        } else {
+    let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+    if cell.boot_abort_err.is_some() {
+        // Actor failed activation; drop fire-and-forget cast.
+    } else if cell.forwarding.is_active() {
+        let env_id = host.next_seq();
+        cell.envelopes.insert(
+            env_id,
+            BeamInboundKind::Cast {
+                chain_id: cid,
+                payload_etf: msg_etf,
+            },
+        );
+        if cell.ready {
             drop(cell);
-            host.enqueue_envelope_to_beam_actor(
-                &actor,
-                GrainEnvelope::Cast {
-                    chain_id: Some(cid),
-                    payload: msg_etf,
-                },
-            );
+            deliver_env_signal_to_actor(atoms, dir, actor.pid, cid, env_id);
+        } else {
+            cell.pre_ready_env_ids.push((cid, env_id));
         }
+    } else {
+        drop(cell);
+        host.enqueue_envelope_to_beam_actor(
+            &actor,
+            GrainEnvelope::Cast {
+                chain_id: Some(cid),
+                payload: msg_etf,
+            },
+        );
     }
-    env.ret_atom_str("ok")
+    Ok(())
 }
 
 /// Read the latest in-cell BEAM grain state and refresh `observed_rev = state_rev`.
@@ -3017,17 +3044,12 @@ fn impl_bif_persist<'call>(
         }
         DurabilityMode::Journal => {
             let unit_bytes = persist_effect_unit_bytes(&atoms, &nodes);
-            let eff_res = record_live_effect_bytes(&actor, unit_bytes, true);
-            match eff_res {
+            match record_live_effect_bytes(&actor, unit_bytes, true) {
                 Ok(()) => env.ret_atom_str("ok"),
-                Err(err @ GrainError::StaleEpoch(_)) => {
+                Err(err) => {
                     abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
                     return_zombie_killed_tuple(env, &err)
                 }
-                Err(err) => match alloc_grain_error_term(env, &err) {
-                    Ok(w) => env.ret_raw(w),
-                    Err(e) => BifRet::err(e),
-                },
             }
         }
     }
@@ -3069,6 +3091,9 @@ fn return_zombie_killed_tuple<'call>(
     }
 }
 
+/// Journal a live effect's result in the running turn. A turn whose effect cannot be
+/// journaled must not commit, so every caller stops the activation on an error: the next
+/// activation resumes the turn from its recorded effects.
 fn record_live_effect_bytes(
     actor: &BeamGrainActor,
     bytes: Vec<u8>,
@@ -3183,11 +3208,10 @@ fn impl_bif_record_effect<'call>(
     };
     match record_live_effect_bytes(&actor, bytes, false) {
         Ok(()) => env.ret_atom_str("ok"),
-        Err(err @ GrainError::StaleEpoch(_)) => {
+        Err(err) => {
             abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
             return_zombie_killed_tuple(env, &err)
         }
-        Err(_) => env.ret_atom_str("ok"),
     }
 }
 
@@ -3315,8 +3339,7 @@ fn impl_bif_schedule_reminder<'call>(
     match reg_res {
         Ok(()) => {
             if let Ok(id_bytes) = crate::grain_host::encode_grain_bytes(&rem_id.as_u128())
-                && let Err(err @ GrainError::StaleEpoch(_)) =
-                    record_live_effect_bytes(&actor, id_bytes, false)
+                && let Err(err) = record_live_effect_bytes(&actor, id_bytes, false)
             {
                 abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
                 return return_zombie_killed_tuple(env, &err);
@@ -3392,8 +3415,7 @@ fn impl_bif_cancel_reminder<'call>(
     ) {
         Ok(removed) => {
             if let Ok(b) = crate::grain_host::encode_grain_bytes(&removed)
-                && let Err(err @ GrainError::StaleEpoch(_)) =
-                    record_live_effect_bytes(&actor, b, false)
+                && let Err(err) = record_live_effect_bytes(&actor, b, false)
             {
                 abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
                 return return_zombie_killed_tuple(env, &err);
@@ -3647,9 +3669,19 @@ fn impl_bif_rewrite_page<'call>(
                     turn_seq,
                     schema,
                     payload,
+                    kind,
                     ..
                 } = rec
                 {
+                    // A reminder turn's schema covers its payload, not its envelope.
+                    let reminder;
+                    let payload = if *kind == JournalTurnKind::Reminder {
+                        reminder =
+                            JournaledReminder::decode(payload).map_err(|_| BifErr::BadArg)?;
+                        &reminder.payload_etf
+                    } else {
+                        payload
+                    };
                     let p_w = decode_etf_into_bif(env, &nodes, &node_name, creation, payload)
                         .map_err(|_| BifErr::BadArg)?;
                     let seq_w = env.alloc_i64(*turn_seq as i64);
@@ -3780,41 +3812,46 @@ fn impl_bif_rewrite_commit_item<'call>(
             .and_then(|l| l.snapshot.as_ref())
             .map_or_else(Vec::new, |s| s.dedup_entries.clone());
 
-        let rewritten_journal: Vec<JournalRecord> = orig_loaded
-            .map(|l| {
-                l.journal
-                    .into_iter()
-                    .map(|rec| match rec {
-                        JournalRecord::TurnStart {
-                            turn_seq,
-                            schema,
-                            request_id,
-                            kind: jkind,
-                            payload,
-                        } => {
-                            if let Some(up_etf) = upcast_payloads.get(&turn_seq) {
-                                JournalRecord::TurnStart {
-                                    turn_seq,
-                                    schema: target_schema,
-                                    request_id,
-                                    kind: jkind,
-                                    payload: up_etf.clone(),
-                                }
-                            } else {
-                                JournalRecord::TurnStart {
-                                    turn_seq,
-                                    schema,
-                                    request_id,
-                                    kind: jkind,
-                                    payload,
-                                }
-                            }
-                        }
-                        other => other,
+        let rewritten_journal: Result<Vec<JournalRecord>, GrainError> = orig_loaded
+            .map(|l| l.journal)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|rec| match rec {
+                JournalRecord::TurnStart {
+                    turn_seq,
+                    request_id,
+                    kind,
+                    payload,
+                    ..
+                } if upcast_payloads.contains_key(&turn_seq) => {
+                    let up_etf = upcast_payloads[&turn_seq].clone();
+                    let payload = if kind == JournalTurnKind::Reminder {
+                        let mut reminder = JournaledReminder::decode(&payload)?;
+                        reminder.payload_etf = up_etf;
+                        reminder.encode()?
+                    } else {
+                        up_etf
+                    };
+                    Ok(JournalRecord::TurnStart {
+                        turn_seq,
+                        schema: target_schema,
+                        request_id,
+                        kind,
+                        payload,
                     })
-                    .collect()
+                }
+                other => Ok(other),
             })
-            .unwrap_or_default();
+            .collect();
+        let rewritten_journal = match rewritten_journal {
+            Ok(journal) => journal,
+            Err(err) => {
+                return match alloc_grain_error_term(env, &err) {
+                    Ok(w) => env.ret_raw(w),
+                    Err(e) => BifRet::err(e),
+                };
+            }
+        };
 
         let snap = SnapshotRecord {
             epoch,
@@ -3836,6 +3873,50 @@ fn impl_bif_rewrite_commit_item<'call>(
             };
         }
         return env.ret_atom_str("ok");
+    }
+    env.ret_atom_str("ok")
+}
+
+/// Release the loaded records of batch items a failed `dreamvm_grain:rewrite/1` batch never
+/// committed. `Items` is a list of `{GrainIdBin, Epoch}`.
+///
+/// stability: internal
+fn impl_bif_rewrite_release<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let (Some(gt_raw), Some(items_raw)) =
+        (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let (Some(gt_str), Some(items)) = (env.atom_str(gt_raw), collect_raw_list(env, items_raw))
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Ok(gt_atom) = Atom::from_utf8(gt_str.as_bytes()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) else {
+        return env.ret_atom_str("ok");
+    };
+    let mut released = Vec::with_capacity(items.len());
+    for item in items {
+        let Some([id_raw, ep_raw]) = tuple2(env, item) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let (Some(id_bytes), Some(epoch)) = (read_bin_vec(env, id_raw), env.as_i64(ep_raw)) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        released.push((GrainKey::new(gt_atom.clone(), id_bytes), epoch as u64));
+    }
+    let mut pending = host
+        .beam
+        .pending_rewrites
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for entry in &released {
+        pending.remove(entry);
     }
     env.ret_atom_str("ok")
 }
@@ -4192,6 +4273,7 @@ fn impl_actor_claim_boot<'call>(
                     journal: br.journal_entries.clone(),
                     reminders: Vec::new(),
                 },
+                true,
             )?;
             let meta_pairs = [
                 (
@@ -4233,7 +4315,7 @@ fn impl_actor_claim_boot<'call>(
             .map_err(|_| GrainError::CorruptSnapshot("br list".into()))?;
 
         let replay_list = if let Some(loaded) = &loaded_opt {
-            build_replay_turns_list_on_bif(env, &nodes, &node_name, creation, loaded)?
+            build_replay_turns_list_on_bif(env, &nodes, &node_name, creation, loaded, false)?
         } else {
             RawWord::nil()
         };
@@ -4279,12 +4361,16 @@ fn impl_actor_claim_boot<'call>(
     }
 }
 
+/// Project `loaded`'s trailing journal turns as `{TurnSeq, Schema, Kind, Payload}` tuples,
+/// with the turn's recorded effects as a fifth element when `with_effects` is set: a folded
+/// branch replays them from the tuple, while main replay takes them from the actor's cursor.
 fn build_replay_turns_list_on_bif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     nodes: &NodeIdentityTable,
     node_name: &str,
     creation: u32,
     loaded: &LoadedGrainRecord,
+    with_effects: bool,
 ) -> Result<RawWord, GrainError> {
     let (mut tmp_cursor, _) = JournalReplayCursor::from_loaded(loaded, DEFAULT_DEDUP_CAPACITY)?;
     let mut items = Vec::new();
@@ -4296,56 +4382,46 @@ fn build_replay_turns_list_on_bif<'call>(
         };
         let payload_w = match turn.kind {
             JournalTurnKind::Reminder => {
+                let rem = JournaledReminder::decode(&turn.payload)?;
                 let rem_payload =
-                    decode_etf_into_bif(env, nodes, node_name, creation, &turn.payload)?;
-                let rem_id = turn.request_id.map_or(0u128, |r| r.as_u128());
-                let id_w = alloc_u128_on_bif(env, rem_id)
-                    .map_err(|_| GrainError::CorruptSnapshot("rem id".into()))?;
-                let id_k = env
-                    .intern_atom("id")
-                    .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?;
-                let nm_k = env
-                    .intern_atom("name")
-                    .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?;
-                let nm_w = env
-                    .alloc_bytes(b"")
-                    .map_err(|_| GrainError::CorruptSnapshot("name bin".into()))?;
-                let due_k = env
-                    .intern_atom("due_epoch_ms")
-                    .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?;
-                let pl_k = env
-                    .intern_atom("payload")
-                    .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?;
-                let pairs = [
-                    (id_k, id_w),
-                    (nm_k, nm_w),
-                    (due_k, env.alloc_i64(0)),
-                    (pl_k, rem_payload),
-                ];
-                env.alloc_map_from_pairs(&pairs)
-                    .map_err(|_| GrainError::CorruptSnapshot("rem map".into()))?
+                    decode_etf_into_bif(env, nodes, node_name, creation, &rem.payload_etf)?;
+                let map = (|| -> Result<RawWord, BifErr> {
+                    let id_w = alloc_u128_on_bif(env, rem.reminder_id)?;
+                    let name_w = env.alloc_bytes(rem.name.as_bytes())?;
+                    let due_w = env.alloc_i64(i64::try_from(rem.due_epoch_ms).unwrap_or(i64::MAX));
+                    let pairs = [
+                        (env.intern_atom("id")?, id_w),
+                        (env.intern_atom("name")?, name_w),
+                        (env.intern_atom("due_epoch_ms")?, due_w),
+                        (env.intern_atom("payload")?, rem_payload),
+                    ];
+                    env.alloc_map_from_pairs(&pairs)
+                })();
+                map.map_err(|_| GrainError::CorruptSnapshot("reminder replay map".into()))?
             }
             _ => decode_etf_into_bif(env, nodes, node_name, creation, &turn.payload)?,
         };
-        let mut eff_bins = Vec::with_capacity(turn.effects.len());
-        for eff in &turn.effects {
-            eff_bins.push(
-                env.alloc_bytes(&eff.result_bytes)
-                    .map_err(|_| GrainError::CorruptSnapshot("eff bin".into()))?,
-            );
-        }
-        let eff_list = env
-            .alloc_proper_list(&eff_bins)
-            .map_err(|_| GrainError::CorruptSnapshot("eff list".into()))?;
         let kind_a = env
             .intern_atom(kind_str)
             .map_err(|_| GrainError::CorruptSnapshot("kind atom".into()))?;
         let seq_w = env.alloc_i64(turn.turn_seq as i64);
         let sch_w = env.alloc_i64(i64::from(turn.schema));
-        let tup = env
-            .alloc_tuple(&[seq_w, sch_w, kind_a, payload_w, eff_list])
-            .map_err(|_| GrainError::CorruptSnapshot("replay tup".into()))?;
-        items.push(tup);
+        let tup = if with_effects {
+            let mut eff_bins = Vec::with_capacity(turn.effects.len());
+            for eff in &turn.effects {
+                eff_bins.push(
+                    env.alloc_bytes(&eff.result_bytes)
+                        .map_err(|_| GrainError::CorruptSnapshot("eff bin".into()))?,
+                );
+            }
+            let eff_list = env
+                .alloc_proper_list(&eff_bins)
+                .map_err(|_| GrainError::CorruptSnapshot("eff list".into()))?;
+            env.alloc_tuple(&[seq_w, sch_w, kind_a, payload_w, eff_list])
+        } else {
+            env.alloc_tuple(&[seq_w, sch_w, kind_a, payload_w])
+        };
+        items.push(tup.map_err(|_| GrainError::CorruptSnapshot("replay tup".into()))?);
     }
     env.alloc_proper_list(&items)
         .map_err(|_| GrainError::CorruptSnapshot("replay list".into()))
@@ -4381,6 +4457,14 @@ fn parse_beam_fail_reason(env: &CoreBifEnv<'_, '_, '_>, raw: RawWord) -> GrainEr
         && a == "missing_merge_handler"
     {
         return GrainError::MissingMergeHandler;
+    }
+    if let Some([tag, seq]) = tuple2(env, raw)
+        && env.atom_str(tag).as_deref() == Some("replay_diverged")
+        && let Some(seq) = env.as_i64(seq)
+    {
+        return GrainError::ReplayDiverged {
+            turn_seq: seq.max(0) as u64,
+        };
     }
     if let Some([tag, a, b]) = tuple3(env, raw)
         && let (Some(t), Some(x), Some(y)) = (env.atom_str(tag), env.as_i64(a), env.as_i64(b))
@@ -4427,7 +4511,17 @@ fn impl_actor_fail_boot<'call>(
         return env.ret_atom_str("ok");
     };
     if let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) {
-        let err = parse_beam_fail_reason(env, reason_raw);
+        // A replayed turn that diverged fails for that reason, even when the callback then
+        // crashed on the `{error, replay_diverged}` its effect returned.
+        let diverged = actor
+            .cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replay_diverged;
+        let err = match diverged {
+            Some(turn_seq) => GrainError::ReplayDiverged { turn_seq },
+            None => parse_beam_fail_reason(env, reason_raw),
+        };
         abort_beam_actor_on_boot_error(&host, &actor, &atoms, &dir, &nodes, err);
     }
     env.ret_atom_str("ok")
@@ -4449,9 +4543,10 @@ fn impl_actor_set_branch_replay<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(tok_i64), Some(eff_raw)) = (
+    let (Some(tok_i64), Some(seq_i64), Some(eff_raw)) = (
         args.first().and_then(|v| env.as_i64(v.raw())),
-        args.get(1).map(|v| v.raw()),
+        args.get(1).and_then(|v| env.as_i64(v.raw())),
+        args.get(2).map(|v| v.raw()),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -4463,8 +4558,13 @@ fn impl_actor_set_branch_replay<'call>(
     };
     let effects = collect_binary_list(env, eff_raw).unwrap_or_default();
     let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+    if cell.in_branch_replay {
+        // The previous folded branch turn must have used all its recorded effects.
+        cell.check_replay_effects_used();
+    }
     cell.replay_effects = effects;
     cell.replay_idx = 0;
+    cell.replay_turn_seq = seq_i64.max(0) as u64;
     cell.in_branch_replay = true;
     env.ret_atom_str("ok")
 }
@@ -4491,11 +4591,17 @@ fn impl_actor_commit_merged_branches<'call>(
     };
     {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        if cell.in_branch_replay {
+            cell.check_replay_effects_used();
+        }
         cell.in_branch_replay = false;
-        // A folded branch turn asked for an effect it never recorded.
-        if cell.replay_diverged {
+        // A folded branch turn asked for other effects than it recorded.
+        if let Some(turn_seq) = cell.replay_diverged {
             drop(cell);
-            return env.ret_error_atom("replay_diverged");
+            return match alloc_grain_error_term(env, &GrainError::ReplayDiverged { turn_seq }) {
+                Ok(w) => env.ret_raw(w),
+                Err(e) => BifRet::err(e),
+            };
         }
     }
 
@@ -4640,6 +4746,7 @@ fn impl_actor_begin_replay_turn<'call>(
         cell.in_branch_replay = false;
         cell.replay_effects = effects;
         cell.replay_idx = 0;
+        cell.replay_turn_seq = turn.turn_seq;
         let cur_rev = cell.state_rev;
         cell.turn_stack.push(BeamTurnFrame {
             env_id: 0,
@@ -4738,29 +4845,20 @@ fn impl_actor_finish_replay_turn<'call>(
         let Some(frame) = cell.turn_stack.pop() else {
             return BifRet::err(BifErr::BadArg);
         };
-        let diverged = cell.replay_diverged || cell.replay_idx < cell.replay_effects.len();
+        cell.check_replay_effects_used();
+        let diverged = cell.replay_diverged;
         cell.replay_effects.clear();
         cell.replay_idx = 0;
-        if !diverged && let Some(s) = new_slab {
+        if diverged.is_none()
+            && let Some(s) = new_slab
+        {
             cell.state = Some(s);
             cell.state_rev = cell.state_rev.saturating_add(1);
         }
         (frame, diverged)
     };
-    let turn_seq = actor
-        .cursor
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .active_turn_seq();
-    if diverged {
-        let res = (|| -> Result<RawWord, BifErr> {
-            let error = env.intern_atom("error")?;
-            let tag = env.intern_atom("replay_diverged")?;
-            let seq = env.alloc_i64(turn_seq.map_or(0, |s| s as i64));
-            let reason = env.alloc_tuple(&[tag, seq])?;
-            env.alloc_tuple(&[error, reason])
-        })();
-        return match res {
+    if let Some(turn_seq) = diverged {
+        return match alloc_grain_error_term(env, &GrainError::ReplayDiverged { turn_seq }) {
             Ok(w) => env.ret_raw(w),
             Err(e) => BifRet::err(e),
         };
@@ -4833,6 +4931,49 @@ fn impl_actor_mark_ready<'call>(
 /// whose turn already committed is skipped, and the next occurrence still runs.
 fn reminder_occurrence_id(delivery: &ReminderDelivery) -> RequestId {
     RequestId(delivery.reminder_id.as_u128().rotate_left(64) ^ u128::from(delivery.due_epoch_ms))
+}
+
+const BEAM_REMINDER_JOURNAL_MAGIC: &[u8] = b"BRM1";
+
+/// A journaled BEAM reminder turn: the registration ID, name and due time of the occurrence,
+/// and its ETF payload. The turn's journal request ID is the occurrence key, so recovery
+/// restores the occurrence's deduplication from the commit.
+struct JournaledReminder {
+    reminder_id: u128,
+    name: String,
+    due_epoch_ms: u64,
+    payload_etf: Vec<u8>,
+}
+
+impl JournaledReminder {
+    fn encode(&self) -> Result<Vec<u8>, GrainError> {
+        let mut bytes = BEAM_REMINDER_JOURNAL_MAGIC.to_vec();
+        bytes.extend(crate::grain_host::encode_grain_bytes(&(
+            self.reminder_id,
+            &self.name,
+            self.due_epoch_ms,
+            dreamvm_nif::Bytes::from(self.payload_etf.clone()),
+        ))?);
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, GrainError> {
+        let envelope = bytes
+            .strip_prefix(BEAM_REMINDER_JOURNAL_MAGIC)
+            .ok_or_else(|| {
+                GrainError::CorruptSnapshot("journaled reminder has no envelope".into())
+            })?;
+        let (reminder_id, name, due_epoch_ms, payload) =
+            crate::grain_host::decode_grain_bytes::<(u128, String, u64, dreamvm_nif::Bytes)>(
+                envelope,
+            )?;
+        Ok(Self {
+            reminder_id,
+            name,
+            due_epoch_ms,
+            payload_etf: payload.to_vec(),
+        })
+    }
 }
 
 /// Admit an inbound envelope, check lease/quorum and `RequestId` dedup, and push a `state_rev` frame.
@@ -4990,7 +5131,6 @@ fn impl_actor_begin_turn<'call>(
             delivery,
             ack,
         } => {
-            let rid_req = RequestId(delivery.reminder_id.as_u128());
             let occurrence = reminder_occurrence_id(&delivery);
             {
                 let mut ring = actor
@@ -5016,7 +5156,7 @@ fn impl_actor_begin_turn<'call>(
             (
                 chain_id,
                 JournalTurnKind::Reminder,
-                Some(rid_req),
+                Some(occurrence),
                 Some(occurrence),
                 delivery.payload,
                 env.intern_atom("reminder").unwrap_or(RawWord::nil()),
@@ -5034,10 +5174,25 @@ fn impl_actor_begin_turn<'call>(
             turn_kind,
         );
 
+    let journal_payload = match (&rem_ack, &rem_meta) {
+        (Some((rem_id, _)), Some((name, due))) if should_journal => match (JournaledReminder {
+            reminder_id: rem_id.as_u128(),
+            name: name.clone(),
+            due_epoch_ms: *due,
+            payload_etf: payload_etf.clone(),
+        })
+        .encode()
+        {
+            Ok(bytes) => bytes,
+            Err(_) => return BifRet::err(BifErr::BadArg),
+        },
+        _ => payload_etf.clone(),
+    };
+
     let journal_mode = match turn_mode {
         LocalTurnMode::MinorityBranch(branch_id) => BeamTurnJournalMode::MinorityBranch {
             branch_id,
-            payload_etf: should_journal.then(|| payload_etf.clone()),
+            payload_etf: should_journal.then(|| journal_payload.clone()),
             effects: Vec::new(),
         },
         LocalTurnMode::Primary => {
@@ -5054,7 +5209,7 @@ fn impl_actor_begin_turn<'call>(
                         schema: actor.options.schema,
                         request_id: journal_req_id,
                         kind: turn_kind,
-                        payload: payload_etf.clone(),
+                        payload: journal_payload,
                     }],
                 ) {
                     let gerr = GrainError::from(se);
@@ -5064,7 +5219,7 @@ fn impl_actor_begin_turn<'call>(
                 BeamTurnJournalMode::Cursor
             } else {
                 BeamTurnJournalMode::ConcurrentLive {
-                    payload_etf: payload_etf.clone(),
+                    payload_etf: journal_payload,
                     effects: Vec::new(),
                 }
             }
@@ -5713,6 +5868,19 @@ fn impl_actor_finalize_passivate<'call>(
         if let Err(err) = saved {
             if matches!(err, GrainError::StaleEpoch(_)) {
                 abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
+                let done = (done_i64 != 0)
+                    .then(|| {
+                        actor
+                            .cell
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .freeze_done_tokens
+                            .remove(&(done_i64 as u64))
+                    })
+                    .flatten();
+                if let Some(d) = done {
+                    d.resolve(Err(err));
+                }
                 return env.ret_atom_str("passivated");
             }
             // Never retire a grain whose state was not saved: it keeps running and gets back,
@@ -6062,6 +6230,13 @@ register_bif!(
     5
 );
 register_bif!(
+    cbif_grain_rewrite_release_2,
+    impl_bif_rewrite_release,
+    "dreamvm_grain",
+    "__bif_rewrite_release__",
+    2
+);
+register_bif!(
     cbif_grain_info_0,
     impl_bif_info_0,
     "dreamvm_grain",
@@ -6090,11 +6265,11 @@ register_bif!(
     2
 );
 register_bif!(
-    cbif_actor_set_branch_replay_2,
+    cbif_actor_set_branch_replay_3,
     impl_actor_set_branch_replay,
     "dreamvm_grain",
     "__actor_set_branch_replay__",
-    2
+    3
 );
 register_bif!(
     cbif_actor_commit_merged_3,
@@ -6185,11 +6360,12 @@ pub(crate) fn link_anchor() -> usize {
         cbif_grain_drain_2 as *const (),
         cbif_grain_rewrite_page_2 as *const (),
         cbif_grain_rewrite_commit_5 as *const (),
+        cbif_grain_rewrite_release_2 as *const (),
         cbif_grain_info_0 as *const (),
         cbif_grain_info_1 as *const (),
         cbif_actor_claim_boot_1 as *const (),
         cbif_actor_fail_boot_2 as *const (),
-        cbif_actor_set_branch_replay_2 as *const (),
+        cbif_actor_set_branch_replay_3 as *const (),
         cbif_actor_commit_merged_3 as *const (),
         cbif_actor_init_state_2 as *const (),
         cbif_actor_begin_replay_2 as *const (),

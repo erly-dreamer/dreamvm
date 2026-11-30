@@ -44,11 +44,12 @@
     '__bif_drain__'/2,
     '__bif_rewrite_page__'/2,
     '__bif_rewrite_commit_item__'/5,
+    '__bif_rewrite_release__'/2,
     '__bif_info_0__'/0,
     '__bif_info_1__'/1,
     '__actor_claim_boot__'/1,
     '__actor_fail_boot__'/2,
-    '__actor_set_branch_replay__'/2,
+    '__actor_set_branch_replay__'/3,
     '__actor_commit_merged_branches__'/3,
     '__actor_init_state__'/2,
     '__actor_begin_replay_turn__'/2,
@@ -291,7 +292,12 @@ remaining_timeout(TimeoutMs, StartMs) when is_integer(TimeoutMs) ->
     end.
 
 cast({GrainType, _Id} = Target, Msg) when is_atom(GrainType) ->
-    '__bif_dispatch_cast__'(Target, Msg);
+    case '__bif_dispatch_cast__'(Target, Msg) of
+        {zombie_killed, ErrTuple} ->
+            erlang:exit({grain_zombie_killed, ErrTuple});
+        Outcome ->
+            Outcome
+    end;
 cast(_Target, _Msg) ->
     erlang:error(badarg).
 
@@ -420,24 +426,26 @@ rewrite_beam_batch(
     GrainType,
     Module,
     TargetSchema,
-    [{RawIdBin, IdTerm, Epoch, SnapOpt, JournalItems} | Rest],
+    [{RawIdBin, IdTerm, Epoch, SnapOpt, JournalItems} = Item | Rest],
     Acc
 ) ->
-    case upcast_rewrite_item(Module, IdTerm, TargetSchema, SnapOpt, JournalItems) of
-        {ok, UpSnapOpt, UpJournal} ->
-            case
-                '__bif_rewrite_commit_item__'(
-                    GrainType, RawIdBin, Epoch, UpSnapOpt, UpJournal
-                )
-            of
-                ok ->
-                    rewrite_beam_batch(GrainType, Module, TargetSchema, Rest, Acc + 1);
-                skipped ->
-                    rewrite_beam_batch(GrainType, Module, TargetSchema, Rest, Acc);
-                {error, _} = Err ->
-                    Err
-            end;
+    Committed =
+        case upcast_rewrite_item(Module, IdTerm, TargetSchema, SnapOpt, JournalItems) of
+            {ok, UpSnapOpt, UpJournal} ->
+                '__bif_rewrite_commit_item__'(GrainType, RawIdBin, Epoch, UpSnapOpt, UpJournal);
+            {error, _} = UpErr ->
+                UpErr
+        end,
+    case Committed of
+        ok ->
+            rewrite_beam_batch(GrainType, Module, TargetSchema, Rest, Acc + 1);
+        skipped ->
+            rewrite_beam_batch(GrainType, Module, TargetSchema, Rest, Acc);
         {error, _} = Err ->
+            %% The batch stops here: release the records loaded for the items it never committed.
+            ok = '__bif_rewrite_release__'(
+                GrainType, [{Id, Ep} || {Id, _, Ep, _, _} <- [Item | Rest]]
+            ),
             Err
     end.
 
@@ -671,15 +679,15 @@ fold_branch_turns(
     Module,
     TargetSchema,
     CurState,
-    [{_TurnSeq, EntrySchema, KindAtom, RawPayload, Effects} | Rest]
+    [{TurnSeq, EntrySchema, KindAtom, RawPayload, Effects} | Rest]
 ) ->
     case upcast_entry_chain(Module, EntrySchema, TargetSchema, RawPayload) of
         {error, _} = Err ->
             Err;
         {ok, Payload} ->
             ok = '__actor_init_state__'(InitToken, CurState),
-            ok = '__actor_set_branch_replay__'(InitToken, Effects),
-            case invoke_turn_callback(Module, KindAtom, Payload, replay, CurState) of
+            ok = '__actor_set_branch_replay__'(InitToken, TurnSeq, Effects),
+            case replay_turn_callback(Module, KindAtom, Payload, CurState) of
                 {reply_with_state, _Rep, S1} ->
                     fold_branch_turns(InitToken, Module, TargetSchema, S1, Rest);
                 {noreply_with_state, S1} ->
@@ -701,7 +709,7 @@ replay_committed_turns(
     InitToken,
     Module,
     TargetSchema,
-    [{TurnSeq, EntrySchema, KindAtom, RawPayload, _Effects} | Rest]
+    [{TurnSeq, EntrySchema, KindAtom, RawPayload} | Rest]
 ) ->
     case upcast_entry_chain(Module, EntrySchema, TargetSchema, RawPayload) of
         {error, _} = Err ->
@@ -709,7 +717,7 @@ replay_committed_turns(
         {ok, Payload} ->
             {ok, CurState} = '__actor_begin_replay_turn__'(InitToken, TurnSeq),
             Finished =
-                case invoke_turn_callback(Module, KindAtom, Payload, replay, CurState) of
+                case replay_turn_callback(Module, KindAtom, Payload, CurState) of
                     {reply_with_state, Rep, NewState} ->
                         '__actor_finish_replay_turn__'(InitToken, with_state, NewState, {reply, Rep});
                     {noreply_with_state, NewState} ->
@@ -725,6 +733,15 @@ replay_committed_turns(
                 ok -> replay_committed_turns(InitToken, Module, TargetSchema, Rest);
                 {error, _} = E -> E
             end
+    end.
+
+%% A replayed callback that raises fails the activation with its exception.
+replay_turn_callback(Module, KindAtom, Payload, State) ->
+    try
+        invoke_turn_callback(Module, KindAtom, Payload, replay, State)
+    catch
+        Class:Reason:_Stack ->
+            {turn_error, {callback_exception, Class, Reason}}
     end.
 
 actor_loop(InitToken, Module, ReentrancyMode) ->
@@ -884,13 +901,14 @@ drain_mailbox_envs(Acc) ->
 '__bif_request_passivate__'() -> erlang:nif_error(undef).
 '__bif_drain__'(_TargetNode, _ReplyRef) -> erlang:nif_error(undef).
 '__bif_rewrite_page__'(_GrainType, _Cursor) -> erlang:nif_error(undef).
+'__bif_rewrite_release__'(_GrainType, _Items) -> erlang:nif_error(undef).
 '__bif_rewrite_commit_item__'(_GrainType, _RawId, _Epoch, _Snap, _Journal) ->
     erlang:nif_error(undef).
 '__bif_info_0__'() -> erlang:nif_error(undef).
 '__bif_info_1__'(_Target) -> erlang:nif_error(undef).
 '__actor_claim_boot__'(_InitToken) -> erlang:nif_error(undef).
 '__actor_fail_boot__'(_InitToken, _Reason) -> erlang:nif_error(undef).
-'__actor_set_branch_replay__'(_InitToken, _Effects) -> erlang:nif_error(undef).
+'__actor_set_branch_replay__'(_InitToken, _TurnSeq, _Effects) -> erlang:nif_error(undef).
 '__actor_commit_merged_branches__'(_InitToken, _Winner, _BranchIds) -> erlang:nif_error(undef).
 '__actor_init_state__'(_InitToken, _State) -> erlang:nif_error(undef).
 '__actor_begin_replay_turn__'(_InitToken, _TurnSeq) -> erlang:nif_error(undef).

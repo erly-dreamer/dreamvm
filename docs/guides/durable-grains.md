@@ -453,10 +453,14 @@ handle_cast(passivate_now, Count) ->
   recorded result during `journal` crash recovery (pass a deterministic
   idempotency key for external side effects in case a crash occurs before the
   journal commits). Recovery replays committed turns without running `Fun`,
-  outbound `call/2,3`, `cast/2`, `persist`, or reminder changes again; a
-  replayed turn that asks for different effects than it recorded fails
-  activation with `{error, {replay_diverged, TurnSeq}}`. A turn interrupted before it
-  committed replays its recorded effects, runs the rest live, and commits once.
+  outbound `call/2,3`, `cast/2`, `persist`, or reminder changes again: each
+  returns the result the turn recorded, so a replayed `cast/2` returns the
+  outcome it had when it first ran. A replayed turn that asks for different
+  effects than it recorded fails activation with
+  `{error, {replay_diverged, TurnSeq}}`. A turn interrupted before it committed
+  replays its recorded effects, runs the rest live, and commits once. If a live
+  effect's result cannot be journaled, the activation stops before the turn
+  commits, and the next activation resumes the turn.
 - `schedule_reminder(Name, Schedule, Payload)` and `cancel_reminder(ReminderId)`:
   manage durable timers from inside a grain turn.
 - `passivate()`: request cooperative passivation after the current turn commits.
