@@ -38,27 +38,26 @@ bundled into the active runtime profile.
 time, or memory from one interface:
 
 ```elixir
-profile =
-  :tprof.profile(
-    fn -> MyModule.work() end,
-    pattern: {MyModule, :_, :_},
-    type: :call_count
-  )
-
-:tprof.format(:tprof.analyze(profile))
+:tprof.profile(
+  fn -> MyModule.work() end,
+  %{pattern: {MyModule, :_, :_}, type: :call_count}
+)
 ```
+
+This prints a per-process table with one row per profiled function and returns
+`:ok`. Pass `report: :return` to get `{result, profile}` back instead, then
+render it with `:tprof.format(:tprof.inspect(profile))` or inspect it with
+`:tprof.inspect/3`.
 
 The `:call_time` and `:call_memory` types use the same API. Counts and report
 shape are deterministic; elapsed time and allocated words naturally vary with
 the host and workload.
 
-`:tprof.analyze/1` returns the per-MFA measurement, one entry per profiled
-function (`{Module, Function, Arity}` keyed to a call count for `:call_count`,
-to microseconds for `:call_time`, to words for `:call_memory`).
-`:tprof.format/1` renders those entries as a per-process table of function and
-measurement, so a successful run produces one table row per profiled MFA rather
-than a single aggregate. Confirm that row count and the function names match the
-intended `pattern` before reading any timing or allocation total.
+Each row is one profiled function with its call count (`:call_count`),
+microseconds (`:call_time`), or words (`:call_memory`). A successful run
+produces one row per profiled function rather than a single aggregate. Confirm
+that the row count and function names match the intended `pattern` before
+reading any timing or allocation total.
 
 DREAM verifies the real OTP `tprof.beam` module against the pinned reference VM
 by an OTP differential test.
@@ -71,7 +70,7 @@ build their result inside a built-in function (such as `integer_to_binary/1`,
 `binary:copy/2`, and most of `lists`, `maps`, and `sets`) report zero words on
 DREAM where OTP reports the real total.
 
-Zero-word entries are dropped by `:tprof.analyze/1`, so a profile whose
+Zero-word entries are dropped from the report, so a profile whose
 allocation happens entirely inside built-ins comes back as an empty table
 rather than a table of zeroes. `Enum.each(1..5, &Integer.to_string/1)` is such
 a workload.

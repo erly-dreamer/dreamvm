@@ -465,25 +465,17 @@ let trap = vm.node().trap_signal(OsSignal::Term, |_| {
 ```rust
 use std::time::Duration;
 use dreamvm::prelude::*;
-use dreamvm::embed::ShutdownError;
-
-fn shutdown_task_source(
-    error: &ShutdownError,
-) -> &(dyn std::error::Error + 'static) {
-    match error {
-        ShutdownError::HostTaskCancelled { source }
-        | ShutdownError::HostTaskPanicked { source } => source,
-    }
-}
 
 let vm = Vm::start_blocking(
     VmConfig::new().drain_timeout(Duration::from_secs(5)),
 )?;
 assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-# let _ = shutdown_task_source;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+`stop` returns `Err(ShutdownError)` only when the background shutdown task
+fails: `HostTaskCancelled` or `HostTaskPanicked` (each carrying the Tokio join
+error) with the `tokio` feature, or `JoinFailed` without it.
 `ShutdownOutcome::Drained` confirms bounded scheduler work and hosted state
 retired within the budget; `TimedOut` reports that the deadline elapsed before
 all destructors or blocked callbacks finished. Because `stop` joins scheduler

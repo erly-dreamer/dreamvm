@@ -181,7 +181,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 struct SharedCounter(AtomicU64);
 
 fn increment(counter: &Resource<SharedCounter>) -> Result<u64, ResourceError> {
-    counter.with_value(|state| state.0.fetch_add(1, Ordering::Relaxed) + 1)
+    counter.with_value(|state| state.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
 }
 
 fn make_counter() -> Resource<SharedCounter> {

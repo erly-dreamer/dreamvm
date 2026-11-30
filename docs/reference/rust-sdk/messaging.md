@@ -358,7 +358,7 @@ ctx.cancel_timer(&timer)?;
 ```
 
 On `AsyncCtx`, `ThreadCtx`, and `ServiceContext` the parameter order is
-`(dest, msg, delay)`; on `Fiber` it is `(dest, delay, msg)`. Timers addressed
+`(dest, msg, delay)`; on `Fiber` it is the same. Timers addressed
 to a pid cancel automatically when that process exits; timers addressed to a
 registered name resolve the name when firing. Foreign timer references return
 `ProcessEffectError::ForeignTimer`, foreign handles return

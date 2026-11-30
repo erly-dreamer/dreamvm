@@ -22,7 +22,7 @@ struct Reading {
 
 #[rustler::nif]
 fn double(SerdeTerm(mut reading): SerdeTerm<Reading>) -> SerdeTerm<Reading> {
-    reading.value *= 2;
+    reading.value = reading.value.saturating_mul(2);
     SerdeTerm(reading)
 }
 # rustler::init!("Elixir.DocExample");

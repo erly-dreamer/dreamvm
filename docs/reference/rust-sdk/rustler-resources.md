@@ -34,7 +34,7 @@ fn new_counter(initial: i64) -> rustler::ResourceArc<Counter> {
 
 #[rustler::nif]
 fn add(counter: &Counter, amount: i64) -> i64 {
-    counter.value.fetch_add(amount, Ordering::SeqCst) + amount
+    counter.value.fetch_add(amount, Ordering::SeqCst).wrapping_add(amount)
 }
 
 #[rustler::nif]

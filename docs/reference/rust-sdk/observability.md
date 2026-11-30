@@ -222,8 +222,8 @@ OTP `sys` requests (`sys:suspend/2`, `sys:resume/2`, `sys:get_status/2`,
 `sys:terminate/2`):
 
 ```erlang
+ok = sys:suspend(ServicePid, 2000),
 try
-    ok = sys:suspend(ServicePid, 2000),
     {status, ServicePid, {module, _}, [_, suspended, _Parent, [], _Misc]} =
         sys:get_status(ServicePid, 2000)
 after

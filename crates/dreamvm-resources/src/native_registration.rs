@@ -7,9 +7,6 @@
 
 use std::any::TypeId;
 
-/// Hard correctness bound for resource types owned by one module generation.
-pub const MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION: usize = 1_024;
-
 /// Static metadata for one Rustler-compatible linked resource type.
 #[derive(Clone, Copy)]
 pub struct NativeResourceRegistration {

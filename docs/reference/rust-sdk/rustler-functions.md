@@ -14,9 +14,7 @@ Point `[rust] manifest` in `dreamvm.toml` at the Cargo crate:
 [project]
 name = "ported_nif"
 runtime = "elixir"
-
-[[project.beam_projects]]
-kind = "mix"
+beam = { kind = "mix" }
 
 [rust]
 manifest = "native/ported_nif_rustler/Cargo.toml"
@@ -58,8 +56,8 @@ impl<'a> rustler::Decoder<'a> for UserId {
 }
 
 #[rustler::nif]
-fn next_user(value: UserId) -> UserId {
-    UserId(value.0 + 1)
+fn next_user(value: UserId) -> rustler::NifResult<UserId> {
+    value.0.checked_add(1).map(UserId).ok_or(rustler::Error::BadArg)
 }
 
 rustler::init!("Elixir.PortedNif.Native");
@@ -138,8 +136,7 @@ rustler::init!("Elixir.MyApp.Native", load = load);
 # fn main() {}
 ```
 
-DREAM stages automatic `#[resource_impl]` types first (up to `1,024` resource
-names per generation), then runs `load(env, load_info)` outside the code-server
+DREAM stages automatic `#[resource_impl]` types first, then runs `load(env, load_info)` outside the code-server
 lock. Returning `false`, panicking, or conflicting type names rolls back staged
 registrations and fails `load_nif/2` (repeated registration of the same Rust
 type and name is idempotent). Do not call `ResourceArc::new` inside `load`:
@@ -176,8 +173,11 @@ fn validate(score: i64) -> Result<i64, &'static str> {
 use rustler::{Decoder, MapIterator};
 
 #[rustler::nif]
-fn sum_map_values(iterator: MapIterator<'_>) -> rustler::NifResult<i64> {
-    iterator.map(|(_key, value)| value.decode::<i64>()).sum()
+fn sum_map_values(mut iterator: MapIterator<'_>) -> rustler::NifResult<i64> {
+    iterator.try_fold(0_i64, |sum, (_key, value)| {
+        sum.checked_add(value.decode::<i64>()?)
+            .ok_or(rustler::Error::BadArg)
+    })
 }
 # rustler::init!("Elixir.DocExample");
 # fn main() {}

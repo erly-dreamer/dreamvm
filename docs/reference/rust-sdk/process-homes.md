@@ -64,7 +64,7 @@ use dreamvm::prelude::*;
 
 #[derive(Encode, Decode, Request)]
 #[term(tuple)]
-#[reply(i64)]
+#[reply(Result<i64, String>)]
 struct FetchAdjusted {
     delta: i64,
 }
@@ -84,13 +84,16 @@ impl AsyncHandleCall<FetchAdjusted> for Ledger {
         &mut self,
         req: FetchAdjusted,
         cx: &mut SerializedServiceContext<'_>,
-    ) -> TypedCallReply<i64, Self> {
-        let abs_delta: i64 = cx
+    ) -> TypedCallReply<Result<i64, String>, Self> {
+        let abs_delta: i64 = match cx
             .apply_typed_caught(&mfa!("erlang", "abs", 1), (req.delta,))
             .await
-            .unwrap_or(req.delta);
-        self.balance += abs_delta;
-        TypedCallReply::Reply(self.balance)
+        {
+            Ok(value) => value,
+            Err(error) => return TypedCallReply::Reply(Err(error.to_string())),
+        };
+        self.balance = self.balance.saturating_add(abs_delta);
+        TypedCallReply::Reply(Ok(self.balance))
     }
 }
 # fn main() {}
