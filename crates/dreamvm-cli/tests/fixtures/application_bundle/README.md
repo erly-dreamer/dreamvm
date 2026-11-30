@@ -13,11 +13,21 @@ mise exec -- erlc +deterministic -o dependency_probe-2.0.0/ebin \
   dependency_probe-2.0.0/src/dependency_probe.erl
 ```
 
-Before committing, verify that compiler metadata did not capture a checkout
-path:
+The committed `.beam` files record compiler version `10.0.1` in their
+`compile_info` chunk, which is older than the compiler the repository pin now
+provides. They behave the same, and a regeneration with the commands above
+refreshes the recorded version.
+
+Before committing regenerated files, inspect the compiler metadata directly.
+With `+deterministic` it holds only the compiler version, and no source path or
+checkout directory:
 
 ```bash
-strings */ebin/*.beam | rg '/home|/projects/'
+for f in */ebin/*.beam; do
+  mise exec -- erl -noshell -eval \
+    '{ok,{_,[{compile_info,I}]}} = beam_lib:chunks(hd(init:get_plain_arguments()), [compile_info]),
+     io:format("~p~n", [I]), halt().' -extra "$f"
+done
 ```
 
-The command should produce no output.
+Each line should print `[{version,"<compiler version>"}]` and nothing else.
