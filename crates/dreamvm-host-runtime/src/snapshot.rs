@@ -1858,27 +1858,28 @@ impl VmIsolate {
                     rehydrate_failed(format!("cold handle {id:?} has no descriptor"))
                 })
             };
-            let resolve_row = |rec: &DetachedRowRecord| {
-                let mut words: EtsWordVec =
-                    Vec::with_capacity_in(rec.words.len(), OriginAlloc::<Ets>::new());
-                words.extend_from_slice(&rec.words);
-                let mut shared_bins: EtsBinVec =
-                    Vec::with_capacity_in(rec.bin_indices.len(), OriginAlloc::<Ets>::new());
-                for &bi in &rec.bin_indices {
-                    shared_bins.push(bin_at(bi)?);
-                }
-                let mut cold_refs: EtsColdVec =
-                    Vec::with_capacity_in(rec.cold_ids.len(), OriginAlloc::<Ets>::new());
-                for cid in &rec.cold_ids {
-                    cold_refs.push(cold_at(cid)?);
-                }
-                Ok(DetachedRow::from_parts(
-                    words,
-                    shared_bins,
-                    cold_refs,
-                    rec.root,
-                ))
-            };
+            let resolve_row =
+                |rec: &DetachedRowRecord| -> Result<DetachedRow, crate::core_vm::IsolateBootError> {
+                    let mut words: EtsWordVec =
+                        Vec::with_capacity_in(rec.words.len(), OriginAlloc::<Ets>::new());
+                    words.extend_from_slice(&rec.words);
+                    let mut shared_bins: EtsBinVec =
+                        Vec::with_capacity_in(rec.bin_indices.len(), OriginAlloc::<Ets>::new());
+                    for &bi in &rec.bin_indices {
+                        shared_bins.push(bin_at(bi)?);
+                    }
+                    let mut cold_refs: EtsColdVec =
+                        Vec::with_capacity_in(rec.cold_ids.len(), OriginAlloc::<Ets>::new());
+                    for cid in &rec.cold_ids {
+                        cold_refs.push(cold_at(cid)?);
+                    }
+                    Ok(DetachedRow::from_parts(
+                        words,
+                        shared_bins,
+                        cold_refs,
+                        rec.root,
+                    ))
+                };
 
             let literal_blocks = image
                 .literal_blocks
