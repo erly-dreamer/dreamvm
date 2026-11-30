@@ -126,13 +126,28 @@ struct QuoteCache {
 
 ## Reload configuration and dependencies without restarting
 
-Saving a file in `config/` (`config.exs`, `dev.exs`, `runtime.exs`, or an
-Erlang `sys.config`-style `*.config`) reads the updated configuration and
-applies the minimum required action. Elixir files are parsed as text and each
-changed value is evaluated on the running node; Erlang `.config` files are
-read as Erlang terms, so an atom stays an atom and a string stays a string. If
-any changed value of an application cannot be evaluated, `dreamvm dev` reports
-the key and changes nothing for that application. A file that does not parse is
+Saving a file in `config/` rereads the configuration the way Mix loads it at
+boot and applies the minimum required action:
+
+- `config/config.exs` is read first, and each `import_config` file is read
+  where the statement appears, with `config_env()` in its path set to
+  `MIX_ENV` (`dev` when unset). A file nothing imports, such as `test.exs` in
+  a `dev` session, is never applied.
+- `config/runtime.exs` is read last and merged on top.
+- Repeated keys merge as in Elixir's `Config`: when the old and new values
+  are both keyword lists, they merge key by key at every depth; any other
+  value replaces the old one.
+- A project without those Elixir files reads the Erlang `config/sys.config`.
+  Its values are read as Erlang terms, so an atom stays an atom and a string
+  stays a string.
+
+Live reload applies files made of `config` calls with literal values. A file
+that also contains other code, such as an `if config_env() == :prod do`
+block or a variable binding, is not applied live; `dreamvm dev` names it at
+startup and again when it changes, and you restart `dreamvm dev` to pick up
+the edit. Each changed Elixir value is evaluated on the running node. If any
+changed value of an application cannot be evaluated, `dreamvm dev` reports the
+key and changes nothing for that application. A file that does not parse is
 reported on the terminal (and in the overlay when it is enabled), and the
 previous configuration stays in effect.
 

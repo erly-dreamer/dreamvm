@@ -820,27 +820,78 @@ pub fn compute_three_rung_config_plan(
     rungs
 }
 
+/// One top-level statement of an Elixir config file.
+enum ConfigStatement {
+    /// `config :app, ...`: `(key, value)` pairs merged into the application's environment.
+    Config {
+        app: String,
+        entries: Vec<(String, String)>,
+    },
+    /// `import_config "path"`, with the path relative to the importing file.
+    Import(String),
+    /// Code live reload cannot evaluate, such as `if config_env() == :prod do` or a variable
+    /// binding.
+    Unsupported(String),
+}
+
 /// Parses multi-line Elixir `config :app, key: val` and `config :app, ModOrRootKey, ...`
-/// expressions into a canonical nested snapshot (`app -> key -> value`). Erlang `.config`
-/// files go through [`parse_erlang_config_snapshot`] instead.
+/// expressions of one self-contained file into a canonical nested snapshot
+/// (`app -> key -> value`). [`read_live_config`] reads a whole `config/` directory, following
+/// `import_config`; Erlang `.config` files go through [`parse_erlang_config_snapshot`].
 ///
 /// Handles comments outside string literals, multi-line `"""..."""` heredocs, nested lists,
-/// tuples, and `%{...}` maps across lines, and deep-merges repeated `config :app, Mod, ...`
-/// keyword blocks in file order just as `Config.Reader` does.
+/// tuples, and `%{...}` maps across lines, and deep-merges repeated keyword values in file
+/// order as Elixir's `Config` does.
 ///
 /// # Errors
 ///
-/// Returns an error string when config statements are malformed or delimiters/quotes are unbalanced.
+/// Returns an error string when config statements are malformed, delimiters or quotes are
+/// unbalanced, or the file contains a statement other than `import Config` and literal
+/// `config` calls.
 pub fn parse_elixir_config_snapshot(source: &str) -> Result<ConfigSnapshot, String> {
-    let stripped = strip_elixir_comments_and_check_delims(source)?;
-    let trimmed_all = stripped.trim();
-    if trimmed_all.is_empty() {
-        return Ok(BTreeMap::new());
+    let mut out = ConfigSnapshot::new();
+    for statement in parse_elixir_config_statements(source)? {
+        match statement {
+            ConfigStatement::Config { app, entries } => {
+                merge_config_entries(&mut out, app, entries)
+            }
+            ConfigStatement::Import(path) => {
+                return Err(format!(
+                    "`import_config \"{path}\"` is followed only when reading a config directory"
+                ));
+            }
+            ConfigStatement::Unsupported(text) => {
+                return Err(format!("`{text}` is not a literal `config` statement"));
+            }
+        }
     }
-    let mut out: ConfigSnapshot = BTreeMap::new();
+    Ok(out)
+}
+
+fn merge_config_entries(out: &mut ConfigSnapshot, app: String, entries: Vec<(String, String)>) {
+    let app_map = out.entry(app).or_default();
+    for (key, value) in entries {
+        merge_config_value(app_map, &key, ConfigValue::Elixir(value));
+    }
+}
+
+fn parse_elixir_config_statements(source: &str) -> Result<Vec<ConfigStatement>, String> {
+    let stripped = strip_elixir_comments_and_check_delims(source)?;
+    let mut statements = Vec::new();
     for stmt in split_elixir_top_level_statements(&stripped) {
         let s = stmt.trim();
-        if s.is_empty() || s.starts_with("import ") || s.starts_with("import_config ") {
+        if s.is_empty() || s.starts_with("import ") {
+            continue;
+        }
+        if let Some(path) = s.strip_prefix("import_config").map(|r| r.trim()).map(|r| {
+            r.strip_prefix('(')
+                .and_then(|r| r.strip_suffix(')'))
+                .unwrap_or(r)
+        }) {
+            statements.push(match import_config_path(path.trim()) {
+                Some(path) => ConfigStatement::Import(path),
+                None => ConfigStatement::Unsupported(first_line(s)),
+            });
             continue;
         }
         let rest = if let Some(r) = s.strip_prefix("config ") {
@@ -848,6 +899,7 @@ pub fn parse_elixir_config_snapshot(source: &str) -> Result<ConfigSnapshot, Stri
         } else if let Some(r) = s.strip_prefix("config(") {
             r.strip_suffix(')').unwrap_or(r).trim()
         } else {
+            statements.push(ConfigStatement::Unsupported(first_line(s)));
             continue;
         };
 
@@ -855,63 +907,56 @@ pub fn parse_elixir_config_snapshot(source: &str) -> Result<ConfigSnapshot, Stri
         if args.len() < 2 {
             return Err(format!(
                 "config syntax error in `{}`: expected `,` after application atom",
-                s.lines().next().unwrap_or(s)
+                first_line(s)
             ));
         }
-        let app = normalize_elixir_atom_or_alias(args[0].trim());
-        if app.is_empty() {
-            return Err("config syntax error: empty application name".to_owned());
-        }
-        let app_map = out.entry(app).or_default();
+        // `Config.config/2,3` take literal atoms; any other expression needs evaluation.
+        let Some(app) = literal_atom_name(&args[0]) else {
+            statements.push(ConfigStatement::Unsupported(first_line(s)));
+            continue;
+        };
 
         // Distinguish 2-arg `config :app, k1: v1, k2: v2` vs 3-arg `config :app, RootKey, ...`
         let second = args[1].trim();
+        let mut entries = Vec::new();
         if is_top_level_kw_pair(second) || (args.len() == 2 && second.starts_with('[')) {
             let kw_items = if args.len() == 2 && second.starts_with('[') && second.ends_with(']') {
                 split_top_level_commas(&second[1..second.len() - 1])
             } else {
                 args[1..].to_vec()
             };
-            for item in kw_items {
-                let item_t = item.trim();
-                if item_t.is_empty() {
-                    continue;
-                }
-                let Some((k, v)) = split_top_level_kw_pair(item_t) else {
-                    return Err(format!(
-                        "config syntax error: expected `key: value` pair, found `{item_t}`"
-                    ));
-                };
-                merge_config_value(app_map, &k, ConfigValue::Elixir(canonicalize_ws(&v)));
+            for (k, v) in keyword_items(&kw_items)? {
+                entries.push((k, canonicalize_ws(&v)));
             }
         } else {
             // 3-arg form: `config :app, MyApp.Endpoint, http: [port: 4000], server: true`
             // or `config :app, :root_key, value`
-            let root_key = normalize_elixir_atom_or_alias(second);
+            let Some(root_key) = literal_atom_name(second) else {
+                statements.push(ConfigStatement::Unsupported(first_line(s)));
+                continue;
+            };
             if args.len() < 3 {
                 return Err(format!(
                     "config syntax error: missing value after `{second}`"
                 ));
             }
-            if args.len() == 3 && !is_top_level_kw_pair(args[2].trim()) {
-                merge_config_value(
-                    app_map,
-                    &root_key,
-                    ConfigValue::Elixir(canonicalize_ws(args[2].trim())),
-                );
+            let value = if args.len() == 3 && !is_top_level_kw_pair(args[2].trim()) {
+                canonicalize_ws(args[2].trim())
             } else {
-                let kw_body = args[2..]
+                keyword_items(&args[2..])?;
+                let items = args[2..]
                     .iter()
                     .map(|p| canonicalize_ws(p.trim()))
                     .filter(|p| !p.is_empty())
                     .collect::<Vec<_>>()
                     .join(", ");
-                let bracketed = format!("[{kw_body}]");
-                merge_config_value(app_map, &root_key, ConfigValue::Elixir(bracketed));
-            }
+                format!("[{items}]")
+            };
+            entries.push((root_key, value));
         }
+        statements.push(ConfigStatement::Config { app, entries });
     }
-    Ok(out)
+    Ok(statements)
 }
 
 /// Parses an Erlang `.config` / `sys.config` file into typed values.
@@ -941,54 +986,82 @@ pub fn parse_erlang_config_snapshot(bytes: &[u8]) -> Result<ConfigSnapshot, Stri
         .collect())
 }
 
-/// Stores `new_val` under `key`, deep-merging keyword lists as `Config.Reader` does.
+/// Stores `new_val` under `key`, merging it into the previous value as Elixir's `Config` does.
 fn merge_config_value(
     app_map: &mut BTreeMap<String, ConfigValue>,
     key: &str,
     new_val: ConfigValue,
 ) {
-    if let Some(ConfigValue::Elixir(prev)) = app_map.get(key)
-        && let ConfigValue::Elixir(next) = &new_val
-        && is_bracketed_kw_list(prev)
-        && is_bracketed_kw_list(next)
-    {
-        let mut merged_pairs: Vec<(String, String)> = Vec::new();
-        for src in [prev, next] {
-            let inner = &src[1..src.len() - 1];
-            for item in split_top_level_commas(inner) {
-                if let Some((k, v)) = split_top_level_kw_pair(item.trim()) {
-                    if let Some(existing) = merged_pairs.iter_mut().find(|(ek, _)| ek == &k) {
-                        existing.1 = v;
-                    } else {
-                        merged_pairs.push((k, v));
-                    }
-                }
-            }
+    let merged = match (app_map.get(key), &new_val) {
+        (Some(ConfigValue::Elixir(prev)), ConfigValue::Elixir(next)) => {
+            ConfigValue::Elixir(deep_merge_elixir_values(prev, next))
         }
-        let formatted = merged_pairs
-            .into_iter()
-            .map(|(k, v)| format!("{k}: {v}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        app_map.insert(
-            key.to_owned(),
-            ConfigValue::Elixir(format!("[{formatted}]")),
-        );
-        return;
-    }
-    app_map.insert(key.to_owned(), new_val);
+        _ => new_val,
+    };
+    app_map.insert(key.to_owned(), merged);
 }
 
-fn is_bracketed_kw_list(s: &str) -> bool {
-    let t = s.trim();
-    if !(t.starts_with('[') && t.ends_with(']')) {
-        return false;
+/// Elixir `Config`'s `deep_merge/3`: when both values are keyword lists the result is
+/// `Keyword.merge(prev, next, &deep_merge/3)`, which keeps `prev`'s keys that `next` lacks in
+/// their order, then lists `next`'s keys in its order, merging values present in both
+/// recursively. Any other pair of values resolves to `next`.
+fn deep_merge_elixir_values(prev: &str, next: &str) -> String {
+    let (Some(prev_pairs), Some(next_pairs)) = (keyword_list_items(prev), keyword_list_items(next))
+    else {
+        return next.to_owned();
+    };
+    let mut merged: Vec<String> = prev_pairs
+        .iter()
+        .filter(|(key, ..)| !next_pairs.iter().any(|(k, ..)| k == key))
+        .map(|(_, raw_key, value)| format!("{raw_key}: {value}"))
+        .collect();
+    for (key, raw_key, value) in &next_pairs {
+        let value = match prev_pairs.iter().find(|(k, ..)| k == key) {
+            Some((_, _, prev_value)) => deep_merge_elixir_values(prev_value, value),
+            None => value.clone(),
+        };
+        merged.push(format!("{raw_key}: {value}"));
     }
-    let inner = t[1..t.len() - 1].trim();
-    inner.is_empty()
-        || split_top_level_commas(inner)
-            .into_iter()
-            .all(|part| part.trim().is_empty() || is_top_level_kw_pair(part.trim()))
+    format!("[{}]", merged.join(", "))
+}
+
+/// The `(key, key as written, value)` items of a literal keyword list `[k: v, ...]`, or `None`
+/// when `src` is anything else.
+fn keyword_list_items(src: &str) -> Option<Vec<(String, String, String)>> {
+    let inner = src.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut items = Vec::new();
+    for item in split_top_level_commas(inner) {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (key, value) = split_top_level_kw_pair(item)?;
+        let raw_key = item
+            .strip_suffix(value.as_str())?
+            .trim_end()
+            .strip_suffix(':')?;
+        items.push((key, raw_key.to_owned(), value));
+    }
+    Some(items)
+}
+
+/// Splits `key: value` items, rejecting an item that is not a keyword pair as Elixir's parser
+/// does for keyword arguments.
+fn keyword_items(items: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = Vec::new();
+    for item in items {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some(pair) = split_top_level_kw_pair(item) else {
+            return Err(format!(
+                "config syntax error: expected `key: value` pair, found `{item}`"
+            ));
+        };
+        pairs.push(pair);
+    }
+    Ok(pairs)
 }
 
 fn strip_elixir_comments_and_check_delims(source: &str) -> Result<String, String> {
@@ -1193,15 +1266,59 @@ fn is_top_level_kw_pair(src: &str) -> bool {
     split_top_level_kw_pair(src).is_some()
 }
 
-fn normalize_elixir_atom_or_alias(tok: &str) -> String {
+/// The atom a literal `:name`, `:"quoted name"`, or `Alias.Name` token denotes, or `None` for
+/// any other expression. Aliases carry their `Elixir.` prefix.
+fn literal_atom_name(tok: &str) -> Option<String> {
     let t = tok.trim();
-    if let Some(stripped) = t.strip_prefix(':') {
-        return stripped.trim_matches('"').to_owned();
+    if let Some(quoted) = t.strip_prefix(":\"").and_then(|q| q.strip_suffix('"')) {
+        return (!quoted.contains(['"', '\\']) && !quoted.contains("#{"))
+            .then(|| quoted.to_owned());
     }
-    if t.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && !t.starts_with("Elixir.") {
-        return format!("Elixir.{t}");
+    if let Some(name) = t.strip_prefix(':') {
+        let body = name.strip_suffix(['?', '!']).unwrap_or(name);
+        let mut chars = body.chars();
+        let valid = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@');
+        return valid.then(|| name.to_owned());
     }
-    t.trim_matches('\'').to_owned()
+    let is_alias = !t.is_empty()
+        && t.split('.').all(|segment| {
+            let mut chars = segment.chars();
+            chars.next().is_some_and(|c| c.is_ascii_uppercase())
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    if !is_alias {
+        return None;
+    }
+    Some(if t.starts_with("Elixir.") {
+        t.to_owned()
+    } else {
+        format!("Elixir.{t}")
+    })
+}
+
+/// The path template of an `import_config` argument: a string literal whose only
+/// interpolation is `#{config_env()}` (or the older `#{Mix.env()}`).
+fn import_config_path(arg: &str) -> Option<String> {
+    let body = arg.strip_prefix('"')?.strip_suffix('"')?;
+    let rest = body
+        .replace("#{config_env()}", "")
+        .replace("#{Mix.env()}", "");
+    (!rest.contains(['"', '\\']) && !rest.contains("#{")).then(|| body.to_owned())
+}
+
+/// Substitutes the configuration environment into an `import_config` path template.
+fn expand_import_path(template: &str, env: &str) -> String {
+    template
+        .replace("#{config_env()}", env)
+        .replace("#{Mix.env()}", env)
+}
+
+/// The first line of a statement, for messages.
+fn first_line(stmt: &str) -> String {
+    stmt.lines().next().unwrap_or(stmt).trim().to_owned()
 }
 
 fn canonicalize_ws(src: &str) -> String {
@@ -3218,7 +3335,20 @@ fn beam_outer_watch_loop(
     let mut beam_src_stamps = snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
     let mut beam_out_stamps = snapshot_beam_outputs(root);
     let mut config_stamps = snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
-    let mut config_values = read_all_configs(&root.join("config")).unwrap_or_default();
+    let config_env = std::env::var("MIX_ENV")
+        .ok()
+        .filter(|env| !env.is_empty())
+        .unwrap_or_else(|| "dev".to_owned());
+    let initial_config =
+        read_live_config(&root.join("config"), &config_env).unwrap_or_else(|err| {
+            eprintln!("[dreamvm dev] config reload starts from an empty configuration: {err}");
+            LiveConfig::default()
+        });
+    for path in initial_config.unevaluated.keys() {
+        eprintln!("{}", unevaluated_config_notice(path, "is"));
+    }
+    let mut config_values = initial_config.values;
+    let mut config_unevaluated = initial_config.unevaluated;
     let mut dep_manifest_stamp = snapshot_files_mtimes(&dep_manifest_files(root));
     let mut known_ebins: BTreeSet<PathBuf> = discover_new_dep_ebins(root, &BTreeSet::new())
         .into_iter()
@@ -3360,8 +3490,15 @@ fn beam_outer_watch_loop(
         let next_cfg_stamps = snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
         if next_cfg_stamps != config_stamps {
             config_stamps = next_cfg_stamps;
-            match read_all_configs(&root.join("config")) {
-                Ok(next_vals) => {
+            match read_live_config(&root.join("config"), &config_env) {
+                Ok(next) => {
+                    for (path, source) in &next.unevaluated {
+                        if config_unevaluated.get(path) != Some(source) {
+                            eprintln!("{}", unevaluated_config_notice(path, "changed and is"));
+                        }
+                    }
+                    config_unevaluated = next.unevaluated;
+                    let next_vals = next.values;
                     if let Some(ov) = overlay {
                         ov.clear();
                     }
@@ -3467,38 +3604,105 @@ fn beam_outer_watch_loop(
     }
 }
 
-fn read_all_configs(config_dir: &Path) -> Result<ConfigSnapshot, String> {
-    let mut merged: ConfigSnapshot = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(config_dir) else {
-        return Ok(merged);
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e == "exs" || e == "config")
-        })
-        .collect();
-    paths.sort();
-    for path in paths {
-        let src = std::fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let parsed = if path.extension().is_some_and(|e| e == "config") {
-            parse_erlang_config_snapshot(src.as_bytes())
-        } else {
-            parse_elixir_config_snapshot(&src)
-        }
-        .map_err(|err| format!("{}: {err}", path.display()))?;
-        for (app, kv) in parsed {
-            let app_map = merged.entry(app).or_default();
-            for (k, v) in kv {
-                merge_config_value(app_map, &k, v);
+/// Tells the user that edits to `path` need a restart.
+fn unevaluated_config_notice(path: &Path, state: &str) -> String {
+    format!(
+        "[dreamvm dev] {} {state} not reloaded live: it holds code other than `config` calls \
+         with literal values (such as `if` blocks or variables); restart `dreamvm dev` to apply \
+         edits to it",
+        path.display()
+    )
+}
+
+/// Configuration that `dreamvm dev` applies to the running node when files in `config/` change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveConfig {
+    /// Values of the files whose statements are all literal `config` calls.
+    pub values: ConfigSnapshot,
+    /// Source text of each file live reload cannot evaluate, such as a `runtime.exs` with an
+    /// `if config_env() == :prod do` block. Its values are not applied live; a change to it is
+    /// reported as needing a restart.
+    pub unevaluated: BTreeMap<PathBuf, String>,
+}
+
+/// Reads `config_dir` the way Mix reads it at boot: `config.exs` with each `import_config` file
+/// expanded where it appears, then `runtime.exs` deep-merged on top. `env` substitutes for
+/// `config_env()` in import paths. Other files, such as `test.exs` in a `dev` session, are read
+/// only when imported. A directory with neither Elixir file reads the Erlang `sys.config`.
+///
+/// # Errors
+///
+/// Returns a message naming the file when a read file is missing or unreadable, does not parse,
+/// is imported twice, or `runtime.exs` calls `import_config`, which Elixir also rejects.
+pub fn read_live_config(config_dir: &Path, env: &str) -> Result<LiveConfig, String> {
+    let mut out = LiveConfig::default();
+    let main = config_dir.join("config.exs");
+    let runtime = config_dir.join("runtime.exs");
+    let sys_config = config_dir.join("sys.config");
+    if main.exists() {
+        read_elixir_config_file(&main, Some(env), &mut Vec::new(), &mut out)?;
+    }
+    if runtime.exists() {
+        read_elixir_config_file(&runtime, None, &mut Vec::new(), &mut out)?;
+    }
+    if !main.exists() && !runtime.exists() && sys_config.exists() {
+        let bytes = std::fs::read(&sys_config)
+            .map_err(|e| format!("cannot read {}: {e}", sys_config.display()))?;
+        out.values = parse_erlang_config_snapshot(&bytes)
+            .map_err(|err| format!("{}: {err}", sys_config.display()))?;
+    }
+    Ok(out)
+}
+
+/// Reads one Elixir config file into `out`. `imports_env` is the environment for
+/// `import_config` paths, or `None` where imports are not allowed; `imported` holds every file
+/// already read, as Elixir's `Config` rejects importing one twice.
+fn read_elixir_config_file(
+    path: &Path,
+    imports_env: Option<&str>,
+    imported: &mut Vec<PathBuf>,
+    out: &mut LiveConfig,
+) -> Result<(), String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if imported.contains(&canonical) {
+        return Err(format!("{} is imported more than once", path.display()));
+    }
+    imported.push(canonical);
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let statements =
+        parse_elixir_config_statements(&src).map_err(|err| format!("{}: {err}", path.display()))?;
+    if statements
+        .iter()
+        .any(|s| matches!(s, ConfigStatement::Unsupported(_)))
+    {
+        out.unevaluated.insert(path.to_path_buf(), src);
+        return Ok(());
+    }
+    for statement in statements {
+        match statement {
+            ConfigStatement::Config { app, entries } => {
+                merge_config_entries(&mut out.values, app, entries);
             }
+            ConfigStatement::Import(template) => {
+                let Some(env) = imports_env else {
+                    return Err(format!(
+                        "{}: `import_config` is not allowed in this file",
+                        path.display()
+                    ));
+                };
+                let target = path
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(expand_import_path(&template, env));
+                read_elixir_config_file(&target, imports_env, imported, out)?;
+            }
+            ConfigStatement::Unsupported(_) => {}
         }
     }
-    Ok(merged)
+    Ok(())
 }
 
 // ============================================================================
@@ -5900,20 +6104,34 @@ mod watcher_and_project_tests {
     }
 
     #[test]
-    fn erlang_config_files_reload_as_typed_terms() {
+    fn erlang_sys_config_reloads_as_typed_terms() {
         let tmp = tempfile::tempdir().unwrap();
         write(
             &tmp.path().join("sys.config"),
             "[{my_app, [{mode, prod}, {label, \"web\"}]}].\n",
         );
-        write(&tmp.path().join("app.exs"), "config :my_app, port: 4000\n");
-        let snapshot = read_all_configs(tmp.path()).expect("both files parse");
-        let app = &snapshot["my_app"];
-        assert!(matches!(app["mode"], ConfigValue::Erlang(_)));
-        assert_eq!(app["port"], ConfigValue::elixir("4000"));
+        // Only `sys.config` is read; a profile file beside it is not.
+        write(
+            &tmp.path().join("test.config"),
+            "[{my_app, [{mode, test}]}].\n",
+        );
+        let config = read_live_config(tmp.path(), "dev").expect("sys.config parses");
+        let app = &config.values["my_app"];
+        assert_eq!(app["mode"].to_string(), "prod");
+        assert!(matches!(app["label"], ConfigValue::Erlang(_)));
 
-        write(&tmp.path().join("bad.config"), "[{my_app, oops}].\n");
-        let err = read_all_configs(tmp.path()).expect_err("a malformed .config is an error");
-        assert!(err.contains("bad.config"), "error names the file: {err}");
+        write(&tmp.path().join("sys.config"), "[{my_app, oops}].\n");
+        let err =
+            read_live_config(tmp.path(), "dev").expect_err("a malformed sys.config is an error");
+        assert!(err.contains("sys.config"), "error names the file: {err}");
+
+        // A Mix project's Elixir files take precedence over a stray `sys.config`.
+        write(
+            &tmp.path().join("config.exs"),
+            "config :my_app, port: 4000\n",
+        );
+        let config = read_live_config(tmp.path(), "dev").expect("config.exs parses");
+        assert_eq!(config.values["my_app"]["port"], ConfigValue::elixir("4000"));
+        assert!(!config.values["my_app"].contains_key("mode"));
     }
 }

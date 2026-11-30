@@ -20,7 +20,7 @@ use dreamvm_cli::dev_cmd::{
     compute_three_rung_config_plan, detect_project_topology, discover_live_config_metadata,
     discover_new_dep_ebins, execute_terminal_shortcut, hot_mount_dep_ebin_on_node,
     parse_elixir_config_snapshot, parse_erlang_config_snapshot, parse_terminal_shortcut,
-    render_dev_error_overlay_html,
+    read_live_config, render_dev_error_overlay_html,
 };
 use dreamvm_host_runtime::dev::OwnedTerm;
 use dreamvm_host_runtime::dev_reload::DevCompileDiagnostic;
@@ -402,7 +402,13 @@ config :my_app, MyAppWeb.Endpoint,
     let ep = app
         .get("Elixir.MyAppWeb.Endpoint")
         .expect("module key normalized to Elixir.MyAppWeb.Endpoint");
-    assert!(ep.to_string().contains("http: [port: 4002]"), "got: {ep}");
+    // `Config` merges keyword values recursively (`deep_merge/3` in Elixir's `config.ex`),
+    // so the second block's `port` joins the first block's `ip`.
+    assert!(
+        ep.to_string()
+            .contains("http: [ip: {127, 0, 0, 1}, port: 4002]"),
+        "got: {ep}"
+    );
     assert!(ep.to_string().contains("server: true"), "got: {ep}");
     assert!(ep.to_string().contains("path: \"/api#v1\""), "got: {ep}");
 
@@ -1810,4 +1816,152 @@ fn once_fails_when_a_forced_dependency_build_fails() {
         "{}",
         String::from_utf8_lossy(&plain.stderr)
     );
+}
+
+/// Writes `files` into a fresh `config/` directory.
+fn config_dir(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, source) in files {
+        std::fs::write(dir.path().join(name), source).expect("write config file");
+    }
+    dir
+}
+
+/// The live reader must produce what Mix loads at boot: Elixir's `Config.Reader.read_imports!/2`
+/// on `config.exs`, then `runtime.exs` read without imports and combined with
+/// `Config.Reader.merge/2` (Mix's `loadconfig` and `app.config` tasks). The pinned Elixir
+/// evaluates both sides and compares the values exactly, keyword order included.
+#[test]
+fn live_config_matches_elixir_config_reader_for_imports_and_deep_merge() {
+    let dir = config_dir(&[
+        (
+            "config.exs",
+            r##"import Config
+
+config :my_app,
+  pool: [size: 2, overflow: [max: 5, strategy: :fifo]],
+  name: "base"
+
+config :my_app, MyAppWeb.Endpoint,
+  url: [host: "localhost"],
+  http: [ip: {127, 0, 0, 1}, port: 4000]
+
+config :my_app, MyAppWeb.Endpoint, http: [port: 4002], server: true
+
+config :logger, :console, format: "$message\n", metadata: [:request_id]
+
+import_config "#{config_env()}.exs"
+
+config :my_app, name: "after import"
+"##,
+        ),
+        (
+            "dev.exs",
+            r#"import Config
+config :my_app, pool: [overflow: [max: 10]]
+config :my_app, MyAppWeb.Endpoint, http: [ip: {0, 0, 0, 0}], debug_errors: true
+config :my_app, :tags, [a: 1, b: 2]
+"#,
+        ),
+        // Not imported in `dev`, so none of it may reach the live configuration.
+        (
+            "test.exs",
+            "import Config\nconfig :my_app, name: \"test only\", pool: [size: 99]\n",
+        ),
+        (
+            "runtime.exs",
+            r#"import Config
+config :my_app, MyAppWeb.Endpoint, http: [port: 4100]
+config :my_app, :tags, [b: 3, c: 4]
+"#,
+        ),
+    ]);
+    let live = read_live_config(dir.path(), "dev").expect("read live config");
+    assert!(live.unevaluated.is_empty(), "{:?}", live.unevaluated);
+
+    let mut lines = String::new();
+    for (app, keys) in &live.values {
+        for (key, value) in keys {
+            lines.push_str(&format!("{app}\t{key}\t{value}\n"));
+        }
+    }
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let dream_values = scratch.path().join("dream_values.tsv");
+    std::fs::write(&dream_values, lines).expect("write dream values");
+    let script = scratch.path().join("compare.exs");
+    std::fs::write(
+        &script,
+        r#"[dir, dream_file] = System.argv()
+{config, _} = Config.Reader.read_imports!(Path.join(dir, "config.exs"), env: :dev, target: :host)
+runtime = Config.Reader.read!(Path.join(dir, "runtime.exs"), env: :dev, target: :host, imports: :disabled)
+flatten = fn config -> for {app, kw} <- config, {key, value} <- kw, into: %{}, do: {{app, key}, value} end
+real = flatten.(Config.Reader.merge(config, runtime))
+dream =
+  for line <- String.split(File.read!(dream_file), "\n", trim: true), into: %{} do
+    [app, key, expr] = String.split(line, "\t", parts: 3)
+    {value, _} = Code.eval_string(expr)
+    {{String.to_atom(app), String.to_atom(key)}, value}
+  end
+if real == dream, do: IO.puts("EQUAL"), else: IO.inspect({real, dream}, limit: :infinity)
+"#,
+    )
+    .expect("write comparison script");
+    let elixir = ElixirInstallation::discover()
+        .expect("mise-selected Elixir install is required")
+        .executable("elixir")
+        .expect("elixir executable");
+    let mut cmd = std::process::Command::new(elixir);
+    cmd.arg(&script)
+        .arg(dir.path())
+        .arg(&dream_values)
+        .stdin(std::process::Stdio::null());
+    let out = output_bounded(&mut cmd, Duration::from_secs(60));
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "EQUAL",
+        "live config differs from Config.Reader (real, dream):\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn live_config_keeps_code_it_cannot_evaluate_out_of_the_applied_values() {
+    let dir = config_dir(&[
+        (
+            "config.exs",
+            "import Config\nconfig :my_app, port: 4000\nimport_config \"#{config_env()}.exs\"\n",
+        ),
+        ("dev.exs", "import Config\nconfig :my_app, debug: true\n"),
+        (
+            "runtime.exs",
+            "import Config\nif config_env() == :prod do\n  config :my_app, port: 80\nend\n",
+        ),
+    ]);
+    let live = read_live_config(dir.path(), "dev").expect("read live config");
+    assert_eq!(live.values["my_app"]["port"], ConfigValue::elixir("4000"));
+    assert_eq!(live.values["my_app"]["debug"], ConfigValue::elixir("true"));
+    assert_eq!(
+        live.unevaluated.keys().collect::<Vec<_>>(),
+        vec![&dir.path().join("runtime.exs")],
+        "the guarded `prod` value must not be applied in `dev`"
+    );
+
+    // An application name that is an expression is not a literal `config` statement.
+    assert!(parse_elixir_config_snapshot("config app_name(), port: 1\n").is_err());
+    assert!(parse_elixir_config_snapshot("config :my_app, port_for(:web), 1\n").is_err());
+    // `import_config` in `runtime.exs` is rejected, as Elixir's `Config` rejects it.
+    std::fs::write(
+        dir.path().join("runtime.exs"),
+        "import Config\nimport_config \"dev.exs\"\n",
+    )
+    .unwrap();
+    let err = read_live_config(dir.path(), "dev").expect_err("runtime import is an error");
+    assert!(err.contains("runtime.exs"), "{err}");
+}
+
+#[test]
+fn module_keyed_config_rejects_items_that_are_not_keyword_pairs() {
+    let err = parse_elixir_config_snapshot("config :my_app, MyApp.Repo, pool_size: 10, 42\n")
+        .expect_err("a bare item after keyword arguments is a syntax error");
+    assert!(err.contains("`42`"), "{err}");
 }
