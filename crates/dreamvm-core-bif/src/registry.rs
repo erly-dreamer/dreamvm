@@ -56,8 +56,10 @@ pub struct CoreBifEnv<'ctx, 'call, 'vm> {
     pub ets: &'vm EtsRegistry,
     pub resources: &'vm SharedColdResourceTable,
     /// The VM's `persistent_term` table, which stores its bindings in the literal
-    /// pool the caller's heap reads. A call outside a VM has none, and the
-    /// `persistent_term` functions then decline to their BEAM definitions.
+    /// pool the caller's heap reads. Every VM's environment carries it; only an
+    /// environment built outside a VM, such as [`Self::with_defaults`] in a test
+    /// harness, has none, and the `persistent_term` functions then raise
+    /// `error(notsup)`.
     pub persistent_terms: Option<&'vm CorePersistentTermTable>,
     /// The VM's scheduler count (OTP `erts_no_schedulers`).
     pub schedulers: usize,

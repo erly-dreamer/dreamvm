@@ -1,15 +1,20 @@
 //! Direct `CoreBifRegistration` entries for `persistent_term:*` backed by
 //! `CoreBifEnv::persistent_terms` (`CorePersistentTermTable`). Lookups return the
 //! stored literal itself; a caller whose literal snapshot does not yet resolve it
-//! adopts a covering one when the BIF's heap scope ends. Without a VM table the
-//! functions decline to their `persistent_term.beam` definitions.
+//! adopts a covering one when the BIF's heap scope ends. An environment without a
+//! table, which only a test harness builds, raises `error(notsup)`.
 
 use dreamvm_core_heap::persistent_term::PersistentPutNewResult;
 use dreamvm_core_word::{ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord};
 
 use crate::registry::{CoreBifEnv, CoreBifRegistration};
-use crate::yielding::decline_call;
+use crate::yielding::{ExcClass, raise_cold_raw};
 use crate::{BifErr, BifRet, BifVal};
+
+/// `error(notsup)`: the environment has no `persistent_term` table.
+fn notsup<'call>(env: &CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+    raise_cold_raw(ExcClass::Error, RawWord::atom(env.atoms.intern("notsup")))
+}
 
 fn cbif_pt_get_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -19,7 +24,7 @@ fn cbif_pt_get_0<'call>(
         return BifRet::err(BifErr::BadArity);
     }
     let Some(table) = env.persistent_terms else {
-        return decline_call();
+        return notsup(env);
     };
     match table.get_all(&mut env.ctx.heap) {
         Ok(list) => BifRet::ok(BifVal::from_raw_unchecked_call(list)),
@@ -35,7 +40,7 @@ fn cbif_pt_get_1<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let Some(table) = env.persistent_terms else {
-        return decline_call();
+        return notsup(env);
     };
     match table.get(&mut env.ctx.heap, env.atoms, key.raw()) {
         Some(v) => BifRet::ok(BifVal::from_raw_unchecked_call(v)),
@@ -51,7 +56,7 @@ fn cbif_pt_get_2<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let Some(table) = env.persistent_terms else {
-        return decline_call();
+        return notsup(env);
     };
     match table.get(&mut env.ctx.heap, env.atoms, key.raw()) {
         Some(v) => BifRet::ok(BifVal::from_raw_unchecked_call(v)),
@@ -67,7 +72,7 @@ fn cbif_pt_put_2<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let Some(table) = env.persistent_terms else {
-        return decline_call();
+        return notsup(env);
     };
     match table.put(&mut env.ctx.heap, env.atoms, key.raw(), val.raw()) {
         Ok(ok_w) => BifRet::ok(BifVal::from_raw_unchecked_call(ok_w)),
@@ -83,7 +88,7 @@ fn cbif_pt_put_new_2<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let Some(table) = env.persistent_terms else {
-        return decline_call();
+        return notsup(env);
     };
     match table.put_new(&mut env.ctx.heap, env.atoms, key.raw(), val.raw()) {
         Ok(PersistentPutNewResult::Ok) => {
@@ -101,7 +106,7 @@ fn cbif_pt_erase_1<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let Some(table) = env.persistent_terms else {
-        return decline_call();
+        return notsup(env);
     };
     let erased = table.erase(&mut env.ctx.heap, env.atoms, key.raw());
     let atom = if erased { ATOM_TRUE } else { ATOM_FALSE };
@@ -116,7 +121,7 @@ fn cbif_pt_info_0<'call>(
         return BifRet::err(BifErr::BadArity);
     }
     let Some(table) = env.persistent_terms else {
-        return decline_call();
+        return notsup(env);
     };
     match table.info_map(&mut env.ctx.heap, env.atoms) {
         Ok(map_w) => BifRet::ok(BifVal::from_raw_unchecked_call(map_w)),
@@ -178,7 +183,7 @@ mod tests {
     use crate::yielding::{BifColdOutcome, take_pending_cold_outcome};
 
     #[test]
-    fn without_a_vm_table_lookups_decline_to_the_beam_definition() {
+    fn without_a_vm_table_lookups_raise_notsup() {
         let atoms = AtomTable::with_bootstrap();
         let ets = EtsRegistry::new();
         let mut owner = RegionOwner::with_capacity(64, 0);
@@ -187,9 +192,14 @@ mod tests {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
                 let key = env.ctx.brand_raw(RawWord::atom(ATOM_OK));
                 assert!(cbif_pt_get_1(&mut env, &[key]).is_cold_outcome());
+                let notsup = RawWord::atom(atoms.intern("notsup"));
                 assert!(matches!(
                     take_pending_cold_outcome().as_deref(),
-                    Some(BifColdOutcome::NotHandled)
+                    Some(BifColdOutcome::Exception {
+                        class: ExcClass::Error,
+                        reason_raw,
+                        is_nif_error: false,
+                    }) if *reason_raw == notsup
                 ));
             })
             .unwrap();
