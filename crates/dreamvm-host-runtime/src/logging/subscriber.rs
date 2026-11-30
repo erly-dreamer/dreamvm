@@ -94,8 +94,16 @@ pub fn init(format: Format, default_directive: &str) -> bool {
 /// Returns `true` if this call installed the subscriber, `false` if a global
 /// subscriber was already set (idempotent no-op). Never panics on the
 /// already-set case, so embedders that install their own subscriber are
-/// unaffected.
+/// unaffected, and an already-set subscriber is detected before the file
+/// target is opened, so a declined call creates no file and prints nothing.
+///
+/// Only the `tracing` subscriber is installed. The Rust `log` facade is left
+/// to [`DreamLogBridge`](crate::logging::DreamLogBridge), which forwards
+/// `log` records into the VM backend and on to this subscriber.
 pub fn init_with_target(format: Format, default_directive: &str, file: Option<FileTarget>) -> bool {
+    if tracing::dispatcher::has_been_set() {
+        return false;
+    }
     let filter = build_filter(default_directive);
     let registry = tracing_subscriber::registry().with(filter);
 
@@ -115,16 +123,16 @@ pub fn init_with_target(format: Format, default_directive: &str, file: Option<Fi
     };
 
     let result = match format {
-        Format::Text => registry
-            .with(
+        Format::Text => tracing::subscriber::set_global_default(
+            registry.with(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(ansi)
                     .with_writer(writer),
-            )
-            .try_init(),
-        Format::Json => registry
-            .with(tracing_subscriber::fmt::layer().json().with_writer(writer))
-            .try_init(),
+            ),
+        ),
+        Format::Json => tracing::subscriber::set_global_default(
+            registry.with(tracing_subscriber::fmt::layer().json().with_writer(writer)),
+        ),
     };
     result.is_ok()
 }
@@ -185,7 +193,7 @@ fn open_log_file(path: &Path) -> Option<Arc<File>> {
             // The subscriber is not installed yet, so eprintln! is the only
             // channel that reliably reaches the operator here.
             eprintln!(
-                "dreamvm: DREAMVM_LOG_FILE={} is not writable ({e}); logging to stderr instead",
+                "dreamvm: log file {} is not writable ({e}); logging to stderr instead",
                 path.display()
             );
             None
@@ -233,10 +241,21 @@ fn build_filter(default_directive: &str) -> EnvFilter {
 /// `DREAMVM_LOG` / `RUST_LOG` explicit overrides untouched.
 fn default_filter_directive(directive: &str) -> String {
     let lower = directive.to_ascii_lowercase();
-    if lower == "off" || lower.contains("cranelift_jit::backend") {
+    if lower.contains("cranelift_jit::backend") {
         return directive.to_owned();
     }
-    let global = lower.split(',').next().unwrap_or("").trim();
+    // The global level is the last bare-level clause, wherever it appears;
+    // `target=level` clauses do not set it.
+    let global = lower
+        .split(',')
+        .map(str::trim)
+        .rfind(|clause| {
+            matches!(
+                *clause,
+                "off" | "error" | "warn" | "info" | "debug" | "trace"
+            )
+        })
+        .unwrap_or("");
     if !matches!(global, "info" | "debug" | "trace") {
         return directive.to_owned();
     }
@@ -281,15 +300,42 @@ mod tests {
     /// no longer needs to be `#[ignore]`d. Running it in its own process is
     /// also the only way to assert "the FIRST init wins".
     #[test]
-    fn second_init_is_a_no_op() {
-        // The first init in this process installs the subscriber; a subsequent
-        // init must report false and not panic. We call twice here to guarantee
-        // at least one already-set observation even if some other test in a
-        // future shared process installed it first.
-        let _ = init(Format::Text, "info");
+    fn init_installs_once_and_a_declined_call_has_no_effects() {
+        struct Discard;
+        impl log::Log for Discard {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                false
+            }
+            fn log(&self, _: &log::Record<'_>) {}
+            fn flush(&self) {}
+        }
+        // The runner installs DREAM's `log` bridge before this subscriber; an
+        // owned `log` facade must not turn a successful install into `false`.
+        log::set_boxed_logger(Box::new(Discard)).expect("first log logger in this process");
         assert!(
-            !init(Format::Text, "info"),
+            init(Format::Text, "info"),
+            "the first init installs the subscriber even when `log` already has a logger"
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "dream-subscriber-declined-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !init_with_target(
+                Format::Text,
+                "info",
+                Some(FileTarget {
+                    path: path.clone(),
+                    rotation: None,
+                }),
+            ),
             "a second init must be a no-op once a global subscriber is set"
+        );
+        assert!(
+            !path.exists(),
+            "a declined init must not create its file target"
         );
     }
 
@@ -314,6 +360,15 @@ mod tests {
         assert_eq!(default_filter_directive("warn"), "warn");
         assert_eq!(default_filter_directive("error"), "error");
         assert_eq!(default_filter_directive("off"), "off");
+        // The global level decides, whatever its clause position.
+        assert_eq!(
+            default_filter_directive("my_app=warn,info"),
+            "my_app=warn,info,cranelift_jit::backend=warn"
+        );
+        assert_eq!(
+            default_filter_directive("my_app=trace,warn"),
+            "my_app=trace,warn"
+        );
     }
 
     /// The config default level is the OTP name "notice". EnvFilter parses a

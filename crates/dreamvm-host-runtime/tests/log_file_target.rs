@@ -239,7 +239,7 @@ fn unwritable_dream_log_file_falls_back_to_stderr() {
         "event must fall back to stderr; got: {stderr:?}"
     );
     assert!(
-        stderr.contains("DREAMVM_LOG_FILE"),
+        stderr.contains(&format!("log file {} is not writable", bad_path.display())),
         "fallback must warn the operator on stderr; got: {stderr:?}"
     );
     assert!(!bad_path.exists(), "no file may appear at the bad path");

@@ -124,9 +124,11 @@ pub fn event_for(record: &Record, context: Vec<(String, String)>) -> LogEvent {
 /// Code-generator crates narrate every function they compile at `info`; the IR
 /// of each function is 17 to 28 KiB on stderr per run. Only their warnings and
 /// errors are diagnostics. `DREAMVM_JIT_DUMP_DIR` writes the IR to files on
-/// request.
+/// request. The crate is the target's first `::` segment, so an application
+/// target that merely starts with the same letters is not filtered.
 fn is_code_generator_narration(target: &str, level: LogLevel) -> bool {
-    level > LogLevel::Warn && (target.starts_with("cranelift") || target.starts_with("regalloc"))
+    let krate = target.split("::").next().unwrap_or(target);
+    level > LogLevel::Warn && (krate.starts_with("cranelift_") || krate == "regalloc2")
 }
 
 impl Log for DreamLogBridge {
@@ -238,6 +240,14 @@ mod tests {
             "skutter::planner",
             LogLevel::Info
         ));
+        // Application targets that share a prefix with a compiler crate name
+        // are not compiler narration.
+        for target in ["craneliftish::loader", "regalloc_service", "cranelift"] {
+            assert!(
+                !is_code_generator_narration(target, LogLevel::Info),
+                "{target}"
+            );
+        }
     }
 
     #[test]
