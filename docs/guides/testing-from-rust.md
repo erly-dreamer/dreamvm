@@ -164,18 +164,24 @@ the test. Use committed `.beam` fixtures compiled by the pinned OTP toolchain
 whenever you are checking BEAM compatibility, so DREAM is always verified
 against an independent reference rather than its own compiler output.
 
-Replay a committed TOML oracle captured from stock OTP with `replay`:
+Replay a committed TOML oracle captured from stock OTP with `replay`. Compile
+your module with the pinned `erlc` and commit the `.beam` next to an oracle
+file. The committed
+[`factorial.beam`](../../crates/dreamvm-test-support/fixtures/factorial.beam)
+and
+[`factorial_oracle.toml`](../../crates/dreamvm-test/tests/oracles/factorial_oracle.toml)
+show the layout, including the required `[provenance]` table and the `args` and
+`expected_value` of each entry:
 
 ```rust,no_run
-# use dreamvm_test::{Vm, replay};
-# const FACTORIAL_BEAM: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../dreamvm-test-support/fixtures/factorial.beam"));
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let oracle_path = "tests/oracles/factorial_fact.oracle";
-let mut vm = Vm::new();
-vm.load_beam(FACTORIAL_BEAM)?;
-replay(&vm, "factorial", "fact", oracle_path)?;
-# Ok(())
-# }
+use dreamvm_test::{Vm, replay};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut vm = Vm::new();
+    vm.load_beam(&std::fs::read("tests/fixtures/factorial.beam")?)?;
+    replay(&vm, "factorial", "fact", "tests/oracles/factorial_oracle.toml")?;
+    Ok(())
+}
 ```
 
 When the pinned OTP toolchain is installed locally or in CI, run a live
@@ -219,10 +225,11 @@ a given seed. `assert_deterministic_across_seeds` runs each seed twice and
 fails if runs disagree:
 
 ```rust,no_run
-# use dreamvm_test::{SimVm, assert_deterministic_across_seeds};
-# const FACTORIAL_BEAM: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../dreamvm-test-support/fixtures/factorial.beam"));
+use dreamvm_test::{SimVm, assert_deterministic_across_seeds};
+
+let factorial_beam = std::fs::read("tests/fixtures/factorial.beam").expect("read fixture");
 let outcome = assert_deterministic_across_seeds(&[1, 2, 3], 4, |sim: &mut SimVm| {
-    sim.load_beam(FACTORIAL_BEAM).expect("load factorial");
+    sim.load_beam(&factorial_beam).expect("load factorial");
     sim.call::<i64, i64>("factorial", "fact", &[12], 500)
         .expect("simulated fact(12)")
 });

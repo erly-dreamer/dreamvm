@@ -47,19 +47,20 @@ libraries:
 
 ```console
 mise exec -- cargo build --release -p dreamvm-cli
-./target/release/dreamvm --version
-./target/release/dreamvm doctor
+TARGET_DIR="$(mise exec -- bash scripts/cargo-target-dir.sh)"
+"$TARGET_DIR/release/dreamvm" --version
+"$TARGET_DIR/release/dreamvm" doctor
 ```
 
-If you set a custom Cargo target directory, replace `target/release/dreamvm`
-with `<target-dir>/release/dreamvm`.
+`scripts/cargo-target-dir.sh` prints the Cargo target directory, which is not
+`target/` when you build from a linked worktree or set a custom target.
 
 `dreamvm doctor` validates the embedded runtime and host prerequisites.
 Contributors working inside the repository can also verify the pinned external
 OTP installation against `mise.toml`:
 
 ```console
-./target/release/dreamvm doctor --mise-toml mise.toml
+"$TARGET_DIR/release/dreamvm" doctor --mise-toml mise.toml
 ```
 
 If a build fails on a toolchain mismatch (such as `RUSTUP_TOOLCHAIN` overriding
@@ -70,7 +71,8 @@ If a build fails on a toolchain mismatch (such as `RUSTUP_TOOLCHAIN` overriding
 Install `dreamvm` into a directory on your `PATH`:
 
 ```console
-install -Dm755 target/release/dreamvm "$HOME/.local/bin/dreamvm"
+TARGET_DIR="$(mise exec -- bash scripts/cargo-target-dir.sh)"
+install -Dm755 "$TARGET_DIR/release/dreamvm" "$HOME/.local/bin/dreamvm"
 export PATH="$HOME/.local/bin:$PATH"
 dreamvm --version
 ```

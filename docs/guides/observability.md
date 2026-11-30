@@ -116,8 +116,8 @@ or `ServiceSpec::gen_server`:
   inspect its status safely:
 
 ```erlang
+ok = sys:suspend(ServicePid, 2000),
 try
-    ok = sys:suspend(ServicePid, 2000),
     sys:get_status(ServicePid, 2000)
 after
     sys:resume(ServicePid, 2000)
@@ -127,7 +127,8 @@ end.
 While suspended, ordinary calls, casts, and info messages wait in the service's
 mailbox and run in arrival order after `sys:resume/2`. Implement
 `GenServer::handle_sys` to include a custom term representation of Rust state
-in `sys:get_status/2`. See the
+in `sys:get_status/2`. If `sys:suspend/2` times out, the service may still end
+up suspended; see the
 [Rust SDK observability reference](../reference/rust-sdk/observability.md#otp-sys-protocol-on-services).
 
 ## Always-on `FlightRing`, wait profiles, and incidents

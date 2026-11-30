@@ -301,8 +301,8 @@ match pricing::quote(node, "ABC-123".to_owned(), 2, std::time::Duration::from_se
 Variants:
 
 - `Undef`: the imported MFA is not exported.
-- `Raised(BeamException)`: the target ran and raised (`class`, `reason`, and
-  stacktrace).
+- `Raised(BeamException)`: the target ran and raised (`class` and
+  `reason`).
 - `Domain(E)`: the target returned `{error, DomainErr}` for a `Result<Out, E>`
   signature.
 - `ResultDecode(DecodeFailure)`: cohort-based import return term did not match

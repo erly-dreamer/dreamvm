@@ -239,6 +239,10 @@ for built-in handling; typed services report callback module
 `dreamvm_native:get_state/1,2` to render structured fields). Receive-loop
 `ProcessSpec` processes do not run a `sys` loop.
 
+If `sys:suspend/2` times out, the caller gets no acknowledgement but the
+service may still process the queued request later and end up suspended. Call
+`sys:resume/2` before relying on the service again.
+
 ## Message tracing and stitched crash diagnostics
 
 `erlang:trace/3` `send` and `'receive'` flags trace native process homes

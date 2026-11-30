@@ -57,14 +57,15 @@ read state with `ctx.state(|s| ...)` and update it with `ctx.update(|s| ...)`,
 for example crediting an account balance in one synchronous closure:
 
 ```rust,ignore
-WalletCall::Credit(cents) => Ok(ctx.update(|s| {
-    s.balance_cents += cents;
-    s.balance_cents
+WalletCall::Credit(cents) if cents > 0 => Ok(ctx.update(|s| {
+    let balance = s.balance_cents.checked_add(cents)?;
+    s.balance_cents = balance;
+    Some(balance)
 })),
 ```
 
 Keeping state access inside synchronous closures matters as soon as a grain
-awaits an outbound call (such as transferring funds to another account):
+awaits an outbound call (such as calling another grain):
 holding `&mut State` across `.await` would be unsound if a reentrant
 `CallChain` (`A -> B -> A`) or `Interleave` turn runs while the outer turn is
 suspended. `GrainCtx<Self>` ensures no state borrow ever crosses an `.await`
@@ -96,9 +97,8 @@ struct WalletState {
 #[derive(Clone, Debug, Encode, Decode)]
 enum WalletCall {
     Credit(i64),
-    Transfer {
-        transfer_id: String,
-        to: String,
+    Withdraw {
+        withdrawal_id: String,
         cents: i64,
         statement_due_ms: u64,
     },
@@ -165,27 +165,24 @@ impl GrainSpec for WalletGrain {
 
     async fn handle_call(req: WalletCall, ctx: &GrainCtx<Self>) -> Result<Option<i64>, GrainError> {
         match req {
-            WalletCall::Credit(cents) => Ok(Some(ctx.update(|s| {
-                s.balance_cents += cents;
-                s.balance_cents
-            }))),
-            WalletCall::Transfer { transfer_id, to, cents, statement_due_ms } => {
-                // Check funds first, but change nothing yet: a failed turn is not
-                // committed, yet edits made with `ctx.update` stay in memory.
-                if ctx.state(|s| s.balance_cents < cents) {
+            // `None` is the explicit reply for a request the wallet declines.
+            WalletCall::Credit(cents) if cents > 0 => Ok(ctx.update(|s| {
+                let balance = s.balance_cents.checked_add(cents)?;
+                s.balance_cents = balance;
+                Some(balance)
+            })),
+            WalletCall::Credit(_) => Ok(None),
+            WalletCall::Withdraw { withdrawal_id, cents, statement_due_ms } => {
+                // Decline without changing anything.
+                if cents <= 0 || ctx.state(|s| s.balance_cents < cents) {
                     return Ok(None);
                 }
-
-                // No state borrow is held across this `.await`.
-                // `call_grain` propagates `ctx.chain_id()` and journals its reply.
-                ctx.call_grain::<WalletGrain, _>(&to, WalletCall::Credit(cents))
-                    .await?;
 
                 // `effect` records its result in the journal once the closure returns
                 // and replays that recorded receipt across later recoveries. Pass a
                 // deterministic idempotency key so external calls stay safe if a
                 // crash happens before the journal write commits.
-                let idempotency_key = format!("xfer:{transfer_id}:{to}:{cents}");
+                let idempotency_key = format!("withdraw:{withdrawal_id}:{cents}");
                 let receipt_tag: String =
                     ctx.effect(|| Ok(format!("rcpt:{idempotency_key}")))?;
 
@@ -195,7 +192,7 @@ impl GrainSpec for WalletGrain {
                     receipt_tag.as_bytes().to_vec(),
                 )?;
 
-                // Debit only after the destination has acknowledged the credit.
+                // Change local state last, once every step that can fail has run.
                 Ok(Some(ctx.update(|s| {
                     s.balance_cents -= cents;
                     s.audit_log.push(receipt_tag);
@@ -221,14 +218,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     assert_eq!(bal, Some(5_000));
 
+    // Overdrawing is declined with an explicit `None` reply.
+    let declined = alice
+        .call_with_id(
+            RequestId(1002),
+            WalletCall::Withdraw {
+                withdrawal_id: "w-1".into(),
+                cents: 9_000,
+                statement_due_ms: 0,
+            },
+        )
+        .await?;
+    assert_eq!(declined, None);
+
     assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
     Ok(())
 }
 ```
 
 A turn that returns `Err` is not committed, but state already changed with
-`ctx.update` stays in the live grain until it is reactivated. Call other grains
-first and change local state afterwards, as `Transfer` does above.
+`ctx.update` stays in the live grain until it is reactivated. Do every step that
+can fail first and change local state last, as `Withdraw` does above.
 
 ### Key `GrainCtx` operations
 
@@ -351,43 +361,31 @@ defmodule MyApp.LedgerGrain do
     do: {:ok, state}
 
   @impl true
+  def handle_call({:deposit, cents}, _from, state) when cents <= 0,
+    do: {:reply, {:error, :invalid_amount}, state}
+
   def handle_call({:deposit, cents}, _from, state) do
     next = %{state | balance: state.balance + cents}
     {:reply, {:ok, next.balance}, next}
   end
 
-  def handle_call({:transfer, transfer_id, recipient_id, cents}, _from, %{balance: bal} = state)
-      when bal >= cents do
-    # Call first: a failed turn is not committed, but state already stored with
-    # put_state stays in the live grain until it is reactivated.
-    {:ok, _} =
-      :dreamvm_grain.call({MyApp.LedgerGrain, recipient_id}, {:deposit, cents}, 5_000)
-
+  def handle_call({:withdraw, withdrawal_id, cents}, _from, %{balance: bal} = state)
+      when cents > 0 and bal >= cents do
     # Pass a deterministic idempotency key in case a crash occurs before the
     # journal write commits; once committed, recovery replays the recorded receipt.
-    idempotency_key = "xfer-#{state.id}-#{transfer_id}"
+    idempotency_key = "withdraw-#{state.id}-#{withdrawal_id}"
 
     receipt =
       :dreamvm_grain.effect(:audit_receipt, fn ->
-        "RCPT-#{idempotency_key}-#{recipient_id}-#{cents}"
+        "RCPT-#{idempotency_key}-#{cents}"
       end)
 
-    # Reload the latest cell state in case a reentrant CallChain callback mutated
-    # it, then debit now that the recipient has acknowledged the deposit:
-    latest = :dreamvm_grain.state()
-
-    :ok =
-      :dreamvm_grain.put_state(%{
-        latest
-        | balance: latest.balance - cents,
-          notices: [receipt | latest.notices]
-      })
-
-    {:reply, {:ok, receipt}}
+    next = %{state | balance: bal - cents, notices: [receipt | state.notices]}
+    {:reply, {:ok, receipt}, next}
   end
 
-  def handle_call({:transfer, _transfer_id, _recipient_id, _cents}, _from, state),
-    do: {:reply, {:error, :insufficient_funds}, state}
+  def handle_call({:withdraw, _withdrawal_id, _cents}, _from, state),
+    do: {:reply, {:error, :declined}, state}
 
   @impl true
   def handle_reminder(%{name: name, payload: payload}, state) do
@@ -396,6 +394,11 @@ defmodule MyApp.LedgerGrain do
 
   @impl true
   def upcast(1, v1_map), do: {:ok, Map.put_new(v1_map, :notices, [])}
+
+  # Schema-1 journal entries use the same payload shape as schema 2, so they
+  # carry over unchanged. A real schema change rewrites each stored entry here.
+  @impl true
+  def upcast_entry(1, entry), do: {:ok, entry}
 end
 ```
 

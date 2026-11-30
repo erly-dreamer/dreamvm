@@ -379,8 +379,10 @@ pub mod bif {
     //!     if percent > 100 {
     //!         return Err(DiscountError::InvalidPercent);
     //!     }
-    //!     Ok(cents - cents.saturating_mul(u64::from(percent)) / 100)
+    //!     let discount = (u128::from(cents) * u128::from(percent) / 100) as u64;
+    //!     Ok(cents - discount)
     //! }
+    //! # assert!(matches!(apply_discount(u64::MAX, 100), Ok(0)));
     //! ```
     //!
     //! The function keeps its name and signature, so Rust code and plain unit

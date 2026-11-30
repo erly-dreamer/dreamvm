@@ -27,6 +27,12 @@ crates are published to crates.io, depend on your checkout by path:
 dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["actors"] }
 ```
 
+The Tokio example below also needs a direct dependency:
+
+```toml
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
 Leave default features enabled when your host runs Erlang, Elixir, or Gleam
 modules alongside Rust services.
 

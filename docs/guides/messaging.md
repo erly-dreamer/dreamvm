@@ -55,7 +55,7 @@ let spec = ProcessSpec::async_task(move |mut ctx| async move {
     ctx.ready();
     while let Some(delivery) = ctx.recv::<Add>().await {
         if let Delivery::Call { msg, from } = delivery {
-            let _ = ctx.reply(from, msg.left + msg.right);
+            let _ = ctx.reply(from, msg.left.saturating_add(msg.right));
         }
     }
     Ok(())

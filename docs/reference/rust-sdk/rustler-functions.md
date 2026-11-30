@@ -174,10 +174,10 @@ use rustler::{Decoder, MapIterator};
 
 #[rustler::nif]
 fn sum_map_values(mut iterator: MapIterator<'_>) -> rustler::NifResult<i64> {
-    iterator.try_fold(0_i64, |sum, (_key, value)| {
-        sum.checked_add(value.decode::<i64>()?)
-            .ok_or(rustler::Error::BadArg)
-    })
+    let total = iterator.try_fold(0_i128, |sum, (_key, value)| {
+        Ok::<_, rustler::Error>(sum + i128::from(value.decode::<i64>()?))
+    })?;
+    i64::try_from(total).map_err(|_| rustler::Error::BadArg)
 }
 # rustler::init!("Elixir.DocExample");
 # fn main() {}

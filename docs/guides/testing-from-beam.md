@@ -77,7 +77,7 @@ both DREAM and the `mise.toml`-pinned C BEAM:
 
 ```console
 # Run the same compiled module on stock OTP and DREAM
-mise exec -- erl -noshell -pa _build/test/lib/my_app/ebin \
+mise exec erlang@29.1.2 -- erl -noshell -pa _build/test/lib/my_app/ebin \
   -eval 'io:format("~p~n", [my_app:compute(42)]), init:stop(0).'
 dreamvm erl -noshell -pa _build/test/lib/my_app/ebin \
   -eval 'io:format("~p~n", [my_app:compute(42)]), init:stop(0).'
@@ -119,7 +119,10 @@ interfaces from outside the VM.
    exact artifact you plan to deploy. See [Application assembly](assembly.md).
 2. **Launch real node processes.** Start one or more `./build/<project.name> daemon`
    processes with isolated node names, ports, cookies, and temporary data
-   directories, waiting for `GET /readyz` (`200 OK`) before sending traffic.
+   directories. Give each node its own probe port with
+   `--healthz-addr 127.0.0.1:<port>` and wait for `GET /readyz` (`200 OK`)
+   before sending traffic; the daemon starts a probe listener only when a bind
+   address is configured (`--healthz-addr` or `[observability] health_bind`).
 3. **Exercise public protocols end to end.** Drive HTTP endpoints, WebSockets,
    distributed Erlang RPC, rolling code reloads, and peer crashes (including
    `SIGKILL`) from an external client.

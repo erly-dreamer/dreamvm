@@ -44,7 +44,8 @@ time, or memory from one interface:
 )
 ```
 
-This prints a per-process table with one row per profiled function and returns
+For `:call_count` this prints one combined table, with counts summed across
+processes, and returns
 `:ok`. Pass `report: :return` to get `{result, profile}` back instead, then
 render it with `:tprof.format(:tprof.inspect(profile))` or inspect it with
 `:tprof.inspect/3`.
@@ -55,7 +56,8 @@ the host and workload.
 
 Each row is one profiled function with its call count (`:call_count`),
 microseconds (`:call_time`), or words (`:call_memory`). A successful run
-produces one row per profiled function rather than a single aggregate. Confirm
+produces one row per profiled function (with the default per-process report,
+each process gets its own table). Confirm
 that the row count and function names match the intended `pattern` before
 reading any timing or allocation total.
 
