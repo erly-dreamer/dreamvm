@@ -3484,30 +3484,42 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         ])
     }
 
-    /// `sys:terminate/2`: `terminate` runs, then the service exits with `reason`.
+    /// `sys:terminate/2`: `terminate` runs, then the service exits with
+    /// `reason`. A dormant state that does not resume exits with the resume
+    /// error instead, and a panicking `terminate` with its panic.
     fn sys_terminate(&mut self, reason: &crate::raw_gen_server::EtfTerm) -> ServiceTurnStep {
         let inner = Arc::clone(&self.node.core.inner);
         let reason = crate::raw_gen_server::owned_term(&inner, reason);
-        if let Ok(Some(service)) = self.take_service() {
-            let mut ctx = ServiceContext {
-                raw_pid: self.raw_pid,
-                owner: &self.owner,
-                node: &self.node,
-                monitors: &self.monitors,
-                current_from: None,
-                sent: Some(&mut self.sent),
-            };
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                service.terminate(reason.clone(), &mut ctx);
-            }));
+        match self.take_service() {
+            Ok(Some(service)) => {
+                let mut ctx = ServiceContext {
+                    raw_pid: self.raw_pid,
+                    owner: &self.owner,
+                    node: &self.node,
+                    monitors: &self.monitors,
+                    current_from: None,
+                    sent: Some(&mut self.sent),
+                };
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    service.terminate(reason.clone(), &mut ctx);
+                })) {
+                    let mut tmp = RegionOwner::with_capacity(16, 2);
+                    return ServiceTurnStep::Stop {
+                        reason: dreamvm_core_actor::rust_panic_exit_reason(
+                            &mut tmp,
+                            &inner.atoms,
+                            &*payload,
+                        ),
+                    };
+                }
+            }
+            Ok(None) => {}
+            Err(resume_error) => return self.stop_step(&resume_error),
         }
         if reason.as_atom().is_some_and(|a| a.as_str() == "normal") {
             ServiceTurnStep::stop_atom(ATOM_NORMAL)
         } else {
-            match inner.encode_detached(&reason) {
-                Ok(reason) => ServiceTurnStep::Stop { reason },
-                Err(_) => ServiceTurnStep::stop_atom(inner.atoms.intern("system_limit")),
-            }
+            self.stop_step(&reason)
         }
     }
 
@@ -3539,6 +3551,8 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 if fired {
                     self.timeout_generation = 0;
                     self.timeout_after = None;
+                    // The timer delivered this tick and is gone.
+                    self.timeout_timer = None;
                 }
                 Some(fired)
             }

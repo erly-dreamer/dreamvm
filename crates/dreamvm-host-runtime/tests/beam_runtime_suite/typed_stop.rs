@@ -956,19 +956,17 @@ impl dreamvm_host_runtime::AsyncHandleCall<Finish> for PanickingTerminate {
     }
 }
 
-/// `sys:terminate/2` on a serialized service whose `terminate` panics ends
-/// it with the panic, as a stop on a receive timeout does.
-#[test]
-fn a_panicking_serialized_terminate_is_the_sys_terminate_exit_reason() {
+/// Starts `spec` under `name`, casts it `bump` first when `cast_first`, ends
+/// it with `sys:terminate(Name, normal)`, and returns the reason its monitor
+/// reports.
+fn sys_terminate_exit_reason(spec: ServiceSpec, name: &str, cast_first: bool) -> OwnedTerm {
     use dreamvm_host_runtime::{Delivery, ProcessSpec};
 
     let vm = boot();
     let node = vm.node();
     let service = node
-        .spawn_service_blocking(
-            ServiceSpec::typed(|| PanickingTerminate).named("panicking_terminate"),
-        )
-        .expect("serialized service starts");
+        .spawn_service_blocking(spec.named(name))
+        .expect("service starts");
     let (down_tx, down) = std::sync::mpsc::channel();
     let (armed_tx, armed) = std::sync::mpsc::channel();
     let target = service.pid();
@@ -987,11 +985,14 @@ fn a_panicking_serialized_terminate_is_the_sys_terminate_exit_reason() {
     armed
         .recv_timeout(Duration::from_secs(5))
         .expect("monitor armed");
+    if cast_first {
+        service.cast_blocking(atom("bump")).expect("cast");
+    }
     let ok: Atom = sys(
         node,
         "terminate",
         &[
-            OwnedTerm::from_atom(atom("panicking_terminate")),
+            OwnedTerm::from_atom(atom(name)),
             OwnedTerm::from_atom(atom("normal")),
         ],
     );
@@ -999,10 +1000,103 @@ fn a_panicking_serialized_terminate_is_the_sys_terminate_exit_reason() {
     let reason = down
         .recv_timeout(Duration::from_secs(5))
         .expect("the service exits");
-    let (tag, _message): (Atom, OwnedTerm) = reason.decode().expect("{rust_panic, Message}");
-    assert_eq!(tag, atom("rust_panic"));
     drop(service);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    reason
+}
+
+/// `sys:terminate/2` on a serialized service whose `terminate` panics ends
+/// it with the panic, as a stop on a receive timeout does.
+#[test]
+fn a_panicking_serialized_terminate_is_the_sys_terminate_exit_reason() {
+    let reason = sys_terminate_exit_reason(
+        ServiceSpec::typed(|| PanickingTerminate),
+        "panicking_terminate",
+        false,
+    );
+    let (tag, _message): (Atom, OwnedTerm) = reason.decode().expect("{rust_panic, Message}");
+    assert_eq!(tag, atom("rust_panic"));
+}
+
+/// A synchronous service whose `terminate` panics.
+struct SyncPanickingTerminate;
+
+impl TypedGenServer for SyncPanickingTerminate {
+    type Calls = Finish;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn terminate(self, _reason: OwnedTerm, _context: &mut ServiceContext<'_>) {
+        panic!("terminate panicked");
+    }
+}
+
+impl HandleCall<Finish> for SyncPanickingTerminate {
+    fn handle_call(&mut self, _: Finish, _: &mut ServiceContext<'_>) -> TypedCallReply<Atom, Self> {
+        TypedCallReply::Reply(atom("finished"))
+    }
+}
+
+/// `sys:terminate/2` on a synchronous service whose `terminate` panics ends it
+/// with the panic, as a stop from a callback does.
+#[test]
+fn a_panicking_sync_terminate_is_the_sys_terminate_exit_reason() {
+    let reason = sys_terminate_exit_reason(
+        ServiceSpec::typed(|| SyncPanickingTerminate),
+        "sync_panicking_terminate",
+        false,
+    );
+    let (tag, _message): (Atom, OwnedTerm) = reason.decode().expect("{rust_panic, Message}");
+    assert_eq!(tag, atom("rust_panic"));
+}
+
+/// Hibernates after every cast and cannot be resumed.
+struct UnresumableCounter;
+
+impl dreamvm_host_runtime::TypedHibernate for UnresumableCounter {
+    type Dormant = ();
+
+    fn hibernate(self) -> Self::Dormant {}
+
+    fn resume((): Self::Dormant) -> Result<Self, OwnedTerm> {
+        Err(OwnedTerm::from_atom(atom("resume_failed")))
+    }
+}
+
+impl TypedGenServer for UnresumableCounter {
+    type Calls = Count;
+    type Cast = Atom;
+    type Info = NoMessage;
+
+    fn handle_cast(
+        &mut self,
+        _: Atom,
+        _: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        dreamvm_host_runtime::TypedAction::Hibernate
+    }
+}
+
+impl HandleCall<Count> for UnresumableCounter {
+    fn handle_call(&mut self, _: Count, _: &mut ServiceContext<'_>) -> TypedCallReply<i64, Self> {
+        TypedCallReply::Reply(0)
+    }
+}
+
+/// `sys:terminate/2` on a dormant service whose state does not resume exits
+/// with the resume error, as `TypedHibernate::resume` documents.
+#[test]
+fn a_failed_resume_is_the_sys_terminate_exit_reason() {
+    let reason = sys_terminate_exit_reason(
+        ServiceSpec::hibernating_typed(
+            || UnresumableCounter,
+            dreamvm_host_runtime::HibernateAfter::Never,
+        ),
+        "unresumable_counter",
+        // The cast makes the service go dormant before the request.
+        true,
+    );
+    assert_eq!(reason.as_atom(), Some(atom("resume_failed")));
 }
 
 /// Atoms that look like the service's own internal messages are ordinary
