@@ -764,9 +764,10 @@ impl Stop {
         let pc = *env.pc;
         let entered = env.module.find_function_by_entry_pc(pc);
         // `hibernate/3` empties the stack and leaves the process at the entry it wakes in.
-        let hibernated = env.cold_suspended.as_ref().is_some_and(|c| c.hibernated)
-            && env.call_frames.is_empty()
-            && entered.is_some();
+        let hibernated = env
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.hibernated == Some(dreamvm_core_actor::Hibernation::DiscardStack));
         let normal_exit = Frame {
             site: Site::NormalExit,
             slots: 0..0,

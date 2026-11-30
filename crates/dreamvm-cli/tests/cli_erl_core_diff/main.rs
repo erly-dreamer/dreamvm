@@ -72,6 +72,7 @@ mod dream_gc_stale_register_diff;
 mod dream_gc_trace_info_diff;
 mod dream_gc_trace_major_tag_diff;
 mod dream_hibernate_into_bif_diff;
+mod dream_hibernate_location_diff;
 mod dream_identity_provenance_lifecycle_diff;
 mod dream_inbound_call_diff;
 mod dream_init_and_config;

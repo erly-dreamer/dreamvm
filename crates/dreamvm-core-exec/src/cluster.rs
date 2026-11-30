@@ -15,11 +15,11 @@ use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, CopyLiteralsPhase, CopyLiteralsReplies,
     CopyLiteralsRequest, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind, FlightRing,
-    HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OriginMonitor,
-    OutboundMsg, PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope,
-    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, TermTooLarge,
-    ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken,
-    TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
+    Hibernation, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry,
+    OriginMonitor, OutboundMsg, PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj,
+    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal,
+    TermTooLarge, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool,
+    TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
     fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
@@ -7487,6 +7487,16 @@ fn eval_one_process_info_item(
                 }
                 list
             }
+            // OTP reports a process in `erlang:hibernate/3` there, with an empty stack.
+            "current_location" if hibernated_without_stack(env) => alloc_tuple_gc(
+                env,
+                &[
+                    RawWord::atom(dreamvm_core_word::ATOM_ERLANG),
+                    RawWord::atom(atoms.intern("hibernate")),
+                    RawWord::small(3),
+                    RawWord::nil(),
+                ],
+            ),
             "current_location" => match env.module.function_containing_pc(pc as u32) {
                 Some(f) => {
                     let loc = crate::beam_ops::frame_location(
@@ -7602,9 +7612,10 @@ fn eval_one_process_info_item(
                     .into(),
             ),
             "current_function" => {
-                // A hibernated process sits in `erlang:hibernate/3` until it wakes; its pc
-                // already names the function it will resume in.
-                let hibernated = env.cold_suspended.as_ref().is_some_and(|c| c.hibernated);
+                // A process in `erlang:hibernate/3` is reported there until it wakes, though
+                // its pc already names the function it will resume in. One in
+                // `erlang:hibernate/0` is in the function that called it.
+                let hibernated = hibernated_without_stack(env);
                 // Another process stopped before a BIF's body is in that BIF.
                 let stopped_bif = (self_status != "running")
                     .then(|| crate::erl_debugger::stopped_before_bif(env))
@@ -7692,6 +7703,7 @@ fn eval_one_process_info_item(
                 }
                 list
             }
+            "current_stacktrace" if hibernated_without_stack(env) => RawWord::nil(),
             "current_stacktrace" => crate::beam_ops::build_current_stacktrace(env, pc),
             "group_leader" => env
                 .heap
@@ -8158,6 +8170,13 @@ fn format_monitors_list(
     list
 }
 
+/// Whether the process waits in `erlang:hibernate/3`, which discarded its stack.
+fn hibernated_without_stack(env: &InterpTurnEnv<'_, '_>) -> bool {
+    env.cold_suspended
+        .as_ref()
+        .is_some_and(|c| c.hibernated == Some(Hibernation::DiscardStack))
+}
+
 fn eval_hibernate<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
     pc: usize,
@@ -8271,7 +8290,7 @@ fn eval_hibernate<'code>(
         return Err(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)));
     }
     let cold = ensure_cold_state(env.cold_suspended);
-    cold.hibernated = true;
+    cold.hibernated = Some(Hibernation::DiscardStack);
     cold.woke_into_bif = is_bif;
     env.enter_module(target_mod);
     *env.active_mod_id = target_mod_id;
@@ -9668,8 +9687,8 @@ impl SchedulerShard {
                 return;
             };
         let cold = actor.exec.cold_suspended.as_deref();
-        let is_hib =
-            cold.is_some_and(|c| c.hibernated) && actor.hot.status == ActorStatus::WaitingRecv;
+        let is_hib = cold.is_some_and(|c| c.hibernated == Some(Hibernation::DiscardStack))
+            && actor.hot.status == ActorStatus::WaitingRecv;
         let parked_bif = cold.and_then(|c| c.parked_bif.as_ref());
         // Skip `CodeServer` lookup + `current_mfa` binary search whenever the actor
         // parks at the same `(active_mod_id, pc)` as its previous turn.
@@ -13157,7 +13176,7 @@ pub struct ActorColdSnapshotMeta {
     pub min_heap_size: u64,
     pub fullsweep_after: Option<u32>,
     pub min_bin_vheap_size: u64,
-    pub hibernated: bool,
+    pub hibernated: Option<Hibernation>,
     pub error_handler: Option<u32>,
     pub sensitive: bool,
 }
@@ -13821,7 +13840,7 @@ impl SimCluster {
             let young_cap = item
                 .cold_meta
                 .as_ref()
-                .filter(|c| c.hibernated)
+                .filter(|c| c.hibernated.is_some())
                 .map_or(64, |_| 8);
             let mut heap =
                 RegionOwner::from_snapshot_old_space(young_cap, item.old_space, lit_snap.clone());

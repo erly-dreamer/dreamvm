@@ -5730,8 +5730,25 @@ pub fn dispatch_mfa_dynamic_with_kernel<'code>(
     fun_atom: u32,
     arity: u8,
     is_tail: bool,
-    kctx: Option<&mut KernelTurnCtx<'_>>,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
+    // `erlang:hibernate/0` is an instruction only where code calls it directly.
+    // Applied, OTP runs its Erlang fallback in `erlang.erl`, so the process waits
+    // inside `erlang:hibernate/0` and returns from it once woken.
+    if arity == 0
+        && mod_atom == ATOM_ERLANG
+        && env.atoms.is_some_and(|a| a.eq_str(fun_atom, "hibernate"))
+        && let Some(entered) = enter_erlang_definition(
+            env,
+            pc,
+            reds,
+            (mod_atom, fun_atom, arity),
+            is_tail,
+            kctx.as_deref_mut(),
+        )
+    {
+        return entered;
+    }
     dispatch_mfa_with_ic_kernel(
         env, pc, reds, mod_atom, fun_atom, arity, is_tail, None, kctx,
     )
@@ -6907,7 +6924,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     *env.reductions_left = *reds;
                     return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
                 }
-                ensure_cold_state(env.cold_suspended).hibernated = true;
+                ensure_cold_state(env.cold_suspended).hibernated =
+                    Some(dreamvm_core_actor::Hibernation::KeepStack);
                 let ok_val = RawWord::atom(dreamvm_core_word::ATOM_OK);
                 let resume_pc = match finish_bif_call_return(env, pc, reds, ok_val, is_tail, kctx) {
                     Ok(Some(npc)) => npc as u32,

@@ -2559,6 +2559,17 @@ pub enum SavedCall {
     Timeout,
 }
 
+/// How a waiting process hibernated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hibernation {
+    /// `erlang:hibernate/0`: the stack is kept, and the call returns `ok` to its
+    /// caller once a message arrives.
+    KeepStack,
+    /// `erlang:hibernate/3`: the stack is gone, and the process wakes in the given
+    /// `Module:Function`. Until then OTP reports it in `erlang:hibernate/3`.
+    DiscardStack,
+}
+
 /// A `trace/3` on other processes waiting for each of them to apply its change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TraceChangeWait {
@@ -2633,7 +2644,8 @@ pub struct ColdSuspendedState {
     /// `process_flag(fullsweep_after, N)`; `None` follows the VM default.
     pub fullsweep_after: Option<u32>,
     pub min_bin_vheap_size: u64,
-    pub hibernated: bool,
+    /// Set while the process waits in `erlang:hibernate/0,3`; cleared when it wakes.
+    pub hibernated: Option<Hibernation>,
     pub suspended_continuations: Vec<SuspendedContinuation, OriginAlloc<Processes>>,
     pub exit_term: Option<DetachedTerm>,
     pub trace_flags: u32,
@@ -2777,7 +2789,7 @@ impl ColdSuspendedState {
                 min_heap_size: 233,
                 fullsweep_after: None,
                 min_bin_vheap_size: 46_422,
-                hibernated: false,
+                hibernated: None,
                 suspended_continuations: Vec::new_in(OriginAlloc::new()),
                 exit_term: None,
                 trace_flags: 0,
@@ -3318,7 +3330,7 @@ impl Actor {
                 .exec
                 .cold_suspended
                 .as_ref()
-                .is_some_and(|c| c.hibernated)
+                .is_some_and(|c| c.hibernated.is_some())
     }
 
     /// Reclaims pre-reserved JIT frame/IC/`x_ext` slack on initial `WaitingRecv` park or
@@ -4269,7 +4281,7 @@ impl Actor {
                 if cold.process_info_wait.is_some() || cold.trace_change_wait.is_some() {
                     return true;
                 }
-                if cold.hibernated {
+                if cold.hibernated.is_some() {
                     return false;
                 }
             }
@@ -4309,7 +4321,7 @@ impl Actor {
         if let Some(cold) = self.exec.cold_suspended.as_mut()
             && self.hot.status != ActorStatus::Suspended
         {
-            cold.hibernated = false;
+            cold.hibernated = None;
         }
         match self.hot.status {
             ActorStatus::WaitingRecv => {
@@ -4363,8 +4375,8 @@ impl Actor {
         ) {
             return;
         }
-        if cold.hibernated {
-            cold.hibernated = false;
+        if cold.hibernated.is_some() {
+            cold.hibernated = None;
         } else if self.is_clauseless_beam_wait() {
             return;
         }
@@ -5331,13 +5343,13 @@ mod tests {
         let mut actor = Actor::new_beam(pid, code, 16, 0);
         actor.hot.status = ActorStatus::Suspended;
         let mut cold = ColdSuspendedState::new_empty();
-        cold.hibernated = true;
+        cold.hibernated = Some(Hibernation::DiscardStack);
         cold.suspend_prior_status = ActorStatus::WaitingRecv;
         actor.exec.cold_suspended = Some(cold);
 
         assert!(!actor.wake_on_message(&mut LocalTimerWheel::new(0)));
         let cold = actor.exec.cold_suspended.as_ref().unwrap();
-        assert!(!cold.hibernated);
+        assert_eq!(cold.hibernated, None);
         assert_eq!(cold.suspend_prior_status, ActorStatus::Runnable);
     }
 
@@ -5876,12 +5888,12 @@ mod tests {
             assert_eq!(beam.ic_table.as_ptr(), ic_ptr);
         }
 
-        // Explicit `hibernate` (`cold.hibernated = true`) re-enables compaction!
+        // Explicit `hibernate` (`cold.hibernated` set) re-enables compaction!
         actor
             .exec
             .cold_suspended
             .get_or_insert_with(ColdSuspendedState::new_empty)
-            .hibernated = true;
+            .hibernated = Some(Hibernation::KeepStack);
         assert!(actor.should_compact_parked_beam_slack());
         actor.compact_parked_beam_slack();
         if let ExecutionHome::Beam(beam) = &actor.exec.home {

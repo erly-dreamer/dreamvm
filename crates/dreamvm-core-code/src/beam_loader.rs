@@ -846,6 +846,12 @@ fn insn_word_count(
             };
             Ok(items.len())
         }
+        // A tail call of `erlang:hibernate/0` becomes call, `[deallocate]`, return.
+        "call_ext_only" if calls_hibernate_0(insn.args.get(1)) => Ok(2),
+        "call_ext_last" if calls_hibernate_0(insn.args.get(1)) => {
+            let dealloc = tail_dealloc(insn.args.get(2), insn.op.name)?;
+            Ok(if dealloc > 0 { 3 } else { 2 })
+        }
         "call_last" | "call_ext_last" => {
             let dealloc = tail_dealloc(insn.args.get(2), insn.op.name)?;
             Ok(if dealloc > 0 { 2 } else { 1 })
@@ -2026,6 +2032,27 @@ impl<'a> LowerCtx<'a> {
                 }
                 self.insns
                     .push(Insn::pack_ri32(Opcode::BCallOnly, arity, 0, target_pc));
+            }
+
+            // `erlang:hibernate/0` waits in its caller and then returns `ok` to it, so a
+            // tail call of it waits before the caller's frame goes, as OTP's loader
+            // rewrites it (`call_ext_only` and `call_ext_last` of `erlang:hibernate/0` in
+            // `erts/emulator/beam/emu/ops.tab`). Waiting after the return would report the
+            // wrong current function, and with no caller left would end the process.
+            "call_ext_only" | "call_ext_last" if calls_hibernate_0(args.get(1)) => {
+                let arity = extract_arity(args.first(), op)?;
+                let (m, f, a) = self.extract_ext_func(args.get(1), op)?;
+                let ext_idx = self.intern_ext_call(m, f, a);
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BCallExt, arity, 0, ext_idx));
+                if op == "call_ext_last" {
+                    let dealloc = tail_dealloc(args.get(2), op)?;
+                    if dealloc > 0 {
+                        self.insns
+                            .push(Insn::pack_rrr(Opcode::BDeallocate, 0, dealloc, 0, 0));
+                    }
+                }
+                self.insns.push(Insn::pack_rrr(Opcode::BReturn, 0, 0, 0, 0));
             }
 
             "call_ext" | "call_ext_only" => {
@@ -4052,6 +4079,15 @@ fn y_reg_index(index: u32) -> Result<u16, BeamLoadError> {
         return Err(BeamLoadError::RegOutOfRange { kind: "Y", index });
     }
     Ok(index as u16)
+}
+
+/// Whether a call operand names `erlang:hibernate/0`.
+fn calls_hibernate_0(arg: Option<&Operand>) -> bool {
+    matches!(
+        arg,
+        Some(Operand::ExtFunc { module, function, arity: 0 })
+            if module.as_str() == "erlang" && function.as_str() == "hibernate"
+    )
 }
 
 fn tail_dealloc(arg: Option<&Operand>, op: &'static str) -> Result<u16, BeamLoadError> {

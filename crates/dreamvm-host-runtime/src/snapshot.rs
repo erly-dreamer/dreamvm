@@ -19,8 +19,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use dreamvm_core_actor::{
-    ActorStatus, INLINE_X_REGS, MAX_X_REGS, MonitorEntry, OriginMonitor, RECV_MARKER_SLOTS,
-    RecvMarkerSlot,
+    ActorStatus, Hibernation, INLINE_X_REGS, MAX_X_REGS, MonitorEntry, OriginMonitor,
+    RECV_MARKER_SLOTS, RecvMarkerSlot,
 };
 use dreamvm_core_code::snapshot_codec::{
     BootSlotEntry, CodeServerRestoreInput, decode_module_meta, encode_module_meta,
@@ -52,7 +52,7 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -2563,7 +2563,11 @@ fn encode_actor_meta(out: &mut Vec<u8>, a: &ActorBootRecord) {
             write_u64(out, cm.min_heap_size);
             write_opt_u32(out, cm.fullsweep_after);
             write_u64(out, cm.min_bin_vheap_size);
-            write_bool(out, cm.hibernated);
+            out.push(match cm.hibernated {
+                None => 0,
+                Some(Hibernation::KeepStack) => 1,
+                Some(Hibernation::DiscardStack) => 2,
+            });
             write_opt_u32(out, cm.error_handler);
             write_bool(out, cm.sensitive);
         }
@@ -2717,7 +2721,16 @@ fn decode_actor_meta(
         let min_heap_size = cur.read_u64()?;
         let fullsweep_after = cur.read_opt_u32()?;
         let min_bin_vheap_size = cur.read_u64()?;
-        let hibernated = cur.read_bool()?;
+        let hibernated = match cur.read_u8()? {
+            0 => None,
+            1 => Some(Hibernation::KeepStack),
+            2 => Some(Hibernation::DiscardStack),
+            other => {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "unknown hibernation kind {other}"
+                )));
+            }
+        };
         let error_handler = cur.read_opt_u32()?;
         let sensitive = cur.read_bool()?;
         Some(ActorColdSnapshotMeta {
