@@ -159,8 +159,7 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
     };
     let prepared = prepare_pattern(&native_pattern, flags);
     let (unicode, newline, _) = leading_metadata(&prepared.source, flags);
-    let has_run_limits = flags.match_limit.is_some_and(|n| n > 0)
-        || flags.match_limit_recursion.is_some_and(|n| n > 0);
+    let has_run_limits = flags.match_limit.is_some() || flags.match_limit_recursion.is_some();
     let mut builder = RegexBuilder::new();
     builder
         .caseless(flags.case_insensitive)
@@ -170,9 +169,6 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         // is exact here -- unlike the fancy path, which reimplements it because
         // the `regex`-crate flag diverges.
         .extended(flags.ignore_whitespace)
-        // `\w`/`\d`/`\s` stay ASCII-only unless `ucp`, matching OTP/PCRE2's
-        // default even under UTF.
-        .ucp(flags.ucp)
         .utf(flags.unicode)
         .jit_if_available(!has_run_limits);
     let build = |prepared: &Prepared| {
@@ -242,12 +238,32 @@ fn native_pattern<'a>(
             origin
                 .try_reserve(capacity)
                 .map_err(|_| RegexError::Allocation)?;
+            // Under `extended`, a raw NEL outside a class is pattern whitespace
+            // or, with the `any` newline, the end of a `#` comment. Escaping it
+            // would make it a literal, so write what PCRE2 would read it as.
+            let mut nel = Vec::new();
+            if flags.ignore_whitespace
+                && let Some(newline) = leading_metadata(source, flags).1
+            {
+                let mut char_at = 0;
+                for (_, lexeme) in super::lexemes(source, Some(newline)) {
+                    let chars = lexeme.chars().count();
+                    if lexeme == "\u{85}" {
+                        nel.push((char_at, ""));
+                    } else if lexeme.starts_with('#') && lexeme.ends_with('\u{85}') {
+                        nel.push((char_at + chars - 1, "\n"));
+                    }
+                    char_at += chars;
+                }
+            }
             let mut quoted = false;
             let mut position = 0;
             while position < bytes.len() {
                 let start = position;
                 let byte = bytes[position];
-                if byte >= 128 {
+                if let Ok(mark) = nel.binary_search_by_key(&position, |&(at, _)| at) {
+                    escaped.push_str(nel[mark].1);
+                } else if byte >= 128 {
                     if quoted {
                         escaped.push_str(r"\E");
                     }
@@ -384,14 +400,20 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> Prepared {
     if flags.notempty {
         out.push_str("(*NOTEMPTY)");
     }
-    if flags.match_limit.is_some_and(|n| n > 0)
-        || flags.match_limit_recursion.is_some_and(|n| n > 0)
-    {
+    // `\w`/`\d`/`\s` stay ASCII-only unless `ucp`, matching OTP/PCRE2's
+    // default even under UTF. The builder's `ucp` setter would also force
+    // UTF, so the option is the start directive instead.
+    if flags.ucp {
+        out.push_str("(*UCP)");
+    }
+    // A zero limit goes to PCRE2 like any other: it still reports `nomatch`
+    // when no candidate start exists and checks the subject first.
+    if flags.match_limit.is_some() || flags.match_limit_recursion.is_some() {
         out.push_str("(*NO_JIT)");
-        if let Some(n) = flags.match_limit.filter(|&n| n > 0) {
+        if let Some(n) = flags.match_limit {
             let _ = write!(out, "(*LIMIT_MATCH={n})");
         }
-        if let Some(n) = flags.match_limit_recursion.filter(|&n| n > 0) {
+        if let Some(n) = flags.match_limit_recursion {
             let _ = write!(out, "(*LIMIT_DEPTH={n})");
         }
     }
@@ -515,15 +537,8 @@ fn spans_at(
 /// else one byte. `None` at EOS. `at` is a match boundary in a subject PCRE2
 /// has already validated as UTF-8, so the lead byte gives the width.
 fn next_char_pos(subject: &[u8], at: usize, unicode: bool) -> Option<usize> {
-    let lead = *subject.get(at)?;
-    let width = match lead {
-        _ if !unicode => 1,
-        0xf0.. => 4,
-        0xe0.. => 3,
-        0xc0.. => 2,
-        _ => 1,
-    };
-    Some(at + width)
+    let width = super::utf8_lead_width(subject.get(at..)?)?;
+    Some(at + if unicode { width } else { 1 })
 }
 
 /// Let PCRE2 try nonempty alternatives before advancing the search. As on
@@ -583,21 +598,6 @@ pub(super) fn run_selected(
     opts: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
-    if opts.match_limit == Some(0) || opts.match_limit_recursion == Some(0) {
-        // PCRE2 checks the subject's UTF-8 and the start offset before it
-        // counts any limit, so those errors win over a zero limit.
-        if prog.unicode
-            && std::str::from_utf8(subject)
-                .map_or(true, |subject| !subject.is_char_boundary(opts.offset))
-        {
-            return Err(WorkerFailure::Badarg);
-        }
-        return Ok(if opts.match_limit == Some(0) {
-            RunResult::MatchLimit
-        } else {
-            RunResult::MatchLimitRecursion
-        });
-    }
     let spec = resolve_spec(&opts.capture_spec, prog);
     let mut locs = prog.regex.capture_locations();
     #[cfg(test)]
@@ -1057,25 +1057,22 @@ mod tests {
             },
             "{error,match_limit_recursion}",
         );
-        check(
-            "a",
-            b"a",
-            CompileFlags::default(),
-            RunOptions {
-                match_limit: Some(0),
-                ..RunOptions::default()
-            },
-            "{error,match_limit}",
-        );
-        check(
-            "a",
-            b"a",
-            CompileFlags::default(),
-            RunOptions {
-                match_limit_recursion: Some(0),
-                ..RunOptions::default()
-            },
-            "{error,match_limit_recursion}",
-        );
+        // A zero limit is PCRE2's own: a possible match hits it, while a
+        // subject with no candidate start is simply no match.
+        for (subject, expected) in [(&b"a"[..], "{error,match_limit}"), (b"b", "nomatch")] {
+            check(
+                "a",
+                subject,
+                CompileFlags {
+                    match_limit: Some(0),
+                    ..CompileFlags::default()
+                },
+                RunOptions {
+                    match_limit: Some(0),
+                    ..RunOptions::default()
+                },
+                expected,
+            );
+        }
     }
 }
