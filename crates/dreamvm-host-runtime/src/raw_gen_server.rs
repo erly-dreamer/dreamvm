@@ -2098,9 +2098,6 @@ mod timeout_timer_tests {
                 EtfTerm::Atom(a) if a.as_str() == "arm" => call.reply_timeout(reply, state, 60_000),
                 // A map with a repeated key is not a term the VM can build.
                 EtfTerm::Atom(a) if a.as_str() == "unbuildable" => call.reply(unbuildable(), state),
-                EtfTerm::Atom(a) if a.as_str() == "stop_unbuildable" => {
-                    call.stop(unbuildable(), EtfTerm::Atom(Atom::known("normal")), state)
-                }
                 _ => call.reply(reply, state),
             }
         }
@@ -2112,10 +2109,6 @@ mod timeout_timer_tests {
         fn handle_info(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
             Action::Continue { state }
         }
-
-        fn terminate(_reason: &EtfTerm, _state: (), _context: &mut Context<'_>) {
-            TERMINATES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
     }
 
     /// A map with a repeated key, which the VM cannot build.
@@ -2124,8 +2117,37 @@ mod timeout_timer_tests {
         EtfTerm::Map(vec![(key.clone(), EtfTerm::Nil), (key, EtfTerm::Nil)])
     }
 
-    /// How many times [`Arming`]'s `terminate` ran.
-    static TERMINATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// How many times [`StopsUnbuildable`]'s `terminate` ran. Only one test
+    /// starts that server, so the count is its own even when tests share a
+    /// process.
+    static STOP_TERMINATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Answers every call by stopping with a reply the VM cannot build.
+    struct StopsUnbuildable;
+
+    impl GenServer for StopsUnbuildable {
+        type State = ();
+
+        fn init(_args: EtfTerm) -> Result<(), EtfTerm> {
+            Ok(())
+        }
+
+        fn handle_call(state: (), call: Call, _context: &mut Context<'_>) -> CallReply<()> {
+            call.stop(unbuildable(), EtfTerm::Atom(Atom::known("normal")), state)
+        }
+
+        fn handle_cast(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+            Action::Continue { state }
+        }
+
+        fn handle_info(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+            Action::Continue { state }
+        }
+
+        fn terminate(_reason: &EtfTerm, _state: (), _context: &mut Context<'_>) {
+            STOP_TERMINATES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 
     /// A request that is just an atom.
     struct Ask(&'static str);
@@ -2173,15 +2195,15 @@ mod timeout_timer_tests {
         let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
         let service = vm
             .node()
-            .spawn_service_blocking(ServiceSpec::gen_server::<Arming>(EtfTerm::Nil))
+            .spawn_service_blocking(ServiceSpec::gen_server::<StopsUnbuildable>(EtfTerm::Nil))
             .expect("raw service starts");
-        let answer = service.call_blocking(Ask("stop_unbuildable"), Duration::from_secs(5));
+        let answer = service.call_blocking(Ask("stop"), Duration::from_secs(5));
         assert!(
             matches!(&answer, Err(crate::sdk::CallError::ServerDown(reason))
                 if reason.as_atom() == Some(Atom::known("system_limit"))),
             "{answer:?}"
         );
-        assert_eq!(TERMINATES.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(STOP_TERMINATES.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = vm.stop_blocking();
     }
 
