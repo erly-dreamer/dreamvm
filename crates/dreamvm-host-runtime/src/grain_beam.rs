@@ -12,13 +12,11 @@
 //! - rolling `v1 -> v2` `upcast/2` + `upcast_entry/2` + background `rewrite/1`,
 //! - polyglot `Rust <-> Erlang/Elixir` grain calls locally and across multi-node clusters.
 
-#[cfg(feature = "tokio")]
-use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use dreamvm_bif_macro::bif;
@@ -74,17 +72,38 @@ pub(crate) struct BeamVmAttachment {
     pub dir: Weak<PidSlotDirectory>,
     pub code_view: CodeServerView,
     pub nodes: Weak<NodeIdentityTable>,
+    pub exit_watch: Arc<GrainExitWatch>,
+}
+
+/// The grain host that a VM's process exits report to: set when the host starts its first
+/// BEAM grain activation on that VM. Until then an exit costs one empty load.
+#[derive(Default)]
+pub(crate) struct GrainExitWatch(OnceLock<Weak<GrainHost>>);
+
+impl GrainExitWatch {
+    /// The VM's process `pid` has exited: retire the grain activation it ran, if any, so
+    /// the mail it never ran is answered now.
+    pub(crate) fn on_process_exit(&self, pid: RawWord) {
+        if let Some(host) = self.0.get().and_then(Weak::upgrade)
+            && let Some(actor) = host.beam.actor_for_pid(pid)
+        {
+            host.retire_exited_beam_actor(&actor);
+        }
+    }
 }
 
 static BEAM_VM_ATTACHMENTS: LazyLock<RwLock<HashMap<usize, BeamVmAttachment>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+/// Register a VM for its grain host to find, and return the watch its process exits report
+/// to.
 pub(crate) fn register_beam_vm_attachment(
     atoms: &Arc<AtomTable>,
     dir: &Arc<PidSlotDirectory>,
     code_view: CodeServerView,
     nodes: &Arc<NodeIdentityTable>,
-) {
+) -> Arc<GrainExitWatch> {
+    let exit_watch = Arc::new(GrainExitWatch::default());
     let key = core::ptr::from_ref(atoms.as_ref()) as usize;
     let mut map = BEAM_VM_ATTACHMENTS
         .write()
@@ -97,8 +116,10 @@ pub(crate) fn register_beam_vm_attachment(
             dir: Arc::downgrade(dir),
             code_view,
             nodes: Arc::downgrade(nodes),
+            exit_watch: Arc::clone(&exit_watch),
         },
     );
+    exit_watch
 }
 
 /// Forgets the attachment of a VM that is shutting down. The attachment holds the VM's
@@ -504,10 +525,6 @@ pub(crate) struct BeamGrainState {
     actors_by_pid: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
     actors_by_token: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
     stubs: Mutex<HashMap<GrainKey, u64>>,
-    /// Every activation started while the host's ticker runs, visited a few at a time so
-    /// that one whose process exited is retired without waiting for its next call.
-    #[cfg(feature = "tokio")]
-    exit_sweep: Mutex<VecDeque<Weak<BeamGrainActor>>>,
 }
 
 impl BeamGrainState {
@@ -521,8 +538,6 @@ impl BeamGrainState {
             actors_by_pid: Mutex::new(HashMap::new()),
             actors_by_token: Mutex::new(HashMap::new()),
             stubs: Mutex::new(HashMap::new()),
-            #[cfg(feature = "tokio")]
-            exit_sweep: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -1270,8 +1285,9 @@ fn deliver_env_signal_to_actor(
 
 /// Signal admitted envelope `env_id` to `actor`, whose cell lock the caller has released.
 /// When its process has exited, the envelope never runs: it is taken back and answered
-/// with [`GrainError::GrainNotFound`] at once, so its caller routes it again rather than
-/// waiting for the activation to be retired.
+/// with [`GrainError::GrainNotFound`] at once, so its caller routes it again. This covers
+/// an envelope admitted after the process exited but before its exit retired the
+/// activation.
 fn signal_or_withdraw(
     host: &GrainHost,
     atoms: &AtomTable,
@@ -1625,13 +1641,13 @@ fn spawn_beam_grain_actor_process(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(init_token, Arc::clone(&actor));
-    #[cfg(feature = "tokio")]
-    if host.runs_ticker() {
-        host.beam
-            .exit_sweep
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(Arc::downgrade(&actor));
+    // The VM's process exits retire this activation's grain once its process is gone.
+    if let Some(attached) = BEAM_VM_ATTACHMENTS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(core::ptr::from_ref(atoms) as usize))
+    {
+        let _ = attached.exit_watch.0.get_or_init(|| Arc::downgrade(host));
     }
 
     let mod_atom = atoms.intern("dreamvm_grain");
@@ -1720,85 +1736,6 @@ impl GrainHost {
                 .get_mut(&actor.key)
         {
             workers.retain(|w| w.init_token != actor.init_token);
-        }
-    }
-
-    /// Visit the next few running activations in turn and retire those whose process exited.
-    /// Each call checks a fixed number of activations however many are resident; entries
-    /// for activations that already left are dropped as they come up, once each.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn sweep_exited_beam_actors(&self) {
-        const PER_SWEEP: usize = 16;
-        let mut visited = 0;
-        while visited < PER_SWEEP {
-            let Some(next) = self
-                .beam
-                .exit_sweep
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop_front()
-            else {
-                return;
-            };
-            // An activation that is gone, or has left the registries, needs no more visits.
-            let Some(actor) = next.upgrade() else {
-                continue;
-            };
-            if self.beam.actor_for_token(actor.init_token).is_none() {
-                continue;
-            }
-            visited += 1;
-            if self.beam_actor_runs(&actor) {
-                self.beam
-                    .exit_sweep
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push_back(next);
-            } else {
-                self.retire_exited_beam_actor(&actor);
-            }
-        }
-    }
-
-    /// Answer the merges queued on or running in an exited activation of `key`, which will
-    /// never run them, with [`GrainError::GrainNotFound`], so their requests are routed
-    /// again. Checks `first`, the activation a request went to, and the key's resident now,
-    /// which a stopping `first` handed the request on to.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn withdraw_exited_beam_merges(&self, key: &GrainKey, first: &Arc<BeamGrainActor>) {
-        let current = self
-            .beam
-            .residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .cloned();
-        for actor in core::iter::once(Arc::clone(first)).chain(current) {
-            if self.beam_actor_runs(&actor) {
-                continue;
-            }
-            let withdrawn: Vec<ReplyResponder> = {
-                let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-                let merge_ids: Vec<u64> = cell
-                    .envelopes
-                    .iter()
-                    .filter(|(_, kind)| matches!(kind, BeamInboundKind::Merge { .. }))
-                    .map(|(id, _)| *id)
-                    .collect();
-                let queued =
-                    merge_ids
-                        .into_iter()
-                        .filter_map(|id| match cell.envelopes.remove(&id) {
-                            Some(BeamInboundKind::Merge { done, .. }) => Some(done),
-                            _ => None,
-                        });
-                let mut withdrawn: Vec<ReplyResponder> = queued.collect();
-                withdrawn.extend(cell.live_merge.take().map(|merge| merge.done));
-                withdrawn
-            };
-            for done in withdrawn {
-                done.resolve(Err(GrainError::GrainNotFound));
-            }
         }
     }
 
@@ -8139,8 +8076,8 @@ kill() ->
     receive {'DOWN', Ref, process, Pid, _} -> ok after 2000 -> still_running end.
 "#;
 
-    /// A call admitted to an activation whose process has already exited is answered with
-    /// `GrainNotFound` at once, instead of waiting until the activation is retired.
+    /// A call sent to an activation whose process has already exited is answered with
+    /// `GrainNotFound` at once.
     #[test]
     fn a_call_to_an_exited_activation_is_answered_at_once() {
         let mut vm = super::test_vm::boot_probe("undeliverable_probe", PROBE);

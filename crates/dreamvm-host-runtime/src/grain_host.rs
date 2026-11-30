@@ -7063,12 +7063,6 @@ impl GrainHost {
         host
     }
 
-    /// Whether this host's ticker runs: it has a Tokio runtime for its periodic upkeep.
-    #[cfg(all(feature = "tokio", feature = "beam-core"))]
-    pub(crate) fn runs_ticker(&self) -> bool {
-        self.tokio_handle.get().is_some()
-    }
-
     /// Run async grains and automatic reminder and idle maintenance on the current Tokio
     /// runtime when this host has none yet.
     #[cfg(feature = "tokio")]
@@ -7202,8 +7196,6 @@ impl GrainHost {
                 }
                 strong.tick_due_reminders(current_epoch_ms());
                 strong.sweep_idle_grains(current_monotonic_ms());
-                #[cfg(feature = "beam-core")]
-                strong.sweep_exited_beam_actors();
             }
         });
     }
@@ -7700,17 +7692,14 @@ impl GrainHost {
     /// a call that runs after the turns admitted before it. One that is still starting merges
     /// once it has started, which merges the branches stored by then. Answers with the number
     /// this request merged, or the error that stopped the main copy or failed the merge. A
-    /// main copy whose process has exited never answers, so its merges are withdrawn and,
-    /// when `activate` is set, the merge goes to a new activation.
+    /// main copy whose process exits is retired at once, which answers its merges, and when
+    /// `activate` is set the merge goes to a new activation.
     #[cfg(all(feature = "beam-core", feature = "tokio"))]
     async fn merge_beam_on_this_node(
         self: &Arc<Self>,
         key: &GrainKey,
         activate: bool,
     ) -> Result<Option<usize>, GrainError> {
-        /// How often a merge checks that the process it waits on is still running.
-        const EXIT_CHECK: Duration = Duration::from_millis(50);
-
         if !self.quorum.has_quorum() {
             return Err(GrainError::MinorityPartition);
         }
@@ -7732,7 +7721,7 @@ impl GrainHost {
             if actor.branch.is_some() {
                 return Err(GrainError::MinorityPartition);
             }
-            let (done, mut merged) = ReplyResponder::new_async();
+            let (done, merged) = ReplyResponder::new_async();
             self.enqueue_envelope_to_beam_actor(
                 &actor,
                 GrainEnvelope::MergeBranches {
@@ -7741,12 +7730,8 @@ impl GrainHost {
                     activate,
                 },
             );
-            let reply = loop {
-                tokio::select! {
-                    reply = &mut merged => break reply.unwrap_or(Err(GrainError::GrainNotFound)),
-                    () = tokio::time::sleep(EXIT_CHECK) => self.withdraw_exited_beam_merges(key, &actor),
-                }
-            };
+            // A main copy whose process exits answers the merge as it is retired.
+            let reply = merged.await.unwrap_or(Err(GrainError::GrainNotFound));
             match reply {
                 // It stopped before it merged: leave the grain to the caller's routing, or
                 // merge into the activation that replaces it.

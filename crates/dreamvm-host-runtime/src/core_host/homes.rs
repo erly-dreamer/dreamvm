@@ -7777,6 +7777,9 @@ pub(crate) struct HostBeamSubsystems {
     signal_traps: ProcessSignalTraps,
     /// Where `prim_tty` writes on this VM's scheduler threads: the host writer.
     tty_output: dreamvm_bif_stdlib::prim_tty_nif::TtyOutput,
+    /// Retires the grain activation of a BEAM process that exits.
+    #[cfg(feature = "grains")]
+    grain_exits: Arc<crate::grain_beam::GrainExitWatch>,
 }
 
 #[cfg(feature = "beam-core")]
@@ -7968,6 +7971,8 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
         }
+        #[cfg(feature = "grains")]
+        self.grain_exits.on_process_exit(dead_pid);
         dreamvm_nif::typed_bif::on_actor_exit_dirty_bif(self.resources.table_id(), dead_pid);
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
@@ -8586,7 +8591,7 @@ impl CoreVm {
             }
             let dir = Arc::clone(&pool.dir);
             #[cfg(feature = "grains")]
-            crate::grain_beam::register_beam_vm_attachment(
+            let grain_exits = crate::grain_beam::register_beam_vm_attachment(
                 &atoms,
                 &dir,
                 pool.code_server_view(),
@@ -8930,6 +8935,8 @@ impl CoreVm {
                     let cs = Arc::clone(&cs_arc);
                     Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
                 },
+                #[cfg(feature = "grains")]
+                grain_exits,
             });
             dir.set_subsystems(Some(
                 Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>

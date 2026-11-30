@@ -3185,9 +3185,10 @@ release() ->
     assert_eval_ok(&mut vm, "held_evict", "release");
 }
 
-/// A grain process killed by another process does not leave its callers waiting: once the
-/// grain is next resolved, the call it was running fails and is not retried, the call queued
-/// behind it gets `grain_not_found`, and a new activation serves the key.
+/// A grain process killed by another process does not leave its callers waiting: as soon as
+/// it exits, the call it was running fails and is not retried and the call queued behind it
+/// gets `grain_not_found`, with no later call or periodic check needed. A new activation
+/// then serves the key.
 #[test]
 fn beam_killed_grain_answers_its_callers() {
     let source = r#"
@@ -3215,11 +3216,11 @@ run() ->
     Ref = erlang:monitor(process, Grain),
     exit(Grain, kill),
     receive {'DOWN', Ref, process, Grain, killed} -> ok after 2000 -> erlang:error(alive) end,
-    0 = dreamvm_grain:call(Key, get, 2000),
     {error, {handoff_failed, _}} =
         receive {first, R1} -> R1 after 2000 -> erlang:error(first_waits) end,
     {error, grain_not_found} =
         receive {second, R2} -> R2 after 2000 -> erlang:error(second_waits) end,
+    0 = dreamvm_grain:call(Key, get, 2000),
     ok.
 
 wait_waiting(Pid, 0) -> erlang:error({not_waiting, erlang:process_info(Pid, status)});

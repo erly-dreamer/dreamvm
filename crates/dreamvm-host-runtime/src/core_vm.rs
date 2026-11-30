@@ -1429,7 +1429,7 @@ impl VmIsolate {
             CoreClusterBackend::Multi(pool) => pool.code_server_view(),
         };
         #[cfg(feature = "grains")]
-        crate::grain_beam::register_beam_vm_attachment(
+        let grain_exits = crate::grain_beam::register_beam_vm_attachment(
             &atoms,
             &dir,
             code_view.clone(),
@@ -1504,6 +1504,8 @@ impl VmIsolate {
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
             ext_hooks: std::sync::OnceLock::new(),
+            #[cfg(feature = "grains")]
+            grain_exits,
             os_signal_scope: RwLock::new(None),
             vm_context,
             memory_quota: vm_quota,
@@ -1570,7 +1572,7 @@ impl VmIsolate {
         dir.set_process_limit(config.process_limit.0);
         let code_view = sim.code_server_view();
         #[cfg(feature = "grains")]
-        crate::grain_beam::register_beam_vm_attachment(
+        let grain_exits = crate::grain_beam::register_beam_vm_attachment(
             &atoms,
             &dir,
             code_view.clone(),
@@ -1653,6 +1655,8 @@ impl VmIsolate {
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
             ext_hooks: std::sync::OnceLock::new(),
+            #[cfg(feature = "grains")]
+            grain_exits,
             os_signal_scope: RwLock::new(None),
             vm_context,
             memory_quota: None,
@@ -4327,6 +4331,9 @@ struct CoreVmSubsystems {
     /// Upper-layer hooks, such as distribution, installed at most once
     /// so every process exit reads them without a lock.
     ext_hooks: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
+    /// Retires the grain activation of a BEAM process that exits.
+    #[cfg(feature = "grains")]
+    grain_exits: Arc<crate::grain_beam::GrainExitWatch>,
     /// Set once this VM claims the process's OS signals.
     os_signal_scope: RwLock<Option<dreamvm_resources::os_signal::OsSignalScope>>,
     /// Settings, services, accounting, and environment this VM's code reads.
@@ -4527,6 +4534,8 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
         }
+        #[cfg(feature = "grains")]
+        self.grain_exits.on_process_exit(dead_pid);
         dreamvm_nif::typed_bif::on_actor_exit_dirty_bif(self.resources.table_id(), dead_pid);
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
