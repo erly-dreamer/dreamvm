@@ -29,70 +29,63 @@ use support::TempDir;
 
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn tempdir() -> TempDir {
     support::tempdir("ramfile-test")
 }
 
-/// Run a command with a wall-clock timeout. Returns `(stdout, code)`; a
-/// timed-out process is killed and reported as `("<TIMEOUT>", -2)` so a hang
-/// (the pre-fix behaviour) is a loud, deterministic failure rather than a
-/// stalled test run.
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> (String, i32) {
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn().expect("spawn child");
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            let mut out = String::new();
-            if let Some(mut so) = child.stdout.take() {
-                use std::io::Read;
-                let _ = so.read_to_string(&mut out);
-            }
-            return (out, status.code().unwrap_or(-1));
-        }
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return ("<TIMEOUT>".to_string(), -2);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+/// Run `cmd` bounded. A hang (the pre-fix behaviour) is killed with its process
+/// group and reported by `timed_out`, a loud failure rather than a stalled run.
+fn run_escript(cmd: Command) -> support::Run {
+    support::run_bounded(cmd, Duration::from_secs(30))
 }
 
-fn run_otp(otp_root: &Path, script: &Path) -> (String, i32) {
+fn run_otp(otp_root: &Path, script: &Path) -> support::Run {
     let mut cmd = Command::new(otp_root.join("bin").join("escript"));
     cmd.arg(script);
-    run_with_timeout(cmd, Duration::from_secs(30))
+    run_escript(cmd)
 }
 
-fn run_dream(otp_root: &Path, script: &Path) -> (String, i32) {
+fn run_dream(otp_root: &Path, script: &Path) -> support::Run {
     let mut cmd = Command::new(support::dream_bin());
     cmd.arg("escript")
         .arg(script)
         .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    run_with_timeout(cmd, Duration::from_secs(30))
+    run_escript(cmd)
 }
 
-/// Write `body` as an escript, then assert DREAM's stdout + exit code match
-/// OTP-29's on the same script.
+/// Placeholder in a script body for the archive path; each engine gets its own.
+const ARCHIVE: &str = "@ARCHIVE@";
+
+/// Write `body` as an escript per engine (with [`ARCHIVE`] bound to that
+/// engine's own file), then assert both finish cleanly and DREAM's stdout +
+/// exit code match OTP-29's.
 fn assert_escript_matches(otp_root: &Path, dir: &Path, name: &str, body: &str) {
-    let script = dir.join(name);
-    std::fs::write(&script, format!("#!/usr/bin/env escript\n{body}")).expect("write escript");
-    let otp = run_otp(otp_root, &script);
-    let dream = run_dream(otp_root, &script);
+    let write = |engine: &str| {
+        let script = dir.join(format!("{engine}-{name}"));
+        let archive = dir.join(format!("{engine}.tar")).display().to_string();
+        let archive = archive.replace('\\', "\\\\");
+        let text = format!("#!/usr/bin/env escript\n{body}").replace(ARCHIVE, &archive);
+        std::fs::write(&script, text).expect("write escript");
+        script
+    };
+    let otp = run_otp(otp_root, &write("otp"));
+    let dream = run_dream(otp_root, &write("dream"));
+    for (label, run) in [("otp", &otp), ("dream", &dream)] {
+        assert!(
+            !run.timed_out && run.code() == 0,
+            "[{name}] {label} did not finish successfully (timed_out={}, status={}):\n{}",
+            run.timed_out,
+            run.status,
+            run.combined()
+        );
+    }
     assert_eq!(
-        dream.0, otp.0,
+        dream.stdout, otp.stdout,
         "[{name}] stdout diverged: dream={:?} otp={:?}",
-        dream.0, otp.0
-    );
-    assert_eq!(
-        dream.1, otp.1,
-        "[{name}] exit code diverged: dream={} otp={}",
-        dream.1, otp.1
+        dream.stdout, otp.stdout
     );
 }
 
@@ -224,8 +217,6 @@ fn erl_tar_extract_from_binary_matches_otp() {
         return;
     };
     let dir = tempdir();
-    let tar = dir.join("t.tar");
-    let tar_str = tar.display().to_string().replace('\\', "\\\\");
     assert_escript_matches(
         &otp_root,
         &dir,
@@ -243,7 +234,7 @@ fn erl_tar_extract_from_binary_matches_otp() {
              \x20\x20io:format(\"TABLE ~p~n\", [erl_tar:table({{binary,Bin}})]),\n\
              \x20\x20%% error shape on a corrupt in-memory archive\n\
              \x20\x20io:format(\"BAD ~p~n\", [erl_tar:extract({{binary,<<\"not a tar archive\">>}}, [memory])]).\n",
-            tar = tar_str
+            tar = ARCHIVE
         ),
     );
 }

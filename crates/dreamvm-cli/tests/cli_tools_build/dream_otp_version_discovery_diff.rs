@@ -68,6 +68,17 @@ const ORACLE_WALL: Duration = Duration::from_secs(10);
 /// 90 s debug-build budget. The legs sum to 100 s, under nextest's 180 s cap.
 const DREAM_WALL_BASE: Duration = Duration::from_secs(9);
 
+/// A probe leg counts only when it finished by itself and exited cleanly.
+fn assert_clean_exit(label: &str, run: &support::Run) {
+    assert!(
+        !run.timed_out && run.status.success(),
+        "{label} probe did not finish cleanly (timed_out={}, status={}):\n{}",
+        run.timed_out,
+        run.status,
+        run.combined()
+    );
+}
+
 /// Extract the sorted `RELVER:` lines from a combined output stream.
 fn relver_lines(output: &str) -> Vec<String> {
     let mut lines: Vec<String> = output
@@ -95,7 +106,9 @@ fn otp_version_discovery_matches_otp() {
         .arg("init")
         .arg("stop")
         .env("LANG", "C.UTF-8");
-    let otp_out = support::run_bounded(otp_cmd, ORACLE_WALL).combined();
+    let otp_run = support::run_bounded(otp_cmd, ORACLE_WALL);
+    let otp_out = otp_run.combined();
+    assert_clean_exit("OTP", &otp_run);
     let otp = relver_lines(&otp_out);
 
     // DREAM: the shipped single binary's EMBEDDED OTP (no DREAMVM_OTP_ROOT). This
@@ -113,16 +126,38 @@ fn otp_version_discovery_matches_otp() {
         .env_remove("DREAMVM_OTP_ROOT")
         .env("LANG", "C.UTF-8")
         .env("RUST_LOG", "off");
-    let dream_out = support::run_bounded(dream_cmd, support::scaled(DREAM_WALL_BASE)).combined();
+    let dream_run = support::run_bounded(dream_cmd, support::scaled(DREAM_WALL_BASE));
+    let dream_out = dream_run.combined();
+    assert_clean_exit("DREAM", &dream_run);
     let dream = relver_lines(&dream_out);
 
     // The oracle must actually have produced every fact; an empty oracle
     // means the reference erl/env is broken, not that DREAM is right.
-    assert_eq!(
-        otp.len(),
-        4,
-        "OTP oracle did not emit all RELVER: facts -- reference erl/env broken:\n{otp_out}"
-    );
+    for (label, rows) in [("OTP", &otp), ("DREAM", &dream)] {
+        for role in [
+            "RELVER:otp_release=",
+            "RELVER:erts_version=",
+            "RELVER:abi=",
+            "RELVER:otp_version=",
+        ] {
+            assert_eq!(
+                rows.iter().filter(|l| l.starts_with(role)).count(),
+                1,
+                "{label} must emit {role} exactly once:\n{rows:#?}"
+            );
+        }
+        assert_eq!(
+            rows.len(),
+            4,
+            "{label} emitted unexpected RELVER rows:\n{rows:#?}"
+        );
+        // The last ABI element is the verdict that every malformed query is rejected.
+        assert!(
+            rows.iter()
+                .any(|l| l.starts_with("RELVER:abi=") && l.ends_with(",true}")),
+            "{label} ABI validation verdict is not true:\n{rows:#?}"
+        );
+    }
     // The full-version fact must be the patch-level version, not an error: this
     // is the row that was RED before the OTP_VERSION file was packed.
     assert!(

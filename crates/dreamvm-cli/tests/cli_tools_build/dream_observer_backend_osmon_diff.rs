@@ -186,28 +186,20 @@ fn run_until_complete_report(mut cmd: Command, cap: Duration) -> EtopRun {
     };
 
     let deadline = Instant::now() + cap;
-    let (status, completed_report, timed_out) = loop {
+    let (status, timed_out) = loop {
         let complete = {
             let bytes = stdout_buf.lock().unwrap();
             complete_etop_report(&String::from_utf8_lossy(&bytes)).is_some()
         };
         if complete {
             let _ = child.kill();
-            break (
-                child.wait().expect("reap completed etop probe"),
-                true,
-                false,
-            );
+            break (child.wait().expect("reap completed etop probe"), false);
         }
         match child.try_wait().expect("poll etop probe") {
-            Some(status) => break (status, false, false),
+            Some(status) => break (status, false),
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
-                break (
-                    child.wait().expect("reap timed-out etop probe"),
-                    false,
-                    true,
-                );
+                break (child.wait().expect("reap timed-out etop probe"), true);
             }
             None => std::thread::sleep(Duration::from_millis(50)),
         }
@@ -216,6 +208,9 @@ fn run_until_complete_report(mut cmd: Command, cap: Duration) -> EtopRun {
     stderr_drain.join().expect("join etop stderr drain");
     let stdout = String::from_utf8_lossy(&stdout_buf.lock().unwrap()).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_buf.lock().unwrap()).into_owned();
+    // Completeness comes from the drained output, so a report whose last bytes
+    // arrive as the child exits still counts; the termination reason stays separate.
+    let completed_report = complete_etop_report(&stdout).is_some();
     EtopRun {
         stdout,
         stderr,
@@ -334,8 +329,10 @@ main(_) ->
     %% procs_info/1 -- spawns a process that sends {procs_info, Pid, Chunk}
     %% messages.  Reassembled list must be non-empty (at least one process).
     Self = self(),
-    spawn(fun() -> observer_backend:procs_info(Self) end),
-    ProcInfo = collect_procs_info([]),
+    {Worker, WorkerRef} =
+        spawn_monitor(fun() -> observer_backend:procs_info(Self) end),
+    {Completion, ProcInfo} = collect_procs_info(Worker, WorkerRef, []),
+    io:format("procs_info_completed=~p~n", [Completion =:= normal]),
     io:format("procs_info_is_list=~p~n", [is_list(ProcInfo)]),
     io:format("procs_info_nonempty=~p~n", [length(ProcInfo) > 0]),
 
@@ -428,13 +425,18 @@ main(_) ->
     end,
     halt(0).
 
-collect_procs_info(Acc) ->
+%% Chunks are taken only from the worker this probe started. The worker ends
+%% after its last chunk, and that chunk precedes the 'DOWN' message from the
+%% same sender, so the 'DOWN' is the completion signal; a deadline is reported
+%% as `timeout` and never as completion.
+collect_procs_info(Worker, WorkerRef, Acc) ->
     receive
-        {procs_info, _Pid, []} -> Acc;
-        {procs_info, _Pid, Chunk} when Chunk =/= [] ->
-            collect_procs_info(Acc ++ Chunk)
+        {procs_info, Worker, Chunk} ->
+            collect_procs_info(Worker, WorkerRef, Acc ++ Chunk);
+        {'DOWN', WorkerRef, process, Worker, Reason} ->
+            {Reason, Acc}
     after 8000 ->
-        Acc
+        {timeout, Acc}
     end.
 "#;
 
@@ -464,6 +466,7 @@ fn dream_observer_backend_deep_matches_otp() {
         "tab_memory_values_are_nonneg_int=",
         "get_port_list_is_list=",
         "get_socket_list_is_list=",
+        "procs_info_completed=",
         "procs_info_is_list=",
         "procs_info_nonempty=",
         "etop_collect_received=",
@@ -485,14 +488,18 @@ fn dream_observer_backend_deep_matches_otp() {
         "fetch_stats_io_is_tuple=",
         "fetch_stats_mem_is_list=",
     ] {
-        let otp_val = line_value(&otp_out, key);
-        let dream_val = line_value(&dream_out, key);
-        assert_eq!(
-            otp_val, dream_val,
-            "observer_backend divergence on {key}\n\
-             otp:\n{otp_out}\n\
-             dream:\n{dream_out}"
-        );
+        // Every promised row must be present with the success value on both
+        // sides; equal absence, equal `false` verdicts and equal timeouts are
+        // not agreement.
+        for (label, out) in [("otp", &otp_out), ("dream", &dream_out)] {
+            assert_eq!(
+                line_value(out, key),
+                Some("true"),
+                "observer_backend {label} did not report {key}true\n\
+                 otp:\n{otp_out}\n\
+                 dream:\n{dream_out}"
+            );
+        }
     }
 }
 
@@ -707,7 +714,7 @@ main(_) ->
     io:format("util_per_cpu_shapes_ok=~p~n", [PerCpuOk]),
 
     %% Stop os_mon cleanly.
-    application:stop(os_mon),
+    ok = application:stop(os_mon),
     io:format("os_mon_stopped=true~n"),
     halt(0).
 "#;

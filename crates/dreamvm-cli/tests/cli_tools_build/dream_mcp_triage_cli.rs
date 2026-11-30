@@ -1,14 +1,21 @@
 //! Integration tests for the 4-surface `dreamvm mcp` server and the **`<= 7`-call**
 //! (`<= 32 KiB` cumulative payload, `0` prod mutations) incident triage bar.
 
+#[allow(unused_imports)]
+use crate::support;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use dreamvm_host_runtime::logging::crashdump::{
     CrashDump, FlightEventEntry, IncidentAnnotationEntry, IncidentEntry, WaitProfileEntry,
     write_crashdump,
 };
 use serde_json::{Value, json};
+
+/// Base wall bound for compiling the one-function fixture module.
+const ERLC_WALL_BASE: Duration = Duration::from_secs(5);
 
 #[test]
 fn dream_mcp_4_surfaces_and_7_call_triage_bar_within_32kib() {
@@ -29,14 +36,16 @@ process_discount(_Bad) ->
 "#,
     )
     .expect("write erl");
-    let st = Command::new(otp.executable("erlc").expect("erlc"))
-        .arg("-o")
-        .arg(tmp.path())
-        .arg(&erl_src)
-        .stdin(Stdio::null())
-        .status()
-        .expect("erlc");
-    assert!(st.success(), "erlc failed");
+    let mut erlc = Command::new(otp.executable("erlc").expect("erlc"));
+    erlc.arg("-o").arg(tmp.path()).arg(&erl_src);
+    let compiled = support::run_bounded(erlc, support::scaled(ERLC_WALL_BASE));
+    assert!(
+        !compiled.timed_out && compiled.status.success(),
+        "erlc failed (timed_out={}, status={}):\n{}",
+        compiled.timed_out,
+        compiled.status,
+        compiled.combined()
+    );
 
     // 2. Write a realistic unified CBOR incident snapshot (`IncidentId = 7`):
     let mut dump = CrashDump::new(
