@@ -1511,7 +1511,10 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         let Some(message) = self.classify(heap, msg, gen_call) else {
             return ServiceTurnStep::YieldMore;
         };
-        if self.suspended && !matches!(message, Message::System(..)) {
+        // A suspended server still takes system messages and its parent's
+        // `EXIT` (`sys.erl` `suspend_loop/6`); other messages wait.
+        let parent_exit = matches!(&message, Message::Exit { from, .. } if self.is_parent(from));
+        if self.suspended && !matches!(message, Message::System(..)) && !parent_exit {
             self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
             return ServiceTurnStep::YieldMore;
         }

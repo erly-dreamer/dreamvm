@@ -3012,6 +3012,29 @@ impl Handled {
     }
 }
 
+/// Whether `msg` is `{'EXIT', Parent, _}` from `parent`, when `parent` names a
+/// linked starter whose exit stops a service that traps exits.
+///
+/// A suspended service still takes this message: OTP's suspended loop
+/// receives the parent's `EXIT` alongside system messages (`sys.erl`
+/// `suspend_loop/6`).
+fn is_parent_exit(heap: &RegionOwner, msg: RawWord, parent: Option<(RawWord, u32)>) -> bool {
+    let Some((parent, atom_exit)) = parent else {
+        return false;
+    };
+    msg.tag() == TAG_TUPLE
+        && heap
+            .with_turn_read(msg, |read, _| {
+                let s = read.space_slice(msg.0);
+                let idx = msg.ptr_index();
+                s.get(idx).is_some_and(|hdr| {
+                    (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE && RawWord::header_payload(hdr.0) == 3
+                }) && s.get(idx + 1).and_then(|w| w.as_atom()) == Some(atom_exit)
+                    && s.get(idx + 2) == Some(&parent)
+            })
+            .unwrap_or(false)
+}
+
 /// [`Handled`] for `msg`: a `$gen_call`'s request and client pid, or `msg`
 /// itself with no client.
 fn handled_message(heap: &RegionOwner, msg: RawWord, atom_gen_call: u32) -> Handled {
@@ -3531,7 +3554,14 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         {
             return self.system(from, request);
         }
-        if self.suspended {
+        // gen_server stops on its parent's `EXIT` once it traps exits
+        // (`decode_msg/9` in gen_server.erl), suspended or not.
+        let parent_exit = S::trap_exit()
+            .then_some(self.parent)
+            .flatten()
+            .filter(|&parent| parent != self_pid)
+            .map(|parent| (parent, self.node.core.inner.atoms.intern("EXIT")));
+        if self.suspended && !is_parent_exit(heap, msg, parent_exit) {
             self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
             return ServiceTurnStep::YieldMore;
         }
@@ -3589,13 +3619,6 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             Unhandled,
         }
 
-        // gen_server stops on its parent's `EXIT` once it traps exits
-        // (`decode_msg/9` in gen_server.erl).
-        let parent_exit = S::trap_exit()
-            .then_some(self.parent)
-            .flatten()
-            .filter(|&parent| parent != self_pid)
-            .map(|parent| (parent, n.atoms.intern("EXIT")));
         // The reply tag, held before the read below borrows the heap.
         let mut call_tag =
             gen_call_tag(heap, msg, atom_gen_call).map(|tag| DetachedTerm::from_owner(heap, tag));
@@ -4831,6 +4854,11 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
     let atom_exit = inner.atoms.intern("EXIT");
     static ATOM_ALIAS_KEY: dreamvm_nif::core_codec::CachedAtomKey =
         dreamvm_nif::core_codec::CachedAtomKey::new("alias");
+    let parent_exit = S::trap_exit()
+        .then_some(parent)
+        .flatten()
+        .filter(|&p| p != self_pid)
+        .map(|p| (p, atom_exit));
 
     let mut state = SerializedState::new(initial_service, hibernation);
     let mut suspended = false;
@@ -5081,7 +5109,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
             }
         }
 
-        if suspended {
+        if suspended && !is_parent_exit(&heap, msg, parent_exit) {
             deferred_msgs.push_back(msg_det);
             continue;
         }
@@ -5146,9 +5174,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                             return Some(SerializedIncoming::Cast(cmsg));
                         }
                         if arity == 3
-                            && S::trap_exit()
-                            && let Some(p) = parent
-                            && p != self_pid
+                            && let Some((p, atom_exit)) = parent_exit
                             && first_atom == Some(atom_exit)
                             && s.get(idx + 2) == Some(&p)
                             && let Some(reason_bw) = read.tuple_element_1based(bw, 3)

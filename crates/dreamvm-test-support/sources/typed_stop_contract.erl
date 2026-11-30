@@ -6,6 +6,7 @@
 -behaviour(gen_server).
 -export([unknown_call/1, stop_reason/2, stop_order/1, call_crash/2, start_reference/1]).
 -export([parent_shutdown/1, start_linked_reference/1, native_parent_shutdown/1]).
+-export([suspended_parent_shutdown/1, native_suspended_parent_shutdown/1]).
 -export([init/1, handle_call/3, handle_cast/2, terminate/2]).
 
 %% An unhandled request stops the server with {bad_call, Request}, the reason
@@ -64,6 +65,15 @@ call_crash(Name, Request) ->
 %% server linked to its caller; its terminate tells `Observer`, so the
 %% observer's mailbox after the server's DOWN shows whether terminate ran.
 parent_shutdown(Start) ->
+    parent_shutdown(Start, running).
+
+%% `parent_shutdown/1` for a server `sys:suspend/1` suspended first. Its
+%% suspended loop still takes the parent's `EXIT` and terminates (sys.erl
+%% `suspend_loop/6`), while other messages wait for `sys:resume/1`.
+suspended_parent_shutdown(Start) ->
+    parent_shutdown(Start, suspended).
+
+parent_shutdown(Start, Mode) ->
     Self = self(),
     Parent = spawn(fun() ->
                            {ok, Pid} = Start(Self),
@@ -72,6 +82,10 @@ parent_shutdown(Start) ->
                    end),
     Pid = receive {server, Parent, P} -> P end,
     Ref = erlang:monitor(process, Pid),
+    case Mode of
+        suspended -> ok = sys:suspend(Pid);
+        running -> ok
+    end,
     Parent ! stop,
     Down = receive
         {'DOWN', Ref, process, Pid, Reason} -> Reason
@@ -88,6 +102,10 @@ start_linked_reference(TrapExit) ->
 %% which `dreamvm_native:spawn_link/2` links to its caller.
 native_parent_shutdown(Type) ->
     parent_shutdown(fun(Observer) -> dreamvm_native:spawn_link(Type, Observer) end).
+
+%% `suspended_parent_shutdown/1` for the Rust service registered as `Type`.
+native_suspended_parent_shutdown(Type) ->
+    suspended_parent_shutdown(fun(Observer) -> dreamvm_native:spawn_link(Type, Observer) end).
 
 %% The stock OTP server the Rust service is compared against.
 start_reference(Name) ->

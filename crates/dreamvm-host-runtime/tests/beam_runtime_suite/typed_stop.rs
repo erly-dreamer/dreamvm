@@ -319,6 +319,175 @@ fn a_parent_shutdown_runs_terminate_only_when_the_service_traps_exits_like_otp()
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+/// [`ParentLinked`] with an asynchronous call handler, so it runs on the
+/// serialized service loop.
+struct SerializedParentLinked {
+    observer: Pid,
+}
+
+impl TypedGenServer for SerializedParentLinked {
+    type Calls = dreamvm_host_runtime::async_calls!(Finish);
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn trap_exit() -> bool {
+        true
+    }
+
+    fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
+        dreamvm_host_runtime::internal_seams::node_core(context.node())
+            .send(self.observer, &atom("terminated"))
+            .expect("observer is alive");
+    }
+}
+
+impl dreamvm_host_runtime::AsyncHandleCall<Finish> for SerializedParentLinked {
+    async fn handle_call(
+        &mut self,
+        _: Finish,
+        _: &mut dreamvm_host_runtime::SerializedServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        TypedCallReply::Reply(atom("finished"))
+    }
+}
+
+/// A raw gen_server that traps exits; its `terminate` tells the observer
+/// its init arguments name.
+struct RawParentLinked;
+
+impl dreamvm_host_runtime::raw_gen_server::GenServer for RawParentLinked {
+    type State = dreamvm_host_runtime::raw_gen_server::EtfTerm;
+
+    fn init(
+        observer: dreamvm_host_runtime::raw_gen_server::EtfTerm,
+    ) -> Result<Self::State, dreamvm_host_runtime::raw_gen_server::EtfTerm> {
+        Ok(observer)
+    }
+
+    fn handle_call(
+        observer: Self::State,
+        call: dreamvm_host_runtime::raw_gen_server::Call,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::CallReply<Self::State> {
+        call.reply(dreamvm_host_runtime::raw_gen_server::EtfTerm::Nil, observer)
+    }
+
+    fn handle_cast(
+        observer: Self::State,
+        _: dreamvm_host_runtime::raw_gen_server::EtfTerm,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
+        dreamvm_host_runtime::raw_gen_server::Action::Continue { state: observer }
+    }
+
+    fn handle_info(
+        observer: Self::State,
+        _: dreamvm_host_runtime::raw_gen_server::EtfTerm,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
+        dreamvm_host_runtime::raw_gen_server::Action::Continue { state: observer }
+    }
+
+    fn trap_exit() -> bool {
+        true
+    }
+
+    fn terminate(
+        _reason: &dreamvm_host_runtime::raw_gen_server::EtfTerm,
+        observer: Self::State,
+        context: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) {
+        context
+            .send(
+                &observer,
+                &dreamvm_host_runtime::raw_gen_server::EtfTerm::Atom(atom("terminated")),
+            )
+            .expect("observer is alive");
+    }
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "suspended_parent_exit_typed",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation, parent_linked::<true>,
+            )
+        },
+    }
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "suspended_parent_exit_serialized",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation,
+                |observer: &Pid| {
+                    let observer = observer.clone();
+                    ServiceSpec::typed(move || SerializedParentLinked {
+                        observer: observer.clone(),
+                    })
+                },
+            )
+        },
+    }
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "suspended_parent_exit_raw",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation,
+                |observer: &Pid| {
+                    ServiceSpec::gen_server::<RawParentLinked>(
+                        dreamvm_host_runtime::raw_gen_server::EtfTerm::Pid(observer.clone()),
+                    )
+                },
+            )
+        },
+    }
+}
+
+/// A service `sys:suspend/1` suspended still stops through `terminate` on
+/// its parent's `EXIT` once it traps exits: OTP's suspended loop takes the
+/// parent's `EXIT` along with system messages (sys.erl `suspend_loop/6`).
+#[test]
+fn a_suspended_service_still_terminates_on_its_parent_exit_like_otp() {
+    assert_eq!(
+        otp_reference(
+            "typed_stop_contract:suspended_parent_shutdown(\
+             typed_stop_contract:start_linked_reference(true))"
+        ),
+        "{shutdown,[terminated]}",
+        "OTP reference"
+    );
+
+    let vm = boot();
+    for service in [
+        "suspended_parent_exit_typed",
+        "suspended_parent_exit_serialized",
+        "suspended_parent_exit_raw",
+    ] {
+        let observed: (Atom, Vec<Atom>) = vm
+            .node()
+            .eval_blocking(
+                "typed_stop_contract",
+                "native_suspended_parent_shutdown",
+                &[atom(service)],
+                Duration::from_secs(10),
+            )
+            .expect("contract runs");
+        assert_eq!(
+            observed,
+            (atom("shutdown"), vec![atom("terminated")]),
+            "{service}"
+        );
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
 /// Panics in its call handler.
 struct Exploding;
 
