@@ -74,7 +74,14 @@ fn host_load_reports_a_load_that_meets_a_running_on_load() {
 
     // The first load waits about a second for its `on_load` to accept it.
     let first = std::thread::spawn(move || node.load_beam_bytes(SLOW));
-    std::thread::sleep(Duration::from_millis(200));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while vm.node().whereis("on_load_slow_running").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first image's on_load starts"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let started = std::time::Instant::now();
     let second = vm.node().load_beam_bytes(SLOW);
     assert!(

@@ -16150,12 +16150,13 @@ fn pool_service_code_traps(
             } else if let Some(epc) = code_mod.on_load_entry_pc {
                 let (sched_id, owner_pid, slot_idx) =
                     dir.reserve_pid_local_or_round_robin(shard.sched_id);
-                results
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .watch(owner_pid);
                 match Arc::make_mut(&mut working_cs).stage_on_load(code_mod, owner_pid) {
                     Ok((pend_id, _)) => {
+                        // Only a staged owner runs, so only it leaves a result to collect.
+                        results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .watch(owner_pid);
                         pending_on_load_spawns
                             .push((sched_id, owner_pid, slot_idx, mod_atom, pend_id, epc));
                         coord.push(ActiveOnLoad {
@@ -16290,12 +16291,12 @@ fn pool_service_code_traps(
                     } else if let Some(epc) = code_mod.on_load_entry_pc {
                         let (sched_id, owner_pid, slot_idx) =
                             dir.reserve_pid_local_or_round_robin(shard.sched_id);
-                        results
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .watch(owner_pid);
                         match Arc::make_mut(&mut working_cs).stage_on_load(code_mod, owner_pid) {
                             Ok((pend_id, _)) => {
+                                results
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .watch(owner_pid);
                                 pending_on_load_spawns
                                     .push((sched_id, owner_pid, slot_idx, mod_atom, pend_id, epc));
                                 coord.push(ActiveOnLoad {
