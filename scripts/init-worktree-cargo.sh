@@ -53,6 +53,19 @@ fi
 WT_NAME="$(basename "${REPO_ROOT}")"
 TARGET_DIR="${HOME}/dream-${WT_NAME}-disk"
 
+# Two registered worktrees with the same directory name would share one
+# target; refuse before creating it or writing any config.
+repo_real="$(realpath "${REPO_ROOT}")"
+while IFS= read -r registered; do
+    registered="${registered#worktree }"
+    if [ "$(basename "${registered}")" = "${WT_NAME}" ] \
+        && [ "$(realpath -m "${registered}")" != "${repo_real}" ]; then
+        echo "error: worktree ${registered} also uses the name '${WT_NAME}'; both would share ${TARGET_DIR}." >&2
+        echo "Give each linked worktree a distinct directory name." >&2
+        exit 1
+    fi
+done < <(git -C "${REPO_ROOT}" worktree list --porcelain | grep '^worktree ')
+
 
 # HARD GUARD: a Rust workspace target is 40-60G and tmpfs is RAM-backed --
 # filling it exhausts HOST memory and crashes the box, not just the build.

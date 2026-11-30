@@ -8,6 +8,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from unittest import mock
 from io import StringIO
 from pathlib import Path
 
@@ -213,6 +214,9 @@ class ProductionDefaultSpotTests(unittest.TestCase):
         del report["subject"]["otp_zip_policy"]
         with self.assertRaisesRegex(ReportError, "otp_zip_policy"):
             decode_report(encode_report(report))
+        report["subject"]["otp_zip_policy"] = []
+        with self.assertRaisesRegex(ReportError, "otp_zip_policy"):
+            decode_report(encode_report(report))
 
     def fixture(self, name: str) -> str:
         return (FIXTURES / name).read_text(encoding="utf-8")
@@ -375,6 +379,14 @@ class ProductionDefaultSpotTests(unittest.TestCase):
             binary.write_bytes(b"changed binary")
             with self.assertRaisesRegex(ReportError, "changed during measurement"):
                 add_spot_binary_verification(report, binary)
+
+            # The recorded size comes from the hashed bytes, not a later stat.
+            binary.write_bytes(b"first binary")
+            with mock.patch.object(Path, "stat", side_effect=AssertionError("stat")):
+                verified = add_spot_binary_verification(report, binary)
+            self.assertEqual(
+                verified["post_measurement_binary"]["bytes"], len(b"first binary")
+            )
 
     def test_full_and_spot_schemas_remain_distinct(self) -> None:
         with self.assertRaisesRegex(ReportError, "schema version 5"):
@@ -689,6 +701,9 @@ class EvidenceTests(unittest.TestCase):
         )
         report = add_full_evidence(self.report(), perf, resources)
         report["full_evidence"]["perf"]["cycles"] = -1
+        with self.assertRaisesRegex(ReportError, "finite non-negative"):
+            decode_report(encode_report(report))
+        report["full_evidence"]["perf"]["cycles"] = 10**309
         with self.assertRaisesRegex(ReportError, "finite non-negative"):
             decode_report(encode_report(report))
         report = add_full_evidence(self.report(), perf, resources)

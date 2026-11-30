@@ -136,6 +136,9 @@ subsequent `dreamvm build` runs.
   `bin/` and `erts-*/bin/` layouts with `include_erts: false`. See
   [Mix releases](../reference/operations/mix-releases.md) for the complete
   release contract.
+- **Running `epmd`:** the installed `bin/epmd` forwards to an external daemon.
+  It uses `$ERL_EPMD_PATH` when set, then the first `epmd` on `PATH`, then the
+  newest Erlang that mise has installed. It never selects itself.
 - **Starting distributed nodes:** pass `--name` and `--cookie` (or configure
   `[node]` in `dreamvm.toml` and validate with
   `dreamvm daemon --config dreamvm.toml --check`). Without an explicit cookie,

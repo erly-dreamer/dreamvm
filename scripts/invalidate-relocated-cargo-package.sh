@@ -31,16 +31,20 @@ if [[ ! -d "$target_dir" ]]; then
     echo "error: Cargo target directory does not exist: $target_dir" >&2
     exit 1
 fi
-# Compare resolved paths so `..` components and symlinks cannot place the
-# marker outside the target.
-if [[ "$(realpath -m -- "$pending_marker")" != "$(realpath -m -- "$target_dir")/"* ]]; then
+# `rm` unlinks the marker entry itself and follows only its parent directories,
+# so the resolved parent (not the entry) must lie inside the target. This also
+# rejects `..` components and symlinked parents.
+marker_parent="$(realpath -m -- "$(dirname -- "$pending_marker")")"
+target_real="$(realpath -m -- "$target_dir")"
+if [[ "$marker_parent/" != "$target_real/"* ]]; then
     echo "error: pending marker must be inside the Cargo target: $pending_marker" >&2
     exit 1
 fi
+marker="$marker_parent/$(basename -- "$pending_marker")"
 
 # The ordinary reset path calls this before inspecting a warm target. Avoid
 # invoking Cargo unless an earlier or current seed transaction is pending.
-if [[ ! -e "$pending_marker" ]]; then
+if [[ ! -e "$marker" && ! -L "$marker" ]]; then
     exit 0
 fi
 
@@ -60,4 +64,4 @@ cargo clean \
 
 # If the process is killed before this unlink, the next reset repeats the
 # package-scoped clean. If it is killed after, Cargo already completed.
-rm -f -- "$pending_marker"
+rm -f -- "$marker"

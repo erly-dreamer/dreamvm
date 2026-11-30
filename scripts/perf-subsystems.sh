@@ -123,14 +123,15 @@ fi
 fail=0
 SUBSYSTEM_RAW_DIR="${SUBSYSTEM_RAW_DIR:-}"
 if [[ -n "$SUBSYSTEM_RAW_DIR" ]]; then
-    case "$(realpath -m -- "$SUBSYSTEM_RAW_DIR")/" in
+    # Validate the canonical destination, then create exactly that path.
+    raw_parent="$(realpath -m -- "$SUBSYSTEM_RAW_DIR")"
+    case "$raw_parent/" in
         "$ROOT_PHYSICAL/"*)
             echo "error: SUBSYSTEM_RAW_DIR must be outside the repository" >&2
             exit 1
             ;;
     esac
-    mkdir -p "$SUBSYSTEM_RAW_DIR"
-    raw_parent="$(cd "$SUBSYSTEM_RAW_DIR" && pwd -P)"
+    mkdir -p -- "$raw_parent"
     tmp="$(mktemp -d "$raw_parent/run.XXXXXXXX")"
     trap 'echo "subsystem raw outputs retained at: $tmp" >&2' EXIT
 else
@@ -183,10 +184,10 @@ run_counters() { # <outfile> <schedulers> <cmd...>
     cpus="$(cpu_set "$s")"
     if [[ -n "$cpus" ]]; then
         perf stat -x, -r "$REPEAT" -e "$EVENTS" -o "$out" -- \
-            timeout 120 taskset -c "$cpus" "$@" >/dev/null 2>&1
+            timeout --kill-after=10 120 taskset -c "$cpus" "$@" >/dev/null 2>&1
     else
         perf stat -x, -r "$REPEAT" -e "$EVENTS" -o "$out" -- \
-            timeout 120 "$@" >/dev/null 2>&1
+            timeout --kill-after=10 120 "$@" >/dev/null 2>&1
     fi
 }
 
@@ -201,7 +202,7 @@ counter() { # <file> <event-prefix>
         $3 ~ ev && $1 ~ /^[0-9]/ {
             p = ($6 ~ /%$/ || $4 !~ /%$/) ? $5 : $6
             sub(/%$/, "", p)
-            if (p !~ /^[0-9.]+$/ || p + 0 < 99) bad = 1
+            if (p !~ /^[0-9]+(\.[0-9]*)?$/ || p + 0 < 99 || p + 0 > 100) bad = 1
             s += $1; found = 1
         }
         END {
@@ -213,12 +214,12 @@ counter() { # <file> <event-prefix>
 }
 
 dream_eval() { # <s> <expr>
-    run_vm "$1" timeout 120 "$DREAMVM_BIN" erl +S "$1" -noshell \
+    run_vm "$1" timeout --kill-after=10 120 "$DREAMVM_BIN" erl +S "$1" -noshell \
         -pz "$SUBSYS_EBIN" -eval "$2"
 }
 
 otp_eval() { # <s> <expr>
-    run_vm "$1" timeout 120 "$ERL" +S "$1" +sbwt none -noshell \
+    run_vm "$1" timeout --kill-after=10 120 "$ERL" +S "$1" +sbwt none -noshell \
         -pz "$SUBSYS_EBIN" -eval "$2"
 }
 

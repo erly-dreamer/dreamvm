@@ -82,18 +82,31 @@ configured_tmp="$(awk '
         sub(/^[^=]*=[[:space:]]*/, "", value)
         sub(/[[:space:]]*#.*/, "", value)
         # Accept both `TMPDIR = "dir"` and `TMPDIR = { value = "dir", force = true }`.
+        # The first output line says whether Cargo overrides an inherited TMPDIR.
+        forced = "plain"
         if (value ~ /^\{/) {
+            if (value ~ /force[[:space:]]*=[[:space:]]*true/) forced = "forced"
             if (!match(value, /value[[:space:]]*=[[:space:]]*"[^"]*"/)) exit
             value = substr(value, RSTART, RLENGTH)
             sub(/^[^=]*=[[:space:]]*/, "", value)
         }
         gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, "", value)
+        print forced
         print value
         exit
     }
 ' "$config")"
 
 [[ -n "$configured_tmp" ]] || fail "no [env] TMPDIR in ${config}"
+tmp_forced="${configured_tmp%%$'\n'*}"
+configured_tmp="${configured_tmp#*$'\n'}"
+# Cargo keeps an inherited TMPDIR unless the setting is forced, so judge the
+# value Cargo will actually use.
+if [[ "$tmp_forced" != forced && -n "${TMPDIR:-}" ]]; then
+    inherited_tmp="$(realpath -m "$TMPDIR")"
+    [[ "$inherited_tmp" == "$expected_tmp" ]] \
+        || fail "inherited TMPDIR ${inherited_tmp} overrides the unforced ${config} setting"
+fi
 actual_tmp="$(realpath -m "$configured_tmp")"
 [[ "$actual_tmp" == "$expected_tmp" ]] || fail "${config} sets TMPDIR to ${actual_tmp}"
 [[ -d "$actual_tmp" ]] || fail "temporary directory does not exist: ${actual_tmp}"

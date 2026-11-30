@@ -21,8 +21,15 @@ usable() {
 }
 
 # Prefer $ERL_EPMD_PATH (OTP convention for overriding the epmd binary).
-if [ -n "$ERL_EPMD_PATH" ] && usable "$ERL_EPMD_PATH"; then
-    exec "$ERL_EPMD_PATH" "$@"
+if [ -n "$ERL_EPMD_PATH" ]; then
+    # A bare name would be searched on PATH by exec, not the file checked.
+    case $ERL_EPMD_PATH in
+        */*) override=$ERL_EPMD_PATH ;;
+        *) override=./$ERL_EPMD_PATH ;;
+    esac
+    if usable "$override"; then
+        exec "$override" "$@"
+    fi
 fi
 
 # Try every PATH entry, skipping this shim when its install directory is at
@@ -39,17 +46,19 @@ done
 IFS=$OLD_IFS
 
 # Fallback: well-known mise per-user install path.  We look for the newest
-# erlang version under ~/.local/share/mise/installs/erlang/ that has a usable
-# epmd, to avoid hard-coding a specific OTP version here.
+# erlang version under $HOME/.local/share/mise/installs/erlang/ that has a
+# usable epmd, to avoid hard-coding a specific OTP version here.
 MISE_ERLANG_BASE="${HOME}/.local/share/mise/installs/erlang"
 if [ -d "$MISE_ERLANG_BASE" ]; then
     # Sort versions descending; take the first candidate that is usable.
-    for candidate in $(find "$MISE_ERLANG_BASE" -maxdepth 3 -name epmd -type f 2>/dev/null \
-        | sort -rV 2>/dev/null); do
+    # One path per line, so a HOME containing spaces survives.
+    while IFS= read -r candidate; do
         if usable "$candidate"; then
             exec "$candidate" "$@"
         fi
-    done
+    done <<EOF
+$(find "$MISE_ERLANG_BASE" -maxdepth 3 -name epmd -type f 2>/dev/null | sort -rV 2>/dev/null)
+EOF
 fi
 
 echo "epmd: no external epmd found; install OTP or set ERL_EPMD_PATH" >&2

@@ -178,7 +178,8 @@ def build_report(
 
 
 def _require_zip_policy(subject: dict[str, Any]) -> None:
-    if subject.get("otp_zip_policy") not in OTP_ZIP_POLICIES:
+    policy = subject.get("otp_zip_policy")
+    if not isinstance(policy, str) or policy not in OTP_ZIP_POLICIES:
         raise ReportError("subject provenance has an unknown or missing otp_zip_policy")
 
 
@@ -366,14 +367,19 @@ def encode_report(report: dict[str, Any]) -> str:
 
 
 def _validated_number(value: Any, field: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value < 0
-    ):
+    try:
+        valid = (
+            not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value)
+            and value >= 0
+        )
+        number = float(value) if valid else 0.0
+    except OverflowError:  # an integer too large for a float
+        valid = False
+    if not valid:
         raise ReportError(f"{field} must be a finite non-negative number")
-    return float(value)
+    return number
 
 
 def _validate_criterion_payload(report: dict[str, Any]) -> None:
@@ -1184,7 +1190,7 @@ def add_spot_full_evidence(
 
 
 def add_spot_binary_verification(report: dict[str, Any], binary: Path) -> dict[str, Any]:
-    """Re-stat and re-hash the exact executable after all measurements."""
+    """Hash the exact executable once after all measurements and record that size."""
 
     decoded = decode_spot_report(encode_report(report))
     try:

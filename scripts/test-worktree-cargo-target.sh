@@ -4,6 +4,9 @@
 
 set -euo pipefail
 
+# Scenarios set TMPDIR explicitly where it matters.
+unset TMPDIR
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 guard="${script_dir}/check-worktree-cargo-target.sh"
 scratch="$(mktemp -d "${HOME}/dream-target-guard-test.XXXXXX")"
@@ -67,9 +70,16 @@ expect_ok "canonical pool target" env HOME="$home" "$guard" "$slot"
 write_config "$expected" "{ value = \"${expected}/tmp\", force = true }"
 expect_ok "forced TMPDIR table form" env HOME="$home" "$guard" "$slot"
 
+expect_ok "forced TMPDIR beats an inherited value" env HOME="$home" TMPDIR=/tmp "$guard" "$slot"
+
 wrong_tmp="${home}/elsewhere/tmp"
 write_config "$expected" "{ value = \"${wrong_tmp}\", force = true }"
 expect_fail "wrong forced TMPDIR" "sets TMPDIR to ${wrong_tmp}" env HOME="$home" "$guard" "$slot"
+
+# A legacy plain setting does not override an inherited TMPDIR.
+write_config "$expected"
+expect_fail "inherited TMPDIR" "inherited TMPDIR /tmp" env HOME="$home" TMPDIR=/tmp "$guard" "$slot"
+expect_ok "inherited TMPDIR matching the slot" env HOME="$home" TMPDIR="${expected}/tmp" "$guard" "$slot"
 
 rm "$slot/.cargo/config.toml"
 expect_fail "missing target-dir" "no [build] target-dir" env HOME="$home" "$guard" "$slot"
