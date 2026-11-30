@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
+use dreamvm_bif_macro::bif;
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 use dreamvm_core_actor::grain::DedupEntry;
 use dreamvm_core_actor::grain::{
@@ -35,7 +36,7 @@ use dreamvm_core_actor::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnTarget,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
-use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::registry::CoreBifEnv;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_exec::CodeServerView;
 use dreamvm_core_heap::etf_wire::{
@@ -2415,7 +2416,7 @@ fn parse_beam_grain_options(
 }
 
 // ============================================================================
-// `CoreBifRegistration` Implementations (`dreamvm_grain`)
+// `#[bif]` Implementations (`dreamvm_grain`)
 // ============================================================================
 
 type HostAndBeamVmHandles = (
@@ -2436,6 +2437,7 @@ fn host_and_vm_for_bif(env: &CoreBifEnv<'_, '_, '_>) -> Option<HostAndBeamVmHand
 /// Register a BEAM grain type on the VM's [`GrainHost`].
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_register_type__", arity = 3)]
 fn impl_bif_register_type<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -2506,6 +2508,11 @@ fn impl_bif_register_type<'call>(
 /// Check whether the current outbound `dreamvm_grain:call/2,3` has a recorded replay completion.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__bif_pre_outbound_call__",
+    arity = 0
+)]
 fn impl_bif_pre_outbound_call<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -2634,6 +2641,7 @@ fn build_wait_ctx_word<'call>(
 /// Dispatch an outbound `dreamvm_grain:call/2,3` to a local or remote BEAM/Rust grain.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_dispatch_call__", arity = 4)]
 fn impl_bif_dispatch_call<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -2852,6 +2860,7 @@ fn impl_bif_dispatch_call<'call>(
 /// Dispatch a fire-and-forget `dreamvm_grain:cast/2` to a local or remote BEAM/Rust grain.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_dispatch_cast__", arity = 2)]
 fn impl_bif_dispatch_cast<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3024,6 +3033,7 @@ fn send_grain_cast(
 /// Read the latest in-cell BEAM grain state and refresh `observed_rev = state_rev`.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_state__", arity = 0)]
 fn impl_bif_state<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -3061,6 +3071,7 @@ fn impl_bif_state<'call>(
 /// Update the in-cell BEAM grain state mid-turn and advance `state_rev += 1`.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_put_state__", arity = 1)]
 fn impl_bif_put_state<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3104,6 +3115,7 @@ fn persist_effect_unit_bytes(atoms: &AtomTable, nodes: &NodeIdentityTable) -> Ve
 /// Persist a fenced snapshot of the current BEAM grain state mid-turn.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_persist__", arity = 1)]
 fn impl_bif_persist<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3379,6 +3391,11 @@ fn record_live_effect_bytes(
 /// Check whether the current `dreamvm_grain:effect/2` step has a recorded replay result.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__bif_try_replay_effect__",
+    arity = 1
+)]
 fn impl_bif_try_replay_effect<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -3431,6 +3448,7 @@ fn impl_bif_try_replay_effect<'call>(
 /// or raised.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_leave_effect__", arity = 0)]
 fn impl_bif_leave_effect<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -3447,6 +3465,7 @@ fn impl_bif_leave_effect<'call>(
 /// Record an `EffectCompletion` entry in the durable grain journal.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_record_effect__", arity = 1)]
 fn impl_bif_record_effect<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3516,6 +3535,11 @@ fn parse_reminder_schedule(
 /// Schedule a durable `ReminderId` from inside a BEAM grain turn.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__bif_schedule_reminder__",
+    arity = 3
+)]
 fn impl_bif_schedule_reminder<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3624,6 +3648,7 @@ fn refuse_branch_reminder_write<'call>(
 /// Cancel a durable `ReminderId` from inside a BEAM grain turn.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_cancel_reminder__", arity = 1)]
 fn impl_bif_cancel_reminder<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3676,6 +3701,11 @@ fn impl_bif_cancel_reminder<'call>(
 /// Request cooperative passivation once the active BEAM grain turn completes.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__bif_request_passivate__",
+    arity = 0
+)]
 fn impl_bif_request_passivate<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -3693,6 +3723,7 @@ fn impl_bif_request_passivate<'call>(
 /// Drain local active grains to `TargetNode` via live cluster teleportation.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_drain__", arity = 2)]
 fn impl_bif_drain<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3775,6 +3806,7 @@ fn impl_bif_drain<'call>(
 /// Fetch a paginated batch of passivated grains requiring schema rewrite.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_rewrite_page__", arity = 2)]
 fn impl_bif_rewrite_page<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3955,6 +3987,11 @@ fn impl_bif_rewrite_page<'call>(
 /// Commit an upcasted snapshot and journal batch item during `dreamvm_grain:rewrite/1`.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__bif_rewrite_commit_item__",
+    arity = 5
+)]
 fn impl_bif_rewrite_commit_item<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4109,6 +4146,7 @@ fn impl_bif_rewrite_commit_item<'call>(
 /// committed. `Items` is a list of `{GrainIdBin, Epoch}`.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_rewrite_release__", arity = 2)]
 fn impl_bif_rewrite_release<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4259,6 +4297,7 @@ pub(crate) fn alloc_grain_info_map_on_bif<'call>(
 /// `dreamvm_grain:info/0` implementation returning live grain host counters and hot grains.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_info_0__", arity = 0)]
 fn impl_bif_info_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -4275,6 +4314,7 @@ fn impl_bif_info_0<'call>(
 /// `dreamvm_grain:info/1` implementation inspecting a grain type or `{GrainType, Id}` instance.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__bif_info_1__", arity = 1)]
 fn impl_bif_info_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4415,6 +4455,7 @@ fn impl_bif_info_1<'call>(
 /// Claim boot specification for a newly spawned BEAM grain actor process.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__actor_claim_boot__", arity = 1)]
 fn impl_actor_claim_boot<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4810,6 +4851,7 @@ const MAX_FAIL_REASON_ETF_LEN: usize = 4096;
 /// Report activation failure during BEAM grain actor boot.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__actor_fail_boot__", arity = 2)]
 fn impl_actor_fail_boot<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4852,6 +4894,11 @@ fn collect_binary_list(env: &mut CoreBifEnv<'_, '_, '_>, list: RawWord) -> Optio
 /// Load recorded `EffectCompletion` bytes for a minority-branch journal fold turn.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__actor_set_branch_replay__",
+    arity = 3
+)]
 fn impl_actor_set_branch_replay<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4887,6 +4934,11 @@ fn impl_actor_set_branch_replay<'call>(
 /// Persist reconciled state and delete merged branch records after `merge/3`.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__actor_commit_merged_branches__",
+    arity = 3
+)]
 fn impl_actor_commit_merged_branches<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5020,6 +5072,7 @@ fn impl_actor_commit_merged_branches<'call>(
 /// Initialize the BEAM grain actor's host state cell after `activate/2` and `merge/3`.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__actor_init_state__", arity = 2)]
 fn impl_actor_init_state<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5049,6 +5102,11 @@ fn impl_actor_init_state<'call>(
 /// `{ok, State}`. The turn's recorded effects come from the actor's replay cursor.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__actor_begin_replay_turn__",
+    arity = 2
+)]
 fn impl_actor_begin_replay_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5142,6 +5200,11 @@ fn impl_actor_begin_replay_turn<'call>(
 /// ones.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__actor_finish_replay_turn__",
+    arity = 4
+)]
 fn impl_actor_finish_replay_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5327,6 +5390,7 @@ fn impl_actor_finish_replay_turn<'call>(
 /// the activation is gone (aborted while it booted), so its process exits.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__actor_mark_ready__", arity = 1)]
 fn impl_actor_mark_ready<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5415,6 +5479,7 @@ impl JournaledReminder {
 /// Admit an inbound envelope, check lease/quorum and `RequestId` dedup, and push a `state_rev` frame.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__actor_begin_turn__", arity = 2)]
 fn impl_actor_begin_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5952,6 +6017,7 @@ fn fail_reminder_ack(reminder_ack: Option<(ReminderId, Option<ReplyResponder>)>,
 /// `skip` once a failed restore has failed the envelope.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__actor_enter_branch__", arity = 3)]
 fn impl_actor_enter_branch<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -6049,6 +6115,7 @@ fn resolve_completed_callers(
 /// Commit a completed BEAM grain turn, enforcing `state_rev` lost-update protection and WAL writes.
 ///
 /// stability: internal
+#[bif(module = "dreamvm_grain", name = "__actor_commit_turn__", arity = 5)]
 fn impl_actor_commit_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -6656,6 +6723,11 @@ fn stop_on_failed_journal_write<'call>(
 /// Check whether an idle BEAM grain actor should enter passivation freeze.
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__actor_check_idle_passivate__",
+    arity = 4
+)]
 fn impl_actor_check_idle_passivate<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -6755,6 +6827,11 @@ fn resume_after_freeze(
 /// Finalize clean BEAM grain passivation (`DREAM_GRAIN_SNAP_V1` snapshot + forwarding buffer).
 ///
 /// stability: internal
+#[bif(
+    module = "dreamvm_grain",
+    name = "__actor_finalize_passivate__",
+    arity = 4
+)]
 fn impl_actor_finalize_passivate<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -6960,6 +7037,12 @@ fn impl_actor_finalize_passivate<'call>(
 /// Complete BEAM grain freeze for live cluster teleportation.
 ///
 /// stability: internal
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+#[bif(
+    module = "dreamvm_grain",
+    name = "__actor_complete_handoff_freeze__",
+    arity = 3
+)]
 fn impl_actor_complete_handoff_freeze<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -6971,431 +7054,167 @@ fn impl_actor_complete_handoff_freeze<'call>(
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
+    let Some((host, atoms, dir, cs_view, nodes)) = host_and_vm_for_bif(env) else {
+        return env.ret_atom_str("ok");
+    };
+    let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
+        return env.ret_atom_str("ok");
+    };
 
-    #[cfg(all(feature = "cluster", feature = "tokio"))]
-    {
-        let Some((host, atoms, dir, cs_view, nodes)) = host_and_vm_for_bif(env) else {
-            return env.ret_atom_str("ok");
-        };
-        let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
-            return env.ret_atom_str("ok");
-        };
-
-        let mut drained_ids = Vec::new();
-        for item in collect_raw_list(env, drained_raw).unwrap_or_default() {
-            if let Some(id) = env.as_i64(item) {
-                drained_ids.push(id as u64);
-            }
+    let mut drained_ids = Vec::new();
+    for item in collect_raw_list(env, drained_raw).unwrap_or_default() {
+        if let Some(id) = env.as_i64(item) {
+            drained_ids.push(id as u64);
         }
+    }
 
-        let code_hash =
-            module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
-        let (tx_opt, state_slab, mut all_drained) = {
-            let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-            let tx = cell.handoff_tokens.remove(&(htok_i64 as u64));
-            let mut envs = Vec::new();
-            for eid in drained_ids {
-                if let Some(k) = cell.envelopes.remove(&eid) {
-                    envs.push(convert_beam_env_to_grain_env(
-                        &host, &atoms, &dir, &nodes, k,
-                    ));
-                }
-            }
-            for k in core::mem::take(&mut cell.envelopes).into_values() {
+    let code_hash = module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
+    let (tx_opt, state_slab, mut all_drained) = {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = cell.handoff_tokens.remove(&(htok_i64 as u64));
+        let mut envs = Vec::new();
+        for eid in drained_ids {
+            if let Some(k) = cell.envelopes.remove(&eid) {
                 envs.push(convert_beam_env_to_grain_env(
                     &host, &atoms, &dir, &nodes, k,
                 ));
             }
-            envs.extend(cell.forwarding.drain_stub_queue());
-            cell.restore_main_state();
-            // Mail that reaches this activation from here on was not taken with its state:
-            // it is refused as never accepted, and the caller resolves the grain again.
-            cell.stopped_with = Some(GrainError::GrainNotFound);
-            (tx, cell.state.clone(), envs)
-        };
+        }
+        for k in core::mem::take(&mut cell.envelopes).into_values() {
+            envs.push(convert_beam_env_to_grain_env(
+                &host, &atoms, &dir, &nodes, k,
+            ));
+        }
+        envs.extend(cell.forwarding.drain_stub_queue());
+        cell.restore_main_state();
+        // Mail that reaches this activation from here on was not taken with its state:
+        // it is refused as never accepted, and the caller resolves the grain again.
+        cell.stopped_with = Some(GrainError::GrainNotFound);
+        (tx, cell.state.clone(), envs)
+    };
 
-        host.beam.unregister_actor(&actor);
+    host.beam.unregister_actor(&actor);
 
-        if let Some(tx) = tx_opt {
-            let res = (|| -> Result<BeamFrozenHandoff, GrainError> {
-                let slab = state_slab
-                    .ok_or_else(|| GrainError::HandoffFailed("missing BEAM grain state".into()))?;
-                // The migration also stores these bytes as a durable grain's snapshot, so
-                // they keep the portable lane that recovery under other code needs.
-                let mode = match actor.options.durability {
-                    DurabilityMode::None => GrainSnapPackMode::TeleportOnly,
-                    DurabilityMode::Snapshot | DurabilityMode::Journal => {
-                        GrainSnapPackMode::DurableDualLane
-                    }
-                };
-                let (kind, bytes) = pack_slab_snapshot_v1(
-                    &slab,
-                    actor.options.schema,
-                    code_hash,
-                    mode,
-                    &atoms,
-                    &nodes,
-                    &host.node_name_str(),
-                    host.local_creation(),
-                )?;
-                let dedup_entries = actor
-                    .dedup_ring
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .snapshot_entries();
-                let last_turn_seq = actor
-                    .cursor
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .last_turn_seq();
-                Ok(BeamFrozenHandoff {
-                    from_epoch: actor.epoch,
-                    schema: actor.options.schema,
-                    payload_kind: kind,
-                    code_blake3_hash: code_hash,
-                    state_bytes: bytes,
-                    dedup_entries,
-                    last_turn_seq,
-                    drained_envelopes: core::mem::take(&mut all_drained),
-                })
-            })();
-            // Work drained from the actor goes with the frozen state, or fails with the
-            // reason the handoff cannot take it.
-            let unsent = match res {
-                Ok(frozen) => tx
-                    .send(Ok(frozen))
-                    .err()
-                    .and_then(Result::ok)
-                    .map(|frozen| {
-                        (
-                            frozen.drained_envelopes,
-                            GrainError::HandoffFailed("BEAM grain handoff abandoned".into()),
-                        )
-                    }),
-                Err(err) => {
-                    let _ = tx.send(Err(err.clone()));
-                    Some((core::mem::take(&mut all_drained), err))
+    if let Some(tx) = tx_opt {
+        let res = (|| -> Result<BeamFrozenHandoff, GrainError> {
+            let slab = state_slab
+                .ok_or_else(|| GrainError::HandoffFailed("missing BEAM grain state".into()))?;
+            // The migration also stores these bytes as a durable grain's snapshot, so
+            // they keep the portable lane that recovery under other code needs.
+            let mode = match actor.options.durability {
+                DurabilityMode::None => GrainSnapPackMode::TeleportOnly,
+                DurabilityMode::Snapshot | DurabilityMode::Journal => {
+                    GrainSnapPackMode::DurableDualLane
                 }
             };
-            if let Some((drained, err)) = unsent {
-                for env in drained {
-                    fail_grain_envelope(env, &err);
-                }
+            let (kind, bytes) = pack_slab_snapshot_v1(
+                &slab,
+                actor.options.schema,
+                code_hash,
+                mode,
+                &atoms,
+                &nodes,
+                &host.node_name_str(),
+                host.local_creation(),
+            )?;
+            let dedup_entries = actor
+                .dedup_ring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .snapshot_entries();
+            let last_turn_seq = actor
+                .cursor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_turn_seq();
+            Ok(BeamFrozenHandoff {
+                from_epoch: actor.epoch,
+                schema: actor.options.schema,
+                payload_kind: kind,
+                code_blake3_hash: code_hash,
+                state_bytes: bytes,
+                dedup_entries,
+                last_turn_seq,
+                drained_envelopes: core::mem::take(&mut all_drained),
+            })
+        })();
+        // Work drained from the actor goes with the frozen state, or fails with the
+        // reason the handoff cannot take it.
+        let unsent = match res {
+            Ok(frozen) => tx
+                .send(Ok(frozen))
+                .err()
+                .and_then(Result::ok)
+                .map(|frozen| {
+                    (
+                        frozen.drained_envelopes,
+                        GrainError::HandoffFailed("BEAM grain handoff abandoned".into()),
+                    )
+                }),
+            Err(err) => {
+                let _ = tx.send(Err(err.clone()));
+                Some((core::mem::take(&mut all_drained), err))
             }
-        } else {
-            let err = GrainError::HandoffFailed("BEAM grain handoff abandoned".into());
-            for env in all_drained {
+        };
+        if let Some((drained, err)) = unsent {
+            for env in drained {
                 fail_grain_envelope(env, &err);
             }
         }
-        env.ret_atom_str("ok")
+    } else {
+        let err = GrainError::HandoffFailed("BEAM grain handoff abandoned".into());
+        for env in all_drained {
+            fail_grain_envelope(env, &err);
+        }
     }
-
-    #[cfg(not(all(feature = "cluster", feature = "tokio")))]
-    {
-        let _ = (tok_i64, htok_i64, drained_raw);
-        env.ret_atom_str("ok")
-    }
+    env.ret_atom_str("ok")
 }
 
 // ============================================================================
-// `inventory::submit!` BIF Table & Link Anchor
+// BIF Link Anchor
 // ============================================================================
-
-macro_rules! register_bif {
-    ($entry:ident, $imp:path, $module:literal, $func_name:literal, $arity:literal) => {
-        fn $entry<'call>(
-            env: &mut CoreBifEnv<'_, 'call, '_>,
-            args: &[BifVal<'call>],
-        ) -> BifRet<'call> {
-            $imp(env, args)
-        }
-
-        inventory::submit! {
-            CoreBifRegistration {
-                module: $module,
-                function: $func_name,
-                arity: $arity,
-                base_cost: 4,
-                capability: None,
-                is_public: true,
-                wants_process: false,
-                func: $entry,
-                native_impl: env!("CARGO_PKG_NAME"),
-                origin: concat!(module_path!(), "::", stringify!($entry)),
-            }
-        }
-    };
-}
-
-register_bif!(
-    cbif_grain_register_type_3,
-    impl_bif_register_type,
-    "dreamvm_grain",
-    "__bif_register_type__",
-    3
-);
-register_bif!(
-    cbif_grain_pre_outbound_call_0,
-    impl_bif_pre_outbound_call,
-    "dreamvm_grain",
-    "__bif_pre_outbound_call__",
-    0
-);
-register_bif!(
-    cbif_grain_dispatch_call_4,
-    impl_bif_dispatch_call,
-    "dreamvm_grain",
-    "__bif_dispatch_call__",
-    4
-);
-register_bif!(
-    cbif_grain_dispatch_cast_2,
-    impl_bif_dispatch_cast,
-    "dreamvm_grain",
-    "__bif_dispatch_cast__",
-    2
-);
-register_bif!(
-    cbif_grain_state_0,
-    impl_bif_state,
-    "dreamvm_grain",
-    "__bif_state__",
-    0
-);
-register_bif!(
-    cbif_grain_put_state_1,
-    impl_bif_put_state,
-    "dreamvm_grain",
-    "__bif_put_state__",
-    1
-);
-register_bif!(
-    cbif_grain_persist_1,
-    impl_bif_persist,
-    "dreamvm_grain",
-    "__bif_persist__",
-    1
-);
-register_bif!(
-    cbif_grain_try_replay_effect_1,
-    impl_bif_try_replay_effect,
-    "dreamvm_grain",
-    "__bif_try_replay_effect__",
-    1
-);
-register_bif!(
-    cbif_grain_record_effect_1,
-    impl_bif_record_effect,
-    "dreamvm_grain",
-    "__bif_record_effect__",
-    1
-);
-register_bif!(
-    cbif_grain_leave_effect_0,
-    impl_bif_leave_effect,
-    "dreamvm_grain",
-    "__bif_leave_effect__",
-    0
-);
-register_bif!(
-    cbif_grain_schedule_reminder_3,
-    impl_bif_schedule_reminder,
-    "dreamvm_grain",
-    "__bif_schedule_reminder__",
-    3
-);
-register_bif!(
-    cbif_grain_cancel_reminder_1,
-    impl_bif_cancel_reminder,
-    "dreamvm_grain",
-    "__bif_cancel_reminder__",
-    1
-);
-register_bif!(
-    cbif_grain_request_passivate_0,
-    impl_bif_request_passivate,
-    "dreamvm_grain",
-    "__bif_request_passivate__",
-    0
-);
-register_bif!(
-    cbif_grain_drain_2,
-    impl_bif_drain,
-    "dreamvm_grain",
-    "__bif_drain__",
-    2
-);
-register_bif!(
-    cbif_grain_rewrite_page_2,
-    impl_bif_rewrite_page,
-    "dreamvm_grain",
-    "__bif_rewrite_page__",
-    2
-);
-register_bif!(
-    cbif_grain_rewrite_commit_5,
-    impl_bif_rewrite_commit_item,
-    "dreamvm_grain",
-    "__bif_rewrite_commit_item__",
-    5
-);
-register_bif!(
-    cbif_grain_rewrite_release_2,
-    impl_bif_rewrite_release,
-    "dreamvm_grain",
-    "__bif_rewrite_release__",
-    2
-);
-register_bif!(
-    cbif_grain_info_0,
-    impl_bif_info_0,
-    "dreamvm_grain",
-    "__bif_info_0__",
-    0
-);
-register_bif!(
-    cbif_grain_info_1,
-    impl_bif_info_1,
-    "dreamvm_grain",
-    "__bif_info_1__",
-    1
-);
-register_bif!(
-    cbif_actor_claim_boot_1,
-    impl_actor_claim_boot,
-    "dreamvm_grain",
-    "__actor_claim_boot__",
-    1
-);
-register_bif!(
-    cbif_actor_fail_boot_2,
-    impl_actor_fail_boot,
-    "dreamvm_grain",
-    "__actor_fail_boot__",
-    2
-);
-register_bif!(
-    cbif_actor_set_branch_replay_3,
-    impl_actor_set_branch_replay,
-    "dreamvm_grain",
-    "__actor_set_branch_replay__",
-    3
-);
-register_bif!(
-    cbif_actor_commit_merged_3,
-    impl_actor_commit_merged_branches,
-    "dreamvm_grain",
-    "__actor_commit_merged_branches__",
-    3
-);
-register_bif!(
-    cbif_actor_enter_branch_3,
-    impl_actor_enter_branch,
-    "dreamvm_grain",
-    "__actor_enter_branch__",
-    3
-);
-register_bif!(
-    cbif_actor_init_state_2,
-    impl_actor_init_state,
-    "dreamvm_grain",
-    "__actor_init_state__",
-    2
-);
-register_bif!(
-    cbif_actor_begin_replay_2,
-    impl_actor_begin_replay_turn,
-    "dreamvm_grain",
-    "__actor_begin_replay_turn__",
-    2
-);
-register_bif!(
-    cbif_actor_finish_replay_4,
-    impl_actor_finish_replay_turn,
-    "dreamvm_grain",
-    "__actor_finish_replay_turn__",
-    4
-);
-register_bif!(
-    cbif_actor_mark_ready_1,
-    impl_actor_mark_ready,
-    "dreamvm_grain",
-    "__actor_mark_ready__",
-    1
-);
-register_bif!(
-    cbif_actor_begin_turn_2,
-    impl_actor_begin_turn,
-    "dreamvm_grain",
-    "__actor_begin_turn__",
-    2
-);
-register_bif!(
-    cbif_actor_commit_turn_5,
-    impl_actor_commit_turn,
-    "dreamvm_grain",
-    "__actor_commit_turn__",
-    5
-);
-register_bif!(
-    cbif_actor_check_idle_passivate_4,
-    impl_actor_check_idle_passivate,
-    "dreamvm_grain",
-    "__actor_check_idle_passivate__",
-    4
-);
-register_bif!(
-    cbif_actor_finalize_passivate_4,
-    impl_actor_finalize_passivate,
-    "dreamvm_grain",
-    "__actor_finalize_passivate__",
-    4
-);
-register_bif!(
-    cbif_actor_complete_handoff_3,
-    impl_actor_complete_handoff_freeze,
-    "dreamvm_grain",
-    "__actor_complete_handoff_freeze__",
-    3
-);
 
 /// Retains all `dreamvm_grain` BIF registrations in the linker.
 pub(crate) fn link_anchor() -> usize {
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    let handoff =
+        core::hint::black_box([impl_actor_complete_handoff_freeze_shim as *const ()]).len();
+    #[cfg(not(all(feature = "cluster", feature = "tokio")))]
+    let handoff = 0;
     core::hint::black_box([
-        cbif_grain_register_type_3 as *const (),
-        cbif_grain_pre_outbound_call_0 as *const (),
-        cbif_grain_dispatch_call_4 as *const (),
-        cbif_grain_dispatch_cast_2 as *const (),
-        cbif_grain_state_0 as *const (),
-        cbif_grain_put_state_1 as *const (),
-        cbif_grain_persist_1 as *const (),
-        cbif_grain_try_replay_effect_1 as *const (),
-        cbif_grain_record_effect_1 as *const (),
-        cbif_grain_leave_effect_0 as *const (),
-        cbif_grain_schedule_reminder_3 as *const (),
-        cbif_grain_cancel_reminder_1 as *const (),
-        cbif_grain_request_passivate_0 as *const (),
-        cbif_grain_drain_2 as *const (),
-        cbif_grain_rewrite_page_2 as *const (),
-        cbif_grain_rewrite_commit_5 as *const (),
-        cbif_grain_rewrite_release_2 as *const (),
-        cbif_grain_info_0 as *const (),
-        cbif_grain_info_1 as *const (),
-        cbif_actor_claim_boot_1 as *const (),
-        cbif_actor_fail_boot_2 as *const (),
-        cbif_actor_set_branch_replay_3 as *const (),
-        cbif_actor_commit_merged_3 as *const (),
-        cbif_actor_enter_branch_3 as *const (),
-        cbif_actor_init_state_2 as *const (),
-        cbif_actor_begin_replay_2 as *const (),
-        cbif_actor_finish_replay_4 as *const (),
-        cbif_actor_mark_ready_1 as *const (),
-        cbif_actor_begin_turn_2 as *const (),
-        cbif_actor_commit_turn_5 as *const (),
-        cbif_actor_check_idle_passivate_4 as *const (),
-        cbif_actor_finalize_passivate_4 as *const (),
-        cbif_actor_complete_handoff_3 as *const (),
+        impl_bif_register_type_shim as *const (),
+        impl_bif_pre_outbound_call_shim as *const (),
+        impl_bif_dispatch_call_shim as *const (),
+        impl_bif_dispatch_cast_shim as *const (),
+        impl_bif_state_shim as *const (),
+        impl_bif_put_state_shim as *const (),
+        impl_bif_persist_shim as *const (),
+        impl_bif_try_replay_effect_shim as *const (),
+        impl_bif_record_effect_shim as *const (),
+        impl_bif_leave_effect_shim as *const (),
+        impl_bif_schedule_reminder_shim as *const (),
+        impl_bif_cancel_reminder_shim as *const (),
+        impl_bif_request_passivate_shim as *const (),
+        impl_bif_drain_shim as *const (),
+        impl_bif_rewrite_page_shim as *const (),
+        impl_bif_rewrite_commit_item_shim as *const (),
+        impl_bif_rewrite_release_shim as *const (),
+        impl_bif_info_0_shim as *const (),
+        impl_bif_info_1_shim as *const (),
+        impl_actor_claim_boot_shim as *const (),
+        impl_actor_fail_boot_shim as *const (),
+        impl_actor_set_branch_replay_shim as *const (),
+        impl_actor_commit_merged_branches_shim as *const (),
+        impl_actor_enter_branch_shim as *const (),
+        impl_actor_init_state_shim as *const (),
+        impl_actor_begin_replay_turn_shim as *const (),
+        impl_actor_finish_replay_turn_shim as *const (),
+        impl_actor_mark_ready_shim as *const (),
+        impl_actor_begin_turn_shim as *const (),
+        impl_actor_commit_turn_shim as *const (),
+        impl_actor_check_idle_passivate_shim as *const (),
+        impl_actor_finalize_passivate_shim as *const (),
     ])
     .len()
+        + handoff
 }
