@@ -1,9 +1,14 @@
 //! Pure-Rust lexical scanner and parser for Elixir `mix.lock` map literals.
 //!
-//! `mix.lock` is an Elixir map literal that Mix writes and evaluates via
-//! `Code.eval_file/1`. Both map-key forms are supported:
-//! - `"name": {:hex, ...}` (keyword-list `:` form)
-//! - `"name" => {:hex, ...}` (fat-arrow `=>` form)
+//! `mix.lock` is an Elixir map literal that Mix writes and reads back by
+//! evaluating it. Its keys are dependency app atoms: Mix writes each entry as
+//! `"name": {...}`, which in Elixir is the atom key `:name`. The other atom
+//! spellings (`name: {...}`, `:name => {...}`, `:"name" => {...}`) name the
+//! same key and are read the same way. Mix looks dependencies up by atom, so
+//! it never reads an entry under any other key, such as the string key of
+//! `"name" => {...}`; this parser skips those entries too. When a key repeats,
+//! the last value wins, as in any Elixir map literal, and the entry keeps the
+//! position of the key's first occurrence.
 //!
 //! This parser uses a self-contained pure-Rust Elixir term lexical scanner and
 //! bounded recursive-descent parser (no `tree-sitter`, zero C dependencies).
@@ -13,7 +18,8 @@ use std::fmt;
 use super::error::LockfileError;
 use super::types::{LockedPackage, Lockfile, PackageSource};
 
-/// Maximum nesting depth permitted in a `mix.lock` literal.
+/// Maximum number of nested containers (maps, tuples, and lists, the
+/// top-level map included) permitted in a `mix.lock` literal.
 const MAX_NESTING_DEPTH: usize = 128;
 
 /// Syntax error returned by the pure-Rust `mix.lock` lexical scanner/parser.
@@ -170,6 +176,74 @@ impl<'a> Lexer<'a> {
         Err(self.err(start, "unterminated string literal"))
     }
 
+    /// Scan an Elixir integer or float literal, with an optional leading
+    /// `-`: decimal digits with single `_` separators, an optional fraction
+    /// and exponent, or a `0x` / `0o` / `0b` integer. A literal running
+    /// straight into an identifier character (`1abc`) is a syntax error, as
+    /// it is in Elixir.
+    fn scan_number(&mut self) -> Result<(), LockfileError> {
+        let start = self.pos;
+        if self.bytes[self.pos] == b'-' {
+            self.pos += 1;
+        }
+        let radix = match self.bytes.get(self.pos..self.pos + 2) {
+            Some(b"0x") => Some(16),
+            Some(b"0o") => Some(8),
+            Some(b"0b") => Some(2),
+            _ => None,
+        };
+        let complete = if let Some(radix) = radix {
+            self.pos += 2;
+            self.scan_digits(radix)
+        } else {
+            self.scan_digits(10);
+            let fraction = self.bytes.get(self.pos) == Some(&b'.')
+                && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit);
+            if fraction {
+                self.pos += 1;
+                self.scan_digits(10);
+            }
+            if fraction && matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                self.scan_digits(10)
+            } else {
+                true
+            }
+        };
+        if !complete
+            || self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|&b| Self::is_ident_cont(b))
+        {
+            return Err(self.err(start, "malformed number literal"));
+        }
+        Ok(())
+    }
+
+    /// Scan digits of `radix` separated by single underscores; returns
+    /// whether at least one digit was read.
+    fn scan_digits(&mut self, radix: u32) -> bool {
+        let begin = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            let digit = char::from(b).is_digit(radix);
+            let separator = b == b'_'
+                && self.pos > begin
+                && self
+                    .bytes
+                    .get(self.pos + 1)
+                    .is_some_and(|&next| char::from(next).is_digit(radix));
+            if !digit && !separator {
+                break;
+            }
+            self.pos += 1;
+        }
+        self.pos > begin
+    }
+
     fn is_ident_start(b: u8) -> bool {
         b.is_ascii_alphabetic() || b == b'_'
     }
@@ -322,15 +396,7 @@ impl<'a> Lexer<'a> {
                     if b.is_ascii_digit()
                         || self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit) =>
                 {
-                    if b == b'-' {
-                        self.pos += 1;
-                    }
-                    while self.pos < self.bytes.len()
-                        && (self.bytes[self.pos].is_ascii_alphanumeric()
-                            || matches!(self.bytes[self.pos], b'_' | b'.'))
-                    {
-                        self.pos += 1;
-                    }
+                    self.scan_number()?;
                     tokens.push(Token {
                         kind: TokenKind::Number,
                         start,
@@ -381,15 +447,16 @@ impl<'a> Lexer<'a> {
 // Parser
 // ---------------------------------------------------------------------------
 
+/// A parsed `mix.lock` expression. Strings and atoms borrow from the token
+/// stream; tuple and list elements carry their source text for
+/// [`PackageSource::Unrecognised`] payloads.
 #[derive(Debug, Clone)]
 enum Expr<'a> {
-    Map(Vec<(Expr<'a>, Expr<'a>, &'a str)>),
+    Map(Vec<(Expr<'a>, Expr<'a>)>),
     Tuple(Vec<(Expr<'a>, &'a str)>),
     List(Vec<(Expr<'a>, &'a str)>),
-    #[allow(dead_code)]
-    Pair(Box<Expr<'a>>, Box<Expr<'a>>),
-    String(String),
-    Atom(String),
+    String(&'a str),
+    Atom(&'a str),
     Other,
 }
 
@@ -447,10 +514,19 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn parse_map(&mut self, depth: usize) -> Result<Expr<'a>, LockfileError> {
+    /// Reject a container opened inside `depth` enclosing containers once
+    /// that reaches [`MAX_NESTING_DEPTH`].
+    fn enter_container(&self, depth: usize) -> Result<(), LockfileError> {
         if depth >= MAX_NESTING_DEPTH {
             return Err(self.syntax_err(self.peek_offset(), "nesting depth limit exceeded"));
         }
+        Ok(())
+    }
+
+    /// Parse a map whose `%{` is the next token; `depth` counts the
+    /// containers enclosing it.
+    fn parse_map(&mut self, depth: usize) -> Result<Expr<'a>, LockfileError> {
+        self.enter_container(depth)?;
         self.pos += 1; // MapOpen
         let mut entries = Vec::new();
         loop {
@@ -465,8 +541,7 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
 
-            let entry = self.parse_map_entry(depth + 1)?;
-            entries.push(entry);
+            entries.push(self.parse_map_entry(depth + 1)?);
 
             match self.peek().map(|t| &t.kind) {
                 Some(TokenKind::Comma) => {
@@ -483,35 +558,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_map_entry(
-        &mut self,
-        depth: usize,
-    ) -> Result<(Expr<'a>, Expr<'a>, &'a str), LockfileError> {
+    /// Parse one `key: value` or `key => value` map entry. Both keyword
+    /// spellings (`name:` and `"name":`) make an atom key.
+    fn parse_map_entry(&mut self, depth: usize) -> Result<(Expr<'a>, Expr<'a>), LockfileError> {
         let tok = self
             .peek()
             .ok_or_else(|| self.syntax_err(self.src.len(), "unexpected end of map entry"))?;
-        match &tok.kind {
-            TokenKind::QuotedKeyword(key) => {
-                let k = Expr::String(key.clone());
+        let key = match &tok.kind {
+            TokenKind::QuotedKeyword(key) | TokenKind::IdentKeyword(key) => {
                 self.pos += 1;
-                let v_start = self.peek_offset();
-                let val = self.parse_expr(depth)?;
-                let v_end = self
-                    .tokens
-                    .get(self.pos.saturating_sub(1))
-                    .map_or(v_start, |t| t.end);
-                Ok((k, val, &self.src[v_start..v_end]))
-            }
-            TokenKind::IdentKeyword(key) => {
-                let k = Expr::Atom(key.clone());
-                self.pos += 1;
-                let v_start = self.peek_offset();
-                let val = self.parse_expr(depth)?;
-                let v_end = self
-                    .tokens
-                    .get(self.pos.saturating_sub(1))
-                    .map_or(v_start, |t| t.end);
-                Ok((k, val, &self.src[v_start..v_end]))
+                Expr::Atom(key)
             }
             _ => {
                 let key = self.parse_expr(depth)?;
@@ -522,40 +578,52 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_err(op.start, "expected `=>` or `:` in map entry"));
                 }
                 self.pos += 1;
-                let v_start = self.peek_offset();
-                let val = self.parse_expr(depth)?;
-                let v_end = self
-                    .tokens
-                    .get(self.pos.saturating_sub(1))
-                    .map_or(v_start, |t| t.end);
-                Ok((key, val, &self.src[v_start..v_end]))
+                key
             }
-        }
+        };
+        Ok((key, self.parse_expr(depth)?))
     }
 
+    /// Parse an expression and return it with its source text.
+    fn parse_spanned(&mut self, depth: usize) -> Result<(Expr<'a>, &'a str), LockfileError> {
+        let start = self.peek_offset();
+        let expr = self.parse_expr(depth)?;
+        let end = self
+            .tokens
+            .get(self.pos.saturating_sub(1))
+            .map_or(start, |t| t.end);
+        Ok((expr, &self.src[start..end]))
+    }
+
+    /// Parse an expression inside `depth` enclosing containers.
     fn parse_expr(&mut self, depth: usize) -> Result<Expr<'a>, LockfileError> {
-        if depth >= MAX_NESTING_DEPTH {
-            return Err(self.syntax_err(self.peek_offset(), "nesting depth limit exceeded"));
-        }
         let tok = self
             .peek()
             .ok_or_else(|| self.syntax_err(self.src.len(), "expected expression"))?;
         match &tok.kind {
-            TokenKind::MapOpen => self.parse_map(depth + 1),
-            TokenKind::LBrace => self.parse_tuple(depth + 1),
-            TokenKind::LBracket => self.parse_list(depth + 1),
+            TokenKind::MapOpen => self.parse_map(depth),
+            TokenKind::LBrace => Ok(Expr::Tuple(self.parse_delimited(
+                TokenKind::RBrace,
+                "tuple",
+                depth,
+            )?)),
+            TokenKind::LBracket => Ok(Expr::List(self.parse_delimited(
+                TokenKind::RBracket,
+                "list",
+                depth,
+            )?)),
             TokenKind::String(s) => {
                 self.pos += 1;
-                Ok(Expr::String(s.clone()))
+                Ok(Expr::String(s))
             }
             TokenKind::Atom(a) => {
                 self.pos += 1;
-                Ok(Expr::Atom(a.clone()))
+                Ok(Expr::Atom(a))
             }
             TokenKind::Ident(word) => {
                 self.pos += 1;
                 if word == "true" || word == "false" || word == "nil" {
-                    Ok(Expr::Atom(word.clone()))
+                    Ok(Expr::Atom(word))
                 } else {
                     Ok(Expr::Other)
                 }
@@ -564,28 +632,27 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(Expr::Other)
             }
-            TokenKind::IdentKeyword(k) => {
-                let key = Expr::Atom(k.clone());
+            // A keyword item such as `branch: "main"` is the 2-tuple
+            // `{:branch, "main"}`, as in Elixir.
+            TokenKind::IdentKeyword(k) | TokenKind::QuotedKeyword(k) => {
                 self.pos += 1;
-                let val = self.parse_expr(depth + 1)?;
-                Ok(Expr::Pair(Box::new(key), Box::new(val)))
-            }
-            TokenKind::QuotedKeyword(k) => {
-                let key = Expr::String(k.clone());
-                self.pos += 1;
-                let val = self.parse_expr(depth + 1)?;
-                Ok(Expr::Pair(Box::new(key), Box::new(val)))
+                let key_src = &self.src[tok.start..tok.end - 1];
+                let value = self.parse_spanned(depth)?;
+                Ok(Expr::Tuple(vec![(Expr::Atom(k), key_src), value]))
             }
             _ => Err(self.syntax_err(tok.start, "unexpected token in expression")),
         }
     }
 
+    /// Parse a tuple or list whose opening token is next; `depth` counts the
+    /// containers enclosing it.
     fn parse_delimited(
         &mut self,
         close: TokenKind,
         what: &str,
         depth: usize,
     ) -> Result<Vec<(Expr<'a>, &'a str)>, LockfileError> {
+        self.enter_container(depth)?;
         self.pos += 1;
         let mut items = Vec::new();
         loop {
@@ -597,13 +664,7 @@ impl<'a> Parser<'a> {
                 None => return Err(self.syntax_err(self.src.len(), format!("unclosed {what}"))),
                 _ => {}
             }
-            let start = self.peek_offset();
-            let item = self.parse_expr(depth)?;
-            let end = self
-                .tokens
-                .get(self.pos.saturating_sub(1))
-                .map_or(start, |t| t.end);
-            items.push((item, &self.src[start..end]));
+            items.push(self.parse_spanned(depth + 1)?);
 
             match self.peek() {
                 Some(tok) if tok.kind == TokenKind::Comma => {
@@ -617,22 +678,6 @@ impl<'a> Parser<'a> {
             }
         }
     }
-
-    fn parse_tuple(&mut self, depth: usize) -> Result<Expr<'a>, LockfileError> {
-        Ok(Expr::Tuple(self.parse_delimited(
-            TokenKind::RBrace,
-            "tuple",
-            depth,
-        )?))
-    }
-
-    fn parse_list(&mut self, depth: usize) -> Result<Expr<'a>, LockfileError> {
-        Ok(Expr::List(self.parse_delimited(
-            TokenKind::RBracket,
-            "list",
-            depth,
-        )?))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -644,10 +689,16 @@ fn expr_kind(expr: &Expr<'_>) -> &'static str {
         Expr::Map(_) => "map",
         Expr::Tuple(_) => "tuple",
         Expr::List(_) => "list",
-        Expr::Pair(_, _) => "pair",
         Expr::String(_) => "string",
         Expr::Atom(_) => "atom",
         Expr::Other => "expression",
+    }
+}
+
+fn bad_entry(name: &str, detail: String) -> LockfileError {
+    LockfileError::BadMixEntry {
+        name: name.to_owned(),
+        detail,
     }
 }
 
@@ -658,29 +709,41 @@ fn extract_lockfile(root: &Expr<'_>) -> Result<Lockfile, LockfileError> {
         });
     };
 
-    let mut packages = Vec::new();
-    for (key, value, _) in entries {
-        let Expr::String(name) = key else {
+    // Mix reads only atom keys; a repeated key keeps its first position and
+    // its last value.
+    let mut latest: Vec<(&str, &Expr<'_>)> = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        let Expr::Atom(name) = *key else {
             continue;
         };
-        let Expr::Tuple(elements) = value else {
-            return Err(LockfileError::BadMixEntry {
-                name: name.clone(),
-                detail: format!(
-                    "expected a tuple as entry value; got {:?}",
-                    expr_kind(value)
-                ),
-            });
-        };
-        let entry = parse_source_tuple(elements, name)?;
-        packages.push(LockedPackage {
-            name: name.clone(),
-            source: entry.source,
-            level: None,
-            checksum_outer: entry.checksum_outer,
-            checksum_inner: entry.checksum_inner,
-        });
+        match latest.iter_mut().find(|(seen, _)| *seen == name) {
+            Some(slot) => slot.1 = value,
+            None => latest.push((name, value)),
+        }
     }
+
+    let packages = latest
+        .into_iter()
+        .map(|(name, value)| {
+            let Expr::Tuple(elements) = value else {
+                return Err(bad_entry(
+                    name,
+                    format!(
+                        "expected a tuple as entry value; got {:?}",
+                        expr_kind(value)
+                    ),
+                ));
+            };
+            let entry = parse_source_tuple(elements, name)?;
+            Ok(LockedPackage {
+                name: name.to_owned(),
+                source: entry.source,
+                level: None,
+                checksum_outer: entry.checksum_outer,
+                checksum_inner: entry.checksum_inner,
+            })
+        })
+        .collect::<Result<_, _>>()?;
 
     Ok(Lockfile {
         format_version: None,
@@ -692,23 +755,20 @@ fn parse_source_tuple(
     elements: &[(Expr<'_>, &str)],
     dep_name: &str,
 ) -> Result<MixEntry, LockfileError> {
-    if elements.is_empty() {
-        return Err(LockfileError::BadMixEntry {
-            name: dep_name.to_owned(),
-            detail: "source tuple is empty".to_string(),
-        });
-    }
-    let Expr::Atom(tag) = &elements[0].0 else {
-        return Err(LockfileError::BadMixEntry {
-            name: dep_name.to_owned(),
-            detail: format!(
+    let Some((first, _)) = elements.first() else {
+        return Err(bad_entry(dep_name, "source tuple is empty".to_string()));
+    };
+    let Expr::Atom(tag) = first else {
+        return Err(bad_entry(
+            dep_name,
+            format!(
                 "first element of source tuple is not an atom; got {:?}",
-                expr_kind(&elements[0].0)
+                expr_kind(first)
             ),
-        });
+        ));
     };
 
-    match tag.as_str() {
+    match *tag {
         "hex" => parse_hex_entry(elements, dep_name),
         "git" => parse_git_entry(elements, dep_name),
         _ => {
@@ -719,7 +779,7 @@ fn parse_source_tuple(
                 .join(", ");
             Ok(MixEntry {
                 source: PackageSource::Unrecognised {
-                    tag: tag.clone(),
+                    tag: (*tag).to_owned(),
                     payload,
                 },
                 checksum_outer: None,
@@ -729,70 +789,93 @@ fn parse_source_tuple(
     }
 }
 
+/// An optional string field of a hex tuple: absent or `""` is `None`, a
+/// string is `Some`, and any other present value is a malformed entry.
+fn optional_hex_string(
+    elements: &[(Expr<'_>, &str)],
+    index: usize,
+    field: &str,
+    dep_name: &str,
+) -> Result<Option<String>, LockfileError> {
+    match elements.get(index) {
+        None | Some((Expr::String(""), _)) => Ok(None),
+        Some((Expr::String(s), _)) => Ok(Some((*s).to_owned())),
+        Some((other, _)) => Err(bad_entry(
+            dep_name,
+            format!(
+                "hex tuple[{index}] ({field}) is not a string; got {:?}",
+                expr_kind(other)
+            ),
+        )),
+    }
+}
+
 fn parse_hex_entry(
     elements: &[(Expr<'_>, &str)],
     dep_name: &str,
 ) -> Result<MixEntry, LockfileError> {
     if elements.len() < 6 {
-        return Err(LockfileError::BadMixEntry {
-            name: dep_name.to_owned(),
-            detail: format!(
+        return Err(bad_entry(
+            dep_name,
+            format!(
                 "hex source tuple has {} elements; expected at least 6",
                 elements.len()
             ),
-        });
+        ));
     }
 
     let Expr::Atom(package) = &elements[1].0 else {
-        return Err(LockfileError::BadMixEntry {
-            name: dep_name.to_owned(),
-            detail: format!(
+        return Err(bad_entry(
+            dep_name,
+            format!(
                 "hex tuple[1] (package name atom) is not an atom; got {:?}",
                 expr_kind(&elements[1].0)
             ),
-        });
+        ));
     };
 
     let Expr::String(version) = &elements[2].0 else {
-        return Err(LockfileError::BadMixEntry {
-            name: dep_name.to_owned(),
-            detail: format!(
+        return Err(bad_entry(
+            dep_name,
+            format!(
                 "hex tuple[2] (version) is not a string; got {:?}",
                 expr_kind(&elements[2].0)
             ),
-        });
+        ));
     };
 
-    let checksum_inner = match &elements[3].0 {
-        Expr::String(s) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    };
+    let checksum_inner = optional_hex_string(elements, 3, "inner checksum", dep_name)?;
 
-    let build_tools = match &elements[4].0 {
-        Expr::List(items) => items
-            .iter()
-            .filter_map(|(item, _)| match item {
-                Expr::Atom(a) => Some(a.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
+    let Expr::List(tools) = &elements[4].0 else {
+        return Err(bad_entry(
+            dep_name,
+            format!(
+                "hex tuple[4] (build tools) is not a list; got {:?}",
+                expr_kind(&elements[4].0)
+            ),
+        ));
     };
+    let build_tools = tools
+        .iter()
+        .map(|(tool, _)| match tool {
+            Expr::Atom(a) => Ok((*a).to_owned()),
+            other => Err(bad_entry(
+                dep_name,
+                format!(
+                    "hex tuple[4] (build tools) holds a non-atom; got {:?}",
+                    expr_kind(other)
+                ),
+            )),
+        })
+        .collect::<Result<_, _>>()?;
 
-    let repo = match elements.get(6) {
-        Some((Expr::String(s), _)) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    };
-
-    let checksum_outer = match elements.get(7) {
-        Some((Expr::String(s), _)) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    };
+    let repo = optional_hex_string(elements, 6, "repository", dep_name)?;
+    let checksum_outer = optional_hex_string(elements, 7, "outer checksum", dep_name)?;
 
     Ok(MixEntry {
         source: PackageSource::Hex {
-            package: package.clone(),
-            version: version.clone(),
+            package: (*package).to_owned(),
+            version: (*version).to_owned(),
             build_tools,
             repo,
         },
@@ -806,40 +889,74 @@ fn parse_git_entry(
     dep_name: &str,
 ) -> Result<MixEntry, LockfileError> {
     if elements.len() < 3 {
-        return Err(LockfileError::BadMixEntry {
-            name: dep_name.to_owned(),
-            detail: format!(
+        return Err(bad_entry(
+            dep_name,
+            format!(
                 "git source tuple has {} elements; expected at least 3",
                 elements.len()
             ),
-        });
+        ));
     }
 
     let Expr::String(url) = &elements[1].0 else {
-        return Err(LockfileError::BadMixEntry {
-            name: dep_name.to_owned(),
-            detail: format!(
+        return Err(bad_entry(
+            dep_name,
+            format!(
                 "git tuple[1] (url) is not a string; got {:?}",
                 expr_kind(&elements[1].0)
             ),
-        });
+        ));
     };
 
     let Expr::String(reference) = &elements[2].0 else {
-        return Err(LockfileError::BadMixEntry {
-            name: dep_name.to_owned(),
-            detail: format!(
+        return Err(bad_entry(
+            dep_name,
+            format!(
                 "git tuple[2] (ref) is not a string; got {:?}",
                 expr_kind(&elements[2].0)
             ),
-        });
+        ));
     };
+
+    // Element 3 is the keyword list of lock options (`branch:`, `subdir:`,
+    // ...); `subdir:` names the package directory inside the repository.
+    let options = match elements.get(3) {
+        None => &[][..],
+        Some((Expr::List(options), _)) => options.as_slice(),
+        Some((other, _)) => {
+            return Err(bad_entry(
+                dep_name,
+                format!(
+                    "git tuple[3] (options) is not a list; got {:?}",
+                    expr_kind(other)
+                ),
+            ));
+        }
+    };
+    let mut sub_dir = None;
+    for (option, _) in options {
+        let Expr::Tuple(pair) = option else {
+            continue;
+        };
+        if let [(Expr::Atom("subdir"), _), (value, _)] = pair.as_slice() {
+            let Expr::String(dir) = value else {
+                return Err(bad_entry(
+                    dep_name,
+                    format!(
+                        "git option subdir is not a string; got {:?}",
+                        expr_kind(value)
+                    ),
+                ));
+            };
+            sub_dir = Some((*dir).to_owned());
+        }
+    }
 
     Ok(MixEntry {
         source: PackageSource::Git {
-            url: url.clone(),
-            reference: reference.clone(),
-            sub_dir: None,
+            url: (*url).to_owned(),
+            reference: (*reference).to_owned(),
+            sub_dir,
         },
         checksum_outer: None,
         checksum_inner: None,

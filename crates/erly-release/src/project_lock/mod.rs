@@ -40,7 +40,8 @@
 //!   `{Name, Source, Level}` tuple, and an optional second term
 //!   carries hex checksums.
 //! - **mix** (Elixir) writes `mix.lock`, an Elixir map literal of the
-//!   form `%{ "name" => {:hex, ...} }`. Each value is a tuple whose
+//!   form `%{"name": {:hex, ...}}`, keyed by dependency app atom. Each
+//!   value is a tuple whose
 //!   first element names the source kind (`hex`, `git`, ...).
 //!
 //! Both formats encode the same idea: a pinned dependency set with
@@ -123,16 +124,19 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 
 /// Parse raw `mix.lock` bytes into a typed [`Lockfile`].
 ///
-/// Accepts the Elixir map literal that `mix deps.get` writes. Both
-/// map-key syntaxes parse identically: the keyword-list form
-/// `%{ "name": {:tag, ...} }` and the fat-arrow form
-/// `%{ "name" => {:tag, ...} }`. `format_version` is always `None`
-/// (mix.lock carries no per-file version header).
+/// Accepts the Elixir map literal that `mix deps.get` writes,
+/// `%{"name": {:tag, ...}}`. Mix reads the lock by dependency app atom, so
+/// every atom-key spelling (`"name":`, `name:`, `:name =>`) is a package
+/// and an entry under any other key, such as the string key of
+/// `"name" => {...}`, is skipped as Mix skips it. A repeated key keeps its
+/// last value. `format_version` is always `None` (mix.lock carries no
+/// per-file version header).
 ///
 /// Hex entries (`{:hex, ...}`) decode into [`PackageSource::Hex`] with
 /// `checksum_inner` (position 3) and `checksum_outer` (position 7)
 /// populated. Git entries (`{:git, ...}`) decode into
-/// [`PackageSource::Git`]. Entries with other source tags surface as
+/// [`PackageSource::Git`], with `sub_dir` from a `subdir:` lock option.
+/// Entries with other source tags surface as
 /// [`PackageSource::Unrecognised`].
 ///
 /// An empty `%{}` parses to
@@ -144,7 +148,8 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 /// [`LockfileError::MixSyntax`] when the input is not valid Elixir
 /// syntax, [`LockfileError::NotMixMap`] when the top-level expression is
 /// not a map literal, and [`LockfileError::BadMixEntry`] when an entry
-/// tuple is malformed.
+/// tuple is malformed, including a present hex or git field of the wrong
+/// type.
 pub fn parse_mix_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
     mix::parse_mix_lock(bytes)
 }

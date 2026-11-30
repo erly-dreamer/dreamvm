@@ -20,7 +20,9 @@ pub struct Lockfile {
 
     /// Locked packages in source order.
     ///
-    /// Both parsers preserve the order the entries appear in the file.
+    /// Both parsers preserve the order the entries appear in the file. A
+    /// mix.lock key that repeats yields one package, at the key's first
+    /// position with its last value, as the Elixir map literal evaluates.
     pub packages: Vec<LockedPackage>,
 }
 
@@ -99,8 +101,8 @@ pub enum PackageSource {
 
         /// Optional sub-directory within the cloned repository.
         ///
-        /// Set for rebar3 `git_subdir` entries. `None` for plain `git`
-        /// entries and for mix git entries (mix has no analogue).
+        /// Set for rebar3 `git_subdir` entries and for mix git entries
+        /// whose lock options carry `subdir:`. `None` otherwise.
         sub_dir: Option<String>,
     },
 
@@ -115,10 +117,11 @@ pub enum PackageSource {
         tag: String,
 
         /// The remainder of the source tuple formatted as a human-readable
-        /// string. For mix.lock entries this is the raw source text; for
-        /// rebar.lock entries it is a Debug-formatted representation of the
-        /// parsed ETF terms. Lossy; callers needing structured access
-        /// prompt this crate to add a dedicated variant.
+        /// string. For mix.lock entries this is the source text of each
+        /// remaining element, joined with `", "`; for rebar.lock entries it
+        /// is a Debug-formatted representation of the parsed ETF terms.
+        /// Lossy; callers needing structured access prompt this crate to
+        /// add a dedicated variant.
         payload: String,
     },
 }

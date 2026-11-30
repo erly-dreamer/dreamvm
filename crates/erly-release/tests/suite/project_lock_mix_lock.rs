@@ -329,18 +329,21 @@ fn error_bad_mix_entry_on_non_tuple_value() {
 }
 
 // ---------------------------------------------------------------------------
-// Fat-arrow (`=>`) syntax -- F-0001
+// Map keys: Mix reads the lock by dependency app atom
 // ---------------------------------------------------------------------------
 
+const DECIMAL_HEX: &str = r#"{:hex, :decimal, "2.3.0", "3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62", [:mix], [], "hexpm", "a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac"}"#;
+
 #[test]
-fn arrow_hex_entry_parses() {
-    // The `=>` form must produce the same result as the `:` form.
-    let input = br#"%{
-  "decimal" => {:hex, :decimal, "2.3.0", "3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62", [:mix], [], "hexpm", "a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac"},
-}"#;
-    let lf = parse_mix_lock(input).expect("=> syntax must parse");
-    assert_eq!(lf.packages.len(), 1);
-    let pkg = &lf.packages[0];
+fn atom_arrow_key_is_the_same_package_as_the_keyword_form() {
+    let keyword = parse_mix_lock(format!("%{{\"decimal\": {DECIMAL_HEX}}}").as_bytes())
+        .expect("keyword form parses");
+    for spelling in ["decimal:", ":decimal =>", ":\"decimal\" =>"] {
+        let input = format!("%{{{spelling} {DECIMAL_HEX}}}");
+        let lf = parse_mix_lock(input.as_bytes()).expect("atom key parses");
+        assert_eq!(lf, keyword, "{spelling}");
+    }
+    let pkg = &keyword.packages[0];
     assert_eq!(pkg.name, "decimal");
     match &pkg.source {
         PackageSource::Hex {
@@ -356,71 +359,195 @@ fn arrow_hex_entry_parses() {
         }
         other => panic!("expected Hex, got {other:?}"),
     }
-    assert_eq!(
-        pkg.checksum_inner.as_deref(),
-        Some("3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62"),
-        "position 3 is the inner checksum"
-    );
-    assert_eq!(
-        pkg.checksum_outer.as_deref(),
-        Some("a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac"),
-        "position 7 is the outer checksum"
-    );
 }
 
 #[test]
-fn arrow_git_entry_parses() {
+fn string_keyed_entries_are_skipped_as_mix_skips_them() {
+    // `"decimal" => ...` is the string key "decimal", which Mix never looks
+    // up; `"telemetry": ...` is the atom key :telemetry.
+    let input = format!(
+        "%{{\n  \"decimal\" => {DECIMAL_HEX},\n  \"telemetry\": {{:hex, :telemetry, \"1.3.0\", \"112233\", [:rebar3], [], \"hexpm\", \"445566\"}},\n  \"bad\" => :not_a_tuple,\n}}"
+    );
+    let lf = parse_mix_lock(input.as_bytes()).expect("mixed keys parse");
+    let names: Vec<_> = lf.packages.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["telemetry"]);
+}
+
+#[test]
+fn repeated_key_keeps_its_first_position_and_last_value() {
+    // Elixir evaluates `%{"a": x, a: y}` to `%{a: y}`, so an earlier
+    // malformed value is replaced, not reported.
     let input = br#"%{
-  "db_connection" => {:git, "https://github.com/elixir-ecto/db_connection.git", "ce227e06605b77540c6b27bc94acddaf4e7ae027", [branch: "master"]},
+  "a": :broken,
+  "b": {:hex, :b, "1.0.0", "", [:mix], []},
+  a: {:hex, :a, "2.0.0", "", [:mix], []},
+}"#;
+    let lf = parse_mix_lock(input).expect("repeated key parses");
+    let versions: Vec<_> = lf
+        .packages
+        .iter()
+        .map(|p| match &p.source {
+            PackageSource::Hex { version, .. } => (p.name.as_str(), version.as_str()),
+            other => panic!("expected Hex, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(versions, [("a", "2.0.0"), ("b", "1.0.0")]);
+}
+
+#[test]
+fn git_entry_with_atom_arrow_key_parses() {
+    let input = br#"%{
+  :db_connection => {:git, "https://github.com/elixir-ecto/db_connection.git", "ce227e06605b77540c6b27bc94acddaf4e7ae027", [branch: "master"]},
 }"#;
     let lf = parse_mix_lock(input).expect("=> git syntax must parse");
     assert_eq!(lf.packages.len(), 1);
     let pkg = &lf.packages[0];
     assert_eq!(pkg.name, "db_connection");
-    match &pkg.source {
+    assert_eq!(
+        pkg.source,
         PackageSource::Git {
-            url,
-            reference,
-            sub_dir,
-        } => {
-            assert_eq!(url, "https://github.com/elixir-ecto/db_connection.git");
-            assert_eq!(reference, "ce227e06605b77540c6b27bc94acddaf4e7ae027");
-            assert!(sub_dir.is_none());
+            url: "https://github.com/elixir-ecto/db_connection.git".to_string(),
+            reference: "ce227e06605b77540c6b27bc94acddaf4e7ae027".to_string(),
+            sub_dir: None,
         }
-        other => panic!("expected Git, got {other:?}"),
-    }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Git lock options
+// ---------------------------------------------------------------------------
+
+#[test]
+fn git_subdir_option_sets_sub_dir() {
+    // Mix records `:subdir` (and `:depth`) among a git dep's lock options.
+    let input = br#"%{
+  "mono": {:git, "https://example.com/mono.git", "abc123", [branch: "main", subdir: "pkgs/mono", depth: 1]},
+}"#;
+    let lf = parse_mix_lock(input).expect("git options parse");
+    assert_eq!(
+        lf.packages[0].source,
+        PackageSource::Git {
+            url: "https://example.com/mono.git".to_string(),
+            reference: "abc123".to_string(),
+            sub_dir: Some("pkgs/mono".to_string()),
+        }
+    );
 }
 
 #[test]
-fn mixed_arrow_and_colon_syntax_in_same_file() {
-    // A file that mixes both `=>` and `:` forms must produce all entries.
-    // The `:` entries come from the `keywords` path; the `=>` entries from
-    // the `binary_operator` path.
+fn git_subdir_option_of_the_wrong_type_errors() {
     let input = br#"%{
-  "decimal" => {:hex, :decimal, "2.3.0", "aabbcc", [:mix], [], "hexpm", "ddeeff"},
-  "telemetry": {:hex, :telemetry, "1.3.0", "112233", [:rebar3], [], "hexpm", "445566"},
+  "mono": {:git, "https://example.com/mono.git", "abc123", [subdir: :pkgs]},
 }"#;
-    // tree-sitter-elixir may or may not parse a mixed-style map without errors;
-    // the test confirms we collect both entries regardless of form.
-    // If the parser rejects the mixed syntax, the test is a no-op (0 packages
-    // is not what we assert -- we assert >= 1 from each form).
-    match parse_mix_lock(input) {
-        Ok(lf) => {
-            // Both entries must be present.
-            assert_eq!(lf.packages.len(), 2, "both entries must be parsed");
-            let names: Vec<_> = lf.packages.iter().map(|p| p.name.as_str()).collect();
-            assert!(names.contains(&"decimal"), "decimal must be present");
-            assert!(names.contains(&"telemetry"), "telemetry must be present");
+    let err = parse_mix_lock(input).expect_err("atom subdir must error");
+    assert!(
+        matches!(&err, LockfileError::BadMixEntry { name, detail } if name == "mono" && detail.contains("subdir")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn git_options_that_are_not_a_list_error() {
+    let input = br#"%{
+  "mono": {:git, "https://example.com/mono.git", "abc123", :main},
+}"#;
+    let err = parse_mix_lock(input).expect_err("non-list options must error");
+    assert!(matches!(err, LockfileError::BadMixEntry { .. }), "{err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Hex fields present with the wrong type
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hex_fields_of_the_wrong_type_error() {
+    for (tuple, field) in [
+        (
+            r#"{:hex, :d, "1.0.0", :sum, [:mix], [], "hexpm", "aa"}"#,
+            "inner checksum",
+        ),
+        (
+            r#"{:hex, :d, "1.0.0", "aa", :mix, [], "hexpm", "aa"}"#,
+            "build tools",
+        ),
+        (
+            r#"{:hex, :d, "1.0.0", "aa", [:mix, "rebar3"], [], "hexpm", "aa"}"#,
+            "build tools",
+        ),
+        (
+            r#"{:hex, :d, "1.0.0", "aa", [:mix], [], :hexpm, "aa"}"#,
+            "repository",
+        ),
+        (
+            r#"{:hex, :d, "1.0.0", "aa", [:mix], [], "hexpm", nil}"#,
+            "outer checksum",
+        ),
+    ] {
+        let input = format!("%{{\"d\": {tuple}}}");
+        let err = parse_mix_lock(input.as_bytes()).expect_err(tuple);
+        match &err {
+            LockfileError::BadMixEntry { name, detail } => {
+                assert_eq!(name, "d");
+                assert!(detail.contains(field), "{tuple}: {detail}");
+            }
+            other => panic!("{tuple}: expected BadMixEntry, got {other:?}"),
         }
-        Err(LockfileError::MixSyntax { .. }) => {
-            // tree-sitter rejected the mixed syntax -- not a parser bug on our side.
-        }
-        Err(e) => panic!("unexpected error: {e:?}"),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Git entry element-kind validation -- F-0002
+// Literal grammar and nesting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn number_literals_follow_elixir_grammar() {
+    for number in [
+        "1", "-1", "1_000", "0xFF", "0o17", "0b101", "1.5", "1.5e-3", "2.0E10",
+    ] {
+        let input = format!("%{{\"u\": {{:other, {number}}}}}");
+        assert!(parse_mix_lock(input.as_bytes()).is_ok(), "{number}");
+    }
+    for number in ["1abc", "1_", "1__0", "0x", "0xZ", "1e5", "1.5e", "2@a"] {
+        let input = format!("%{{\"u\": {{:other, {number}}}}}");
+        let err = parse_mix_lock(input.as_bytes()).expect_err(number);
+        assert!(
+            matches!(err, LockfileError::MixSyntax { .. }),
+            "{number}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn nesting_limit_counts_each_container_once() {
+    // 128 containers in all, the top-level map included, is the limit.
+    let nested = |lists: usize| {
+        format!(
+            "%{{\"u\": {{:other, {}{}}}}}",
+            "[".repeat(lists),
+            "]".repeat(lists)
+        )
+    };
+    // map + tuple + 126 lists = 128 containers.
+    assert!(parse_mix_lock(nested(126).as_bytes()).is_ok());
+    let err = parse_mix_lock(nested(127).as_bytes()).expect_err("129 containers");
+    assert!(matches!(err, LockfileError::MixSyntax { .. }), "{err:?}");
+}
+
+#[test]
+fn unrecognised_payload_joins_element_source_text() {
+    let input = br#"%{"p": {:path, "../p",   [in_umbrella: true]}}"#;
+    let lf = parse_mix_lock(input).expect("parses");
+    assert_eq!(
+        lf.packages[0].source,
+        PackageSource::Unrecognised {
+            tag: "path".to_string(),
+            payload: r#""../p", [in_umbrella: true]"#.to_string(),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Git entry element-kind validation
 // ---------------------------------------------------------------------------
 
 #[test]
