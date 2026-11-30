@@ -444,6 +444,12 @@ pub enum StorageError {
     BranchChanged,
     /// The branch was already merged into the main copy, so it cannot be written again.
     BranchSealed,
+    /// A write of `len` bytes exceeds the store's `max`-byte record limit; nothing was
+    /// written.
+    RecordTooLarge {
+        len: u64,
+        max: u64,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -465,6 +471,10 @@ impl fmt::Display for StorageError {
             Self::InjectedFault(msg) => write!(f, "injected storage fault: {msg}"),
             Self::BranchChanged => f.write_str("a branch changed while it was being merged"),
             Self::BranchSealed => f.write_str("the branch was already merged into the main copy"),
+            Self::RecordTooLarge { len, max } => write!(
+                f,
+                "grain storage write of {len} bytes exceeds the {max}-byte record limit"
+            ),
         }
     }
 }

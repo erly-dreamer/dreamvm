@@ -3435,6 +3435,9 @@ fn impl_bif_schedule_reminder<'call>(
         return replayed;
     }
 
+    if let Some(refused) = refuse_branch_reminder_write(env, &host, &atoms, &dir, &nodes, &actor) {
+        return refused;
+    }
     let now_ms = current_epoch_ms();
     let Some(schedule) = parse_reminder_schedule(env, sched_raw, now_ms) else {
         return BifRet::err(BifErr::BadArg);
@@ -3477,6 +3480,29 @@ fn impl_bif_schedule_reminder<'call>(
     ret_journaled_outcome(env, &host, &atoms, &dir, &nodes, &actor, outcome)
 }
 
+/// Reminders belong to the main copy, so a branch turn cannot schedule or cancel one: it
+/// gets `{error, minority_partition}`, recorded like any other outcome.
+fn refuse_branch_reminder_write<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    host: &GrainHost,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    actor: &BeamGrainActor,
+) -> Option<BifRet<'call>> {
+    let in_branch = actor
+        .cell
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .turn_stack
+        .last()
+        .is_some_and(|f| matches!(f.journal_mode, BeamTurnJournalMode::MinorityBranch { .. }));
+    in_branch.then(|| {
+        let outcome = alloc_grain_error_term(env, &GrainError::MinorityPartition);
+        ret_journaled_outcome(env, host, atoms, dir, nodes, actor, outcome)
+    })
+}
+
 /// Cancel a durable `ReminderId` from inside a BEAM grain turn.
 ///
 /// stability: internal
@@ -3506,6 +3532,9 @@ fn impl_bif_cancel_reminder<'call>(
         return replayed;
     }
 
+    if let Some(refused) = refuse_branch_reminder_write(env, &host, &atoms, &dir, &nodes, &actor) {
+        return refused;
+    }
     let outcome = match host.cancel_reminder_pub(
         actor.store.as_ref(),
         &actor.key,
@@ -5027,27 +5056,50 @@ fn impl_actor_finish_replay_turn<'call>(
     // A retried call gets a failed turn's error reply; a failed reminder occurrence is
     // delivered again.
     let cache_reply = !failed || frame.kind == JournalTurnKind::Call;
-    let committed = {
-        let mut cursor = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-        if failed {
-            cursor.abort_turn(
+    let mut reply_bytes = reply_bytes;
+    let abort = |reply: &[u8]| {
+        actor
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .abort_turn(
                 &actor.key,
                 actor.epoch,
                 actor.options.durability,
-                frame.should_journal,
                 actor.store.as_ref(),
-                cache_reply.then_some(reply_bytes.as_slice()),
+                cache_reply.then_some(reply),
             )
-        } else {
-            cursor.finish_turn(
+            .map(drop)
+    };
+    let committed = if failed {
+        let mut aborted = abort(&reply_bytes);
+        if is_record_too_large(&aborted) && cache_reply {
+            // The error reply is too large to store: the turn fails with one that fits.
+            reply_bytes = match reply_too_large_etf(
+                env,
+                &nodes,
+                &host.node_name_str(),
+                host.local_creation(),
+            ) {
+                Ok(b) => b,
+                Err(e) => return BifRet::err(e),
+            };
+            aborted = abort(&reply_bytes);
+        }
+        aborted
+    } else {
+        actor
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finish_turn(
                 &actor.key,
                 actor.epoch,
                 actor.options.durability,
-                frame.should_journal,
                 actor.store.as_ref(),
                 &reply_bytes,
             )
-        }
+            .map(drop)
     };
     match committed {
         Ok(_) => {
@@ -5221,16 +5273,29 @@ fn impl_actor_begin_turn<'call>(
     // turns run on the stored branch state (or `activate(Id, fresh)`), so the branch holds
     // only what happened while the node was cut off. A nested turn runs on the side of the
     // turn it is nested in.
-    let mut turn_mode = turn_mode;
     if actor.branch.is_none() && !actor.is_stateless_worker {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         if !cell.turn_stack.is_empty() {
-            turn_mode = cell
+            let running = cell
                 .main_aside
                 .as_ref()
                 .map_or(LocalTurnMode::Primary, |(id, _)| {
                     LocalTurnMode::MinorityBranch(*id)
                 });
+            // The node changed sides while the running turn waits: a nested turn on the
+            // other side would write the wrong copy, so it fails instead.
+            if turn_mode != running {
+                drop(cell);
+                fail_inbound(
+                    &host,
+                    &atoms,
+                    &dir,
+                    &nodes,
+                    inbound,
+                    GrainError::MinorityPartition,
+                );
+                return env.ret_atom_str("skip");
+            }
         } else {
             match turn_mode {
                 LocalTurnMode::Primary => cell.restore_main_state(),
@@ -5420,7 +5485,7 @@ fn impl_actor_begin_turn<'call>(
                 BeamTurnJournalMode::None
             } else if actor.options.reentrancy == ReentrancyPolicy::None {
                 let mut cur = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                let turn_seq = cur.begin_live_turn();
+                let turn_seq = cur.begin_live_turn(true);
                 if let Err(se) = actor.store.append_journal(
                     &actor.key,
                     actor.epoch.as_u64(),
@@ -5589,11 +5654,25 @@ fn refuse_branch_entry(
         cell.restore_main_state();
         cell.envelopes.remove(&env_id)
     };
+    if let Some(inbound) = inbound {
+        fail_inbound(host, atoms, dir, nodes, inbound, err);
+    }
+}
+
+/// Fail an envelope without running it: its caller or reminder acknowledgement gets `err`.
+fn fail_inbound(
+    host: &GrainHost,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    inbound: BeamInboundKind,
+    err: GrainError,
+) {
     match inbound {
-        Some(BeamInboundKind::Call {
+        BeamInboundKind::Call {
             caller: Some(c), ..
-        }) => c.resolve_bytes(host, atoms, dir, nodes, Err(err)),
-        Some(BeamInboundKind::Reminder { ack: Some(a), .. }) => a.resolve(Err(err)),
+        } => c.resolve_bytes(host, atoms, dir, nodes, Err(err)),
+        BeamInboundKind::Reminder { ack: Some(a), .. } => a.resolve(Err(err)),
         _ => {}
     }
 }
@@ -5775,8 +5854,10 @@ fn impl_actor_commit_turn<'call>(
 
     // 1. Handle `state_rev` lost-update conflict without clobbering the cell!
     if let Some(conflict) = conflict_err {
-        if let Err(err) = abort_cursor_turn(&actor, &frame, None) {
-            return stop_on_unterminated_turn(env, &host, &actor, &atoms, &dir, &nodes, frame, err);
+        if let Err(err) = abort_journaled_turn(&actor, &frame, None) {
+            return stop_on_failed_journal_write(
+                env, &host, &actor, &atoms, &dir, &nodes, frame, err,
+            );
         }
         resolve_completed_callers(
             &host,
@@ -5793,7 +5874,7 @@ fn impl_actor_commit_turn<'call>(
 
     // 2. Handle explicit callback `{error, Reason}` or uncaught exception!
     if is_error {
-        let err_wrapped = {
+        let mut err_wrapped = {
             let err_a = match env.intern_atom("error") {
                 Ok(a) => a,
                 Err(e) => return BifRet::err(e),
@@ -5806,12 +5887,22 @@ fn impl_actor_commit_turn<'call>(
                 .map_err(|_| GrainError::HandoffFailed("callback error encode failed".into()))
         };
         // A retried call gets the error reply; a failed reminder occurrence is delivered again.
-        let reply = err_wrapped
-            .as_deref()
-            .ok()
-            .filter(|_| frame.kind == JournalTurnKind::Call);
-        if let Err(err) = abort_cursor_turn(&actor, &frame, reply) {
-            return stop_on_unterminated_turn(env, &host, &actor, &atoms, &dir, &nodes, frame, err);
+        let cache_reply = frame.kind == JournalTurnKind::Call;
+        let reply = err_wrapped.as_deref().ok().filter(|_| cache_reply);
+        let mut aborted = abort_journaled_turn(&actor, &frame, reply);
+        if is_record_too_large(&aborted) && cache_reply {
+            // The error reply is too large to store: the turn fails with one that fits.
+            let bounded = match reply_too_large_etf(env, &nodes, &node_name, creation) {
+                Ok(b) => b,
+                Err(e) => return BifRet::err(e),
+            };
+            aborted = abort_journaled_turn(&actor, &frame, Some(&bounded));
+            err_wrapped = Ok(bounded);
+        }
+        if let Err(err) = aborted {
+            return stop_on_failed_journal_write(
+                env, &host, &actor, &atoms, &dir, &nodes, frame, err,
+            );
         }
         resolve_completed_callers(
             &host,
@@ -5842,6 +5933,7 @@ fn impl_actor_commit_turn<'call>(
     let code_hash = module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
 
     // 4. Commit durable journal / minority branch / snapshot!
+    let mut journal_write_failed = false;
     let storage_res = (|| -> Result<(), GrainError> {
         match &frame.journal_mode {
             BeamTurnJournalMode::None => {
@@ -5863,7 +5955,6 @@ fn impl_actor_commit_turn<'call>(
                         &actor.key,
                         actor.epoch,
                         actor.options.durability,
-                        frame.should_journal,
                         actor.store.as_ref(),
                         &reply_bytes,
                     )?;
@@ -5916,7 +6007,7 @@ fn impl_actor_commit_turn<'call>(
                 effects,
             } => {
                 let mut cur = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                let turn_seq = cur.begin_live_turn();
+                let turn_seq = cur.begin_live_turn(false);
                 drop(cur);
                 if frame.should_journal {
                     let mut records = Vec::with_capacity(2 + effects.len());
@@ -5940,7 +6031,8 @@ fn impl_actor_commit_turn<'call>(
                     });
                     actor
                         .store
-                        .append_journal(&actor.key, actor.epoch.as_u64(), &records)?;
+                        .append_journal(&actor.key, actor.epoch.as_u64(), &records)
+                        .inspect_err(|_| journal_write_failed = true)?;
                 }
                 if let Some(req_id) = frame.dedup_req_id {
                     actor
@@ -6039,14 +6131,16 @@ fn impl_actor_commit_turn<'call>(
                 .restore_main_state();
         }
         // A journaled turn whose commit was not written must not be followed by another
-        // turn: the next activation resumes it.
-        let unterminated = frame.journal_mode_is_cursor()
-            && actor
-                .cursor
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .active_turn_seq()
-                .is_some();
+        // turn, and its state, already in the cell, must never be served or saved: the
+        // activation stops, and the next one resumes the turn or never saw it.
+        let unterminated = journal_write_failed
+            || frame.journal_mode_is_cursor()
+                && actor
+                    .cursor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .active_turn_seq()
+                    .is_some();
         if unterminated || matches!(err, GrainError::StaleEpoch(_)) {
             resolve_completed_callers(
                 &host,
@@ -6112,36 +6206,86 @@ impl BeamTurnFrame {
     }
 }
 
-/// Close a failed turn that journals through the cursor with a `TurnAbort` record, so
-/// recovery skips it and a retried request gets `reply`.
-fn abort_cursor_turn(
+/// Close a failed journaled turn with a `TurnAbort` record, so recovery skips it and a
+/// retried request gets `reply`. A cursor turn already wrote its `TurnStart`; a reentrant
+/// turn writes its `TurnStart` and `TurnAbort` together.
+fn abort_journaled_turn(
     actor: &BeamGrainActor,
     frame: &BeamTurnFrame,
     reply: Option<&[u8]>,
 ) -> Result<(), GrainError> {
-    if !frame.journal_mode_is_cursor() {
-        return Ok(());
+    let mut cursor = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+    match &frame.journal_mode {
+        BeamTurnJournalMode::Cursor => cursor
+            .abort_turn(
+                &actor.key,
+                actor.epoch,
+                actor.options.durability,
+                actor.store.as_ref(),
+                reply,
+            )
+            .map(drop),
+        BeamTurnJournalMode::ConcurrentLive { payload_etf, .. } if frame.should_journal => {
+            let turn_seq = cursor.begin_live_turn(false);
+            cursor.abort_turn(
+                &actor.key,
+                actor.epoch,
+                actor.options.durability,
+                actor.store.as_ref(),
+                None,
+            )?;
+            actor
+                .store
+                .append_journal(
+                    &actor.key,
+                    actor.epoch.as_u64(),
+                    &[
+                        JournalRecord::TurnStart {
+                            turn_seq,
+                            schema: actor.options.schema,
+                            request_id: frame.journal_req_id,
+                            kind: frame.kind,
+                            payload: payload_etf.clone(),
+                        },
+                        JournalRecord::TurnAbort {
+                            turn_seq,
+                            reply_bytes: reply.map(<[u8]>::to_vec),
+                        },
+                    ],
+                )
+                .map_err(GrainError::from)
+        }
+        _ => Ok(()),
     }
-    actor
-        .cursor
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .abort_turn(
-            &actor.key,
-            actor.epoch,
-            actor.options.durability,
-            frame.should_journal,
-            actor.store.as_ref(),
-            reply,
-        )
-        .map(drop)
 }
 
-/// A failed turn's abort record could not be written: its caller gets the storage error and
-/// the activation stops, so no later turn follows the open one and the next activation
+/// Whether a journal write failed only because the record exceeds the store's size limit.
+const fn is_record_too_large(res: &Result<(), GrainError>) -> bool {
+    matches!(
+        res,
+        Err(GrainError::Storage(StorageError::RecordTooLarge { .. }))
+    )
+}
+
+/// `{error, reply_too_large}`: the reply of a failed turn whose own error reply is too large
+/// to store.
+fn reply_too_large_etf(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    nodes: &NodeIdentityTable,
+    node_name: &str,
+    creation: u32,
+) -> Result<Vec<u8>, BifErr> {
+    let err_a = env.intern_atom("error")?;
+    let reason = env.intern_atom("reply_too_large")?;
+    let tup = env.alloc_tuple(&[err_a, reason])?;
+    encode_word_to_etf(env, nodes, node_name, creation, tup)
+}
+
+/// A failed turn's journal record could not be written: its caller gets the storage error
+/// and the activation stops, so no later turn follows an open one, and the next activation
 /// resumes it.
 #[allow(clippy::too_many_arguments)]
-fn stop_on_unterminated_turn<'call>(
+fn stop_on_failed_journal_write<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     host: &GrainHost,
     actor: &BeamGrainActor,

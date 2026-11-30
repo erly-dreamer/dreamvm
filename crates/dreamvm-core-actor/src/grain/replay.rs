@@ -54,6 +54,8 @@ pub struct ReplayTurn {
 struct ActiveReplayTurn {
     turn_seq: u64,
     committed: bool,
+    /// The turn's records go to the journal: its `TurnStart` was written.
+    journaled: bool,
     remaining_effects: VecDeque<RecordedEffect>,
     next_effect_idx: u32,
 }
@@ -245,6 +247,7 @@ impl JournalReplayCursor {
         self.active = Some(ActiveReplayTurn {
             turn_seq: turn.turn_seq,
             committed: turn.committed_reply.is_some(),
+            journaled: true,
             remaining_effects,
             next_effect_idx: 0,
         });
@@ -268,11 +271,14 @@ impl JournalReplayCursor {
 
     /// Allocate the next `turn_seq` for a live turn, discarding any prior active
     /// turn. Retry any recoverable effects or commit before starting another turn.
-    pub fn begin_live_turn(&mut self) -> u64 {
+    /// `journaled` says whether the turn's `TurnStart` goes to the journal; the turn's
+    /// effects, commit, and abort are journaled only with it.
+    pub fn begin_live_turn(&mut self, journaled: bool) -> u64 {
         self.last_turn_seq = self.last_turn_seq.saturating_add(1);
         self.active = Some(ActiveReplayTurn {
             turn_seq: self.last_turn_seq,
             committed: false,
+            journaled,
             remaining_effects: VecDeque::new(),
             next_effect_idx: 0,
         });
@@ -323,7 +329,7 @@ impl JournalReplayCursor {
             ))));
         }
         let result_bytes = run_live()?;
-        if durability == DurabilityMode::Journal {
+        if durability == DurabilityMode::Journal && active.journaled {
             store.append_journal(
                 key,
                 epoch.as_u64(),
@@ -344,7 +350,6 @@ impl JournalReplayCursor {
         key: &GrainKey,
         epoch: GrainEpoch,
         durability: DurabilityMode,
-        should_journal: bool,
         store: &dyn GrainStorageAdapter,
         reply_bytes: &[u8],
     ) -> Result<u64, GrainError> {
@@ -359,7 +364,7 @@ impl JournalReplayCursor {
                 active.turn_seq
             ))));
         }
-        if !active.committed && durability == DurabilityMode::Journal && should_journal {
+        if !active.committed && durability == DurabilityMode::Journal && active.journaled {
             store.append_journal(
                 key,
                 epoch.as_u64(),
@@ -383,7 +388,6 @@ impl JournalReplayCursor {
         key: &GrainKey,
         epoch: GrainEpoch,
         durability: DurabilityMode,
-        should_journal: bool,
         store: &dyn GrainStorageAdapter,
         reply_bytes: Option<&[u8]>,
     ) -> Result<u64, GrainError> {
@@ -398,7 +402,7 @@ impl JournalReplayCursor {
                 active.turn_seq
             ))));
         }
-        if durability == DurabilityMode::Journal && should_journal {
+        if durability == DurabilityMode::Journal && active.journaled {
             store.append_journal(
                 key,
                 epoch.as_u64(),

@@ -2583,7 +2583,7 @@ const ABORT_PROBE_ERL: &str = r#"
 -module(abort_probe).
 -behaviour(dreamvm_grain).
 -export([activate/2, handle_call/3]).
--export([register/0, live/0, after_recovery/0, value/0, runs/0]).
+-export([register/1, live/0, after_recovery/0, value/0, add/1, runs/0]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, S}) -> {ok, S}.
@@ -2598,7 +2598,8 @@ handle_call(crash, _From, S) ->
     erlang:error(boom);
 handle_call(get, _From, S) -> {reply, S}.
 
-register() -> dreamvm_grain:register_type(abort_probe, #{durability => journal}).
+register(Reentrancy) ->
+    dreamvm_grain:register_type(abort_probe, #{durability => journal, reentrancy => Reentrancy}).
 
 call(Req) -> dreamvm_grain:call({abort_probe, <<"a">>}, Req, #{request_id => 4242}).
 call_once(Req) -> dreamvm_grain:call({abort_probe, <<"a">>}, Req).
@@ -2619,25 +2620,46 @@ after_recovery() ->
 
 value() -> call_once(get).
 
+add(N) -> call_once({add, N}).
+
 runs() -> persistent_term:get({?MODULE, runs}, 0).
 "#;
 
-/// A journaled turn that fails is closed with an abort record: the grain still activates
-/// after the failure, replay skips the failed turn, a retried request gets the failed turn's
-/// error reply without running again, and the failed turn's state changes never survive.
-#[test]
-fn beam_failed_journal_turn_aborts_and_the_grain_reactivates() {
-    use dreamvm_core_actor::grain::{GrainStorageAdapter, JournalRecord};
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let ebin = compile_erl_batch(tmp.path(), &[("abort_probe", ABORT_PROBE_ERL)]);
+/// Starts a VM with the abort probe registered under `reentrancy`.
+fn abort_probe_vm(
+    tmp: &Path,
+    reentrancy: &'static str,
+) -> (VmIsolate, Arc<GrainHost>, Arc<InMemoryGrainStore>) {
+    let ebin = compile_erl_batch(tmp, &[("abort_probe", ABORT_PROBE_ERL)]);
     let mut vm = new_core_vm_with_ebin(&ebin, None);
     let host = GrainHost::get_or_init_for_atoms(vm.atoms());
     let store = Arc::new(InMemoryGrainStore::new());
     host.set_default_store(store.clone());
+    let registered = vm
+        .run_scheduled_etf(
+            "abort_probe",
+            "register",
+            &[Term::Atom(Atom::known(reentrancy))],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+    (vm, host, store)
+}
+
+/// A journaled turn that fails is closed with an abort record, whether turns run one at a
+/// time or reentrantly: the grain still activates after the failure, replay skips the
+/// failed turn, a retried request gets the failed turn's error reply without running
+/// again, and the failed turn's state changes never survive.
+fn failed_journal_turn_aborts(reentrancy: &'static str) {
+    use dreamvm_core_actor::grain::{GrainStorageAdapter, JournalRecord};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut vm, host, store) = abort_probe_vm(tmp.path(), reentrancy);
     let key = GrainKey::from_static("abort_probe", "a");
 
-    assert_eval_ok(&mut vm, "abort_probe", "register");
     assert_eval_ok(&mut vm, "abort_probe", "live");
     assert_eq!(eval_int(&mut vm, "abort_probe", "runs"), 1);
 
@@ -2659,6 +2681,52 @@ fn beam_failed_journal_turn_aborts_and_the_grain_reactivates() {
 
     host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
     assert_eq!(eval_int(&mut vm, "abort_probe", "value"), 7);
+}
+
+#[test]
+fn beam_failed_journal_turn_aborts_and_the_grain_reactivates() {
+    failed_journal_turn_aborts("none");
+}
+
+#[test]
+fn beam_failed_reentrant_journal_turn_aborts_and_the_grain_reactivates() {
+    failed_journal_turn_aborts("call_chain");
+}
+
+/// A reentrant turn whose grouped journal write fails stops the activation before its
+/// state can be served or saved: the next activation recovers the last committed state.
+#[test]
+fn beam_rejected_reentrant_commit_never_serves_its_state() {
+    use dreamvm_core_actor::grain::{FaultAction, FaultOp};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut vm, host, store) = abort_probe_vm(tmp.path(), "call_chain");
+    let key = GrainKey::from_static("abort_probe", "a");
+    let add = |vm: &mut VmIsolate, n: i32| {
+        vm.run_scheduled_etf("abort_probe", "add", &[Term::Integer(n)])
+            .expect("add")
+    };
+
+    assert_eq!(add(&mut vm, 5), ExecOutcome::Value(Term::SmallInteger(5)));
+    store.faults().inject(
+        Some(FaultOp::AppendJournal),
+        Some(key.clone()),
+        1,
+        FaultAction::FailIo("commit write failed".into()),
+    );
+    assert_error(add(&mut vm, 10));
+    assert_eq!(
+        eval_int(&mut vm, "abort_probe", "value"),
+        5,
+        "rejected state served"
+    );
+    host.passivate_grain_blocking(&key, Duration::from_secs(2))
+        .expect("passivate");
+    assert_eq!(
+        eval_int(&mut vm, "abort_probe", "value"),
+        5,
+        "rejected state saved"
+    );
 }
 
 // ============================================================================
@@ -2992,4 +3060,168 @@ fn beam_main_copy_cut_off_runs_its_branch_from_the_stored_branch() {
         host.quorum().set_voters(3, 2);
         assert_eq!(add(&mut vm, 0), Ok(145), "{durability}: merged once");
     }
+}
+
+const SIDE_PROBE_ERL: &str = r#"
+-module(side_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, merge/3]).
+-export([register/0, ping/0, remind/0, nested_after_split/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(wait, _From, S) ->
+    R = dreamvm_grain:call({side_sleeper, <<"z">>}, nap, 5000),
+    {reply, R, S};
+handle_call(nap, _From, S) ->
+    timer:sleep(600),
+    {reply, napped, S};
+handle_call(remind, _From, S) ->
+    R = dreamvm_grain:schedule_reminder(r, {after_ms, 600000}, x),
+    {reply, R, S};
+handle_call(ping, _From, S) -> {reply, S + 1, S + 1}.
+
+merge(Main, Branch, _Meta) -> {ok, Main + Branch}.
+
+register() ->
+    ok = dreamvm_grain:register_type(side_probe, #{
+        durability => journal, partition => availability, reentrancy => interleave
+    }),
+    dreamvm_grain:register_type(side_sleeper, #{module => ?MODULE}).
+
+ping() -> dreamvm_grain:call({side_probe, <<"s">>}, ping).
+
+remind() -> dreamvm_grain:call({side_probe, <<"s">>}, remind).
+
+%% The node falls into the minority while the first turn waits on an outbound call.
+nested_after_split() ->
+    Self = self(),
+    spawn(fun() -> Self ! {waited, dreamvm_grain:call({side_probe, <<"s">>}, wait, 5000)} end),
+    timer:sleep(400),
+    Nested = dreamvm_grain:call({side_probe, <<"s">>}, ping, 5000),
+    receive
+        {waited, Waited} -> {Nested, Waited}
+    after 5000 -> timeout
+    end.
+"#;
+
+/// A main copy keeps each turn on one side of a network split: a branch turn cannot
+/// change the main copy's reminders, and a turn admitted in the minority while a majority
+/// turn is still waiting fails instead of writing the main journal.
+#[test]
+fn beam_turns_stay_on_their_side_of_a_split() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("side_probe", SIDE_PROBE_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    host.set_default_store(Arc::new(InMemoryGrainStore::new()));
+    let minority_partition = || {
+        ExecOutcome::Value(Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("minority_partition")),
+        ]))
+    };
+
+    host.quorum().set_voters(3, 2);
+    assert_eval_ok(&mut vm, "side_probe", "register");
+    assert_eq!(eval_int(&mut vm, "side_probe", "ping"), 1);
+    host.quorum().set_voters(3, 1);
+    assert_eq!(
+        vm.run_scheduled_etf("side_probe", "remind", &[])
+            .expect("remind"),
+        minority_partition(),
+        "a branch turn scheduled a main reminder"
+    );
+
+    host.quorum().set_voters(3, 2);
+    let splitter = {
+        let host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            host.quorum().set_voters(3, 1);
+        })
+    };
+    let outcome = vm
+        .run_scheduled_etf("side_probe", "nested_after_split", &[])
+        .expect("nested_after_split");
+    splitter.join().expect("splitter");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Value(Term::Tuple(vec![
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("error")),
+                Term::Atom(Atom::known("minority_partition")),
+            ]),
+            Term::Atom(Atom::known("napped")),
+        ])),
+    );
+}
+
+const HUGE_PROBE_ERL: &str = r#"
+-module(huge_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+-export([register/1, huge/0, get/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(huge, _From, _S) -> {error, binary:copy(<<1>>, 64 * 1024 * 1024)};
+handle_call(get, _From, S) -> {reply, S}.
+
+register(Dir) ->
+    dreamvm_grain:register_type(huge_probe, #{durability => journal, storage_dir => Dir}).
+
+huge() -> dreamvm_grain:call({huge_probe, <<"h">>}, huge, #{request_id => 77, timeout => 60000}).
+
+get() -> dreamvm_grain:call({huge_probe, <<"h">>}, get).
+"#;
+
+/// A failed call whose error reply is too large for the journal fails with
+/// `{error, reply_too_large}` instead, which is stored for retries, so the grain still
+/// activates.
+#[test]
+fn beam_oversized_error_reply_is_replaced_by_one_that_fits() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("huge_probe", HUGE_PROBE_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let wal_dir = tmp.path().join("wal");
+    let registered = vm
+        .run_scheduled_etf(
+            "huge_probe",
+            "register",
+            &[Term::Binary(
+                wal_dir.to_str().expect("utf-8").as_bytes().to_vec(),
+            )],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+    let too_large = || {
+        ExecOutcome::Value(Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("reply_too_large")),
+        ]))
+    };
+
+    assert_eq!(
+        vm.run_scheduled_etf("huge_probe", "huge", &[])
+            .expect("huge"),
+        too_large()
+    );
+    host.evict_without_passivate_blocking(
+        &GrainKey::from_static("huge_probe", "h"),
+        Duration::from_secs(2),
+    );
+    assert_eq!(eval_int(&mut vm, "huge_probe", "get"), 0, "reactivates");
+    assert_eq!(
+        vm.run_scheduled_etf("huge_probe", "huge", &[])
+            .expect("retry"),
+        too_large(),
+        "the retry gets the stored reply"
+    );
 }

@@ -2425,7 +2425,7 @@ mod failed_journal_turns {
 
     use dreamvm_core_actor::grain::{
         DurabilityMode, GrainError, GrainKey, GrainOptions, GrainStorageAdapter,
-        InMemoryGrainStore, JournalRecord,
+        InMemoryGrainStore, JournalFilter, JournalRecord,
     };
     use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec, SyncGrainCtx, SyncGrainSpec};
 
@@ -2493,6 +2493,116 @@ mod failed_journal_turns {
                 *n
             }))
         }
+    }
+
+    const CALLS_ONLY: GrainOptions = JOURNAL.journal_filter(JournalFilter::CallsAndRemindersOnly);
+
+    /// Casts are not journaled; each reads the clock, and a negative one then fails.
+    struct SyncUnjournaledCasts;
+
+    impl SyncGrainSpec for SyncUnjournaledCasts {
+        const GRAIN_TYPE: &'static str = "sync_unjournaled_casts";
+        const OPTIONS: GrainOptions = CALLS_ONLY;
+
+        type Key = String;
+        type State = i64;
+        type Call = ();
+        type Reply = i64;
+        type Cast = i64;
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        fn handle_call((): (), ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.state(|n| *n))
+        }
+
+        fn handle_cast(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+            ctx.now_ms()?;
+            if delta < 0 {
+                return Err(refused());
+            }
+            ctx.update(|n| *n += delta);
+            Ok(())
+        }
+    }
+
+    /// The async twin of [`SyncUnjournaledCasts`].
+    struct AsyncUnjournaledCasts;
+
+    impl GrainSpec for AsyncUnjournaledCasts {
+        const GRAIN_TYPE: &'static str = "async_unjournaled_casts";
+        const OPTIONS: GrainOptions = CALLS_ONLY;
+
+        type Key = String;
+        type State = i64;
+        type Call = ();
+        type Reply = i64;
+        type Cast = i64;
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.state(|n| *n))
+        }
+
+        async fn handle_cast(delta: i64, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            ctx.now_ms()?;
+            if delta < 0 {
+                return Err(refused());
+            }
+            ctx.update(|n| *n += delta);
+            Ok(())
+        }
+    }
+
+    /// An effect in a turn the journal filter leaves out is not journaled either, so no
+    /// effect record without its turn stops the next activation.
+    #[test]
+    fn sync_unjournaled_cast_effects_leave_no_journal_records() {
+        let timeout = Duration::from_secs(1);
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_sync_grain::<SyncUnjournaledCasts>(store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<SyncUnjournaledCasts>("a").expect("ref");
+
+        grain.cast(5).expect("cast");
+        grain.cast(-1).expect("failing cast");
+        assert_eq!(grain.call_blocking((), timeout), Ok(5));
+        host.evict_without_passivate_blocking(grain.key(), timeout);
+        assert_eq!(effect_records(&store, grain.key()), 0);
+        assert_eq!(grain.call_blocking((), timeout), Ok(0), "reactivates");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_unjournaled_cast_effects_leave_no_journal_records() {
+        let timeout = Duration::from_secs(1);
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncUnjournaledCasts>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncUnjournaledCasts>("a").expect("ref");
+
+        grain.cast(5).expect("cast");
+        grain.cast(-1).expect("failing cast");
+        assert_eq!(grain.call(()).await, Ok(5));
+        host.evict_without_passivate_blocking(grain.key(), timeout);
+        assert_eq!(effect_records(&store, grain.key()), 0);
+        assert_eq!(grain.call(()).await, Ok(0), "reactivates");
+    }
+
+    fn effect_records(store: &InMemoryGrainStore, key: &GrainKey) -> usize {
+        store
+            .fence_bump_and_load(key, 1)
+            .expect("load")
+            .journal
+            .iter()
+            .filter(|rec| matches!(rec, JournalRecord::EffectCompletion { .. }))
+            .count()
     }
 
     fn aborts(store: &InMemoryGrainStore, key: &GrainKey) -> usize {

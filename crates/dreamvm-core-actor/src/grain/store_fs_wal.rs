@@ -663,10 +663,10 @@ fn sync_dir(dir: &Path) -> Result<(), StorageError> {
 
 fn encode_framed(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>, StorageError> {
     if payload.len() > MAX_FRAME_LEN {
-        return Err(StorageError::CorruptData(format!(
-            "frame payload {} exceeds MAX_FRAME_LEN",
-            payload.len()
-        )));
+        return Err(StorageError::RecordTooLarge {
+            len: payload.len() as u64,
+            max: MAX_FRAME_LEN as u64,
+        });
     }
     let len = payload.len() as u32;
     let crc = crc32fast::hash(payload);

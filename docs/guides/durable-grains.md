@@ -505,8 +505,10 @@ raise), and the running grain goes straight back to the state it had before
 the turn: changes made with `put_state/1` are dropped, unless `persist/1`
 already wrote them to a snapshot or another reentrant turn changed the state
 meanwhile. Recovery skips the failed turn, and a call retried with the same
-`request_id` gets the same error reply without running again. A failed
-reminder occurrence is delivered again. Rust grains keep a failed turn's live
+`request_id` gets the same error reply without running again. An error reply
+too large for the grain store is replaced by `{error, reply_too_large}`, for the
+caller and for retries. A failed reminder occurrence is delivered again. Rust
+grains keep a failed turn's live
 changes until they are reactivated instead; see the
 [Rust `GrainSpec` section](#write-an-async-grainspec-in-rust).
 
@@ -618,7 +620,12 @@ A branch starts from the stored branch, or from `initial_state`
 node was running the grain's main copy, that copy keeps its own state aside
 while the branch serves, so calls on the cut-off node see only the branch's
 state. The main copy resumes its own state after the heal, and passivating it
-while cut off saves the main copy, not the branch.
+while cut off saves the main copy, not the branch. Reminders belong to the main
+copy: an Erlang or Elixir branch turn that schedules or cancels one gets
+`{error, minority_partition}`. If the node changes sides while a reentrant
+Erlang or Elixir turn waits on an outbound call, a call that arrives meanwhile
+fails with `{error, minority_partition}` rather than running on the other side
+of the split.
 
 After the heal, call `node.grain_host().reconcile_branches(&key)` (or
 `reconcile_sync_branches` for a `SyncGrainSpec`) on the node that hosts the

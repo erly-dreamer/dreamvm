@@ -300,7 +300,8 @@ configurations without Tokio:
    and serialized inside `SnapshotRecord.dedup_entries` across WAL compaction,
    passivation, and `migrate_to`.
 2. **Deterministic `Journal` recovery:** `TurnStart` is appended before running
-   `handle_call`, `handle_cast`, or `on_reminder` (filtered by `JournalFilter`).
+   `handle_call`, `handle_cast`, or `on_reminder` (filtered by `JournalFilter`;
+   a turn the filter leaves out journals none of its records).
    Each `effect`, `call_grain`, `call_dynamic_grain`, `now_ms`, `persist`,
    `schedule_reminder`, and `cancel_reminder` records an
    `EffectCompletion { turn_seq, effect_idx, result_bytes }`, followed by
@@ -381,7 +382,7 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | Variant | Cause |
 | --- | --- |
 | `StaleEpoch(StaleEpoch { attempted_epoch, current_epoch })` | Another incarnation bumped the storage fence past `attempted_epoch`, or a zombie activation aborted queued waiters |
-| `Storage(StorageError)` | Underlying storage failure (`NonMonotonicJournal`, `CorruptData`, `Io`, `NotFound`, or `InjectedFault`), a branch rewritten while it was merging (`BranchChanged`, after reconciliation retried), or a branch turn that committed after its branch was merged (`BranchSealed`) |
+| `Storage(StorageError)` | Underlying storage failure (`NonMonotonicJournal`, `CorruptData`, `Io`, `NotFound`, `InjectedFault`, or `RecordTooLarge` for a write over the store's record limit), a branch rewritten while it was merging (`BranchChanged`, after reconciliation retried), or a branch turn that committed after its branch was merged (`BranchSealed`) |
 | `MinorityPartition` | `PartitionPolicy::Consistency` activation or turn rejected because `live_voters * 2 <= configured_voters` |
 | `LeaseExpired` | Host node failed to renew its majority-quorum lease within `lease_ttl` under `PartitionPolicy::Consistency` |
 | `ReentrantStateConflict { start_rev, current_rev }` | A reentrant turn mutated state while an outer BEAM turn was suspended and the outer turn returned a stale derived state without reloading `state/0` |

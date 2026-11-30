@@ -401,11 +401,6 @@ fn deterministic_effect_completion_replay_resumes_at_step_k_plus_1() {
             &key,
             epoch2,
             DurabilityMode::Journal,
-            filter_should_journal(
-                DurabilityMode::Journal,
-                JournalFilter::CallsAndRemindersOnly,
-                turn.kind,
-            ),
             &store,
             b"checkout_done",
         )
@@ -1340,7 +1335,7 @@ fn committed_replay_rejects_extra_and_missing_effects() {
     let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).expect("restore");
     cursor.begin_next_replay_turn().expect("committed turn");
     let finish = |cursor: &mut JournalReplayCursor, reply: &[u8]| {
-        cursor.finish_turn(&key, epoch, DurabilityMode::Journal, true, &store, reply)
+        cursor.finish_turn(&key, epoch, DurabilityMode::Journal, &store, reply)
     };
 
     let mut unused_effect = cursor.clone();
@@ -1820,11 +1815,11 @@ fn replay_preserves_upcast_progress_and_effect_position_on_errors() {
     );
     assert!(
         cursor
-            .finish_turn(&key, epoch, DurabilityMode::Journal, true, &store, &[])
+            .finish_turn(&key, epoch, DurabilityMode::Journal, &store, &[])
             .is_err()
     );
     assert_eq!(
-        cursor.finish_turn(&key, epoch, DurabilityMode::Journal, true, &store, &[]),
+        cursor.finish_turn(&key, epoch, DurabilityMode::Journal, &store, &[]),
         Ok(1)
     );
     let loaded = store.fence_bump_and_load(&key, 0).unwrap();
