@@ -989,6 +989,9 @@ impl Drop for VmIsolate {
         // No process runs any more. The subsystems own the Rustler lease,
         // whose callbacks own the directory, so the directory lets go of them.
         self.dir.set_subsystems(None);
+        #[cfg(feature = "grains")]
+        crate::grain_beam::unregister_beam_vm_attachment(&self.atoms);
+        let _ = self.shared_cs.resources.close();
     }
 }
 
@@ -5842,6 +5845,29 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
             mt_t0.elapsed() < std::time::Duration::from_millis(500),
             "Multi distant timer should fail once the budget is spent, without waiting for it"
         );
+    }
+
+    #[test]
+    fn dropping_an_isolate_closes_its_resource_table() {
+        struct CountsDrops(Arc<core::sync::atomic::AtomicUsize>);
+        impl Drop for CountsDrops {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let resource = dreamvm_resources::core_resource::CoreResource::new_unregistered(
+            CountsDrops(Arc::clone(&drops)),
+        );
+        let vm = VmIsolate::new();
+        // Someone else keeps the table alive past the isolate.
+        let table = vm.shared_cs.resources.clone();
+        drop(resource.shared_cold_ref(&table));
+        drop(vm);
+        drop(resource);
+        assert_eq!(drops.load(core::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(table.pending_count(), 0);
     }
 
     #[test]
