@@ -395,6 +395,11 @@ impl FlatMapFieldCache {
                     actual: "non-key-tuple flatmap",
                 });
             }
+            debug_assert_eq!(
+                RawWord::header_payload(kt_hdr.0),
+                arity,
+                "flatmap key tuple arity must equal the map arity"
+            );
             let target_key = RawWord::atom(field_atom);
             let cached = self.packed.load(Ordering::Relaxed);
             if cached != 0 && (cached >> 16) == (kt.0 & 0xFFFF_FFFF_FFFF) {
@@ -406,7 +411,7 @@ impl FlatMapFieldCache {
                     return Ok(Some(BrandWord::from_raw_unchecked_brand(val)));
                 }
             }
-            return Ok(self.get_flatmap_slow(read, raw, arity, kt, target_key));
+            return self.get_flatmap_slow(read, raw, arity, kt, target_key);
         }
         if subtag == HDR_HAMT_NODE {
             let target_key = RawWord::atom(field_atom);
@@ -432,17 +437,23 @@ impl FlatMapFieldCache {
         arity: usize,
         kt: RawWord,
         target_key: RawWord,
-    ) -> Option<BrandWord<'turn>> {
+    ) -> Result<Option<BrandWord<'turn>>, CoreDecodeError> {
+        const TRUNCATED: CoreDecodeError = CoreDecodeError::WrongType {
+            expected: "map",
+            actual: "truncated flatmap",
+        };
         let s = read.space_slice(raw.0);
         let idx = raw.ptr_index();
         let ks = read.space_slice(kt.0);
         let kt_idx = kt.ptr_index();
-        let keys = ks.get(kt_idx + 1..kt_idx + 1 + arity)?;
-        let slot = find_atom_key_fast(keys, target_key)?;
-        let val = *s.get(idx + 2 + slot)?;
+        let keys = ks.get(kt_idx + 1..kt_idx + 1 + arity).ok_or(TRUNCATED)?;
+        let Some(slot) = find_atom_key_fast(keys, target_key) else {
+            return Ok(None);
+        };
+        let val = *s.get(idx + 2 + slot).ok_or(TRUNCATED)?;
         let new_packed = ((kt.0 & 0xFFFF_FFFF_FFFF) << 16) | ((slot as u64) & 0xFFFF);
         self.packed.store(new_packed, Ordering::Relaxed);
-        Some(BrandWord::from_raw_unchecked_brand(val))
+        Ok(Some(BrandWord::from_raw_unchecked_brand(val)))
     }
 }
 
@@ -1308,7 +1319,8 @@ pub trait TermSink {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreEncodeError`] if bit-count invariants fail or sink capacity is exceeded.
+    /// Returns [`CoreEncodeError::SystemLimit`] if `bits_in_last_byte` is outside
+    /// that domain, or another [`CoreEncodeError`] if sink capacity is exceeded.
     fn write_bitstring(
         &mut self,
         bytes: &[u8],
@@ -1321,10 +1333,11 @@ pub trait TermSink {
                 Err(CoreEncodeError::SystemLimit)
             };
         }
-        if bits_in_last_byte == 8 {
-            return self.write_binary(bytes);
+        match bits_in_last_byte {
+            8 => self.write_binary(bytes),
+            1..=7 => Err(CoreEncodeError::InlineCapacityExceeded),
+            _ => Err(CoreEncodeError::SystemLimit),
         }
-        Err(CoreEncodeError::InlineCapacityExceeded)
     }
 
     /// Encode an external `fun M:F/A` reference (`CLOSURE_FLAG_EXT_FUN`).
@@ -1361,11 +1374,13 @@ pub trait TermSink {
         Err(CoreEncodeError::InlineCapacityExceeded)
     }
 
-    /// Encode an OTP 29 native record (`HDR_NATIVE_REC`).
+    /// Encode an OTP 29 native record (`HDR_NATIVE_REC`) whose `field_atoms[i]`
+    /// names `vals[i]`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    /// Returns [`CoreEncodeError::SystemLimit`] if `field_atoms` and `vals` differ
+    /// in length, or another [`CoreEncodeError`] if sink capacity is exceeded.
     fn write_native_record(
         &mut self,
         _module: u32,
@@ -1441,7 +1456,10 @@ fn write_native_record_in_heap(
     is_exported: bool,
     field_atoms: &[u32],
     vals: &[RawWord],
-) -> RawWord {
+) -> Result<RawWord, CoreEncodeError> {
+    if field_atoms.len() != vals.len() {
+        return Err(CoreEncodeError::SystemLimit);
+    }
     let keys: Vec<RawWord> = field_atoms.iter().map(|&a| RawWord::atom(a)).collect();
     let kt_word = alloc_flatmap_keys(heap, &keys);
     let packed = (u64::from(module) << 32) | u64::from(name);
@@ -1460,7 +1478,7 @@ fn write_native_record_in_heap(
             p.copy_from_slice(vals);
         }
         heap.young_top = end;
-        RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+        Ok(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top))
     } else {
         let ov = heap.overflow_mut();
         let idx = ov.words.len();
@@ -1469,7 +1487,7 @@ fn write_native_record_in_heap(
         ov.words.push(RawWord(packed));
         ov.words.push(kt_word);
         ov.words.extend_from_slice(vals);
-        RawWord::overflow_ref(TAG_BOXED, idx)
+        Ok(RawWord::overflow_ref(TAG_BOXED, idx))
     }
 }
 
@@ -1772,14 +1790,7 @@ impl TermSink for HeapMutSink<'_, '_> {
         field_atoms: &[u32],
         vals: &[RawWord],
     ) -> Result<RawWord, CoreEncodeError> {
-        Ok(write_native_record_in_heap(
-            self.heap,
-            module,
-            name,
-            is_exported,
-            field_atoms,
-            vals,
-        ))
+        write_native_record_in_heap(self.heap, module, name, is_exported, field_atoms, vals)
     }
 }
 
@@ -2037,14 +2048,14 @@ impl TermSink for BifCtxSink<'_, '_> {
         field_atoms: &[u32],
         vals: &[RawWord],
     ) -> Result<RawWord, CoreEncodeError> {
-        Ok(write_native_record_in_heap(
+        write_native_record_in_heap(
             &mut self.ctx.heap,
             module,
             name,
             is_exported,
             field_atoms,
             vals,
-        ))
+        )
     }
 }
 

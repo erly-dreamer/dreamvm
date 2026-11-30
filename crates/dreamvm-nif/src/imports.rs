@@ -1159,3 +1159,30 @@ pub fn finish_import_retirement(first_panic: Option<Box<dyn std::any::Any + Send
         std::panic::resume_unwind(payload);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn immediate_sink_refuses_bit_counts_outside_the_bitstring_domain() {
+        let atoms = AtomTable::with_bootstrap();
+        let mut sink = ImmediateArgSink {
+            atoms: &atoms,
+            nodes: None,
+            local_node: "nonode@nohost",
+            local_creation: 0,
+        };
+        // An out-of-domain count is a caller error, not a reason to retry on a heap sink.
+        for bits in [0, 9, 255] {
+            assert_eq!(
+                sink.write_bitstring(&[0xAB], bits),
+                Err(CoreEncodeError::SystemLimit)
+            );
+        }
+        assert_eq!(
+            sink.write_bitstring(&[0xA0], 3),
+            Err(CoreEncodeError::InlineCapacityExceeded)
+        );
+    }
+}

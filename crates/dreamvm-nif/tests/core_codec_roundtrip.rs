@@ -5,6 +5,8 @@
 //! `DetachedTermSlab`, `FlatMapFieldCache`, zero-copy `RefcBin`, and
 //! `TurnByteScratch` inline `HeapBin` borrows.
 
+#![cfg(feature = "derive")]
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -16,8 +18,8 @@ use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::region::{BinBacking, RegionOwner};
 use dreamvm_core_word::{AtomTable, RawWord, SMALL_MAX, SMALL_MIN};
 use dreamvm_nif::{
-    BeamDecode, BeamEncode, BigInt, Bytes, CoreDecodeError, FlatMapFieldCache, HeapMutSink,
-    NifResource, OwnedTerm, Resource, TermSink, TurnByteScratch, TurnDecoder,
+    BeamDecode, BeamEncode, BigInt, Bytes, CoreDecodeError, CoreEncodeError, FlatMapFieldCache,
+    HeapMutSink, NifResource, OwnedTerm, Resource, TermSink, TurnByteScratch, TurnDecoder,
     beam_decode_struct_ic_probe, beam_encode_tuple_probe, encode_to_bif_ctx,
     encode_to_detached_slab,
 };
@@ -673,4 +675,69 @@ fn whole_byte_binary_at_a_bit_offset_decodes_as_bytes_and_text() {
             })
             .expect("turn read");
     }
+}
+
+#[test]
+fn flatmap_field_lookup_reports_missing_key_storage_instead_of_absence() {
+    use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
+    use dreamvm_core_word::{SPACE_YOUNG, TAG_TUPLE};
+
+    let atoms = AtomTable::with_bootstrap();
+    let field = atoms.intern("field");
+    let mut region = RegionOwner::with_capacity(64, 0);
+    // A two-entry flatmap whose key tuple header is the last young word, so the
+    // tuple's keys lie past the allocated heap.
+    let (map_raw, _) = region
+        .with_heap_mut(|hm| {
+            let kt_idx = hm.young_top + 4;
+            let kt = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, kt_idx);
+            let vals = [RawWord::small(1), RawWord::small(2)];
+            let map = alloc_flatmap_with_descriptor_raw(hm, 0, kt, &vals).unwrap();
+            assert_eq!(hm.young_top, kt_idx);
+            hm.young[kt_idx] = RawWord::tuple_header(2);
+            hm.young_top = kt_idx + 1;
+            map
+        })
+        .unwrap();
+
+    region
+        .with_turn_read(map_raw, |read, bw| {
+            let ic = FlatMapFieldCache::new();
+            assert_eq!(
+                ic.get_atom_field(read, bw, field),
+                Err(CoreDecodeError::WrongType {
+                    expected: "map",
+                    actual: "truncated flatmap",
+                })
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn native_record_refuses_mismatched_field_and_value_counts() {
+    let atoms = AtomTable::with_bootstrap();
+    let module = atoms.intern("shapes");
+    let name = atoms.intern("point");
+    let fields = [atoms.intern("x"), atoms.intern("y")];
+    let mut region = RegionOwner::with_capacity(64, 0);
+    region
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms);
+            assert_eq!(
+                sink.write_native_record(module, name, true, &fields, &[RawWord::small(1)]),
+                Err(CoreEncodeError::SystemLimit)
+            );
+            assert!(
+                sink.write_native_record(
+                    module,
+                    name,
+                    true,
+                    &fields,
+                    &[RawWord::small(1), RawWord::small(2)],
+                )
+                .is_ok()
+            );
+        })
+        .unwrap();
 }

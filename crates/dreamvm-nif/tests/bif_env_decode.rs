@@ -3,6 +3,8 @@
 //! `BifEnvDecode`: a `#[bif]` decodes its arguments into owned Rust types through
 //! `env.decode`, with the same shapes `encode_to_bif_ctx` writes.
 
+#![cfg(feature = "derive")]
+
 use std::collections::BTreeMap;
 
 use dreamvm_core_bif::registry::{CoreBifEnv, fallback_ets_registry};
