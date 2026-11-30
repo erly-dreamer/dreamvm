@@ -185,9 +185,11 @@
 //!   which can silently resolve to DREAM's own compatibility entries. Wired
 //!   into `just gate`.
 //! - `prune-worktrees`     : remove stale `.claude/worktrees/agent-*`
-//!   worktrees and their `/tmp/dream-wt-*` build caches. Default strategy:
-//!   merged-into-main detection (zero unmerged commits). Optional TTL mode via
-//!   `--ttl-days N`. Always safe to run with `--dry-run` first.
+//!   worktrees, their branches, and the on-disk Cargo target each one
+//!   configures. Default strategy: every branch commit reachable from `main`.
+//!   Optional TTL mode via `--ttl-days N`. Locked worktrees and worktrees with
+//!   uncommitted or untracked content are always kept. Run with `--dry-run`
+//!   first.
 //! - `install`             : produce the OTP-compatible DREAM install tree
 //!   under `~/.local/share/dream/<vsn>/` (`bin/dreamvm`, DREAM compatibility
 //!   links, an external-EPMD shim, erts links, and OTP_VERSION). Requires a
@@ -629,9 +631,9 @@ pub(crate) fn usage() {
          (--write to regenerate)"
     );
     eprintln!(
-        "  prune-worktrees       remove stale .claude/worktrees/agent-* worktrees + \
-         /tmp/dream-wt-* caches. Flags: --dry-run, --strategy merged|ttl|both, \
-         --ttl-days N, --keep-current"
+        "  prune-worktrees       remove stale, clean, unlocked .claude/worktrees/agent-* \
+         worktrees + their Cargo targets. Flags: --dry-run, --strategy merged|ttl|both, \
+         --ttl-days N"
     );
     eprintln!(
         "  verify-fixtures-deep [STEM ...]  recompile and byte-compare committed Erlang fixtures"

@@ -425,15 +425,17 @@ install: _guard-cargo-target
     cargo build --release -p dreamvm-cli
     cargo xtask install
 
-# Remove stale agent worktrees whose commits are all in main + their /tmp caches.
+# Remove stale agent worktrees under .claude/worktrees whose commits are all
+# reachable from main, with their branches and configured Cargo targets.
+# Locked worktrees and worktrees with uncommitted or untracked content are kept.
 # Prints a per-worktree status line and a final "Pruned N / freed ~K MB" summary.
 # Always run `just prune-worktrees-dry` first to confirm the hit set.
 prune-worktrees: _guard-cargo-target
-    cargo xtask prune-worktrees --keep-current
+    cargo xtask prune-worktrees
 
 # Dry-run version: shows what would be pruned without deleting anything.
 prune-worktrees-dry: _guard-cargo-target
-    cargo xtask prune-worktrees --dry-run --keep-current
+    cargo xtask prune-worktrees --dry-run
 
 # Prepare the release binaries and BEAM application used by the whole-system
 # acceptance tests. The suite uses private EPMD instances and ephemeral ports,
