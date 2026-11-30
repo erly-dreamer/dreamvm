@@ -22,9 +22,6 @@ quic = [
 ]
 beam-reload = [
     "dep:dreamvm-core-code",
-    "dep:erly-etf",
-    "dep:num-bigint",
-    "dep:num-traits",
 ]
 grains = [
     "dep:erly-etf",
@@ -42,8 +39,6 @@ erly-dist = { workspace = true, features = ["tokio"] }
 erly-epmd = { workspace = true, default-features = false, features = ["host", "tokio"] }
 erly-etf = { workspace = true, optional = true }
 erly-symbols = { workspace = true }
-num-bigint = { workspace = true, optional = true }
-num-traits = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

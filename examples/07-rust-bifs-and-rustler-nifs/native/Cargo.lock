@@ -923,8 +923,6 @@ dependencies = [
  "erly-epmd",
  "erly-etf",
  "erly-symbols",
- "num-bigint",
- "num-traits",
  "rustls",
  "thiserror",
  "tokio",

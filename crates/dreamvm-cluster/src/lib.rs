@@ -54,7 +54,7 @@
 //! - `quic_bridge`, `NodeQuicConfig`, and `QuicTransportTuning` (with feature
 //!   `quic`): multi-stream QUIC distribution (default `64` causal actor lanes,
 //!   tunable through `QuicTransportTuning`, plus ephemeral bulk streams).
-//! - `CoreClusterReload` / `ClusterReload` (with feature `beam-reload`):
+//! - `CoreClusterReload` and `CoreClusterNode` (with feature `beam-reload`):
 //!   sans-I/O two-phase-commit state machine and ETF v131 wire codec for
 //!   coordinated cross-node `.beam` hot reloads.
 
@@ -62,9 +62,6 @@
 #![warn(missing_docs)]
 
 pub mod cluster;
-#[cfg(feature = "beam-reload")]
-#[allow(missing_docs)]
-pub mod codec;
 #[cfg(feature = "beam-reload")]
 pub mod core_cluster_reload;
 pub mod core_dist;
@@ -95,8 +92,6 @@ pub use cluster::{
     LocalClusterStartError,
 };
 #[cfg(feature = "beam-reload")]
-pub use codec::*;
-#[cfg(feature = "beam-reload")]
 pub use core_cluster_reload::*;
 pub use core_dist::*;
 pub use core_node::*;
@@ -117,28 +112,3 @@ pub use vm_hooks::{
     BootNode, BoundNode, NodeBringup, NodeStartError, NodeStartOptions, NodeVmHooks,
     NodeVmIdentity, NodeVmParts, PreparedNode, StartedNode,
 };
-
-/// Primary alias for [`CoreClusterReload`] (available with `feature = "beam-reload"`).
-#[cfg(feature = "beam-reload")]
-pub type ClusterReload = CoreClusterReload;
-/// Primary alias for [`CoreClusterReloadAction`] (available with `feature = "beam-reload"`).
-#[cfg(feature = "beam-reload")]
-pub type ClusterReloadAction = CoreClusterReloadAction;
-/// Primary alias for [`CoreClusterReloadConfig`] (available with `feature = "beam-reload"`).
-#[cfg(feature = "beam-reload")]
-pub type ClusterReloadConfig = CoreClusterReloadConfig;
-/// Primary alias for [`CoreClusterReloadError`] (available with `feature = "beam-reload"`).
-#[cfg(feature = "beam-reload")]
-pub type ClusterReloadError = CoreClusterReloadError;
-/// Primary alias for [`CoreCodeChangeDirection`] (available with `feature = "beam-reload"`).
-#[cfg(feature = "beam-reload")]
-pub type CodeChangeDirection = CoreCodeChangeDirection;
-/// Primary alias for [`CoreReloadRole`] (available with `feature = "beam-reload"`).
-#[cfg(feature = "beam-reload")]
-pub type Role = CoreReloadRole;
-/// Primary alias for [`CoreSlotStatus`] (available with `feature = "beam-reload"`).
-#[cfg(feature = "beam-reload")]
-pub type SlotStatus = CoreSlotStatus;
-/// Primary alias for [`CoreUpdateId`] (available with `feature = "beam-reload"`).
-#[cfg(feature = "beam-reload")]
-pub type UpdateId = CoreUpdateId;
