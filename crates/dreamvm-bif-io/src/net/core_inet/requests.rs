@@ -349,7 +349,7 @@ pub(super) fn queued_request<'ctx, 'call, 'vm>(
     ret
 }
 
-fn raise_invalid_state<'call>(env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+pub(super) fn raise_invalid_state<'call>(env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
     let invalid = RawWord::atom(env.atoms.intern("invalid"));
     let state = RawWord::atom(env.atoms.intern("state"));
     let reason = alloc_tuple2_raw(env.ctx, invalid, state);

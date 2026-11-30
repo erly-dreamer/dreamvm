@@ -331,16 +331,6 @@ apply strict scrutiny here.
   (`recv_avg`, `recv_dvi`, `send_avg`) are bounded statistics
   (`0 <= avg <= max`) rather than bit-identical fixed-point shifts from
   `inet_drv.c`.
-- **`socket:info/1` counters:** byte, packet, try, and packet-maximum
-  counters match traffic counts, with a packet being one logical receive or
-  send, however many calls it took. The `read_waits`, `write_waits`, and
-  `acc_waits` counters count operations that had to wait for readiness, and
-  the `*_fails` counters count operations that ended in an error, a receive
-  that meets the peer's end of stream included. OTP 29.1.2's Unix backend
-  counts some of these at different points: it never raises `read_waits`, and
-  raises `acc_waits` only when a woken accept finds no connection. `sendfile`
-  traffic counts toward the `write_*` counters, where OTP keeps it apart
-  under `sendfile*` keys added once the socket has used `sendfile`.
 
 ## Audit checklist when investigating a suspected OTP mismatch
 

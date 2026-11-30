@@ -102,22 +102,42 @@ pub(crate) enum NameInfoError {
     Errno(std::io::Error),
 }
 
-/// `getnameinfo(3)` for `addr` with `NI_*` `flags`, returning the host and
-/// service names. Reasons follow OTP's `enet_getnameinfo`.
+/// The bytes of `addr`'s sockaddr, which [`getnameinfo_blocking`] takes back
+/// on another thread.
+pub(crate) fn sockaddr_bytes(addr: &socket2::SockAddr) -> Vec<u8> {
+    // SAFETY: `as_ptr` points at the address's storage, of which the first
+    // `len()` bytes are the initialized sockaddr; the slice is copied out
+    // while `addr` is borrowed.
+    unsafe { std::slice::from_raw_parts(addr.as_ptr().cast::<u8>(), addr.len() as usize) }.to_vec()
+}
+
+/// `getnameinfo(3)` for the sockaddr bytes `addr` (from [`sockaddr_bytes`])
+/// with `NI_*` `flags`, returning the host and service names. It blocks on
+/// the host resolver. Reasons follow OTP's `enet_getnameinfo`.
 pub(crate) fn getnameinfo_blocking(
-    addr: &socket2::SockAddr,
+    addr: &[u8],
     flags: i32,
 ) -> Result<(Vec<u8>, Vec<u8>), NameInfoError> {
+    let mut storage: libc::sockaddr_storage =
+        // SAFETY: `sockaddr_storage` is plain data for which all zero bytes
+        // are a valid value.
+        unsafe { std::mem::zeroed() };
+    let len = addr.len().min(std::mem::size_of_val(&storage));
+    // SAFETY: `storage` is writable for its whole size and `len` never
+    // exceeds it or `addr`'s length.
+    unsafe {
+        std::ptr::copy_nonoverlapping(addr.as_ptr(), (&raw mut storage).cast::<u8>(), len);
+    }
     // OTP: `HOSTNAME_LEN` and `SERVICE_LEN` in `prim_net_nif.c`.
     let mut host = [0u8; 256];
     let mut serv = [0u8; 256];
-    // SAFETY: `addr` points at `addr.len()` initialized sockaddr bytes, and
-    // each output buffer is writable for the length passed with it.
+    // SAFETY: `storage` holds `len` initialized sockaddr bytes, and each
+    // output buffer is writable for the length passed with it.
     // `getnameinfo` NUL-terminates what it writes within those lengths.
     let rc = unsafe {
         libc::getnameinfo(
-            addr.as_ptr().cast(),
-            addr.len(),
+            (&raw const storage).cast(),
+            len as libc::socklen_t,
             host.as_mut_ptr().cast(),
             host.len() as libc::socklen_t,
             serv.as_mut_ptr().cast(),
