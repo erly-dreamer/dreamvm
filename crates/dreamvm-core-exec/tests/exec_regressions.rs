@@ -157,6 +157,14 @@ fn receive_trace_budget_counts_staged_events() {
 }
 
 #[test]
+fn shared_tracer_budget_counts_the_events_one_receive_builds() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "shared_tracer_budget", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
 fn debugger_text_limit_matches_for_binary_and_charlist() {
     let mut sim = sim();
     let pid = sim.spawn_beam_mfa(MODULE, "debug_labels", &[]);

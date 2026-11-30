@@ -282,3 +282,59 @@ fn messages_to_a_home_that_is_not_receiving_are_traced_when_queued() {
     release_thread.send(()).expect("thread home waits");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+const BUDGET_PROBE: &str = r#"-module(home_send_budget).
+-export([check/1]).
+
+%% Two sessions with room for one event each share a tracer of `Home`'s
+%% sends. One send fills the tracer's queue for one session, so the other
+%% session's event is dropped.
+check(Home) ->
+    Tracer = spawn(fun Sink() -> receive _ -> Sink() end end),
+    Sessions = [erts_internal:trace_session_create(Name, Tracer,
+                                                   #{budget => {max_queue, 1}})
+                || Name <- [home_first, home_second]],
+    [1 = erts_internal:trace(S, Home, true, [send]) || S <- Sessions],
+    Home ! self(),
+    receive pong -> ok after 5000 -> error(no_pong) end,
+    [D1, D2] = [element(2, erts_internal:trace_info(S, trace, dropped)) || S <- Sessions],
+    [true = erts_internal:trace_session_destroy(S) || S <- Sessions],
+    exit(Tracer, kill),
+    D1 + D2.
+"#;
+
+#[test]
+fn home_send_budget_counts_each_session_event_of_one_send() {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let dir = tempfile::tempdir().expect("scratch code directory");
+    let source = dir.path().join("home_send_budget.erl");
+    std::fs::write(&source, BUDGET_PROBE).expect("write the budget probe");
+    let status = std::process::Command::new(otp.executable("erlc").expect("pinned erlc"))
+        .arg("-o")
+        .arg(dir.path())
+        .arg(&source)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .expect("run erlc");
+    assert!(status.success(), "erlc failed");
+    let beam = std::fs::read(dir.path().join("home_send_budget.beam")).expect("read beam");
+    let vm = Vm::start_blocking(VmConfig::new().with_beam_bytes(beam)).expect("VM boots");
+    let home = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            while let Some(delivery) = ctx.recv::<Pid>().await {
+                if let Delivery::Info(caller) = delivery {
+                    ctx.send(ProcessDest::from(caller), atom("pong")).await.ok();
+                }
+            }
+            Ok(())
+        }))
+        .expect("async home starts");
+    let dropped: i64 = vm
+        .node()
+        .eval_blocking("home_send_budget", "check", &[home.pid()], TIMEOUT)
+        .expect("check/1");
+    assert_eq!(dropped, 1, "one of the two session events is over budget");
+    assert!(home.exit("kill"));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

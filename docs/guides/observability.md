@@ -51,13 +51,20 @@ leaving an embedded Rust application in control of its own `tracing`
 subscriber.
 
 For OTP call, message, sequential, and GC tracing (`erlang:trace/3`,
-`erlang:trace_pattern/3`, `trace:send/3`, `seq_trace`), bound production trace
-sessions with a queue budget so slow tracers cannot exhaust memory:
+`erlang:trace_pattern/3`, `trace:send/3`, `seq_trace`), give production trace
+sessions a queue budget so a slow tracer process stops receiving events
+while its mailbox is full:
 
 ```erlang
 Session = trace:session_create(bounded_trace, TracerPid, #{budget => {max_queue, 1000}}),
 {dropped, Dropped} = trace:info(Session, trace, dropped).
 ```
+
+The budget is checked when each event is produced, against the tracer's
+mailbox as last sampled plus the events already on their way to it, so
+events produced at the same moment on different schedulers can overshoot
+it by a few. It applies to session events for a tracer process; a tracer
+port or tracer module is not budgeted.
 
 See [Profiling on DREAM](../reference/operations/profiling.md) for trace
 match-spec details and profiler recipes, and

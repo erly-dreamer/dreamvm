@@ -188,6 +188,18 @@ pub(crate) fn admit_trace_deliver(
     session: Option<i64>,
     tracer: RawWord,
 ) -> bool {
+    admit_trace_batch(dir, events, &[], session, tracer)
+}
+
+/// [`admit_trace_deliver`] for a producer that also holds `batch`, the events
+/// it built so far and has not staged yet.
+fn admit_trace_batch(
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    events: &[KernelTurnEvent],
+    batch: &[(RawWord, DetachedTerm)],
+    session: Option<i64>,
+    tracer: RawWord,
+) -> bool {
     let Some(session_id) = session else {
         return true;
     };
@@ -202,7 +214,8 @@ pub(crate) fn admit_trace_deliver(
     let pending_in_turn = events
         .iter()
         .filter(|ev| matches!(ev, KernelTurnEvent::TraceDeliver { tracer: t, .. } if *t == tracer))
-        .count();
+        .count()
+        + batch.iter().filter(|&&(t, _)| t == tracer).count();
     dir.trace_registry
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2145,7 +2158,8 @@ pub fn eval_event_ms_on_heap(
 /// `trace_send` (`erl_trace.c`) for a message a Rust home sent between BEAM
 /// turns: `{trace, Pid, send, Msg, To}`, or `send_to_non_existing_process`
 /// when `To` is a local pid that does not exist. Returns each event with its
-/// tracer; a session's queue budget counts the `staged` events not yet sent.
+/// tracer; a session's queue budget counts the `staged` events not yet sent
+/// and the events this call built before.
 #[allow(clippy::too_many_arguments)]
 pub fn build_send_trace(
     heap: &mut RegionOwner,
@@ -2188,7 +2202,7 @@ pub fn build_send_trace(
                 }
             }
         };
-        if !admit_trace_deliver(dir, staged, session, tracer) {
+        if !admit_trace_batch(dir, staged, &out, session, tracer) {
             continue;
         }
         let mut fields = vec![RawWord::atom(op), msg_word, to];
@@ -2202,7 +2216,8 @@ pub fn build_send_trace(
 /// `trace_receive` (`erl_trace.c`): `{trace, Pid, 'receive', Msg}` as a message
 /// enters the queue of a process traced with `'receive'`. Returns each event with
 /// its tracer, none when no session receive-traces the process; a session's
-/// queue budget counts the `staged` events not yet sent.
+/// queue budget counts the `staged` events not yet sent and the events this
+/// call built before.
 #[allow(clippy::too_many_arguments)]
 pub fn build_receive_trace(
     heap: &mut RegionOwner,
@@ -2254,7 +2269,7 @@ pub fn build_receive_trace(
                 }
             }
         };
-        if !admit_trace_deliver(dir, staged, session, tracer) {
+        if !admit_trace_batch(dir, staged, &out, session, tracer) {
             continue;
         }
         let mut fields = vec![RawWord::atom(atoms.intern("receive")), msg_word];

@@ -7,7 +7,8 @@
          inspect_foreign_telemetry/1, wait/0, fault_with_pid/0,
          port_command_force_live_pid/0, exits/0,
          context_round_trip/0, arm_context_options/0, incident_lookup/0,
-         system_logger_fallback/0, receive_trace_budget/0]).
+         system_logger_fallback/0, receive_trace_budget/0,
+         shared_tracer_budget/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -192,4 +193,19 @@ receive_trace_budget() ->
     receive a -> ok end,
     receive b -> ok end,
     {dropped, 1} = erts_internal:trace_info(Session, trace, dropped),
+    true.
+
+%% Two sessions with room for one event each share a tracer: one self-send's
+%% receive event for one session fills the tracer's queue, so the other
+%% session's event is dropped.
+shared_tracer_budget() ->
+    Tracer = spawn(fun Sink() -> receive _ -> Sink() end end),
+    Sessions = [erts_internal:trace_session_create(Name, Tracer,
+                                                   #{budget => {max_queue, 1}})
+                || Name <- [budget_first, budget_second]],
+    [1 = erts_internal:trace(S, self(), true, ['receive']) || S <- Sessions],
+    self() ! a,
+    receive a -> ok end,
+    [D1, D2] = [element(2, erts_internal:trace_info(S, trace, dropped)) || S <- Sessions],
+    1 = D1 + D2,
     true.

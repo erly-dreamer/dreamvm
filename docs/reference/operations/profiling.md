@@ -191,10 +191,13 @@ trace:function(Session, {my_module, work, 1}, true, [local]).
 ```
 
 Pass `#{budget => {max_queue, N}}` (or `[{budget, {max_queue, N}}]`) to
-`trace:session_create/3` to drop excess trace events before a slow subscriber's
-mailbox grows unboundedly. Query `trace:info(Session, trace, dropped)` or
-`trace:session_info(Session)` to inspect the dropped count and configured queue
-limit.
+`trace:session_create/3` to drop a session's trace events while its tracer
+process already holds `N` messages. Each event is admitted against the
+tracer's sampled mailbox length plus the events already queued for it, so
+events produced concurrently on several schedulers can exceed `N` slightly;
+tracer ports and tracer modules are not budgeted. Query
+`trace:info(Session, trace, dropped)` or `trace:session_info(Session)` to
+inspect the dropped count and configured queue limit.
 
 For combined BEAM scheduler, process mailbox, and tracked native heap
 sampling without configuring trace sessions, run `dreamvm:top/0,1` inside
