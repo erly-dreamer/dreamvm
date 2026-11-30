@@ -195,10 +195,18 @@ fn global_lock_contention_matches_c_beam() {
     let _ = lab.await_peer_mesh(dream_a, dream_b, Duration::from_secs(10));
 
     // The C BEAM node connects on demand; a ping both establishes the link and
-    // confirms the cluster formed at all.
-    if !lab.ping(dream_a) || !lab.ping(cbeam) {
-        panic!("global_lock_contention: the cluster did not answer a ping");
-    }
+    // confirms the cluster formed at all. Boot only waits for the DREAM daemons,
+    // so poll: `erl` registers with EPMD only once it has booted.
+    let (dream_up, cbeam_up) = lab.await_both_up(dream_a, cbeam, Duration::from_secs(120));
+    assert!(
+        dream_up,
+        "global_lock_contention: {dream_a} did not answer a ping"
+    );
+    assert!(
+        cbeam_up,
+        "global_lock_contention: the C BEAM peer {cbeam} did not answer a ping \
+         (it must register on the shared embedded EPMD and complete the dist handshake)"
+    );
 
     // DREAM<->DREAM: the baseline the distributed-app takeover path runs on.
     let dream_dream = contention_round(&lab, dream_a, dream_b, "res_dd");
