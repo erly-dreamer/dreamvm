@@ -63,3 +63,41 @@ fn host_load_reports_a_refused_on_load() {
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn host_load_reports_a_load_that_meets_a_running_on_load() {
+    const SLOW: &[u8] = include_bytes!("../../fixtures/on_load_slow.beam");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let vm =
+        Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib"))).expect("VM boots");
+    let node = vm.node().clone();
+
+    // The first load waits about a second for its `on_load` to accept it.
+    let first = std::thread::spawn(move || node.load_beam_bytes(SLOW));
+    std::thread::sleep(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let second = vm.node().load_beam_bytes(SLOW);
+    assert!(
+        matches!(
+            &second,
+            Err(EvalError::Raised { reason, .. }) if reason.as_atom() == Some(atom("pending_on_load"))
+        ),
+        "{second:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the rejection comes back at once"
+    );
+    let first = first.join().expect("first load thread");
+    assert_eq!(
+        first.expect("the first load completes"),
+        atom("on_load_slow")
+    );
+    let hello = vm
+        .node()
+        .eval_blocking::<OwnedTerm, Atom>("on_load_slow", "hello", &[], TIMEOUT)
+        .expect("the loaded module answers");
+    assert_eq!(hello, atom("world"));
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

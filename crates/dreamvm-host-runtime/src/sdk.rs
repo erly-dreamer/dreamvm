@@ -9440,10 +9440,12 @@ impl Node {
     /// # Errors
     ///
     /// Returns [`EvalError::Unavailable`] without BEAM execution,
-    /// [`EvalError::Raised`] with reason `badfile` for invalid bytes or
+    /// [`EvalError::Raised`] with reason `badfile` for invalid bytes,
     /// `on_load_failure` when the module's `on_load` function refused the load
-    /// (the image is discarded, as `code:load_binary/3` does), and
-    /// [`EvalError::Timeout`] if the load does not finish within five seconds.
+    /// (the image is discarded, as `code:load_binary/3` does), or
+    /// `pending_on_load` while an earlier image of the module still runs its
+    /// `on_load` function, and [`EvalError::Timeout`] if the load does not
+    /// finish within five seconds.
     #[cfg(feature = "beam-core")]
     pub fn load_beam_bytes(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
         let Some(cs) = self.core.current_code_server() else {
@@ -9490,11 +9492,18 @@ impl Node {
             }
             std::thread::sleep(Duration::from_millis(1));
         };
-        if outcome == dreamvm_core_code::CodeOpOutcome::OnLoadFailed {
+        let refused = match outcome {
             // `code:load_binary/3` answers `{error, on_load_failure}`.
+            dreamvm_core_code::CodeOpOutcome::OnLoadFailed => Some("on_load_failure"),
+            // `code:atomic_load/1` reports `pending_on_load` for such a module
+            // (`code_server:abort_if_pending_on_load/2`).
+            dreamvm_core_code::CodeOpOutcome::OnLoadInProgress => Some("pending_on_load"),
+            _ => None,
+        };
+        if let Some(reason) = refused {
             return Err(EvalError::Raised {
                 class: ExceptionClass::Error,
-                reason: OwnedTerm::from_atom(Atom::known("on_load_failure")),
+                reason: OwnedTerm::from_atom(Atom::known(reason)),
             });
         }
         if let Some(ref lease) = *self

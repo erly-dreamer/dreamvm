@@ -14230,7 +14230,9 @@ impl SimCluster {
                 let loaded = self
                     .finish_staged_on_load(active.module, active.owner)
                     .is_ok();
-                active.answer(&self.code_server, loaded);
+                if let Some((caller, outcome)) = active.answer(&self.code_server, loaded) {
+                    self.code_server.record_code_op_outcome(caller, outcome);
+                }
                 progressed = true;
             } else {
                 idx += 1;
@@ -14277,6 +14279,14 @@ impl SimCluster {
                             self.code_server.record_code_op_outcome(
                                 caller,
                                 dreamvm_core_code::CodeOpOutcome::Loaded,
+                            );
+                        }
+                    }
+                    Err(CodeLoadError::OnLoadAlreadyPending) => {
+                        if let Some(caller) = caller {
+                            self.code_server.record_code_op_outcome(
+                                caller,
+                                dreamvm_core_code::CodeOpOutcome::OnLoadInProgress,
                             );
                         }
                     }
@@ -16046,21 +16056,30 @@ enum OnLoadRequester {
 }
 
 impl ActiveOnLoad {
-    /// Tells the requester whether the image became current.
-    fn answer(self, code: &CodeServer, loaded: bool) {
+    /// Settles whether the image became current: marks a failed autoload, and
+    /// returns the outcome a waiting load caller reads, once the code view that
+    /// holds the result is published.
+    fn answer(
+        self,
+        code: &CodeServer,
+        loaded: bool,
+    ) -> Option<(u64, dreamvm_core_code::CodeOpOutcome)> {
         match self.requester {
-            OnLoadRequester::Load(Some(caller)) => code.record_code_op_outcome(
+            OnLoadRequester::Load(Some(caller)) => Some((
                 caller,
                 if loaded {
                     dreamvm_core_code::CodeOpOutcome::Loaded
                 } else {
                     dreamvm_core_code::CodeOpOutcome::OnLoadFailed
                 },
-            ),
-            OnLoadRequester::Load(None) => {}
+            )),
+            OnLoadRequester::Load(None) => None,
             // Waiters re-run their call and must not autoload the image again.
-            OnLoadRequester::Autoload if !loaded => code.mark_on_load_failed(self.module),
-            OnLoadRequester::Autoload => {}
+            OnLoadRequester::Autoload if !loaded => {
+                code.mark_on_load_failed(self.module);
+                None
+            }
+            OnLoadRequester::Autoload => None,
         }
     }
 }
@@ -16082,6 +16101,8 @@ fn pool_service_code_traps(
     let mut broadcast_events: Vec<(u8, u32, bool)> = Vec::new();
     let mut pending_on_load_spawns: Vec<(u16, RawWord, u32, u32, u32, u32)> = Vec::new();
     let mut local_autoload_wakes: Vec<(u32, bool)> = Vec::new();
+    // Load callers read their outcome only once the view holding it is published.
+    let mut outcomes: Vec<(u64, dreamvm_core_code::CodeOpOutcome)> = Vec::new();
 
     // 1. Finalize any completed `-on_load` owner processes.
     let mut idx = 0usize;
@@ -16100,7 +16121,7 @@ fn pool_service_code_traps(
             if !loaded {
                 cs_mut.abort_on_load(mod_atom);
             }
-            active.answer(cs_mut, loaded);
+            outcomes.extend(active.answer(cs_mut, loaded));
             cs_mutated = true;
             broadcast_events.push((2, mod_atom, false));
         } else {
@@ -16123,10 +16144,7 @@ fn pool_service_code_traps(
                 {
                     cs_mutated = true;
                     if let Some(caller) = caller {
-                        working_cs.record_code_op_outcome(
-                            caller,
-                            dreamvm_core_code::CodeOpOutcome::OnLoadPending,
-                        );
+                        outcomes.push((caller, dreamvm_core_code::CodeOpOutcome::OnLoadPending));
                     }
                 }
             } else if let Some(epc) = code_mod.on_load_entry_pc {
@@ -16148,22 +16166,33 @@ fn pool_service_code_traps(
                         moved_to_on_load = true;
                         cs_mutated = true;
                     }
-                    Err(_) => {
+                    Err(error) => {
                         dir.release_pid(owner_pid);
+                        if let (Some(caller), CodeLoadError::OnLoadAlreadyPending) = (caller, error)
+                        {
+                            outcomes
+                                .push((caller, dreamvm_core_code::CodeOpOutcome::OnLoadInProgress));
+                        }
                     }
                 }
             } else {
                 let cs_mut = Arc::make_mut(&mut working_cs);
-                if cs_mut.stage_on_load(code_mod, RawWord::nil()).is_ok() {
-                    let _ = cs_mut.commit_on_load(mod_atom);
-                    cs_mutated = true;
-                    broadcast_events.push((2, mod_atom, false));
-                    if let Some(caller) = caller {
-                        working_cs.record_code_op_outcome(
-                            caller,
-                            dreamvm_core_code::CodeOpOutcome::Loaded,
-                        );
+                match cs_mut.stage_on_load(code_mod, RawWord::nil()) {
+                    Ok(_) => {
+                        let _ = cs_mut.commit_on_load(mod_atom);
+                        cs_mutated = true;
+                        broadcast_events.push((2, mod_atom, false));
+                        if let Some(caller) = caller {
+                            outcomes.push((caller, dreamvm_core_code::CodeOpOutcome::Loaded));
+                        }
                     }
+                    Err(CodeLoadError::OnLoadAlreadyPending) => {
+                        if let Some(caller) = caller {
+                            outcomes
+                                .push((caller, dreamvm_core_code::CodeOpOutcome::OnLoadInProgress));
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -16211,7 +16240,7 @@ fn pool_service_code_traps(
                 (module, caller, outcome)
             }
         };
-        working_cs.record_code_op_outcome(caller, outcome);
+        outcomes.push((caller, outcome));
         broadcast_events.push((1, module, false));
     }
 
@@ -16312,6 +16341,9 @@ fn pool_service_code_traps(
         }
     } else {
         shard.refresh_code_view();
+    }
+    for (caller, outcome) in outcomes {
+        working_cs.record_code_op_outcome(caller, outcome);
     }
 
     for (sched_id, owner_pid, slot_idx, mod_atom, pend_id, epc) in pending_on_load_spawns {

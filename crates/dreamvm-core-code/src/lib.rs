@@ -2406,6 +2406,9 @@ pub enum CodeOpOutcome {
     /// `finish_loading/1` staged an image whose `on_load` function its caller runs
     /// (`{on_load, [Module]}`).
     OnLoadPending,
+    /// An earlier image of the module was still running its `on_load` function,
+    /// so the staged image was discarded without loading.
+    OnLoadInProgress,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
