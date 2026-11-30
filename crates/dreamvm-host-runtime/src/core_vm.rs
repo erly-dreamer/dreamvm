@@ -1895,16 +1895,20 @@ impl VmIsolate {
     }
 
     /// Replaces the [`CodePath`] used for lazy `.beam` autoloading and virtual archive reads.
+    ///
+    /// The directories of an earlier call leave the guest-visible code path;
+    /// directories guest code added stay.
     pub fn configure_code_path(&mut self, path: CodePath) {
-        let initial_dirs: Vec<String> = path
-            .get_path()
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        *self.code_path.write().unwrap_or_else(|e| e.into_inner()) = path;
-        for dir in initial_dirs {
-            self.shared_cs.add_dynamic_code_path(dir, false);
-        }
+        let dirs = |path: &CodePath| -> Vec<String> {
+            path.get_path()
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        };
+        let mut current = self.code_path.write().unwrap_or_else(|e| e.into_inner());
+        self.shared_cs
+            .replace_host_code_paths(&dirs(&current), dirs(&path));
+        *current = path;
     }
 
     /// Captures live and peak `OriginAlloc` memory counters across all runtime categories.
@@ -6076,6 +6080,25 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
         drop(resource);
         assert_eq!(drops.load(core::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(table.pending_count(), 0);
+    }
+
+    #[test]
+    fn configure_code_path_replaces_the_previous_host_directories() {
+        let mut vm = VmIsolate::new();
+        vm.code_server()
+            .add_dynamic_code_path("/guest/ebin".to_owned(), false);
+        vm.configure_code_path(CodePath::from_dirs(vec![
+            "/a/ebin".into(),
+            "/b/ebin".into(),
+        ]));
+        vm.configure_code_path(CodePath::from_dirs(vec![
+            "/b/ebin".into(),
+            "/c/ebin".into(),
+        ]));
+        assert_eq!(
+            vm.code_server().dynamic_code_paths(),
+            ["/guest/ebin", "/b/ebin", "/c/ebin"]
+        );
     }
 
     #[test]

@@ -4903,6 +4903,23 @@ impl CodeServer {
             .insert(mod_atom);
     }
 
+    /// Swaps the host-configured directories `old` for `new` in one step, keeping
+    /// every other directory where it is and appending `new` after them.
+    pub fn replace_host_code_paths(&self, old: &[String], new: Vec<String>) {
+        let mut guard = self
+            .dynamic_code_paths
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|p| !old.contains(p) && !new.contains(p));
+        guard.extend(new);
+        drop(guard);
+        // Different directories may now resolve previously missing modules.
+        self.failed_autoloads
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     pub fn add_dynamic_code_path(&self, dir: String, prepend: bool) {
         let mut guard = self
             .dynamic_code_paths
