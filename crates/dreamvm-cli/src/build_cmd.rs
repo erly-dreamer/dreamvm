@@ -677,24 +677,18 @@ pub(crate) fn discover_rust_crates(
     if root_doc.contains_key("package") {
         member_manifests.push((cargo_toml_path.clone(), root_doc.clone()));
     }
-    if let Some(ws) = root_doc.get("workspace").and_then(toml::Value::as_table)
-        && let Some(members) = ws.get("members").and_then(toml::Value::as_array)
-    {
-        for member in members.iter().filter_map(toml::Value::as_str) {
-            for member_toml in expand_workspace_member(manifest_parent, member)? {
-                if member_toml == cargo_toml_path {
-                    continue;
-                }
-                let raw = std::fs::read_to_string(&member_toml).map_err(|e| {
-                    BuildError::BadEntry(format!("cannot read {}: {e}", member_toml.display()))
-                })?;
-                let doc: toml::Table = toml::from_str(&raw).map_err(|e| {
-                    BuildError::BadEntry(format!("cannot parse {}: {e}", member_toml.display()))
-                })?;
-                if doc.contains_key("package") {
-                    member_manifests.push((member_toml, doc));
-                }
+    if root_doc.contains_key("workspace") {
+        for member_toml in cargo_workspace_members(&cargo_toml_path, manifest_parent)? {
+            if member_toml == cargo_toml_path {
+                continue;
             }
+            let raw = std::fs::read_to_string(&member_toml).map_err(|e| {
+                BuildError::BadEntry(format!("cannot read {}: {e}", member_toml.display()))
+            })?;
+            let doc: toml::Table = toml::from_str(&raw).map_err(|e| {
+                BuildError::BadEntry(format!("cannot parse {}: {e}", member_toml.display()))
+            })?;
+            member_manifests.push((member_toml, doc));
         }
     }
 
@@ -780,42 +774,36 @@ pub(crate) fn discover_rust_crates(
     Ok(())
 }
 
-fn expand_workspace_member(base: &Path, pattern: &str) -> Result<Vec<PathBuf>, BuildError> {
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        let dir = if prefix.is_empty() {
-            base.to_path_buf()
-        } else {
-            base.join(prefix)
-        };
-        let entries = std::fs::read_dir(&dir).map_err(|e| {
+/// The manifests of the members of the Cargo workspace whose root manifest is
+/// `cargo_toml`, in `workspace_dir`. Cargo itself reports them, so member
+/// globs, `exclude`, and implicit path members are read as Cargo reads them.
+/// A member under `workspace_dir` is spelled under it, as `cargo_toml` is.
+fn cargo_workspace_members(
+    cargo_toml: &Path,
+    workspace_dir: &Path,
+) -> Result<Vec<PathBuf>, BuildError> {
+    let metadata = cargo_metadata::MetadataCommand::new()
+        .manifest_path(cargo_toml)
+        .no_deps()
+        .exec()
+        .map_err(|e| {
             BuildError::BadEntry(format!(
-                "cannot read Cargo workspace member glob {pattern:?} at {}: {e}",
-                dir.display()
+                "cannot read the Cargo workspace at {}: {e}",
+                cargo_toml.display()
             ))
         })?;
-        let mut out = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| {
-                BuildError::BadEntry(format!("cannot read workspace member entry: {e}"))
-            })?;
-            let candidate = entry.path().join("Cargo.toml");
-            if candidate.is_file() {
-                out.push(candidate);
-            }
-        }
-        out.sort();
-        Ok(out)
-    } else {
-        let candidate = base.join(pattern).join("Cargo.toml");
-        if candidate.is_file() {
-            Ok(vec![candidate])
-        } else {
-            Err(BuildError::BadEntry(format!(
-                "Cargo workspace member {pattern:?} missing {}",
-                candidate.display()
-            )))
-        }
-    }
+    let canonical_dir = workspace_dir.canonicalize().ok();
+    Ok(metadata
+        .workspace_packages()
+        .into_iter()
+        .map(|package| {
+            let path = package.manifest_path.clone().into_std_path_buf();
+            canonical_dir
+                .as_deref()
+                .and_then(|dir| path.strip_prefix(dir).ok())
+                .map_or_else(|| path.clone(), |rel| workspace_dir.join(rel))
+        })
+        .collect())
 }
 
 fn resolve_missing_application_versions(
@@ -4943,6 +4931,57 @@ mod tests {
         );
     }
 
+    /// Workspace members are those Cargo reports: a glob other than `dir/*`,
+    /// `exclude`, and a path dependency that is a member without being listed.
+    #[test]
+    fn cargo_workspace_members_are_read_as_cargo_reads_them() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        let package = |dir: &str, name: &str, deps: &str| {
+            std::fs::create_dir_all(root.join(dir).join("src")).unwrap();
+            std::fs::write(
+                root.join(dir).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+                     [dependencies]\n{deps}"
+                ),
+            )
+            .unwrap();
+            std::fs::write(root.join(dir).join("src/lib.rs"), "").unwrap();
+        };
+        std::fs::create_dir_all(root.join("native")).unwrap();
+        std::fs::write(
+            root.join("native/Cargo.toml"),
+            "[workspace]\nmembers = [\"nif_*\"]\nexclude = [\"nif_old\"]\n",
+        )
+        .unwrap();
+        package(
+            "native/nif_fast",
+            "nif-fast",
+            "dreamvm = \"=0.1.0-dev\"\nshared = { path = \"../shared\" }\n",
+        );
+        package("native/shared", "shared", "dreamvm = \"=0.1.0-dev\"\n");
+        package("native/nif_old", "nif-old", "dreamvm = \"=0.1.0-dev\"\n");
+
+        let mut manifest =
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n")
+                .unwrap();
+        discover_rust_crates(&mut manifest, root).unwrap();
+        let found: Vec<(&str, String)> = manifest
+            .native
+            .crates
+            .iter()
+            .map(|c| (c.name.as_str(), c.source_label()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("nif-fast", "path:native/nif_fast".to_owned()),
+                ("shared", "path:native/shared".to_owned()),
+            ]
+        );
+    }
+
     #[test]
     fn rustler_shim_crate_auto_discovers_rustler_and_injects_only_shim_patch() {
         let scratch = cargo_test_tempdir().expect("tempdir");
@@ -6214,7 +6253,14 @@ mod tests {
     fn a_path_dependency_on_another_sdk_copy_is_refused_with_the_fix() {
         let dir = cargo_test_tempdir().expect("tempdir");
         let elsewhere = dir.path().join("vendored/crates/dreamvm");
-        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(elsewhere.join("src")).unwrap();
+        std::fs::write(
+            elsewhere.join("Cargo.toml"),
+            "[package]\nname = \"dreamvm\"\nversion = \"0.1.0-dev\"\nedition = \"2024\"\n\
+             [features]\nbeam-core = []\n",
+        )
+        .unwrap();
+        std::fs::write(elsewhere.join("src/lib.rs"), "").unwrap();
         let (project, manifest) = path_dependent_leaf(dir.path(), &elsewhere);
         let error = sdk_path_workspace(&manifest, &project)
             .unwrap_err()
