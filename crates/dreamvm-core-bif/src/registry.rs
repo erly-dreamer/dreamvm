@@ -35,8 +35,6 @@ use dreamvm_core_word::{
 static FALLBACK_ETS: LazyLock<EtsRegistry> = LazyLock::new(EtsRegistry::new);
 static FALLBACK_RESOURCES: LazyLock<SharedColdResourceTable> =
     LazyLock::new(SharedColdResourceTable::new);
-static FALLBACK_PERSISTENT_TERMS: LazyLock<CorePersistentTermTable> =
-    LazyLock::new(CorePersistentTermTable::new);
 
 #[inline]
 #[must_use]
@@ -50,12 +48,6 @@ pub fn fallback_resource_table() -> &'static SharedColdResourceTable {
     &FALLBACK_RESOURCES
 }
 
-#[inline]
-#[must_use]
-pub fn fallback_persistent_term_table() -> &'static CorePersistentTermTable {
-    &FALLBACK_PERSISTENT_TERMS
-}
-
 /// Execution environment passed to every static `CoreBifFn` entry in `CoreBifRegistry`.
 pub struct CoreBifEnv<'ctx, 'call, 'vm> {
     pub ctx: &'ctx mut BifCtx<'call>,
@@ -63,7 +55,10 @@ pub struct CoreBifEnv<'ctx, 'call, 'vm> {
     pub atoms: &'vm AtomTable,
     pub ets: &'vm EtsRegistry,
     pub resources: &'vm SharedColdResourceTable,
-    pub persistent_terms: &'vm CorePersistentTermTable,
+    /// The VM's `persistent_term` table, which stores its bindings in the literal
+    /// pool the caller's heap reads. A call outside a VM has none, and the
+    /// `persistent_term` functions then decline to their BEAM definitions.
+    pub persistent_terms: Option<&'vm CorePersistentTermTable>,
     /// The VM's scheduler count (OTP `erts_no_schedulers`).
     pub schedulers: usize,
     /// Active capability surface for the VM instance.
@@ -88,7 +83,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             atoms,
             ets,
             resources: fallback_resource_table(),
-            persistent_terms: fallback_persistent_term_table(),
+            persistent_terms: None,
             schedulers: 1,
             sandbox_surface: SandboxSurface::TrustedNode,
             bif_visibility: &TRUSTED_BIF_VISIBILITY_MASK,

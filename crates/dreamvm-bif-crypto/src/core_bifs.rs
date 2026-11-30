@@ -3071,7 +3071,6 @@ mod zero_copy_aead_tests {
     use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_sub_bin_raw, read_binary};
     use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
     use dreamvm_core_heap::ets::EtsRegistry;
-    use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
     use dreamvm_core_heap::region::RegionOwner;
     use dreamvm_core_word::{AtomTable, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUBTAG_MASK, TAG_BOXED};
 
@@ -3080,7 +3079,6 @@ mod zero_copy_aead_tests {
         let atoms = AtomTable::with_bootstrap();
         let ets = EtsRegistry::new();
         let resources = SharedColdResourceTable::new();
-        let pterms = CorePersistentTermTable::new();
         let mut owner = RegionOwner::with_capacity(1 << 16, 1024);
 
         let (_, ov) = owner
@@ -3091,7 +3089,7 @@ mod zero_copy_aead_tests {
                     atoms: &atoms,
                     ets: &ets,
                     resources: &resources,
-                    persistent_terms: &pterms,
+                    persistent_terms: None,
                     schedulers: 1,
                     sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
                     bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,

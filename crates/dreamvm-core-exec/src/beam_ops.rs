@@ -1443,9 +1443,7 @@ fn eval_core_bif_slot(
     slot: usize,
     args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
-    use dreamvm_core_bif::registry::{
-        fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
-    };
+    use dreamvm_core_bif::registry::{fallback_ets_registry, fallback_resource_table};
     use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
 
     type CoreBifAttempt = Option<(
@@ -1455,12 +1453,8 @@ fn eval_core_bif_slot(
 
     let run_once = |env: &mut InterpTurnEnv<'_, '_>, call_args: &[RawWord]| -> CoreBifAttempt {
         let (ets_ref, res_ref, pt_ref) = match env.code_server {
-            Some(cs) => (&cs.ets, &cs.resources, &cs.persistent_terms),
-            None => (
-                fallback_ets_registry(),
-                fallback_resource_table(),
-                fallback_persistent_term_table(),
-            ),
+            Some(cs) => (&cs.ets, &cs.resources, Some(&cs.persistent_terms)),
+            None => (fallback_ets_registry(), fallback_resource_table(), None),
         };
         let self_pid = env.self_pid;
         let reductions_remaining = *env.reductions_left;
@@ -1847,9 +1841,7 @@ pub fn try_eval_jit_core_bif_fast(
     slot: usize,
     args_raw: &[RawWord],
 ) -> FastJitBifOutcome {
-    use dreamvm_core_bif::registry::{
-        fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
-    };
+    use dreamvm_core_bif::registry::{fallback_ets_registry, fallback_resource_table};
     use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
 
     if dreamvm_core_heap::quota::has_active_isolate_quota() {
@@ -1864,12 +1856,8 @@ pub fn try_eval_jit_core_bif_fast(
         return FastJitBifOutcome::Skip;
     }
     let (ets_ref, res_ref, pt_ref) = match code_server {
-        Some(cs) => (&cs.ets, &cs.resources, &cs.persistent_terms),
-        None => (
-            fallback_ets_registry(),
-            fallback_resource_table(),
-            fallback_persistent_term_table(),
-        ),
+        Some(cs) => (&cs.ets, &cs.resources, Some(&cs.persistent_terms)),
+        None => (fallback_ets_registry(), fallback_resource_table(), None),
     };
     if let Some(cs) = code_server
         && !cs.is_bif_slot_allowed(slot)
@@ -7218,8 +7206,6 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             *reds = reds.saturating_sub(1);
             if let Some(cs) = env.code_server {
                 cs.persistent_terms.erase_all();
-            } else {
-                dreamvm_core_bif::registry::fallback_persistent_term_table().erase_all();
             }
             return finish_bif_call_return(
                 env,

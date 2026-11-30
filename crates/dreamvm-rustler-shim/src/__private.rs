@@ -1157,7 +1157,6 @@ mod tests {
     use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
     use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
     use dreamvm_core_heap::ets::EtsRegistry;
-    use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
     use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 
     fn test_callbacks(
@@ -1188,7 +1187,6 @@ mod tests {
         body: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
     ) -> Result<RawWord, BifErr> {
         let ets = EtsRegistry::new();
-        let persistent_terms = CorePersistentTermTable::new();
         let mut out = Err(BifErr::BadArg);
         let _ = owner.with_bif_ctx(|ctx| {
             let mut core_env = CoreBifEnv {
@@ -1197,7 +1195,7 @@ mod tests {
                 atoms,
                 ets: &ets,
                 resources,
-                persistent_terms: &persistent_terms,
+                persistent_terms: None,
                 schedulers: 1,
                 sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
                 bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
@@ -1382,7 +1380,6 @@ mod tests {
 
         let mut owner = RegionOwner::with_capacity(2048, 64);
         let ets = EtsRegistry::new();
-        let persistent_terms = CorePersistentTermTable::new();
         let mut observed_extra_reds = 0u32;
         let _ = owner.with_bif_ctx(|ctx| {
             let mut core_env = CoreBifEnv {
@@ -1391,7 +1388,7 @@ mod tests {
                 atoms: &atoms,
                 ets: &ets,
                 resources: &resources,
-                persistent_terms: &persistent_terms,
+                persistent_terms: None,
                 schedulers: 1,
                 sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
                 bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
@@ -1422,7 +1419,7 @@ mod tests {
                 atoms: &atoms,
                 ets: &ets,
                 resources: &resources,
-                persistent_terms: &persistent_terms,
+                persistent_terms: None,
                 schedulers: 1,
                 sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
                 bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
