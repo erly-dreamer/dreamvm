@@ -217,13 +217,13 @@ pub async fn ws_connect(
     client_cert: &Path,
     client_key: &Path,
 ) -> Result<WsClient, String> {
-    let stream = open_tls(port, ca_pem, client_cert, client_key).await?;
-    crate::ws::upgrade(
-        stream,
-        path,
-        query,
-        "dreamvm-acceptance/0.1",
-        Duration::from_secs(10),
-    )
-    .await
+    // One allowance covers the TCP connect, the TLS handshake and the upgrade.
+    let allowance = Duration::from_secs(10);
+    let attempt = async {
+        let stream = open_tls(port, ca_pem, client_cert, client_key).await?;
+        crate::ws::upgrade(stream, path, query, "dreamvm-acceptance/0.1", allowance).await
+    };
+    tokio::time::timeout(allowance, attempt)
+        .await
+        .map_err(|_| "timed out connecting and upgrading the WS".to_string())?
 }

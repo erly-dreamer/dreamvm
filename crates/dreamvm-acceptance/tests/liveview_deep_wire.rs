@@ -81,9 +81,12 @@ async fn read_until(
     label: &str,
     pred: impl Fn(&str) -> bool,
 ) -> String {
+    // The whole search shares one deadline rather than renewing it per read.
+    let deadline = std::time::Instant::now() + dreamvm_acceptance::ws::SEARCH_DEADLINE;
     for _ in 0..budget {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let frame = ws
-            .read_frame(Duration::from_secs(15))
+            .read_frame(remaining)
             .await
             .unwrap_or_else(|e| panic!("{label}: WS read frame failed: {e}"));
         let text = frame.text();
@@ -148,14 +151,18 @@ async fn lv_join(
         .await
         .expect("phx_join send must succeed");
 
-    let reply = read_until(&mut ws, 16, "lv-join", |t| {
-        t.contains("\"phx_reply\"") && t.contains(&format!("\"{join_id}\""))
-    })
-    .await;
-    assert!(
-        reply.contains("\"status\":\"ok\""),
-        "phx_join reply must be ok; got: {reply}"
+    let reply = ws
+        .read_reply(16, "lv-join", &topic, join_id)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        reply.join_ref.as_deref(),
+        Some(join_ref),
+        "join reply must echo the join ref; got: {reply:?}"
     );
+    reply
+        .ok_response()
+        .unwrap_or_else(|e| panic!("phx_join reply must be ok: {e}"));
     (ws, topic)
 }
 
@@ -375,27 +382,31 @@ fn liveview_push_event_server_push_diff_frame() {
 
         // Wait for a "diff" push with null ref (the server-initiated push_event).
         // Note: a phx_reply (for the client event) may arrive first; skip it.
-        let diff_push = read_until(&mut ws, 16, "server-push-diff", |t| {
-            t.contains("\"diff\"") && t.contains("\"server-push\"")
-        })
-        .await;
+        let diff_push = ws
+            .read_phx_until(16, "server-push-diff", |m| {
+                m.event == "diff" && m.payload.to_string().contains("\"server-push\"")
+            })
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
 
-        eprintln!("liveview_push_event_server_push: diff_push = {diff_push}");
+        eprintln!("liveview_push_event_server_push: diff_push = {diff_push:?}");
 
-        // OTP oracle: server-initiated push uses null ref.
-        assert!(
-            diff_push.contains(",null,"),
-            "server-push diff frame must have null ref; got: {diff_push}\n\
+        // OTP oracle: server-initiated push uses null ref, on this topic.
+        assert_eq!(
+            diff_push.msg_ref, None,
+            "server-push diff frame must have null ref; got: {diff_push:?}\n\
              OTP oracle: [join_ref, null, topic, \"diff\", {{\"e\":[[...]]}}]. \
              Root cause: Phoenix.LiveView.Channel push_diff with nil ref path in DREAM."
         );
+        assert_eq!(diff_push.topic, topic, "server-push diff topic");
+        let events = &diff_push.payload["e"];
         assert!(
-            diff_push.contains("\"server-push\""),
-            "server-push diff must carry the event name; got: {diff_push}"
+            events.to_string().contains("\"server-push\""),
+            "server-push diff must carry the event name under e; got: {diff_push:?}"
         );
         assert!(
-            diff_push.contains("\"from_server\":\"sv1\""),
-            "server-push diff must carry the payload; got: {diff_push}"
+            events.to_string().contains("\"from_server\":\"sv1\""),
+            "server-push diff must carry the payload under e; got: {diff_push:?}"
         );
 
         let _ = ws.close().await;
@@ -774,10 +785,14 @@ fn liveview_rendered_diff_structure() {
             .await
             .expect("diff-structure: phx_join send must succeed");
 
-        let join_reply = read_until(&mut ws, 16, "diff-structure", |t| {
-            t.contains("\"phx_reply\"") && t.contains("\"4\"")
-        })
-        .await;
+        let reply = ws
+            .read_reply(16, "diff-structure", &topic, "4")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let join_reply = reply
+            .ok_response()
+            .unwrap_or_else(|e| panic!("diff-structure: join must succeed: {e}"))
+            .to_string();
 
         eprintln!("liveview_rendered_diff: join_reply = {join_reply}");
 

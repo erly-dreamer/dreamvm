@@ -1653,12 +1653,14 @@ async fn mount_lv(
     for _ in 0..16 {
         let frame = ws.read_frame(cfg.read_timeout).await?;
         let text = frame.text();
-        if text.contains("\"phx_reply\"") && phoenix_message_ref(&text) == Some(1) {
-            if text.contains("\"status\":\"ok\"") {
-                joined = true;
-                break;
-            }
-            return Err(format!("LV phx_join not ok: {text}"));
+        let Ok(msg) = crate::ws::PhxMsg::decode(&text) else {
+            continue;
+        };
+        if msg.is_reply_to(&topic, channel_ref) && msg.join_ref.as_deref() == Some(join_ref) {
+            msg.ok_response()
+                .map_err(|e| format!("LV phx_join not ok: {e}"))?;
+            joined = true;
+            break;
         }
     }
     if !joined {
@@ -1758,7 +1760,7 @@ fn build_client_config(
 }
 
 fn phoenix_message_ref(text: &str) -> Option<u64> {
-    text.split('"').nth(3)?.parse().ok()
+    crate::ws::PhxMsg::decode(text).ok()?.msg_ref?.parse().ok()
 }
 
 fn contains_quoted_u64(text: &str, expected: u64) -> bool {

@@ -41,8 +41,6 @@
 //! reason) so these gaps are visible in CI without manual bisection.
 #![cfg(acceptance)]
 
-use std::time::Duration;
-
 mod harness;
 
 use harness::{NO_DIST_LABEL, start_single_daemon_no_dist_with_acceptance_app};
@@ -111,39 +109,25 @@ fn channel_join_and_ping_roundtrip() {
             .await
             .expect("channel_join: phx_join send must succeed");
 
-        // Read frames until phx_reply for ref_id arrives.
-        let mut joined_ok = false;
-        let mut saw_join_reply = false;
-        for _ in 0..16 {
-            let frame = ws
-                .read_frame(Duration::from_secs(15))
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("channel_join: WS read frame failed waiting for phx_join reply: {e}")
-                });
-            let text = frame.text();
-            // A phx_reply for our ref_id arrives as a JSON array containing
-            // "phx_reply" and our ref_id string.
-            if text.contains("\"phx_reply\"") && text.contains(&format!("\"{ref_id}\"")) {
-                saw_join_reply = true;
-                assert!(
-                    text.contains("\"status\":\"ok\""),
-                    "channel_join: phx_join reply must have status \"ok\"; got: {text}"
-                );
-                assert!(
-                    text.contains("\"joined\":true"),
-                    "channel_join: phx_join reply payload must contain joined=true; got: {text}"
-                );
-                joined_ok = true;
-                break;
-            }
-        }
-        assert!(
-            saw_join_reply,
-            "channel_join: no phx_reply arrived for the phx_join within the frame budget \
-             (topic={topic}, node={NO_DIST_LABEL})"
+        // The reply is correlated by its envelope fields, not by text search.
+        let reply = ws
+            .read_reply(16, "channel_join", topic, ref_id)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("channel_join: no phx_reply for the phx_join (node={NO_DIST_LABEL}): {e}")
+            });
+        assert_eq!(
+            reply.join_ref.as_deref(),
+            Some(join_ref),
+            "channel_join: reply must echo the join ref; got: {reply:?}"
         );
-        assert!(joined_ok, "channel_join: phx_join did not return ok");
+        let response = reply
+            .ok_response()
+            .unwrap_or_else(|e| panic!("channel_join: {e}"));
+        assert_eq!(
+            response["joined"], true,
+            "channel_join: join response must carry joined=true; got: {response}"
+        );
 
         // ------------------------------------------------------------------
         // Step 2: send "ping" event, expect phx_reply with {"pong": true}
@@ -162,31 +146,16 @@ fn channel_join_and_ping_roundtrip() {
             .await
             .expect("channel_ping: send must succeed");
 
-        let mut saw_pong = false;
-        for _ in 0..16 {
-            let frame = ws
-                .read_frame(Duration::from_secs(15))
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("channel_ping: WS read frame failed waiting for pong reply: {e}")
-                });
-            let text = frame.text();
-            if text.contains("\"phx_reply\"") && text.contains(&format!("\"{ping_ref}\"")) {
-                assert!(
-                    text.contains("\"status\":\"ok\""),
-                    "channel_ping: phx_reply must have status \"ok\"; got: {text}"
-                );
-                assert!(
-                    text.contains("\"pong\":true"),
-                    "channel_ping: phx_reply payload must contain pong=true; got: {text}"
-                );
-                saw_pong = true;
-                break;
-            }
-        }
-        assert!(
-            saw_pong,
-            "channel_ping: no phx_reply arrived for the ping event within the frame budget"
+        let reply = ws
+            .read_reply(16, "channel_ping", topic, ping_ref)
+            .await
+            .unwrap_or_else(|e| panic!("channel_ping: no phx_reply for the ping: {e}"));
+        let response = reply
+            .ok_response()
+            .unwrap_or_else(|e| panic!("channel_ping: {e}"));
+        assert_eq!(
+            response["pong"], true,
+            "channel_ping: reply response must carry pong=true; got: {response}"
         );
 
         let _ = ws.close().await;

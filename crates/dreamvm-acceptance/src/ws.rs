@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
@@ -250,6 +250,83 @@ impl WsFrame {
     }
 }
 
+/// Wall-clock allowance for one frame search ([`WsClient::read_until`] and
+/// friends), shared by every read in the search.
+pub const SEARCH_DEADLINE: Duration = Duration::from_secs(30);
+
+/// A decoded Phoenix v2 JSON message: `[join_ref, ref, topic, event, payload]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhxMsg {
+    /// The join reference, or `None` when the wire carries `null`.
+    pub join_ref: Option<String>,
+    /// The message reference, or `None` for a server-initiated push.
+    pub msg_ref: Option<String>,
+    /// The channel topic.
+    pub topic: String,
+    /// The event name.
+    pub event: String,
+    /// The payload value.
+    pub payload: serde_json::Value,
+}
+
+impl PhxMsg {
+    /// Decode one text frame as a Phoenix v2 envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the text is not a five-element array of the
+    /// expected shapes.
+    pub fn decode(text: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("not JSON ({e}): {text}"))?;
+        let [join_ref, msg_ref, topic, event, payload] = value
+            .as_array()
+            .map(Vec::as_slice)
+            .and_then(|items| <&[serde_json::Value; 5]>::try_from(items).ok())
+            .ok_or_else(|| format!("not a five-element Phoenix envelope: {text}"))?
+            .clone();
+        let opt = |v: &serde_json::Value| match v {
+            serde_json::Value::Null => Ok(None),
+            serde_json::Value::String(s) => Ok(Some(s.clone())),
+            other => Err(format!("ref is neither string nor null: {other}")),
+        };
+        let string = |v: &serde_json::Value, what: &str| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{what} is not a string in: {text}"))
+        };
+        Ok(Self {
+            join_ref: opt(&join_ref)?,
+            msg_ref: opt(&msg_ref)?,
+            topic: string(&topic, "topic")?,
+            event: string(&event, "event")?,
+            payload,
+        })
+    }
+
+    /// Whether this is the `phx_reply` for request `msg_ref` on `topic`.
+    pub fn is_reply_to(&self, topic: &str, msg_ref: &str) -> bool {
+        self.event == "phx_reply" && self.topic == topic && self.msg_ref.as_deref() == Some(msg_ref)
+    }
+
+    /// The reply's `response` when its status is `ok`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message when it is not a reply or its status is not `ok`.
+    pub fn ok_response(&self) -> Result<&serde_json::Value, String> {
+        if self.event != "phx_reply" {
+            return Err(format!("not a phx_reply: {self:?}"));
+        }
+        match (self.payload.get("status"), self.payload.get("response")) {
+            (Some(serde_json::Value::String(status)), Some(response)) if status == "ok" => {
+                Ok(response)
+            }
+            _ => Err(format!("phx_reply is not status ok: {self:?}")),
+        }
+    }
+}
+
 /// An open WebSocket over TLS.
 pub struct WsClient {
     stream: BufReader<TlsStream<tokio::net::TcpStream>>,
@@ -424,19 +501,26 @@ impl WsClient {
         Ok(WsFrame { opcode, payload })
     }
 
-    /// Read frames until `pred` returns true, or return an error after `budget` frames.
+    /// Read frames until `pred` returns true. The whole search, not each read,
+    /// shares one [`SEARCH_DEADLINE`]; it also stops after `budget` frames.
     ///
     /// # Errors
     ///
-    /// Returns the failing I/O step, or a budget exhaustion error message.
+    /// Returns the failing I/O step, or a message naming the exhausted frame
+    /// budget or deadline.
     pub async fn read_until(
         &mut self,
         budget: usize,
         label: &str,
         pred: impl Fn(&str) -> bool,
     ) -> Result<String, String> {
+        let deadline = Instant::now() + SEARCH_DEADLINE;
         for _ in 0..budget {
-            let frame = self.read_frame(Duration::from_secs(15)).await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let frame = self
+                .read_frame(remaining)
+                .await
+                .map_err(|e| format!("{label}: {e}"))?;
             let text = frame.text();
             if pred(&text) {
                 return Ok(text.into_owned());
@@ -447,12 +531,61 @@ impl WsClient {
         ))
     }
 
-    /// Mount a LiveView over the open WebSocket by sending `phx_join` with `tokens`.
-    /// Returns the reply payload string on success.
+    /// Read Phoenix frames until one decodes to a message `pred` accepts.
+    /// Frames that are not Phoenix v2 envelopes are skipped. The search shares
+    /// one [`SEARCH_DEADLINE`] and stops after `budget` frames.
     ///
     /// # Errors
     ///
-    /// Returns any send or read error encountered during the join handshake.
+    /// Returns the failing I/O step, or a message naming the exhausted frame
+    /// budget or deadline.
+    pub async fn read_phx_until(
+        &mut self,
+        budget: usize,
+        label: &str,
+        pred: impl Fn(&PhxMsg) -> bool,
+    ) -> Result<PhxMsg, String> {
+        let deadline = Instant::now() + SEARCH_DEADLINE;
+        for _ in 0..budget {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let frame = self
+                .read_frame(remaining)
+                .await
+                .map_err(|e| format!("{label}: {e}"))?;
+            if let Ok(msg) = PhxMsg::decode(&frame.text())
+                && pred(&msg)
+            {
+                return Ok(msg);
+            }
+        }
+        Err(format!(
+            "{label}: no matching message within {budget}-frame budget"
+        ))
+    }
+
+    /// Wait for the `phx_reply` answering request `msg_ref` on `topic`.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_phx_until`](Self::read_phx_until).
+    pub async fn read_reply(
+        &mut self,
+        budget: usize,
+        label: &str,
+        topic: &str,
+        msg_ref: &str,
+    ) -> Result<PhxMsg, String> {
+        self.read_phx_until(budget, label, |m| m.is_reply_to(topic, msg_ref))
+            .await
+    }
+
+    /// Mount a LiveView over the open WebSocket by sending `phx_join` with `tokens`.
+    /// Returns the successful reply's response, rendered as JSON text.
+    ///
+    /// # Errors
+    ///
+    /// Returns any send or read error, or the reply when it is not an `ok`
+    /// reply on the join's topic and refs.
     pub async fn mount_liveview(
         &mut self,
         tokens: &LvTokens,
@@ -468,10 +601,15 @@ impl WsClient {
         );
         let join_msg = format!(r#"["{join_ref}","{join_id}","{topic}","phx_join",{join_payload}]"#);
         self.send_text(&join_msg).await?;
-        self.read_until(16, "mount_liveview", |t| {
-            t.contains("\"phx_reply\"") && t.contains(&format!("\"{join_id}\""))
-        })
-        .await
+        let reply = self
+            .read_reply(16, "mount_liveview", &topic, join_id)
+            .await?;
+        if reply.join_ref.as_deref() != Some(join_ref) {
+            return Err(format!(
+                "mount_liveview: wrong join ref in reply: {reply:?}"
+            ));
+        }
+        reply.ok_response().map(ToString::to_string)
     }
 
     /// Send a CLOSE frame and shut the TLS stream down. Both steps are
@@ -506,7 +644,7 @@ pub async fn upgrade(
 ) -> Result<WsClient, String> {
     let attempt = async {
         // A static base64-encoded 16-byte client nonce (RFC 6455 section 4.1).
-        // The server's `Sec-WebSocket-Accept` is not validated: a 101 suffices.
+        // The server must answer with the RFC 6455 accept digest of this key.
         let key = "dGhlIHNhbXBsZSBub25jZQ==";
         let request_path = if query.is_empty() {
             path.to_string()
@@ -537,12 +675,7 @@ pub async fn upgrade(
         let header = read_until_double_crlf(&mut stream).await?;
         let header_str = std::str::from_utf8(&header)
             .map_err(|e| format!("ws upgrade non-utf8 headers: {e}"))?;
-        let status_line = header_str.split("\r\n").next().unwrap_or("");
-        if !status_line.contains(" 101 ") {
-            return Err(format!(
-                "ws upgrade not accepted: status line {status_line:?}; headers {header_str:?}"
-            ));
-        }
+        check_upgrade_response(header_str)?;
         Ok::<WsClient, String>(WsClient {
             stream,
             masked_payload: Vec::new(),
@@ -551,6 +684,44 @@ pub async fn upgrade(
     match tokio::time::timeout(timeout, attempt).await {
         Ok(res) => res,
         Err(_) => Err("timed out on WS upgrade".to_string()),
+    }
+}
+
+/// The `Sec-WebSocket-Accept` value RFC 6455 section 1.3 derives from the
+/// fixed request key sent by [`upgrade`].
+const EXPECTED_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+/// Require a `101 Switching Protocols` response carrying the websocket
+/// upgrade, connection and accept headers for the fixed request key.
+fn check_upgrade_response(header_str: &str) -> Result<(), String> {
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.split(' ');
+    let version_ok = matches!(parts.next(), Some("HTTP/1.1"));
+    if !version_ok || parts.next() != Some("101") {
+        return Err(format!(
+            "ws upgrade not accepted: status line {status_line:?}; headers {header_str:?}"
+        ));
+    }
+    let header = |name: &str| {
+        lines
+            .clone()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    let upgrade_ok = header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let connection_ok = header("connection").is_some_and(|v| {
+        v.split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    let accept_ok = header("sec-websocket-accept").as_deref() == Some(EXPECTED_ACCEPT);
+    if upgrade_ok && connection_ok && accept_ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "ws upgrade response lacks a valid upgrade/connection/accept header: {header_str:?}"
+        ))
     }
 }
 
@@ -613,5 +784,55 @@ mod tests {
         assert_eq!(tokens.id, "phx-F123");
         assert_eq!(tokens.session, "sess-abc");
         assert_eq!(tokens.static_token, "stat-xyz");
+    }
+
+    #[test]
+    fn phoenix_envelope_decodes_each_position() {
+        let reply =
+            r#"["j1","7","ping:test","phx_reply",{"response":{"joined":true},"status":"ok"}]"#;
+        let msg = PhxMsg::decode(reply).expect("decodes");
+        assert_eq!(msg.join_ref.as_deref(), Some("j1"));
+        assert!(msg.is_reply_to("ping:test", "7"));
+        assert!(!msg.is_reply_to("ping:test", "8"));
+        assert!(!msg.is_reply_to("other", "7"));
+        assert_eq!(msg.ok_response().unwrap()["joined"], true);
+
+        let push = PhxMsg::decode(r#"["j1",null,"lv:x","diff",{"e":[]}]"#).unwrap();
+        assert_eq!(push.msg_ref, None);
+        assert_eq!(push.event, "diff");
+    }
+
+    #[test]
+    fn markers_outside_their_envelope_fields_do_not_match() {
+        // The ref and event spellings appear only inside the payload.
+        let decoy = r#"["j1","9","t","diff",{"event":"phx_reply","ref":"7"}]"#;
+        let msg = PhxMsg::decode(decoy).unwrap();
+        assert!(!msg.is_reply_to("t", "7"));
+        assert!(msg.ok_response().is_err());
+        let error = r#"["j1","7","t","phx_reply",{"response":{"status":"ok"},"status":"error"}]"#;
+        assert!(PhxMsg::decode(error).unwrap().ok_response().is_err());
+        assert!(PhxMsg::decode("[1,2,3]").is_err());
+        assert!(PhxMsg::decode("nope").is_err());
+    }
+
+    #[test]
+    fn upgrade_response_must_carry_the_handshake() {
+        let good = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                    Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+        assert!(check_upgrade_response(good).is_ok());
+        let lowercase = good.to_lowercase().replace("s3ppl", "s3pPL");
+        assert!(
+            check_upgrade_response(&lowercase).is_err(),
+            "accept is case-sensitive"
+        );
+        assert!(check_upgrade_response(&good.replace("101", "200")).is_err());
+        assert!(
+            check_upgrade_response(&good.replace("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "x")).is_err()
+        );
+        assert!(check_upgrade_response(&good.replace("Upgrade: websocket\r\n", "")).is_err());
+        // A "101" outside the status field does not count.
+        assert!(
+            check_upgrade_response("HTTP/1.1 400 Bad Request 101 \r\nUpgrade: websocket").is_err()
+        );
     }
 }
