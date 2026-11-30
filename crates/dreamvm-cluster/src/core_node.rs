@@ -895,64 +895,114 @@ impl CorePeerHandle {
     }
 
     fn enqueue_with(&self, cmd: CorePeerCmd, admission: TxAdmission) -> Result<(), DistNodeError> {
-        let check_backpressure = admission != TxAdmission::Uncounted;
+        let est_bytes = if admission == TxAdmission::Uncounted {
+            0
+        } else {
+            estimate_cmd_bytes(&cmd)
+        };
+        let queued = self.reserve_tx_bytes(est_bytes, admission)?;
+        self.cmd_tx
+            .try_send(QueuedPeerCmd { est_bytes, cmd })
+            .map_err(|err| {
+                let closed = matches!(err, mpsc::error::TrySendError::Closed(_));
+                self.refuse_reserved(est_bytes, queued, admission, closed)
+            })
+    }
+
+    /// Enqueues `cmds` all together or not at all, so a refused batch leaves no
+    /// prefix behind for a retry to repeat.
+    fn enqueue_all_with(
+        &self,
+        cmds: Vec<CorePeerCmd>,
+        admission: TxAdmission,
+    ) -> Result<(), DistNodeError> {
+        if cmds.len() > self.cmd_tx.max_capacity() {
+            return Err(DistNodeError::CoreDist(CoreDistErr::Encode(
+                EtfEncodeErr::SystemLimit,
+            )));
+        }
+        let ests: Vec<usize> = if admission == TxAdmission::Uncounted {
+            vec![0; cmds.len()]
+        } else {
+            cmds.iter().map(estimate_cmd_bytes).collect()
+        };
+        let total = ests
+            .iter()
+            .fold(0usize, |acc, &est| acc.saturating_add(est));
+        let queued = self.reserve_tx_bytes(total, admission)?;
+        match self.cmd_tx.try_reserve_many(cmds.len()) {
+            Ok(permits) => {
+                for ((permit, cmd), est_bytes) in permits.zip(cmds).zip(ests) {
+                    permit.send(QueuedPeerCmd { est_bytes, cmd });
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let closed = matches!(err, mpsc::error::TrySendError::Closed(()));
+                Err(self.refuse_reserved(total, queued, admission, closed))
+            }
+        }
+    }
+
+    /// Adds `est_bytes` to the queued-byte tally, refusing it while busy for
+    /// [`TxAdmission::Refuse`]. Returns the tally observed before the addition.
+    fn reserve_tx_bytes(
+        &self,
+        est_bytes: usize,
+        admission: TxAdmission,
+    ) -> Result<usize, DistNodeError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(DistNodeError::NotConnected {
                 peer: self.peer_name.clone(),
             });
         }
-        let est_bytes = if check_backpressure {
-            estimate_cmd_bytes(&cmd)
+        let prev_pending = if est_bytes == 0 {
+            self.pending_cmd_bytes.load(Ordering::Acquire)
         } else {
-            0
-        };
-        let prev_pending = if est_bytes > 0 {
             self.pending_cmd_bytes
                 .fetch_add(est_bytes, Ordering::AcqRel)
-        } else {
-            self.pending_cmd_bytes.load(Ordering::Acquire)
         };
         let queued = prev_pending.saturating_add(self.wire_tx_bytes.load(Ordering::Acquire));
         if admission == TxAdmission::Refuse
             && !core_node_can_admit_tx(queued, self.max_tx_queue_bytes)
         {
-            if est_bytes > 0 {
-                self.pending_cmd_bytes
-                    .fetch_sub(est_bytes, Ordering::AcqRel);
-            }
+            self.release_tx_bytes(est_bytes);
             return Err(DistNodeError::TxQueueFull {
                 peer: self.peer_name.clone(),
                 queued_bytes: queued,
                 max_bytes: self.max_tx_queue_bytes,
             });
         }
-        match self.cmd_tx.try_send(QueuedPeerCmd { est_bytes, cmd }) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                if est_bytes > 0 {
-                    self.pending_cmd_bytes
-                        .fetch_sub(est_bytes, Ordering::AcqRel);
-                }
-                if check_backpressure {
-                    Err(DistNodeError::TxQueueFull {
-                        peer: self.peer_name.clone(),
-                        queued_bytes: queued,
-                        max_bytes: self.max_tx_queue_bytes,
-                    })
-                } else {
-                    Err(DistNodeError::PeerChannelUnavailable {
-                        peer: self.peer_name.clone(),
-                    })
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                if est_bytes > 0 {
-                    self.pending_cmd_bytes
-                        .fetch_sub(est_bytes, Ordering::AcqRel);
-                }
-                Err(DistNodeError::NotConnected {
-                    peer: self.peer_name.clone(),
-                })
+        Ok(queued)
+    }
+
+    fn release_tx_bytes(&self, est_bytes: usize) {
+        if est_bytes > 0 {
+            self.pending_cmd_bytes
+                .fetch_sub(est_bytes, Ordering::AcqRel);
+        }
+    }
+
+    /// Returns a reservation the command channel refused, with its error: closed,
+    /// or full (busy for counted traffic).
+    fn refuse_reserved(
+        &self,
+        est_bytes: usize,
+        queued: usize,
+        admission: TxAdmission,
+        closed: bool,
+    ) -> DistNodeError {
+        self.release_tx_bytes(est_bytes);
+        let peer = self.peer_name.clone();
+        if closed {
+            DistNodeError::NotConnected { peer }
+        } else if admission == TxAdmission::Uncounted {
+            DistNodeError::PeerChannelUnavailable { peer }
+        } else {
+            DistNodeError::TxQueueFull {
+                peer,
+                queued_bytes: queued,
+                max_bytes: self.max_tx_queue_bytes,
             }
         }
     }
@@ -1698,6 +1748,8 @@ impl CoreSharedState {
     fn sync_hub_membership_after_peer_change(&self) {
         let policy = self.topology();
         if !policy.is_hub_tier() {
+            // Routes opened under an earlier `hub_tier` policy end with it.
+            self.evict_unreachable_routed_peers();
             return;
         }
         if let Some(body) = self.build_core_hub_snapshot(true) {
@@ -1798,6 +1850,14 @@ impl CoreSharedState {
     }
 
     fn evict_unreachable_routed_peers(&self) {
+        if self
+            .routed_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return;
+        }
         let live: BTreeSet<NodeName> = self.cluster_members().into_iter().collect();
         let has_uplink = !self.connected_core_peers().is_empty();
         let evicted: Vec<(NodeName, CoreDistPeer)> = {
@@ -1877,11 +1937,11 @@ impl CoreSharedState {
             return Ok(());
         }
         let (handle, sender) = self.routed_tx_target(dst, sender_key_u64)?;
-        for inner in inner_frames {
-            let cmd = self.routed_tx_command(dst, sender_key_u64, sender, &inner)?;
-            handle.enqueue_with(cmd, admission)?;
-        }
-        Ok(())
+        let cmds = inner_frames
+            .iter()
+            .map(|inner| self.routed_tx_command(dst, sender_key_u64, sender, inner))
+            .collect::<Result<Vec<_>, _>>()?;
+        handle.enqueue_all_with(cmds, admission)
     }
 
     fn routed_tx_target(
@@ -1999,13 +2059,7 @@ impl CoreSharedState {
                 .map(|e| e.handle.clone())
         };
         if let Some(handle) = direct_dst {
-            let _ = handle.enqueue_with(
-                CorePeerCmd::RawRoutedFrame {
-                    sender,
-                    body: forwarded,
-                },
-                TxAdmission::Uncounted,
-            );
+            self.relay_routed_frame(&handle, sender, forwarded);
             return Ok(());
         }
 
@@ -2031,16 +2085,41 @@ impl CoreSharedState {
                     .map(|e| e.handle.clone())
             };
             if let Some(h) = next_handle {
-                let _ = h.enqueue_with(
-                    CorePeerCmd::RawRoutedFrame {
-                        sender,
-                        body: forwarded,
-                    },
-                    TxAdmission::Uncounted,
-                );
+                self.relay_routed_frame(&h, sender, forwarded);
             }
         }
         Ok(())
+    }
+
+    /// Relays a routed frame onto its next hop. A hop whose command queue is full
+    /// is closed rather than skipped: a distribution channel delivers in order or
+    /// breaks, and the break reaches links and monitors as a `nodedown`.
+    fn relay_routed_frame(&self, hop: &CorePeerHandle, sender: SenderKey, body: Vec<u8>) {
+        let cmd = CorePeerCmd::RawRoutedFrame { sender, body };
+        if let Err(DistNodeError::PeerChannelUnavailable { .. }) =
+            hop.enqueue_with(cmd, TxAdmission::Uncounted)
+        {
+            self.close_peer_connection(hop, CoreNodeDownCause::ConnectionClosed);
+        }
+    }
+
+    /// Closes `handle`'s connection from synchronous code. Later sends to it fail
+    /// at once, and its task reports the `nodedown` with `cause` as it exits.
+    fn close_peer_connection(&self, handle: &CorePeerHandle, cause: CoreNodeDownCause) {
+        handle.closed.store(true, Ordering::Release);
+        let shutdown_tx = self
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&handle.peer_name)
+            .filter(|entry| entry.handle.connection_id == handle.connection_id)
+            .and_then(|entry| entry.shutdown_tx.take());
+        if let Some(tx) = shutdown_tx {
+            let _ = tx.send(PeerShutdownReq {
+                cause: Some(cause),
+                done: None,
+            });
+        }
     }
 }
 
@@ -4839,13 +4918,15 @@ async fn run_initiator_handshake(
 ) -> Result<InitiatorDialOutcome, DistNodeError> {
     let (mut handshake, initial_bytes) =
         Handshake::initiate(local, peer.clone(), cookie, 0, framing);
-    write_all_stream(&mut stream, &initial_bytes, hs_timeout).await?;
+    let mut stage = HandshakeStage::start(hs_timeout);
+    write_all_stream(&mut stream, &initial_bytes, stage.deadline).await?;
+    stage.advance();
 
     let mut read_buf = [0u8; 4096];
     let mut missing_flags = DFlags::from_bits(0);
 
     let (peer_info, negotiated_flags) = 'hs: loop {
-        let n = read_stream(&mut stream, &mut read_buf, hs_timeout).await?;
+        let n = read_stream(&mut stream, &mut read_buf, stage.deadline).await?;
         if n == 0 {
             return Err(DistNodeError::HandshakeFailed(
                 "EOF during initiator handshake".to_owned(),
@@ -4856,7 +4937,8 @@ async fn run_initiator_handshake(
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
-                    write_all_stream(&mut stream, &bytes, hs_timeout).await?;
+                    write_all_stream(&mut stream, &bytes, stage.deadline).await?;
+                    stage.advance();
                 }
                 HandshakeEvent::HandshakeComplete {
                     peer,
@@ -4895,7 +4977,8 @@ async fn run_initiator_handshake(
                     for rev in handshake.resolve_alive(accept) {
                         match rev {
                             HandshakeEvent::WriteBytes(bytes) => {
-                                write_all_stream(&mut stream, &bytes, hs_timeout).await?;
+                                write_all_stream(&mut stream, &bytes, stage.deadline).await?;
+                                stage.advance();
                             }
                             HandshakeEvent::Closed { reason } => {
                                 return Err(map_hs_close_reason(reason));
@@ -4965,13 +5048,35 @@ async fn run_initiator_handshake(
     })
 }
 
+/// The deadline of the current handshake stage. Like OTP's `dist_util` setup
+/// timer, each stage gets the whole handshake timeout and the deadline restarts
+/// when this side sends its next handshake message, so a peer cannot stretch a
+/// stage by trickling bytes.
+struct HandshakeStage {
+    timeout: Duration,
+    deadline: time::Instant,
+}
+
+impl HandshakeStage {
+    fn start(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            deadline: time::Instant::now() + timeout,
+        }
+    }
+
+    fn advance(&mut self) {
+        self.deadline = time::Instant::now() + self.timeout;
+    }
+}
+
 async fn read_exact_stream(
     stream: &mut CoreStream,
     mut buf: &mut [u8],
-    timeout: Duration,
+    deadline: time::Instant,
 ) -> Result<(), DistNodeError> {
     while !buf.is_empty() {
-        let n = read_stream(stream, buf, timeout).await?;
+        let n = read_stream(stream, buf, deadline).await?;
         if n == 0 {
             return Err(DistNodeError::HandshakeFailed(
                 "EOF during handshake frame read".to_owned(),
@@ -4993,7 +5098,8 @@ async fn run_acceptor_handshake(
     let prefix_len = framing.prefix_len();
     let mut prefix_buf = [0u8; 4];
     let prefix_slice = prefix_buf.get_mut(..prefix_len).unwrap_or(&mut []);
-    read_exact_stream(&mut stream, prefix_slice, hs_timeout).await?;
+    let mut stage = HandshakeStage::start(hs_timeout);
+    read_exact_stream(&mut stream, prefix_slice, stage.deadline).await?;
     let frame_len = framing.decode_len(prefix_slice).unwrap_or(0);
     if frame_len == 0 || frame_len > MAX_HANDSHAKE_FRAME_LEN {
         return Err(DistNodeError::HandshakeFailed(format!(
@@ -5005,25 +5111,12 @@ async fn run_acceptor_handshake(
         dst_prefix.copy_from_slice(prefix_slice);
     }
     if let Some(dst_body) = initial_frame.get_mut(prefix_len..) {
-        read_exact_stream(&mut stream, dst_body, hs_timeout).await?;
+        read_exact_stream(&mut stream, dst_body, stage.deadline).await?;
     }
 
-    let parsed_static_peer = initial_frame.get(prefix_len..).and_then(|body| {
-        if body.len() < 15 || body.first().copied() != Some(b'N') {
-            return None;
-        }
-        let flags_bytes: [u8; 8] = body.get(1..9)?.try_into().ok()?;
-        let flags = u64::from_be_bytes(flags_bytes);
-        if DFlags::from_bits(flags).contains(DFlag::NameMe) {
-            return None;
-        }
-        let len_bytes: [u8; 2] = body.get(13..15)?.try_into().ok()?;
-        let name_len = u16::from_be_bytes(len_bytes) as usize;
-        let name_bytes = body.get(15..15usize.checked_add(name_len)?)?;
-        std::str::from_utf8(name_bytes)
-            .ok()
-            .and_then(|s| NodeName::parse(s).ok())
-    });
+    let parsed_static_peer = initial_frame
+        .get(prefix_len..)
+        .and_then(erly_dist::send_name_peer);
 
     let mut handshake = Handshake::accept(local, "", framing).with_deferred_accept_cookie();
     let mut observed_connection_id = None;
@@ -5057,7 +5150,7 @@ async fn run_acceptor_handshake(
             };
             if reject_nok {
                 let nok_frame = framing.frame(b"snok");
-                let _ = write_all_stream(&mut stream, &nok_frame, hs_timeout).await;
+                let _ = write_all_stream(&mut stream, &nok_frame, stage.deadline).await;
                 return Err(DistNodeError::HandshakeFailed(format!(
                     "simultaneous connect from '{peer}' rejected (nok_pending)"
                 )));
@@ -5073,7 +5166,8 @@ async fn run_acceptor_handshake(
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
-                    write_all_stream(&mut stream, &bytes, hs_timeout).await?;
+                    write_all_stream(&mut stream, &bytes, stage.deadline).await?;
+                    stage.advance();
                 }
                 HandshakeEvent::CookieSelection { peer } => {
                     // The final peer name is known here, before WaitPending can
@@ -5141,7 +5235,7 @@ async fn run_acceptor_handshake(
             }
         }
 
-        let n = read_stream(&mut stream, &mut read_buf, hs_timeout).await?;
+        let n = read_stream(&mut stream, &mut read_buf, stage.deadline).await?;
         if n == 0 {
             return Err(DistNodeError::HandshakeFailed(
                 "EOF during acceptor handshake".to_owned(),
@@ -5160,7 +5254,7 @@ async fn run_acceptor_handshake(
 async fn read_stream(
     stream: &mut CoreStream,
     buf: &mut [u8],
-    timeout: Duration,
+    deadline: time::Instant,
 ) -> Result<usize, DistNodeError> {
     let fut = async {
         match stream {
@@ -5169,7 +5263,7 @@ async fn read_stream(
             CoreStream::Tls(tls) => tls.read(buf).await,
         }
     };
-    Ok(time::timeout(timeout, fut).await.map_err(|_| {
+    Ok(time::timeout_at(deadline, fut).await.map_err(|_| {
         DistNodeError::Io(std::io::Error::new(
             ErrorKind::TimedOut,
             "handshake read timeout",
@@ -5180,7 +5274,7 @@ async fn read_stream(
 async fn write_all_stream(
     stream: &mut CoreStream,
     buf: &[u8],
-    timeout: Duration,
+    deadline: time::Instant,
 ) -> Result<(), DistNodeError> {
     let fut = async {
         match stream {
@@ -5189,7 +5283,7 @@ async fn write_all_stream(
             CoreStream::Tls(tls) => tls.write_all(buf).await,
         }
     };
-    time::timeout(timeout, fut).await.map_err(|_| {
+    time::timeout_at(deadline, fut).await.map_err(|_| {
         DistNodeError::Io(std::io::Error::new(
             ErrorKind::TimedOut,
             "handshake write timeout",
@@ -6031,6 +6125,7 @@ impl TickConfig {
 
     /// QUIC connections take the intensity within the `4..=1000` range OTP's
     /// `net_tickintensity` accepts.
+    #[cfg(feature = "quic")]
     fn quic_tick_intensity(self) -> u32 {
         self.tick_intensity.clamp(4, 1000)
     }
@@ -8202,5 +8297,430 @@ mod tests {
 
         let _ = node_a.disconnect_node(&name_b).await;
         rt_b.finish_shutdown().await;
+    }
+
+    fn test_handle(peer: NodeName, cmd_tx: mpsc::Sender<QueuedPeerCmd>) -> CorePeerHandle {
+        CorePeerHandle {
+            peer_name: peer,
+            connection_id: 1,
+            peer_slot: NodeSlot(1),
+            peer_creation: 4,
+            direction: CorePeerDirection::Outbound,
+            visible: true,
+            negotiated_dflags: DFlags::default(),
+            max_tx_queue_bytes: 1 << 20,
+            wire_tx_bytes: Arc::default(),
+            pending_cmd_bytes: Arc::default(),
+            closed: Arc::default(),
+            cmd_tx,
+            busy_senders: Arc::default(),
+            #[cfg(feature = "quic")]
+            quic_stats: None,
+        }
+    }
+
+    fn reg_send(atoms: &AtomTable) -> CorePeerCmd {
+        CorePeerCmd::RegSend {
+            from_local_pid: RawWord::pid(1, 0),
+            to_name_atom: atoms.intern("nobody"),
+            payload: DetachedTerm::immediate(RawWord::small(0)),
+            trace_token: None,
+        }
+    }
+
+    /// Fills `handle`'s command channel while its peer task cannot run.
+    fn fill_command_queue(handle: &CorePeerHandle, atoms: &AtomTable) {
+        let mut queued = 0;
+        while handle
+            .enqueue_with(reg_send(atoms), TxAdmission::Uncounted)
+            .is_ok()
+        {
+            queued += 1;
+            assert!(queued <= MAX_PEER_CMD_QUEUE, "the queue must fill");
+        }
+    }
+
+    async fn connect_pair(acceptor: &CoreDreamNode, initiator: &CoreDreamNode) {
+        let acceptor_name = acceptor.shared.local_name();
+        let (dialed, accepted) = tokio::join!(
+            initiator.connect_node(&acceptor_name),
+            acceptor.accept_one()
+        );
+        assert!(dialed.unwrap());
+        assert_eq!(accepted.unwrap(), initiator.shared.local_name());
+    }
+
+    #[tokio::test]
+    async fn handshake_stage_deadline_bounds_a_trickled_send_name() {
+        let acceptor = test_node("acceptor@127.0.0.1")
+            .with_erl_dist_port(0)
+            .with_timeouts(Duration::from_secs(1), Duration::from_millis(300));
+        let addr = acceptor
+            .listen((Ipv4Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        // Each byte arrives well within one read timeout, but the stage as a whole
+        // takes ten seconds.
+        let trickle = tokio::spawn(async move {
+            stream.write_all(&100u16.to_be_bytes()).await?;
+            for _ in 0..100 {
+                time::sleep(Duration::from_millis(100)).await;
+                stream.write_all(b"N").await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let accepted = time::timeout(Duration::from_secs(3), acceptor.accept_one())
+            .await
+            .expect("the stage deadline must end a trickled handshake");
+        assert!(accepted.is_err());
+        trickle.abort();
+        acceptor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_dial_does_not_refuse_the_peers_later_dial() {
+        struct Fixed(SocketAddr);
+        impl CorePeerResolver for Fixed {
+            fn address_of(
+                &self,
+                _peer: &NodeName,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SocketAddr>> + Send>>
+            {
+                let addr = self.0;
+                Box::pin(async move { Some(addr) })
+            }
+        }
+
+        // Accepts connections into its backlog and never answers a handshake.
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let high = test_node("zz_high@127.0.0.1").with_erl_dist_port(0);
+        let addr = high.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        high.set_peer_resolver(Arc::new(Fixed(silent.local_addr().unwrap())));
+        let low = test_node("aa_low@127.0.0.1")
+            .with_erl_dist_port(addr.port())
+            .with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
+
+        let low_name = low.shared.local_name();
+        let cancelled = time::timeout(Duration::from_millis(200), high.connect_node(&low_name));
+        assert!(
+            cancelled.await.is_err(),
+            "the dial is cancelled mid-handshake"
+        );
+
+        // The greater-named node arbitrates against its own pending dial, so a
+        // leftover entry would refuse this connection with `nok`.
+        connect_pair(&high, &low).await;
+        low.shutdown().await;
+        high.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn peer_resolver_timeout_is_reported_as_a_timeout() {
+        struct Unanswered;
+        impl CorePeerResolver for Unanswered {
+            fn address_of(
+                &self,
+                _peer: &NodeName,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SocketAddr>> + Send>>
+            {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let node = test_node("dialer@127.0.0.1")
+            .with_timeouts(Duration::from_millis(50), Duration::from_secs(1));
+        node.set_peer_resolver(Arc::new(Unanswered));
+        let peer = NodeName::parse("peer@127.0.0.1").unwrap();
+        assert!(matches!(
+            node.connect_node(&peer).await,
+            Err(DistNodeError::PeerResolveTimeout { peer: p }) if p == peer
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_retires_the_listen_address() {
+        let node = test_node("listener@127.0.0.1").with_erl_dist_port(0);
+        node.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        assert!(node.listen_addr().is_some());
+        node.shutdown().await;
+        assert_eq!(node.listen_addr(), None);
+    }
+
+    #[test]
+    fn retiring_a_queue_keeps_in_flight_reservations_balanced() {
+        let atoms = AtomTable::with_bootstrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let handle = test_handle(NodeName::parse("peer@127.0.0.1").unwrap(), cmd_tx);
+        handle
+            .enqueue_with(reg_send(&atoms), TxAdmission::Admit)
+            .unwrap();
+        // A second sender has reserved its bytes and not yet sent, as
+        // `enqueue_with` does between its reservation and `try_send`.
+        handle.pending_cmd_bytes.fetch_add(5, Ordering::AcqRel);
+
+        retire_peer_queue(
+            &handle.closed,
+            &mut cmd_rx,
+            &handle.wire_tx_bytes,
+            &handle.pending_cmd_bytes,
+        );
+        let late = handle.cmd_tx.try_send(QueuedPeerCmd {
+            est_bytes: 5,
+            cmd: reg_send(&atoms),
+        });
+        assert!(matches!(late, Err(mpsc::error::TrySendError::Closed(_))));
+        handle.pending_cmd_bytes.fetch_sub(5, Ordering::AcqRel);
+
+        assert_eq!(handle.tx_queued_bytes(), 0);
+        assert!(matches!(
+            handle.enqueue_with(reg_send(&atoms), TxAdmission::Admit),
+            Err(DistNodeError::NotConnected { .. })
+        ));
+    }
+
+    #[test]
+    fn full_channel_reports_the_queued_byte_tally() {
+        let atoms = AtomTable::with_bootstrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let handle = test_handle(NodeName::parse("peer@127.0.0.1").unwrap(), cmd_tx);
+        handle
+            .enqueue_with(reg_send(&atoms), TxAdmission::Admit)
+            .unwrap();
+        let queued = handle.tx_queued_bytes();
+        assert!(matches!(
+            handle.enqueue_with(reg_send(&atoms), TxAdmission::Refuse),
+            Err(DistNodeError::TxQueueFull { queued_bytes, max_bytes, .. })
+                if queued_bytes == queued && max_bytes == 1 << 20
+        ));
+    }
+
+    #[test]
+    fn monitor_estimate_counts_its_tag() {
+        let monitor = |tag| CorePeerCmd::MonitorP {
+            watcher_local_pid: RawWord::pid(1, 0),
+            target: CoreMonitorTarget::Pid {
+                node_slot: NodeSlot(1),
+                packed_id_serial: 0,
+            },
+            mon_ref_id: 1,
+            tag,
+        };
+        let tag = DetachedTerm::immediate(RawWord::small(1));
+        assert_eq!(
+            estimate_cmd_bytes(&monitor(Some(tag.clone()))),
+            estimate_cmd_bytes(&monitor(None)) + estimate_detached_term_bytes(&tag)
+        );
+    }
+
+    #[test]
+    fn peer_task_applies_at_most_one_command_quantum_per_turn() {
+        let node = test_node("local@127.0.0.1");
+        let shared = &node.shared;
+        let mut core_peer = CoreDistPeer::new(
+            shared.vm_identity(),
+            "peer@127.0.0.1",
+            1,
+            core_default_dflags(true),
+            &shared.atoms,
+            &shared.nodes,
+        );
+        let queued = |atoms: &AtomTable| QueuedPeerCmd {
+            est_bytes: 1,
+            cmd: reg_send(atoms),
+        };
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(2 * PEER_CMD_QUANTUM);
+        for _ in 0..PEER_CMD_QUANTUM + 10 {
+            cmd_tx.try_send(queued(&shared.atoms)).unwrap();
+        }
+        let released =
+            apply_peer_cmd_quantum(shared, &mut core_peer, queued(&shared.atoms), &mut cmd_rx);
+        assert_eq!(released, PEER_CMD_QUANTUM);
+        assert_eq!(cmd_rx.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn live_net_ticktime_reaches_a_peer_whose_command_queue_is_full() {
+        let node = test_node("ticker@127.0.0.1").with_erl_dist_port(0);
+        let addr = node.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        let silent = NodeName::parse("silent@127.0.0.1").unwrap();
+        let identity = dreamvm_test_support::epmd::initiator_identity(silent.as_str());
+        let node_name = node.shared.local_name();
+        let options = erly_dist::tokio::ConnectOptions::default();
+        let (accepted, connected) = tokio::join!(
+            node.accept_one(),
+            erly_dist::tokio::connect_at(addr, &identity, &node_name, "test_cookie", &options)
+        );
+        assert_eq!(accepted.unwrap(), silent);
+        // Held and never polled, so the peer sends nothing more.
+        let _silent_conn = connected.unwrap();
+
+        let handle = node.peer_handle(&silent).unwrap();
+        fill_command_queue(&handle, &node.shared.atoms);
+        node.set_net_ticktime(Duration::from_millis(400));
+
+        let went_down = time::timeout(Duration::from_secs(5), async {
+            while node.is_connected(&silent) {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            went_down.is_ok(),
+            "a silent peer must time out under the new net_ticktime"
+        );
+        node.shutdown().await;
+    }
+
+    #[cfg(feature = "quic")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_net_ticktime_reaches_a_quic_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let ca_path = tmp.path().join("ca.pem");
+        let cert_path = tmp.path().join("cert.pem");
+        let key_path = tmp.path().join("key.pem");
+        std::fs::write(&ca_path, ca.pem()).unwrap();
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        let tls = NodeTlsConfig::mutual_auth(&cert_path, &key_path, &ca_path);
+
+        let node = test_node("ticker@127.0.0.1")
+            .with_erl_dist_port(0)
+            .with_quic(NodeQuicConfig::new(tls.clone()));
+        let addr = node.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        let silent = NodeName::parse("silent@127.0.0.1").unwrap();
+        let identity = dreamvm_test_support::epmd::initiator_identity(silent.as_str());
+        let node_name = node.shared.local_name();
+        let options =
+            erly_dist::tokio::quic::QuicConnectOptions::from_dist_tls(tls.as_dist_tls()).unwrap();
+        let (accepted, connected) = tokio::join!(
+            node.accept_one(),
+            erly_dist::tokio::quic::connect_at(
+                addr,
+                &identity,
+                &node_name,
+                "test_cookie",
+                &options
+            )
+        );
+        assert_eq!(accepted.unwrap(), silent);
+        // Held and never polled, so the peer sends no ticks.
+        let _silent_conn = connected.unwrap();
+
+        node.set_net_ticktime(Duration::from_millis(400));
+        let went_down = time::timeout(Duration::from_secs(5), async {
+            while node.is_connected(&silent) {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            went_down.is_ok(),
+            "a silent QUIC peer must time out under the new net_ticktime"
+        );
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn relay_closes_a_full_next_hop_instead_of_dropping_the_frame() {
+        let core = test_node("core@127.0.0.1").with_erl_dist_port(0);
+        let addr = core.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        let worker = test_node("worker_b@127.0.0.1").with_erl_dist_port(addr.port());
+        connect_pair(&core, &worker).await;
+        let worker_name = worker.shared.local_name();
+        let core_name = core.shared.local_name();
+        let _ = core.drain_events();
+
+        let hop = core.peer_handle(&worker_name).unwrap();
+        fill_command_queue(&hop, &core.shared.atoms);
+        let src = NodeName::parse("worker_a@127.0.0.1").unwrap();
+        let body = encode_hub_routed_body(
+            MAX_HUB_ROUTE_TTL,
+            src.as_str(),
+            1,
+            worker_name.as_str(),
+            7,
+            b"frame",
+        )
+        .unwrap();
+        assert!(core.shared.forward_hub_routed_on_core(&src, &body).is_ok());
+        assert!(hop.is_closed(), "later frames must not cross the gap");
+
+        let mut core_saw_nodedown = false;
+        let both_down = time::timeout(Duration::from_secs(5), async {
+            loop {
+                core_saw_nodedown |= core.drain_events().iter().any(|event| {
+                    matches!(
+                        event,
+                        CoreNodeEvent::NodeDown { peer, cause: CoreNodeDownCause::ConnectionClosed }
+                            if *peer == worker_name
+                    )
+                });
+                if core_saw_nodedown && !worker.is_connected(&core_name) {
+                    break;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(both_down.is_ok(), "both ends must see the hop break");
+        worker.shutdown().await;
+        core.shutdown().await;
+    }
+
+    #[test]
+    fn routed_batch_is_admitted_whole_or_not_at_all() {
+        let relay = NodeName::parse("core@localhost").unwrap();
+        let target = NodeName::parse("worker_b@localhost").unwrap();
+        let node = test_node("worker_a@localhost")
+            .with_topology(TopologyPolicy::hub_worker([relay.clone()], 1));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(2);
+        node.shared.peers.lock().unwrap().insert(
+            relay.clone(),
+            PeerPoolEntry {
+                handle: test_handle(relay, cmd_tx),
+                shutdown_tx: None,
+                task: None,
+            },
+        );
+        let frames = vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()];
+        assert!(
+            node.shared
+                .route_inner_frames(&target, 1, frames, TxAdmission::Admit)
+                .is_err()
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "no prefix of the batch is queued"
+        );
+        assert!(
+            node.shared
+                .route_inner_frames(&target, 1, vec![b"one".to_vec()], TxAdmission::Admit)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn leaving_hub_tier_ends_its_routed_peers() {
+        let relay = NodeName::parse("core@localhost").unwrap();
+        let routed = NodeName::parse("worker_b@localhost").unwrap();
+        let node =
+            test_node("worker_a@localhost").with_topology(TopologyPolicy::hub_worker([relay], 1));
+        {
+            let mut map = node.shared.routed_peers.lock().unwrap();
+            node.shared
+                .ensure_routed_peer_entry(&mut map, &routed, None);
+        }
+        node.set_topology(TopologyPolicy::FullMesh);
+        assert!(node.shared.routed_peers.lock().unwrap().is_empty());
     }
 }
