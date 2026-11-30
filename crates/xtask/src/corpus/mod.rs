@@ -59,9 +59,7 @@ use crate::workspace::workspace_root;
 pub(crate) use baseline::write_baseline;
 use baseline::{compare_to_baseline, partial_record_summary};
 pub(crate) use harvest::SuiteLog;
-pub(crate) use inventory::{
-    candidate_suites, cmd_check_corpus_classification, cmd_corpus_coverage,
-};
+pub(crate) use inventory::{cmd_check_corpus_classification, cmd_corpus_coverage};
 use run::{Engine, dispatch, engine_label};
 pub(crate) use run::{dream_binary, parse_exunit_trace};
 pub(crate) use run_all::{cmd_corpus_regen_all, cmd_corpus_run_all};
@@ -164,13 +162,13 @@ impl std::fmt::Display for SuiteId {
 /// `supervisor_test.exs` files share one baseline.
 fn resolve_suite(root: &Path, arg: &str) -> Result<SuiteId, String> {
     let arg = arg.trim_end_matches('/');
+    // A qualified name already says which corpus it is in, so only that
+    // corpus is searched; an unrelated corpus that cannot be listed is not
+    // this suite's problem.
+    let scope = inventory::named_corpus(root, arg)?;
     let mut matched: Vec<SuiteId> = Vec::new();
     for include_unbaselined_compiler in [false, true] {
-        let candidates = if include_unbaselined_compiler {
-            inventory::discover_suites(root, true)?
-        } else {
-            candidate_suites(root)?
-        };
+        let candidates = inventory::discover_suites(root, include_unbaselined_compiler, scope)?;
         for ids in candidates.values() {
             for id in ids {
                 if arg == id.qualified() || arg == id.path || arg == id.name() || arg == id.stem() {
@@ -428,14 +426,14 @@ pub(crate) fn cmd_corpus(args: &[String]) -> Result<(), String> {
             // A partial record is not a comparison target, so the suite is not
             // run at all. Checked BEFORE the run rather than at the comparison,
             // because the alternative is spending the suite's whole budget to
-            // rediscover that there is nothing to compare against.
+            // rediscover that there is nothing to compare against. It is an
+            // error, not a notice: a verification that compared nothing must
+            // not exit as if it had passed.
             if let Some(summary) = partial_record_summary(&root, &suite)? {
-                eprintln!(
-                    "corpus: {suite} has only a PARTIAL record ({summary}), so there is nothing \
-                     to verify. Fix the abort and re-record with `cargo xtask corpus regen \
-                     {suite}`."
-                );
-                return Ok(());
+                return Err(format!(
+                    "corpus: verified nothing; {suite} has only a PARTIAL record ({summary}). \
+                     Fix the abort and re-record with `cargo xtask corpus regen {suite}`."
+                ));
             }
             // A suite that hangs must fail as a suite, not as a hung xtask.
             // `lists_SUITE` once took minutes on DREAM for one BIF at 115x, and

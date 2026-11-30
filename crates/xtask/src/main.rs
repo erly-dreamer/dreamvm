@@ -586,6 +586,14 @@ pub(crate) fn usage() {
         "  corpus-run-all [--jobs N] [--only PAT]  verify every committed baseline, in parallel"
     );
     eprintln!(
+        "    Both retry a failed suite once, serially, and exit non-zero for an --only PAT that \
+         matches nothing. run-all also exits non-zero when a suite fails both attempts, never \
+         ran, or nothing was verified; regen-all lists such suites and exits zero. Each \
+         attempt's output is in <target>/corpus-run/<suite-slug>-<action>-all.log (.retry.log \
+         for the retry). An --only PAT beginning <corpus>/ lists only that corpus; any other \
+         PAT lists every corpus, fetching any not yet cached."
+    );
+    eprintln!(
         "  ecosystem <run|list|refresh|cross> [pkg] [selector]  run an ecosystem package's own suite; \
          `list <pkg>` shows what a selector can name"
     );

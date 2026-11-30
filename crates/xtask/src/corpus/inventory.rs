@@ -79,16 +79,41 @@ fn tracked_matching(checkout: &Path, suffix: &str) -> Result<Vec<String>, String
 }
 
 pub(crate) fn candidate_suites(root: &Path) -> Result<BTreeMap<String, Vec<SuiteId>>, String> {
-    discover_suites(root, false)
+    discover_suites(root, false, None)
 }
 
+/// The corpus a qualified `<corpus>/<path>` argument names, when its first
+/// component is a toolchain corpus or a baselined package.
+pub(crate) fn named_corpus<'a>(root: &Path, arg: &'a str) -> Result<Option<&'a str>, String> {
+    let Some((first, _)) = arg.split_once('/') else {
+        return Ok(None);
+    };
+    let toolchain = OtpMatrix::load(root)?
+        .corpora
+        .iter()
+        .any(|corpus| corpus.name == first);
+    let package = || -> Result<bool, String> {
+        Ok(crate::ecosystem::load(root)?
+            .iter()
+            .any(|package| package.tier == "baselined" && package.name == first))
+    };
+    Ok((toolchain || package()?).then_some(first))
+}
+
+/// Every suite in every corpus, or only in `scope` when one is named.
 pub(crate) fn discover_suites(
     root: &Path,
     include_unbaselined_compiler: bool,
+    scope: Option<&str>,
 ) -> Result<BTreeMap<String, Vec<SuiteId>>, String> {
+    let in_scope = |name: &str| scope.is_none_or(|wanted| wanted == name);
     let matrix = OtpMatrix::load(root)?;
     let mut found: BTreeMap<String, Vec<SuiteId>> = BTreeMap::new();
-    for corpus in &matrix.corpora {
+    for corpus in matrix
+        .corpora
+        .iter()
+        .filter(|corpus| in_scope(&corpus.name))
+    {
         let Ok(checkout) = crate::upstream_corpus::materialize(root, corpus) else {
             continue;
         };
@@ -125,7 +150,7 @@ pub(crate) fn discover_suites(
     // has".
     for package in crate::ecosystem::load(root)?
         .into_iter()
-        .filter(|package| package.tier == "baselined")
+        .filter(|package| package.tier == "baselined" && in_scope(&package.name))
     {
         let Ok(checkout) = crate::upstream_corpus::materialize_repo(
             root,

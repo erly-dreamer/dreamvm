@@ -120,12 +120,40 @@ impl SupervisedChild {
         kill_group(self.pgid);
     }
 
+    /// Block until the child exits on its own, then [`finish`](Self::finish)
+    /// it: kill whatever it left in its group and return its own exit status.
+    ///
+    /// The child is observed with `waitid(WNOWAIT)`, which leaves it a zombie,
+    /// so its pid, and with it the group id, is still ours when the group kill
+    /// runs.
+    pub(crate) fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        #[cfg(unix)]
+        if let Some(pid) = rustix::process::Pid::from_raw(self.pgid) {
+            use rustix::process::{WaitId, WaitIdOptions, waitid};
+            loop {
+                match waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                ) {
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        self.finish()
+    }
+
     /// Kill anything left in the group, then reap the child.
     ///
     /// The kill comes FIRST even when the child has already exited. A group
-    /// member outliving its leader is a leak by definition, and while the
-    /// leader is still a zombie its pid -- and therefore the group id -- cannot
-    /// have been reused by an unrelated process.
+    /// member outliving its leader is a leak by definition. Called while the
+    /// leader is still a zombie (as [`wait`](Self::wait) does), its pid, and
+    /// with it the group id, cannot have been reused by an unrelated process. After a reaping [`try_wait`](Self::try_wait) the id stays
+    /// reserved only while some group member is still alive.
+    ///
+    /// On a child that is still running this is cancellation: the group is
+    /// killed before the child had a chance to finish.
     pub(crate) fn finish(&mut self) -> std::io::Result<ExitStatus> {
         kill_group(self.pgid);
         let status = self.child.wait();
@@ -758,6 +786,26 @@ mod tests {
         assert!(
             !live_groups().lock().expect("registry").contains(&pgid),
             "a reaped child's group should be deregistered"
+        );
+    }
+
+    /// `wait` lets the child run to its own exit and returns that exit, rather
+    /// than cancelling a child that is still working.
+    #[test]
+    #[cfg(unix)]
+    fn waiting_on_a_supervised_child_returns_its_own_exit_code() {
+        let mut child = SupervisedChild::spawn(
+            Command::new("sh")
+                .args(["-c", "sleep 0.2; exit 3"])
+                .stdout(std::process::Stdio::null()),
+        )
+        .expect("spawn sh");
+        let pgid = i32::try_from(child.id()).expect("pid fits");
+        let status = child.wait().expect("wait");
+        assert_eq!(status.code(), Some(3), "got {status:?}");
+        assert!(
+            !live_groups().lock().expect("registry").contains(&pgid),
+            "a waited child's group should be deregistered"
         );
     }
 
