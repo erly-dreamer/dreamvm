@@ -525,7 +525,7 @@ fn boot_on_dream_with_env<'a>(
 /// with status 0 well within the bound; a timeout or any other terminal status
 /// fails the test with both streams.
 fn run_bounded(mut cmd: Command, label: &str) -> String {
-    let run = dreamvm_test::toolchain::spawn_bounded(&mut cmd).wait(Duration::from_secs(120));
+    let run = dreamvm_test::toolchain::spawn_bounded(&mut cmd).wait(Duration::from_secs(40));
     assert!(
         !run.timed_out && run.status.success(),
         "{label} did not exit cleanly (timed_out={}, status={:?}):\nstdout:\n{}\nstderr:\n{}",
@@ -587,6 +587,11 @@ fn mix_release_embedded_boots_on_dream() {
         Some("runtime_hello"),
         "Config.Provider must apply config/runtime.exs (greeting=runtime_hello, \
          not the compile-time default); got {dream:?}"
+    );
+    assert_eq!(
+        dream.get("server_greeting").map(String::as_str),
+        Some("runtime_hello"),
+        "the released server process must read the runtime config; got {dream:?}"
     );
     assert_eq!(
         dream.get("module_call").map(String::as_str),

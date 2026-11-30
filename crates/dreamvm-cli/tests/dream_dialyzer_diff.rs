@@ -111,9 +111,8 @@ const ANALYSIS_BOUND: std::time::Duration = std::time::Duration::from_secs(25);
 /// Run a `dialyzer` binary (OTP's or DREAM's) on `subject`, returning the
 /// normalized report and exit code. The `--no_indentation` flag pins the
 /// warning text to the single-line form on both VMs. DREAM emits operator INFO
-/// progress lines on stdout (tracing); they are stripped here the way the CB-1
-/// erlc test strips daemon banner lines, leaving only the dialyzer-authored
-/// output.
+/// progress lines on stdout (tracing); they are stripped here, leaving only the
+/// dialyzer-authored output.
 fn run_dialyzer(cmd: Command, subcommand: bool, subject: &Path, plt: &Path) -> (Report, i32) {
     run_dialyzer_indent(cmd, subcommand, subject, plt, false)
 }
