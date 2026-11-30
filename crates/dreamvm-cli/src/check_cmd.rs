@@ -121,22 +121,6 @@ pub fn run(args: CheckArgs) -> ExitCode {
 }
 
 fn check(args: &CheckArgs) -> Result<u8, String> {
-    for path in &args.paths {
-        if !path.exists() {
-            return Err(format!("path `{}` does not exist", path.display()));
-        }
-        let checkable = path.is_dir()
-            || matches!(
-                path.extension().and_then(|ext| ext.to_str()),
-                Some("rs" | "beam")
-            );
-        if !checkable {
-            return Err(format!(
-                "path `{}` is not a `.rs` file, a `.beam` file, or a directory",
-                path.display()
-            ));
-        }
-    }
     let selected = args.only_config || args.only_lint || args.only_specs;
     let (config, lint, specs) = if selected {
         (args.only_config, args.only_lint, args.only_specs)
@@ -145,6 +129,9 @@ fn check(args: &CheckArgs) -> Result<u8, String> {
     } else {
         (true, true, true)
     };
+    for path in &args.paths {
+        check_path(path, lint, specs)?;
+    }
     let path_only = !args.paths.is_empty() && !config;
 
     let project = if path_only {
@@ -182,6 +169,40 @@ fn check(args: &CheckArgs) -> Result<u8, String> {
         status = status.max(specs_phase(args, project.as_ref())?);
     }
     Ok(status)
+}
+
+/// Admits a named path that a selected phase reads: a directory, a `.rs`
+/// file when linting, or a `.beam` file when checking specs.
+fn check_path(path: &Path, lint: bool, specs: bool) -> Result<(), String> {
+    let shown = path.display();
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("path `{shown}` does not exist")
+        } else {
+            format!("cannot read path `{shown}`: {error}")
+        }
+    })?;
+    if metadata.is_dir() {
+        return Ok(());
+    }
+    if !metadata.is_file() {
+        return Err(format!(
+            "path `{shown}` is not a regular file or a directory"
+        ));
+    }
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("rs") if lint => Ok(()),
+        Some("beam") if specs => Ok(()),
+        Some("rs") => Err(format!(
+            "`{shown}` is Rust source, which only `--lint` checks; add `--lint` or name a `.beam` file or directory"
+        )),
+        Some("beam") => Err(format!(
+            "`{shown}` is a compiled BEAM module, which only `--specs` checks; add `--specs` or name a `.rs` file or directory"
+        )),
+        _ => Err(format!(
+            "path `{shown}` is not a `.rs` file, a `.beam` file, or a directory"
+        )),
+    }
 }
 
 fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String> {

@@ -60,22 +60,38 @@ fn check_specs_resolves_remote_types_against_the_installed_elixir_library() {
     );
 }
 
-/// A named path that holds nothing `dreamvm check` reads is a usage error,
-/// not a clean check of zero modules.
+/// A named path that no selected phase reads is a usage error, not a clean
+/// check of zero modules.
 #[test]
-fn check_rejects_a_path_it_cannot_check() {
+fn check_rejects_a_path_no_selected_phase_reads() {
     let tmp = support::tempdir("stage5-check-path");
     let notes = tmp.join("notes.txt");
     fs::write(&notes, "not code\n").unwrap();
-    let mut check = Command::new(support::dream_bin());
-    check.args(["check", "--specs"]).arg(&notes);
-    let out = output_bounded(&mut check, Duration::from_secs(15));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
-    assert!(
-        stderr.contains("is not a `.rs` file, a `.beam` file, or a directory"),
-        "stderr: {stderr}"
-    );
+    let probe = tmp.join("probe.rs");
+    fs::write(&probe, "fn main() {}\n").unwrap();
+    for (args, path, expected) in [
+        (
+            &["check", "--specs"][..],
+            &notes,
+            "is not a `.rs` file, a `.beam` file, or a directory",
+        ),
+        (
+            &["check", "--specs", "--json"][..],
+            &probe,
+            "is Rust source, which only `--lint` checks",
+        ),
+    ] {
+        let mut check = Command::new(support::dream_bin());
+        check.args(args).arg(path);
+        let out = output_bounded(&mut check, Duration::from_secs(15));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?}: no report on a usage error"
+        );
+    }
 }
 
 #[test]

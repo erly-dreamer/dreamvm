@@ -338,25 +338,34 @@ fn spec_check_refuses_a_beam_that_names_no_module() {
     }
 }
 
+/// Stamping replaces each file with a new one (a hard link to the original
+/// keeps the unstamped bytes, as an in-place rewrite would not), keeps its
+/// permissions, leaves no staged file behind, and stamps the file a symlinked
+/// input names rather than replacing the link.
 #[cfg(unix)]
 #[test]
-fn spec_stamping_keeps_file_permissions() {
+fn spec_stamping_replaces_files_whole() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempdir().expect("tempdir");
     let ebin = tmp.path().join("ebin");
-    compile_with_debug_info(
-        &ebin,
-        "kv_mode",
-        "-module(kv_mode).\n-export([get/1]).\n-spec get(binary()) -> ok.\nget(_) -> ok.\n",
-    );
+    let src = "-module(kv_mode).\n-export([get/1]).\n-spec get(binary()) -> ok.\nget(_) -> ok.\n";
+    compile_with_debug_info(&ebin, "kv_mode", src);
     let path = ebin.join("kv_mode.beam");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod");
+    let original = fs::read(&path).expect("read");
+    let snapshot = tmp.path().join("kv_mode.snapshot");
+    fs::hard_link(&path, &snapshot).expect("hard link");
 
     let artifacts = discover_beam_artifacts(std::slice::from_ref(&ebin)).expect("discover");
     let report = verify_beam_artifacts(&artifacts, true, &[]).expect("check and stamp");
     assert!(report.artifacts.iter().all(|a| a.stamped_on_disk));
     assert!(is_spec_verified(&fs::read(&path).expect("read")).expect("parse"));
+    assert_eq!(
+        fs::read(&snapshot).expect("read snapshot"),
+        original,
+        "stamping must replace the file, not rewrite it in place"
+    );
     let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
     assert_eq!(mode, 0o640, "stamping must keep the file's permissions");
     let leftovers: Vec<_> = fs::read_dir(&ebin)
@@ -364,4 +373,67 @@ fn spec_stamping_keeps_file_permissions() {
         .map(|entry| entry.expect("entry").file_name())
         .collect();
     assert_eq!(leftovers, ["kv_mode.beam"], "no staged file may remain");
+
+    let real = tmp.path().join("real");
+    compile_with_debug_info(&real, "kv_link", &src.replace("kv_mode", "kv_link"));
+    let link = tmp.path().join("kv_link.beam");
+    std::os::unix::fs::symlink(real.join("kv_link.beam"), &link).expect("symlink");
+    let artifacts = discover_beam_artifacts(std::slice::from_ref(&link)).expect("discover");
+    let report = verify_beam_artifacts(&artifacts, true, &[]).expect("check and stamp");
+    assert!(report.artifacts.iter().all(|a| a.stamped_on_disk));
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("link metadata")
+            .file_type()
+            .is_symlink(),
+        "stamping must keep the symlink"
+    );
+    assert!(
+        is_spec_verified(&fs::read(real.join("kv_link.beam")).expect("read")).expect("parse"),
+        "stamping must stamp the file the symlink names"
+    );
+}
+
+/// Byte-identical copies of a module are checked once; two different images
+/// of one module are refused, naming both paths.
+#[test]
+fn spec_check_refuses_two_different_images_of_one_module() {
+    let tmp = tempdir().expect("tempdir");
+    let beh = "-module(kv_beh).\n-callback get(binary()) -> {ok, integer()} | error.\n";
+    let clean = "-module(kv_ok).\n-behaviour(kv_beh).\n-export([get/1]).\n\
+                 -spec get(binary()) -> {ok, non_neg_integer()} | error.\nget(_K) -> {ok, 0}.\n";
+    let missing = "-module(kv_ok).\n-behaviour(kv_beh).\n-export([other/0]).\nother() -> ok.\n";
+    let a = tmp.path().join("a/ebin");
+    let b = tmp.path().join("b/ebin");
+    compile_with_debug_info(&a, "kv_beh", beh);
+    compile_with_debug_info(&a, "kv_ok", clean);
+
+    fs::create_dir_all(&b).expect("create b");
+    fs::copy(a.join("kv_ok.beam"), b.join("kv_ok.beam")).expect("copy");
+    let artifacts = discover_beam_artifacts(&[a.clone(), b.clone()]).expect("discover copies");
+    let modules: Vec<_> = artifacts
+        .iter()
+        .map(|x| (x.module.as_str(), &x.path))
+        .collect();
+    assert_eq!(
+        modules,
+        [
+            ("kv_beh", &a.join("kv_beh.beam")),
+            ("kv_ok", &a.join("kv_ok.beam"))
+        ]
+    );
+
+    compile_with_debug_info(&b, "kv_ok", missing);
+    match discover_beam_artifacts(&[a.clone(), b.clone()]) {
+        Err(SpecBuildError::ConflictingModule {
+            module,
+            first,
+            second,
+        }) => {
+            assert_eq!(module, "kv_ok");
+            assert_eq!(first, a.join("kv_ok.beam"));
+            assert_eq!(second, b.join("kv_ok.beam"));
+        }
+        other => panic!("two images of kv_ok must be refused, got {other:?}"),
+    }
 }

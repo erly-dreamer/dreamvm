@@ -289,14 +289,15 @@ name files:
   verifies its `.beam` files. Pass `--no-compile` to skip both builds and check
   only what is already on disk.
 - **Path mode (`dreamvm check --lint PATH...` or `dreamvm check --specs
-  PATH...`):** Checks only the named `.rs` files, `.beam` files, or
-  directories, and rejects any other path. It needs no manifest and never
-  builds anything. Outside a project, `--lint` or `--specs` without a path
-  checks the current directory the same way.
+  PATH...`):** Checks only the named `.rs` files (lint), `.beam` files
+  (specs), or directories, and rejects a path that no selected phase reads.
+  It needs no manifest and never builds anything. Outside a project, `--lint`
+  or `--specs` without a path checks the current directory the same way.
 
-The specs phase checks each module once. When several `.beam` files hold the
-same module, for example one project compiled under two build profiles, it
-checks the file whose path sorts first and skips the others.
+The specs phase checks each module once. Identical copies of a `.beam` file
+are checked once; two different files holding the same module, for example
+one project compiled under two build profiles, are an error that names both
+paths, so check one of them.
 
 ```console
 $ dreamvm check
@@ -318,7 +319,7 @@ $ dreamvm check --specs --stamp --json path/to/ebin
 | `--deny-lints`, `--advisory` | Fail on lint findings (`--deny-lints`) or include allow-by-default advisory checks (`--advisory`). |
 | `--explain-lint ID` (alias `--explain`) | Print the explanation page for a lint ID or slug and exit (`0` if known, `2` if unknown). |
 | `--list-lints` | Print the complete native lint catalog and exit. |
-| `--stamp` | Stamp verified clean `.beam` files on disk with `-dreamvm_spec_verified(true)`. |
+| `--stamp` | Stamp verified clean `.beam` files on disk with `-dreamvm_spec_verified(true)`. Each file is replaced whole, so a failed write leaves it unchanged; a symlink's target is stamped. Stamping stops at the first file it cannot write, and files stamped before it keep their stamp. |
 | `--no-compile` | In project mode, skip the BEAM compile and `cargo check` and check existing artifacts only. |
 | `--json` | Emit machine-readable JSON diagnostics. |
 

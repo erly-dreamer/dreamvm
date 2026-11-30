@@ -6,7 +6,7 @@
 //! Wraps [`erly_types_stdlib::beam_check`] for build-time pipelines and
 //! `dreamvm check --specs`.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use erly_beam::stub_synth::is_spec_verified;
@@ -80,6 +80,19 @@ pub enum SpecBuildError {
     MissingModuleName {
         /// Path to the `.beam` file.
         path: PathBuf,
+    },
+    /// Two different `.beam` files hold the same module, so which one a
+    /// check covers would be a guess.
+    #[error(
+        "{first} and {second} both hold module {module} with different contents; check one of them"
+    )]
+    ConflictingModule {
+        /// Module name.
+        module: String,
+        /// The path that sorts first.
+        first: PathBuf,
+        /// The other path.
+        second: PathBuf,
     },
     /// Invalid module atom name.
     #[error("invalid module atom {module:?}: {reason}")]
@@ -168,14 +181,13 @@ fn collect_beam_paths_recursive(root: &Path, out: &mut Vec<PathBuf>) -> Result<(
 /// which do follow symlinks. A root that is neither a `.beam` file nor a directory
 /// contributes nothing.
 ///
-/// Each module is checked once: when several files hold the same module name (the same
-/// project compiled under two build profiles, for example), the file whose path sorts
-/// first is checked and the others are skipped.
+/// Each module is checked once: byte-identical copies of a module under several paths are
+/// checked through the path that sorts first.
 ///
 /// # Errors
 ///
-/// Returns [`SpecBuildError`] when reading or parsing a `.beam` file fails, or when a
-/// parsed file names no module.
+/// Returns [`SpecBuildError`] when reading or parsing a `.beam` file fails, when a parsed
+/// file names no module, or when two files hold different images of one module.
 pub fn discover_beam_artifacts(
     roots: &[PathBuf],
 ) -> Result<Vec<BeamArtifactInput>, SpecBuildError> {
@@ -192,8 +204,8 @@ pub fn discover_beam_artifacts(
     candidate_paths.sort();
     candidate_paths.dedup();
 
-    let mut seen_modules = BTreeSet::new();
-    let mut artifacts = Vec::new();
+    let mut seen_modules: BTreeMap<String, usize> = BTreeMap::new();
+    let mut artifacts: Vec<BeamArtifactInput> = Vec::new();
     for path in candidate_paths {
         let beam_bytes = std::fs::read(&path).map_err(|source| SpecBuildError::Io {
             path: path.clone(),
@@ -211,9 +223,18 @@ pub fn discover_beam_artifacts(
             return Err(SpecBuildError::MissingModuleName { path });
         };
         let module = mod_atom.as_str().to_owned();
-        if !seen_modules.insert(module.clone()) {
-            continue;
+        if let Some(&index) = seen_modules.get(&module) {
+            let first = &artifacts[index];
+            if first.beam_bytes == beam_bytes {
+                continue;
+            }
+            return Err(SpecBuildError::ConflictingModule {
+                module,
+                first: first.path.clone(),
+                second: path,
+            });
         }
+        seen_modules.insert(module.clone(), artifacts.len());
         artifacts.push(BeamArtifactInput {
             path,
             module,
@@ -254,8 +275,9 @@ pub fn runtime_library_ebins(roots: &[&Path]) -> Vec<PathBuf> {
 /// When `stamp` is `true`, clean modules whose `.beam` bytes do not yet carry
 /// `{dreamvm_spec_verified, [true]}` are stamped on disk with write-if-changed
 /// semantics. Each file is replaced whole, keeping its permissions, so a failed
-/// write leaves the original in place. Stamping stops at the first file it cannot
-/// replace; files stamped before it keep their stamp.
+/// write leaves the original in place; a symlinked input stamps the file it
+/// names. Stamping stops at the first file it cannot replace; files stamped
+/// before it keep their stamp.
 ///
 /// # Errors
 ///
@@ -330,21 +352,41 @@ pub fn verify_beam_artifacts(
     })
 }
 
-/// Replaces `path` with `bytes` by writing a sibling file with the same
-/// permissions and renaming it over `path`, so `path` holds either its old or
-/// its new contents.
+/// Replaces the file `path` names (following a symlink) with `bytes`: writes
+/// an exclusively created sibling with the same permissions and renames it
+/// over the file, so the file holds either its old or its new contents.
 fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut staged_name = std::ffi::OsString::from(".");
-    staged_name.push(path.file_name().unwrap_or_default());
-    staged_name.push(".stamping");
-    let staged = path.with_file_name(staged_name);
-    let result = std::fs::metadata(path).and_then(|meta| {
-        std::fs::write(&staged, bytes)?;
-        std::fs::set_permissions(&staged, meta.permissions())?;
-        std::fs::rename(&staged, path)
-    });
+    let target = std::fs::canonicalize(path)?;
+    let permissions = std::fs::metadata(&target)?.permissions();
+    let (staged, mut file) = create_staged_sibling(&target)?;
+    let result = std::io::Write::write_all(&mut file, bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::set_permissions(&staged, permissions))
+        .and_then(|()| std::fs::rename(&staged, &target));
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
     result
+}
+
+/// Creates a new file beside `target` that no other writer can be using.
+fn create_staged_sibling(target: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    for attempt in 0..1024 {
+        let staged =
+            target.with_file_name(format!(".{name}.{}-{attempt}.stamping", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+        {
+            Ok(file) => return Ok((staged, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free staging name beside {}", target.display()),
+    ))
 }
