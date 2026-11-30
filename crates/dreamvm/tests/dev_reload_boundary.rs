@@ -150,16 +150,9 @@ fn live_leaf_cdylib_reloads_across_three_generations_with_safe_allocator_and_lay
         .prefix("dreamvm-dev-leaf-test-")
         .tempdir()
         .expect("tempdir");
-    let cache_root = std::env::var_os("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe().ok().and_then(|exe| {
-                exe.ancestors()
-                    .find(|dir| dir.join("CACHEDIR.TAG").is_file())
-                    .map(Path::to_path_buf)
-            })
-        })
-        .unwrap_or_else(|| tmp.path().join("target"));
+    // Cargo's per-target scratch directory persists across runs, so later runs
+    // rebuild only the leaf and its wrapper rather than the whole runtime.
+    let cache_root = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let project_root = cache_root.join("dev-probe-leaf-workspace/sample_project");
     let leaf_dir = project_root.join("native/dev_probe_leaf");
     std::fs::create_dir_all(leaf_dir.join("src")).expect("create leaf src");

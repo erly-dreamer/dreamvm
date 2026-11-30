@@ -162,6 +162,19 @@ test-group = 'trybuild'
 filter = 'test(dream_built_plt_matches_otp_analysis)'
 slow-timeout = { period = "60s", terminate-after = 12 }
 
+# live_leaf_cdylib_reloads_across_three_generations_... builds a real leaf
+# cdylib three times through `build_dev_leaf_cdylib`, which links the whole
+# runtime into it. Its cargo cache persists in the test's target scratch
+# directory, so a warm run takes ~9s, but the first run after a runtime
+# source change rebuilds that runtime: 112-174s measured at load average
+# 25-35, and past the default 180s cap in a full sweep. The builds have no
+# deadline of their own (the cargo child runs to completion), so nextest is
+# the only bound and has to sit above the cold rebuild. 60s x 5 leaves room
+# without hiding a wedged build.
+[[profile.default.overrides]]
+filter = 'test(live_leaf_cdylib_reloads_across_three_generations_with_safe_allocator_and_layout_gating)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # heart_watchdog_matches_otp drives six shutdown shapes on the pinned OTP `erl`
 # and on DREAM's, and two of them can only resolve after heart's own 11-second
 # beat timeout and its kill retries. ~150s in isolation; 60s x 4 leaves room for

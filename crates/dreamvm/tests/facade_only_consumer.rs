@@ -14,23 +14,6 @@ use dreamvm_test::toolchain::output_bounded;
 
 const BOUND: Duration = Duration::from_secs(150);
 
-fn workspace_target_dir() -> PathBuf {
-    // Walk upwards from the test binary to the ancestor marked `CACHEDIR.TAG`:
-    // that is the real Cargo target dir root, whatever build-dir layout the
-    // running Cargo uses.
-    let exe = std::env::current_exe().expect("test binary path");
-    let mut candidate = exe.as_path();
-    while let Some(parent) = candidate.parent() {
-        if parent.join("CACHEDIR.TAG").is_file() {
-            return parent.to_path_buf();
-        }
-        candidate = parent;
-    }
-    std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target"))
-}
-
 fn write_consumer(dir: &Path, dreamvm_path: &Path) {
     let src = dir.join("src");
     fs::create_dir_all(&src).expect("src dir");
@@ -91,7 +74,10 @@ fn a_facade_only_consumer_compiles_with_an_authored_inventory_module() {
         .arg("--manifest-path")
         .arg(dir.path().join("Cargo.toml"))
         .arg("--offline")
-        .env("CARGO_TARGET_DIR", workspace_target_dir());
+        .env(
+            "CARGO_TARGET_DIR",
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("facade-only-consumer"),
+        );
     let output = output_bounded(&mut cmd, BOUND);
     assert!(
         output.status.success(),
