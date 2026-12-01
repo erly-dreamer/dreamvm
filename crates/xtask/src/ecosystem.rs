@@ -1109,7 +1109,7 @@ pub(crate) fn run_package_file(
     }
     mix_args.push(file.to_owned());
     let mix_args: Vec<&str> = mix_args.iter().map(String::as_str).collect();
-    let label = format!("{}-{file}", package.name);
+    let label = format!("{}-{}", package.name, file.replace(['/', '\\'], "_"));
     let parsed =
         crate::corpus::run_recorded_package_tests(root, command, &label, engine, &mix_args)
             .map_err(|e| format!("{file} compiled by {compile_engine} under {run_engine}: {e}"))?;

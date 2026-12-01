@@ -220,6 +220,7 @@ mod ecosystem;
 mod fixtures;
 mod gen_utf8_compose;
 mod install;
+mod markdown_mask;
 mod mfa_set;
 mod normalize_fixture_paths;
 mod oracle;

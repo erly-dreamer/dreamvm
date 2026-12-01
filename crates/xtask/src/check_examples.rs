@@ -12,7 +12,7 @@
 //! - every path in the first column of the `## File Map` table is a tracked
 //!   file or directory of that example (glob summaries are skipped);
 //! - the `Step N` markers in `## Step-by-Step Walkthrough` run `1..=K` and are
-//!   the same set as the `Step N:` comments (`//`, `#`, `%%`) in the
+//!   the same set as the `Step N:` comments (`//`, `#`, `%`) in the
 //!   example's code.
 //!
 //! Running the examples is left to `dreamvm run` and `dreamvm test`, and prose
@@ -37,7 +37,7 @@ const SECTIONS: [&str; 5] = [
 pub(crate) fn cmd_check_examples() -> Result<(), String> {
     let root = workspace_root()?;
     let tracked = tracked_example_files(&root)?;
-    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel));
 
     let mut errors = Vec::new();
     let mut examples: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -52,7 +52,10 @@ pub(crate) fn cmd_check_examples() -> Result<(), String> {
         }
     }
 
-    if !read("README.md").is_some_and(|readme| links_to(&readme, "examples/README.md")) {
+    if !read("README.md")
+        .ok()
+        .is_some_and(|readme| links_to(&readme, "examples/README.md"))
+    {
         errors.push("README.md: add a link to `examples/README.md`".to_owned());
     }
     let index = read("examples/README.md").unwrap_or_default();
@@ -101,14 +104,25 @@ fn links_to(markdown: &str, target: &str) -> bool {
 
 /// Check one example directory, given its tracked files (relative to the
 /// example) and a reader for repository-relative paths.
-fn check_example(dir: &str, files: &[&str], read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+fn check_example(
+    dir: &str,
+    files: &[&str],
+    read: &dyn Fn(&str) -> std::io::Result<String>,
+) -> Vec<String> {
     let mut errors = Vec::new();
     let base = format!("examples/{dir}");
 
     if files.contains(&"dreamvm.toml") {
-        let text = read(&format!("{base}/dreamvm.toml")).unwrap_or_default();
-        if let Err(error) = text.parse::<toml::Table>() {
-            errors.push(format!("{base}/dreamvm.toml: not valid TOML: {error}"));
+        let path = format!("{base}/dreamvm.toml");
+        match read(&path) {
+            Ok(text) => {
+                if let Err(error) = text.parse::<toml::Table>() {
+                    errors.push(format!("{path}: not valid TOML: {error}"));
+                }
+            }
+            Err(error) => {
+                errors.push(format!("{path}: could not read file: {error}"));
+            }
         }
     } else {
         errors.push(format!(
@@ -116,11 +130,16 @@ fn check_example(dir: &str, files: &[&str], read: &dyn Fn(&str) -> Option<String
         ));
     }
 
-    let Some(readme) = files
-        .contains(&"README.md")
-        .then(|| read(&format!("{base}/README.md")))
-        .flatten()
-    else {
+    let readme = if files.contains(&"README.md") {
+        let path = format!("{base}/README.md");
+        match read(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                errors.push(format!("{path}: could not read file: {error}"));
+                return errors;
+            }
+        }
+    } else {
         errors.push(format!("{base}: add a README.md"));
         return errors;
     };
@@ -168,7 +187,7 @@ fn check_example(dir: &str, files: &[&str], read: &dyn Fn(&str) -> Option<String
     let code_steps: BTreeSet<u32> = files
         .iter()
         .filter(|file| !file.ends_with(".md"))
-        .filter_map(|file| read(&format!("{base}/{file}")))
+        .filter_map(|file| read(&format!("{base}/{file}")).ok())
         .flat_map(|text| step_comments(&text))
         .collect();
     if code_steps != readme_steps {
@@ -269,7 +288,7 @@ fn step_comments(text: &str) -> BTreeSet<u32> {
     text.lines()
         .filter_map(|line| {
             let line = line.trim_start();
-            let comment = ["//", "%%", "#"]
+            let comment = ["//", "%", "#"]
                 .iter()
                 .find_map(|leader| line.strip_prefix(leader))?;
             let rest = comment
@@ -304,7 +323,7 @@ mod tests {
         | `lib/*.ex` | **DREAM** | Glob summary |\n\n\
         ## Run and Test\n\n```bash\ndreamvm run\n```\n";
 
-    fn reader(files: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+    fn reader(files: &[(&str, &str)]) -> impl Fn(&str) -> std::io::Result<String> + use<> {
         let files: Vec<(String, String)> = files
             .iter()
             .map(|(path, text)| (format!("examples/01-demo/{path}"), (*text).to_string()))
@@ -314,6 +333,9 @@ mod tests {
                 .iter()
                 .find(|(p, _)| p == path)
                 .map(|(_, t)| t.clone())
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing {path}"))
+                })
         }
     }
 
@@ -395,7 +417,37 @@ mod tests {
 
     #[test]
     fn step_comments_need_a_leading_marker() {
-        let text = "%% Step 3: Erlang.\n  # Step 4: Elixir.\n/// Step 5: doc.\nlet x = 1; // Step 6: trailing\n// Step 7 without colon\n";
-        assert_eq!(step_comments(text), BTreeSet::from([3, 4, 5]));
+        let text = "% Step 2: Single-percent Erlang.\n%% Step 3: Erlang.\n  # Step 4: Elixir.\n/// Step 5: doc.\nlet x = 1; // Step 6: trailing\n// Step 7 without colon\n";
+        assert_eq!(step_comments(text), BTreeSet::from([2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn unreadable_dreamvm_toml_reports_read_error() {
+        let read = |path: &str| -> std::io::Result<String> {
+            if path.ends_with("dreamvm.toml") {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "permission denied",
+                ))
+            } else if path.ends_with("README.md") {
+                Ok(README.to_string())
+            } else {
+                Ok("// Step 1: Start.\n// Step 2: Stop.\n".to_string())
+            }
+        };
+        let files = [
+            "Cargo.toml",
+            "README.md",
+            "dreamvm.toml",
+            "lib/a.ex",
+            "src/main.rs",
+        ];
+        let errors = check_example("01-demo", &files, &read);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("dreamvm.toml") && e.contains("could not read file")),
+            "expected read error on dreamvm.toml, got {errors:#?}"
+        );
     }
 }

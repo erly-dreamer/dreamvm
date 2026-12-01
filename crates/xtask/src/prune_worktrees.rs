@@ -247,7 +247,7 @@ fn run(repo: &Path, home: Option<&Path>, opts: &PruneOpts) -> Result<(), String>
             freed_kb += cache_kb;
             continue;
         }
-        match prune_worktree(repo, wt, branch, cache.as_deref()) {
+        match prune_worktree(repo, wt, branch, cache.as_deref(), opts.strategy) {
             Ok(()) => {
                 pruned_count += 1;
                 freed_kb += cache_kb;
@@ -417,7 +417,7 @@ fn hidden_edits(path: &Path) -> Result<Vec<String>, String> {
         let Some((tag, file)) = entry.split_once(' ') else {
             continue;
         };
-        if !(tag == "S" || tag.chars().all(|c| c.is_ascii_lowercase())) {
+        if !(tag == "S" || (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_lowercase()))) {
             continue;
         }
         let local = path.join(file);
@@ -488,6 +488,7 @@ fn prune_worktree(
     wt: &WorktreeInfo,
     branch: &str,
     cache: Option<&Path>,
+    strategy: Strategy,
 ) -> Result<(), String> {
     let path_str = wt.path.to_str().ok_or("worktree path is not valid UTF-8")?;
     git(repo, &["worktree", "remove", path_str]).map_err(|e| {
@@ -496,7 +497,11 @@ fn prune_worktree(
              `git worktree prune` retires its registration)"
         )
     })?;
-    git(repo, &["branch", "-D", branch])
+    let branch_flag = match strategy {
+        Strategy::Merged => "-d",
+        Strategy::Ttl | Strategy::Both => "-D",
+    };
+    git(repo, &["branch", branch_flag, branch])
         .map_err(|e| format!("worktree removed, but deleting branch {branch} failed: {e}"))?;
     if let Some(cache) = cache {
         std::fs::remove_dir_all(cache).map_err(|e| {

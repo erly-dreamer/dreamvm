@@ -1260,8 +1260,9 @@ fn run_elixir_suite(
 /// The events file one recorded run writes, under the corpus work directory so
 /// an interrupted run's leftovers are swept with the rest of it.
 pub(crate) fn events_path(root: &Path, label: &str, engine: Engine) -> PathBuf {
+    let safe_label = label.replace(['/', '\\'], "_");
     corpus_run_dir(root).join(format!(
-        "{label}-{}-{}.events",
+        "{safe_label}-{}-{}.events",
         engine_label(engine),
         std::process::id()
     ))
@@ -1337,7 +1338,7 @@ pub(crate) fn run_recorded_package_tests(
     engine: Engine,
     mix_args: &[&str],
 ) -> Result<BTreeMap<String, Verdict>, String> {
-    let recorder = corpus_run_dir(root).join("exunit-recorder.exs");
+    let recorder = corpus_run_dir(root).join(format!("exunit-recorder-{}.exs", std::process::id()));
     std::fs::create_dir_all(corpus_run_dir(root))
         .and_then(|()| std::fs::write(&recorder, EXUNIT_RECORDER))
         .map_err(|e| format!("writing {}: {e}", recorder.display()))?;
@@ -1350,8 +1351,10 @@ pub(crate) fn run_recorded_package_tests(
         .args(["--max-cases", "1", "--seed", "0"])
         .args(mix_args);
     let events = events_path(root, label, engine);
-    let (log, aborted) =
-        run_recorded_exunit(&mut command, &events, engine, Duration::from_secs(45 * 60))?;
+    let run_result =
+        run_recorded_exunit(&mut command, &events, engine, Duration::from_secs(45 * 60));
+    let _ = std::fs::remove_file(&recorder);
+    let (log, aborted) = run_result?;
     if let Some(abort) = aborted {
         return Err(format!(
             "{label} under {} did not finish ({}):\n{}",
@@ -1398,18 +1401,22 @@ defmodule DreamCorpusRecorder do
     # formatter starts first, is the one being recorded.
     try do
       Process.register(self(), :dream_corpus_recorder)
-      {:ok, {File.open!(System.fetch_env!("DREAM_CORPUS_EVENTS"), [:append, :binary, :raw]), "-"}}
+      {:ok, {File.open!(System.fetch_env!("DREAM_CORPUS_EVENTS"), [:append, :binary, :raw]), %{}}}
     rescue
       ArgumentError -> {:ok, nil}
     end
   end
   def handle_cast(_event, nil), do: {:noreply, nil}
-  # The module's parameters, not the test's: ExUnit reports skipped and
-  # excluded tests before it assigns parameters to them.
-  def handle_cast({:module_started, %{parameters: parameters}}, {file, _}) do
-    {:noreply, {file, if(parameters == %{}, do: "-", else: Base.encode16(inspect(parameters)))}}
+  # Key parameters by module so `max_cases > 1` runs remain concurrency-safe:
+  # ExUnit reports skipped and excluded tests before it assigns parameters to them.
+  def handle_cast({:module_started, %{name: mod, parameters: parameters}}, {file, params_by_mod}) do
+    encoded = if(parameters == %{}, do: "-", else: Base.encode16(inspect(parameters)))
+    {:noreply, {file, Map.put(params_by_mod, mod, encoded)}}
   end
-  def handle_cast({:test_finished, %ExUnit.Test{} = test}, {file, parameters} = state) do
+  def handle_cast({:module_finished, %{name: mod}}, {file, params_by_mod}) do
+    {:noreply, {file, Map.delete(params_by_mod, mod)}}
+  end
+  def handle_cast({:test_finished, %ExUnit.Test{} = test}, {file, params_by_mod} = state) do
     kind =
       case test.state do
         nil -> "ok"
@@ -1418,6 +1425,7 @@ defmodule DreamCorpusRecorder do
         {:skipped, _} -> "skipped"
         {:excluded, _} -> "excluded"
       end
+    parameters = Map.get(params_by_mod, test.module, "-")
     :ok = :file.write(file, ["DREAM-CASE ", kind, " ", Base.encode16(inspect(test.module)), " ",
                              Base.encode16(Atom.to_string(test.name)), " ", parameters, "\n"])
     {:noreply, state}
