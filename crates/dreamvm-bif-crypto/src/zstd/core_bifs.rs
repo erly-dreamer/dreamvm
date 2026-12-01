@@ -134,6 +134,27 @@ fn with_exact_bin<R>(
     Some(f(bv.as_slice()))
 }
 
+/// Maximum prefix bytes needed for zstd frame header / frame dict-id inspection
+/// (`ZSTD_FRAMEHEADERSIZE_MAX = 18`).
+const ZSTD_FRAME_PREFIX_MAX: usize = 32;
+/// Traversal ceiling when scanning iodata for a bounded frame prefix so shared
+/// empty-list DAGs cannot spin indefinitely.
+const ZSTD_PREFIX_MAX_STEPS: usize = 65_536;
+
+enum IodataErr {
+    BadArg,
+    SystemLimit,
+}
+
+impl From<IodataErr> for BifErr {
+    fn from(err: IodataErr) -> Self {
+        match err {
+            IodataErr::BadArg => Self::BadArg,
+            IodataErr::SystemLimit => Self::SystemLimit,
+        }
+    }
+}
+
 /// Concatenated iodata bytes, kept inline until they outgrow [`ON_HEAP_BIN_LIMIT`].
 struct IodataBytes {
     inline: [u8; ON_HEAP_BIN_LIMIT],
@@ -142,18 +163,39 @@ struct IodataBytes {
 }
 
 impl IodataBytes {
-    fn push(&mut self, chunk: &[u8]) {
+    fn len(&self) -> usize {
+        self.spilled.as_ref().map_or(self.inline_len, Vec::len)
+    }
+
+    fn try_push(&mut self, chunk: &[u8]) -> Result<(), IodataErr> {
+        let next_len = self
+            .len()
+            .checked_add(chunk.len())
+            .ok_or(IodataErr::SystemLimit)?;
+        if next_len > dreamvm_core_heap::bs_create::MAX_BS_CREATE_BYTES {
+            return Err(IodataErr::SystemLimit);
+        }
+        if next_len > ON_HEAP_BIN_LIMIT
+            && dreamvm_core_heap::binary::check_offheap_binary_quota(next_len).is_err()
+        {
+            return Err(IodataErr::SystemLimit);
+        }
         if let Some(vec) = self.spilled.as_mut() {
+            vec.try_reserve(chunk.len())
+                .map_err(|_| IodataErr::SystemLimit)?;
             vec.extend_from_slice(chunk);
-        } else if self.inline_len + chunk.len() <= ON_HEAP_BIN_LIMIT {
-            self.inline[self.inline_len..self.inline_len + chunk.len()].copy_from_slice(chunk);
-            self.inline_len += chunk.len();
+        } else if next_len <= ON_HEAP_BIN_LIMIT {
+            self.inline[self.inline_len..next_len].copy_from_slice(chunk);
+            self.inline_len = next_len;
         } else {
-            let mut vec = Vec::with_capacity((self.inline_len + chunk.len()).max(128));
+            let mut vec = Vec::new();
+            vec.try_reserve(next_len.max(128))
+                .map_err(|_| IodataErr::SystemLimit)?;
             vec.extend_from_slice(&self.inline[..self.inline_len]);
             vec.extend_from_slice(chunk);
             self.spilled = Some(vec);
         }
+        Ok(())
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -163,19 +205,79 @@ impl IodataBytes {
     }
 }
 
+/// Stream-reads at most [`ZSTD_FRAME_PREFIX_MAX`] leading bytes of iodata `root`
+/// into a fixed stack buffer without flattening the entire payload.
+fn with_iodata_prefix<R>(
+    env: &CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<R, IodataErr> {
+    let read = env.turn_read();
+    if root.is_nil() {
+        return Ok(f(&[]));
+    }
+    if root.tag() != TAG_CONS {
+        let bv = bin_view(&read, root).ok_or(IodataErr::BadArg)?;
+        let bytes = bv.as_slice();
+        return Ok(f(&bytes[..bytes.len().min(ZSTD_FRAME_PREFIX_MAX)]));
+    }
+    let mut buf = [0u8; ZSTD_FRAME_PREFIX_MAX];
+    let mut len = 0usize;
+    let mut steps = 0usize;
+    let mut pending: Vec<RawWord> = Vec::new();
+    let mut cur = root;
+    while len < ZSTD_FRAME_PREFIX_MAX {
+        steps += 1;
+        if steps > ZSTD_PREFIX_MAX_STEPS {
+            return Err(IodataErr::SystemLimit);
+        }
+        if cur.tag() == TAG_CONS {
+            let (h, t) = read.as_cons(read.brand(cur)).ok_or(IodataErr::BadArg)?;
+            let hw = h.raw();
+            cur = t.raw();
+            if let Some(b) = hw.as_small() {
+                buf[len] = u8::try_from(b).map_err(|_| IodataErr::BadArg)?;
+                len += 1;
+            } else if hw.tag() == TAG_CONS {
+                pending.try_reserve(1).map_err(|_| IodataErr::SystemLimit)?;
+                pending.push(cur);
+                cur = hw;
+            } else if !hw.is_nil() {
+                let bv = bin_view(&read, hw).ok_or(IodataErr::BadArg)?;
+                let take = bv.as_slice().len().min(ZSTD_FRAME_PREFIX_MAX - len);
+                buf[len..len + take].copy_from_slice(&bv.as_slice()[..take]);
+                len += take;
+            }
+            continue;
+        }
+        if !cur.is_nil() {
+            let bv = bin_view(&read, cur).ok_or(IodataErr::BadArg)?;
+            let take = bv.as_slice().len().min(ZSTD_FRAME_PREFIX_MAX - len);
+            buf[len..len + take].copy_from_slice(&bv.as_slice()[..take]);
+            len += take;
+        }
+        match pending.pop() {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    Ok(f(&buf[..len]))
+}
+
 /// Runs `f` over the bytes of iodata `root` (`enif_inspect_iolist_as_binary`),
-/// or returns `None` when `root` is not iodata.
+/// enforcing `MAX_BS_CREATE_BYTES`, isolate binary quota, and `try_reserve`.
 fn with_iodata_arg<R>(
     env: &CoreBifEnv<'_, '_, '_>,
     root: RawWord,
     f: impl FnOnce(&[u8]) -> R,
-) -> Option<R> {
+) -> Result<R, IodataErr> {
     let read = env.turn_read();
     if root.is_nil() {
-        return Some(f(&[]));
+        return Ok(f(&[]));
     }
     if root.tag() != TAG_CONS {
-        return Some(f(bin_view(&read, root)?.as_slice()));
+        let bv = bin_view(&read, root).ok_or(IodataErr::BadArg)?;
+        return Ok(f(bv.as_slice()));
     }
     let mut out = IodataBytes {
         inline: [0u8; ON_HEAP_BIN_LIMIT],
@@ -187,28 +289,31 @@ fn with_iodata_arg<R>(
     let mut cur = root;
     loop {
         if cur.tag() == TAG_CONS {
-            let (h, t) = read.as_cons(read.brand(cur))?;
+            let (h, t) = read.as_cons(read.brand(cur)).ok_or(IodataErr::BadArg)?;
             let hw = h.raw();
             cur = t.raw();
             if let Some(b) = hw.as_small() {
-                out.push(&[u8::try_from(b).ok()?]);
+                out.try_push(&[u8::try_from(b).map_err(|_| IodataErr::BadArg)?])?;
             } else if hw.tag() == TAG_CONS {
+                pending.try_reserve(1).map_err(|_| IodataErr::SystemLimit)?;
                 pending.push(cur);
                 cur = hw;
             } else if !hw.is_nil() {
-                out.push(bin_view(&read, hw)?.as_slice());
+                let bv = bin_view(&read, hw).ok_or(IodataErr::BadArg)?;
+                out.try_push(bv.as_slice())?;
             }
             continue;
         }
         if !cur.is_nil() {
-            out.push(bin_view(&read, cur)?.as_slice());
+            let bv = bin_view(&read, cur).ok_or(IodataErr::BadArg)?;
+            out.try_push(bv.as_slice())?;
         }
         match pending.pop() {
             Some(next) => cur = next,
             None => break,
         }
     }
-    Some(f(out.as_slice()))
+    Ok(f(out.as_slice()))
 }
 
 fn read_u64(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<u64> {
@@ -367,10 +472,11 @@ fn cbif_load_cdict<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let res = ctx_or_raise!(env, CompressCtx, ctx_v.raw());
-    let Some(loaded) = with_iodata_arg(env, dict_v.raw(), |bytes| {
+    let loaded = match with_iodata_arg(env, dict_v.raw(), |bytes| {
         with_ctx(&res, |c| c.load_dictionary(bytes))
-    }) else {
-        return BifRet::err(BifErr::BadArg);
+    }) {
+        Ok(loaded) => loaded,
+        Err(err) => return BifRet::err(err.into()),
     };
     match loaded {
         Ok(Ok(())) => ok_atom(),
@@ -387,10 +493,11 @@ fn cbif_load_ddict<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let res = ctx_or_raise!(env, DecompressCtx, ctx_v.raw());
-    let Some(loaded) = with_iodata_arg(env, dict_v.raw(), |bytes| {
+    let loaded = match with_iodata_arg(env, dict_v.raw(), |bytes| {
         with_ctx(&res, |d| d.load_dictionary(bytes))
-    }) else {
-        return BifRet::err(BifErr::BadArg);
+    }) {
+        Ok(loaded) => loaded,
+        Err(err) => return BifRet::err(err.into()),
     };
     match loaded {
         Ok(Ok(())) => ok_atom(),
@@ -559,11 +666,13 @@ fn codec_stream<'call, C: Send + 'static>(
     let res = ctx_or_raise!(env, C, ctx_v.raw());
     let Some(dir) = to_i64_in_heap(&env.ctx.heap, dir_v.raw()).and_then(EndDirective::from_i64)
     else {
+        let _ = with_ctx(&res, reset);
         return BifRet::err(BifErr::BadArg);
     };
     let Some((input_len, streamed)) = with_exact_bin(env, data_v.raw(), |bytes| {
         (bytes.len(), with_ctx(&res, |c| stream(c, bytes, dir)))
     }) else {
+        let _ = with_ctx(&res, reset);
         return BifRet::err(BifErr::BadArg);
     };
     match streamed {
@@ -651,9 +760,6 @@ fn cbif_create_cdict<'call>(
     let [dict_v, level_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if with_exact_bin(env, dict_v.raw(), |_| ()).is_none() {
-        return BifRet::err(BifErr::BadArg);
-    }
     let Some(level) =
         to_i64_in_heap(&env.ctx.heap, level_v.raw()).and_then(|v| i32::try_from(v).ok())
     else {
@@ -757,8 +863,9 @@ fn cbif_dict_id_raw<'call>(
     let [dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(did) = with_iodata_arg(env, dict_v.raw(), backend::dict_id_from_dict) else {
-        return BifRet::err(BifErr::BadArg);
+    let did = match with_iodata_arg(env, dict_v.raw(), backend::dict_id_from_dict) {
+        Ok(did) => did,
+        Err(err) => return BifRet::err(err.into()),
     };
     let w = from_u64(&mut env.ctx.heap, u64::from(did));
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
@@ -771,8 +878,9 @@ fn cbif_dict_id_frame<'call>(
     let [frame_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(did) = with_iodata_arg(env, frame_v.raw(), backend::dict_id_from_frame) else {
-        return BifRet::err(BifErr::BadArg);
+    let did = match with_iodata_prefix(env, frame_v.raw(), backend::dict_id_from_frame) {
+        Ok(did) => did,
+        Err(err) => return BifRet::err(err.into()),
     };
     let w = from_u64(&mut env.ctx.heap, u64::from(did));
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
@@ -785,8 +893,9 @@ fn cbif_frame_header<'call>(
     let [frame_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(hdr_res) = with_iodata_arg(env, frame_v.raw(), backend::get_frame_header) else {
-        return BifRet::err(BifErr::BadArg);
+    let hdr_res = match with_iodata_prefix(env, frame_v.raw(), backend::get_frame_header) {
+        Ok(res) => res,
+        Err(err) => return BifRet::err(err.into()),
     };
     let hdr = match hdr_res {
         Ok(h) => h,
@@ -847,7 +956,7 @@ macro_rules! submit_zstd {
                 arity: $arity,
                 base_cost: $cost,
                 capability: None,
-                is_public: true,
+                is_public: false,
                 wants_process: false,
                 func: $func,
                 native_impl: env!("CARGO_PKG_NAME"),
@@ -989,5 +1098,115 @@ mod tests {
                 assert_eq!(output, b"hello");
             })
             .unwrap();
+    }
+
+    #[test]
+    fn zstd_nif_registrations_are_private() {
+        let regs: Vec<_> = inventory::iter::<CoreBifRegistration>
+            .into_iter()
+            .filter(|r| r.module == "zstd")
+            .collect();
+        assert_eq!(regs.len(), 24);
+        assert!(
+            regs.iter().all(|r| !r.is_public),
+            "internal zstd:*_nif functions must not be publicly exported"
+        );
+    }
+
+    #[test]
+    fn mid_stream_badarg_resets_session_matching_otp() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let cctx = call(&mut env, cbif_init_compress, &[]).unwrap();
+                let cont = RawWord::small(0);
+                let end = RawWord::small(2);
+                let bad_dir = RawWord::small(99);
+
+                // Start a frame with partial input, then trigger BadArg on invalid dir_v.
+                let prefix_w = alloc_binary_raw(&mut env.ctx.heap, b"stale_prefix_");
+                call(&mut env, cbif_compress_stream, &[cctx, prefix_w, cont]).unwrap();
+                assert_eq!(
+                    call(&mut env, cbif_compress_stream, &[cctx, prefix_w, bad_dir]),
+                    Err(BifErr::BadArg)
+                );
+
+                // Session must have been reset: compressing "fresh" yields only "fresh".
+                let fresh_w = alloc_binary_raw(&mut env.ctx.heap, b"fresh");
+                let done = call(&mut env, cbif_compress_stream, &[cctx, fresh_w, end]).unwrap();
+                let frame = {
+                    let read = env.turn_read();
+                    let out = read.tuple_element_1based(read.brand(done), 2).unwrap();
+                    read_binary(&read, out).unwrap().as_slice().to_vec()
+                };
+                let mut dctx = DecompressCtx::new().unwrap();
+                let CodecOutcome::Done { output } = dctx.stream(&frame, EndDirective::End).unwrap()
+                else {
+                    panic!("expected done");
+                };
+                assert_eq!(output, b"fresh");
+
+                // Start another frame, then trigger BadArg on non-binary data_v.
+                call(&mut env, cbif_compress_stream, &[cctx, prefix_w, cont]).unwrap();
+                assert_eq!(
+                    call(
+                        &mut env,
+                        cbif_compress_stream,
+                        &[cctx, RawWord::atom(ATOM_OK), end]
+                    ),
+                    Err(BifErr::BadArg)
+                );
+                let done2 = call(&mut env, cbif_compress_stream, &[cctx, fresh_w, end]).unwrap();
+                let frame2 = {
+                    let read = env.turn_read();
+                    let out = read.tuple_element_1based(read.brand(done2), 2).unwrap();
+                    read_binary(&read, out).unwrap().as_slice().to_vec()
+                };
+                let mut dctx2 = DecompressCtx::new().unwrap();
+                let CodecOutcome::Done { output: output2 } =
+                    dctx2.stream(&frame2, EndDirective::End).unwrap()
+                else {
+                    panic!("expected done");
+                };
+                assert_eq!(output2, b"fresh");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn frame_header_and_raw_dict_iodata_are_bounded_against_shared_dags() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+        let tight = Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: 8 * 1024,
+            max_total_bytes: 16 * 1024,
+            ..IsolateMemoryQuota::default()
+        }));
+        with_isolate_quota(Some(&tight), || {
+            owner
+                .with_bif_ctx(|ctx| {
+                    let mut env =
+                        CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                    let mut dag = alloc_binary_raw(&mut env.ctx.heap, b"a");
+                    for _ in 0..25 {
+                        let pair = env.ctx.heap.alloc_cons(dag, RawWord::nil());
+                        dag = env.ctx.heap.alloc_cons(dag, pair);
+                    }
+                    // Prefix reader stops at 32 bytes without flattening the 32 MiB DAG.
+                    let dict_id = call(&mut env, cbif_dict_id_frame, &[dag]).unwrap();
+                    assert_eq!(dict_id, RawWord::small(0));
+                    // Raw dict iodata enforces quota instead of OOMing.
+                    assert_eq!(
+                        call(&mut env, cbif_dict_id_raw, &[dag]),
+                        Err(BifErr::SystemLimit)
+                    );
+                })
+                .unwrap();
+        });
     }
 }

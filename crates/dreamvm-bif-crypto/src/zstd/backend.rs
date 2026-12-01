@@ -29,10 +29,9 @@
 //! chunk (`ZSTD_CStreamOutSize`, about 128 KiB) before returning to the
 //! scheduler. OTP marks these NIFs regular (flag 0) for the same reason: the
 //! `codec_loop` bytecode yields between calls under normal reduction
-//! accounting, so a large payload never monopolises a scheduler thread. The
-//! selected provider keeps those stream leaves regular and transfers OTP's
-//! four dirty dictionary leaves to the bounded blocking pool only after every
-//! byte and resource has entered plain host ownership.
+//! accounting, so a large payload never monopolises a scheduler thread. All 24
+//! internal `zstd:*_nif` leaves are registered synchronously as private
+//! `CoreBifRegistration`s (`is_public: false`) driven by `zstd.beam`.
 
 use std::collections::HashMap;
 
