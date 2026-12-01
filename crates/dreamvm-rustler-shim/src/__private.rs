@@ -925,15 +925,18 @@ struct AttachedCoreRustlerVm {
 
 impl Drop for AttachedCoreRustlerVm {
     fn drop(&mut self) {
-        let mut map = ATTACHED_VM_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
-        // A later attachment under the same key replaced this entry; leave it.
-        if map
-            .get(&self.resources_key)
-            .is_some_and(|entry| entry.as_ptr() == Arc::as_ptr(&self.state))
         {
-            map.remove(&self.resources_key);
+            let mut map = ATTACHED_VM_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+            // A later attachment under the same key replaced this entry; leave it.
+            if map
+                .get(&self.resources_key)
+                .is_some_and(|entry| entry.as_ptr() == Arc::as_ptr(&self.state))
+            {
+                map.remove(&self.resources_key);
+            }
+            ATTACH_GENERATION.fetch_add(1, Ordering::AcqRel);
         }
-        ATTACH_GENERATION.fetch_add(1, Ordering::AcqRel);
+        self.state.domain.close_and_drain();
     }
 }
 
@@ -1586,6 +1589,62 @@ mod tests {
         assert_eq!(finalized.load(Ordering::SeqCst), 1);
         lease.drain_finalizers(usize::MAX);
         assert_eq!(finalized.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn destructors_run_on_vm_drop_and_when_resource_arc_outlives_vm_stop() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = SharedColdResourceTable::new();
+        let key = resources.table_id();
+        let lease = attach_core_rustler_vm_impl(key, test_callbacks(atoms, resources.clone()));
+        let domain = Arc::clone(&lookup_attached_vm_state(key).expect("attached").domain);
+        domain.register_resource_type::<CountedDestructor>();
+
+        let destroyed_on_lease_drop = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let destroyed_on_table_drop = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let destroyed_after_stop = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+
+        // Resource 1: retired while VM is alive, left queued when VM lease drops.
+        let r1 = ResourceArc::new_in_domain(
+            &domain,
+            CountedDestructor(Arc::clone(&destroyed_on_lease_drop)),
+        );
+        let h1 = r1.handle().expect("cold handle");
+        assert!(domain.table.retire_handle(h1));
+        drop(r1);
+
+        // Resource 2: still live in the table (held by a BEAM heap custody) when VM table drops.
+        let r_live = ResourceArc::new_in_domain(
+            &domain,
+            CountedDestructor(Arc::clone(&destroyed_on_table_drop)),
+        );
+        let h2 = r_live.handle().expect("cold handle");
+        let _beam_custody = resources.custody(h2).expect("live custody");
+        drop(r_live);
+
+        // Resource 3: Rust ResourceArc outlives VM lease, domain, and table drop.
+        let r_outlived = ResourceArc::new_in_domain(
+            &domain,
+            CountedDestructor(Arc::clone(&destroyed_after_stop)),
+        );
+        let h3 = r_outlived.handle().expect("cold handle");
+        assert!(domain.table.retire_handle(h3));
+
+        drop(domain);
+        drop(lease);
+        // Dropping the lease closes and drains pending callbacks for Resource 1.
+        assert_eq!(destroyed_on_lease_drop.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed_on_table_drop.load(Ordering::SeqCst), 0);
+        assert_eq!(destroyed_after_stop.load(Ordering::SeqCst), 0);
+
+        // Dropping the VM's cold table runs destructors for live unretired resources.
+        drop(resources);
+        assert_eq!(destroyed_on_table_drop.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed_after_stop.load(Ordering::SeqCst), 0);
+
+        // Dropping Resource 3 after full VM teardown still runs Resource::destructor synchronously.
+        drop(r_outlived);
+        assert_eq!(destroyed_after_stop.load(Ordering::SeqCst), 1);
     }
 
     fn attach_for_load(dev_reload: bool) -> Box<dyn CoreVmRustlerLease> {

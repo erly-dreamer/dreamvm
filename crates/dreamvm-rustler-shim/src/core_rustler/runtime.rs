@@ -169,9 +169,53 @@ pub struct CoreErasedResource {
     pub(crate) holder: Arc<dyn Any + Send + Sync>,
 }
 
+type DestructorRunnerFn = Box<dyn FnOnce(Env<'_>) -> bool + Send>;
+
+fn run_detached_destructor(
+    domain_id: u64,
+    atoms: &Arc<AtomTable>,
+    table: &Weak<SharedColdResourceTable>,
+    dtor: DestructorRunnerFn,
+) {
+    let resolved_table = table
+        .upgrade()
+        .unwrap_or_else(|| Arc::new(SharedColdResourceTable::new()));
+    let _caught = CaughtDispatch::new();
+    dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
+        with_core_resource_callback(|| {
+            let mut arena =
+                DetachedArena::with_atoms_and_resources(Arc::clone(atoms), resolved_table);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                arena.run(|bridge_env| {
+                    let holder = BridgeHolder { bridge: bridge_env };
+                    let frame = CoreEnvFrame {
+                        bridge: &holder,
+                        atoms,
+                        arc_pins: CoreArcPinArena::new(),
+                        ctx: CoreCallContext {
+                            domain_id,
+                            caller_pid: None,
+                            is_dirty: false,
+                            domain: None,
+                            host: None,
+                            staging: None,
+                        },
+                        _brand: core::marker::PhantomData,
+                    };
+                    let env = Env(&frame);
+                    let _ = dtor(env);
+                });
+            }));
+        });
+    });
+}
+
 pub(crate) struct CoreResHolder<T: Resource> {
     value: Option<Arc<T>>,
     pub(crate) domain: Weak<CoreResourceDomain>,
+    domain_id: u64,
+    atoms: Arc<AtomTable>,
+    table: Weak<SharedColdResourceTable>,
 }
 
 impl<T: Resource> Drop for CoreResHolder<T> {
@@ -185,11 +229,22 @@ impl<T: Resource> Drop for CoreResHolder<T> {
         let Ok(val) = Arc::try_unwrap(arc_val) else {
             return;
         };
-        if let Some(domain) = self.domain.upgrade() {
-            domain.enqueue_destructor(Box::new(move |env| {
+        let dtor: DestructorRunnerFn = Box::new(move |env| {
+            catch_unwind(AssertUnwindSafe(move || {
                 val.destructor(env);
-            }));
+            }))
+            .is_ok()
+        });
+        if let Some(domain) = self.domain.upgrade() {
+            match domain.try_enqueue_destructor(dtor) {
+                Ok(()) => return,
+                Err(dtor) => {
+                    run_detached_destructor(self.domain_id, &self.atoms, &self.table, dtor);
+                    return;
+                }
+            }
         }
+        run_detached_destructor(self.domain_id, &self.atoms, &self.table, dtor);
     }
 }
 
@@ -224,7 +279,7 @@ type DownRunnerFn = for<'a> fn(
     env: Env<'a>,
     pid: LocalPid,
     monitor: Monitor,
-);
+) -> bool;
 
 fn run_typed_down<'a, T: Resource>(
     payload: &'a (dyn Any + Send + Sync),
@@ -232,10 +287,13 @@ fn run_typed_down<'a, T: Resource>(
     env: Env<'a>,
     pid: LocalPid,
     monitor: Monitor,
-) {
-    if let Some(val) = T::dev_reborrow_verified(payload, stored_layout) {
-        val.down(env, pid, monitor);
-    }
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Some(val) = T::dev_reborrow_verified(payload, stored_layout) {
+            val.down(env, pid, monitor);
+        }
+    }))
+    .is_ok()
 }
 
 /// Each registration of a resource type is a type of its own, as each
@@ -296,7 +354,7 @@ enum PendingCoreResourceCallback {
         pid: LocalPid,
         monitor: Monitor,
     },
-    Destructor(Box<dyn FnOnce(Env<'_>) + Send>),
+    Destructor(DestructorRunnerFn),
 }
 
 /// Summary returned by [`CoreResourceDomain::drain_callbacks`].
@@ -324,6 +382,7 @@ pub struct CoreResourceDomain {
     pub table: Arc<SharedColdResourceTable>,
     module_epoch: AtomicU64,
     type_epoch: AtomicU64,
+    closed: core::sync::atomic::AtomicBool,
     pending_callback_count: AtomicUsize,
     registered_types: RwLock<HashMap<TypeId, RegisteredTypeMeta>>,
     activated_modules: RwLock<HashMap<String, u64>>,
@@ -346,6 +405,7 @@ impl CoreResourceDomain {
             table,
             module_epoch: AtomicU64::new(1),
             type_epoch: AtomicU64::new(1),
+            closed: core::sync::atomic::AtomicBool::new(false),
             pending_callback_count: AtomicUsize::new(0),
             registered_types: RwLock::new(HashMap::new()),
             activated_modules: RwLock::new(HashMap::new()),
@@ -879,6 +939,9 @@ impl CoreResourceDomain {
         let dyn_holder: Arc<dyn Any + Send + Sync> = Arc::new(CoreResHolder {
             value: Some(arc_val),
             domain: Arc::downgrade(self),
+            domain_id: self.domain_id,
+            atoms: Arc::clone(&self.atoms),
+            table: Arc::downgrade(&self.table),
         });
         let backing_bytes = 6 * core::mem::size_of::<usize>()
             + core::mem::size_of::<T>()
@@ -1049,13 +1112,17 @@ impl CoreResourceDomain {
         removed
     }
 
-    fn enqueue_destructor(&self, dtor: Box<dyn FnOnce(Env<'_>) + Send>) {
+    fn try_enqueue_destructor(&self, dtor: DestructorRunnerFn) -> Result<(), DestructorRunnerFn> {
         let mut queue = self
             .pending_callbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(AtomicOrd::Acquire) {
+            return Err(dtor);
+        }
         queue.push_back(PendingCoreResourceCallback::Destructor(dtor));
         self.pending_callback_count.fetch_add(1, AtomicOrd::Release);
+        Ok(())
     }
 
     fn pop_pending_callback(&self) -> Option<PendingCoreResourceCallback> {
@@ -1066,6 +1133,128 @@ impl CoreResourceDomain {
         let cb = queue.pop_front()?;
         self.pending_callback_count.fetch_sub(1, AtomicOrd::AcqRel);
         Some(cb)
+    }
+
+    /// Mark this domain closed and drain all pending cold-table finalizers and queued
+    /// callbacks. Any resource whose final drop happens afterwards runs its destructor
+    /// synchronously on a standalone detached `Env`.
+    pub(crate) fn close_and_drain(&self) {
+        {
+            let _queue = self
+                .pending_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, AtomicOrd::Release);
+        }
+        let _ = self.drain_callbacks_without_arc(usize::MAX);
+    }
+
+    fn run_one_pending_callback(&self, cb: PendingCoreResourceCallback) -> CallbackOutcome {
+        let res = dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
+            with_core_resource_callback(|| {
+                let mut arena = DetachedArena::with_atoms_and_resources(
+                    Arc::clone(&self.atoms),
+                    Arc::clone(&self.table),
+                );
+                catch_unwind(AssertUnwindSafe(|| {
+                    arena.run(|bridge_env| {
+                        let _holder_keep = match &cb {
+                            PendingCoreResourceCallback::Down { holder, .. } => {
+                                Some(Arc::clone(holder))
+                            }
+                            PendingCoreResourceCallback::Destructor(_) => None,
+                        };
+                        let holder = BridgeHolder { bridge: bridge_env };
+                        let frame = CoreEnvFrame {
+                            bridge: &holder,
+                            atoms: &self.atoms,
+                            arc_pins: CoreArcPinArena::new(),
+                            ctx: CoreCallContext {
+                                domain_id: self.domain_id,
+                                caller_pid: None,
+                                is_dirty: false,
+                                domain: Some(self),
+                                host: None,
+                                staging: None,
+                            },
+                            _brand: core::marker::PhantomData,
+                        };
+                        let env = Env(&frame);
+                        match cb {
+                            PendingCoreResourceCallback::Down {
+                                holder,
+                                weak_payload,
+                                stored_layout,
+                                down_runner,
+                                pid,
+                                monitor,
+                            } => {
+                                drop(holder);
+                                if let Some(payload_arc) = weak_payload.upgrade() {
+                                    let pinned = frame.arc_pins.pin_any(payload_arc);
+                                    if down_runner(pinned, &stored_layout, env, pid, monitor) {
+                                        CallbackOutcome::DownOk
+                                    } else {
+                                        CallbackOutcome::Panicked
+                                    }
+                                } else {
+                                    CallbackOutcome::DownOk
+                                }
+                            }
+                            PendingCoreResourceCallback::Destructor(dtor) => {
+                                if dtor(env) {
+                                    CallbackOutcome::DestructorOk
+                                } else {
+                                    CallbackOutcome::Panicked
+                                }
+                            }
+                        }
+                    })
+                }))
+            })
+        });
+        res.unwrap_or(CallbackOutcome::Panicked)
+    }
+
+    fn drain_callbacks_without_arc(&self, limit: usize) -> CoreCallbackDrainReport {
+        let mut report = CoreCallbackDrainReport::default();
+        let _caught = CaughtDispatch::new();
+        let mut ran = 0;
+
+        loop {
+            let table_stats = self.table.drain_finalizers_up_to(limit - ran);
+            ran += table_stats.drained_resources
+                + table_stats.drained_magic_refs
+                + table_stats.panicked_destructors;
+            report.panicked_callbacks += table_stats.panicked_destructors;
+            if !table_stats.demonitored.is_empty() {
+                let mut map = self.monitors.lock().unwrap_or_else(|e| e.into_inner());
+                for fired in &table_stats.demonitored {
+                    if let Some(id) = fired.ref_raw.as_small() {
+                        map.remove(&(id as u64));
+                    }
+                }
+            }
+
+            if ran == limit {
+                break;
+            }
+            let Some(cb) = self.pop_pending_callback() else {
+                if self.table.pending_count() == 0 {
+                    break;
+                }
+                continue;
+            };
+            ran += 1;
+
+            match self.run_one_pending_callback(cb) {
+                CallbackOutcome::DownOk => report.down_callbacks_ran += 1,
+                CallbackOutcome::DestructorOk => report.destructors_ran += 1,
+                CallbackOutcome::Panicked => report.panicked_callbacks += 1,
+            }
+        }
+
+        report
     }
 
     /// Iteratively drain all retired resources in `SharedColdResourceTable` and execute
@@ -1109,72 +1298,28 @@ impl CoreResourceDomain {
             };
             ran += 1;
 
-            let res = with_core_resource_domain(self, || {
-                dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
-                    with_core_resource_callback(|| {
-                        let mut arena = DetachedArena::with_atoms_and_resources(
-                            Arc::clone(&self.atoms),
-                            Arc::clone(&self.table),
-                        );
-                        catch_unwind(AssertUnwindSafe(|| {
-                            arena.run(|bridge_env| {
-                                let _holder_keep = match &cb {
-                                    PendingCoreResourceCallback::Down { holder, .. } => {
-                                        Some(Arc::clone(holder))
-                                    }
-                                    PendingCoreResourceCallback::Destructor(_) => None,
-                                };
-                                let holder = BridgeHolder { bridge: bridge_env };
-                                let frame = CoreEnvFrame {
-                                    bridge: &holder,
-                                    atoms: &self.atoms,
-                                    arc_pins: CoreArcPinArena::new(),
-                                    ctx: CoreCallContext {
-                                        domain_id: self.domain_id,
-                                        caller_pid: None,
-                                        is_dirty: false,
-                                        domain: Some(self.as_ref()),
-                                        host: None,
-                                        staging: None,
-                                    },
-                                    _brand: core::marker::PhantomData,
-                                };
-                                let env = Env(&frame);
-                                match cb {
-                                    PendingCoreResourceCallback::Down {
-                                        holder,
-                                        weak_payload,
-                                        stored_layout,
-                                        down_runner,
-                                        pid,
-                                        monitor,
-                                    } => {
-                                        drop(holder);
-                                        if let Some(payload_arc) = weak_payload.upgrade() {
-                                            let pinned = frame.arc_pins.pin_any(payload_arc);
-                                            down_runner(pinned, &stored_layout, env, pid, monitor);
-                                        }
-                                        true
-                                    }
-                                    PendingCoreResourceCallback::Destructor(dtor) => {
-                                        dtor(env);
-                                        false
-                                    }
-                                }
-                            })
-                        }))
-                    })
-                })
-            });
-
-            match res {
-                Ok(true) => report.down_callbacks_ran += 1,
-                Ok(false) => report.destructors_ran += 1,
-                Err(_) => report.panicked_callbacks += 1,
+            let outcome = with_core_resource_domain(self, || self.run_one_pending_callback(cb));
+            match outcome {
+                CallbackOutcome::DownOk => report.down_callbacks_ran += 1,
+                CallbackOutcome::DestructorOk => report.destructors_ran += 1,
+                CallbackOutcome::Panicked => report.panicked_callbacks += 1,
             }
         }
 
         report
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CallbackOutcome {
+    DownOk,
+    DestructorOk,
+    Panicked,
+}
+
+impl Drop for CoreResourceDomain {
+    fn drop(&mut self) {
+        self.close_and_drain();
     }
 }
 

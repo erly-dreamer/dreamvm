@@ -601,11 +601,11 @@ impl<'a> ser::Serializer for Serializer<'a> {
 }
 
 const INLINE_SEQ_CAP: usize = 16;
-const INLINE_MAP_CAP: usize = 32;
+const INLINE_MAP_CAP: usize = 8;
 
 // Intentionally stack-inline for sequences/tuples up to `INLINE_SEQ_CAP` (16) elements
-// and maps/structs up to `INLINE_MAP_CAP` (32) entries so common values serialize with
-// zero temporary heap `Vec`s.
+// and maps/structs up to `INLINE_MAP_CAP` (8) entries so common values serialize with
+// zero temporary heap `Vec`s while keeping per-frame stack usage compact.
 #[allow(clippy::large_enum_variant)]
 enum RawWordBuf<const N: usize> {
     Inline { buf: [RawWord; N], len: usize },
@@ -786,7 +786,7 @@ fn build_map_bulk<'a>(
     Ok(Term { env, raw })
 }
 
-/// Map / Elixir Struct serializer state backed by stack-inline buffers (`<= 32` entries).
+/// Map / Elixir Struct serializer state backed by stack-inline buffers (`<= 8` entries).
 pub struct CoreMapSerializer<'a> {
     ser: Serializer<'a>,
     /// The `__struct__` key and the struct name a struct adds after its fields.
@@ -1172,9 +1172,7 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
         visitor: V,
     ) -> Result<V::Value, Error> {
         let variant = match self.term.get_type() {
-            TermType::Atom | TermType::Binary | TermType::Integer | TermType::Float => {
-                Some((EnumKind::Unit, self.term))
-            }
+            TermType::Atom | TermType::Binary => Some((EnumKind::Unit, self.term)),
             TermType::Tuple => {
                 let len = validate_tuple_len(self.term, None)?;
                 match len {
@@ -1325,7 +1323,7 @@ impl<'de, 'a: 'de, I: Iterator<Item = (Term<'a>, Term<'a>)>> MapAccess<'de>
         let (key, val) = next_pair;
         self.current_val = Some(val);
         if self.struct_key_raw.is_some() {
-            seed.deserialize(VariantNameDeserializer(key)).map(Some)
+            seed.deserialize(StructFieldKeyDeserializer(key)).map(Some)
         } else {
             seed.deserialize(Deserializer::from(key)).map(Some)
         }
@@ -1449,6 +1447,30 @@ impl<'de, 'a: 'de> VariantAccess<'de> for EnumDeserializer<'a> {
             }
             _ => Err(Error::ExpectedStructVariant),
         }
+    }
+}
+
+/// Deserializes struct and struct-variant field keys verbatim (without `:ok` / `:error`
+/// enum-variant remapping).
+struct StructFieldKeyDeserializer<'a>(Term<'a>);
+
+impl<'de, 'a: 'de> de::Deserializer<'de> for StructFieldKeyDeserializer<'a> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.0.get_type() {
+            TermType::Atom => visit_atom_str(self.0, visitor),
+            TermType::Binary | TermType::Integer | TermType::Float => {
+                visitor.visit_string(term_to_str(&self.0)?)
+            }
+            _ => Err(Error::ExpectedStringable),
+        }
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
     }
 }
 
@@ -2198,5 +2220,68 @@ mod tests {
         with_serde_env(|env| {
             assert_eq!(to_term(env, KeyOnly).err(), Some(Error::InvalidMap));
         });
+    }
+
+    #[test]
+    fn struct_and_struct_variant_fields_named_ok_and_error_roundtrip_without_remapping() {
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct Reply {
+            ok: bool,
+            error: String,
+        }
+
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        enum Envelope {
+            Reply { ok: bool, error: String },
+        }
+
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        enum UnitChoice {
+            Alpha,
+            Beta,
+        }
+
+        with_serde_env(|env| {
+            let reply = Reply {
+                ok: true,
+                error: "none".to_owned(),
+            };
+            let term = to_term(env, &reply).expect("serialize Reply");
+            let decoded: Reply = from_term(term).expect("deserialize Reply");
+            assert_eq!(decoded, reply);
+
+            let env_val = Envelope::Reply {
+                ok: false,
+                error: "failed".to_owned(),
+            };
+            let env_term = to_term(env, &env_val).expect("serialize Envelope::Reply");
+            let env_decoded: Envelope = from_term(env_term).expect("deserialize Envelope::Reply");
+            assert_eq!(env_decoded, env_val);
+
+            // Enum variants `:ok` / `:error` still map to `Result::Ok` / `Result::Err`.
+            let ok_term = to_term(env, Result::<i64, String>::Ok(7)).expect("serialize Ok");
+            assert_eq!(from_term::<Result<i64, String>>(ok_term), Ok(Ok(7)));
+            let err_term =
+                to_term(env, Result::<i64, String>::Err("boom".to_owned())).expect("serialize Err");
+            assert_eq!(
+                from_term::<Result<i64, String>>(err_term),
+                Ok(Err("boom".to_owned()))
+            );
+
+            // Integer and float terms return ExpectedEnum, not InvalidVariantName.
+            let int_term = to_term(env, 42_i64).expect("serialize int");
+            assert_eq!(from_term::<UnitChoice>(int_term), Err(Error::ExpectedEnum));
+            let float_term = to_term(env, 3.5_f64).expect("serialize float");
+            assert_eq!(
+                from_term::<UnitChoice>(float_term),
+                Err(Error::ExpectedEnum)
+            );
+        });
+
+        assert!(
+            core::mem::size_of::<MapSerializer<'_>>() <= 256,
+            "MapSerializer stack frame should use RawWordBuf<8> (actual {} B)",
+            core::mem::size_of::<MapSerializer<'_>>()
+        );
     }
 }

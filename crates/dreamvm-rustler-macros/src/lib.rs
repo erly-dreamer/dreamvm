@@ -991,7 +991,10 @@ pub fn init(input: TokenStream) -> TokenStream {
                     __load_info: ::rustler::Term<'__call>,
                 ) -> bool {
                     let __callback = #load;
-                    __callback(__env, __load_info)
+                    ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(move || {
+                        __callback(__env, __load_info)
+                    }))
+                    .unwrap_or(false)
                 }
             },
             quote! { ::core::option::Option::Some(__dream_rustler_core_load) },
