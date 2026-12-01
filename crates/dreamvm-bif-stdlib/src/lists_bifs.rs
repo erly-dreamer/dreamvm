@@ -337,6 +337,7 @@ fn cbif_lists_subtract<'call>(
     let Some(rhs) = unpack_proper(env, rhs_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
+    env.ctx.charge_items(lhs.len().saturating_add(rhs.len()));
     if lhs.is_empty() || rhs.is_empty() {
         return BifRet::ok(*lhs_v);
     }

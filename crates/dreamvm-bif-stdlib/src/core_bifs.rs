@@ -2951,9 +2951,36 @@ mod re_support {
         env.ret_raw(tup)
     }
 
+    enum SubjectBacking {
+        AlignedBinary(RawWord),
+        Owned(Vec<u8>),
+    }
+
+    fn read_subject_span(
+        env: &CoreBifEnv<'_, '_, '_>,
+        backing: &SubjectBacking,
+        start: usize,
+        end: usize,
+    ) -> Option<Vec<u8>> {
+        let len = end.checked_sub(start)?;
+        match backing {
+            SubjectBacking::AlignedBinary(bin_w) => {
+                let read = env.turn_read();
+                let view = dreamvm_core_heap::binary::read_binary_range(
+                    &read,
+                    read.brand(*bin_w),
+                    start,
+                    len,
+                )?;
+                Some(view.into_vec())
+            }
+            SubjectBacking::Owned(vec) => vec.get(start..end).map(<[u8]>::to_vec),
+        }
+    }
+
     fn build_capture_val(
         env: &mut CoreBifEnv<'_, '_, '_>,
-        subject: &[u8],
+        backing: &SubjectBacking,
         unicode: bool,
         cap: &crate::re::selected::Capture,
     ) -> Result<RawWord, BifErr> {
@@ -2969,24 +2996,28 @@ mod re_support {
                 let ln = env.alloc_i64((end - start) as i64);
                 Ok(env.ctx.heap.alloc_tuple2(st, ln))
             }
-            (Some((start, end)), CaptureType::Binary) => env.alloc_bytes(&subject[start..end]),
+            (Some((start, end)), CaptureType::Binary) => {
+                let slice = read_subject_span(env, backing, start, end).ok_or(BifErr::BadArg)?;
+                env.alloc_bytes(&slice)
+            }
             (Some((start, end)), CaptureType::List) => {
+                let slice = read_subject_span(env, backing, start, end).ok_or(BifErr::BadArg)?;
                 if let Some(fail) = cap.list_failure {
                     let tag = RawWord::atom(env.atoms.intern(if fail.incomplete {
                         "incomplete"
                     } else {
                         "error"
                     }));
-                    let prefix_str =
-                        std::str::from_utf8(&subject[start..fail.valid_end]).unwrap_or("");
+                    let valid_len = fail.valid_end.saturating_sub(start).min(slice.len());
+                    let prefix_str = std::str::from_utf8(&slice[..valid_len]).unwrap_or("");
                     let prefix = env.alloc_charlist(prefix_str)?;
-                    let rem = env.alloc_bytes(&subject[fail.valid_end..end])?;
+                    let rem = env.alloc_bytes(&slice[valid_len..])?;
                     env.alloc_tuple(&[tag, prefix, rem])
                 } else if unicode {
-                    let s = std::str::from_utf8(&subject[start..end]).unwrap_or("");
+                    let s = std::str::from_utf8(&slice).unwrap_or("");
                     env.alloc_charlist(s)
                 } else {
-                    let cps: Vec<RawWord> = subject[start..end]
+                    let cps: Vec<RawWord> = slice
                         .iter()
                         .map(|&byte| RawWord::small(i64::from(byte)))
                         .collect();
@@ -3127,94 +3158,134 @@ mod re_support {
             return trap_to("re", "grun", &[subj_t.raw(), mp, state]);
         }
 
-        let Some(subject) = read_re_bytes(env, subj_t.raw(), unicode_mode) else {
-            return BifRet::err(BifErr::BadArg);
+        let subject_backing = {
+            let is_aligned_bin = {
+                let read = env.turn_read();
+                dreamvm_core_heap::binary::read_binary(&read, read.brand(subj_t.raw())).is_some()
+            };
+            if is_aligned_bin {
+                SubjectBacking::AlignedBinary(subj_t.raw())
+            } else {
+                let Some(owned) = read_re_bytes(env, subj_t.raw(), unicode_mode) else {
+                    return BifRet::err(BifErr::BadArg);
+                };
+                SubjectBacking::Owned(owned)
+            }
         };
-        if ropts.offset > subject.len() {
-            return BifRet::err(BifErr::BadArg);
-        }
-        // The program matches as it was compiled; the `{re_pattern, _, Unicode, _, _}`
-        // element only says how a list subject and list captures convert, so a byte
-        // program whose tuple claims Unicode still matches bytes (`re_run` in
-        // `erl_bif_re.c` reads `PCRE2_UTF` from the compiled pattern).
-        let match_unicode = compiled_program.flags.unicode;
-        let flags = &compiled_program.flags;
-        if flags.firstline && !flags.anchored && !ropts.anchored {
-            ropts.firstline_limit = Some(firstline_limit(
-                &subject,
-                ropts.offset,
-                compiled_program.engine.newline(flags.newline),
-                compiled_program.engine.unicode(flags.unicode),
-            ));
-        }
 
-        let run = |opts: &RunOptions| {
-            compiled_program.with_variant(
-                opts.notbol,
-                opts.noteol,
-                false,
-                opts.anchored,
-                opts.match_limit,
-                opts.match_limit_recursion,
-                |eng| {
-                    let Some(engine) = eng else {
-                        return Ok(RunResult::Nomatch);
-                    };
-                    if opts.notempty || opts.notempty_atstart {
-                        compiled_program.with_variant(
-                            opts.notbol,
-                            opts.noteol,
-                            true,
-                            opts.anchored || (opts.notempty_atstart && !opts.notempty),
-                            opts.match_limit,
-                            opts.match_limit_recursion,
-                            |ne| run_engine(engine, ne, &subject, match_unicode, opts, count_cap),
-                        )?
-                    } else {
-                        run_engine(engine, None, &subject, match_unicode, opts, count_cap)
-                    }
-                },
-            )
-        };
-        let single_res = match ropts.firstline_limit {
-            // `\K` can report a start past the `firstline` bound although the
-            // candidate began before it, so try each candidate start up to the
-            // bound as an anchored match, as PCRE2 does.
-            Some(limit) if compiled_program.keeps_out() => {
-                let mut attempt = ropts.clone();
-                attempt.anchored = true;
-                attempt.firstline_limit = None;
-                loop {
-                    let result = run(&attempt);
-                    let next = if compiled_program.engine.unicode(flags.unicode) {
-                        subject.get(attempt.offset..).and_then(utf8_lead_width)
-                    } else {
-                        Some(1)
-                    };
-                    match (&result, next) {
-                        (Ok(Ok(RunResult::Nomatch)), Some(width))
-                            if attempt.offset + width <= limit =>
-                        {
-                            attempt.offset += width;
-                            // NOTEMPTY_ATSTART applies at the search offset only.
-                            attempt.notempty_atstart = false;
+        let (single_res, scanned) = {
+            let read = env.turn_read();
+            let bin_view = match &subject_backing {
+                SubjectBacking::AlignedBinary(bin_w) => {
+                    dreamvm_core_heap::binary::read_binary(&read, read.brand(*bin_w))
+                }
+                SubjectBacking::Owned(_) => None,
+            };
+            let subject: &[u8] = match (&subject_backing, &bin_view) {
+                (SubjectBacking::AlignedBinary(_), Some(view)) => view.as_slice(),
+                (SubjectBacking::Owned(vec), _) => vec.as_slice(),
+                _ => return BifRet::err(BifErr::BadArg),
+            };
+            if ropts.offset > subject.len() {
+                return BifRet::err(BifErr::BadArg);
+            }
+            // The program matches as it was compiled; the `{re_pattern, _, Unicode, _, _}`
+            // element only says how a list subject and list captures convert, so a byte
+            // program whose tuple claims Unicode still matches bytes (`re_run` in
+            // `erl_bif_re.c` reads `PCRE2_UTF` from the compiled pattern).
+            let match_unicode = compiled_program.flags.unicode;
+            let flags = &compiled_program.flags;
+            if flags.firstline && !flags.anchored && !ropts.anchored {
+                ropts.firstline_limit = Some(firstline_limit(
+                    subject,
+                    ropts.offset,
+                    compiled_program.engine.newline(flags.newline),
+                    compiled_program.engine.unicode(flags.unicode),
+                ));
+            }
+
+            let run = |opts: &RunOptions| {
+                compiled_program.with_variant(
+                    opts.notbol,
+                    opts.noteol,
+                    false,
+                    opts.anchored,
+                    opts.match_limit,
+                    opts.match_limit_recursion,
+                    |eng| {
+                        let Some(engine) = eng else {
+                            return Ok(RunResult::Nomatch);
+                        };
+                        if opts.notempty || opts.notempty_atstart {
+                            compiled_program.with_variant(
+                                opts.notbol,
+                                opts.noteol,
+                                true,
+                                opts.anchored || (opts.notempty_atstart && !opts.notempty),
+                                opts.match_limit,
+                                opts.match_limit_recursion,
+                                |ne| {
+                                    run_engine(engine, ne, subject, match_unicode, opts, count_cap)
+                                },
+                            )?
+                        } else {
+                            run_engine(engine, None, subject, match_unicode, opts, count_cap)
                         }
-                        _ => break result,
+                    },
+                )
+            };
+            let mut single_res = match ropts.firstline_limit {
+                // `\K` can report a start past the `firstline` bound although the
+                // candidate began before it, so try each candidate start up to the
+                // bound as an anchored match, sharing one cumulative backtrack budget.
+                Some(limit) if compiled_program.keeps_out() => {
+                    const DEFAULT_FIRSTLINE_K_BUDGET: u32 = 1_000_000;
+                    let mut attempt = ropts.clone();
+                    attempt.anchored = true;
+                    attempt.firstline_limit = None;
+                    let mut remaining_budget =
+                        attempt.match_limit.unwrap_or(DEFAULT_FIRSTLINE_K_BUDGET);
+                    loop {
+                        if remaining_budget == 0 {
+                            break Ok(Ok(RunResult::MatchLimit));
+                        }
+                        remaining_budget = remaining_budget.saturating_sub(1);
+                        let result = run(&attempt);
+                        let next = if compiled_program.engine.unicode(flags.unicode) {
+                            subject.get(attempt.offset..).and_then(utf8_lead_width)
+                        } else {
+                            Some(1)
+                        };
+                        match (&result, next) {
+                            (Ok(Ok(RunResult::Nomatch)), Some(width))
+                                if attempt.offset + width <= limit =>
+                            {
+                                attempt.offset += width;
+                                // NOTEMPTY_ATSTART applies at the search offset only.
+                                attempt.notempty_atstart = false;
+                            }
+                            _ => break result,
+                        }
                     }
                 }
-            }
-            _ => run(&ropts),
+                _ => run(&ropts),
+            };
+
+            let scanned = if let Ok(Ok(run_res)) = &mut single_res {
+                annotate_list_conversion(run_res, subject, unicode_mode);
+                re_scan_reductions(run_res, subject, ropts.offset)
+            } else {
+                0
+            };
+            (single_res, scanned)
         };
 
-        if let Ok(Ok(run)) = &single_res {
-            let scanned = re_scan_reductions(run, &subject, ropts.offset);
-            if scanned > 0 {
-                env.ctx.charge_work(scanned);
-            }
+        if scanned > 0 {
+            env.ctx.charge_work(scanned);
         }
         match single_res {
             Ok(Ok(RunResult::Nomatch)) => env.ret_atom_str("nomatch"),
-            Ok(Ok(RunResult::Match)) => env.ret_atom_str("match"),
+            Ok(Ok(RunResult::Match { .. })) => env.ret_atom_str("match"),
             Ok(Ok(RunResult::MatchLimit)) => {
                 if ropts.report_errors {
                     let reason = RawWord::atom(env.atoms.intern("match_limit"));
@@ -3231,17 +3302,14 @@ mod re_support {
                     env.ret_atom_str("nomatch")
                 }
             }
-            Ok(Ok(mut run_res)) => {
-                annotate_list_conversion(&mut run_res, &subject, unicode_mode);
-                let RunResult::Captures { matches, .. } = run_res else {
-                    return env.ret_atom_str("match");
-                };
+            Ok(Ok(RunResult::Captures { matches, .. })) => {
                 let Some(row) = matches.first() else {
                     return env.ret_atom_str("match");
                 };
                 let mut built_caps = Vec::with_capacity(row.len());
                 for cap in row {
-                    let Ok(c_w) = build_capture_val(env, &subject, unicode_mode, cap) else {
+                    let Ok(c_w) = build_capture_val(env, &subject_backing, unicode_mode, cap)
+                    else {
                         return BifRet::err(BifErr::SystemLimit);
                     };
                     built_caps.push(c_w);
@@ -3268,10 +3336,12 @@ mod re_support {
     /// The reductions a run that answered `run` from `offset` bills beyond the call.
     fn re_scan_reductions(run: &RunResult, subject: &[u8], offset: usize) -> u32 {
         let scanned = match run {
-            RunResult::Nomatch | RunResult::MatchLimit | RunResult::MatchLimitRecursion => {
-                subject.len().saturating_sub(offset)
-            }
-            RunResult::Match => 0,
+            RunResult::Nomatch => subject.len().saturating_sub(offset),
+            RunResult::MatchLimit | RunResult::MatchLimitRecursion => subject
+                .len()
+                .saturating_sub(offset)
+                .max(RE_SCAN_BYTES_PER_REDUCTION),
+            RunResult::Match { end } => end.saturating_sub(offset),
             RunResult::Captures { matches, .. } => matches
                 .iter()
                 .flatten()

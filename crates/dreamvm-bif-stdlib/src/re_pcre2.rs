@@ -124,9 +124,7 @@ pub(super) fn flags_need_pcre2(flags: &CompileFlags) -> bool {
             NewlineConvention::Cr | NewlineConvention::Any | NewlineConvention::CrLf
         )
         || ((flags.match_limit.is_some() || flags.match_limit_recursion.is_some())
-            && !flags.dollar_endonly
-            && !flags.notbol
-            && !flags.noteol)
+            && !flags.dollar_endonly)
 }
 
 /// Compile `pattern_str` under `flags` with PCRE2. Returns the same
@@ -176,10 +174,12 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
             .build(&prepared.source)
             .map_err(|error| from_pcre2(&error, |at| original_offset(prepared.native_offset(at))))
     };
-    if flags.anchored {
-        // Validate the original body before wrapping it in our group.
+    if flags.anchored || flags.notbol || flags.noteol {
+        // Validate the original body before wrapping or rewriting anchors.
         let mut original_flags = flags.clone();
         original_flags.anchored = false;
+        original_flags.notbol = false;
+        original_flags.noteol = false;
         drop(build(&prepare_pattern(&native_pattern, &original_flags))?);
     }
     let regex = build(&prepared)?;
@@ -447,7 +447,26 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> Prepared {
         out.push_str(r"(?(R)|\G)(?:");
     }
     let options = out.len() - options_start;
-    out.push_str(body);
+    if flags.notbol || flags.noteol {
+        const BOL: &str = r"(?:^(?<=[\s\S]))";
+        const EOL_MULTILINE: &str = r"(?:$(?=[\s\S]))";
+        const NEVER: &str = r"[^\s\S]";
+        let extended = flags
+            .ignore_whitespace
+            .then(|| newline.unwrap_or(flags.newline));
+        let rewritten = super::rewrite_lexemes(body, extended, |_, lexeme| match lexeme {
+            "^" if flags.notbol => Some(BOL),
+            "$" if flags.noteol => Some(if flags.multi_line {
+                EOL_MULTILINE
+            } else {
+                NEVER
+            }),
+            _ => None,
+        });
+        out.push_str(&rewritten);
+    } else {
+        out.push_str(body);
+    }
     if flags.anchored {
         // An orphan \E is ignored by PCRE2 and closes an unterminated \Q.
         // Always enter a comment before its exact compiled newline, which
@@ -610,6 +629,7 @@ pub(super) fn run_selected(
         );
         let mut output = Vec::new();
         let mut matched = false;
+        let mut last_end = opts.offset;
         let mut pos = opts.offset;
         while pos <= subject.len() {
             let spans = match spans_at(prog, subject, &mut locs, pos) {
@@ -625,6 +645,7 @@ pub(super) fn run_selected(
             }
             let empty = start == end;
             matched = true;
+            last_end = end;
             if !super::captures_nothing(&spec) {
                 let captures = build_captures(&spans, prog, &spec, opts)?;
                 output
@@ -644,7 +665,7 @@ pub(super) fn run_selected(
         return Ok(if !matched {
             RunResult::Nomatch
         } else if super::captures_nothing(&spec) {
-            RunResult::Match
+            RunResult::Match { end: last_end }
         } else {
             RunResult::Captures {
                 global: true,
@@ -671,7 +692,8 @@ pub(super) fn run_selected(
         return Ok(RunResult::Nomatch);
     }
     if super::captures_nothing(&spec) {
-        return Ok(RunResult::Match);
+        let end = spans[0].map_or(opts.offset, |(_, end)| end);
+        return Ok(RunResult::Match { end });
     }
     let mut matches = Vec::new();
     matches
@@ -820,7 +842,7 @@ mod tests {
         };
         let actual = match result {
             RunResult::Nomatch => "nomatch".to_owned(),
-            RunResult::Match => "match".to_owned(),
+            RunResult::Match { .. } => "match".to_owned(),
             RunResult::MatchLimit => "{error,match_limit}".to_owned(),
             RunResult::MatchLimitRecursion => "{error,match_limit_recursion}".to_owned(),
             RunResult::Captures { global, matches } => {
@@ -1074,5 +1096,87 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn pcre2_honors_notbol_and_noteol_with_newline_and_dupnames() {
+        let run_case = |pat: &str, subject: &[u8], flags: CompileFlags, opts: RunOptions| {
+            let prog = compile(pat, &flags).ok().expect("compile");
+            let res = run_selected(&prog, None, subject, &opts, None).expect("run");
+            match res {
+                RunResult::Nomatch => "nomatch".to_owned(),
+                RunResult::Captures { matches, .. } => {
+                    let (s, e) = matches[0][0].span.unwrap();
+                    format!("match({s},{e})")
+                }
+                RunResult::Match { .. } => "match".to_owned(),
+                _ => "other".to_owned(),
+            }
+        };
+
+        assert_eq!(
+            run_case(
+                "^a",
+                b"abc",
+                CompileFlags {
+                    newline: NewlineConvention::Cr,
+                    notbol: true,
+                    ..CompileFlags::default()
+                },
+                RunOptions {
+                    notbol: true,
+                    ..RunOptions::default()
+                },
+            ),
+            "nomatch"
+        );
+        assert_eq!(
+            run_case(
+                "(?<x>^a)|(?<x>b)",
+                b"ac",
+                CompileFlags {
+                    dupnames: true,
+                    notbol: true,
+                    ..CompileFlags::default()
+                },
+                RunOptions {
+                    notbol: true,
+                    ..RunOptions::default()
+                },
+            ),
+            "nomatch"
+        );
+        assert_eq!(
+            run_case(
+                "(?<x>^a)|(?<x>b)",
+                b"abc",
+                CompileFlags {
+                    dupnames: true,
+                    notbol: true,
+                    ..CompileFlags::default()
+                },
+                RunOptions {
+                    notbol: true,
+                    ..RunOptions::default()
+                },
+            ),
+            "match(1,2)"
+        );
+        assert_eq!(
+            run_case(
+                "c$",
+                b"abc",
+                CompileFlags {
+                    newline: NewlineConvention::Cr,
+                    noteol: true,
+                    ..CompileFlags::default()
+                },
+                RunOptions {
+                    noteol: true,
+                    ..RunOptions::default()
+                },
+            ),
+            "nomatch"
+        );
     }
 }

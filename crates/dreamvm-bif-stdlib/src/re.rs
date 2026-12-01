@@ -318,6 +318,8 @@ type VariantKey = (bool, bool, bool, bool, Option<u32>, Option<u32>);
 /// records a refused variant.
 type VariantProgram = Result<Option<Arc<Engine>>, ()>;
 
+const MAX_VARIANT_CACHE_ENTRIES: usize = 16;
+
 /// Compiled-regex program carried by the MAGIC reference at `element(5, MP)` of
 /// `re:compile/2`'s `{re_pattern, ...}` output.
 pub(crate) struct CompiledRegex {
@@ -398,36 +400,39 @@ impl CompiledRegex {
         }
         let key = (notbol, noteol, notempty, anchored, eff_ml, eff_mlr);
         let cached = {
+            let table = self.variants.lock().expect("re variant table poisoned");
+            table.get(&key).cloned()
+        };
+        let program = if let Some(cached) = cached {
+            cached
+        } else {
+            let mut flags = self.flags.clone();
+            flags.notbol = notbol;
+            flags.noteol = noteol;
+            flags.notempty = notempty;
+            flags.anchored |= anchored;
+            flags.match_limit = eff_ml;
+            flags.match_limit_recursion = eff_mlr;
+            let compiled = match compile_engine(&self.source, &flags) {
+                Ok(engine) => Ok(Some(Arc::new(engine))),
+                Err(error) if error.never_matches() => Ok(None),
+                #[cfg(feature = "c-pcre2")]
+                Err(RegexError::Allocation) => {
+                    return Err(selected::WorkerFailure::SystemLimit);
+                }
+                Err(_) => Err(()),
+            };
             let mut table = self.variants.lock().expect("re variant table poisoned");
-            if !table.contains_key(&key) {
-                table
-                    .try_reserve(1)
-                    .map_err(|_| selected::WorkerFailure::SystemLimit)?;
-            }
-            if let Some(cached) = table.get(&key) {
-                cached.clone()
+            if let Some(existing) = table.get(&key) {
+                existing.clone()
             } else {
-                let mut flags = self.flags.clone();
-                flags.notbol = notbol;
-                flags.noteol = noteol;
-                flags.notempty = notempty;
-                flags.anchored |= anchored;
-                flags.match_limit = eff_ml;
-                flags.match_limit_recursion = eff_mlr;
-                let compiled = match compile_engine(&self.source, &flags) {
-                    Ok(engine) => Ok(Some(Arc::new(engine))),
-                    Err(error) if error.never_matches() => Ok(None),
-                    #[cfg(feature = "c-pcre2")]
-                    Err(RegexError::Allocation) => {
-                        return Err(selected::WorkerFailure::SystemLimit);
-                    }
-                    Err(_) => Err(()),
-                };
-                table.insert(key, compiled.clone());
+                if table.len() < MAX_VARIANT_CACHE_ENTRIES && table.try_reserve(1).is_ok() {
+                    table.insert(key, compiled.clone());
+                }
                 compiled
             }
         };
-        cached
+        program
             .map(|engine| f(engine.as_deref()))
             .map_err(|_| selected::WorkerFailure::Badarg)
     }
@@ -720,11 +725,13 @@ fn translate_quote_blocks<'a>(pat: &'a str) -> Cow<'a, str> {
     if !pat.contains(r"\Q") {
         return Cow::Borrowed(pat);
     }
-    // A quoted `-` inside a class is a member, never a range operator.
+    // Quoted `-`, `&`, `~` inside a class are literal members, never range or
+    // Rust `regex` character-class set operators (`--`, `&&`, `~~`, `||`).
     let expand = |quote: &str, in_class: bool, out: &mut String| {
         for c in quote_body(quote).chars() {
-            if in_class && c == '-' {
-                out.push_str(r"\-");
+            if in_class && matches!(c, '-' | '&' | '~') {
+                out.push('\\');
+                out.push(c);
             } else {
                 escape_regex_meta(c, out);
             }
@@ -779,6 +786,27 @@ fn rewrite_no_auto_capture(pattern: &str) -> String {
 /// Without this translation, OTP's `prim_tty` ANSI_REGEXP (`[[\\]()#;?]*`,
 /// `kernel/src/prim_tty.erl:146`) fails to compile. Classes are found with
 /// [`lexemes`], so a `[` inside a `(?#...)` comment never opens one.
+fn is_single_char_class_escape(item: &str) -> bool {
+    let Some(rest) = item.strip_prefix('\\') else {
+        return false;
+    };
+    let Some(ch) = rest.chars().next() else {
+        return false;
+    };
+    !matches!(
+        ch,
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'h' | 'H' | 'v' | 'V' | 'p' | 'P'
+    )
+}
+
+fn is_range_endpoint_atom(kind: ClassItem, item: &str) -> bool {
+    match kind {
+        ClassItem::Char => true,
+        ClassItem::Escape => is_single_char_class_escape(item),
+        ClassItem::Open | ClassItem::Close | ClassItem::Posix | ClassItem::Quote => false,
+    }
+}
+
 fn translate_pcre_quirks<'a>(pat: &'a str) -> Cow<'a, str> {
     if !pat.contains('[') {
         return Cow::Borrowed(pat);
@@ -787,12 +815,98 @@ fn translate_pcre_quirks<'a>(pat: &'a str) -> Cow<'a, str> {
         if !lexeme.starts_with('[') {
             return None;
         }
+        let items: Vec<(usize, &str, ClassItem)> = class_items(pat, at).collect();
         let mut out = String::with_capacity(lexeme.len() + 4);
-        for (_, item, kind) in class_items(pat, at) {
+        let mut can_start_range = false;
+        let mut expecting_range_end = false;
+        for (i, &(_, item, kind)) in items.iter().enumerate() {
             match (kind, item) {
-                (ClassItem::Char, "]") => out.push_str(r"\]"),
-                (ClassItem::Char, "[") => out.push_str(r"\["),
-                _ => out.push_str(item),
+                (ClassItem::Open, _) => {
+                    out.push_str(item);
+                    can_start_range = false;
+                    expecting_range_end = false;
+                }
+                (ClassItem::Close, _) => {
+                    out.push_str(item);
+                    can_start_range = false;
+                    expecting_range_end = false;
+                }
+                (ClassItem::Char, "-") => {
+                    let next_is_atom = items
+                        .get(i + 1)
+                        .is_some_and(|&(_, n_item, n_kind)| is_range_endpoint_atom(n_kind, n_item));
+                    if can_start_range && !expecting_range_end && next_is_atom {
+                        // Genuine PCRE2 range operator (`a-z`, ` --b`, `[--b]`).
+                        out.push('-');
+                        can_start_range = false;
+                        expecting_range_end = true;
+                    } else {
+                        // Literal `-` (leading, trailing, post-range, or range endpoint like
+                        // the second `-` in `[a--b]`): escape so Rust `regex` never parses `--`
+                        // as character-class set difference.
+                        out.push_str(r"\-");
+                        if expecting_range_end {
+                            expecting_range_end = false;
+                            can_start_range = false;
+                        } else {
+                            can_start_range = true;
+                        }
+                    }
+                }
+                (ClassItem::Char, "]") => {
+                    out.push_str(r"\]");
+                    if expecting_range_end {
+                        expecting_range_end = false;
+                        can_start_range = false;
+                    } else {
+                        can_start_range = true;
+                    }
+                }
+                (ClassItem::Char, "[") => {
+                    out.push_str(r"\[");
+                    if expecting_range_end {
+                        expecting_range_end = false;
+                        can_start_range = false;
+                    } else {
+                        can_start_range = true;
+                    }
+                }
+                (ClassItem::Char, "&") => {
+                    out.push_str(r"\&");
+                    if expecting_range_end {
+                        expecting_range_end = false;
+                        can_start_range = false;
+                    } else {
+                        can_start_range = true;
+                    }
+                }
+                (ClassItem::Char, "~") => {
+                    out.push_str(r"\~");
+                    if expecting_range_end {
+                        expecting_range_end = false;
+                        can_start_range = false;
+                    } else {
+                        can_start_range = true;
+                    }
+                }
+                (ClassItem::Char, "|") => {
+                    out.push_str(r"\|");
+                    if expecting_range_end {
+                        expecting_range_end = false;
+                        can_start_range = false;
+                    } else {
+                        can_start_range = true;
+                    }
+                }
+                _ => {
+                    out.push_str(item);
+                    if expecting_range_end {
+                        expecting_range_end = false;
+                        can_start_range = false;
+                    } else {
+                        can_start_range = is_range_endpoint_atom(kind, item);
+                    }
+                }
             }
         }
         Some(out)
@@ -2283,5 +2397,46 @@ mod tests {
             build_regex_with_flags(&byte_pattern, &CompileFlags::default()),
             Err(RegexError::Unsupported(_, 1))
         ));
+    }
+
+    #[test]
+    fn pcre_character_class_set_operators_match_as_literals() {
+        let flags = CompileFlags::default();
+        for (pat, hit, miss) in [
+            ("[a&&b]", "&", "c"),
+            ("[a~~b]", "~", "c"),
+            ("[a||b]", "|", "c"),
+            (r"[\Q&&\E]", "&", "a"),
+            (r"[\Q~~\E]", "~", "a"),
+            ("[--b]", "a", "z"),
+            ("[ --b]", ")", "z"),
+        ] {
+            let re = build_regex_with_flags(pat, &flags)
+                .unwrap_or_else(|e| panic!("{pat}: {:?}", selected::error_message(&e)));
+            assert!(re.is_match(hit).unwrap(), "{pat} should match {hit:?}");
+            assert!(
+                !re.is_match(miss).unwrap(),
+                "{pat} should not match {miss:?}"
+            );
+        }
+        // In PCRE2 `[a--b]` is range `'a'..='-'` (out-of-order range error), NOT set difference.
+        assert!(build_regex_with_flags("[a--b]", &flags).is_err());
+    }
+
+    #[test]
+    fn compiled_regex_variant_cache_stays_bounded() {
+        let flags = CompileFlags::default();
+        let eng = compile_engine("a+b", &flags).ok().expect("compile");
+        let compiled = CompiledRegex::new(eng, "a+b".to_owned(), flags);
+        for limit in 1u32..=30 {
+            compiled
+                .with_variant(false, false, false, false, Some(limit), None, |_| ())
+                .unwrap();
+        }
+        let len = compiled.variants.lock().unwrap().len();
+        assert!(
+            len <= MAX_VARIANT_CACHE_ENTRIES,
+            "variant cache grew to {len} > {MAX_VARIANT_CACHE_ENTRIES}"
+        );
     }
 }

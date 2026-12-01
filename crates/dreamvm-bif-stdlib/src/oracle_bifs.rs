@@ -1373,18 +1373,6 @@ fn cbif_erlang_list_to_float_1<'call>(
 // `erts_internal:*` Implementations
 // ============================================================================
 
-fn mul_add_limbs(limbs: &mut Vec<u64>, base: u64, digit: u64) {
-    let mut carry = digit as u128;
-    for limb in limbs.iter_mut() {
-        let prod = (*limb as u128) * (base as u128) + carry;
-        *limb = prod as u64;
-        carry = prod >> 64;
-    }
-    if carry > 0 {
-        limbs.push(carry as u64);
-    }
-}
-
 /// `digits_per_small_lookup` (`big.c`, 64-bit): the most base-`b` digits that
 /// always fit in an OTP small, for `b` in `2..=36`.
 const DIGITS_PER_SMALL: [u8; 35] = [
@@ -1563,8 +1551,7 @@ fn cbif_string_list_to_integer_1<'call>(
             cur = pair[1];
         }
     }
-    let mut limbs: Vec<u64> = Vec::new();
-    let mut digits_seen = 0usize;
+    let mut digits: Vec<u8> = Vec::new();
     while (cur.0 & TAG_MASK) == TAG_CONS {
         let Some(pair) = env
             .ctx
@@ -1580,13 +1567,20 @@ fn cbif_string_list_to_integer_1<'call>(
         else {
             break;
         };
-        mul_add_limbs(&mut limbs, 10, (ch_i64 - b'0' as i64) as u64);
-        digits_seen += 1;
+        if digits.try_reserve(1).is_err() {
+            return BifRet::err(BifErr::SystemLimit);
+        }
+        digits.push(ch_i64 as u8);
         cur = pair[1];
     }
-    if digits_seen == 0 {
+    if digits.is_empty() {
         return err_tup(env, "no_integer");
     }
+    env.ctx.charge_items(digits.len());
+    let limbs = match crate::stdlib_ext::parse_unsigned_digits_to_limbs(&digits, 10) {
+        Ok(limbs) => limbs,
+        Err(err) => return BifRet::err(err),
+    };
     let int_w = from_sign_and_limbs(&mut env.ctx.heap, is_neg, &limbs);
     let tup = env.ctx.heap.alloc_tuple2(int_w, cur);
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
@@ -3351,8 +3345,39 @@ enum WalkStep {
     Done,
     Paused,
     BadArg,
+    SystemLimit,
     Error(UniRest),
     Incomplete(PendingBytes),
+}
+
+enum LeafErr {
+    Rest(UniRest),
+    SystemLimit,
+}
+
+#[inline]
+fn uni_max_out_ratio(in_enc: UniEnc, out_enc: UniEnc) -> usize {
+    match (in_enc, out_enc) {
+        (UniEnc::Utf8, UniEnc::Utf8)
+        | (UniEnc::Latin1, UniEnc::Latin1)
+        | (UniEnc::Utf8, UniEnc::Latin1)
+        | (UniEnc::Utf32Be | UniEnc::Utf32Le, UniEnc::Utf8 | UniEnc::Latin1) => 1,
+        (_, UniEnc::Utf32Be | UniEnc::Utf32Le) => 4,
+        _ => 2,
+    }
+}
+
+fn try_reserve_uni_out(out: &mut TrackedBinVec, add_bytes: usize) -> Result<(), ()> {
+    let next_len = out.len().checked_add(add_bytes).ok_or(())?;
+    if next_len > dreamvm_core_heap::bs_create::MAX_BS_CREATE_BYTES {
+        return Err(());
+    }
+    if next_len > ON_HEAP_BIN_LIMIT
+        && dreamvm_core_heap::binary::check_offheap_binary_quota(next_len).is_err()
+    {
+        return Err(());
+    }
+    out.try_reserve(add_bytes).map_err(|_| ())
 }
 
 /// A whole-byte binary leaf, read one window at a time: an off-heap binary in
@@ -3466,7 +3491,7 @@ impl UniWalk {
         list_tail: Option<RawWord>,
         elements_left: usize,
         processed: &mut usize,
-    ) -> Result<bool, UniRest> {
+    ) -> Result<bool, LeafErr> {
         if self.native_bif() {
             self.native_leaf_window(leaf, raw, list_tail, elements_left, processed)
         } else {
@@ -3481,12 +3506,19 @@ impl UniWalk {
         list_tail: Option<RawWord>,
         elements_left: usize,
         processed: &mut usize,
-    ) -> Result<bool, UniRest> {
+    ) -> Result<bool, LeafErr> {
         let start = self.leaf_offset;
         let len = leaf.len();
         let end = len.min(start.saturating_add((elements_left << 2).max(MIN_LEAF_WINDOW)));
         *processed = processed.saturating_add((end - start) >> 2);
         let window = leaf.slice(start, end);
+        let reserve = window
+            .len()
+            .saturating_add(self.pending.len())
+            .saturating_mul(uni_max_out_ratio(self.in_enc, self.out_enc));
+        if try_reserve_uni_out(&mut self.out, reserve).is_err() {
+            return Err(LeafErr::SystemLimit);
+        }
         if let Err(err) =
             decode_native_window(&window, self.in_enc, &mut self.pending, &mut self.out)
         {
@@ -3495,7 +3527,7 @@ impl UniWalk {
                 SegmentErr::ErrorAt(off) => (start + off, None),
                 SegmentErr::PendingMismatch(fragment) => (start, Some(fragment)),
             };
-            return Err(UniRest {
+            return Err(LeafErr::Rest(UniRest {
                 pieces: vec![RestPiece::Leaf {
                     leaf: raw,
                     from,
@@ -3504,7 +3536,7 @@ impl UniWalk {
                 tail: list_tail,
                 enclosing: Vec::new(),
                 held_fragment,
-            });
+            }));
         }
         if end == len {
             self.leaf_offset = 0;
@@ -3529,7 +3561,7 @@ impl UniWalk {
         list_tail: Option<RawWord>,
         elements_left: usize,
         processed: &mut usize,
-    ) -> Result<bool, UniRest> {
+    ) -> Result<bool, LeafErr> {
         let len = leaf.len();
         let (in_enc, out_enc) = (self.in_enc, self.out_enc);
         let out_max_cp = uni_max_cp(out_enc);
@@ -3546,7 +3578,7 @@ impl UniWalk {
             {
                 let fragment = self.pending;
                 self.pending.clear();
-                return Err(self.erl_rest(
+                return Err(LeafErr::Rest(self.erl_rest(
                     vec![
                         RestPiece::Bytes(fragment),
                         RestPiece::Leaf {
@@ -3556,7 +3588,7 @@ impl UniWalk {
                         },
                     ],
                     list_tail,
-                ));
+                )));
             }
         }
         let stop_at = processed.saturating_add(elements_left);
@@ -3574,6 +3606,13 @@ impl UniWalk {
                 joined.extend(&leaf.slice(start, start + take));
                 self.pending.clear();
                 let trailing = start + take;
+                let reserve = joined
+                    .len()
+                    .saturating_mul(uni_max_out_ratio(in_enc, out_enc))
+                    .max(4);
+                if try_reserve_uni_out(&mut self.out, reserve).is_err() {
+                    return Err(LeafErr::SystemLimit);
+                }
                 let out = &mut self.out;
                 let decoded = decode_binary_segment_checked(
                     joined.as_slice(),
@@ -3587,7 +3626,7 @@ impl UniWalk {
                     self.leaf_offset = 0;
                     let mut unconverted = PendingBytes::default();
                     unconverted.set(&joined.as_slice()[at..]);
-                    return Err(self.erl_rest(
+                    return Err(LeafErr::Rest(self.erl_rest(
                         vec![
                             RestPiece::Bytes(unconverted),
                             RestPiece::Leaf {
@@ -3597,7 +3636,7 @@ impl UniWalk {
                             },
                         ],
                         list_tail,
-                    ));
+                    )));
                 }
                 self.hold_missing();
                 self.part_start = trailing;
@@ -3618,6 +3657,13 @@ impl UniWalk {
             *processed = processed.saturating_add((end - start) >> 2);
             let more = end < part_end;
             let window = leaf.slice(start, end);
+            let reserve = window
+                .len()
+                .saturating_mul(uni_max_out_ratio(in_enc, out_enc))
+                .saturating_add(4);
+            if try_reserve_uni_out(&mut self.out, reserve).is_err() {
+                return Err(LeafErr::SystemLimit);
+            }
             let out = &mut self.out;
             let decoded = decode_binary_segment_checked(
                 &window,
@@ -3650,7 +3696,7 @@ impl UniWalk {
                         to: len,
                     }]
                 };
-                return Err(self.erl_rest(pieces, list_tail));
+                return Err(LeafErr::Rest(self.erl_rest(pieces, list_tail)));
             }
             if more {
                 // A character cut by the window edge is decoded again with
@@ -3750,6 +3796,9 @@ impl UniWalk {
                         .and_then(char::from_u32);
                     match ch {
                         Some(ch) if self.pending.is_empty() => {
+                            if try_reserve_uni_out(&mut self.out, 4).is_err() {
+                                break WalkStep::SystemLimit;
+                            }
                             push_encoded(&mut self.out, ch, self.out_enc);
                             cur = t;
                             continue;
@@ -3774,7 +3823,8 @@ impl UniWalk {
                         ) {
                             Ok(true) => cur = t,
                             Ok(false) => break WalkStep::Paused,
-                            Err(mut rest) => {
+                            Err(LeafErr::SystemLimit) => break WalkStep::SystemLimit,
+                            Err(LeafErr::Rest(mut rest)) => {
                                 rest.enclosing = roots[1..].to_vec();
                                 break WalkStep::Error(rest);
                             }
@@ -3805,7 +3855,8 @@ impl UniWalk {
                         cur = roots.pop().unwrap_or(RawWord::nil());
                     }
                     Ok(false) => break WalkStep::Paused,
-                    Err(mut rest) => {
+                    Err(LeafErr::SystemLimit) => break WalkStep::SystemLimit,
+                    Err(LeafErr::Rest(mut rest)) => {
                         rest.enclosing = roots[1..].to_vec();
                         break WalkStep::Error(rest);
                     }
@@ -3847,12 +3898,21 @@ impl UniWalk {
 
 /// Moves converted output onto the heap: a heap binary when small, otherwise
 /// a shared binary that takes over the buffer.
-fn alloc_converted(heap: &mut HeapMut<'_>, out: &mut TrackedBinVec) -> RawWord {
+fn alloc_converted(heap: &mut HeapMut<'_>, out: &mut TrackedBinVec) -> Result<RawWord, ()> {
+    if out.len() > dreamvm_core_heap::bs_create::MAX_BS_CREATE_BYTES {
+        return Err(());
+    }
     if out.len() <= ON_HEAP_BIN_LIMIT {
-        return alloc_binary_raw(heap, out);
+        return Ok(alloc_binary_raw(heap, out));
+    }
+    if dreamvm_core_heap::binary::check_offheap_binary_quota(out.len()).is_err() {
+        return Err(());
     }
     let bytes = core::mem::replace(out, Vec::new_in(dreamvm_core_heap::OriginAlloc::new()));
-    alloc_shared_refc_bin_raw(heap, std::sync::Arc::new(TrackedBinBox::from(bytes)))
+    Ok(alloc_shared_refc_bin_raw(
+        heap,
+        std::sync::Arc::new(TrackedBinBox::from(bytes)),
+    ))
 }
 
 /// How far one bounded step of a chunked conversion got.
@@ -3860,6 +3920,7 @@ enum UniAdvance {
     Paused,
     Done(RawWord),
     BadArg,
+    SystemLimit,
     /// The call is left to its Erlang definition, which raises `badarg`.
     Decline,
 }
@@ -3956,18 +4017,26 @@ impl CharactersToBinary {
             WalkStep::Paused => UniAdvance::Paused,
             WalkStep::BadArg if self.erlang_raises => UniAdvance::Decline,
             WalkStep::BadArg => UniAdvance::BadArg,
-            WalkStep::Done => UniAdvance::Done(alloc_converted(heap, &mut self.walk.out)),
-            WalkStep::Error(rest) => {
-                let prefix = alloc_converted(heap, &mut self.walk.out);
-                let rest = rest.alloc(heap);
-                UniAdvance::Done(heap.alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix, rest]))
-            }
-            WalkStep::Incomplete(pending) => {
-                let prefix = alloc_converted(heap, &mut self.walk.out);
-                let rest = alloc_binary_raw(heap, pending.as_slice());
-                let tag = self.walk.end_tag(atoms, &pending);
-                UniAdvance::Done(heap.alloc_tuple(&[tag, prefix, rest]))
-            }
+            WalkStep::SystemLimit => UniAdvance::SystemLimit,
+            WalkStep::Done => match alloc_converted(heap, &mut self.walk.out) {
+                Ok(bin) => UniAdvance::Done(bin),
+                Err(()) => UniAdvance::SystemLimit,
+            },
+            WalkStep::Error(rest) => match alloc_converted(heap, &mut self.walk.out) {
+                Ok(prefix) => {
+                    let rest = rest.alloc(heap);
+                    UniAdvance::Done(heap.alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix, rest]))
+                }
+                Err(()) => UniAdvance::SystemLimit,
+            },
+            WalkStep::Incomplete(pending) => match alloc_converted(heap, &mut self.walk.out) {
+                Ok(prefix) => {
+                    let rest = alloc_binary_raw(heap, pending.as_slice());
+                    let tag = self.walk.end_tag(atoms, &pending);
+                    UniAdvance::Done(heap.alloc_tuple(&[tag, prefix, rest]))
+                }
+                Err(()) => UniAdvance::SystemLimit,
+            },
         };
         (advance, processed)
     }
@@ -4005,6 +4074,7 @@ impl CharactersToList {
             let result = match step {
                 WalkStep::Paused => return (UniAdvance::Paused, processed),
                 WalkStep::BadArg => return (UniAdvance::BadArg, processed),
+                WalkStep::SystemLimit => return (UniAdvance::SystemLimit, processed),
                 WalkStep::Done => ListResult::Done,
                 WalkStep::Error(rest) => {
                     let rest = rest.alloc(heap);
@@ -4107,6 +4177,7 @@ where
     match step {
         UniAdvance::Done(result) => BifRet::ok(BifVal::from_raw_unchecked_call(result)),
         UniAdvance::BadArg => BifRet::err(BifErr::BadArg),
+        UniAdvance::SystemLimit => BifRet::err(BifErr::SystemLimit),
         UniAdvance::Decline => dreamvm_core_bif::yielding::decline_call(),
         UniAdvance::Paused => dreamvm_core_bif::yielding::yield_core_bif(Box::new(work), roots),
     }
@@ -4139,6 +4210,11 @@ fn step_unicode_conversion<W>(
         UniAdvance::Done(result) => CoreYieldStep::Complete { result, reductions },
         UniAdvance::BadArg => CoreYieldStep::Failed {
             err: BifErr::BadArg,
+            culprit: RawWord::nil(),
+            reductions: reductions.max(1),
+        },
+        UniAdvance::SystemLimit => CoreYieldStep::Failed {
+            err: BifErr::SystemLimit,
             culprit: RawWord::nil(),
             reductions: reductions.max(1),
         },
@@ -4332,5 +4408,62 @@ mod simd_kernel_tests {
             find_next_match(hay, 0, hay.len(), &[b"nope".to_vec(), b"nada".to_vec()]),
             None
         );
+    }
+
+    #[test]
+    fn unicode_shared_dag_enforces_binary_quota_without_oom() {
+        use super::{CharactersToBinary, UniAdvance, UniEnc};
+        use dreamvm_core_bif::RegionOwnerBifExt;
+        use dreamvm_core_heap::RegionOwner;
+        use dreamvm_core_heap::binary::alloc_binary_raw;
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+        use dreamvm_core_word::{AtomTable, RawWord};
+        use std::sync::Arc;
+
+        let atoms = AtomTable::new();
+        let mut owner = RegionOwner::with_capacity(4096, 128);
+        let acct = Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: 8 * 1024,
+            max_total_bytes: 16 * 1024,
+            ..IsolateMemoryQuota::default()
+        }));
+
+        with_isolate_quota(Some(&acct), || {
+            owner
+                .with_bif_ctx(|ctx| {
+                    let mut dag = alloc_binary_raw(&mut ctx.heap, b"a");
+                    // 2^25 = 33,554,432 bytes represented in 25 cons pairs.
+                    for _ in 0..25 {
+                        let pair = ctx.heap.alloc_cons(dag, RawWord::nil());
+                        dag = ctx.heap.alloc_cons(dag, pair);
+                    }
+                    let mut work =
+                        CharactersToBinary::new(&ctx.heap, dag, UniEnc::Utf8, UniEnc::Utf8, false);
+                    let mut roots = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+                        4,
+                        dreamvm_core_heap::OriginAlloc::new(),
+                    );
+                    roots.push(dag);
+                    let mut hit_limit = false;
+                    for _ in 0..10_000 {
+                        let (adv, _) = work.advance(&mut ctx.heap, &atoms, &mut roots, 4_096);
+                        match adv {
+                            UniAdvance::Paused => continue,
+                            UniAdvance::SystemLimit => {
+                                hit_limit = true;
+                                break;
+                            }
+                            _ => panic!("expected SystemLimit on shared DAG exceeding quota"),
+                        }
+                    }
+                    assert!(
+                        hit_limit,
+                        "shared DAG must hit SystemLimit under binary quota"
+                    );
+                })
+                .unwrap();
+        });
     }
 }

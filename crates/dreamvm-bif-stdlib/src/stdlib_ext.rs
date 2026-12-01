@@ -26,8 +26,16 @@ use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
 const MAP_NEXT_CHUNK_SIZE: usize = 32;
 const INLINE_TRAVERSAL_STACK: usize = 16;
 
-/// Hard upper bound on parsed `HDR_BIG_INT` magnitude limbs (`4096` limbs = `262,144` bits).
-const MAX_PARSED_BIGINT_LIMBS: usize = 4096;
+/// OTP's `BIG_ARITY_MAX` (`65_535` 64-bit limbs = `4,194,240` bits on 64-bit targets).
+pub(crate) const MAX_BIGINT_BITS: usize = if cfg!(target_pointer_width = "64") {
+    65_535 * 64
+} else {
+    131_071 * 32
+};
+pub(crate) const MAX_PARSED_BIGINT_LIMBS: usize = MAX_BIGINT_BITS.div_ceil(64);
+
+const SUBQUADRATIC_FORMAT_LIMBS: usize = 32;
+const SUBQUADRATIC_PARSE_DIGITS: usize = 256;
 
 #[inline(always)]
 const fn is_immediate_word(w: RawWord) -> bool {
@@ -332,6 +340,408 @@ fn alloc_bigint_in_heap(heap: &mut HeapMut<'_>, is_neg: bool, limbs: &[RawWord])
     RawWord::overflow_ref(TAG_BOXED, idx)
 }
 
+#[inline]
+fn check_bigint_limb_limit(limbs: &[u64]) -> Result<(), BifErr> {
+    if limbs.len() > MAX_PARSED_BIGINT_LIMBS
+        || (limbs.len() == MAX_PARSED_BIGINT_LIMBS
+            && (limbs[MAX_PARSED_BIGINT_LIMBS - 1].leading_zeros() as usize)
+                < MAX_PARSED_BIGINT_LIMBS * 64 - MAX_BIGINT_BITS)
+    {
+        return Err(BifErr::SystemLimit);
+    }
+    Ok(())
+}
+
+/// Conservative upper bound on significant digits in `base` (`2..=36`) that fit within
+/// `MAX_BIGINT_BITS`. Any significant digit slice strictly longer than this exceeds
+/// `BIG_ARITY_MAX` and rejects in `O(1)` before bignum allocation.
+#[inline]
+fn max_digits_for_base(base: u32) -> usize {
+    ((MAX_BIGINT_BITS as f64) / f64::from(base).log2()).ceil() as usize + 1
+}
+
+#[cfg(not(feature = "json"))]
+mod dc_radix {
+    use super::decode_digit;
+
+    fn trim(a: &mut Vec<u64>) {
+        while a.last() == Some(&0) {
+            a.pop();
+        }
+    }
+
+    fn add_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let n = a.len().max(b.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry = 0u128;
+        for i in 0..n {
+            let sum =
+                u128::from(*a.get(i).unwrap_or(&0)) + u128::from(*b.get(i).unwrap_or(&0)) + carry;
+            out.push(sum as u64);
+            carry = sum >> 64;
+        }
+        if carry != 0 {
+            out.push(carry as u64);
+        }
+        out
+    }
+
+    fn sub_limbs_in_place(a: &mut Vec<u64>, b: &[u64]) {
+        let mut borrow = 0i128;
+        for (i, slot) in a.iter_mut().enumerate() {
+            let diff = i128::from(*slot) - i128::from(*b.get(i).unwrap_or(&0)) - borrow;
+            if diff < 0 {
+                *slot = (diff + (1i128 << 64)) as u64;
+                borrow = 1;
+            } else {
+                *slot = diff as u64;
+                borrow = 0;
+            }
+        }
+        trim(a);
+    }
+
+    fn add_shifted(dst: &mut Vec<u64>, src: &[u64], shift: usize) {
+        if src.is_empty() {
+            return;
+        }
+        if dst.len() < shift + src.len() {
+            dst.resize(shift + src.len(), 0);
+        }
+        let mut carry = 0u128;
+        for (i, &w) in src.iter().enumerate() {
+            let sum = u128::from(dst[shift + i]) + u128::from(w) + carry;
+            dst[shift + i] = sum as u64;
+            carry = sum >> 64;
+        }
+        let mut idx = shift + src.len();
+        while carry != 0 {
+            if idx == dst.len() {
+                dst.push(carry as u64);
+                break;
+            }
+            let sum = u128::from(dst[idx]) + carry;
+            dst[idx] = sum as u64;
+            carry = sum >> 64;
+            idx += 1;
+        }
+        trim(dst);
+    }
+
+    fn mul_schoolbook(a: &[u64], b: &[u64]) -> Vec<u64> {
+        if a.is_empty() || b.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![0u64; a.len() + b.len()];
+        for (i, &ai) in a.iter().enumerate() {
+            let mut carry = 0u128;
+            for (j, &bj) in b.iter().enumerate() {
+                let prod = u128::from(ai) * u128::from(bj) + u128::from(out[i + j]) + carry;
+                out[i + j] = prod as u64;
+                carry = prod >> 64;
+            }
+            out[i + b.len()] = carry as u64;
+        }
+        trim(&mut out);
+        out
+    }
+
+    fn mul_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
+        if a.is_empty() || b.is_empty() {
+            return Vec::new();
+        }
+        if a.len().min(b.len()) < 32 {
+            return mul_schoolbook(a, b);
+        }
+        let m = a.len().max(b.len()) / 2;
+        let (a0, a1) = if a.len() > m {
+            (&a[..m], &a[m..])
+        } else {
+            (a, &[][..])
+        };
+        let (b0, b1) = if b.len() > m {
+            (&b[..m], &b[m..])
+        } else {
+            (b, &[][..])
+        };
+        let z0 = mul_limbs(a0, b0);
+        let z2 = mul_limbs(a1, b1);
+        let a_sum = add_limbs(a0, a1);
+        let b_sum = add_limbs(b0, b1);
+        let mut z1 = mul_limbs(&a_sum, &b_sum);
+        sub_limbs_in_place(&mut z1, &z0);
+        sub_limbs_in_place(&mut z1, &z2);
+        let mut out = z0;
+        add_shifted(&mut out, &z1, m);
+        add_shifted(&mut out, &z2, 2 * m);
+        out
+    }
+
+    fn pow_u64(base: u64, mut exp: usize) -> Vec<u64> {
+        let mut acc = vec![1u64];
+        let mut cur = vec![base];
+        while exp > 0 {
+            if (exp & 1) != 0 {
+                acc = mul_limbs(&acc, &cur);
+            }
+            exp >>= 1;
+            if exp > 0 {
+                cur = mul_limbs(&cur, &cur);
+            }
+        }
+        acc
+    }
+
+    fn parse_small(digits: &[u8], base_u: u64) -> Vec<u64> {
+        let mut chunk_base: u64 = base_u;
+        let mut chunk_digits: usize = 1;
+        while let Some(next) = chunk_base.checked_mul(base_u) {
+            if next > (1u64 << 32) {
+                break;
+            }
+            chunk_base = next;
+            chunk_digits += 1;
+        }
+        let mut limbs: Vec<u64> = Vec::new();
+        for chunk in digits.chunks(chunk_digits) {
+            let mut val: u64 = 0;
+            let mut mul: u64 = 1;
+            for &b in chunk {
+                let d = decode_digit(b, base_u).expect("pre-validated digit");
+                val = val * base_u + d;
+                mul *= base_u;
+            }
+            let mul128 = u128::from(mul);
+            let mut carry = u128::from(val);
+            for limb in &mut limbs {
+                let prod = u128::from(*limb) * mul128 + carry;
+                *limb = prod as u64;
+                carry = prod >> 64;
+            }
+            if carry != 0 {
+                limbs.push(carry as u64);
+            }
+        }
+        trim(&mut limbs);
+        limbs
+    }
+
+    pub(super) fn parse_dc(digits: &[u8], base: u32) -> Vec<u64> {
+        if digits.len() < 128 {
+            return parse_small(digits, u64::from(base));
+        }
+        let mid = digits.len() / 2;
+        let hi = parse_dc(&digits[..mid], base);
+        let lo = parse_dc(&digits[mid..], base);
+        if hi.is_empty() {
+            return lo;
+        }
+        let scale = pow_u64(u64::from(base), digits.len() - mid);
+        let shifted = mul_limbs(&hi, &scale);
+        add_limbs(&shifted, &lo)
+    }
+
+    fn div_rem_u64(a: &[u64], d: u64) -> (Vec<u64>, u64) {
+        let mut q = vec![0u64; a.len()];
+        let mut rem = 0u128;
+        let d128 = u128::from(d);
+        for (i, &limb) in a.iter().enumerate().rev() {
+            let cur = (rem << 64) | u128::from(limb);
+            q[i] = (cur / d128) as u64;
+            rem = cur % d128;
+        }
+        trim(&mut q);
+        (q, rem as u64)
+    }
+
+    fn cmp_limbs(a: &[u64], b: &[u64]) -> core::cmp::Ordering {
+        a.len().cmp(&b.len()).then_with(|| {
+            for (x, y) in a.iter().rev().zip(b.iter().rev()) {
+                match x.cmp(y) {
+                    core::cmp::Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+            core::cmp::Ordering::Equal
+        })
+    }
+
+    fn shl_bits(a: &[u64], shift: u32) -> Vec<u64> {
+        if shift == 0 || a.is_empty() {
+            return a.to_vec();
+        }
+        let mut out = Vec::with_capacity(a.len() + 1);
+        let mut carry = 0u64;
+        for &w in a {
+            out.push((w << shift) | carry);
+            carry = w >> (64 - shift);
+        }
+        if carry != 0 {
+            out.push(carry);
+        }
+        out
+    }
+
+    fn shr_bits(a: &[u64], shift: u32) -> Vec<u64> {
+        if shift == 0 || a.is_empty() {
+            return a.to_vec();
+        }
+        let mut out = vec![0u64; a.len()];
+        let mut carry = 0u64;
+        for (i, &w) in a.iter().enumerate().rev() {
+            out[i] = (w >> shift) | carry;
+            carry = w << (64 - shift);
+        }
+        trim(&mut out);
+        out
+    }
+
+    /// Knuth Algorithm D division of multi-limb `u` by `v` (`v.len() >= 1`).
+    fn div_rem_limbs(u: &[u64], v: &[u64]) -> (Vec<u64>, Vec<u64>) {
+        if cmp_limbs(u, v) == core::cmp::Ordering::Less {
+            return (Vec::new(), u.to_vec());
+        }
+        if v.len() == 1 {
+            let (q, r) = div_rem_u64(u, v[0]);
+            return (q, if r == 0 { Vec::new() } else { vec![r] });
+        }
+        let n = v.len();
+        let m = u.len() - n;
+        let shift = v[n - 1].leading_zeros();
+        let vn = shl_bits(v, shift);
+        let mut un = shl_bits(u, shift);
+        if un.len() <= u.len() {
+            un.resize(u.len() + 1, 0);
+        }
+        let mut q = vec![0u64; m + 1];
+        let v_hi = u128::from(vn[n - 1]);
+        let v_lo = u128::from(vn[n - 2]);
+        for j in (0..=m).rev() {
+            let u2 = (u128::from(un[j + n]) << 64) | u128::from(un[j + n - 1]);
+            let mut qhat = u2 / v_hi;
+            let mut rhat = u2 % v_hi;
+            while qhat >= (1u128 << 64) || qhat * v_lo > ((rhat << 64) | u128::from(un[j + n - 2]))
+            {
+                qhat -= 1;
+                rhat += v_hi;
+                if rhat >= (1u128 << 64) {
+                    break;
+                }
+            }
+            let mut borrow: i128 = 0;
+            for i in 0..n {
+                let p = qhat * u128::from(vn[i]);
+                let t = i128::from(un[j + i]) - borrow - i128::from(p as u64);
+                un[j + i] = t as u64;
+                borrow = ((p >> 64) as i128) - (t >> 64);
+            }
+            let t = i128::from(un[j + n]) - borrow;
+            un[j + n] = t as u64;
+            q[j] = qhat as u64;
+            if t < 0 {
+                q[j] -= 1;
+                let mut carry = 0u128;
+                for i in 0..n {
+                    let s = u128::from(un[j + i]) + u128::from(vn[i]) + carry;
+                    un[j + i] = s as u64;
+                    carry = s >> 64;
+                }
+                un[j + n] = un[j + n].wrapping_add(carry as u64);
+            }
+        }
+        trim(&mut q);
+        un.truncate(n);
+        trim(&mut un);
+        let r = shr_bits(&un, shift);
+        (q, r)
+    }
+
+    fn format_small_into(mut work: Vec<u64>, base: u32, pad_to: Option<usize>, out: &mut Vec<u8>) {
+        let b = u64::from(base);
+        let mut chunk_base: u64 = b;
+        let mut chunk_digits: usize = 1;
+        while let Some(next) = chunk_base.checked_mul(b) {
+            if next > (1u64 << 32) {
+                break;
+            }
+            chunk_base = next;
+            chunk_digits += 1;
+        }
+        let start = out.len();
+        while !work.is_empty() {
+            let (q, mut r) = div_rem_u64(&work, chunk_base);
+            work = q;
+            if work.is_empty() {
+                while r > 0 {
+                    let d = (r % b) as u8;
+                    out.push(if d < 10 { b'0' + d } else { b'A' + (d - 10) });
+                    r /= b;
+                }
+            } else {
+                for _ in 0..chunk_digits {
+                    let d = (r % b) as u8;
+                    out.push(if d < 10 { b'0' + d } else { b'A' + (d - 10) });
+                    r /= b;
+                }
+            }
+        }
+        if let Some(target) = pad_to {
+            while out.len() - start < target {
+                out.push(b'0');
+            }
+        } else if out.len() == start {
+            out.push(b'0');
+        }
+        out[start..].reverse();
+    }
+
+    pub(super) fn format_dc(work: Vec<u64>, base: u32, out: &mut Vec<u8>) {
+        fn rec(
+            n: Vec<u64>,
+            base: u32,
+            pows: &[(usize, Vec<u64>)],
+            pad: Option<usize>,
+            out: &mut Vec<u8>,
+        ) {
+            if n.len() < 32 {
+                format_small_into(n, base, pad, out);
+                return;
+            }
+            let Some(&(digits_lo, ref divisor)) = pows.last() else {
+                format_small_into(n, base, pad, out);
+                return;
+            };
+            let rest = &pows[..pows.len() - 1];
+            if cmp_limbs(&n, divisor) == core::cmp::Ordering::Less {
+                if let Some(target) = pad {
+                    let hi_pad = target.saturating_sub(digits_lo);
+                    for _ in 0..hi_pad {
+                        out.push(b'0');
+                    }
+                    rec(n, base, rest, Some(digits_lo.min(target)), out);
+                } else {
+                    rec(n, base, rest, None, out);
+                }
+                return;
+            }
+            let (q, r) = div_rem_limbs(&n, divisor);
+            let hi_pad = pad.map(|p| p.saturating_sub(digits_lo));
+            rec(q, base, rest, hi_pad, out);
+            rec(r, base, rest, Some(digits_lo), out);
+        }
+
+        let mut pows: Vec<(usize, Vec<u64>)> = Vec::new();
+        let mut digits = 16usize;
+        let mut cur = pow_u64(u64::from(base), digits);
+        while cur.len() * 2 <= work.len() {
+            pows.push((digits, cur.clone()));
+            digits *= 2;
+            cur = mul_limbs(&cur, &cur);
+        }
+        rec(work, base, &pows, None, out);
+    }
+}
+
 /// The digits of a bignum in `base` (`2..=36`, upper-case letters), with a leading `-` when
 /// `is_neg`, as `integer_to_list/2` and the ERTS term printer write it.
 pub fn format_bigint_bytes(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Vec<u8> {
@@ -341,6 +751,35 @@ pub fn format_bigint_bytes(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Ve
     }
     if work.is_empty() {
         return vec![b'0'];
+    }
+    if work.len() >= SUBQUADRATIC_FORMAT_LIMBS {
+        #[cfg(feature = "json")]
+        {
+            let mut u32s = Vec::with_capacity(work.len() * 2);
+            for &limb in &work {
+                u32s.push(limb as u32);
+                u32s.push((limb >> 32) as u32);
+            }
+            let big = num_bigint::BigUint::new(u32s);
+            let mut digits = big.to_str_radix(base).into_bytes();
+            digits.make_ascii_uppercase();
+            if is_neg {
+                let mut out = Vec::with_capacity(digits.len() + 1);
+                out.push(b'-');
+                out.extend_from_slice(&digits);
+                return out;
+            }
+            return digits;
+        }
+        #[cfg(not(feature = "json"))]
+        {
+            let mut out = Vec::new();
+            if is_neg {
+                out.push(b'-');
+            }
+            dc_radix::format_dc(work, base, &mut out);
+            return out;
+        }
     }
     let b = u64::from(base);
     let mut chunk_base: u64 = b;
@@ -397,7 +836,10 @@ fn format_bigint_to_binary_slow<'call>(
     let Some((is_neg, limbs)) = read_bigint_in_heap(&ctx.heap, int_raw) else {
         return BifRet::err(BifErr::BadArg);
     };
+    let limb_count = limbs.len();
     let bytes = format_bigint_bytes(is_neg, limbs, base);
+    ctx.charge_items(limb_count);
+    ctx.charge_bytes(bytes.len());
     BifRet::ok(ctx.binary(&bytes))
 }
 
@@ -412,7 +854,9 @@ fn format_bigint_to_list_slow<'call>(
     let Some((is_neg, limbs)) = read_bigint_in_heap(&ctx.heap, int_raw) else {
         return BifRet::err(BifErr::BadArg);
     };
+    let limb_count = limbs.len();
     let bytes = format_bigint_bytes(is_neg, limbs, base);
+    ctx.charge_items(limb_count.saturating_add(bytes.len()));
     BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_raw(
         &mut ctx.heap,
         &bytes,
@@ -521,6 +965,67 @@ fn finalize_u64_integer(heap: &mut HeapMut<'_>, neg: bool, mag: u64) -> RawWord 
     alloc_bigint_in_heap(heap, neg, &[RawWord(mag)])
 }
 
+/// Parses an unsigned digit slice in `base` (`2..=36`) into little-endian 64-bit limbs,
+/// validating every byte, rejecting inputs above `BIG_ARITY_MAX` in `O(1)` before allocation,
+/// and using sub-quadratic radix conversion above [`SUBQUADRATIC_PARSE_DIGITS`].
+pub(crate) fn parse_unsigned_digits_to_limbs(digits: &[u8], base: u32) -> Result<Vec<u64>, BifErr> {
+    let base_u = u64::from(base);
+    if !digits.iter().all(|&b| decode_digit(b, base_u).is_some()) {
+        return Err(BifErr::BadArg);
+    }
+    let first_nonzero = digits.iter().position(|&b| b != b'0');
+    let Some(start) = first_nonzero else {
+        return Ok(Vec::new());
+    };
+    let sig = &digits[start..];
+    if sig.len() > max_digits_for_base(base) {
+        return Err(BifErr::SystemLimit);
+    }
+    if sig.len() >= SUBQUADRATIC_PARSE_DIGITS {
+        #[cfg(feature = "json")]
+        let limbs = {
+            let big = num_bigint::BigUint::parse_bytes(sig, base).ok_or(BifErr::BadArg)?;
+            big.to_u64_digits()
+        };
+        #[cfg(not(feature = "json"))]
+        let limbs = dc_radix::parse_dc(sig, base);
+        check_bigint_limb_limit(&limbs)?;
+        return Ok(limbs);
+    }
+
+    let mut chunk_base: u64 = base_u;
+    let mut chunk_digits: usize = 1;
+    while let Some(next) = chunk_base.checked_mul(base_u) {
+        if next > (1u64 << 32) {
+            break;
+        }
+        chunk_base = next;
+        chunk_digits += 1;
+    }
+    let mut limbs: Vec<u64> = Vec::with_capacity(4);
+    for chunk in sig.chunks(chunk_digits) {
+        let mut val: u64 = 0;
+        let mut mul: u64 = 1;
+        for &byte in chunk {
+            let d = decode_digit(byte, base_u).ok_or(BifErr::BadArg)?;
+            val = val * base_u + d;
+            mul *= base_u;
+        }
+        let mul128 = u128::from(mul);
+        let mut carry = u128::from(val);
+        for limb in &mut limbs {
+            let prod = u128::from(*limb) * mul128 + carry;
+            *limb = prod as u64;
+            carry = prod >> 64;
+        }
+        if carry != 0 {
+            limbs.push(carry as u64);
+        }
+    }
+    check_bigint_limb_limit(&limbs)?;
+    Ok(limbs)
+}
+
 #[inline(never)]
 #[cold]
 fn parse_bigint_digits_slow(
@@ -530,41 +1035,7 @@ fn parse_bigint_digits_slow(
     base_u: u64,
 ) -> Result<RawWord, BifErr> {
     cold_path();
-    let mut limbs: Vec<u64> = Vec::with_capacity(4);
-    let mut over_limit = false;
-    let b128 = u128::from(base_u);
-
-    for &byte in digits {
-        let Some(d) = decode_digit(byte, base_u) else {
-            return Err(BifErr::BadArg);
-        };
-        if over_limit {
-            continue;
-        }
-        if limbs.is_empty() {
-            if d != 0 {
-                limbs.push(d);
-            }
-            continue;
-        }
-        let mut carry = u128::from(d);
-        for limb in &mut limbs {
-            let prod = u128::from(*limb) * b128 + carry;
-            *limb = prod as u64;
-            carry = prod >> 64;
-        }
-        if carry != 0 {
-            if limbs.len() >= MAX_PARSED_BIGINT_LIMBS {
-                over_limit = true;
-            } else {
-                limbs.push(carry as u64);
-            }
-        }
-    }
-
-    if over_limit {
-        return Err(BifErr::SystemLimit);
-    }
+    let limbs = parse_unsigned_digits_to_limbs(digits, base_u as u32)?;
     if limbs.is_empty() {
         return Ok(RawWord::small(0));
     }
@@ -632,12 +1103,14 @@ pub fn bif_binary_to_integer_base<'call>(
     if !(2..=36).contains(&base) {
         return BifRet::err(BifErr::BadArg);
     }
-    let parsed_fast = {
+    let (byte_len, parsed_fast) = {
         let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, bin_val.raw()) else {
             return BifRet::err(BifErr::BadArg);
         };
-        parse_integer_preview(bytes.as_slice(), base as u64)
+        let slice = bytes.as_slice();
+        (slice.len(), parse_integer_preview(slice, base as u64))
     };
+    ctx.charge_bytes(byte_len);
     match parsed_fast {
         PreviewInt::SmallOrU64 { neg, mag } => {
             let w = finalize_u64_integer(&mut ctx.heap, neg, mag);
@@ -728,6 +1201,9 @@ pub fn bif_list_to_integer_base<'call>(
         }
         let b = byte as u8;
         if let Some(vec) = spill.as_mut() {
+            if vec.try_reserve(1).is_err() {
+                return BifRet::err(BifErr::SystemLimit);
+            }
             vec.push(b);
         } else if let Some(slot) = stack_buf.get_mut(stack_len) {
             *slot = b;
@@ -748,6 +1224,7 @@ pub fn bif_list_to_integer_base<'call>(
         Some(v) => v.as_slice(),
         None => stack_buf.get(..stack_len).unwrap_or(&[]),
     };
+    ctx.charge_items(slice.len());
     match parse_integer_bytes_in_heap(&mut ctx.heap, slice, base) {
         Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
         Err(e) => BifRet::err(e),
@@ -793,6 +1270,7 @@ pub fn bif_tuple_to_list<'call>(ctx: &mut BifCtx<'call>, tup_val: BifVal<'call>)
                 };
             }
             ctx.advance_young_top(top + need);
+            ctx.charge_items(arity);
             return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
                 TAG_CONS,
                 SPACE_YOUNG,
@@ -818,6 +1296,7 @@ pub fn bif_tuple_to_list<'call>(ctx: &mut BifCtx<'call>, tup_val: BifVal<'call>)
     let Some(elems) = elems_opt else {
         return BifRet::err(BifErr::BadArg);
     };
+    ctx.charge_items(elems.len());
     let list = build_word_list_raw(&mut ctx.heap, &elems, RawWord::nil());
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
 }
@@ -872,6 +1351,7 @@ fn list_to_tuple_with_max<'call>(
         Some(v) => v.as_slice(),
         None => stack_elems.get(..stack_len).unwrap_or(&[]),
     };
+    ctx.charge_items(slice.len());
     let tup = ctx.heap.alloc_tuple(slice);
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
@@ -1025,6 +1505,7 @@ pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>
     }
 
     let mut total: u128 = 0;
+    let mut visited: usize = 0;
     let mut inline_stack = [RawWord::nil(); INLINE_TRAVERSAL_STACK];
     let mut inline_len = 0usize;
     let mut spill: Option<Vec<RawWord>> = None;
@@ -1032,6 +1513,7 @@ pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>
 
     while let Some(mut cur) = next_cur {
         while is_cons_word(cur) {
+            visited = visited.saturating_add(1);
             let Some(pair) = ctx.heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
                 return BifRet::err(BifErr::BadArg);
             };
@@ -1098,6 +1580,7 @@ pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>
         next_cur = pop_traversal_stack(&inline_stack, &mut inline_len, &mut spill);
     }
 
+    ctx.charge_items(visited);
     let w = encode_iolist_total(&mut ctx.heap, total);
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
 }
@@ -1145,6 +1628,7 @@ pub fn bif_lists_append<'call>(
         }
         if valid_young && cur.is_nil() {
             ctx.advance_young_top(top + count * 2);
+            ctx.charge_items(count);
             return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
                 TAG_CONS,
                 SPACE_YOUNG,
@@ -1169,6 +1653,7 @@ pub fn bif_lists_append<'call>(
     if !cur.is_nil() {
         return BifRet::err(BifErr::BadArg);
     }
+    ctx.charge_items(elems.len());
     let out = build_word_list_raw(&mut ctx.heap, &elems, b_raw);
     BifRet::ok(BifVal::from_raw_unchecked_call(out))
 }
@@ -1231,6 +1716,7 @@ pub fn bif_lists_flatten<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
         next_cur = pop_traversal_stack(&inline_stack, &mut inline_len, &mut spill);
     }
 
+    ctx.charge_items(flat.len());
     let out = build_word_list_raw(&mut ctx.heap, &flat, RawWord::nil());
     BifRet::ok(BifVal::from_raw_unchecked_call(out))
 }
@@ -1286,6 +1772,7 @@ pub fn bif_maps_keys<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> 
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
         return BifRet::err(BifErr::BadMap);
     };
+    ctx.charge_items(pairs.len());
     let mut acc = RawWord::nil();
     for &(k, _) in pairs.iter().rev() {
         acc = ctx.heap.alloc_cons(k, acc);
@@ -1335,6 +1822,7 @@ pub fn bif_maps_values<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
         return BifRet::err(BifErr::BadMap);
     };
+    ctx.charge_items(pairs.len());
     let mut acc = RawWord::nil();
     for &(_, v) in pairs.iter().rev() {
         acc = ctx.heap.alloc_cons(v, acc);
@@ -1347,6 +1835,7 @@ pub fn bif_maps_to_list<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) 
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map_val.raw()) else {
         return BifRet::err(BifErr::BadMap);
     };
+    ctx.charge_items(pairs.len());
     let mut acc = RawWord::nil();
     for &(k, v) in pairs.iter().rev() {
         let tup = ctx.heap.alloc_tuple2(k, v);
@@ -1392,6 +1881,7 @@ pub fn bif_maps_from_list<'call>(
     if raw_pairs.is_empty() {
         return BifRet::from_heap_result(alloc_flatmap_pairs_raw(&mut ctx.heap, &[]));
     }
+    ctx.charge_items(raw_pairs.len());
 
     let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(raw_pairs.len());
     if raw_pairs.len() > MAX_FLATMAP_ARITY {
@@ -2641,6 +3131,71 @@ mod unit_tests {
                 let huge = u128::MAX;
                 let w_huge = encode_iolist_total(&mut ctx.heap, huge);
                 assert_eq!(otp_map_path(&ctx.heap, w_huge), Some(huge));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn bigint_400k_bits_roundtrips_subquadratically_and_rejects_above_big_arity_max() {
+        // Construct `1 bsl 400_000` (6,251 64-bit limbs, well above old 4,096-limb cap).
+        let bit_pos = 400_000usize;
+        let limb_idx = bit_pos / 64;
+        let bit_off = bit_pos % 64;
+        let mut raw_limbs = vec![RawWord(0); limb_idx + 1];
+        raw_limbs[limb_idx] = RawWord(1u64 << bit_off);
+
+        for base in [2u32, 10, 16, 36] {
+            let formatted = format_bigint_bytes(false, &raw_limbs, base);
+            assert!(!formatted.is_empty());
+            assert!(
+                formatted.iter().all(|b| !b.is_ascii_lowercase()),
+                "base {base} must format uppercase ASCII"
+            );
+            let parsed =
+                parse_unsigned_digits_to_limbs(&formatted, base).expect("fits BIG_ARITY_MAX");
+            let expected: Vec<u64> = raw_limbs.iter().map(|w| w.0).collect();
+            assert_eq!(parsed, expected, "round-trip mismatch for base {base}");
+        }
+
+        // > 1.3M decimal digits must reject in O(1) with SystemLimit.
+        let over_limit = vec![b'9'; 1_300_000];
+        assert_eq!(
+            parse_unsigned_digits_to_limbs(&over_limit, 10),
+            Err(BifErr::SystemLimit)
+        );
+        // Trailing non-digit still returns BadArg before SystemLimit.
+        let mut bad = vec![b'9'; 1_300_000];
+        bad.push(b'x');
+        assert_eq!(
+            parse_unsigned_digits_to_limbs(&bad, 10),
+            Err(BifErr::BadArg)
+        );
+    }
+
+    #[test]
+    fn bulk_list_and_iolist_bifs_charge_reductions_in_single_pass() {
+        let mut owner = RegionOwner::with_capacity(4096, 128);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut list = BifVal::nil();
+                for i in 0..256i64 {
+                    list = ctx.cons(BifVal::small(i & 0xFF), list);
+                }
+                ctx.extra_reds = 0;
+                assert!(bif_iolist_size(ctx, list).into_result().is_ok());
+                assert!(ctx.extra_reds > 0, "iolist_size must charge reductions");
+
+                ctx.extra_reds = 0;
+                assert!(
+                    bif_lists_append(ctx, list, BifVal::nil())
+                        .into_result()
+                        .is_ok()
+                );
+                assert!(ctx.extra_reds > 0, "lists:append must charge reductions");
+
+                ctx.extra_reds = 0;
+                assert!(bif_list_to_tuple(ctx, list).into_result().is_ok());
+                assert!(ctx.extra_reds > 0, "list_to_tuple must charge reductions");
             })
             .unwrap();
     }

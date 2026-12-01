@@ -727,6 +727,7 @@ pub(crate) fn impl_tigetstr_nif_1<'call>(
 /// flags, and is dropped together with the one byte after it (normally `>`).
 /// Any other `$` passes through with the byte after it.
 fn strip_padding(input: &[u8]) -> Vec<u8> {
+    let last_gt = memchr::memrchr(b'>', input);
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
@@ -744,7 +745,7 @@ fn strip_padding(input: &[u8]) -> Vec<u8> {
         let opens_delay = input
             .get(j)
             .is_some_and(|b| b.is_ascii_digit() || *b == b'.');
-        if !opens_delay || !input[j..].contains(&b'>') {
+        if !opens_delay || !last_gt.is_some_and(|pos| pos >= j) {
             out.extend_from_slice(b"$<");
             i = j;
             continue;
@@ -1024,6 +1025,9 @@ mod tests {
                 String::from_utf8_lossy(input)
             );
         }
+        // Repeated unclosed `$<1` tokens without `>` must scan in O(N) time.
+        let pathological = b"$<1".repeat(200_000);
+        assert_eq!(strip_padding(&pathological), pathological);
     }
 
     #[test]

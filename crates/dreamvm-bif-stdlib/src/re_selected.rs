@@ -32,7 +32,9 @@ pub(crate) struct ListFailure {
 
 pub(crate) enum RunResult {
     Nomatch,
-    Match,
+    Match {
+        end: usize,
+    },
     MatchLimit,
     MatchLimitRecursion,
     Captures {
@@ -256,6 +258,7 @@ fn run_fancy(
         );
         let mut output = Vec::new();
         let mut matched = false;
+        let mut last_end = options.offset;
         let mut position = start;
         loop {
             let caps = regex
@@ -271,6 +274,7 @@ fn run_fancy(
             }
             let empty = full.start() == full.end();
             matched = true;
+            last_end = subject.orig_offset(full.end());
             if !super::captures_nothing(&spec) {
                 output
                     .try_reserve(1)
@@ -289,7 +293,7 @@ fn run_fancy(
         return Ok(if !matched {
             RunResult::Nomatch
         } else if super::captures_nothing(&spec) {
-            RunResult::Match
+            RunResult::Match { end: last_end }
         } else {
             RunResult::Captures {
                 global: true,
@@ -319,7 +323,10 @@ fn run_fancy(
         return Ok(RunResult::Nomatch);
     }
     if super::captures_nothing(&spec) {
-        return Ok(RunResult::Match);
+        let end = caps
+            .get(0)
+            .map_or(options.offset, |m| subject.orig_offset(m.end()));
+        return Ok(RunResult::Match { end });
     }
     let mut matches = Vec::new();
     matches
