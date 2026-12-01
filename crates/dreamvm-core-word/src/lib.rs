@@ -28,7 +28,7 @@ pub use fun_identity::{
 };
 pub use local_ref::{
     MAX_REFERENCE, REF_ID_LIMIT, advance_ref_id_past, alloc_ref_id, current_ref_id_watermark,
-    local_ref_from_numbers, local_ref_numbers,
+    decode_local_ref_parts, decode_vm_local_ref_id, local_ref_from_numbers, local_ref_numbers,
 };
 
 // ============================================================================

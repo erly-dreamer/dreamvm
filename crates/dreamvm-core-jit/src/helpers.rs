@@ -23,7 +23,7 @@ use dreamvm_core_exec::beam_ops::{
     exec_beam_bs_test_tail, exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements,
     exec_has_map_fields, exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker,
     extract_trace_class, raise_arith_op_error, raise_beam_error, raise_bif_site_error,
-    raise_func_info_clause, raise_or_unwind, read_exact_f64, read_local_ref_id, read_num_as_f64,
+    raise_func_info_clause, raise_or_unwind, read_exact_f64, read_local_ref_parts, read_num_as_f64,
     read_op16, tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
 };
 use dreamvm_core_exec::cluster::{
@@ -2784,19 +2784,23 @@ pub extern "C" fn rt_recv_marker(
         }
         1 => {
             ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
-            if let Some(ref_id) = read_local_ref_id(&ctx.rust_env.exec.heap, RawWord(ref_word)) {
+            if let Some(ref_parts) =
+                read_local_ref_parts(&ctx.rust_env.exec.heap, RawWord(ref_word))
+            {
                 ctx.rust_env
                     .exec
                     .mailbox
-                    .bind_marker(((kind_and_slot >> 8) & 3) as usize, ref_id);
+                    .bind_marker(((kind_and_slot >> 8) & 3) as usize, ref_parts);
             }
             0
         }
         2 => {
             ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
-            if let Some(ref_id) = read_local_ref_id(&ctx.rust_env.exec.heap, RawWord(ref_word)) {
+            if let Some(ref_parts) =
+                read_local_ref_parts(&ctx.rust_env.exec.heap, RawWord(ref_word))
+            {
                 ctx.rust_env.exec.mailbox.use_marker_by_ref(
-                    ref_id,
+                    ref_parts,
                     actor.msg_head,
                     &mut actor.save_cursor,
                 );
@@ -2805,11 +2809,13 @@ pub extern "C" fn rt_recv_marker(
         }
         _ => {
             ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
-            if let Some(ref_id) = read_local_ref_id(&ctx.rust_env.exec.heap, RawWord(ref_word)) {
+            if let Some(ref_parts) =
+                read_local_ref_parts(&ctx.rust_env.exec.heap, RawWord(ref_word))
+            {
                 ctx.rust_env
                     .exec
                     .mailbox
-                    .clear_marker_by_ref(ref_id, &mut actor.msg_head);
+                    .clear_marker_by_ref(ref_parts, &mut actor.msg_head);
             }
             0
         }

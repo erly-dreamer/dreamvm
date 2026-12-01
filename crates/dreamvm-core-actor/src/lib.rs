@@ -319,12 +319,13 @@ pub use kernel::{
     PROC_FLAG_SUSPENDED, PROC_FLAG_SYSTEM, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn,
     PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
     SignalEnvelope, SignalFoldResult, SlabCustody, SpawnMemOpts, SpawnTarget, SuspendSignal,
-    TermTooLarge, alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
-    enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
-    enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, mod_id_bloom_mask, monitor_node_when_not_alive, pack_alias_ref_id,
-    pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id, release_suspend_on_exit,
-    send_tagged_reply, unpack_alias_ref_id,
+    TermTooLarge, alloc_kernel_ref_id, alloc_local_ref_on_owner, alloc_local_ref_parts_on_owner,
+    enqueue_down_object_tuple, enqueue_down_object_tuple_ext, enqueue_down_ref_tuple,
+    enqueue_down_typed_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
+    flush_monitor_down_from_mailbox, fold_signal_into_actor, mod_id_bloom_mask,
+    monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags,
+    read_local_ref_id, read_local_ref_parts, release_suspend_on_exit, send_tagged_reply,
+    unpack_alias_ref_id,
 };
 pub use observability::{
     ActorWaitProfile, BoundaryKind, BoundaryMarker, CAUSAL_FLAG_CRASH_REPORT,
@@ -793,19 +794,49 @@ impl LocalTimerWheel {
 const MAILBOX_TOMBSTONE: RawWord = RawWord(ERR_SENTINEL_TAG);
 pub const RECV_MARKER_SLOTS: usize = 4;
 
+const MARKER_ACTIVE_BIT: u32 = 1 << 31;
+const MARKER_BOUND_BIT: u32 = 1 << 30;
+const MARKER_REF_HI_MASK: u32 = (1 << 30) - 1;
+
 /// One receive-marker slot: a saved queue position, reserved by `recv_mark` or
-/// `recv_marker_reserve` and optionally bound to a reference.
-#[derive(Clone, Copy, Default, Debug)]
+/// `recv_marker_reserve` and optionally bound to an 82-bit local reference.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct RecvMarkerSlot {
     /// The queue position (absolute entry index) the marker saved.
     pub abs_idx: u32,
-    /// Whether the slot holds a marker.
-    pub active: bool,
-    /// Whether `recv_marker_bind` bound the marker to `ref_id`. Only a bound
-    /// marker answers `recv_marker_use` and `recv_marker_clear`.
-    pub bound: bool,
-    /// The reference the marker is bound to, when `bound`.
+    /// Bit 31: `active`, bit 30: `bound`, bits `0..30`: upper local-ref header payload (`ref_hi`).
+    pub flags_and_hi: u32,
+    /// The 64-bit body word of the reference the marker is bound to, when `bound`.
     pub ref_id: u64,
+}
+
+impl RecvMarkerSlot {
+    #[inline(always)]
+    #[must_use]
+    pub const fn active(self) -> bool {
+        (self.flags_and_hi & MARKER_ACTIVE_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_active(&mut self, active: bool) {
+        if active {
+            self.flags_and_hi |= MARKER_ACTIVE_BIT;
+        } else {
+            self.flags_and_hi &= !MARKER_ACTIVE_BIT;
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn bound(self) -> bool {
+        (self.flags_and_hi & MARKER_BOUND_BIT) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn ref_parts(self) -> (u32, u64) {
+        (self.flags_and_hi & MARKER_REF_HI_MASK, self.ref_id)
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<RecvMarkerSlot>() == 16);
@@ -875,7 +906,10 @@ impl MailboxQueue {
         vec.extend_from_slice(entries);
         Self {
             entries: vec,
-            markers: markers.iter().any(|m| m.active).then(|| Box::new(markers)),
+            markers: markers
+                .iter()
+                .any(|m| m.active())
+                .then(|| Box::new(markers)),
             unread_count,
             prio_count,
             side: None,
@@ -899,7 +933,10 @@ impl MailboxQueue {
 
     /// Replaces the receive-marker slots, as when restoring a checkpoint.
     pub fn set_markers(&mut self, markers: [RecvMarkerSlot; RECV_MARKER_SLOTS]) {
-        self.markers = markers.iter().any(|m| m.active).then(|| Box::new(markers));
+        self.markers = markers
+            .iter()
+            .any(|m| m.active())
+            .then(|| Box::new(markers));
     }
 
     fn markers_mut(&mut self) -> &mut [RecvMarkerSlot; RECV_MARKER_SLOTS] {
@@ -913,13 +950,13 @@ impl MailboxQueue {
             .as_deref_mut()
             .into_iter()
             .flatten()
-            .filter(|m| m.active)
+            .filter(|m| m.active())
     }
 
     fn has_active_marker(&self) -> bool {
         self.markers
             .as_deref()
-            .is_some_and(|markers| markers.iter().any(|m| m.active))
+            .is_some_and(|markers| markers.iter().any(|m| m.active()))
     }
 
     /// The number of priority messages queued ahead of the ordinary unread ones.
@@ -1278,15 +1315,15 @@ impl MailboxQueue {
         let abs_idx = self.entries.len() as u32;
         self.markers_mut()[slot & 3] = RecvMarkerSlot {
             abs_idx,
-            active: true,
-            ..RecvMarkerSlot::default()
+            flags_and_hi: MARKER_ACTIVE_BIT,
+            ref_id: 0,
         };
     }
 
     #[inline(always)]
     pub fn recv_set(&self, slot: usize, msg_head: u32, save_cursor: &mut u32) {
         let m = self.markers()[slot & 3];
-        if m.active {
+        if m.active() {
             *save_cursor = m.abs_idx.saturating_sub(msg_head);
         }
     }
@@ -1296,55 +1333,62 @@ impl MailboxQueue {
     pub fn reserve_marker(&mut self) -> usize {
         let abs_idx = self.entries.len() as u32;
         let markers = self.markers_mut();
-        let slot = markers.iter().position(|m| !m.active).unwrap_or(0);
+        let slot = markers.iter().position(|m| !m.active()).unwrap_or(0);
         markers[slot] = RecvMarkerSlot {
             abs_idx,
-            active: true,
-            ..RecvMarkerSlot::default()
+            flags_and_hi: MARKER_ACTIVE_BIT,
+            ref_id: 0,
         };
         slot
     }
 
-    /// OTP 29 `recv_marker_bind`: associates `ref_id` with a reserved marker slot.
+    /// OTP 29 `recv_marker_bind`: associates `ref_parts` `(payload, word1)` with a reserved marker slot.
     #[inline]
-    pub fn bind_marker(&mut self, slot: usize, ref_id: u64) {
+    pub fn bind_marker(&mut self, slot: usize, ref_parts: (u32, u64)) {
         if let Some(m) = self
             .markers
             .as_deref_mut()
             .map(|markers| &mut markers[slot & 3])
-            && m.active
+            && m.active()
         {
-            m.bound = true;
-            m.ref_id = ref_id;
+            m.flags_and_hi =
+                MARKER_ACTIVE_BIT | MARKER_BOUND_BIT | (ref_parts.0 & MARKER_REF_HI_MASK);
+            m.ref_id = ref_parts.1;
         }
     }
 
-    /// The marker bound to exactly `ref_id`, if any.
-    fn marker_bound_to(&mut self, ref_id: u64) -> Option<&mut RecvMarkerSlot> {
+    /// The marker bound to exactly `ref_parts`, if any.
+    fn marker_bound_to(&mut self, ref_parts: (u32, u64)) -> Option<&mut RecvMarkerSlot> {
+        let target = (ref_parts.0 & MARKER_REF_HI_MASK, ref_parts.1);
         self.active_markers_mut()
-            .find(|m| m.bound && m.ref_id == ref_id)
+            .find(|m| m.bound() && m.ref_parts() == target)
     }
 
-    /// OTP 29 `recv_marker_use`: jumps `save_cursor` directly to `ref_id`'s reserved position
+    /// OTP 29 `recv_marker_use`: jumps `save_cursor` directly to `ref_parts`'s reserved position
     /// (unless priority messages are queued ahead of it!). A reference no marker is bound to
     /// leaves the cursor alone.
     #[inline]
-    pub fn use_marker_by_ref(&mut self, ref_id: u64, msg_head: u32, save_cursor: &mut u32) {
+    pub fn use_marker_by_ref(
+        &mut self,
+        ref_parts: (u32, u64),
+        msg_head: u32,
+        save_cursor: &mut u32,
+    ) {
         if self.prio_count > 0 {
             *save_cursor = 0;
             return;
         }
-        if let Some(m) = self.marker_bound_to(ref_id) {
+        if let Some(m) = self.marker_bound_to(ref_parts) {
             *save_cursor = m.abs_idx.saturating_sub(msg_head);
         }
     }
 
-    /// OTP 29 `recv_marker_clear`: releases `ref_id`'s marker slot. A reference no marker is
+    /// OTP 29 `recv_marker_clear`: releases `ref_parts`'s marker slot. A reference no marker is
     /// bound to leaves every slot alone.
     #[inline]
-    pub fn clear_marker_by_ref(&mut self, ref_id: u64, msg_head: &mut u32) {
-        if let Some(m) = self.marker_bound_to(ref_id) {
-            m.active = false;
+    pub fn clear_marker_by_ref(&mut self, ref_parts: (u32, u64), msg_head: &mut u32) {
+        if let Some(m) = self.marker_bound_to(ref_parts) {
+            m.set_active(false);
         }
         self.reclaim_if_drained(msg_head);
     }
@@ -5242,8 +5286,9 @@ mod tests {
 
     #[test]
     fn receive_markers_match_the_whole_bound_reference() {
-        // Three references that share their low 16 bits.
-        let (first, second, third) = (0x1_0007, 0x2_0007, 0x3_0007);
+        // References sharing low 16 bits, plus a pair sharing all 64 `word1` bits
+        // and differing only in the upper 18-bit `HDR_LOCAL_REF` header payload.
+        let (first, second, third) = ((0, 0x1_0007), (0, 0x2_0007), (1, 0x1_0007));
         let mut mailbox = MailboxQueue::new();
         let mut head = 0;
         let first_slot = mailbox.reserve_marker();
@@ -5259,15 +5304,19 @@ mod tests {
         let mut cursor = 0;
         mailbox.use_marker_by_ref(first, head, &mut cursor);
         assert_eq!(cursor, 0, "the receive for `first` starts before its reply");
+        mailbox.use_marker_by_ref(third, head, &mut cursor);
+        assert_eq!(cursor, 2, "distinct header payload must not alias `first`");
+        mailbox.clear_marker_by_ref(third, &mut head);
+        assert!(mailbox.markers()[first_slot].active());
 
         // A reserved but unbound slot answers no reference.
         let reserved = mailbox.reserve_marker();
         mailbox.markers_mut().swap(reserved, first_slot);
         cursor = 2;
-        mailbox.use_marker_by_ref(0, head, &mut cursor);
+        mailbox.use_marker_by_ref((0, 0), head, &mut cursor);
         assert_eq!(cursor, 2);
-        mailbox.clear_marker_by_ref(0, &mut head);
-        assert!(mailbox.markers()[first_slot].active);
+        mailbox.clear_marker_by_ref((0, 0), &mut head);
+        assert!(mailbox.markers()[first_slot].active());
     }
 
     #[test]

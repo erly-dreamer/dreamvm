@@ -28,8 +28,8 @@ use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
 use dreamvm_core_heap::region::{HeapErr, HeapMut};
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW, HDR_LOCAL_REF,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+    ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW, HDR_SUBTAG_MASK,
+    HDR_TUPLE, RawWord, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
 
 pub use crate::types::{
@@ -3964,11 +3964,7 @@ fn end_of_table_word(atoms: &AtomTable) -> RawWord {
 #[inline(always)]
 fn read_local_ref_id(heap: &HeapMut<'_>, w: RawWord) -> Option<u64> {
     let tail = heap.object_tail(w, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-        return None;
-    }
-    tail.get(1).map(|rw| rw.0)
+    dreamvm_core_word::decode_vm_local_ref_id(tail.first()?.0, tail.get(1)?.0)
 }
 
 #[inline(always)]

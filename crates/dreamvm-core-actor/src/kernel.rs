@@ -30,8 +30,8 @@ use dreamvm_core_heap::{
 };
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PORT, ATOM_PROCESS, AtomTable,
-    BrandWord, HDR_COLD_HANDLE, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED,
-    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
+    BrandWord, HDR_COLD_HANDLE, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED, SPACE_LITERAL,
+    SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::io_port_driver::{PortCmdResult, PortNotice};
@@ -126,11 +126,23 @@ pub fn read_local_ref_id(heap: &RegionOwner, w: RawWord) -> Option<u64> {
         let s = read.space_slice(w.0);
         let idx = w.ptr_index();
         let hdr = s.get(idx)?.0;
-        if (hdr & HDR_SUBTAG_MASK) == HDR_LOCAL_REF {
-            Some(s.get(idx + 1)?.0)
-        } else {
-            None
-        }
+        let w1 = s.get(idx + 1)?.0;
+        dreamvm_core_word::decode_vm_local_ref_id(hdr, w1)
+    })
+    .flatten()
+}
+
+#[inline]
+pub fn read_local_ref_parts(heap: &RegionOwner, w: RawWord) -> Option<(u32, u64)> {
+    if w.tag() != TAG_BOXED {
+        return None;
+    }
+    heap.with_turn_read(w, |read, _| {
+        let s = read.space_slice(w.0);
+        let idx = w.ptr_index();
+        let hdr = s.get(idx)?.0;
+        let w1 = s.get(idx + 1)?.0;
+        dreamvm_core_word::decode_local_ref_parts(hdr, w1)
     })
     .flatten()
 }
@@ -140,6 +152,21 @@ pub fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord
     let idx = owner.alloc_young(2);
     owner.young[idx] = RawWord::local_ref_header();
     owner.young[idx + 1] = RawWord(ref_id);
+    RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
+}
+
+#[inline]
+pub fn alloc_local_ref_parts_on_owner(owner: &mut RegionOwner, parts: (u32, u64)) -> RawWord {
+    let idx = owner.alloc_young(2);
+    owner.young[idx] = RawWord(
+        dreamvm_core_word::HeaderWord::new(
+            dreamvm_core_word::HeaderSubtag::LocalRef,
+            0,
+            u64::from(parts.0),
+        )
+        .0,
+    );
+    owner.young[idx + 1] = RawWord(parts.1);
     RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
 }
 
@@ -5983,10 +6010,12 @@ pub fn flush_monitor_down_from_mailbox(actor: &mut Actor, mon_ref_id: u64) -> bo
                 }
                 let rs = read.space_slice(ref_w.0);
                 let r_idx = ref_w.ptr_index();
-                if (rs.get(r_idx)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-                    return Some(false);
-                }
-                Some(rs.get(r_idx + 1)?.0 == mon_ref_id)
+                Some(
+                    dreamvm_core_word::decode_vm_local_ref_id(
+                        rs.get(r_idx)?.0,
+                        rs.get(r_idx + 1)?.0,
+                    ) == Some(mon_ref_id),
+                )
             })
             .flatten()
             .unwrap_or(false);

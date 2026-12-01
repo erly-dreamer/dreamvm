@@ -56,8 +56,8 @@ use dreamvm_core_word::erly_bridge::{
     erly_pid_to_local_raw_word, local_raw_word_to_erly_pid, resolve_erly_atom,
 };
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_OK, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable,
-    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    ATOM_DOWN, ATOM_OK, AtomTable, HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable, RawWord,
+    SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 #[cfg(any(feature = "beam-core", feature = "fiber"))]
 #[allow(unused_imports)]
@@ -3522,10 +3522,9 @@ fn match_sync_call_msg(
                 }
                 let rs = read.space_slice(tag_w.0);
                 let ri = tag_w.ptr_index();
-                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-                    return None;
-                }
-                if rs.get(ri + 1)?.0 == expected_tag_ref {
+                if dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)
+                    == Some(expected_tag_ref)
+                {
                     return Some(RawMatch::Reply(*s.get(idx + 2)?));
                 }
             } else if arity == 5 && s.get(idx + 1)?.as_atom() == Some(ATOM_DOWN) {
@@ -3535,10 +3534,9 @@ fn match_sync_call_msg(
                 }
                 let rs = read.space_slice(ref_w.0);
                 let ri = ref_w.ptr_index();
-                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-                    return None;
-                }
-                if rs.get(ri + 1)?.0 == expected_mon_ref {
+                if dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)
+                    == Some(expected_mon_ref)
+                {
                     return Some(RawMatch::Down(*s.get(idx + 5)?));
                 }
             }
@@ -7726,7 +7724,8 @@ fn install_tty_select_sink(dir: &Arc<PidSlotDirectory>, atoms: &Arc<AtomTable>) 
         }) else {
             return;
         };
-        let select_ref = alloc_local_ref_on_owner(&mut owner, ready.select_ref);
+        let select_ref =
+            dreamvm_core_actor::alloc_local_ref_parts_on_owner(&mut owner, ready.select_ref);
         let Some(message) = owner.try_alloc_tuple(&[
             RawWord::atom(atoms.intern("select")),
             tty,

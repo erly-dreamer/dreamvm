@@ -470,7 +470,7 @@ pub(crate) fn impl_read_nif_3<'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_id(r.raw())) else {
+    let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_parts(r.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
     let limit = usize::try_from(limit).unwrap_or(0).min(1024);
@@ -517,7 +517,7 @@ pub(crate) fn impl_tty_select_2<'call>(
     let Some(tty) = tty_handle(env, args.first().map(|v| v.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_id(r.raw())) else {
+    let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_parts(r.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
     match input_waiter() {
@@ -876,8 +876,8 @@ pub struct TtySelect {
     pub target_pid: RawWord,
     /// The tty resource's custody; the message carries the same handle term.
     pub tty: ColdRef,
-    /// The `HDR_LOCAL_REF` id of the select reference.
-    pub select_ref: u64,
+    /// The `(payload, word1)` parts of the `HDR_LOCAL_REF` select reference.
+    pub select_ref: (u32, u64),
 }
 
 /// Delivers `{select, Tty, Ref, ready_input}` for one [`TtySelect`].
@@ -1036,14 +1036,14 @@ mod tests {
         waiter.arm(TtySelect {
             target_pid: RawWord::nil(),
             tty,
-            select_ref: 7,
+            select_ref: (0, 7),
         });
         assert!(!waiter.deliver(None));
 
         let delivered = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&delivered);
         let sink: TtySelectSink = Arc::new(move |ready: TtySelect| {
-            seen.store(ready.select_ref as usize, Ordering::SeqCst);
+            seen.store(ready.select_ref.1 as usize, Ordering::SeqCst);
         });
         assert!(waiter.deliver(Some(&sink)));
         assert_eq!(delivered.load(Ordering::SeqCst), 7);

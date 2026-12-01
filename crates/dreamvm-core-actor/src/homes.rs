@@ -2141,9 +2141,9 @@ fn extract_down_monitor_ref(msg: &DetachedTerm) -> Option<u64> {
         return None;
     }
     let ri = ref_w.ptr_index();
-    ((slab.words.get(ri)?.0 & HDR_SUBTAG_MASK) == dreamvm_core_word::HDR_LOCAL_REF)
-        .then(|| slab.words.get(ri + 1).map(|w| w.0))
-        .flatten()
+    let hdr = slab.words.get(ri)?.0;
+    let w1 = slab.words.get(ri + 1)?.0;
+    dreamvm_core_word::decode_vm_local_ref_id(hdr, w1)
 }
 
 /// What the scheduler hands its thread: mailbox messages, apply outcomes, and

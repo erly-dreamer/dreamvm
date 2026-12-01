@@ -29,7 +29,7 @@ use dreamvm_core_actor::{
 use dreamvm_core_heap::{OriginAlloc, Processes, TurnRead};
 use dreamvm_core_word::{
     ATOM_DOWN, ATOM_ERROR, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, AtomTable,
-    HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwnerRegistry};
 use dreamvm_resources::native_panic::CaughtDispatch;
@@ -1228,10 +1228,7 @@ fn local_ref_id(read: &TurnRead<'_, '_>, word: RawWord) -> Option<u64> {
     }
     let s = read.space_slice(word.0);
     let idx = word.ptr_index();
-    if (s.get(idx)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-        return None;
-    }
-    Some(s.get(idx + 1)?.0)
+    dreamvm_core_word::decode_vm_local_ref_id(s.get(idx)?.0, s.get(idx + 1)?.0)
 }
 
 fn flush_alias_reply_from_mailbox(actor: &mut Actor, alias_ref: u64) {

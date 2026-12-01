@@ -39,7 +39,7 @@ use dreamvm_core_actor::{
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_NORMAL, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_TUPLE,
+    ATOM_NORMAL, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_TUPLE,
     erly_bridge::erly_pid_to_local_raw_word,
 };
 use dreamvm_nif::imports::{
@@ -1967,10 +1967,7 @@ fn reply_alias<'turn>(
         }
         let words = read.space_slice(raw.0);
         let idx = raw.ptr_index();
-        words
-            .get(idx)
-            .filter(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)?;
-        words.get(idx + 1).map(|w| w.0)
+        dreamvm_core_word::decode_vm_local_ref_id(words.get(idx)?.0, words.get(idx + 1)?.0)
     };
     if let Some(id) = local_ref(tag) {
         return Some(id);

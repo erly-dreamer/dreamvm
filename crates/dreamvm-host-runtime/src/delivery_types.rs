@@ -11,8 +11,8 @@ use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_size};
 use dreamvm_core_word::{
-    ATOM_DOWN, AtomTable, BrandWord, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable,
-    RawWord, TAG_BOXED, TAG_TUPLE,
+    ATOM_DOWN, AtomTable, BrandWord, HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable, RawWord,
+    TAG_BOXED, TAG_TUPLE,
 };
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::core_codec::{
@@ -987,12 +987,7 @@ fn local_ref_id<'turn>(
     if raw.tag() == TAG_BOXED {
         let rs = read.space_slice(raw.0);
         let ri = raw.ptr_index();
-        if rs
-            .get(ri)
-            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
-        {
-            return rs.get(ri + 1).map(|w| w.0);
-        }
+        return dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0);
     }
     None
 }

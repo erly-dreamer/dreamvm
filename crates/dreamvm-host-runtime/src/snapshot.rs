@@ -52,7 +52,7 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 6;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 7;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -2576,8 +2576,7 @@ fn encode_actor_meta(out: &mut Vec<u8>, a: &ActorBootRecord) {
     write_words(out, &a.mailbox_entries);
     for m in &a.mailbox_markers {
         write_u32(out, m.abs_idx);
-        write_bool(out, m.active);
-        write_bool(out, m.bound);
+        write_u32(out, m.flags_and_hi);
         write_u64(out, m.ref_id);
     }
     write_u32(out, a.mailbox_unread_count);
@@ -2722,8 +2721,7 @@ fn decode_actor_meta(
     let mut mailbox_markers = [RecvMarkerSlot::default(); RECV_MARKER_SLOTS];
     for m in &mut mailbox_markers {
         m.abs_idx = cur.read_u32()?;
-        m.active = cur.read_bool()?;
-        m.bound = cur.read_bool()?;
+        m.flags_and_hi = cur.read_u32()?;
         m.ref_id = cur.read_u64()?;
     }
     let mailbox_unread_count = cur.read_u32()?;

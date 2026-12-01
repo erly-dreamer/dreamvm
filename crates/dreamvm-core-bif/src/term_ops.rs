@@ -34,9 +34,9 @@ use dreamvm_core_heap::region::{
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_EXTERNAL_ID, HDR_FLATMAP,
-    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_REFC_BIN,
-    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, RawWord,
-    SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN,
+    HDR_SUBTAG_MASK, HDR_TUPLE, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, RawWord, SMALL_MAX,
+    SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::registry::CoreBifEnv;
@@ -465,7 +465,16 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         let [header, id, ..] = tail else {
             return None;
         };
-        ((header.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF).then_some(id.0)
+        dreamvm_core_word::decode_vm_local_ref_id(header.0, id.0)
+    }
+
+    #[inline]
+    pub fn local_ref_parts(&self, raw: RawWord) -> Option<(u32, u64)> {
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let [header, id, ..] = tail else {
+            return None;
+        };
+        dreamvm_core_word::decode_local_ref_parts(header.0, id.0)
     }
 
     #[inline]

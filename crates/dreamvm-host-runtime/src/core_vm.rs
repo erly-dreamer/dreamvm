@@ -4062,7 +4062,8 @@ fn install_tty_select_sink(
         }) else {
             return;
         };
-        let select_ref = dreamvm_core_actor::alloc_local_ref_on_owner(&mut owner, ready.select_ref);
+        let select_ref =
+            dreamvm_core_actor::alloc_local_ref_parts_on_owner(&mut owner, ready.select_ref);
         let Some(message) = owner.try_alloc_tuple(&[
             RawWord::atom(atoms.intern("select")),
             tty,
@@ -5420,11 +5421,7 @@ fn extract_gen_reply_alias_ref(read: &TurnRead<'_, '_>, raw_tag: RawWord) -> Opt
         }
         let s = read.space_slice(w.0);
         let i = w.ptr_index();
-        if (s.get(i)?.0 & dreamvm_core_word::HDR_SUBTAG_MASK) == HDR_LOCAL_REF {
-            s.get(i + 1).map(|v| v.0)
-        } else {
-            None
-        }
+        dreamvm_core_word::decode_vm_local_ref_id(s.get(i)?.0, s.get(i + 1)?.0)
     };
     if let Some(id) = read_ref(raw_tag) {
         return Some(id);

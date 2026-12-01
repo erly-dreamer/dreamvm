@@ -972,6 +972,9 @@ pub fn emit_beam_send_with_opts(
             return Ok(SentMessage::uncharged("ok"));
         }
     }
+    if crate::beam_ops::eval_type_test(env.heap, dreamvm_core_code::TypeTestKind::Reference, dst) {
+        return Ok(SentMessage::uncharged("ok"));
+    }
     Err(ATOM_BADARG)
 }
 
@@ -1630,6 +1633,14 @@ fn eval_send_exit_signal_bif(
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                 let _ = subs.dist_exit_remote(env.self_pid, target, reason, env.heap, atoms);
             }
+            Ok(RawWord::atom(ATOM_TRUE))
+        }
+        _ if crate::beam_ops::eval_type_test(
+            env.heap,
+            dreamvm_core_code::TypeTestKind::Reference,
+            target,
+        ) =>
+        {
             Ok(RawWord::atom(ATOM_TRUE))
         }
         _ => Err(raise_bif_error_with_frame(
@@ -2809,7 +2820,12 @@ pub fn try_eval_kernel_bif<'code>(
             Some(Ok(ref_w))
         }
         ("unalias", 1) => {
-            let Some(alias_id) = read_local_ref_id(env.heap, env.regs[0]) else {
+            let r0 = env.regs[0];
+            if !crate::beam_ops::eval_type_test(
+                env.heap,
+                dreamvm_core_code::TypeTestKind::Reference,
+                r0,
+            ) {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -2817,11 +2833,10 @@ pub fn try_eval_kernel_bif<'code>(
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
                 )));
-            };
-            let was_active = env
-                .cold_suspended
-                .as_mut()
-                .and_then(|c| {
+            }
+            let was_active = read_local_ref_id(env.heap, r0)
+                .and_then(|alias_id| {
+                    let c = env.cold_suspended.as_mut()?;
                     let pos = c.active_aliases.iter().position(|&r| r == alias_id)?;
                     c.active_aliases.swap_remove(pos);
                     c.monitor_reply_demonitor.retain(|&(r, _)| r != alias_id);
@@ -3144,9 +3159,11 @@ pub fn try_eval_kernel_bif<'code>(
         ("monitor_node", 2 | 3) => Some(eval_monitor_node_bif(env, kctx, pc, *reds, arity)),
         ("spawn_request_abandon", 1) => {
             let r0 = env.regs[0];
-            let is_ref = read_local_ref_id(env.heap, r0).is_some()
-                || external_id_kind_of(env.heap, r0)
-                    == Some(dreamvm_core_heap::etf_wire::EXT_KIND_REF);
+            let is_ref = crate::beam_ops::eval_type_test(
+                env.heap,
+                dreamvm_core_code::TypeTestKind::Reference,
+                r0,
+            );
             if !is_ref {
                 return Some(Err(raise_beam_error(
                     env,
@@ -3649,7 +3666,7 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
         ("dreamvm_internal", "connect_node", 2) => {
             let (Some(node_atom), Some(ref_id)) = (
                 env.regs[0].as_atom(),
-                extract_local_ref_id(env.heap, env.regs[1]),
+                read_local_ref_id(env.heap, env.regs[1]),
             ) else {
                 return Some(Err(raise_beam_error(
                     env,
@@ -3698,7 +3715,7 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                 bool_arg(env.regs[4]),
                 bool_arg(env.regs[5]),
                 bool_arg(env.regs[6]),
-                extract_local_ref_id(env.heap, env.regs[7]),
+                read_local_ref_id(env.heap, env.regs[7]),
             ) {
                 (
                     Some(name_atom),
@@ -5556,22 +5573,6 @@ fn drain_quiescent_in_turn_messages(env: &mut InterpTurnEnv<'_, '_>, kctx: &Kern
     }
 }
 
-fn extract_local_ref_id(heap: &RegionOwner, w: RawWord) -> Option<u64> {
-    if w.tag() != TAG_BOXED {
-        return None;
-    }
-    heap.with_turn_read(w, |read, _| {
-        let s = read.space_slice(w.0);
-        let idx = w.ptr_index();
-        let hdr = s.get(idx)?.0;
-        if (hdr & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_LOCAL_REF {
-            return None;
-        }
-        Some(s.get(idx + 1)?.0)
-    })
-    .flatten()
-}
-
 /// The last millisecond of OTP's internal monotonic clock on a 64-bit build with
 /// a nanosecond time unit (`ERTS_MONOTONIC_END` in `erl_time.h`).
 const MONOTONIC_END_MS: i64 = 9_223_372_036_000;
@@ -5783,7 +5784,7 @@ fn eval_cancel_or_read_timer_bif<'code>(
         }
     }
 
-    let rem_opt = extract_local_ref_id(env.heap, tref).and_then(|id| {
+    let rem_opt = read_local_ref_id(env.heap, tref).and_then(|id| {
         if is_cancel {
             kctx.dir.cancel_bif_timer(id)
         } else {
@@ -8390,7 +8391,7 @@ fn is_unmonitored_local_ref(
         return false;
     };
     match hdr & HDR_SUBTAG_MASK {
-        dreamvm_core_word::HDR_COLD_HANDLE => true,
+        dreamvm_core_word::HDR_LOCAL_REF | dreamvm_core_word::HDR_COLD_HANDLE => true,
         dreamvm_core_word::HDR_EXTERNAL_ID => {
             dreamvm_core_word::HeaderWord(hdr).flags() & 0b11
                 == dreamvm_core_heap::etf_wire::EXT_KIND_REF

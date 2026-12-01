@@ -18,8 +18,8 @@ use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_ERROR, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    ATOM_DOWN, ATOM_ERROR, AtomTable, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_resources::native_panic::CaughtDispatch;
 
@@ -1398,10 +1398,8 @@ fn try_match_pending_call_msg(
                 }
                 let rs = read.space_slice(tag_w.0);
                 let ri = tag_w.ptr_index();
-                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-                    return None;
-                }
-                let ref_id = rs.get(ri + 1)?.0;
+                let ref_id =
+                    dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)?;
                 let pos = active_calls.iter().position(|c| c.alias_ref == ref_id)?;
                 return Some(CallMatch::Reply {
                     call_idx: pos,
@@ -1415,10 +1413,8 @@ fn try_match_pending_call_msg(
                 }
                 let rs = read.space_slice(ref_w.0);
                 let ri = ref_w.ptr_index();
-                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-                    return None;
-                }
-                let ref_id = rs.get(ri + 1)?.0;
+                let ref_id =
+                    dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)?;
                 let pos = active_calls.iter().position(|c| c.mon_ref == ref_id)?;
                 return Some(CallMatch::Down {
                     call_idx: pos,
@@ -1483,10 +1479,10 @@ fn flush_alias_reply_from_mailbox(actor: &mut Actor, alias_ref: u64) {
                 }
                 let rs = read.space_slice(tag_w.0);
                 let ri = tag_w.ptr_index();
-                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-                    return Some(false);
-                }
-                Some(rs.get(ri + 1)?.0 == alias_ref)
+                Some(
+                    dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)
+                        == Some(alias_ref),
+                )
             })
             .flatten()
             .unwrap_or(false);

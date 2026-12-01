@@ -9206,21 +9206,8 @@ pub fn execute_beam_mfa(
 // ============================================================================
 
 #[inline]
-pub fn read_local_ref_id(heap: &RegionOwner, w: RawWord) -> Option<u64> {
-    if w.tag() != TAG_BOXED {
-        return None;
-    }
-    heap.with_turn_read(w, |read, _| {
-        let s = read.space_slice(w.0);
-        let idx = w.ptr_index();
-        let hdr = s.get(idx)?.0;
-        if (hdr & HDR_SUBTAG_MASK) == HDR_LOCAL_REF {
-            s.get(idx + 1).map(|v| v.0)
-        } else {
-            None
-        }
-    })
-    .flatten()
+pub fn read_local_ref_parts(heap: &RegionOwner, w: RawWord) -> Option<(u32, u64)> {
+    dreamvm_core_actor::read_local_ref_parts(heap, w)
 }
 
 pub fn exec_recv_marker(env: &mut InterpTurnEnv<'_, '_>, insn: Insn) {
@@ -9237,23 +9224,24 @@ pub fn exec_recv_marker(env: &mut InterpTurnEnv<'_, '_>, insn: Insn) {
         1 => {
             let m_w = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
             let r_w = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
-            if let (Some(slot), Some(ref_id)) = (m_w.as_small(), read_local_ref_id(env.heap, r_w))
+            if let (Some(slot), Some(ref_parts)) =
+                (m_w.as_small(), read_local_ref_parts(env.heap, r_w))
                 && slot >= 0
             {
-                env.mailbox.bind_marker(slot as usize, ref_id);
+                env.mailbox.bind_marker(slot as usize, ref_parts);
             }
         }
         2 => {
             let r_w = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
-            if let Some(ref_id) = read_local_ref_id(env.heap, r_w) {
+            if let Some(ref_parts) = read_local_ref_parts(env.heap, r_w) {
                 env.mailbox
-                    .use_marker_by_ref(ref_id, *env.msg_head, env.save_cursor);
+                    .use_marker_by_ref(ref_parts, *env.msg_head, env.save_cursor);
             }
         }
         _ => {
             let r_w = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
-            if let Some(ref_id) = read_local_ref_id(env.heap, r_w) {
-                env.mailbox.clear_marker_by_ref(ref_id, env.msg_head);
+            if let Some(ref_parts) = read_local_ref_parts(env.heap, r_w) {
+                env.mailbox.clear_marker_by_ref(ref_parts, env.msg_head);
             }
         }
     }

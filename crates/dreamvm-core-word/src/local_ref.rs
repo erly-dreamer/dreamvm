@@ -52,6 +52,37 @@ pub const fn local_ref_from_numbers(numbers: [u32; 3]) -> Option<(u64, u64)> {
     Some(((n2 >> 14) as u64, word1))
 }
 
+/// Returns the 64-bit VM-minted reference ID when `hdr` is an unshifted
+/// `HDR_LOCAL_REF` (`flags == 0 && payload == 0`, matching [`crate::RawWord::local_ref_header`]).
+///
+/// Rejects references whose header carries upper OTP reference bits (`payload != 0`,
+/// such as `list_to_ref/1` or `binary_to_term/1` inputs with `n2 >= 2^14`), so a
+/// distinct 82-bit reference can never alias a VM-minted monitor, alias, timer,
+/// ETS table, or trace-session handle.
+#[inline(always)]
+#[must_use]
+pub const fn decode_vm_local_ref_id(hdr: u64, word1: u64) -> Option<u64> {
+    if hdr == crate::RawWord::local_ref_header().0 {
+        Some(word1)
+    } else {
+        None
+    }
+}
+
+/// Returns `(payload, word1)` for any `HDR_LOCAL_REF` header (`flags == 0`),
+/// preserving all 82 bits of OTP's three-word local reference identity.
+#[inline(always)]
+#[must_use]
+pub const fn decode_local_ref_parts(hdr: u64, word1: u64) -> Option<(u32, u64)> {
+    if (hdr & 0x7FFF) == crate::HDR_LOCAL_REF {
+        let payload = hdr >> 15;
+        if payload < (1 << 18) {
+            return Some((payload as u32, word1));
+        }
+    }
+    None
+}
+
 /// Ids a thread takes from the process-wide counter at a time.
 const BLOCK: u64 = 1 << 12;
 
@@ -206,6 +237,26 @@ mod tests {
         let key = |n: [u32; 3]| (n[2], n[1], n[0]);
         assert!(key(local_ref_numbers(0, u64::MAX)) < key(local_ref_numbers(1, 0)));
         assert!(key(local_ref_numbers(0, 1 << 18)) > key(local_ref_numbers(0, (1 << 18) - 1)));
+    }
+
+    #[test]
+    fn decode_helpers_reject_forged_upper_payload_for_vm_handles() {
+        let vm_hdr = crate::RawWord::local_ref_header().0;
+        let forged_hdr = crate::HeaderWord::new(crate::HeaderSubtag::LocalRef, 0, 1).0;
+        let alias_word1 = (1_u64 << 63) | 42;
+        assert_eq!(
+            decode_vm_local_ref_id(vm_hdr, alias_word1),
+            Some(alias_word1)
+        );
+        assert_eq!(decode_vm_local_ref_id(forged_hdr, alias_word1), None);
+        assert_eq!(
+            decode_local_ref_parts(vm_hdr, alias_word1),
+            Some((0, alias_word1))
+        );
+        assert_eq!(
+            decode_local_ref_parts(forged_hdr, alias_word1),
+            Some((1, alias_word1))
+        );
     }
 
     #[test]

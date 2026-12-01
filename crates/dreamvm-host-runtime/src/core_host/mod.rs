@@ -13,8 +13,7 @@ pub use dreamvm_core_actor::GenCallFrom;
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::region::TurnRead;
 use dreamvm_core_word::{
-    BrandWord, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_TUPLE,
+    BrandWord, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 pub use gen_server::{
     CoreCallReply, CoreCastAction, CoreDeferredReply, CoreServiceCtx, CoreServiceInitCtx,
@@ -106,7 +105,9 @@ pub fn core_host_decode_gen_reply_probe<'a, 'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    if (ref_words[0].0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF || ref_words[1].0 != expected_alias_ref {
+    if dreamvm_core_word::decode_vm_local_ref_id(ref_words[0].0, ref_words[1].0)
+        != Some(expected_alias_ref)
+    {
         return BifRet::err(BifErr::BadKey);
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(tup[2]))

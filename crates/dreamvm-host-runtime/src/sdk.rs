@@ -30,8 +30,8 @@ use dreamvm_core_code::{
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_NORMAL, ATOM_UNDEFINED, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG,
-    TAG_BOXED, TAG_TUPLE, erly_bridge::erly_pid_to_local_raw_word,
+    ATOM_NORMAL, ATOM_UNDEFINED, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
+    TAG_TUPLE, erly_bridge::erly_pid_to_local_raw_word,
 };
 #[cfg(feature = "fiber")]
 pub use dreamvm_fiber::Fiber;
@@ -12260,12 +12260,7 @@ fn extract_ref_or_alias<'turn>(
     if raw.tag() == TAG_BOXED {
         let rs = read.space_slice(raw.0);
         let ri = raw.ptr_index();
-        if rs
-            .get(ri)
-            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
-        {
-            return rs.get(ri + 1).map(|w| w.0);
-        }
+        return dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0);
     } else if raw.tag() == dreamvm_core_word::TAG_CONS
         && let Some(a_atom) = alias_atom
         && let Some((head, tail)) = read.as_cons(bw)
@@ -12283,12 +12278,7 @@ fn extract_ref_or_alias<'turn>(
         if candidate.raw().tag() == TAG_BOXED {
             let rs = read.space_slice(candidate.raw().0);
             let ri = candidate.raw().ptr_index();
-            if rs
-                .get(ri)
-                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
-            {
-                return rs.get(ri + 1).map(|w| w.0);
-            }
+            return dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0);
         }
     }
     None

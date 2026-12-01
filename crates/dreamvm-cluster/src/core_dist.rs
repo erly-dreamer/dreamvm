@@ -27,9 +27,9 @@ use dreamvm_core_heap::etf_wire::{
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::{BinBacking, TurnRead, alloc_tracked_bin_box};
 use dreamvm_core_word::{
-    AtomTable, HDR_EXTERNAL_ID, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag,
-    HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord,
+    NodeIdentityTable, NodeSlot, RawWord, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
+    TAG_OVERFLOW, TAG_TUPLE,
 };
 use erly_dist::{DFlag, DFlags, NodeDownReason};
 
@@ -4680,7 +4680,7 @@ fn read_slab_u64(slab: &DetachedEtfSlab, word: RawWord) -> Option<u64> {
 }
 
 fn read_slab_local_ref_id(slab: &DetachedEtfSlab, word: RawWord) -> Option<u64> {
-    read_slab_local_ref_parts(slab, word).map(|(w1, _)| w1)
+    read_slab_local_ref_parts(slab, word).and_then(|(w1, id2)| (id2 == 0).then_some(w1))
 }
 
 fn read_slab_local_ref_parts(slab: &DetachedEtfSlab, word: RawWord) -> Option<(u64, u32)> {
@@ -4689,11 +4689,9 @@ fn read_slab_local_ref_parts(slab: &DetachedEtfSlab, word: RawWord) -> Option<(u
     }
     let idx = word.ptr_index();
     let hdr = slab.words.get(idx)?.0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-        return None;
-    }
-    let id2 = RawWord::header_payload(hdr) as u32;
-    Some((slab.words.get(idx + 1)?.0, id2))
+    let w1 = slab.words.get(idx + 1)?.0;
+    let (id2, w1) = dreamvm_core_word::decode_local_ref_parts(hdr, w1)?;
+    Some((w1, id2))
 }
 
 fn read_external_pid_parts(

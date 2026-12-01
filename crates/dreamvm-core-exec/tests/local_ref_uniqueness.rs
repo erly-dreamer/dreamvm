@@ -20,7 +20,7 @@ use dreamvm_core_exec::SimCluster;
 use dreamvm_core_word::{AtomTable, RawWord};
 
 const PEER_SRC: &str = r#"-module(local_ref_peer).
--export([run/1]).
+-export([run/1, high_payload_isolation/0]).
 
 run(N) ->
     Self = self(),
@@ -41,6 +41,39 @@ collisions(0, _Kernel, Acc) -> Acc;
 collisions(N, Kernel, Acc) ->
     Ref = make_ref(),
     collisions(N - 1, Kernel, Acc + length([K || K <- Kernel, K =:= Ref])).
+
+flip_n2_bit14(Ref) ->
+    Bin = term_to_binary(Ref),
+    PrefixLen = byte_size(Bin) - 4,
+    <<Prefix:PrefixLen/binary, N2:32/big>> = Bin,
+    binary_to_term(<<Prefix/binary, (N2 bxor (1 bsl 14)):32/big>>).
+
+high_payload_isolation() ->
+    Child = spawn(fun() -> receive stop -> ok end end),
+    Mon = erlang:monitor(process, Child),
+    FakeMon = flip_n2_bit14(Mon),
+    false = (FakeMon =:= Mon),
+    false = erlang:demonitor(FakeMon, [info]),
+    true = erlang:demonitor(Mon, [info]),
+    Child ! stop,
+
+    Timer = erlang:start_timer(600000, self(), tick),
+    FakeTimer = flip_n2_bit14(Timer),
+    false = erlang:cancel_timer(FakeTimer),
+    true = is_integer(erlang:cancel_timer(Timer)),
+
+    Alias = erlang:alias(),
+    FakeAlias = flip_n2_bit14(Alias),
+    false = erlang:unalias(FakeAlias),
+    FakeAlias ! {forged, 1},
+    Alias ! {genuine, 2},
+    Msg = receive M -> M after 0 -> none end,
+    true = erlang:unalias(Alias),
+    Extra = receive M2 -> M2 after 0 -> none end,
+    case {Msg, Extra} of
+        {{genuine, 2}, none} -> ok;
+        Other -> {failed, Other}
+    end.
 "#;
 
 fn peer_beam() -> Vec<u8> {
@@ -85,5 +118,26 @@ fn make_ref_never_mints_a_kernel_reference() {
     assert!(
         matches!(result, DetachedTerm::Immediate(w) if w == RawWord::atom(atoms.intern("ok"))),
         "expected ok, got {{failed, {{Collisions, DistinctPrinted, TimerCancelled}}}}: {result:?}"
+    );
+}
+
+#[test]
+fn forged_high_payload_local_ref_never_aliases_vm_handles() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut cs = CodeServer::new();
+    cs.register_module(load_beam_module(&peer_beam(), &atoms).unwrap());
+    let mut sim = SimCluster::with_code_and_atoms(1, 12, Arc::new(cs), Arc::clone(&atoms));
+
+    let pid = sim.spawn_beam_mfa("local_ref_peer", "high_payload_isolation", &[]);
+    sim.run_until_quiescent(1_000, 100_000);
+
+    let record = sim.completed_record(pid).expect("the fixture must finish");
+    let result = record
+        .normal_return
+        .clone()
+        .unwrap_or_else(|| panic!("the fixture must return: {record:?}"));
+    assert!(
+        matches!(result, DetachedTerm::Immediate(w) if w == RawWord::atom(atoms.intern("ok"))),
+        "expected ok, got: {result:?}"
     );
 }
