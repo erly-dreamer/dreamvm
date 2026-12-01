@@ -1470,6 +1470,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-test",
  "dreamvm-test-support",
+ "dreamvm-test-toolchain",
  "erly-dist",
  "erly-epmd",
  "erly-etf",
@@ -1519,7 +1520,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-beam",
  "erly-etf",
  "erly-inspect",
@@ -1687,6 +1688,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-test",
  "dreamvm-test-support",
+ "dreamvm-test-toolchain",
  "erly-crashdump",
  "erly-dist",
  "erly-epmd",
@@ -1850,6 +1852,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-test-macro",
  "dreamvm-test-support",
+ "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
  "num-bigint",
@@ -1878,7 +1881,7 @@ dependencies = [
 name = "dreamvm-test-support"
 version = "0.1.0-dev"
 dependencies = [
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-beam",
  "erly-dist",
  "erly-epmd",
@@ -1890,6 +1893,15 @@ dependencies = [
  "rustls-pki-types",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "dreamvm-test-toolchain"
+version = "0.1.0-dev"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

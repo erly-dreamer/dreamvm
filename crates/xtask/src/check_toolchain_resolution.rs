@@ -30,7 +30,7 @@ const ENGINE_BINARIES: &[&str] = &[
 /// environment. A new test must not be added here.
 const AMBIENT_RESOLUTION_ALLOWED: &[(&str, &str)] = &[
     (
-        "crates/dreamvm-test/src/toolchain/mod.rs",
+        "crates/dreamvm-test-toolchain/src/lib.rs",
         "the resolver itself: this is the one sanctioned PATH query",
     ),
     (

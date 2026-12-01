@@ -2095,7 +2095,7 @@ impl CoreClusterNode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_test::toolchain::OtpInstallation;
+    use dreamvm_test_toolchain::OtpInstallation;
 
     fn ensure_canonical_otp() {
         if let Ok(otp) = OtpInstallation::discover() {

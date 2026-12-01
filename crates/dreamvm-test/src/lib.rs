@@ -150,7 +150,7 @@ use std::time::{Duration, Instant, SystemTime};
 use dreamvm_core_code::{CodePath, CodePathSources};
 
 pub mod harness;
-pub mod toolchain;
+pub use dreamvm_test_toolchain as toolchain;
 
 #[cfg(feature = "runtime")]
 mod cluster;

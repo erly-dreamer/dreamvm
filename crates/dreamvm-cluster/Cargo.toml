@@ -48,6 +48,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
 dreamvm-test-support = { path = "../dreamvm-test-support", features = ["epmd"] }
+dreamvm-test-toolchain = { workspace = true }
 erly-etf = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }

@@ -11524,7 +11524,7 @@ mod custody_unit_tests {
 
         let vm = Vm::start_blocking(VmConfig::new().schedulers(1)).unwrap();
         let node = vm.node();
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
         let src_dir = tempfile::tempdir().expect("tempdir");
         let erl_path = src_dir.path().join("thread_apply_mail_probe.erl");
         std::fs::write(
@@ -11974,7 +11974,7 @@ mod custody_unit_tests {
     fn thread_home_stop_blocking_does_not_deadlock() {
         use crate::{ProcessSpec, ShutdownOutcome, Vm, VmConfig};
 
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
 
         // 1. ThreadHome calls `vm.stop_blocking()` concurrently while `init:stop`
         //    already owns shutdown AND an external caller awaits `shutdown(None, true)`:
@@ -12084,7 +12084,7 @@ mod custody_unit_tests {
     fn stop_blocking_waits_for_slow_stop_hook_after_init_stop() {
         use crate::{ShutdownOutcome, Vm, VmConfig};
 
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
         let vm = Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib")))
             .expect("VM boots");
         let hook_started = Arc::new(AtomicBool::new(false));

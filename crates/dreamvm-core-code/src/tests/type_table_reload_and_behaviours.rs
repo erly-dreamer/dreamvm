@@ -34,7 +34,7 @@ use crate::type_table::{
 use crate::{CodeLoadError, CodeServer};
 use dreamvm_core_heap::{AllocCategory, Code};
 use dreamvm_core_word::AtomTable;
-use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
+use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
 
 static SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
@@ -128,7 +128,7 @@ fn compile_gleam_pkg(
         }
         std::fs::write(full, code).unwrap();
     }
-    let gleam = dreamvm_test::toolchain::gleam_executable().expect("gleam executable");
+    let gleam = dreamvm_test_toolchain::gleam_executable().expect("gleam executable");
     let out = Command::new(gleam)
         .args(["compile-package", "--target", "erlang", "--package"])
         .arg(&pkg_dir)

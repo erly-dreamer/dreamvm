@@ -2,16 +2,20 @@
 //! tests.
 //!
 //! This is test infrastructure, excluded from the production dependency
-//! graph. Add `dreamvm-test` (with `default-features = false` for toolchain-only
-//! discovery) to `[dev-dependencies]` when a test needs to resolve an OTP
-//! executable, list installed application `ebin` directories, or find one named
-//! application.
+//! graph. Add `dreamvm-test-toolchain` to `[dev-dependencies]` when a test needs
+//! to resolve an OTP executable, list installed application `ebin` directories,
+//! find one named application, or run a bounded child process. `dreamvm-test`
+//! re-exports this crate as `dreamvm_test::toolchain`.
+//!
+//! It depends on no VM crate. A VM crate's own unit tests use it directly: a
+//! dev-dependency that depends back on the VM crate, as `dreamvm-test` does,
+//! would link a second copy of that crate into its unit-test binary.
 //!
 //! # Quick start
 //!
 //! ```no_run
-//! # fn main() -> Result<(), dreamvm_test::toolchain::OtpToolchainError> {
-//! use dreamvm_test::toolchain::OtpInstallation;
+//! # fn main() -> Result<(), dreamvm_test_toolchain::OtpToolchainError> {
+//! use dreamvm_test_toolchain::OtpInstallation;
 //!
 //! let otp = OtpInstallation::discover()?;
 //! let _erlc = otp.executable("erlc")?;
@@ -66,8 +70,8 @@
 //!
 //! `dreamvm-test` is the public test facade; its `Vm::with_otp` and
 //! `otp_root` helpers build on [`OtpInstallation::discover`]. This crate
-//! exists separately so low-level crates such as `dreamvm` can reach
-//! discovery without a dependency cycle through the facade.
+//! exists separately so the VM crates' own tests can reach discovery without
+//! a dependency cycle through the facade.
 //!
 //! # Runtime stance
 //!
@@ -940,8 +944,8 @@ pub fn free_port() -> u16 {
 /// ambient daemon instead, which is the failure this type exists to prevent.
 ///
 /// ```no_run
-/// # fn main() -> Result<(), dreamvm_test::toolchain::OtpToolchainError> {
-/// use dreamvm_test::toolchain::{free_port, OtpInstallation, SpawnedEpmd};
+/// # fn main() -> Result<(), dreamvm_test_toolchain::OtpToolchainError> {
+/// use dreamvm_test_toolchain::{free_port, OtpInstallation, SpawnedEpmd};
 ///
 /// let otp = OtpInstallation::discover()?;
 /// let port = free_port();

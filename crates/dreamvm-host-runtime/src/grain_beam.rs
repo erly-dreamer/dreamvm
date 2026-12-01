@@ -7964,7 +7964,7 @@ pub(crate) mod test_vm {
     use std::process::Command;
     use std::time::Duration;
 
-    use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+    use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 
     use crate::core_vm::{CodePath, ExecOutcome, VmIsolate, VmIsolateConfig};
 

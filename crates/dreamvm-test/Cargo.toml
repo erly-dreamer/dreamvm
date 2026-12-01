@@ -24,7 +24,8 @@ runtime = [
 ]
 
 [dependencies]
-# Always-on sans-VM toolchain discovery and oracle/term-notation harness.
+# Always-on sans-VM toolchain discovery (`dreamvm-test-toolchain`) and oracle/term-notation harness.
+dreamvm-test-toolchain = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }

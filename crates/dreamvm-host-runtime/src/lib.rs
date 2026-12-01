@@ -209,3 +209,42 @@ pub use support_modules::{
 pub use support_modules::{
     ELIXIR_SUPPORT_MODULES, RUNNER_SUPPORT_MODULES, add_elixir_support_path,
 };
+
+/// This crate's unit-test binary must link the crate once. A dev-dependency that depends
+/// on this crate (as `dreamvm-test` does with its `runtime` feature, which a workspace
+/// build turns on) would link its ordinary build beside the test build: every BIF would
+/// then be registered twice and could dispatch into the copy whose state no test set up.
+/// Unit tests here take toolchain helpers from `dreamvm-test-toolchain` and fixtures from
+/// `dreamvm-test-support`, neither of which depends on the VM.
+#[cfg(all(test, feature = "beam-core"))]
+mod single_link_tests {
+    use std::collections::HashMap;
+
+    use dreamvm_core_bif::registry::CoreBifRegistration;
+
+    #[test]
+    fn the_unit_test_binary_links_this_crate_once() {
+        let mut seen: HashMap<(&str, &str, u32), usize> = HashMap::new();
+        for reg in inventory::iter::<CoreBifRegistration> {
+            if reg.native_impl == env!("CARGO_PKG_NAME") {
+                *seen
+                    .entry((reg.module, reg.function, reg.arity))
+                    .or_default() += 1;
+            }
+        }
+        // `#[bif]` functions and hand-written registrations alike.
+        for mfa in [
+            ("dreamvm_grain", "__bif_register_type__", 3),
+            ("dreamvm", "snapshot", 1),
+            ("dreamvm", "top", 0),
+            ("__dreamvm_host", "start_native_child", 6),
+        ] {
+            assert_eq!(seen.get(&mfa), Some(&1), "{mfa:?} registered once");
+        }
+        let twice: Vec<_> = seen.iter().filter(|(_, n)| **n > 1).collect();
+        assert!(
+            twice.is_empty(),
+            "BIFs registered by two copies of this crate: {twice:?}"
+        );
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "dreamvm-test-toolchain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+license.workspace = true
+description = "Locate the pinned OTP and Elixir toolchains and run bounded child processes for DREAM tests"
+
+[dependencies]
+rustix = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

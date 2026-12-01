@@ -19,9 +19,9 @@ use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::toolchain::bounded::{BoundedChild, spawn_bounded};
-use crate::toolchain::sha256::sha256_chunks;
-use crate::toolchain::{OtpInstallation, OtpToolchainError, PINNED_OTP_VERSION, scrubbed_erl};
+use crate::bounded::{BoundedChild, spawn_bounded};
+use crate::sha256::sha256_chunks;
+use crate::{OtpInstallation, OtpToolchainError, PINNED_OTP_VERSION, scrubbed_erl};
 
 /// Maximum workers spawned by [`OtpOraclePool::global`].
 const DEFAULT_MAX_WORKERS: usize = 4;

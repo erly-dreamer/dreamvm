@@ -4231,7 +4231,7 @@ mod tests {
             "-module(cinf_source_probe).\n-export([f/0]).\nf() -> ok.\n",
         )
         .unwrap();
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
         let out = Command::new(otp.executable("erlc").expect("erlc"))
             .current_dir(&src_dir)
             .arg("+no_debug_info")

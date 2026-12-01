@@ -14,7 +14,7 @@ use std::process::Command;
 
 use crate::beam_loader::{BeamLoadError, load_beam_module, load_beam_module_with_gleam_cache};
 use dreamvm_core_word::AtomTable;
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_beam::ParsedBeam;
 
 fn compile_erl(erl_path: &Path, extra_args: &[&str]) -> Vec<u8> {

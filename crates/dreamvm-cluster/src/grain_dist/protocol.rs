@@ -938,7 +938,7 @@ mod tests {
             return;
         }
 
-        let out = dreamvm_test::toolchain::output_bounded(
+        let out = dreamvm_test_toolchain::output_bounded(
             std::process::Command::new("sh")
                 .arg("-c")
                 .arg("ulimit -v 3145728 && exec \"$0\" \"$@\"")

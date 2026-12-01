@@ -478,7 +478,7 @@ pub fn elixirc_available() -> bool {
 const TOOL_WALL: Duration = Duration::from_secs(60);
 
 /// Run a toolchain command to completion inside [`TOOL_WALL`].
-fn probe_output(cmd: &mut Command) -> std::io::Result<dreamvm_test::toolchain::Run> {
+fn probe_output(cmd: &mut Command) -> std::io::Result<dreamvm_test_toolchain::Run> {
     probe_output_within(cmd, TOOL_WALL)
 }
 
@@ -490,8 +490,8 @@ fn probe_output(cmd: &mut Command) -> std::io::Result<dreamvm_test::toolchain::R
 fn probe_output_within(
     cmd: &mut Command,
     wall: Duration,
-) -> std::io::Result<dreamvm_test::toolchain::Run> {
-    let run = dreamvm_test::toolchain::try_spawn_bounded(cmd)?.wait(wall);
+) -> std::io::Result<dreamvm_test_toolchain::Run> {
+    let run = dreamvm_test_toolchain::try_spawn_bounded(cmd)?.wait(wall);
     if run.timed_out {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -503,7 +503,7 @@ fn probe_output_within(
 
 /// `epmd` has no `-version` flag: a probe is `epmd` when it exits successfully
 /// or fails with `epmd`'s own usage text.
-fn is_epmd_probe(run: &dreamvm_test::toolchain::Run) -> bool {
+fn is_epmd_probe(run: &dreamvm_test_toolchain::Run) -> bool {
     run.status.success() || run.stderr.contains("usage: epmd")
 }
 

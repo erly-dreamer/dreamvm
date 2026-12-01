@@ -1144,6 +1144,7 @@ dependencies = [
  "dreamvm-nif",
  "dreamvm-resources",
  "dreamvm-test-macro",
+ "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
  "num-bigint",
@@ -1163,6 +1164,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "dreamvm-test-toolchain"
+version = "0.1.0-dev"
+dependencies = [
+ "rustix",
+ "thiserror",
 ]
 
 [[package]]

@@ -240,6 +240,7 @@ rustix = { workspace = true }
 [dev-dependencies]
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
 dreamvm-test-support = { path = "../dreamvm-test-support", features = ["epmd"] }
+dreamvm-test-toolchain = { workspace = true }
 erly-crashdump = { workspace = true, features = ["reader", "encode"] }
 erly-dist = { workspace = true, features = ["tokio"] }
 erly-epmd = { workspace = true, features = ["tokio"] }

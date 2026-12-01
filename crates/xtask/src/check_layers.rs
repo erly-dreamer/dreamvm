@@ -69,6 +69,7 @@ pub(crate) fn layer_excluded_crates() -> HashSet<&'static str> {
         "xtask",
         "dreamvm-test-support",
         "dreamvm-test",
+        "dreamvm-test-toolchain",
         "dreamvm-test-macro",
         "linked-rustler-consumer",
         "dreamvm-bif-macro",

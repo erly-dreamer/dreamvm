@@ -55,6 +55,7 @@ members = [
     "crates/dreamvm-test",
     "crates/dreamvm-test-macro",
     "crates/dreamvm-test-support",
+    "crates/dreamvm-test-toolchain",
 ]
 
 exclude = [
@@ -76,6 +77,7 @@ repository = "https://github.com/erly-dreamer/dreamvm"
 
 [workspace.dependencies]
 dreamvm-core-word = { path = "crates/dreamvm-core-word", version = "0.1.0-dev" }
+dreamvm-test-toolchain = { path = "crates/dreamvm-test-toolchain", version = "0.1.0-dev" }
 dreamvm-core-heap = { path = "crates/dreamvm-core-heap", version = "0.1.0-dev" }
 dreamvm-core-bif = { path = "crates/dreamvm-core-bif", version = "0.1.0-dev" }
 dreamvm-core-code = { path = "crates/dreamvm-core-code", version = "0.1.0-dev" }

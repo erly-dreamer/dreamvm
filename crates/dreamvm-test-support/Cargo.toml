@@ -28,13 +28,13 @@ otp-harness = [
     "dep:erly-etf",
     "dep:erly-beam",
     "dep:tempfile",
-    "dep:dreamvm-test",
+    "dep:dreamvm-test-toolchain",
 ]
 mock = ["otp-harness"]
 mock-tokio = ["mock", "dep:tokio"]
 
 [dependencies]
-dreamvm-test = { path = "../dreamvm-test", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-test-toolchain = { workspace = true, optional = true }
 erly-beam = { workspace = true, features = ["companion"], optional = true }
 erly-dist = { workspace = true, optional = true }
 erly-epmd = { workspace = true, default-features = false, optional = true }
