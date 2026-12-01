@@ -123,47 +123,117 @@ impl SelectorList {
 
     /// Whether `id` matches any selector in the list. `memo` is shared across one query.
     pub(crate) fn matches(&self, doc: &LazyHtmlDoc, id: NodeId, memo: &mut MatchMemo) -> bool {
+        self.matches_with_depth(doc, id, memo, 0)
+    }
+
+    fn matches_with_depth(
+        &self,
+        doc: &LazyHtmlDoc,
+        id: NodeId,
+        memo: &mut MatchMemo,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_EVAL_DEPTH {
+            return false;
+        }
         self.selectors
             .iter()
-            .any(|sel| matches_from(doc, memo, sel, id, sel.chain.len() - 1, None))
+            .any(|sel| matches_from(doc, memo, None, sel, id, sel.chain.len() - 1, None, depth))
     }
 }
 
-/// Query-wide memo of `(complex selector, anchor, node, compound index)` results.
+const MAX_MEMO_ENTRIES: usize = 262_144;
+const MAX_LOCAL_HAS_MEMO_ENTRIES: usize = 65_536;
+const MAX_EVAL_DEPTH: usize = 128;
+
+type LocalAnchorMemo = HashMap<(*const ComplexSelector, NodeId, usize), bool>;
+
+/// Bounded query-wide memo of anchor-free selector match results.
 ///
-/// Every answer depends only on that key, so descendant and sibling scans,
-/// nested `:is()`/`:not()`, and `:nth-child(... of S)` filters evaluate each
-/// key once. That keeps a query polynomial in nodes times selector size.
+/// Keying only on `(selector, node, step)` — never on `:has()` anchors — keeps
+/// memory strictly linear in nodes times selector size, while prefix-OR tables
+/// for descendant and subsequent-sibling combinators keep `~` and descendant
+/// chains `O(N)` instead of `O(N^2)` / `O(M^3)`.
 #[derive(Default)]
-pub(crate) struct MatchMemo(HashMap<(*const ComplexSelector, Option<NodeId>, NodeId, usize), bool>);
+pub(crate) struct MatchMemo {
+    node_matches: HashMap<(*const ComplexSelector, NodeId, usize), bool>,
+    anc_matches: HashMap<(*const ComplexSelector, NodeId, usize), bool>,
+    sib_matches: HashMap<(*const ComplexSelector, NodeId, usize), bool>,
+    has_desc_matches: HashMap<(*const ComplexSelector, NodeId), bool>,
+}
+
+impl MatchMemo {
+    #[inline]
+    fn can_insert(&self) -> bool {
+        self.node_matches.len()
+            + self.anc_matches.len()
+            + self.sib_matches.len()
+            + self.has_desc_matches.len()
+            < MAX_MEMO_ENTRIES
+    }
+}
 
 /// Whether `chain[..=idx]` of `sel` matches with `chain[idx]` at `id`.
+#[allow(clippy::too_many_arguments)]
 fn matches_from(
     doc: &LazyHtmlDoc,
     memo: &mut MatchMemo,
+    mut local_memo: Option<&mut LocalAnchorMemo>,
     sel: &ComplexSelector,
     id: NodeId,
     idx: usize,
     anchor: Option<NodeId>,
+    depth: usize,
 ) -> bool {
-    let key = (std::ptr::from_ref(sel), anchor, id, idx);
-    if let Some(&known) = memo.0.get(&key) {
+    if depth > MAX_EVAL_DEPTH {
+        return false;
+    }
+    let key = (std::ptr::from_ref(sel), id, idx);
+    if anchor.is_none() {
+        if let Some(&known) = memo.node_matches.get(&key) {
+            return known;
+        }
+    } else if let Some(lm) = local_memo.as_deref()
+        && let Some(&known) = lm.get(&key)
+    {
         return known;
     }
-    let matched = matches_compound(doc, memo, id, &sel.chain[idx].1)
-        && matches_relation(doc, memo, sel, id, idx, anchor);
-    memo.0.insert(key, matched);
+
+    let matched = matches_compound(doc, memo, id, &sel.chain[idx].1, depth + 1)
+        && matches_relation(
+            doc,
+            memo,
+            local_memo.as_deref_mut(),
+            sel,
+            id,
+            idx,
+            anchor,
+            depth,
+        );
+
+    if anchor.is_none() {
+        if memo.can_insert() {
+            memo.node_matches.insert(key, matched);
+        }
+    } else if let Some(lm) = local_memo
+        && lm.len() < MAX_LOCAL_HAS_MEMO_ENTRIES
+    {
+        lm.insert(key, matched);
+    }
     matched
 }
 
 /// Whether `chain[..idx]` of `sel` matches leftward from `id`, which matched `chain[idx]`.
+#[allow(clippy::too_many_arguments)]
 fn matches_relation(
     doc: &LazyHtmlDoc,
     memo: &mut MatchMemo,
+    mut local_memo: Option<&mut LocalAnchorMemo>,
     sel: &ComplexSelector,
     id: NodeId,
     idx: usize,
     anchor: Option<NodeId>,
+    depth: usize,
 ) -> bool {
     if idx == 0 {
         let Some(anchor_id) = anchor else {
@@ -173,35 +243,128 @@ fn matches_relation(
         return matches_anchor_relation(doc, id, comb, anchor_id);
     }
     let comb = sel.chain[idx].0.expect("combinator between compounds");
+    let prev_idx = idx - 1;
     match comb {
         Combinator::Child => doc.node(id).parent.is_some_and(|parent_id| {
             doc.is_visible_element(parent_id)
-                && matches_from(doc, memo, sel, parent_id, idx - 1, anchor)
+                && matches_from(
+                    doc,
+                    memo,
+                    local_memo,
+                    sel,
+                    parent_id,
+                    prev_idx,
+                    anchor,
+                    depth + 1,
+                )
         }),
         Combinator::Descendant => {
-            let mut p = doc.node(id).parent;
-            while let Some(anc_id) = p {
-                if !doc.is_visible_element(anc_id) {
-                    break;
+            if anchor.is_none() {
+                let sel_ptr = std::ptr::from_ref(sel);
+                let mut path = Vec::new();
+                let mut cur = doc.node(id).parent;
+                let mut found = false;
+                while let Some(anc_id) = cur {
+                    if !doc.is_visible_element(anc_id) {
+                        break;
+                    }
+                    if let Some(&known) = memo.anc_matches.get(&(sel_ptr, anc_id, prev_idx)) {
+                        found = known;
+                        break;
+                    }
+                    path.push(anc_id);
+                    if matches_from(doc, memo, None, sel, anc_id, prev_idx, None, depth + 1) {
+                        found = true;
+                        break;
+                    }
+                    cur = doc.node(anc_id).parent;
                 }
-                if matches_from(doc, memo, sel, anc_id, idx - 1, anchor) {
-                    return true;
+                for anc_id in path {
+                    if !memo.can_insert() {
+                        break;
+                    }
+                    memo.anc_matches.insert((sel_ptr, anc_id, prev_idx), found);
                 }
-                p = doc.node(anc_id).parent;
+                found
+            } else {
+                let mut p = doc.node(id).parent;
+                while let Some(anc_id) = p {
+                    if !doc.is_visible_element(anc_id) {
+                        break;
+                    }
+                    if matches_from(
+                        doc,
+                        memo,
+                        local_memo.as_deref_mut(),
+                        sel,
+                        anc_id,
+                        prev_idx,
+                        anchor,
+                        depth + 1,
+                    ) {
+                        return true;
+                    }
+                    p = doc.node(anc_id).parent;
+                }
+                false
             }
-            false
         }
-        Combinator::NextSibling => prev_element_sibling(doc, id)
-            .is_some_and(|prev_el| matches_from(doc, memo, sel, prev_el, idx - 1, anchor)),
+        Combinator::NextSibling => doc.prev_element_sibling(id).is_some_and(|prev_el| {
+            matches_from(
+                doc,
+                memo,
+                local_memo,
+                sel,
+                prev_el,
+                prev_idx,
+                anchor,
+                depth + 1,
+            )
+        }),
         Combinator::SubsequentSibling => {
-            let mut cur = prev_element_sibling(doc, id);
-            while let Some(sib_id) = cur {
-                if matches_from(doc, memo, sel, sib_id, idx - 1, anchor) {
-                    return true;
+            if anchor.is_none() {
+                let sel_ptr = std::ptr::from_ref(sel);
+                let mut path = Vec::new();
+                let mut cur = doc.prev_element_sibling(id);
+                let mut found = false;
+                while let Some(sib_id) = cur {
+                    if let Some(&known) = memo.sib_matches.get(&(sel_ptr, sib_id, prev_idx)) {
+                        found = known;
+                        break;
+                    }
+                    path.push(sib_id);
+                    if matches_from(doc, memo, None, sel, sib_id, prev_idx, None, depth + 1) {
+                        found = true;
+                        break;
+                    }
+                    cur = doc.prev_element_sibling(sib_id);
                 }
-                cur = prev_element_sibling(doc, sib_id);
+                for sib_id in path {
+                    if !memo.can_insert() {
+                        break;
+                    }
+                    memo.sib_matches.insert((sel_ptr, sib_id, prev_idx), found);
+                }
+                found
+            } else {
+                let mut cur = doc.prev_element_sibling(id);
+                while let Some(sib_id) = cur {
+                    if matches_from(
+                        doc,
+                        memo,
+                        local_memo.as_deref_mut(),
+                        sel,
+                        sib_id,
+                        prev_idx,
+                        anchor,
+                        depth + 1,
+                    ) {
+                        return true;
+                    }
+                    cur = doc.prev_element_sibling(sib_id);
+                }
+                false
             }
-            false
         }
     }
 }
@@ -224,29 +387,18 @@ fn matches_anchor_relation(
             }
             false
         }
-        Combinator::NextSibling => prev_element_sibling(doc, node_id) == Some(anchor_id),
+        Combinator::NextSibling => doc.prev_element_sibling(node_id) == Some(anchor_id),
         Combinator::SubsequentSibling => {
-            let mut cur = prev_element_sibling(doc, node_id);
+            let mut cur = doc.prev_element_sibling(node_id);
             while let Some(sib) = cur {
                 if sib == anchor_id {
                     return true;
                 }
-                cur = prev_element_sibling(doc, sib);
+                cur = doc.prev_element_sibling(sib);
             }
             false
         }
     }
-}
-
-fn prev_element_sibling(doc: &LazyHtmlDoc, id: NodeId) -> Option<NodeId> {
-    let parent_id = doc.node(id).parent?;
-    let siblings = &doc.node(parent_id).children;
-    let pos = siblings.iter().position(|&c| c == id)?;
-    siblings[..pos]
-        .iter()
-        .rev()
-        .copied()
-        .find(|&sib| matches!(doc.node(sib).kind, NodeKind::Element { .. }))
 }
 
 fn matches_compound(
@@ -254,11 +406,15 @@ fn matches_compound(
     memo: &mut MatchMemo,
     id: NodeId,
     compound: &CompoundSelector,
+    depth: usize,
 ) -> bool {
+    if depth > MAX_EVAL_DEPTH {
+        return false;
+    }
     compound
         .parts
         .iter()
-        .all(|part| matches_simple(doc, memo, id, part))
+        .all(|part| matches_simple(doc, memo, id, part, depth))
 }
 
 fn matches_simple(
@@ -266,6 +422,7 @@ fn matches_simple(
     memo: &mut MatchMemo,
     id: NodeId,
     simple: &SimpleSelector,
+    depth: usize,
 ) -> bool {
     let NodeKind::Element { tag, ns, attrs, .. } = &doc.node(id).kind else {
         return false;
@@ -302,9 +459,9 @@ fn matches_simple(
             };
             match_attr_value(actual, *op, value, *case_mode)
         }
-        SimpleSelector::Not(list) => !list.matches(doc, id, memo),
-        SimpleSelector::Is(list) => list.matches(doc, id, memo),
-        SimpleSelector::Has(rel_list) => matches_has(doc, memo, id, rel_list),
+        SimpleSelector::Not(list) => !list.matches_with_depth(doc, id, memo, depth + 1),
+        SimpleSelector::Is(list) => list.matches_with_depth(doc, id, memo, depth + 1),
+        SimpleSelector::Has(rel_list) => matches_has(doc, memo, id, rel_list, depth + 1),
         SimpleSelector::NthChild {
             formula,
             from_end,
@@ -318,6 +475,7 @@ fn matches_simple(
             *from_end,
             *of_type,
             filter.as_ref(),
+            depth + 1,
         ),
         SimpleSelector::OnlyChild { of_type } => matches_only_child(doc, id, tag, *ns, *of_type),
         SimpleSelector::Empty => !doc
@@ -423,14 +581,101 @@ fn match_attr_value(actual: &str, op: AttrOp, expected: &str, case_mode: CaseMod
     }
 }
 
+fn matches_has_single_descendant(
+    doc: &LazyHtmlDoc,
+    memo: &mut MatchMemo,
+    anchor: NodeId,
+    sel: &ComplexSelector,
+    depth: usize,
+) -> bool {
+    let sel_ptr = std::ptr::from_ref(sel);
+    if let Some(&known) = memo.has_desc_matches.get(&(sel_ptr, anchor)) {
+        return known;
+    }
+    let compound = &sel.chain[0].1;
+    let mut stack = vec![(anchor, 0usize)];
+    while let Some((cur, idx)) = stack.last_mut() {
+        let children = &doc.node(*cur).children;
+        if *idx < children.len() {
+            let child = children[*idx];
+            *idx += 1;
+            let hit = (matches!(doc.node(child).kind, NodeKind::Element { .. })
+                && matches_compound(doc, memo, child, compound, depth + 1))
+                || matches!(memo.has_desc_matches.get(&(sel_ptr, child)), Some(&true));
+            if hit {
+                for (anc, _) in stack {
+                    if !memo.can_insert() {
+                        break;
+                    }
+                    memo.has_desc_matches.insert((sel_ptr, anc), true);
+                }
+                return true;
+            }
+            if !memo.has_desc_matches.contains_key(&(sel_ptr, child))
+                && !doc.node(child).children.is_empty()
+            {
+                stack.push((child, 0));
+            }
+        } else {
+            let (done, _) = stack.pop().expect("non-empty stack");
+            if memo.can_insert() {
+                memo.has_desc_matches.insert((sel_ptr, done), false);
+            }
+        }
+    }
+    false
+}
+
 fn matches_has(
     doc: &LazyHtmlDoc,
     memo: &mut MatchMemo,
     anchor: NodeId,
     rel_list: &SelectorList,
+    depth: usize,
 ) -> bool {
+    if depth > MAX_EVAL_DEPTH {
+        return false;
+    }
     for sel in &rel_list.selectors {
         let comb = sel.leading.unwrap_or(Combinator::Descendant);
+        if sel.chain.len() == 1 {
+            let compound = &sel.chain[0].1;
+            match comb {
+                Combinator::Child => {
+                    for &c in &doc.node(anchor).children {
+                        if matches!(doc.node(c).kind, NodeKind::Element { .. })
+                            && matches_compound(doc, memo, c, compound, depth + 1)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                Combinator::NextSibling => {
+                    if let Some(next_el) = doc.next_element_sibling(anchor)
+                        && matches_compound(doc, memo, next_el, compound, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                Combinator::SubsequentSibling => {
+                    let mut cur = doc.next_element_sibling(anchor);
+                    while let Some(sib) = cur {
+                        if matches_compound(doc, memo, sib, compound, depth + 1) {
+                            return true;
+                        }
+                        cur = doc.next_element_sibling(sib);
+                    }
+                }
+                Combinator::Descendant => {
+                    if matches_has_single_descendant(doc, memo, anchor, sel, depth) {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut local_memo = LocalAnchorMemo::new();
         match comb {
             Combinator::Descendant | Combinator::Child => {
                 let mut stack = Vec::new();
@@ -439,7 +684,16 @@ fn matches_has(
                 }
                 while let Some(cand) = stack.pop() {
                     if matches!(doc.node(cand).kind, NodeKind::Element { .. })
-                        && matches_from(doc, memo, sel, cand, sel.chain.len() - 1, Some(anchor))
+                        && matches_from(
+                            doc,
+                            memo,
+                            Some(&mut local_memo),
+                            sel,
+                            cand,
+                            sel.chain.len() - 1,
+                            Some(anchor),
+                            depth + 1,
+                        )
                     {
                         return true;
                     }
@@ -449,31 +703,30 @@ fn matches_has(
                 }
             }
             Combinator::NextSibling | Combinator::SubsequentSibling => {
-                if let Some(parent_id) = doc.node(anchor).parent {
-                    let siblings = &doc.node(parent_id).children;
-                    if let Some(pos) = siblings.iter().position(|&c| c == anchor) {
-                        let mut stack = Vec::new();
-                        for &sib in &siblings[pos + 1..] {
-                            stack.push(sib);
-                            while let Some(cand) = stack.pop() {
-                                if matches!(doc.node(cand).kind, NodeKind::Element { .. })
-                                    && matches_from(
-                                        doc,
-                                        memo,
-                                        sel,
-                                        cand,
-                                        sel.chain.len() - 1,
-                                        Some(anchor),
-                                    )
-                                {
-                                    return true;
-                                }
-                                for &c in doc.node(cand).children.iter().rev() {
-                                    stack.push(c);
-                                }
-                            }
+                let mut sib_cur = doc.next_element_sibling(anchor);
+                let mut stack = Vec::new();
+                while let Some(sib) = sib_cur {
+                    stack.push(sib);
+                    while let Some(cand) = stack.pop() {
+                        if matches!(doc.node(cand).kind, NodeKind::Element { .. })
+                            && matches_from(
+                                doc,
+                                memo,
+                                Some(&mut local_memo),
+                                sel,
+                                cand,
+                                sel.chain.len() - 1,
+                                Some(anchor),
+                                depth + 1,
+                            )
+                        {
+                            return true;
+                        }
+                        for &c in doc.node(cand).children.iter().rev() {
+                            stack.push(c);
                         }
                     }
+                    sib_cur = doc.next_element_sibling(sib);
                 }
             }
         }
@@ -481,6 +734,7 @@ fn matches_has(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn matches_nth_child(
     doc: &LazyHtmlDoc,
     memo: &mut MatchMemo,
@@ -489,53 +743,63 @@ fn matches_nth_child(
     from_end: bool,
     of_type: bool,
     filter: Option<&SelectorList>,
+    depth: usize,
 ) -> bool {
     let NodeKind::Element { tag, ns, .. } = &doc.node(id).kind else {
         return false;
     };
     if let Some(f) = filter
-        && !f.matches(doc, id, memo)
+        && !f.matches_with_depth(doc, id, memo, depth)
     {
         return false;
     }
     let Some(parent_id) = doc.node(id).parent else {
         return formula.matches(1);
     };
-    let peer_elements: Vec<NodeId> = doc
-        .node(parent_id)
-        .children
-        .iter()
-        .copied()
-        .filter(|&sib| {
-            let NodeKind::Element {
-                tag: sib_tag,
-                ns: sib_ns,
-                ..
-            } = &doc.node(sib).kind
-            else {
-                return false;
-            };
-            if of_type && (sib_ns != ns || sib_tag != tag) {
-                return false;
-            }
-            if let Some(f) = filter
-                && !f.matches(doc, sib, memo)
-            {
-                return false;
-            }
-            true
-        })
-        .collect();
 
-    let Some(pos_0based) = peer_elements.iter().position(|&sib| sib == id) else {
-        return false;
-    };
-    let idx_1based = if from_end {
-        (peer_elements.len() - pos_0based) as i64
+    if !of_type && filter.is_none() {
+        let elem_idx = doc.node(id).element_index;
+        if elem_idx == 0 {
+            return false;
+        }
+        let idx_1based = if from_end {
+            let total = doc.node(parent_id).element_sibling_count;
+            i64::from(total.saturating_sub(elem_idx).saturating_add(1))
+        } else {
+            i64::from(elem_idx)
+        };
+        return formula.matches(idx_1based);
+    }
+
+    let mut count = 1i64;
+    let mut cur = if from_end {
+        doc.next_element_sibling(id)
     } else {
-        (pos_0based + 1) as i64
+        doc.prev_element_sibling(id)
     };
-    formula.matches(idx_1based)
+    while let Some(sib) = cur {
+        let matches_peer = if of_type {
+            matches!(
+                &doc.node(sib).kind,
+                NodeKind::Element {
+                    tag: sib_tag,
+                    ns: sib_ns,
+                    ..
+                } if sib_ns == ns && sib_tag == tag
+            )
+        } else {
+            true
+        } && filter.is_none_or(|f| f.matches_with_depth(doc, sib, memo, depth));
+        if matches_peer {
+            count += 1;
+        }
+        cur = if from_end {
+            doc.next_element_sibling(sib)
+        } else {
+            doc.prev_element_sibling(sib)
+        };
+    }
+    formula.matches(count)
 }
 
 fn matches_only_child(
@@ -548,20 +812,34 @@ fn matches_only_child(
     let Some(parent_id) = doc.node(id).parent else {
         return true;
     };
-    let count = doc
-        .node(parent_id)
-        .children
-        .iter()
-        .filter(|&&sib| match &doc.node(sib).kind {
+    if !of_type {
+        return doc.node(parent_id).element_sibling_count == 1;
+    }
+    let is_same_type = |sib: NodeId| {
+        matches!(
+            &doc.node(sib).kind,
             NodeKind::Element {
                 tag: sib_tag,
                 ns: sib_ns,
                 ..
-            } => !of_type || (*sib_ns == ns && sib_tag == tag),
-            _ => false,
-        })
-        .count();
-    count == 1
+            } if *sib_ns == ns && sib_tag == tag
+        )
+    };
+    let mut cur = doc.prev_element_sibling(id);
+    while let Some(sib) = cur {
+        if is_same_type(sib) {
+            return false;
+        }
+        cur = doc.prev_element_sibling(sib);
+    }
+    let mut cur = doc.next_element_sibling(id);
+    while let Some(sib) = cur {
+        if is_same_type(sib) {
+            return false;
+        }
+        cur = doc.next_element_sibling(sib);
+    }
+    true
 }
 
 fn is_enableable_html_element(tag: &str, ns: Namespace) -> bool {
@@ -1014,7 +1292,11 @@ impl<'a> Cursor<'a> {
                 && bytes[scan..]
                     .get(..2)
                     .is_some_and(|s| s.eq_ignore_ascii_case(b"of"))
-                && bytes.get(scan + 2).is_some_and(|b| b.is_ascii_whitespace())
+                && bytes.get(scan + 2).is_some_and(|&b| {
+                    b.is_ascii_whitespace()
+                        || matches!(b, b'.' | b'#' | b'[' | b':' | b'*')
+                        || bytes[scan + 2..].starts_with(b"/*")
+                })
             {
                 of_split = Some(scan);
                 break;

@@ -324,12 +324,20 @@ fn nth_child_formula_is_total_at_i64_extremes() {
 
 #[test]
 fn unterminated_raw_text_end_tag_candidates_scan_linearly() {
-    let input = format!("<script>{}", "</script ".repeat(1_000_000));
-    let expected_len = input.len() - "<script>".len();
+    // Per WHATWG HTML5 (13.2.5.17 Script data end tag name state), `</script `
+    // enters BeforeAttributeName and drops the unterminated end tag at EOF, while
+    // `</scriptx` stays literal script text. Both must scan linearly.
+    let eof_in_tag_input = format!("<script>{}", "</script ".repeat(1_000_000));
+    let non_matching_input = format!("<script>{}", "</scriptx".repeat(1_000_000));
+    let expected_literal_len = non_matching_input.len() - "<script>".len();
     let finished = finishes_within(std::time::Duration::from_secs(10), move || {
-        let (doc, roots) = parse_fragment(&input, ParseLimits::default()).unwrap();
+        let (doc, roots) = parse_fragment(&eof_in_tag_input, ParseLimits::default()).unwrap();
         assert_eq!(roots.len(), 1);
-        assert_eq!(doc.collect_text(&roots, None).len(), expected_len);
+        assert_eq!(doc.collect_text(&roots, None), "");
+
+        let (doc2, roots2) = parse_fragment(&non_matching_input, ParseLimits::default()).unwrap();
+        assert_eq!(roots2.len(), 1);
+        assert_eq!(doc2.collect_text(&roots2, None).len(), expected_literal_len);
     });
     assert!(
         finished,
@@ -508,4 +516,138 @@ fn nested_is_descendant_selectors_match_in_polynomial_time() {
         query_tags_and_texts(&doc, &roots, ":is(:is(.b div) .a) span").len(),
         0
     );
+}
+
+#[test]
+fn nth_child_of_without_space_before_compound_delimiter_parses_and_matches() {
+    let (doc, roots) = parse_fragment(
+        "<ul><li class=\"a\">1</li><li>2</li><li class=\"a\">3</li><li class=\"a\" id=\"four\">4</li><li data-k=\"1\">5</li></ul>",
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "li:nth-child(2n of.a)"),
+        vec![("li".to_owned(), "3".to_owned())]
+    );
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "li:nth-child(1 of#four)"),
+        vec![("li".to_owned(), "4".to_owned())]
+    );
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "li:nth-child(1 of[data-k])"),
+        vec![("li".to_owned(), "5".to_owned())]
+    );
+    assert!(SelectorList::parse("li:nth-child(2n ofdiv)").is_err());
+}
+
+#[test]
+fn has_on_20k_nested_divs_and_subsequent_sibling_on_5k_items_stay_linear_and_bounded() {
+    let deep_html = format!("{}{}", "<div>".repeat(20_000), "</div>".repeat(20_000));
+    let finished_has = finishes_within(std::time::Duration::from_secs(10), move || {
+        let (doc, roots) = parse_fragment(&deep_html, ParseLimits::default()).unwrap();
+        assert!(query_tags_and_texts(&doc, &roots, "div:has(p)").is_empty());
+    });
+    assert!(
+        finished_has,
+        "div:has(p) over 20k nested divs did not stay linear/bounded"
+    );
+
+    let wide_html = format!("<ul>{}</ul>", "<li>x</li>".repeat(5_000));
+    let finished_tilde = finishes_within(std::time::Duration::from_secs(10), move || {
+        let (doc, roots) = parse_fragment(&wide_html, ParseLimits::default()).unwrap();
+        assert!(query_tags_and_texts(&doc, &roots, ".missing ~ li").is_empty());
+        assert_eq!(
+            query_tags_and_texts(&doc, &roots, "li:nth-child(2n)").len(),
+            2_500
+        );
+        assert_eq!(
+            query_tags_and_texts(&doc, &roots, "li:nth-last-child(1)").len(),
+            1
+        );
+    });
+    assert!(
+        finished_tilde,
+        "subsequent-sibling or nth-child scan over 5k siblings was super-linear"
+    );
+}
+
+#[test]
+fn has_single_segment_child_and_sibling_combinators_match_strictly() {
+    let (doc, roots) = parse_fragment(
+        "<div><section><p>deep</p></section></div>\
+         <div><p>direct</p></div>\
+         <h1 id=\"a\">A</h1><span>next</span><b id=\"b\">B</b>",
+        ParseLimits::default(),
+    )
+    .unwrap();
+    // `:has(> p)` must only match direct child, not grandchild.
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "div:has(> p)"),
+        vec![("div".to_owned(), "direct".to_owned())]
+    );
+    // `:has(+ span)` matches immediate next element sibling, not later ones.
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "h1:has(+ span)"),
+        vec![("h1".to_owned(), "A".to_owned())]
+    );
+    assert!(query_tags_and_texts(&doc, &roots, "h1:has(+ b)").is_empty());
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "h1:has(~ b)"),
+        vec![("h1".to_owned(), "A".to_owned())]
+    );
+}
+
+#[test]
+fn html5ever_foreign_casing_foster_parenting_and_limits_enforced() {
+    let (doc, roots) = parse_fragment(
+        "<svg viewBox=\"0 0 10 10\"><linearGradient><stop/></linearGradient><a xlink:href=\"#x\"></a></svg>",
+        ParseLimits::default(),
+    )
+    .unwrap();
+    let html = doc.serialize_html(&roots, false);
+    assert!(html.contains("<linearGradient>"), "{html}");
+    assert!(html.contains("viewBox=\"0 0 10 10\""), "{html}");
+    assert!(html.contains("xlink:href=\"#x\""), "{html}");
+
+    // Foster parenting in table: `<div>hello</div>` moves before `<table>`.
+    let (doc_tbl, roots_tbl) = parse_fragment(
+        "<table><div>hello</div><tr><td>1</td></tr></table>",
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        doc_tbl.serialize_html(&roots_tbl, false),
+        "<div>hello</div><table><tbody><tr><td>1</td></tr></tbody></table>"
+    );
+
+    // `:max_nodes`, `:max_memory`, and merged `<body>` `:max_attributes` limits enforce cleanly.
+    let err_nodes = parse_fragment(
+        "<div><span>a</span><b>b</b></div>",
+        ParseLimits {
+            max_nodes: Some(2),
+            ..ParseLimits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err_nodes.contains(":max_nodes (2)"), "{err_nodes}");
+
+    let err_mem = parse_fragment(
+        &"a".repeat(100_000),
+        ParseLimits {
+            max_memory: Some(1_024),
+            ..ParseLimits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err_mem.contains(":max_memory (1024)"), "{err_mem}");
+
+    let err_merge = parse_document(
+        "<body a=\"1\" b=\"2\"><body c=\"3\"></body>",
+        ParseLimits {
+            max_attributes: Some(2),
+            ..ParseLimits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err_merge.contains(":max_attributes (2)"), "{err_merge}");
 }

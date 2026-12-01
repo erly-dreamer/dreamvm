@@ -63,6 +63,12 @@ pub(crate) struct DomNode {
     pub(crate) kind: NodeKind,
     pub(crate) parent: Option<NodeId>,
     pub(crate) children: Vec<NodeId>,
+    pub(crate) prev_element_sibling: Option<NodeId>,
+    pub(crate) next_element_sibling: Option<NodeId>,
+    /// 1-based position of this element among its parent's element children (`0` for non-elements).
+    pub(crate) element_index: u32,
+    /// Number of direct element children of this node.
+    pub(crate) element_sibling_count: u32,
 }
 
 /// Immutable arena document shared across derived `LazyHTML` selections.
@@ -92,6 +98,10 @@ impl LazyHtmlDoc {
                 kind: root_kind,
                 parent: None,
                 children: Vec::new(),
+                prev_element_sibling: None,
+                next_element_sibling: None,
+                element_index: 0,
+                element_sibling_count: 0,
             }],
             is_fragment,
         };
@@ -103,33 +113,64 @@ impl LazyHtmlDoc {
         &self.nodes[id.idx()]
     }
 
-    pub(crate) fn alloc_node(&mut self, kind: NodeKind) -> NodeId {
-        let id = NodeId(u32::try_from(self.nodes.len()).expect("DOM node count exceeds u32"));
+    pub(crate) fn try_alloc_node(&mut self, kind: NodeKind) -> Result<NodeId, ()> {
+        let idx = u32::try_from(self.nodes.len()).map_err(|_| ())?;
+        // Reserve high bit for synthetic error-mode handles in the html5ever TreeSink.
+        if (idx & 0x8000_0000) != 0 {
+            return Err(());
+        }
+        self.nodes.try_reserve(1).map_err(|_| ())?;
         self.nodes.push(DomNode {
             kind,
             parent: None,
             children: Vec::new(),
+            prev_element_sibling: None,
+            next_element_sibling: None,
+            element_index: 0,
+            element_sibling_count: 0,
         });
-        id
+        Ok(NodeId(idx))
     }
 
-    pub(crate) fn append_child(&mut self, parent: NodeId, child: NodeId) {
+    pub(crate) fn try_append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), ()> {
+        self.nodes[parent.idx()]
+            .children
+            .try_reserve(1)
+            .map_err(|_| ())?;
         self.nodes[child.idx()].parent = Some(parent);
         self.nodes[parent.idx()].children.push(child);
+        Ok(())
     }
 
-    pub(crate) fn append_text(&mut self, parent: NodeId, text: &str) {
-        if text.is_empty() {
-            return;
+    /// Populates `prev_element_sibling`, `next_element_sibling`, `element_index`, and
+    /// `element_sibling_count` in one linear pass after DOM construction completes.
+    pub(crate) fn finalize_element_links(&mut self) {
+        let len = self.nodes.len();
+        for parent_idx in 0..len {
+            let children = std::mem::take(&mut self.nodes[parent_idx].children);
+            let mut prev_elem: Option<NodeId> = None;
+            let mut elem_count: u32 = 0;
+            for &child_id in &children {
+                if matches!(self.nodes[child_id.idx()].kind, NodeKind::Element { .. }) {
+                    elem_count = elem_count.saturating_add(1);
+                    let child = &mut self.nodes[child_id.idx()];
+                    child.prev_element_sibling = prev_elem;
+                    child.next_element_sibling = None;
+                    child.element_index = elem_count;
+                    if let Some(prev) = prev_elem {
+                        self.nodes[prev.idx()].next_element_sibling = Some(child_id);
+                    }
+                    prev_elem = Some(child_id);
+                } else {
+                    let child = &mut self.nodes[child_id.idx()];
+                    child.prev_element_sibling = None;
+                    child.next_element_sibling = None;
+                    child.element_index = 0;
+                }
+            }
+            self.nodes[parent_idx].element_sibling_count = elem_count;
+            self.nodes[parent_idx].children = children;
         }
-        if let Some(&last_id) = self.nodes[parent.idx()].children.last()
-            && let NodeKind::Text(existing) = &mut self.nodes[last_id.idx()].kind
-        {
-            existing.push_str(text);
-            return;
-        }
-        let id = self.alloc_node(NodeKind::Text(text.to_owned()));
-        self.append_child(parent, id);
     }
 
     /// Children visited during serialization, tree conversion, and `text/2`:
@@ -167,20 +208,22 @@ impl LazyHtmlDoc {
     }
 
     /// 1-based position of `id` among element siblings of its parent.
+    #[inline]
     pub(crate) fn nth_element_index(&self, id: NodeId) -> usize {
-        let Some(parent_id) = self.node(id).parent else {
-            return 1;
-        };
-        let mut pos = 1usize;
-        for &sib in &self.node(parent_id).children {
-            if sib == id {
-                break;
-            }
-            if matches!(self.node(sib).kind, NodeKind::Element { .. }) {
-                pos += 1;
-            }
-        }
-        pos
+        let idx = self.node(id).element_index;
+        if idx == 0 { 1 } else { idx as usize }
+    }
+
+    /// Previous element sibling of `id` in `O(1)`.
+    #[inline]
+    pub(crate) fn prev_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id).prev_element_sibling
+    }
+
+    /// Next element sibling of `id` in `O(1)`.
+    #[inline]
+    pub(crate) fn next_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id).next_element_sibling
     }
 
     /// Whether `id` is an element ancestor visible to `parent_node/1` and `css_path/1`.

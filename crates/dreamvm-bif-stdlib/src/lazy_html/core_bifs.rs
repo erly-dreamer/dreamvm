@@ -1,5 +1,6 @@
 //! `CoreBifRegistration` entrypoints for `Elixir.LazyHTML.NIF`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -7,14 +8,16 @@ use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::to_i64_in_heap;
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary_bytes_any_offset};
+use dreamvm_core_heap::binary::{
+    BinView, alloc_binary_raw, read_binary, read_binary_bytes_any_offset,
+};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw,
 };
 use dreamvm_core_heap::region::compute_flatmap_flags;
 use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
 
-use super::parser::{ParseLimits, parse_document, parse_fragment};
+use super::parser::{LimitTracker, ParseLimits, parse_document_bytes, parse_fragment_bytes};
 use super::selector::{MatchMemo, SelectorList};
 use super::{Attr, LazyHtmlDoc, LazyHtmlResource, Namespace, NodeId, NodeKind, is_ascii_ws_only};
 
@@ -159,16 +162,41 @@ fn decode_lazy_html(env: &CoreBifEnv<'_, '_, '_>, word: RawWord) -> Option<Arc<L
         .map(|r| Arc::clone(r.as_arc()))
 }
 
-fn decode_binary_bytes(env: &CoreBifEnv<'_, '_, '_>, word: RawWord) -> Option<Vec<u8>> {
+fn with_binary_bytes<R>(
+    env: &CoreBifEnv<'_, '_, '_>,
+    word: RawWord,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
     let read = env.turn_read();
-    read_binary_bytes_any_offset(&read, read.brand(word))
+    let bw = read.brand(word);
+    if let Some(view) = read_binary(&read, bw) {
+        return Some(f(view.as_slice()));
+    }
+    let owned = read_binary_bytes_any_offset(&read, bw)?;
+    Some(f(&owned))
 }
 
-fn decode_utf8_lossy_or_exact(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_owned(),
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+fn decode_utf8_cow(bytes: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(bytes)
+}
+
+fn decode_binary_string(env: &CoreBifEnv<'_, '_, '_>, word: RawWord) -> Option<String> {
+    let read = env.turn_read();
+    let bw = read.brand(word);
+    if let Some(view) = read_binary(&read, bw) {
+        return Some(match view {
+            BinView::Owned(v) => match String::from_utf8(v) {
+                Ok(s) => s,
+                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            },
+            other => decode_utf8_cow(other.as_slice()).into_owned(),
+        });
     }
+    let owned = read_binary_bytes_any_offset(&read, bw)?;
+    Some(match String::from_utf8(owned) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
 }
 
 fn decode_bool(word: RawWord) -> Option<bool> {
@@ -205,6 +233,7 @@ fn parse_limits_from_args(
         max_depth: decode_opt_usize(env, args[1].raw())?,
         max_memory: decode_opt_usize(env, args[2].raw())?,
         max_attributes: decode_opt_usize(env, args[3].raw())?,
+        max_nodes: None,
         timeout_ms: decode_opt_u64(env, args[4].raw())?,
     })
 }
@@ -216,22 +245,27 @@ fn cbif_from_document_5<'call>(
     if args.len() != 5 {
         return BifRet::err(BifErr::BadArity);
     }
-    let (Some(bytes), Some(limits)) = (
-        decode_binary_bytes(env, args[0].raw()),
-        parse_limits_from_args(env, args),
-    ) else {
+    let Some(limits) = parse_limits_from_args(env, args) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let input = decode_utf8_lossy_or_exact(&bytes);
-    match parse_document(&input, limits) {
-        Ok((doc, roots)) => alloc_lazy_html_struct(
-            env,
-            LazyHtmlResource {
-                doc: Arc::new(doc),
-                roots,
-                from_selector: false,
-            },
-        ),
+    let Some((input_len, parsed)) = with_binary_bytes(env, args[0].raw(), |bytes| {
+        (bytes.len(), parse_document_bytes(bytes, limits))
+    }) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    env.ctx.charge_bytes(input_len);
+    match parsed {
+        Ok((doc, roots)) => {
+            env.ctx.charge_items(doc.nodes.len());
+            alloc_lazy_html_struct(
+                env,
+                LazyHtmlResource {
+                    doc: Arc::new(doc),
+                    roots,
+                    from_selector: false,
+                },
+            )
+        }
         Err(msg) => raise_elixir_exception(env, "Elixir.RuntimeError", &msg),
     }
 }
@@ -243,22 +277,27 @@ fn cbif_from_fragment_5<'call>(
     if args.len() != 5 {
         return BifRet::err(BifErr::BadArity);
     }
-    let (Some(bytes), Some(limits)) = (
-        decode_binary_bytes(env, args[0].raw()),
-        parse_limits_from_args(env, args),
-    ) else {
+    let Some(limits) = parse_limits_from_args(env, args) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let input = decode_utf8_lossy_or_exact(&bytes);
-    match parse_fragment(&input, limits) {
-        Ok((doc, roots)) => alloc_lazy_html_struct(
-            env,
-            LazyHtmlResource {
-                doc: Arc::new(doc),
-                roots,
-                from_selector: false,
-            },
-        ),
+    let Some((input_len, parsed)) = with_binary_bytes(env, args[0].raw(), |bytes| {
+        (bytes.len(), parse_fragment_bytes(bytes, limits))
+    }) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    env.ctx.charge_bytes(input_len);
+    match parsed {
+        Ok((doc, roots)) => {
+            env.ctx.charge_items(doc.nodes.len());
+            alloc_lazy_html_struct(
+                env,
+                LazyHtmlResource {
+                    doc: Arc::new(doc),
+                    roots,
+                    from_selector: false,
+                },
+            )
+        }
         Err(msg) => raise_elixir_exception(env, "Elixir.RuntimeError", &msg),
     }
 }
@@ -277,6 +316,8 @@ fn cbif_to_html_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let html = lh.doc.serialize_html(&lh.roots, skip_ws);
+    env.ctx.charge_items(lh.roots.len());
+    env.ctx.charge_bytes(html.len());
     ok_raw(alloc_utf8(env, &html))
 }
 
@@ -287,6 +328,7 @@ fn encode_node_to_tree(
     sort_attrs: bool,
     skip_ws: bool,
     out_top: &mut Vec<RawWord>,
+    visited: &mut usize,
 ) {
     struct Frame {
         tag_word: RawWord,
@@ -301,6 +343,7 @@ fn encode_node_to_tree(
 
     loop {
         if let Some(id) = current.take() {
+            *visited = visited.saturating_add(1);
             match &doc.node(id).kind {
                 NodeKind::Text(text) => {
                     if !(skip_ws && is_ascii_ws_only(text)) {
@@ -405,105 +448,151 @@ fn cbif_to_tree_3<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let mut top = Vec::with_capacity(lh.roots.len());
+    let mut visited = 0usize;
     for &root in &lh.roots {
-        encode_node_to_tree(env, &lh.doc, root, sort_attrs, skip_ws, &mut top);
+        encode_node_to_tree(
+            env,
+            &lh.doc,
+            root,
+            sort_attrs,
+            skip_ws,
+            &mut top,
+            &mut visited,
+        );
     }
+    env.ctx.charge_items(visited);
     ok_raw(alloc_list(env, &top))
 }
 
+const FROM_TREE_MAX_DEPTH: usize = 4_096;
+const FROM_TREE_MAX_NODES: usize = 1_000_000;
+const FROM_TREE_MAX_MEMORY: usize = 128 * 1024 * 1024;
+const FROM_TREE_MAX_ATTRS: usize = 65_536;
+
 enum FromTreeErr {
     BadArg,
+    SystemLimit,
     UnexpectedAtom(String),
-}
-
-fn unpack_proper_list(env: &CoreBifEnv<'_, '_, '_>, mut cur: RawWord) -> Option<Vec<RawWord>> {
-    let read = env.turn_read();
-    let mut out = Vec::new();
-    while cur.tag() == TAG_CONS {
-        let (h, t) = read.as_cons(read.brand(cur))?;
-        out.push(h.raw());
-        cur = t.raw();
-    }
-    cur.is_nil().then_some(out)
 }
 
 fn decode_tree_into_doc(
     env: &CoreBifEnv<'_, '_, '_>,
-    top_items: Vec<RawWord>,
-) -> Result<(LazyHtmlDoc, Vec<NodeId>), FromTreeErr> {
+    top_list: RawWord,
+    limits: ParseLimits,
+) -> Result<(LazyHtmlDoc, Vec<NodeId>, usize), FromTreeErr> {
     struct Frame {
         parent: NodeId,
-        items: Vec<RawWord>,
-        idx: usize,
+        cursor: RawWord,
         svg_ns: bool,
     }
+
+    if !top_list.is_nil() && top_list.tag() != TAG_CONS {
+        return Err(FromTreeErr::BadArg);
+    }
+
+    let mut tracker = LimitTracker::new(limits);
+    tracker
+        .add_memory(128)
+        .map_err(|_| FromTreeErr::SystemLimit)?;
 
     let (mut doc, doc_root) = LazyHtmlDoc::new(false);
     let mut stack = vec![Frame {
         parent: doc_root,
-        items: top_items,
-        idx: 0,
+        cursor: top_list,
         svg_ns: false,
     }];
 
     while let Some(frame) = stack.last_mut() {
-        if frame.idx >= frame.items.len() {
+        if frame.cursor.is_nil() {
             stack.pop();
             continue;
         }
-        let item = frame.items[frame.idx];
+        if frame.cursor.tag() != TAG_CONS {
+            return Err(FromTreeErr::BadArg);
+        }
+        let (item, next_cursor) = {
+            let read = env.turn_read();
+            let (h, t) = read
+                .as_cons(read.brand(frame.cursor))
+                .ok_or(FromTreeErr::BadArg)?;
+            (h.raw(), t.raw())
+        };
         let parent = frame.parent;
         let mut in_svg = frame.svg_ns;
-        frame.idx += 1;
+        frame.cursor = next_cursor;
 
-        if let Some(bytes) = decode_binary_bytes(env, item) {
-            let text = decode_utf8_lossy_or_exact(&bytes);
-            let id = doc.alloc_node(NodeKind::Text(text));
-            doc.append_child(parent, id);
+        tracker.tick().map_err(|_| FromTreeErr::SystemLimit)?;
+
+        if let Some(text) = decode_binary_string(env, item) {
+            tracker.add_node().map_err(|_| FromTreeErr::SystemLimit)?;
+            tracker
+                .add_memory(48usize.saturating_add(text.len()))
+                .map_err(|_| FromTreeErr::SystemLimit)?;
+            let id = doc
+                .try_alloc_node(NodeKind::Text(text))
+                .map_err(|()| FromTreeErr::SystemLimit)?;
+            doc.try_append_child(parent, id)
+                .map_err(|()| FromTreeErr::SystemLimit)?;
             continue;
         }
 
-        let tuple_elems: Option<Vec<RawWord>> = {
+        let (arity, e1, e2, e3) = {
             let read = env.turn_read();
-            if item.tag() == TAG_TUPLE {
-                let bw = read.brand(item);
-                let arity = read.tuple_arity(bw).ok_or(FromTreeErr::BadArg)?;
-                let mut elems = Vec::with_capacity(arity);
-                for pos in 1..=arity {
-                    elems.push(
-                        read.tuple_element_1based(bw, pos)
-                            .ok_or(FromTreeErr::BadArg)?
-                            .raw(),
-                    );
-                }
-                Some(elems)
-            } else {
-                None
+            if item.tag() != TAG_TUPLE {
+                return Err(FromTreeErr::BadArg);
+            }
+            let bw = read.brand(item);
+            let arity = read.tuple_arity(bw).ok_or(FromTreeErr::BadArg)?;
+            match arity {
+                2 => (
+                    2usize,
+                    read.tuple_element_1based(bw, 1)
+                        .ok_or(FromTreeErr::BadArg)?
+                        .raw(),
+                    read.tuple_element_1based(bw, 2)
+                        .ok_or(FromTreeErr::BadArg)?
+                        .raw(),
+                    RawWord::nil(),
+                ),
+                3 => (
+                    3usize,
+                    read.tuple_element_1based(bw, 1)
+                        .ok_or(FromTreeErr::BadArg)?
+                        .raw(),
+                    read.tuple_element_1based(bw, 2)
+                        .ok_or(FromTreeErr::BadArg)?
+                        .raw(),
+                    read.tuple_element_1based(bw, 3)
+                        .ok_or(FromTreeErr::BadArg)?
+                        .raw(),
+                ),
+                _ => return Err(FromTreeErr::BadArg),
             }
         };
 
-        let Some(elems) = tuple_elems else {
-            return Err(FromTreeErr::BadArg);
-        };
-
-        match elems.as_slice() {
-            [atom_w, bin_w] => {
-                let Some(atom_name) = env.atom_str(*atom_w) else {
+        match arity {
+            2 => {
+                let Some(atom_name) = env.atom_str(e1) else {
                     return Err(FromTreeErr::BadArg);
                 };
-                let Some(comment_bytes) = decode_binary_bytes(env, *bin_w) else {
+                let Some(text) = decode_binary_string(env, e2) else {
                     return Err(FromTreeErr::BadArg);
                 };
                 if atom_name != "comment" {
                     return Err(FromTreeErr::UnexpectedAtom(atom_name));
                 }
-                let text = decode_utf8_lossy_or_exact(&comment_bytes);
-                let id = doc.alloc_node(NodeKind::Comment(text));
-                doc.append_child(parent, id);
+                tracker.add_node().map_err(|_| FromTreeErr::SystemLimit)?;
+                tracker
+                    .add_memory(48usize.saturating_add(text.len()))
+                    .map_err(|_| FromTreeErr::SystemLimit)?;
+                let id = doc
+                    .try_alloc_node(NodeKind::Comment(text))
+                    .map_err(|()| FromTreeErr::SystemLimit)?;
+                doc.try_append_child(parent, id)
+                    .map_err(|()| FromTreeErr::SystemLimit)?;
             }
-            [tag_w, attrs_w, children_w] => {
-                let tag_bytes = decode_binary_bytes(env, *tag_w).ok_or(FromTreeErr::BadArg)?;
-                let raw_tag = decode_utf8_lossy_or_exact(&tag_bytes);
+            3 => {
+                let raw_tag = decode_binary_string(env, e1).ok_or(FromTreeErr::BadArg)?;
                 if !in_svg && raw_tag == "svg" {
                     in_svg = true;
                 }
@@ -518,9 +607,18 @@ fn decode_tree_into_doc(
                     raw_tag
                 };
 
-                let attr_terms = unpack_proper_list(env, *attrs_w).ok_or(FromTreeErr::BadArg)?;
-                let mut attrs: Vec<Attr> = Vec::with_capacity(attr_terms.len());
-                for pair_w in attr_terms {
+                let mut attrs: Vec<Attr> = Vec::new();
+                let mut attr_cur = e2;
+                let mut attr_bytes = 0usize;
+                while attr_cur.tag() == TAG_CONS {
+                    let (pair_w, next_attr) = {
+                        let read = env.turn_read();
+                        let (h, t) = read
+                            .as_cons(read.brand(attr_cur))
+                            .ok_or(FromTreeErr::BadArg)?;
+                        (h.raw(), t.raw())
+                    };
+                    attr_cur = next_attr;
                     let (k_w, v_w) = {
                         let read = env.turn_read();
                         if pair_w.tag() != TAG_TUPLE {
@@ -539,41 +637,73 @@ fn decode_tree_into_doc(
                                 .raw(),
                         )
                     };
-                    let k_bytes = decode_binary_bytes(env, k_w).ok_or(FromTreeErr::BadArg)?;
-                    let v_bytes = decode_binary_bytes(env, v_w).ok_or(FromTreeErr::BadArg)?;
-                    let raw_k = decode_utf8_lossy_or_exact(&k_bytes);
+                    let raw_k = decode_binary_string(env, k_w).ok_or(FromTreeErr::BadArg)?;
+                    let v = decode_binary_string(env, v_w).ok_or(FromTreeErr::BadArg)?;
                     let k = if ns == Namespace::Html {
                         raw_k.to_ascii_lowercase()
                     } else {
                         raw_k
                     };
-                    let v = decode_utf8_lossy_or_exact(&v_bytes);
                     if let Some(existing) = attrs.iter_mut().find(|a| a.name == k) {
+                        attr_bytes = attr_bytes.saturating_add(v.len());
                         existing.value = v;
                     } else {
+                        tracker
+                            .check_tag_attrs(attrs.len().saturating_add(1))
+                            .map_err(|_| FromTreeErr::SystemLimit)?;
+                        attr_bytes = attr_bytes
+                            .saturating_add(k.len())
+                            .saturating_add(v.len())
+                            .saturating_add(24);
+                        attrs.try_reserve(1).map_err(|_| FromTreeErr::SystemLimit)?;
                         attrs.push(Attr { name: k, value: v });
                     }
                 }
+                if !attr_cur.is_nil() {
+                    return Err(FromTreeErr::BadArg);
+                }
 
-                let child_terms =
-                    unpack_proper_list(env, *children_w).ok_or(FromTreeErr::BadArg)?;
+                if !e3.is_nil() && e3.tag() != TAG_CONS {
+                    return Err(FromTreeErr::BadArg);
+                }
+
+                tracker
+                    .check_depth(stack.len())
+                    .map_err(|_| FromTreeErr::SystemLimit)?;
+                tracker.add_node().map_err(|_| FromTreeErr::SystemLimit)?;
+                tracker
+                    .add_memory(64usize.saturating_add(tag.len()).saturating_add(attr_bytes))
+                    .map_err(|_| FromTreeErr::SystemLimit)?;
+
                 let is_html_template = ns == Namespace::Html && tag == "template";
-                let template_content =
-                    is_html_template.then(|| doc.alloc_node(NodeKind::DocumentFragment));
-                let elem_id = doc.alloc_node(NodeKind::Element {
-                    tag,
-                    ns,
-                    attrs,
-                    template_content,
-                });
-                doc.append_child(parent, elem_id);
+                let template_content = if is_html_template {
+                    Some(
+                        doc.try_alloc_node(NodeKind::DocumentFragment)
+                            .map_err(|()| FromTreeErr::SystemLimit)?,
+                    )
+                } else {
+                    None
+                };
+                let elem_id = doc
+                    .try_alloc_node(NodeKind::Element {
+                        tag,
+                        ns,
+                        attrs,
+                        template_content,
+                    })
+                    .map_err(|()| FromTreeErr::SystemLimit)?;
+                doc.try_append_child(parent, elem_id)
+                    .map_err(|()| FromTreeErr::SystemLimit)?;
 
                 let insert_target = template_content.unwrap_or(elem_id);
-                if !child_terms.is_empty() {
+                if !e3.is_nil() {
+                    tracker
+                        .check_depth(stack.len().saturating_add(1))
+                        .map_err(|_| FromTreeErr::SystemLimit)?;
+                    stack.try_reserve(1).map_err(|_| FromTreeErr::SystemLimit)?;
                     stack.push(Frame {
                         parent: insert_target,
-                        items: child_terms,
-                        idx: 0,
+                        cursor: e3,
                         svg_ns: in_svg,
                     });
                 }
@@ -582,6 +712,7 @@ fn decode_tree_into_doc(
         }
     }
 
+    doc.finalize_element_links();
     let roots = doc.node(doc_root).children.clone();
     let is_html_doc = roots.first().is_some_and(|&first| {
         matches!(
@@ -594,7 +725,7 @@ fn decode_tree_into_doc(
         )
     });
     doc.is_fragment = !is_html_doc;
-    Ok((doc, roots))
+    Ok((doc, roots, tracker.memory_used()))
 }
 
 fn cbif_from_tree_1<'call>(
@@ -604,19 +735,28 @@ fn cbif_from_tree_1<'call>(
     let [tree_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(items) = unpack_proper_list(env, tree_val.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    let limits = ParseLimits {
+        max_depth: Some(FROM_TREE_MAX_DEPTH),
+        max_memory: Some(FROM_TREE_MAX_MEMORY),
+        max_attributes: Some(FROM_TREE_MAX_ATTRS),
+        max_nodes: Some(FROM_TREE_MAX_NODES),
+        timeout_ms: None,
     };
-    match decode_tree_into_doc(env, items) {
-        Ok((doc, roots)) => alloc_lazy_html_struct(
-            env,
-            LazyHtmlResource {
-                doc: Arc::new(doc),
-                roots,
-                from_selector: false,
-            },
-        ),
+    match decode_tree_into_doc(env, tree_val.raw(), limits) {
+        Ok((doc, roots, mem_bytes)) => {
+            env.ctx.charge_items(doc.nodes.len());
+            env.ctx.charge_bytes(mem_bytes);
+            alloc_lazy_html_struct(
+                env,
+                LazyHtmlResource {
+                    doc: Arc::new(doc),
+                    roots,
+                    from_selector: false,
+                },
+            )
+        }
         Err(FromTreeErr::BadArg) => BifRet::err(BifErr::BadArg),
+        Err(FromTreeErr::SystemLimit) => BifRet::err(BifErr::SystemLimit),
         Err(FromTreeErr::UnexpectedAtom(atom)) => raise_elixir_exception(
             env,
             "Elixir.ArgumentError",
@@ -632,13 +772,12 @@ fn cbif_query_2<'call>(
     let [lh_val, sel_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (Some(lh), Some(sel_bytes)) = (
+    let (Some(lh), Some(sel_str)) = (
         decode_lazy_html(env, lh_val.raw()),
-        decode_binary_bytes(env, sel_val.raw()),
+        decode_binary_string(env, sel_val.raw()),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let sel_str = decode_utf8_lossy_or_exact(&sel_bytes);
     let Ok(selectors) = SelectorList::parse(&sel_str) else {
         return raise_elixir_exception(
             env,
@@ -651,9 +790,11 @@ fn cbif_query_2<'call>(
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
     let mut stack = Vec::new();
+    let mut visited = 0usize;
     for &root in &lh.roots {
         stack.push(root);
         while let Some(id) = stack.pop() {
+            visited = visited.saturating_add(1);
             if matches!(lh.doc.node(id).kind, NodeKind::Element { .. })
                 && selectors.matches(&lh.doc, id, &mut memo)
                 && seen.insert(id)
@@ -665,6 +806,7 @@ fn cbif_query_2<'call>(
             }
         }
     }
+    env.ctx.charge_items(visited);
 
     alloc_lazy_html_struct(
         env,
@@ -683,13 +825,12 @@ fn cbif_filter_2<'call>(
     let [lh_val, sel_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (Some(lh), Some(sel_bytes)) = (
+    let (Some(lh), Some(sel_str)) = (
         decode_lazy_html(env, lh_val.raw()),
-        decode_binary_bytes(env, sel_val.raw()),
+        decode_binary_string(env, sel_val.raw()),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let sel_str = decode_utf8_lossy_or_exact(&sel_bytes);
     let Ok(selectors) = SelectorList::parse(&sel_str) else {
         return raise_elixir_exception(
             env,
@@ -708,6 +849,7 @@ fn cbif_filter_2<'call>(
                 && selectors.matches(&lh.doc, id, &mut memo)
         })
         .collect();
+    env.ctx.charge_items(lh.roots.len());
 
     alloc_lazy_html_struct(
         env,
@@ -726,20 +868,21 @@ fn cbif_query_by_id_2<'call>(
     let [lh_val, id_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (Some(lh), Some(id_bytes)) = (
+    let (Some(lh), Some(target_id)) = (
         decode_lazy_html(env, lh_val.raw()),
-        decode_binary_bytes(env, id_val.raw()),
+        decode_binary_string(env, id_val.raw()),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let target_id = decode_utf8_lossy_or_exact(&id_bytes);
 
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
     let mut stack = Vec::new();
+    let mut visited = 0usize;
     for &root in &lh.roots {
         stack.push(root);
         while let Some(id) = stack.pop() {
+            visited = visited.saturating_add(1);
             if lh.doc.get_attr(id, "id") == Some(target_id.as_str()) && seen.insert(id) {
                 matched.push(id);
             }
@@ -748,6 +891,7 @@ fn cbif_query_by_id_2<'call>(
             }
         }
     }
+    env.ctx.charge_items(visited);
 
     alloc_lazy_html_struct(
         env,
@@ -773,6 +917,8 @@ fn cbif_child_nodes_1<'call>(
     for &root in &lh.roots {
         children.extend_from_slice(&lh.doc.node(root).children);
     }
+    env.ctx
+        .charge_items(lh.roots.len().saturating_add(children.len()));
     alloc_lazy_html_struct(
         env,
         LazyHtmlResource {
@@ -803,6 +949,7 @@ fn cbif_parent_node_1<'call>(
             parents.push(p);
         }
     }
+    env.ctx.charge_items(lh.roots.len());
     alloc_lazy_html_struct(
         env,
         LazyHtmlResource {
@@ -830,6 +977,7 @@ fn cbif_nth_child_1<'call>(
             words.push(RawWord::small(pos));
         }
     }
+    env.ctx.charge_items(lh.roots.len());
     ok_raw(alloc_list(env, &words))
 }
 
@@ -844,7 +992,10 @@ fn cbif_css_path_1<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let paths = lh.doc.build_css_paths(&lh.roots);
+    let total_bytes: usize = paths.iter().map(String::len).sum();
     let words: Vec<RawWord> = paths.iter().map(|p| alloc_utf8(env, p)).collect();
+    env.ctx.charge_items(lh.roots.len());
+    env.ctx.charge_bytes(total_bytes);
     ok_raw(alloc_list(env, &words))
 }
 
@@ -860,12 +1011,14 @@ fn cbif_text_2<'call>(
     };
     let sep = if is_elixir_nil(env, sep_val.raw()) {
         None
-    } else if let Some(bytes) = decode_binary_bytes(env, sep_val.raw()) {
-        Some(decode_utf8_lossy_or_exact(&bytes))
+    } else if let Some(s) = decode_binary_string(env, sep_val.raw()) {
+        Some(s)
     } else {
         return BifRet::err(BifErr::BadArg);
     };
     let text = lh.doc.collect_text(&lh.roots, sep.as_deref());
+    env.ctx.charge_items(lh.roots.len());
+    env.ctx.charge_bytes(text.len());
     ok_raw(alloc_utf8(env, &text))
 }
 
@@ -876,19 +1029,22 @@ fn cbif_attribute_2<'call>(
     let [lh_val, name_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (Some(lh), Some(name_bytes)) = (
+    let (Some(lh), Some(attr_name)) = (
         decode_lazy_html(env, lh_val.raw()),
-        decode_binary_bytes(env, name_val.raw()),
+        decode_binary_string(env, name_val.raw()),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let attr_name = decode_utf8_lossy_or_exact(&name_bytes);
     let mut vals = Vec::new();
+    let mut total_bytes = 0usize;
     for &root in &lh.roots {
         if let Some(val) = lh.doc.get_attr(root, &attr_name) {
+            total_bytes = total_bytes.saturating_add(val.len());
             vals.push(alloc_utf8(env, val));
         }
     }
+    env.ctx.charge_items(lh.roots.len());
+    env.ctx.charge_bytes(total_bytes);
     ok_raw(alloc_list(env, &vals))
 }
 
@@ -903,11 +1059,15 @@ fn cbif_attributes_1<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let mut lists = Vec::new();
+    let mut total_attrs = 0usize;
     for &root in &lh.roots {
         if let NodeKind::Element { attrs, .. } = &lh.doc.node(root).kind {
+            total_attrs = total_attrs.saturating_add(attrs.len());
             lists.push(encode_attrs_list(env, attrs, false));
         }
     }
+    env.ctx
+        .charge_items(lh.roots.len().saturating_add(total_attrs));
     ok_raw(alloc_list(env, &lists))
 }
 
@@ -924,6 +1084,7 @@ fn cbif_tag_1<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]
             tags.push(alloc_utf8(env, tag));
         }
     }
+    env.ctx.charge_items(lh.roots.len());
     ok_raw(alloc_list(env, &tags))
 }
 
@@ -951,6 +1112,7 @@ fn cbif_nodes_1<'call>(
         };
         items.push(w);
     }
+    env.ctx.charge_items(lh.roots.len());
     let list_w = alloc_list(env, &items);
     let from_sel_w = RawWord::atom(if lh.from_selector {
         ATOM_TRUE
