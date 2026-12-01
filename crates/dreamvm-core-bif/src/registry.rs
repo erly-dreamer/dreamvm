@@ -552,7 +552,8 @@ struct DevBifTable {
 
 /// Target hardware CPU nanoseconds corresponding to one BEAM reduction (`~0.6 ms` per `4,000` reds).
 pub const TARGET_NS_PER_RED: u64 = 150;
-/// Turn-boundary slice-overrun threshold (`2 ms`) forcing immediate yield on `RealDriver`.
+/// Turn length (`2 ms`) past which a real-time scheduler records a slice overrun; the
+/// overrun feeds fairness warnings and is never billed as reductions.
 pub const SLICE_OVERRUN_THRESHOLD_NS: u64 = 2_000_000;
 /// EWMA CPU threshold (`1 ms = 1,000 us`) for hysteresis-gated fairness warnings.
 pub const FAIRNESS_WARN_CPU_US: u32 = 1_000;

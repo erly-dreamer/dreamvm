@@ -10576,11 +10576,9 @@ impl SchedulerShard {
             let slice_overrun_ns = (is_real_clock
                 && turn_elapsed_ns > dreamvm_core_bif::registry::SLICE_OVERRUN_THRESHOLD_NS)
                 .then_some(turn_elapsed_ns);
+            // An overrun is reported, never billed: reductions do not depend on host timing.
             if let Some(overrun_ns) = slice_overrun_ns {
                 let had_reds_left = actor.hot.reds > 0;
-                if had_reds_left {
-                    actor.hot.reds = 0;
-                }
                 if let Some((last_slot, already_counted)) = last_bif_info
                     && let Some(warn) =
                         dreamvm_core_bif::registry::CoreBifRegistry::record_turn_slice_overrun(

@@ -6,7 +6,7 @@
 %% total_heap_size after taking the first copy, and a second copy sent after
 %% that report must compare equal to the first.
 -module(send_identity_message_sizes).
--export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_self_alias/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0, send_copy_global_fun_two_hops/0, fiber_alias_copy/1, fiber_alias_copy_oracle/0, send_copy_seq_boundaries/0]).
+-export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_scaling/0, send_copy_destinations/0, send_copy_self_alias/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0, send_copy_global_fun_two_hops/0, fiber_alias_copy/1, fiber_alias_copy_oracle/0, send_copy_seq_boundaries/0]).
 
 run() ->
     P = self(),
@@ -99,6 +99,36 @@ copy_literal() ->
      42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,
      42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,
      42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42}.
+
+%% A small copied message costs no less than a scalar one and a large one costs
+%% more. A native call's cost can drift while a live scheduler calibrates it, so
+%% each round measures the three sends back to back and the medians of the
+%% per-round differences are taken after warm-up rounds.
+send_copy_scaling() ->
+    %% Keep collection work outside the measured sends.
+    process_flag(min_heap_size, 65536),
+    erlang:garbage_collect(),
+    Small = list_to_tuple(lists:duplicate(10, 42)),
+    Large = list_to_tuple(lists:duplicate(4000, 42)),
+    Parent = self(),
+    Pid = spawn_opt(fun() -> Parent ! ready, copy_boundary_receiver() end,
+                    [{message_queue_data, off_heap}]),
+    receive ready -> ok end,
+    _ = send_copy_rounds(Pid, Small, Large, 300),
+    Rounds = send_copy_rounds(Pid, Small, Large, 201),
+    Pid ! stop,
+    [median([S || {S, _} <- Rounds]), median([L || {_, L} <- Rounds])].
+
+send_copy_rounds(Pid, Small, Large, N) ->
+    [begin
+         Scalar = send_copy_measure(Pid, 42),
+         SmallCost = send_copy_measure(Pid, Small),
+         LargeCost = send_copy_measure(Pid, Large),
+         {SmallCost - Scalar, LargeCost - Scalar}
+     end || _ <- lists:seq(1, N)].
+
+median(Xs) ->
+    lists:nth(length(Xs) div 2 + 1, lists:sort(Xs)).
 
 send_copy_rows(Payloads) ->
     Parent = self(),

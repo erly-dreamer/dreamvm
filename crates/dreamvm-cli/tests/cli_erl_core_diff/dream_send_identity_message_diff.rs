@@ -154,49 +154,17 @@ fn parse_i64(s: &str) -> i64 {
 
 #[test]
 fn send_copy_reductions_scale_monotonically_with_large_copied_messages() {
-    let Some(otp) = support::canonical_otp() else {
+    // [Small - Scalar, Large - Scalar], medians over paired rounds.
+    let (otp, dream) = run_send_copy_probe("send_copy_scaling");
+    if otp.is_empty() {
         return;
-    };
-    let eval = "Parent = self(), \
-                Pid = spawn_opt(fun() -> Parent ! ready, \
-                                   F = fun L() -> receive stop -> ok; _ -> L() end end, F() end, \
-                                [{message_queue_data, off_heap}]), \
-                receive ready -> ok end, \
-                Small = list_to_tuple(lists:duplicate(10, 42)), \
-                Large = list_to_tuple(lists:duplicate(4000, 42)), \
-                M = fun(P) -> {reductions, B} = process_info(self(), reductions), \
-                              Pid ! P, \
-                              {reductions, A} = process_info(self(), reductions), \
-                              A - B end, \
-                Scalar = M(42), \
-                SmallD = M(Small) - Scalar, \
-                LargeD = M(Large) - Scalar, \
-                Pid ! stop, \
-                io:format(\"SCALED=~w,~w~n\", [SmallD, LargeD]), \
-                halt(0).";
-    let run = |cmd: Command| {
-        let out = support::run_bounded(cmd, WALL);
-        assert!(!out.timed_out && out.status.success(), "{}", out.combined());
-        let line = out
-            .stdout
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("SCALED="))
-            .expect("SCALED line");
-        let (s, l) = line.split_once(',').unwrap();
-        (parse_i64(s), parse_i64(l))
-    };
-    let mut otp_cmd = Command::new(otp.executable("erl").expect("pinned erl"));
-    otp_cmd.args(["+S", "1:1", "-noshell", "-eval", eval]);
-    let (otp_small, otp_large) = run(otp_cmd);
-    assert!(otp_large > otp_small && otp_small >= 0 && otp_large >= 1);
-
-    let mut dream_cmd = Command::new(support::dream_bin());
-    dream_cmd
-        .args(["erl", "-noshell", "-eval", eval])
-        .env("DREAMVM_OTP_ROOT", otp.root())
-        .env("DREAMVM_SCHEDULERS", "1")
-        .env("RUST_LOG", "off");
-    let (dream_small, dream_large) = run(dream_cmd);
+    }
+    let (otp_small, otp_large) = (parse_i64(&otp[0]), parse_i64(&otp[1]));
+    assert!(
+        otp_large > otp_small && otp_small >= 0 && otp_large >= 1,
+        "{otp:?}"
+    );
+    let (dream_small, dream_large) = (parse_i64(&dream[0]), parse_i64(&dream[1]));
     assert!(
         dream_large > dream_small && dream_small >= 0 && dream_large >= 1,
         "DREAM large copy delta ({dream_large}) must exceed small ({dream_small})"

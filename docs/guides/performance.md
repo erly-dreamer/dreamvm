@@ -35,11 +35,13 @@ each synchronous `#[bif]` call charges `1` reduction plus any explicit
 stay bit-for-bit reproducible across machines.
 
 Reduction accounting keeps loops cooperative *between* calls, not inside a
-single blocking Rust call. When a turn overruns `2 ms`, the scheduler forces an
-immediate yield on return, records a slice-overrun event, and emits a fairness
-warning when a warm native function routinely exceeds `1 ms`. Work that cannot
-stay sub-millisecond belongs off the normal scheduler thread: use an `Async`
-process home for non-blocking async I/O that awaits and yields, or move
+single blocking Rust call. A call that measures slow bills a correspondingly
+larger cost, up to a whole slice, so its process yields sooner. When a turn
+overruns `2 ms`, the scheduler records a slice-overrun event without billing
+extra reductions, and emits a fairness warning when a warm native function
+routinely exceeds `1 ms`. Work that cannot stay sub-millisecond belongs off the
+normal scheduler thread: use an `Async` process home for non-blocking async
+I/O that awaits and yields, or move
 synchronous blocking CPU or syscall work to a `Thread` process home, a blocking
 pool, a `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]` function, or
 a `#[rustler::nif(schedule = "DirtyCpu" | "DirtyIo")]` NIF. See

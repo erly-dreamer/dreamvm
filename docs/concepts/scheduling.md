@@ -38,8 +38,11 @@ opaque until they return, so DREAM monitors them at the boundary:
   reduction costs automatically from observed thread CPU time and input size.
 - A BIF whose internal work scales beyond its input can charge explicitly with
   `ctx.charge_bytes`, `ctx.charge_items`, or `ctx.charge_work`.
-- When a native call overruns `2 ms`, the scheduler forces an immediate yield on
-  return; calls routinely exceeding `1 ms` emit a fairness warning.
+- A turn that runs past `2 ms` is recorded as a slice-overrun event, without
+  billing extra reductions; native calls routinely exceeding `1 ms` emit a
+  fairness warning. Fairness comes from calibration: a call that measures slow
+  bills a correspondingly larger cost, up to a whole slice, so its process
+  yields sooner.
 - Work that blocks or exceeds sub-millisecond latency belongs on a dirty
   scheduler, an async process, or a dedicated thread process.
 - For deterministic simulation (`dreamvm test --sim`), DREAM uses cooperative

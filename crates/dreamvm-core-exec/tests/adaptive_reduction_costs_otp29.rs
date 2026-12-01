@@ -417,6 +417,61 @@ overrun_turns_nif(N) ->
 }
 
 #[test]
+fn slice_overrun_never_bills_the_unspent_slice() {
+    let slot = register_probe_bif("overrun_billing", 2, 0);
+    CoreBifRegistry::reset_slot_adaptive_state(slot);
+
+    let erl_src = r#"
+-module(adaptive_overrun_billing_suite).
+-export([entry/0]).
+
+entry() ->
+    %% Calibrate the probe as a fast call, so one slow call bills its learned cost.
+    warm(600),
+    {reductions, Before} = process_info(self(), reductions),
+    %% 2,500 us > 2,000 us SLICE_OVERRUN_THRESHOLD_NS, then wait with reductions left.
+    ok = adaptive_probe:overrun_billing(2500, 0),
+    receive after 1 -> ok end,
+    {reductions, After} = process_info(self(), reductions),
+    After - Before.
+
+warm(0) -> ok;
+warm(N) ->
+    ok = adaptive_probe:overrun_billing(0, 0),
+    warm(N - 1).
+"#;
+
+    let mut cluster = SimCluster::new(1, 0x0FE2_2002);
+    enable_real_clock(&mut cluster);
+    compile_and_load(&mut cluster, erl_src);
+
+    let pid = cluster.spawn_beam_mfa("adaptive_overrun_billing_suite", "entry", &[]);
+    cluster.set_target_actor(Some(pid));
+    cluster.run_until_quiescent(4_000, 1_000);
+
+    let rec = cluster
+        .take_completed_record(pid)
+        .expect("entry process must complete");
+    let spent = rec
+        .normal_return
+        .as_ref()
+        .and_then(detached_small)
+        .expect("entry returns its reduction delta");
+    assert!(
+        cluster
+            .flight_ring
+            .snapshot()
+            .iter()
+            .any(|e| e.kind == FlightKind::SliceOverrun),
+        "the slow turn must still be reported as a slice overrun"
+    );
+    assert!(
+        spent < 100,
+        "an overrunning turn must bill only the work it did, not its unspent slice: {spent}"
+    );
+}
+
+#[test]
 fn sandboxed_isolate_real_clock_clamps_fuel_to_elapsed_turn_time() {
     let slot = register_probe_bif("fuel_amp", 2, 1);
 

@@ -460,12 +460,8 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                 if let (Some(origin), Some(start_ns)) = (real_origin, turn_start_ns) {
                     let elapsed_ns = (origin.elapsed().as_nanos() as u64).saturating_sub(start_ns);
                     if elapsed_ns > dreamvm_core_bif::registry::SLICE_OVERRUN_THRESHOLD_NS {
+                        // Reported, never billed: reductions do not depend on host timing.
                         let had_reds_left = actor.hot.reds > 0;
-                        if had_reds_left {
-                            let rem = actor.hot.reds;
-                            actor.hot.reds = 0;
-                            actor.hot.total_reds = actor.hot.total_reds.saturating_add(rem as u64);
-                        }
                         if let Some((slot_id, already_counted)) = last_bif
                             && let Some(warn) =
                                 dreamvm_core_bif::registry::CoreBifRegistry::record_turn_slice_overrun(
