@@ -560,7 +560,7 @@ fn begin_peer<A: Adapter>(
 /// failed best-effort rollback reports through.
 struct BeginPeerCtx<'a> {
     config: &'a CoverConfig,
-    anchor_pid: &'a Option<(Pid, usize)>,
+    anchor_pid: &'a mut Option<(Pid, usize)>,
     timeout: Duration,
     mutated: &'a mut bool,
 }
@@ -606,7 +606,7 @@ fn begin_peer_with_rollback_flag<A: Adapter>(
     };
 
     // Step 4: install the per-peer anchor per AnchorPolicy.
-    let anchor_pid: Option<(Pid, usize)> = match config.anchor_policy {
+    let mut anchor_pid: Option<(Pid, usize)> = match config.anchor_policy {
         AnchorPolicy::RequireAnchor => {
             let anchor = Anchor::install(rpc, adapter, local_node, vec![], timeout)
                 .map_err(anchor_err_to_cover)?;
@@ -634,13 +634,16 @@ fn begin_peer_with_rollback_flag<A: Adapter>(
     // it best-effort before returning (the peer-side anchor also cleans up
     // on disconnect if this call does not reach it). Mirrors the
     // single-target session's begin error branch.
-    let mut ctx = BeginPeerCtx {
-        config,
-        anchor_pid: &anchor_pid,
-        timeout,
-        mutated,
+    let result = {
+        let mut ctx = BeginPeerCtx {
+            config,
+            anchor_pid: &mut anchor_pid,
+            timeout,
+            mutated,
+        };
+        begin_peer_after_anchor(rpc, adapter, &mut ctx, resolved_path, modules)
     };
-    match begin_peer_after_anchor(rpc, adapter, &mut ctx, resolved_path, modules) {
+    match result {
         Ok(setup) => {
             cs.resolved_path = resolved_path;
             cs.mode = config.mode;
@@ -650,8 +653,8 @@ fn begin_peer_with_rollback_flag<A: Adapter>(
             Ok(())
         }
         Err(setup_err) => {
-            if let Some((ref pid, _)) = anchor_pid
-                && cleanup_anchor(rpc, adapter, pid, 0, timeout).is_err()
+            if let Some((ref pid, action_count)) = anchor_pid
+                && cleanup_anchor(rpc, adapter, pid, action_count, timeout).is_err()
             {
                 // The peer-side lease stays alive with no local record
                 // of its pid; a retry would install a second anchor.
@@ -715,15 +718,21 @@ fn begin_peer_after_anchor<A: Adapter>(
             vec![]
         }
         CoverPath::FormPatch => {
-            let anchor = ctx.anchor_pid.as_ref().map(|(pid, _)| pid);
-            match fp_instrument_modules(
+            let anchor_clone = ctx.anchor_pid.as_ref().map(|(pid, _)| pid.clone());
+            let mut attempted = 0usize;
+            let res = fp_instrument_modules(
                 rpc,
                 adapter,
                 &modules,
                 ctx.config.mode,
-                anchor,
+                anchor_clone.as_ref(),
+                &mut attempted,
                 ctx.timeout,
-            ) {
+            );
+            if let Some((_, count)) = ctx.anchor_pid.as_mut() {
+                *count = (*count).saturating_add(attempted);
+            }
+            match res {
                 Ok(states) => states,
                 Err((acknowledged, instrument_err)) => {
                     if fp_uncover_all(rpc, adapter, &acknowledged, ctx.timeout).is_err()
@@ -745,9 +754,10 @@ fn begin_peer_after_anchor<A: Adapter>(
 
     // Step 7: register the per-peer cleanup actions for the resolved path
     // (see `cleanup_actions_for`).
-    let final_anchor_pid = if let Some((pid, _)) = ctx.anchor_pid {
+    let final_anchor_pid = if let Some((pid, count)) = ctx.anchor_pid.as_mut() {
         let actions = cleanup_actions_for(resolved_path, &form_patch_states);
         let new_count = actions.len();
+        *count = (*count).max(new_count);
         if let Err(update_err) = update_anchor_actions_peer(rpc, adapter, pid, actions, ctx.timeout)
         {
             match resolved_path {
@@ -1445,6 +1455,100 @@ mod drive_pending_classification {
         assert!(
             matches!(&err, CoverClientError::NodeDown { context } if *context == "code:coverage_support/0"),
             "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn begin_peer_rollback_passes_nonzero_action_count_to_cleanup_anchor() {
+        const BOOL_OPS_BEAM: &[u8] =
+            include_bytes!("../../../../erly-syntax/tests/fixtures/bool_ops.beam");
+        let pid = Pid::new(a("peer@host"), 1, 0, 1);
+        let owner = erly_symbols::Ref::new(a("peer@host"), 1, &[1, 2, 3]).expect("valid ref");
+        let replies = vec![
+            // 1. erlang:loaded -> [bool_ops]
+            Term::List {
+                elements: vec![Term::Atom(a("bool_ops"))],
+                tail: Box::new(Term::Nil),
+            },
+            // 2-4. Anchor::install
+            Term::List {
+                elements: vec![Term::SmallInteger(b'2'), Term::SmallInteger(b'7')],
+                tail: Box::new(Term::Nil),
+            },
+            Term::SmallInteger(crate::deps::erly_companion_beams::COMPANION_PROTOCOL_VSN as u8),
+            Term::Tuple(vec![Term::Atom(a("ok")), Term::Pid(pid)]),
+            // 5. companion probe -> true
+            Term::Atom(a("true")),
+            // 6. get_object_code -> {bool_ops, Beam, Path}
+            Term::Tuple(vec![
+                Term::Atom(a("bool_ops")),
+                Term::Binary(BOOL_OPS_BEAM.to_vec()),
+                Term::Binary(b"/tmp/bool_ops.beam".to_vec()),
+            ]),
+            // 7. cover_instrument -> {ok, Owner}
+            Term::Tuple(vec![Term::Atom(a("ok")), Term::Reference(owner)]),
+            // 8. update_anchor -> {badrpc, nodedown}
+            Term::Tuple(vec![Term::Atom(a("badrpc")), Term::Atom(a("nodedown"))]),
+            // 9. fp_uncover_all -> ok
+            Term::Atom(a("ok")),
+            // 10. cleanup_anchor -> ok
+            Term::Atom(a("ok")),
+        ];
+        let (mut adapter, sent) = MockAdapter::new(replies);
+        let mut rpc = test_rpc();
+        let mut cs = PeerCoverState {
+            anchor_pid: None,
+            instrumented: Vec::new(),
+            resolved_path: CoverPath::FormPatch,
+            mode: CoverageMode::Function,
+            form_patch_states: Vec::new(),
+        };
+        let config = CoverConfig {
+            path: CoverPath::FormPatch,
+            mode: CoverageMode::Function,
+            anchor_policy: AnchorPolicy::RequireAnchor,
+            module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+            companion_required_for_form_patch: true,
+        };
+        let mut mutated = false;
+        assert!(
+            begin_peer_with_rollback_flag(
+                &mut rpc,
+                &mut adapter,
+                &mut cs,
+                &config,
+                Duration::from_secs(2),
+                &mut mutated,
+            )
+            .is_err()
+        );
+        let msgs = sent.lock().unwrap();
+        let cleanup_args = msgs
+            .iter()
+            .find_map(|m| match m {
+                crate::deps::erly_erldist::DistMessage::RegSend {
+                    message: Term::Tuple(env),
+                    ..
+                } if env.len() >= 3 => match &env[2] {
+                    Term::Tuple(call)
+                        if call.len() >= 4
+                            && matches!(&call[1], Term::Atom(m) if m.as_str() == "erly_companion")
+                            && matches!(&call[2], Term::Atom(f) if f.as_str() == "cleanup_anchor") =>
+                    {
+                        match &call[3] {
+                            Term::List { elements, .. } => Some(elements.clone()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("cleanup_anchor must be dispatched");
+        assert_eq!(
+            cleanup_args[1],
+            Term::Integer(1),
+            "cluster rollback cleanup_anchor must carry non-zero action_count"
         );
     }
 }

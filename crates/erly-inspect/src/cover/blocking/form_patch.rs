@@ -5,10 +5,10 @@
 //! 1. RPC `code:get_object_code(Module)` -> `{Module, Binary, Filename}` or
 //!    `error`. `Binary` is the object file found on the peer's code path;
 //!    the companion keeps it to restore the module on uncover.
-//! 2. Parse `Binary` via `erly-beam-format` -> `DebugInfo::Erlang { abstract_code, .. }`.
+//! 2. Parse `Binary` via `erly-beam` -> `DebugInfo::Erlang { abstract_code, .. }`.
 //!    Unwrap `{raw_abstract_v1, Forms}` wrapper when present (beam_lib compat shape).
 //! 3. `erly_syntax::erl_ast::parse_forms(forms_term)` -> `Module`.
-//! 4. Run `erly-erl-rewrite` `Instrument` pass with a `Custom` bump closure ->
+//! 4. Run `erly_syntax::erl_rewrite` `Instrument` pass with a `Custom` bump closure ->
 //!    instrumented `Module`. The closure records a site->location table.
 //! 5. `erly_syntax::erl_ast::print_module(&module)` -> Erlang source `String` (round-trips
 //!    the instrumented AST back to source).
@@ -35,7 +35,7 @@
 //!   owner, so they never touch another session's coverage.
 //!
 //! `Line` / `LineCounters` on FormPatch use `InstrumentSite::EveryLine` from
-//! `erly-erl-rewrite`: one bump per unique source line per body sequence.
+//! `erly_syntax::erl_rewrite`: one bump per unique source line per body sequence.
 //! The site table records `ctx.line` per site; `map_line_snapshot` converts
 //! the counter array to `LineCoverage` entries grouped under each function.
 
@@ -156,7 +156,7 @@ pub(crate) fn drive_pending<A: crate::deps::erly_erldist::Adapter>(
 /// Returns the form-list `Term` ready to pass to `erly_syntax::erl_ast::parse_forms`.
 /// Handles the `{raw_abstract_v1, Forms}` wrapper that `beam_lib` historically
 /// exposed: if `abstract_code` is a two-tuple `{raw_abstract_v1, Forms}`, unwrap
-/// to `Forms`. This shape is not expected from `erly-beam-format` (it strips the
+/// to `Forms`. This shape is not expected from `erly-beam` (it strips the
 /// wrapper), but is handled for robustness.
 ///
 /// Takes the already-decoded payload so the language router and the branch
@@ -198,7 +198,7 @@ fn abstract_forms_from_dbgi(
     };
 
     // Handle {raw_abstract_v1, Forms} wrapper (beam_lib compat shape).
-    // erly-beam-format delivers the raw abstract_code term; the parser
+    // erly-beam delivers the raw abstract_code term; the parser
     // unwraps the `{debug_info_v1, erl_abstract_code, {AbstrCode, Opts}}`
     // envelope and hands us `AbstrCode` which should be a form list. If
     // it's wrapped as `{raw_abstract_v1, Forms}` (legacy beam_lib path),
@@ -991,7 +991,7 @@ fn uncover_args(state: &FormPatchModuleState) -> Vec<Term> {
 /// RPC `elixir_erl:debug_info(erlang_v1, Module, Data, [])` on the peer.
 ///
 /// `Data` is the `{elixir_v1, MetadataMap, Specs}` tuple extracted from the
-/// Dbgi chunk by `erly-beam-format`. The peer must have `elixir_erl` on its
+/// Dbgi chunk by `erly-beam`. The peer must have `elixir_erl` on its
 /// code path (i.e. the `elixir` OTP application is loaded). Returns the
 /// Erlang abstract forms term on success.
 ///
@@ -1167,11 +1167,20 @@ pub(crate) fn fp_instrument_modules<A: crate::deps::erly_erldist::Adapter>(
     modules: &[Atom],
     mode: CoverageMode,
     anchor: Option<&Pid>,
+    attempted_anchor_actions: &mut usize,
     timeout: Duration,
 ) -> Result<Vec<FormPatchModuleState>, (Vec<FormPatchModuleState>, CoverClientError)> {
     let mut states: Vec<FormPatchModuleState> = Vec::with_capacity(modules.len());
     for module in modules {
-        match fp_instrument_module(rpc, adapter, module, mode, anchor, timeout) {
+        match fp_instrument_module(
+            rpc,
+            adapter,
+            module,
+            mode,
+            anchor,
+            attempted_anchor_actions,
+            timeout,
+        ) {
             Ok(state) => states.push(state),
             Err(err) => return Err((states, err)),
         }
@@ -1186,6 +1195,7 @@ fn fp_instrument_module<A: crate::deps::erly_erldist::Adapter>(
     module: &Atom,
     mode: CoverageMode,
     anchor: Option<&Pid>,
+    attempted_anchor_actions: &mut usize,
     timeout: Duration,
 ) -> Result<FormPatchModuleState, CoverClientError> {
     let original_beam = rpc_get_object_code(rpc, adapter, module, timeout)?;
@@ -1216,6 +1226,9 @@ fn fp_instrument_module<A: crate::deps::erly_erldist::Adapter>(
         instrument_module(module.clone(), dbgi, mode)?
     };
 
+    if anchor.is_some() {
+        *attempted_anchor_actions += 1;
+    }
     match rpc_cover_instrument(
         rpc,
         adapter,
@@ -1581,12 +1594,14 @@ mod tests {
         adapter: &mut MockAdapter,
         anchor: Option<&Pid>,
     ) -> (Vec<FormPatchModuleState>, CoverClientError) {
+        let mut attempted = 0usize;
         fp_instrument_modules(
             &mut test_rpc(),
             adapter,
             &[Atom::known("bool_ops")],
             CoverageMode::Function,
             anchor,
+            &mut attempted,
             Duration::from_secs(2),
         )
         .unwrap_err()

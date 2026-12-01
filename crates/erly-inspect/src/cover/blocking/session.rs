@@ -456,7 +456,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
 
         // Anchor installation: install and stash only the pid, then drop the
         // Anchor handle (its Drop does not issue an RPC).
-        let anchor_pid: Option<(Pid, usize)> = match config.anchor_policy {
+        let mut anchor_pid: Option<(Pid, usize)> = match config.anchor_policy {
             AnchorPolicy::RequireAnchor => {
                 let anchor = Anchor::install(rpc, adapter, local_node, vec![], timeout)
                     .map_err(anchor_err_to_cover)?;
@@ -484,7 +484,14 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
 
         // Steps 4-7: post-anchor setup. If any of these fail, we perform
         // best-effort anchor cleanup before returning the error.
-        match Self::begin_after_anchor(rpc, adapter, &config, resolved_path, &anchor_pid, timeout) {
+        match Self::begin_after_anchor(
+            rpc,
+            adapter,
+            &config,
+            resolved_path,
+            &mut anchor_pid,
+            timeout,
+        ) {
             Ok((modules, form_patch_states, final_anchor_pid)) => Ok(Self {
                 rpc,
                 adapter,
@@ -525,7 +532,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         adapter: &mut A,
         config: &CoverConfig,
         resolved_path: CoverPath,
-        anchor_pid: &Option<(Pid, usize)>,
+        anchor_pid: &mut Option<(Pid, usize)>,
         timeout: Duration,
     ) -> Result<AfterAnchorOut, CoverClientError> {
         // Step 4: Resolve the module filter.
@@ -548,8 +555,21 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                 vec![]
             }
             CoverPath::FormPatch => {
-                let anchor = anchor_pid.as_ref().map(|(pid, _)| pid);
-                match fp_instrument_modules(rpc, adapter, &modules, config.mode, anchor, timeout) {
+                let anchor_clone = anchor_pid.as_ref().map(|(pid, _)| pid.clone());
+                let mut attempted = 0usize;
+                let res = fp_instrument_modules(
+                    rpc,
+                    adapter,
+                    &modules,
+                    config.mode,
+                    anchor_clone.as_ref(),
+                    &mut attempted,
+                    timeout,
+                );
+                if let Some((_, count)) = anchor_pid.as_mut() {
+                    *count = (*count).saturating_add(attempted);
+                }
+                match res {
                     Ok(states) => states,
                     Err((acknowledged, instrument_err)) => {
                         // Some modules were instrumented before the failure.
@@ -570,9 +590,10 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         // Step 7: Update the anchor with the actual CleanupActions for the
         // resolved path (see `cleanup_actions_for`). If we stashed a pid, we
         // update via erly_companion:update_anchor/2.
-        let final_anchor_pid = if let Some((pid, _)) = anchor_pid {
+        let final_anchor_pid = if let Some((pid, count)) = anchor_pid.as_mut() {
             let actions = cleanup_actions_for(resolved_path, &form_patch_states);
             let new_count = actions.len();
+            *count = (*count).max(new_count);
             if let Err(update_err) = update_anchor_actions(rpc, adapter, pid, actions, timeout) {
                 // The update may not have reached the peer, so the anchor's
                 // registered recipe cannot be relied on for rollback. Undo
@@ -704,7 +725,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                 // loads are not instrumented (already-loaded instrumented
                 // modules keep their counters). Scope doc: native-path
                 // cleanup is "stopping coverage mode on the peer is
-                // sufficient." Mirrors `erly-cover-tokio::end`.
+                // sufficient." Mirrors `erly_inspect::cover::tokio::CoverTokioClient::end`.
                 native_set_coverage_mode_none(self.rpc, self.adapter, timeout)?;
                 snap
             }

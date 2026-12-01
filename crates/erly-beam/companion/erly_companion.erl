@@ -223,9 +223,27 @@ cover_instrument(Module, Source, NumSites, OriginalBin, Anchor)
              (Anchor =:= undefined orelse is_pid(Anchor)) ->
     try cover_compile(Module, Source) of
         {ok, Bin} ->
-            with_cover_lock(Module, fun() ->
-                cover_start(Module, Bin, NumSites, OriginalBin, Anchor)
-            end);
+            Owner = make_ref(),
+            Action = {cover_uncover, Module, Owner},
+            %% Register cleanup on the anchor BEFORE acquiring the per-module
+            %% cover lock so `cover_instrument` never holds `cover_lock(Module)`
+            %% while waiting on `Anchor` (which itself acquires
+            %% `cover_lock(Module)` during cleanup/nodedown).
+            case register_cleanup(Anchor, Action) of
+                ok ->
+                    Result = with_cover_lock(Module, fun() ->
+                        cover_start(Module, Bin, NumSites, OriginalBin, Anchor, Owner)
+                    end),
+                    case Result of
+                        {ok, _} ->
+                            Result;
+                        {error, _} ->
+                            unregister_cleanup(Anchor, Action),
+                            Result
+                    end;
+                {error, Reason} ->
+                    {error, {anchor, Reason}}
+            end;
         {error, _} = Err ->
             Err
     catch
@@ -234,14 +252,15 @@ cover_instrument(Module, Source, NumSites, OriginalBin, Anchor)
 cover_instrument(_, _, _, _, _) ->
     {error, badarg}.
 
-cover_start(Module, Bin, NumSites, OriginalBin, Anchor) ->
-    case persistent_term:get(?OWNER_KEY(Module), undefined) of
-        undefined ->
-            case loaded_code_matches(Module, OriginalBin) of
-                true ->
-                    Owner = make_ref(),
-                    case register_cleanup(Anchor, {cover_uncover, Module, Owner}) of
-                        ok ->
+cover_start(Module, Bin, NumSites, OriginalBin, Anchor, Owner) ->
+    case Anchor =:= undefined orelse erlang:is_process_alive(Anchor) of
+        false ->
+            {error, {anchor, noproc}};
+        true ->
+            case persistent_term:get(?OWNER_KEY(Module), undefined) of
+                undefined ->
+                    case loaded_code_matches(Module, OriginalBin) of
+                        true ->
                             persistent_term:put(?OWNER_KEY(Module), {Owner, OriginalBin}),
                             case cover_load_instrumented(Module, Bin, NumSites) of
                                 ok ->
@@ -250,14 +269,12 @@ cover_start(Module, Bin, NumSites, OriginalBin, Anchor) ->
                                     _ = persistent_term:erase(?OWNER_KEY(Module)),
                                     Err
                             end;
-                        {error, Reason} ->
-                            {error, {anchor, Reason}}
+                        false ->
+                            {error, loaded_code_differs}
                     end;
-                false ->
-                    {error, loaded_code_differs}
-            end;
-        _ ->
-            {error, already_covered}
+                _ ->
+                    {error, already_covered}
+            end
     end.
 
 %% Restart the counters of a module this `Owner` covers: recompile `Source`
@@ -298,6 +315,12 @@ register_cleanup(undefined, _Action) ->
     ok;
 register_cleanup(Anchor, Action) ->
     request_reply(Anchor, {add, Action}).
+
+unregister_cleanup(undefined, _Action) ->
+    ok;
+unregister_cleanup(Anchor, Action) ->
+    Anchor ! {remove, Action},
+    ok.
 
 %% Scan, parse, and compile instrumented source for `Module`.
 %% Returns `{ok, Bin}` | `{error, Reason}`.
@@ -518,9 +541,13 @@ anchor_loop(LocalNodeName, Actions) ->
             anchor_loop(LocalNodeName, NewActions);
         {add, Action, From, Ref} ->
             %% A form-patch start registering its owner's teardown before it
-            %% publishes anything.
+            %% acquires the module lock or publishes anything.
             From ! {anchor_reply, Ref, ok},
             anchor_loop(LocalNodeName, Actions ++ [Action]);
+        {remove, Action} ->
+            %% A form-patch start that was refused before publishing retracts
+            %% its pre-registered teardown action.
+            anchor_loop(LocalNodeName, lists:delete(Action, Actions));
         {cleanup, From, Ref} ->
             %% Synchronous cleanup: collect failures and report them.
             %% Consumers receive `ok` when all actions succeed, or

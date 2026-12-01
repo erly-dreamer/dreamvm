@@ -1323,3 +1323,53 @@ fn companion_probe_malformed_payload_is_unexpected_reply() {
         "expected UnexpectedReply for the malformed probe payload, got {err:?}"
     );
 }
+
+#[test]
+fn fp_begin_rollback_passes_nonzero_action_count_to_cleanup_anchor() {
+    let pid = make_pid();
+    let replies = vec![
+        // 1-3: Anchor::install
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid.clone())),
+        // 4. erlang:loaded -> [bool_ops]
+        proper_list(vec![atom_term("bool_ops")]),
+        // 5. companion probe -> true
+        atom_term("true"),
+        // 6. get_object_code -> {bool_ops, Beam, Path}
+        get_object_code_reply("bool_ops", BOOL_OPS_BEAM),
+        // 7. cover_instrument -> {ok, Owner}
+        cover_instrument_ok(),
+        // 8. update_anchor -> {badrpc, nodedown} (Step 7 fails)
+        Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]),
+        // 9. fp_uncover_all -> ok
+        cover_uncover_ok(),
+        // 10. cleanup_anchor -> ok
+        atom_term("ok"),
+    ];
+
+    let (mut adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+        companion_required_for_form_patch: true,
+    };
+
+    assert!(CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).is_err());
+
+    let msgs = sent.lock().unwrap();
+    let cleanup = msgs
+        .iter()
+        .find(|m| extract_mf(m) == ("erly_companion".to_owned(), "cleanup_anchor".to_owned()))
+        .expect("cleanup_anchor must be sent on rollback");
+    let args = extract_args(cleanup);
+    assert_eq!(
+        args[1],
+        Term::Integer(1),
+        "rollback cleanup_anchor must carry the non-zero registered action count"
+    );
+}

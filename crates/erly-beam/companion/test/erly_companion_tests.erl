@@ -114,10 +114,10 @@ start_after_anchor_teardown_publishes_nothing_test() ->
     assert_unpublished(Mod),
     forget_module(Mod).
 
-%% A teardown that arrives while a start sits between its ownership check
-%% and its publication waits for the publication and then undoes it, rather
-%% than finding nothing and letting the late load stay live. The test
-%% process stands in for the anchor so it can hold the start there.
+%% `cover_instrument/5` registers on the anchor BEFORE acquiring the
+%% per-module cover lock, so an uncover running concurrently (e.g. from the
+%% anchor's cleanup path) is never blocked waiting on a start that is itself
+%% waiting on the anchor.
 teardown_racing_publication_undoes_it_test() ->
     Mod = erly_companion_test_cover_race,
     Orig = load_generation(Mod, 1),
@@ -126,40 +126,64 @@ teardown_racing_publication_undoes_it_test() ->
         Self ! {started, erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, Self)}
     end),
     {add, {cover_uncover, Mod, Owner}, From, Ref} = receive_add(),
-    spawn(fun() -> Self ! {uncovered, erly_companion:cover_uncover(Mod, Owner)} end),
-    receive {uncovered, Early} -> error({teardown_ran_before_publication, Early})
-    after 300 -> ok
-    end,
+    %% While Starter is waiting for the anchor reply, `cover_uncover/2` must
+    %% NOT block on `cover_lock(Mod)` (avoiding AB-BA deadlock with Anchor).
+    ?assertEqual(ok, erly_companion:cover_uncover(Mod, Owner)),
     From ! {anchor_reply, Ref, ok},
     ?assertEqual({ok, Owner}, receive {started, R} -> R after 10000 -> error({no_start, Starter}) end),
-    ?assertEqual(ok, receive {uncovered, U} -> U after 10000 -> error(no_uncover) end),
+    ?assertEqual(ok, erly_companion:cover_uncover(Mod, Owner)),
     ?assertEqual(1, Mod:x()),
     assert_unpublished(Mod),
     forget_module(Mod).
 
-%% Two sessions starting the same module at once: the second waits for the
-%% first's check-and-publish and is refused, instead of both seeing the
-%% module unowned and the second replacing the first's counters.
+%% Concurrent cleanup of an anchor holding `{cover_uncover, Mod, PrevOwner}`
+%% and a new `cover_instrument(Mod, ..., Anchor)` must not AB-BA deadlock.
+cover_instrument_and_anchor_cleanup_do_not_deadlock_test() ->
+    Mod = erly_companion_test_cover_no_deadlock,
+    Orig = load_generation(Mod, 1),
+    {ok, Anchor} = erly_companion:install_anchor(node(), []),
+    {ok, _Owner1} =
+        erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, Anchor),
+    Self = self(),
+    spawn(fun() ->
+        Self ! {inst, erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, Anchor)}
+    end),
+    ?assertEqual(ok, erly_companion:cleanup_anchor(Anchor, 1)),
+    InstResult = receive {inst, R} -> R after 3000 -> error(deadlock) end,
+    ?assert(InstResult =:= {error, {anchor, noproc}}
+            orelse InstResult =:= {error, already_covered}),
+    ?assertEqual(1, Mod:x()),
+    assert_unpublished(Mod),
+    forget_module(Mod).
+
+%% Two sessions starting the same module at once: one wins publication and
+%% the other is refused with `{error, already_covered}`; retiring the refused
+%% session's anchor leaves the winner untouched and returns `ok`.
 overlapping_starts_admit_one_owner_test() ->
     Mod = erly_companion_test_cover_overlap,
     Orig = load_generation(Mod, 1),
+    {ok, Anchor1} = erly_companion:install_anchor(node(), []),
+    {ok, Anchor2} = erly_companion:install_anchor(node(), []),
     Self = self(),
-    Start = fun(Tag) ->
+    Start = fun(Tag, Anchor) ->
         spawn(fun() ->
-            Self ! {Tag, erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, Self)}
+            Self ! {Tag, erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, Anchor)}
         end)
     end,
-    _ = Start(first),
-    {add, _, From, Ref} = receive_add(),
-    _ = Start(second),
-    receive {add, _, _, _} -> error(second_start_reached_publication)
-    after 300 -> ok
+    _ = Start(first, Anchor1),
+    _ = Start(second, Anchor2),
+    R1 = receive {first, V1} -> V1 after 10000 -> error(no_first_start) end,
+    R2 = receive {second, V2} -> V2 after 10000 -> error(no_second_start) end,
+    {WinnerAnchor, LoserAnchor} = case {R1, R2} of
+        {{ok, _}, {error, already_covered}} -> {Anchor1, Anchor2};
+        {{error, already_covered}, {ok, _}} -> {Anchor2, Anchor1};
+        Other -> error({unexpected_overlap_results, Other})
     end,
-    From ! {anchor_reply, Ref, ok},
-    {ok, Owner} = receive {first, R1} -> R1 after 10000 -> error(no_first_start) end,
-    ?assertEqual({error, already_covered},
-                 receive {second, R2} -> R2 after 10000 -> error(no_second_start) end),
-    ?assertEqual(ok, erly_companion:cover_uncover(Mod, Owner)),
+    ?assertEqual(ok, erly_companion:cleanup_anchor(LoserAnchor, 1)),
+    ?assertEqual(2, Mod:x()),
+    ?assertEqual(ok, erly_companion:cleanup_anchor(WinnerAnchor, 1)),
+    ?assertEqual(1, Mod:x()),
+    assert_unpublished(Mod),
     forget_module(Mod).
 
 %% Reset and uncover act only for the owner that started the coverage.
