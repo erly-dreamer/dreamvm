@@ -137,6 +137,7 @@ num-traits = "0.2"
 # `math:erfc/1` in `dreamvm-bif-stdlib`.
 libm = "0.2"
 fancy-regex = "0.18"
+html5ever = "0.40"
 # The workspace disables chrono's defaults and enables `clock` for every
 # inheritor. `dreamvm-bif-stdlib` reads the system clock and the `fs` feature
 # of `dreamvm-bif-io` converts timestamps to local time.
@@ -393,6 +394,10 @@ opt-level = 2
 [profile.test.package.zstd]
 opt-level = 2
 [profile.test.package.fancy-regex]
+opt-level = 2
+[profile.test.package.html5ever]
+opt-level = 2
+[profile.test.package.markup5ever]
 opt-level = 2
 [profile.test.package.x509-parser]
 opt-level = 2

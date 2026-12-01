@@ -32,6 +32,7 @@ erly-beam = { workspace = true }
 erly-etf = { workspace = true, features = ["packet"] }
 erly-symbols = { workspace = true }
 fancy-regex = { workspace = true, optional = true }
+html5ever = { workspace = true }
 inventory = { workspace = true }
 # Zone transitions and DST flags behind local/universal time conversion.
 jiff = { workspace = true }
