@@ -567,6 +567,7 @@ pub(crate) struct Program {
     pub slots: usize,
     pub consts: DetachedRow,
     pub simd_reject: Option<ProgramSimdReject>,
+    pub uses_process_dump: bool,
 }
 
 impl Program {
@@ -585,6 +586,7 @@ impl Program {
                 RawWord::nil(),
             ),
             simd_reject,
+            uses_process_dump: false,
         }
     }
 }
@@ -697,6 +699,7 @@ struct Compiler<'a> {
     bins: EtsBinVec,
     cold: EtsColdVec,
     memo: HashMap<u64, RawWord>,
+    uses_process_dump: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -710,6 +713,7 @@ impl<'a> Compiler<'a> {
             bins: Vec::new_in(OriginAlloc::new()),
             cold: Vec::new_in(OriginAlloc::new()),
             memo: HashMap::new(),
+            uses_process_dump: false,
         }
     }
 
@@ -721,6 +725,7 @@ impl<'a> Compiler<'a> {
             clauses,
             slots: self.slots.len(),
             consts: DetachedRow::from_parts(self.words, self.bins, self.cold, RawWord::nil()),
+            uses_process_dump: self.uses_process_dump,
         }
     }
 
@@ -891,7 +896,12 @@ impl<'a> Compiler<'a> {
             "andalso" | "andthen" => Expr::AndAlso(self.exprs(heap, args)?),
             "orelse" => Expr::OrElse(self.exprs(heap, args)?),
             other => match Form::lookup(other) {
-                Some(form) => Expr::Form(form, self.exprs(heap, args)?),
+                Some(form) => {
+                    if form == Form::ProcessDump {
+                        self.uses_process_dump = true;
+                    }
+                    Expr::Form(form, self.exprs(heap, args)?)
+                }
                 None => Expr::Call(
                     Bif::lookup(other, args.len()).ok_or(HeapErr::BadArg)?,
                     self.exprs(heap, args)?,

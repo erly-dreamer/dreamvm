@@ -17,6 +17,8 @@ pub struct ProcessView<'a> {
     pub seq_token: Option<SeqToken>,
     /// Where `{display, Term}` writes.
     pub display: &'a dyn Fn(&[u8]),
+    /// Optional UTF-8 stack dump returned by `{process_dump}`.
+    pub process_dump: Option<&'a [u8]>,
 }
 
 impl Host for ProcessView<'_> {
@@ -38,6 +40,10 @@ impl Host for ProcessView<'_> {
 
     fn display(&self, text: &[u8]) {
         (self.display)(text);
+    }
+
+    fn process_dump(&self) -> Option<&[u8]> {
+        self.process_dump
     }
 }
 

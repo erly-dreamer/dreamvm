@@ -1341,9 +1341,24 @@ fn trace_call_for_session(
     }
     env.saved_words.push(args_list);
 
+    let process_dump = spec.uses_process_dump().then(|| {
+        crate::backtrace::render_backtrace(
+            &crate::backtrace::StackView {
+                module: env.module,
+                pc: *env.pc,
+                call_frames: &env.call_frames[..],
+                saved_words: &env.saved_words[..saved_mark],
+            },
+            env.code_server,
+            env.heap,
+            atoms,
+        )
+        .into_bytes()
+    });
     let host = EventTraceHost {
         process: trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms),
         caller,
+        process_dump: process_dump.as_deref(),
         session,
         atoms,
         dir: kctx.dir,
@@ -1868,9 +1883,24 @@ pub fn emit_send_trace(
                 let args = alloc_cons_gc(env, msg, RawWord::nil());
                 let to = env.saved_words[base + 1];
                 let args = alloc_cons_gc(env, to, args);
+                let process_dump = ms.compiled.uses_process_dump().then(|| {
+                    crate::backtrace::render_backtrace(
+                        &crate::backtrace::StackView {
+                            module: env.module,
+                            pc: *env.pc,
+                            call_frames: &env.call_frames[..],
+                            saved_words: &env.saved_words[..base],
+                        },
+                        env.code_server,
+                        env.heap,
+                        atoms,
+                    )
+                    .into_bytes()
+                });
                 let host = EventTraceHost {
                     process: trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms),
                     caller: None,
+                    process_dump: process_dump.as_deref(),
                     session,
                     atoms,
                     dir: kctx.dir,
@@ -1957,6 +1987,8 @@ struct EventTraceHost<'a> {
     process: LocalProcess,
     /// `{caller}` of a traced call.
     caller: Option<(u32, u32, u32)>,
+    /// Pre-rendered `{process_dump}` UTF-8 stack dump when requested by the spec.
+    process_dump: Option<&'a [u8]>,
     session: Option<i64>,
     atoms: &'a AtomTable,
     dir: &'a dreamvm_core_actor::PidSlotDirectory,
@@ -2032,6 +2064,10 @@ impl Host for EventTraceHost<'_> {
 
     fn caller(&self) -> Option<(u32, u32, u32)> {
         self.caller
+    }
+
+    fn process_dump(&self) -> Option<&[u8]> {
+        self.process_dump
     }
 
     fn change_trace(&self, change: TraceChange<'_>) -> TraceAnswer {
@@ -2139,6 +2175,30 @@ pub fn eval_event_ms_on_heap(
     args: &[RawWord],
     process: &LocalProcess,
 ) -> Option<Option<RawWord>> {
+    struct BetweenTurnsHost<'a> {
+        process: &'a LocalProcess,
+        process_dump: Option<&'a [u8]>,
+    }
+    impl Host for BetweenTurnsHost<'_> {
+        fn self_pid(&self) -> RawWord {
+            self.process.self_pid
+        }
+        fn node(&self) -> u32 {
+            self.process.node
+        }
+        fn process_dump(&self) -> Option<&[u8]> {
+            self.process_dump
+        }
+    }
+    let dump_bytes = spec.uses_process_dump().then(|| {
+        let pid_str = dreamvm_core_heap::term_printer::local_pid_text(process.self_pid)
+            .unwrap_or_else(|| "<0.0.0>".to_owned());
+        format!("=proc:{pid_str}\nState: Running\n").into_bytes()
+    });
+    let host = BetweenTurnsHost {
+        process,
+        process_dump: dump_bytes.as_deref(),
+    };
     heap.reserve_young(2 * args.len() + 1024);
     let mut list = RawWord::nil();
     for &arg in args.iter().rev() {
@@ -2149,7 +2209,7 @@ pub fn eval_event_ms_on_heap(
         list = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_YOUNG, idx);
     }
     let from = heap.young_top;
-    let (outcome, ov) = heap.with_heap_mut(|h| spec.evaluate(list, h, Some(atoms), process))?;
+    let (outcome, ov) = heap.with_heap_mut(|h| spec.evaluate(list, h, Some(atoms), &host))?;
     let mut message = outcome.message;
     if let (Some(ov), Some(word)) = (ov, message.as_mut()) {
         heap.absorb_overflow(ov, from, core::slice::from_mut(word));
@@ -4159,12 +4219,29 @@ fn eval_match_spec_test(
     let display = |text: &[u8]| {
         let _ = std::io::stdout().write_all(text);
     };
+    let process_dump = (kind.as_atom() == atoms.lookup("trace")
+        && atoms.lookup("process_dump").is_some())
+    .then(|| {
+        crate::backtrace::render_backtrace(
+            &crate::backtrace::StackView {
+                module: env.module,
+                pc: pc as u32,
+                call_frames: &env.call_frames[..],
+                saved_words: &env.saved_words[..],
+            },
+            env.code_server,
+            env.heap,
+            atoms,
+        )
+        .into_bytes()
+    });
     let view = ProcessView {
         self_pid: env.self_pid,
         node_atom,
         node_in_slot: &node_in_slot,
         seq_token,
         display: &display,
+        process_dump: process_dump.as_deref(),
     };
     let sys_limit = RawWord::atom(atoms.intern("system_limit"));
     let notsup = RawWord::atom(atoms.intern("notsup"));

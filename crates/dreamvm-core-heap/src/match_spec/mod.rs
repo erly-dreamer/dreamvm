@@ -205,6 +205,11 @@ pub trait Host {
     fn caller(&self) -> Option<(u32, u32, u32)> {
         None
     }
+    /// `{process_dump}`: UTF-8 stack dump of the traced process (`db_prog_match`),
+    /// or `None` when the host cannot render one (`match_spec_test/3` raises `notsup`).
+    fn process_dump(&self) -> Option<&[u8]> {
+        None
+    }
     /// Makes a trace-flag change in the trace session the spec runs for, as
     /// `db_prog_match` does.
     fn change_trace(&self, _change: TraceChange<'_>) -> TraceAnswer {
@@ -979,13 +984,21 @@ impl CompiledTraceMatchSpec {
         })
     }
 
+    /// Whether any non-discarded expression in this trace spec evaluates `{process_dump}`.
+    #[inline]
+    #[must_use]
+    pub const fn uses_process_dump(&self) -> bool {
+        self.program.uses_process_dump
+    }
+
     /// Detaches the event's argument list and stages any token label supplied
     /// by the host before scanning clauses. Failure to detach arguments yields
     /// no match. An error propagated by evaluation lets the event through as
     /// a plain match.
     ///
     /// Top-level `process_dump` and `current_stacktrace` actions discard their
-    /// diagnostic values. Using those values in another expression is unsupported.
+    /// diagnostic values; `{process_dump}` used inside an expression evaluates
+    /// [`Host::process_dump`].
     pub fn evaluate(
         &self,
         args: RawWord,

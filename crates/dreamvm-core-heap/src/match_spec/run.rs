@@ -623,7 +623,24 @@ impl State<'_, '_> {
                 None => Ok(RawWord::atom(ATOM_UNDEFINED)),
                 Some(_) => Err(Stop::Unsupported("{caller_line}")),
             },
-            Form::ProcessDump => Err(Stop::Unsupported("{process_dump}")),
+            Form::ProcessDump => {
+                let bytes = self
+                    .run
+                    .host
+                    .process_dump()
+                    .ok_or(Stop::Unsupported("{process_dump}"))?;
+                if bytes.len() <= crate::binary::ON_HEAP_BIN_LIMIT {
+                    Ok(self.scratch.heap_bin(bytes))
+                } else {
+                    let bytes = bytes.to_vec();
+                    let built = self
+                        .build(&[], |heap, _| {
+                            Ok(crate::binary::alloc_binary_raw(heap, &bytes))
+                        })
+                        .map_err(|_| Bad::Error);
+                    self.settle(built)
+                }
+            }
             Form::CurrentStacktrace => Err(Stop::Unsupported("{current_stacktrace}")),
             // `matchEnableTrace` and friends: an unknown flag is `FAIL_TERM`, the
             // atom `'EXIT'`, before any process is looked up or changed.
