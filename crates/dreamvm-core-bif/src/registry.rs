@@ -198,16 +198,33 @@ pub struct CoreBifParksCaller {
 
 inventory::collect!(CoreBifParksCaller);
 
+const PARKING_BITSET_WORDS: usize = 16;
+const PARKING_BITSET_SLOTS: usize = PARKING_BITSET_WORDS * 64;
+
+static PARKING_SLOTS_READY: AtomicBool = AtomicBool::new(false);
+static PARKING_SLOTS_BITS: [AtomicU64; PARKING_BITSET_WORDS] =
+    [const { AtomicU64::new(0) }; PARKING_BITSET_WORDS];
+
 /// Per static slot: whether a [`CoreBifParksCaller`] names it.
 static PARKING_SLOTS: LazyLock<Box<[bool]>> = LazyLock::new(|| {
     let mut parks = vec![false; CoreBifRegistry::static_slot_count()].into_boxed_slice();
     for mark in inventory::iter::<CoreBifParksCaller> {
         for slot in CoreBifRegistry::matching_static_slots(mark.module, mark.function, mark.arity) {
             parks[slot] = true;
+            if slot < PARKING_BITSET_SLOTS {
+                PARKING_SLOTS_BITS[slot >> 6].fetch_or(1u64 << (slot & 63), Ordering::Relaxed);
+            }
         }
     }
+    PARKING_SLOTS_READY.store(true, Ordering::Release);
     parks
 });
+
+#[cold]
+#[inline(never)]
+fn parks_caller_slow(slot: usize) -> bool {
+    PARKING_SLOTS.get(slot).copied().unwrap_or(false)
+}
 
 /// Optional yielding-BIF hooks registered by `dreamvm-bif-stdlib` for large
 /// `erlang:iolist_to_binary/1`, `lists:reverse/2`, and `maps:merge/2` inputs.
@@ -1418,9 +1435,14 @@ impl CoreBifRegistry {
 
     /// Whether `slot`'s function can start a job off the scheduler and park
     /// its caller ([`CoreBifParksCaller`]), so it must not be probed.
+    #[inline]
     #[must_use]
     pub fn parks_caller(slot: usize) -> bool {
-        PARKING_SLOTS.get(slot).copied().unwrap_or(false)
+        if slot < PARKING_BITSET_SLOTS && PARKING_SLOTS_READY.load(Ordering::Acquire) {
+            return (PARKING_SLOTS_BITS[slot >> 6].load(Ordering::Relaxed) & (1u64 << (slot & 63)))
+                != 0;
+        }
+        parks_caller_slow(slot)
     }
 
     /// Resolves `(module, function, arity)` metadata for `slot`.
@@ -2742,18 +2764,23 @@ fn binary_copy<'call>(
         Some(len) if len <= MAX_BS_CREATE_BYTES => len,
         _ => return BifRet::err(BifErr::SystemLimit),
     };
-    let unit = {
-        let read = env.turn_read();
-        let word = read.brand(subject);
-        match read_binary(&read, word) {
-            Some(view) => view.as_slice().to_vec(),
-            None => match read_binary_bytes_any_offset(&read, word) {
-                Some(bytes) => bytes,
-                None => return BifRet::err(BifErr::BadArg),
-            },
-        }
-    };
     if total_len <= COPY_INLINE_BYTES {
+        if total_len > 64
+            && dreamvm_core_heap::binary::check_offheap_binary_quota(total_len).is_err()
+        {
+            return BifRet::err(BifErr::SystemLimit);
+        }
+        let unit = {
+            let read = env.turn_read();
+            let word = read.brand(subject);
+            match read_binary(&read, word) {
+                Some(view) => view.as_slice().to_vec(),
+                None => match read_binary_bytes_any_offset(&read, word) {
+                    Some(bytes) => bytes,
+                    None => return BifRet::err(BifErr::BadArg),
+                },
+            }
+        };
         let out = unit.repeat(total_len / unit_len);
         env.ctx
             .charge_work(u32::try_from(total_len / COPY_BYTES_PER_RED).unwrap_or(u32::MAX));
@@ -2770,21 +2797,24 @@ fn binary_copy<'call>(
     if out.try_reserve_exact(total_len).is_err() {
         return BifRet::err(BifErr::SystemLimit);
     }
+    let mut roots =
+        dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
+    roots.push(subject);
     crate::yielding::yield_core_bif(
         Box::new(BinaryCopyFill {
-            unit,
+            unit_len,
             out,
             total_len,
         }),
-        dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new()),
+        roots,
     )
 }
 
 /// A `binary:copy` output too long to write in one call: each slice appends
-/// up to its budget of repeated `unit` bytes, and the last publishes the
-/// binary. It holds no heap words between slices.
+/// up to its budget of repeated `subject` bytes (rooted in `roots[0]`), and
+/// the last publishes the binary without an upfront untracked `Vec<u8>` clone.
 struct BinaryCopyFill {
-    unit: Vec<u8>,
+    unit_len: usize,
     out: dreamvm_core_heap::region::TrackedBinVec,
     total_len: usize,
 }
@@ -2795,7 +2825,7 @@ impl crate::yielding::CoreYieldingBif for BinaryCopyFill {
         ctx: &mut BifCtx<'_>,
         _atoms: &AtomTable,
         _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
-        _roots: &mut dreamvm_core_heap::ProcWordVec,
+        roots: &mut dreamvm_core_heap::ProcWordVec,
         reductions_budget: u32,
     ) -> crate::yielding::CoreYieldStep {
         use crate::yielding::CoreYieldStep;
@@ -2805,12 +2835,56 @@ impl crate::yielding::CoreYieldingBif for BinaryCopyFill {
             .saturating_mul(COPY_BYTES_PER_RED)
             .saturating_add(start)
             .min(self.total_len);
-        let unit_len = self.unit.len();
+        let unit_len = self.unit_len;
         while self.out.len() < end {
             let have = self.out.len();
             if have < unit_len {
                 let take = (unit_len - have).min(end - have);
-                self.out.extend_from_slice(&self.unit[have..have + take]);
+                let subject = roots[0];
+                let read = TurnRead::new(
+                    [
+                        &ctx.heap.young[..ctx.heap.young_top],
+                        ctx.heap.old,
+                        ctx.heap.lit,
+                        &[],
+                    ],
+                    ctx.heap.bins,
+                );
+                let word = read.brand(subject);
+                if let Some(view) = read_binary(&read, word) {
+                    self.out
+                        .extend_from_slice(&view.as_slice()[have..have + take]);
+                } else if let Some((base_word, bit_off, _)) =
+                    dreamvm_core_heap::binary::unwrap_bit_window_in_heap(&ctx.heap, subject)
+                {
+                    if let Some(view) = read_binary(&read, read.brand(base_word)) {
+                        let src = view.as_slice();
+                        let shift = (bit_off & 7) as u32;
+                        let byte_start = (bit_off >> 3) + have;
+                        if shift == 0 {
+                            self.out
+                                .extend_from_slice(&src[byte_start..byte_start + take]);
+                        } else {
+                            for i in 0..take {
+                                let hi = src[byte_start + i] << shift;
+                                let lo = src[byte_start + i + 1] >> (8 - shift);
+                                self.out.push(hi | lo);
+                            }
+                        }
+                    } else {
+                        return CoreYieldStep::Failed {
+                            err: BifErr::BadArg,
+                            culprit: RawWord::nil(),
+                            reductions: 1,
+                        };
+                    }
+                } else {
+                    return CoreYieldStep::Failed {
+                        err: BifErr::BadArg,
+                        culprit: RawWord::nil(),
+                        reductions: 1,
+                    };
+                }
             } else {
                 // The bytes so far repeat `unit`, so the next ones are a copy
                 // of an earlier run at the same phase.
@@ -3670,5 +3744,57 @@ mod binary_copy_tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn binary_copy_enforces_offheap_quota_before_allocating() {
+        use dreamvm_core_heap::quota::{
+            ExhaustionPolicy, IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 0);
+        let acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: 32 * 1024,
+            max_total_bytes: 256 * 1024,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        with_isolate_quota(Some(&acct), || {
+            owner
+                .with_bif_ctx(|ctx| {
+                    let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                    let subj = alloc_binary_raw(&mut env.ctx.heap, &[0xAB; 1024]);
+                    // 1024 * 64 = 64 KiB > 32 KiB binary quota -> refused with SystemLimit inline.
+                    let ret_inline = cbif_binary_copy_2(
+                        &mut env,
+                        &[BifVal::from_raw_unchecked_call(subj), BifVal::small(64)],
+                    );
+                    assert_eq!(ret_inline, BifRet::err(BifErr::SystemLimit));
+
+                    // 1024 * 128 = 128 KiB > 64 KiB yielding threshold & > 32 KiB quota -> refused before yield.
+                    let ret_yield = cbif_binary_copy_2(
+                        &mut env,
+                        &[BifVal::from_raw_unchecked_call(subj), BifVal::small(128)],
+                    );
+                    assert_eq!(ret_yield, BifRet::err(BifErr::SystemLimit));
+                    assert!(take_pending_cold_outcome().is_none());
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn parks_caller_atomic_bitset_matches_registered_parking_slots() {
+        let _ = CoreBifRegistry::parks_caller(0);
+        assert!(PARKING_SLOTS_READY.load(Ordering::Acquire));
+        for slot in 0..(PARKING_BITSET_SLOTS + 64) {
+            assert_eq!(
+                CoreBifRegistry::parks_caller(slot),
+                parks_caller_slow(slot),
+                "atomic bitset mismatch at slot {slot}"
+            );
+        }
     }
 }

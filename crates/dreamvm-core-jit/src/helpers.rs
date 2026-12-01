@@ -1567,7 +1567,8 @@ pub extern "C" fn rt_call_bif_site(
             for (i, slot) in args_buf.iter_mut().enumerate().take(arity_u) {
                 *slot = read_op16_from_jit(actor, ctx, site.args[i]);
             }
-            ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
+            let heap_start = actor.young_top as usize;
+            ctx.rust_env.exec.heap.young_top = heap_start;
             let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_fast(
                 &mut ctx.rust_env.exec.heap,
                 actor.pid,
@@ -1635,13 +1636,32 @@ pub extern "C" fn rt_call_bif_site(
                     });
                     return relocated.0;
                 }
-                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(_, _) => {
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(_, ov) => {
                     // A failed guard BIF bills nothing; the general path reruns it.
                     let _ = dreamvm_core_exec::beam_ops::take_bif_extra_reductions();
-                    if site.fail_pc != NO_FAIL_PC {
-                        actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    if site.fail_pc != NO_FAIL_PC
+                        && ov.is_none()
+                        && !ctx.rust_env.exec.heap.needs_gc
+                    {
+                        ctx.rust_env.exec.heap.young_top = heap_start;
+                        actor.young_top = heap_start as u32;
+                        actor.young_limit = ctx.rust_env.exec.heap.young_alloc_limit() as u32;
+                        ctx.refresh_space_ptrs();
+                        ctx.cached_refc_bin_id = u64::MAX;
+                        ctx.cached_refc_ptr = core::ptr::null();
+                        ctx.cached_refc_len = 0;
+                        ctx.cached_bin_word = u64::MAX;
+                        ctx.cached_bin_ptr = core::ptr::null();
                         return SENTINEL_GUARD_FAIL;
                     }
+                    ctx.rust_env.exec.heap.young_top = heap_start;
+                    actor.young_top = heap_start as u32;
+                    ctx.refresh_space_ptrs();
+                    ctx.cached_refc_bin_id = u64::MAX;
+                    ctx.cached_refc_ptr = core::ptr::null();
+                    ctx.cached_refc_len = 0;
+                    ctx.cached_bin_word = u64::MAX;
+                    ctx.cached_bin_ptr = core::ptr::null();
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Skip => {}
             }
@@ -2273,7 +2293,13 @@ pub extern "C" fn rt_exec_complex(
                     }
                     Err(ERR_PORT_BUSY_PARK) => Err(park_on_busy_port(env, pc, reds)),
                     Err(atom_err) => {
-                        raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(atom_err))
+                        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = 0;
+                            Err(TurnOutcome::YIELD)
+                        } else {
+                            raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(atom_err))
+                        }
                     }
                 }
             }
@@ -2693,6 +2719,7 @@ pub extern "C" fn rt_put_map_exact_1(
     heap.young[top + 2 + pos] = val_w;
     heap.young_top = top + need;
     actor.young_top = heap.young_top as u32;
+    ctx.refresh_space_ptrs();
 
     RawWord::direct(
         dreamvm_core_word::TAG_BOXED,
@@ -3061,6 +3088,7 @@ pub extern "C" fn rt_fast_ext_bif(
                     ctx.rust_env.exec.heap.young_top = new_top;
                     actor.young_top = new_top as u32;
                     actor.x[0] = acc;
+                    ctx.refresh_space_ptrs();
                     dreamvm_core_exec::beam_ops::charge_bif_call(
                         &mut actor.reds,
                         &mut ctx.rust_env.exec.cold_suspended,
@@ -3104,6 +3132,7 @@ pub extern "C" fn rt_fast_ext_bif(
                     ctx.rust_env.exec.heap.young_top = new_top;
                     actor.young_top = new_top as u32;
                     actor.x[0] = acc;
+                    ctx.refresh_space_ptrs();
                     let cost = 1u32.saturating_add((count >> 6) as u32);
                     for _ in 0..cost {
                         dreamvm_core_exec::beam_ops::charge_bif_call(

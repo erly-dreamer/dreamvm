@@ -735,16 +735,9 @@ impl CoreEtsTable {
         }
         if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
             validate_tuple_arity(heap, obj_or_list, self.keypos_1based)?;
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, obj_or_list);
-                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.enforce_ets_bytes(est)
-                })
-                .unwrap_or(true);
-                if !ok {
-                    return Err(HeapErr::SystemLimit);
-                }
-            }
+            let _quota_res = reserve_ets_quota_bytes(
+                dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, obj_or_list),
+            )?;
             return self.table.insert_in_heap(heap, obj_or_list);
         }
         if obj_or_list.is_nil() {
@@ -752,20 +745,16 @@ impl CoreEtsTable {
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
             let rows = collect_validated_tuple_list(heap, obj_or_list, self.keypos_1based)?;
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let _quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota() {
                 let est = rows.iter().fold(0usize, |acc, &r| {
                     acc.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
                         heap, r,
                     ))
                 });
-                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.enforce_ets_bytes(est)
-                })
-                .unwrap_or(true);
-                if !ok {
-                    return Err(HeapErr::SystemLimit);
-                }
-            }
+                reserve_ets_quota_bytes(est)?
+            } else {
+                None
+            };
             let _lock = self
                 .mutation_lock
                 .lock()
@@ -795,34 +784,23 @@ impl CoreEtsTable {
         }
         if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
             validate_tuple_arity(heap, obj_or_list, self.keypos_1based)?;
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, obj_or_list);
-                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.enforce_ets_bytes(est)
-                })
-                .unwrap_or(true);
-                if !ok {
-                    return Err(HeapErr::SystemLimit);
-                }
-            }
+            let _quota_res = reserve_ets_quota_bytes(
+                dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, obj_or_list),
+            )?;
             return self.table.insert_new_in_heap(heap, obj_or_list);
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
             let rows = collect_validated_tuple_list(heap, obj_or_list, self.keypos_1based)?;
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let _quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota() {
                 let est = rows.iter().fold(0usize, |acc, &r| {
                     acc.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
                         heap, r,
                     ))
                 });
-                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.enforce_ets_bytes(est)
-                })
-                .unwrap_or(true);
-                if !ok {
-                    return Err(HeapErr::SystemLimit);
-                }
-            }
+                reserve_ets_quota_bytes(est)?
+            } else {
+                None
+            };
             let _lock = self
                 .mutation_lock
                 .lock()
@@ -1204,24 +1182,49 @@ impl CoreEtsTable {
         }
 
         if let Some(def_row) = default_tuple {
-            let _lock = self
-                .mutation_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let existing = lookup_first_row_in_heap(&self.table, heap, key);
-            let target_row = existing.unwrap_or(def_row);
-            let (ops, is_list) = parse_counter_ops_against_row(
-                heap,
-                op_arg,
-                self.keypos_1based,
-                default_pos,
-                target_row,
-            )?;
-            if existing.is_none() {
-                let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
-                self.table.insert_in_heap(heap, patched)?;
-            }
-            return self.apply_parsed_counter_ops(heap, key, op_arg, &ops, is_list, true);
+            let (ops, is_list) =
+                parse_counter_ops_syntax(heap, op_arg, self.keypos_1based, default_pos)?;
+            let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
+            let _quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, patched);
+                let res = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.try_reserve_ets_bytes(est)
+                });
+                if let Some(None) = res {
+                    return Err(HeapErr::SystemLimit);
+                }
+                res.flatten()
+            } else {
+                None
+            };
+            let vals = match self
+                .table
+                .update_counter_with_default_in_heap(heap, key, &ops, patched)
+            {
+                Ok(v) => v,
+                Err(HeapErr::BadArg) => {
+                    let row_for_cause =
+                        lookup_first_row_in_heap(&self.table, heap, key).unwrap_or(def_row);
+                    let _ = parse_counter_ops_against_row(
+                        heap,
+                        op_arg,
+                        self.keypos_1based,
+                        default_pos,
+                        row_for_cause,
+                    );
+                    return Err(HeapErr::BadArg);
+                }
+                Err(e) => return Err(e),
+            };
+            return if is_list {
+                let mut acc = RawWord::nil();
+                for v in vals.into_iter().rev() {
+                    acc = heap.alloc_cons(v, acc);
+                }
+                Ok(acc)
+            } else {
+                vals.into_iter().next().ok_or(HeapErr::BadArg)
+            };
         }
 
         let Some(existing_row) = lookup_first_row_in_heap(&self.table, heap, key) else {
@@ -4400,6 +4403,121 @@ fn try_parse_fast_counter_op(
 /// Validates and parses `ets:update_counter` operations left-to-right cell-by-cell
 /// against `target_row` in OTP `erl_db.c` order: tuple/integer operands, then `keypos`,
 /// then `position`, then target integer field.
+#[inline]
+fn reserve_ets_quota_bytes(
+    est: usize,
+) -> Result<Option<dreamvm_core_heap::quota::OwnedQuotaReservation>, HeapErr> {
+    if !dreamvm_core_heap::quota::has_active_isolate_quota() {
+        return Ok(None);
+    }
+    match dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+        acct.try_reserve_ets_bytes(est)
+    }) {
+        Some(Some(guard)) => Ok(Some(guard)),
+        Some(None) => Err(HeapErr::SystemLimit),
+        None => Ok(None),
+    }
+}
+
+fn parse_counter_ops_syntax(
+    heap: &HeapMut<'_>,
+    op_arg: RawWord,
+    keypos_1based: usize,
+    default_pos: usize,
+) -> Result<(Vec<CounterOp>, bool), HeapErr> {
+    if op_arg.is_nil() {
+        return Ok((Vec::new(), true));
+    }
+    if heap.object_tail(op_arg, TAG_CONS).is_some() {
+        let mut ops = Vec::new();
+        let mut cur = op_arg;
+        while let Some(pair) = heap.object_tail(cur, TAG_CONS) {
+            let head = *pair.first().ok_or(HeapErr::BadArg)?;
+            let tail = *pair.get(1).ok_or(HeapErr::BadArg)?;
+            ops.push(parse_one_counter_op_syntax(
+                heap,
+                head,
+                keypos_1based,
+                default_pos,
+                false,
+            )?);
+            cur = tail;
+        }
+        if !cur.is_nil() {
+            return Err(HeapErr::BadArg);
+        }
+        Ok((ops, true))
+    } else {
+        Ok((
+            vec![parse_one_counter_op_syntax(
+                heap,
+                op_arg,
+                keypos_1based,
+                default_pos,
+                true,
+            )?],
+            false,
+        ))
+    }
+}
+
+fn parse_one_counter_op_syntax(
+    heap: &HeapMut<'_>,
+    op_word: RawWord,
+    keypos_1based: usize,
+    default_pos: usize,
+    allow_bare_int: bool,
+) -> Result<CounterOp, HeapErr> {
+    if allow_bare_int && dreamvm_core_heap::bigint::is_integer_in_heap(heap, op_word) {
+        return Ok(CounterOp::incr(default_pos, op_word));
+    }
+    let tail = heap
+        .object_tail(op_word, TAG_TUPLE)
+        .ok_or(HeapErr::BadArg)?;
+    let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+        return Err(HeapErr::BadArg);
+    }
+    let (pos_word, incr, thresh_set) = match RawWord::header_payload(hdr) {
+        2 => {
+            let pos_w = *tail.get(1).ok_or(HeapErr::BadArg)?;
+            let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
+            if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr) {
+                return Err(HeapErr::BadArg);
+            }
+            (pos_w, incr, None)
+        }
+        4 => {
+            let pos_w = *tail.get(1).ok_or(HeapErr::BadArg)?;
+            let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
+            let thresh = *tail.get(3).ok_or(HeapErr::BadArg)?;
+            let set_v = *tail.get(4).ok_or(HeapErr::BadArg)?;
+            if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr)
+                || !dreamvm_core_heap::bigint::is_integer_in_heap(heap, thresh)
+                || !dreamvm_core_heap::bigint::is_integer_in_heap(heap, set_v)
+            {
+                return Err(HeapErr::BadArg);
+            }
+            (pos_w, incr, Some((thresh, set_v)))
+        }
+        _ => return Err(HeapErr::BadArg),
+    };
+    let pos = pos_word.as_small().ok_or(HeapErr::BadArg)?;
+    if usize::try_from(pos).ok() == Some(keypos_1based) {
+        set_ets_cause("keypos");
+        return Err(HeapErr::BadArg);
+    }
+    if pos < 1 {
+        set_ets_cause("position");
+        return Err(HeapErr::BadArg);
+    }
+    let pos_1based = pos as usize;
+    Ok(match thresh_set {
+        Some((thresh, set_v)) => CounterOp::with_threshold(pos_1based, incr, thresh, set_v),
+        None => CounterOp::incr(pos_1based, incr),
+    })
+}
+
 fn parse_counter_ops_against_row(
     heap: &HeapMut<'_>,
     op_arg: RawWord,

@@ -45,6 +45,7 @@ pub mod clock {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     static CORE_MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static MONOTONIC_BASE_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
     static NEXT_MONOTONIC_UNIQUE: AtomicI64 = AtomicI64::new(1);
     static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
 
@@ -231,8 +232,47 @@ pub mod clock {
         *CORE_MONOTONIC_EPOCH
     }
 
+    /// Additional monotonic nanoseconds added to [`core_monotonic_epoch`]'s elapsed time so
+    /// boot-snapshot restores advance past the captured monotonic watermark without subtracting
+    /// from host [`Instant`] (which can underflow in freshly booted containers).
+    #[inline]
+    #[must_use]
+    pub fn monotonic_base_offset_ns() -> u64 {
+        MONOTONIC_BASE_OFFSET_NS.load(Ordering::Acquire)
+    }
+
+    /// Host monotonic duration since VM boot, including any snapshot watermark offset.
+    #[inline]
+    #[must_use]
+    pub fn monotonic_elapsed_duration() -> std::time::Duration {
+        core_monotonic_epoch()
+            .elapsed()
+            .saturating_add(std::time::Duration::from_nanos(monotonic_base_offset_ns()))
+    }
+
+    /// Current monotonic elapsed watermark in nanoseconds (`1..=i64::MAX / 2`) for snapshot capture.
+    #[inline]
+    #[must_use]
+    pub fn monotonic_elapsed_watermark_ns() -> u64 {
+        u64::try_from(monotonic_elapsed_duration().as_nanos())
+            .unwrap_or(i64::MAX as u64 / 2)
+            .clamp(1, i64::MAX as u64 / 2)
+    }
+
+    /// Ensures the process-wide monotonic elapsed clock is at least `min_ns` nanoseconds
+    /// without ever moving backward or calling `Instant::checked_sub`.
+    pub fn advance_monotonic_past_ns(min_ns: u64) {
+        let clamped = min_ns.min(i64::MAX as u64 / 2);
+        let raw_now =
+            u64::try_from(core_monotonic_epoch().elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let needed = clamped.saturating_sub(raw_now);
+        if needed > 0 {
+            MONOTONIC_BASE_OFFSET_NS.fetch_max(needed, Ordering::AcqRel);
+        }
+    }
+
     /// Elapsed monotonic nanoseconds since VM boot (`ClockEntropyRealm`, `VIRTUAL_ELAPSED_NS`,
-    /// or `core_monotonic_epoch().elapsed()` on `RealDriver`).
+    /// or [`monotonic_elapsed_duration`] on `RealDriver`).
     #[inline]
     pub fn elapsed_monotonic_ns() -> u128 {
         if HAS_CLOCK_REALM.with(Cell::get) {
@@ -242,7 +282,7 @@ pub mod clock {
         if let Some(v_ns) = VIRTUAL_ELAPSED_NS.with(Cell::get) {
             return u128::from(v_ns);
         }
-        core_monotonic_epoch().elapsed().as_nanos()
+        monotonic_elapsed_duration().as_nanos()
     }
 
     /// Erlang monotonic time when the VM starts, in nanoseconds, as OTP reports it
@@ -255,7 +295,7 @@ pub mod clock {
         if let Some(v_ns) = VIRTUAL_ELAPSED_NS.with(Cell::get) {
             return i64::try_from(v_ns).unwrap_or(i64::MAX);
         }
-        i64::try_from(core_monotonic_epoch().elapsed().as_nanos()).unwrap_or(i64::MAX)
+        i64::try_from(monotonic_elapsed_duration().as_nanos()).unwrap_or(i64::MAX)
     }
 
     #[inline]

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -58,7 +58,105 @@ fn parse_otp_transcript(
     vals
 }
 
-static TEST_MEM_RWLOCK: RwLock<()> = RwLock::new(());
+/// FIFO-fair reader/writer lock for coordinating `Ets::live_bytes()` checks across
+/// parallel tests without writer or reader starvation and without poison cascades.
+struct FairMemState {
+    next_ticket: u64,
+    serving: u64,
+    active_readers: usize,
+    writer_active: bool,
+}
+
+struct FairMemLock {
+    state: Mutex<FairMemState>,
+    cv: Condvar,
+}
+
+struct FairMemReadGuard(&'static FairMemLock);
+struct FairMemWriteGuard(&'static FairMemLock);
+
+impl Drop for FairMemReadGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.active_readers -= 1;
+        if st.active_readers == 0 {
+            self.0.cv.notify_all();
+        }
+    }
+}
+
+impl Drop for FairMemWriteGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.writer_active = false;
+        st.serving = st.serving.wrapping_add(1);
+        self.0.cv.notify_all();
+    }
+}
+
+impl FairMemLock {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(FairMemState {
+                next_ticket: 0,
+                serving: 0,
+                active_readers: 0,
+                writer_active: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn read(&'static self) -> Result<FairMemReadGuard, std::sync::PoisonError<FairMemReadGuard>> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let my_ticket = st.next_ticket;
+        st.next_ticket = st.next_ticket.wrapping_add(1);
+        while st.serving != my_ticket || st.writer_active {
+            st = self
+                .cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.active_readers += 1;
+        // Advance serving immediately so subsequent readers in FIFO order can enter concurrently;
+        // a queued writer will wait until `active_readers == 0`.
+        st.serving = st.serving.wrapping_add(1);
+        self.cv.notify_all();
+        Ok(FairMemReadGuard(self))
+    }
+
+    fn write(
+        &'static self,
+    ) -> Result<FairMemWriteGuard, std::sync::PoisonError<FairMemWriteGuard>> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let my_ticket = st.next_ticket;
+        st.next_ticket = st.next_ticket.wrapping_add(1);
+        while st.serving != my_ticket || st.writer_active || st.active_readers > 0 {
+            st = self
+                .cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.writer_active = true;
+        Ok(FairMemWriteGuard(self))
+    }
+}
+
+static TEST_MEM_RWLOCK: FairMemLock = FairMemLock::new();
 
 fn lookup_direct_bif(name: &str, arity: u8) -> CoreEtsBifFn {
     CORE_ETS_BIF_TABLE
@@ -189,7 +287,7 @@ struct TestVm {
     transfers: Vec<CoreEtsOwnerTransfer>,
     self_messages: Vec<dreamvm_core_heap::ets_full::DetachedRow>,
     scheduler_count: usize,
-    _mem_read_guard: Option<RwLockReadGuard<'static, ()>>,
+    _mem_read_guard: Option<FairMemReadGuard>,
 }
 
 impl TestVm {
@@ -204,7 +302,7 @@ impl TestVm {
         Self::new_with_guard(None)
     }
 
-    fn new_with_guard(guard: Option<RwLockReadGuard<'static, ()>>) -> Self {
+    fn new_with_guard(guard: Option<FairMemReadGuard>) -> Self {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let ets = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
         Self {
@@ -2223,11 +2321,6 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
 
 #[test]
 fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
-    let _mem_write_guard = TEST_MEM_RWLOCK
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let base_ets = Ets::live_bytes();
-
     let otp = OtpInstallation::discover().expect("discover pinned OTP toolchain");
     otp.require_canonical_beam()
         .expect("OTP toolchain meets canonical BEAM requirement");
@@ -2274,6 +2367,11 @@ fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let otp_vals = parse_otp_transcript(&stdout, 6);
+
+    let _mem_write_guard = TEST_MEM_RWLOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base_ets = Ets::live_bytes();
 
     {
         let mut vm = TestVm::new_unlocked();
@@ -2412,11 +2510,6 @@ fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
 
 #[test]
 fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
-    let _mem_guard = TEST_MEM_RWLOCK
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let base_ets = Ets::live_bytes();
-
     let otp = OtpInstallation::discover().expect("discover pinned OTP toolchain");
     otp.require_canonical_beam()
         .expect("OTP toolchain meets canonical BEAM requirement");
@@ -2491,6 +2584,11 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let otp_vals = parse_otp_transcript(&stdout, 7);
+
+    let _mem_guard = TEST_MEM_RWLOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base_ets = Ets::live_bytes();
 
     {
         let mut vm = TestVm::new_unlocked();
@@ -2858,6 +2956,38 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
 
 #[test]
 fn s2b_compiled_match_spec_run_r_and_simd_prefilter_otp29_parity() {
+    let otp = OtpInstallation::discover().expect("OTP installation");
+    otp.require_canonical_beam().expect("canonical BEAM");
+    let erl = otp.executable("erl").expect("erl");
+    let erl_script = r#"
+        T = ets:new(s2b_tab, [ordered_set, public]),
+        [ets:insert(T, case I rem 3 of
+            0 -> {I, short};
+            _ -> case I rem 2 of
+                0 -> {I, tag_ok, I * 10, I + 1};
+                _ -> {I, tag_skip, I * 10, I + 1}
+            end
+        end) || I <- lists:seq(1, 25)],
+        Spec = [{{'$1', tag_ok, '$2', '_'}, [{'>', '$2', 50}], [{{'$1', '$2'}}]}],
+        Sel = ets:select(T, Spec),
+        C = ets:match_spec_compile(Spec),
+        RunR = ets:match_spec_run_r([777, not_a_tuple, {2, short}, {4, tag_ok, 40, 5}, {8, tag_ok, 80, 9}, {12, tag_ok, 120, 13}], C, []),
+        io:format("~w|~w", [Sel, RunR]),
+        halt(0).
+    "#;
+    let out = output_bounded(
+        Command::new(erl)
+            .args(["-noshell", "-eval", erl_script])
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        OTP_LEG_WALL,
+    );
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let (exp_sel, exp_run_r) = stdout.trim().split_once('|').unwrap();
+
     let _write_guard = TEST_MEM_RWLOCK
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2961,37 +3091,6 @@ fn s2b_compiled_match_spec_run_r_and_simd_prefilter_otp29_parity() {
             })
             .unwrap();
 
-        let otp = OtpInstallation::discover().expect("OTP installation");
-        otp.require_canonical_beam().expect("canonical BEAM");
-        let erl = otp.executable("erl").expect("erl");
-        let erl_script = r#"
-            T = ets:new(s2b_tab, [ordered_set, public]),
-            [ets:insert(T, case I rem 3 of
-                0 -> {I, short};
-                _ -> case I rem 2 of
-                    0 -> {I, tag_ok, I * 10, I + 1};
-                    _ -> {I, tag_skip, I * 10, I + 1}
-                end
-            end) || I <- lists:seq(1, 25)],
-            Spec = [{{'$1', tag_ok, '$2', '_'}, [{'>', '$2', 50}], [{{'$1', '$2'}}]}],
-            Sel = ets:select(T, Spec),
-            C = ets:match_spec_compile(Spec),
-            RunR = ets:match_spec_run_r([777, not_a_tuple, {2, short}, {4, tag_ok, 40, 5}, {8, tag_ok, 80, 9}, {12, tag_ok, 120, 13}], C, []),
-            io:format("~w|~w", [Sel, RunR]),
-            halt(0).
-        "#;
-        let out = output_bounded(
-            Command::new(erl)
-                .args(["-noshell", "-eval", erl_script])
-                .env("ERL_CRASH_DUMP", "/dev/null")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-            OTP_LEG_WALL,
-        );
-        assert!(out.status.success());
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        let (exp_sel, exp_run_r) = stdout.trim().split_once('|').unwrap();
         assert_eq!(vm.decode(sel_out), exp_sel);
         assert_eq!(vm.decode(run_r_out), exp_run_r);
 
@@ -4257,4 +4356,192 @@ fn duplicate_bag_select_replace_counts_committed_replacements() {
         .call(owner, "lookup", 2, |_, a| vec![tab, atom(a, "k")])
         .unwrap();
     assert_eq!(vm.decode(rows), "[{k,1},{k,20},{k,20}]");
+}
+
+#[test]
+fn safe_fixtable_next_advances_strictly_forward_on_deleted_colliding_keys_and_defers_resize() {
+    use std::collections::HashSet;
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let mut vm = TestVm::new();
+    let owner = pid(1);
+
+    for ttype in ["set", "bag", "duplicate_bag"] {
+        let tab = vm
+            .call(owner, "new", 2, |h, a| {
+                vec![
+                    atom(a, "fix_next_probe"),
+                    list(h, &[atom(a, ttype), atom(a, "public")]),
+                ]
+            })
+            .unwrap();
+
+        // Insert enough integer keys to populate multiple probe chains with collisions.
+        for k in 1..=64i64 {
+            vm.call(owner, "insert", 2, |h, _| {
+                vec![
+                    tab,
+                    h.alloc_tuple2(RawWord::small(k), RawWord::small(k * 10)),
+                ]
+            })
+            .unwrap();
+        }
+
+        // Fix the table so hash resize is deferred and deleted keys retain forward-scan tombstones.
+        let fixed = vm
+            .call(owner, "safe_fixtable", 2, |_, _| {
+                vec![tab, RawWord::atom(ATOM_TRUE)]
+            })
+            .unwrap();
+        assert_eq!(fixed, RawWord::atom(ATOM_TRUE));
+
+        // Never-existed key must STILL raise `badarg` on `ets:next/2` while fixed.
+        let bad = vm.call(owner, "next", 2, |_, _| vec![tab, RawWord::small(999_999)]);
+        assert_eq!(
+            bad,
+            Err(BifErr::BadArg),
+            "{ttype}: next/2 on never-existed key while fixed must raise badarg"
+        );
+
+        // Traverse via first/next while deleting EVERY visited key immediately before calling next/2!
+        // Previously, deleting a colliding key at `home + 1` caused `next` to reset to `home` and
+        // infinite-loop `K1 -> K2 -> K1`.
+        let mut cur = vm.call(owner, "first", 1, |_, _| vec![tab]).unwrap();
+        let mut seen = HashSet::new();
+        let mut steps = 0usize;
+        while cur != atom(&vm.atoms, "$end_of_table") {
+            let k = cur.as_small().expect("integer key");
+            assert!(
+                seen.insert(k),
+                "{ttype}: safe_fixtable traversal revisited key {k} (infinite loop!)"
+            );
+            if k <= 64 {
+                vm.call(owner, "delete", 2, |_, _| vec![tab, cur]).unwrap();
+            }
+            // Also insert new keys while fixed to verify deferred resize / overflow slots never loop.
+            if steps < 40 {
+                let extra = 1000 + steps as i64;
+                vm.call(owner, "insert", 2, |h, _| {
+                    vec![
+                        tab,
+                        h.alloc_tuple2(RawWord::small(extra), RawWord::small(extra)),
+                    ]
+                })
+                .unwrap();
+            }
+            cur = vm.call(owner, "next", 2, |_, _| vec![tab, cur]).unwrap();
+            steps += 1;
+            assert!(steps <= 256, "{ttype}: traversal exceeded upper bound");
+        }
+        for orig in 1..=64i64 {
+            assert!(
+                seen.contains(&orig),
+                "{ttype}: original key {orig} was skipped during fixed-table traversal"
+            );
+        }
+
+        // Unfix purges fixed tombstones and performs deferred resize cleanly.
+        let unfixed = vm
+            .call(owner, "safe_fixtable", 2, |_, _| {
+                vec![tab, RawWord::atom(ATOM_FALSE)]
+            })
+            .unwrap();
+        assert_eq!(unfixed, RawWord::atom(ATOM_TRUE));
+
+        // Deleted key must now raise `badarg` after unfix purged tombstones.
+        let after_unfix = vm.call(owner, "next", 2, |_, _| vec![tab, RawWord::small(1)]);
+        assert_eq!(
+            after_unfix,
+            Err(BifErr::BadArg),
+            "{ttype}: deleted key tombstone must be purged on final unfix"
+        );
+        // All 40 keys inserted while fixed must still be live and reachable.
+        for extra in 1000..1040i64 {
+            let found = vm
+                .call(owner, "lookup", 2, |_, _| vec![tab, RawWord::small(extra)])
+                .unwrap();
+            assert_ne!(
+                found,
+                RawWord::nil(),
+                "{ttype}: missing key {extra} after unfix"
+            );
+        }
+    }
+}
+
+#[test]
+fn update_counter_4_default_tuple_is_atomic_and_quota_checked() {
+    use dreamvm_core_heap::quota::{
+        ExhaustionPolicy, IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+    };
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let mut vm = TestVm::new();
+    let owner = pid(1);
+
+    let tab = vm
+        .call(owner, "new", 2, |h, a| {
+            vec![
+                atom(a, "uc4_atomic"),
+                list(h, &[atom(a, "set"), atom(a, "public")]),
+            ]
+        })
+        .unwrap();
+
+    // 1. Invalid op against default tuple must fail with `badarg` WITHOUT inserting the default.
+    let bad = vm.call(owner, "update_counter", 4, |h, a| {
+        let def = h.alloc_tuple2(atom(a, "ignored"), atom(a, "not_an_int"));
+        vec![tab, atom(a, "k_bad"), RawWord::small(1), def]
+    });
+    assert_eq!(bad, Err(BifErr::BadArg));
+    let rows_bad = vm
+        .call(owner, "lookup", 2, |_, a| vec![tab, atom(a, "k_bad")])
+        .unwrap();
+    assert_eq!(
+        rows_bad,
+        RawWord::nil(),
+        "failed update_counter/4 must never publish default tuple"
+    );
+
+    // 2. Valid update_counter/4 inserts the ALREADY-incremented tuple with patched key.
+    let res = vm
+        .call(owner, "update_counter", 4, |h, a| {
+            let def = h.alloc_tuple2(atom(a, "ignored_key"), RawWord::small(10));
+            vec![tab, atom(a, "k_ok"), RawWord::small(5), def]
+        })
+        .unwrap();
+    assert_eq!(res, RawWord::small(15));
+    let rows_ok = vm
+        .call(owner, "lookup", 2, |_, a| vec![tab, atom(a, "k_ok")])
+        .unwrap();
+    assert_eq!(vm.decode(rows_ok), "[{k_ok,15}]");
+
+    // 3. Existing key is updated in place without clobbering by the default tuple.
+    let res_existing = vm
+        .call(owner, "update_counter", 4, |h, a| {
+            let def = h.alloc_tuple2(atom(a, "ignored_key"), RawWord::small(0));
+            vec![tab, atom(a, "k_ok"), RawWord::small(7), def]
+        })
+        .unwrap();
+    assert_eq!(res_existing, RawWord::small(22));
+
+    // 4. ETS quota enforcement refuses default tuple insertion cleanly without inserting it.
+    let tight = IsolateQuotaAccount::new(IsolateMemoryQuota {
+        max_ets_bytes: 16,
+        max_total_bytes: 16,
+        on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+        ..IsolateMemoryQuota::unlimited()
+    });
+    let quota_res = with_isolate_quota(Some(&tight), || {
+        vm.call(owner, "update_counter", 4, |h, a| {
+            let big = dreamvm_core_heap::binary::alloc_binary_raw(h, &[0xCC; 128]);
+            let def = h.alloc_tuple(&[atom(a, "k_quota"), RawWord::small(0), big]);
+            vec![tab, atom(a, "k_quota"), RawWord::small(1), def]
+        })
+    });
+    assert_eq!(quota_res, Err(BifErr::SystemLimit));
+    let rows_quota = vm
+        .call(owner, "lookup", 2, |_, a| vec![tab, atom(a, "k_quota")])
+        .unwrap();
+    assert_eq!(rows_quota, RawWord::nil());
 }

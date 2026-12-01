@@ -70,6 +70,18 @@ fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
     atom_id == ATOM_ERLANG || atoms.eq_str(atom_id, "erlang")
 }
 
+#[inline]
+fn notify_sandbox_mfa_denied(atoms: &AtomTable, mod_atom: u32, fun_atom: u32, arity: u8) {
+    if !dreamvm_core_heap::quota::has_active_isolate_quota() {
+        return;
+    }
+    dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+        if let (Some(m), Some(f)) = (atoms.resolve(mod_atom), atoms.resolve(fun_atom)) {
+            acct.notify_mfa_denied(&m, &f, arity);
+        }
+    });
+}
+
 #[doc(hidden)]
 #[inline]
 pub fn sandbox_allows_mfa(
@@ -2281,6 +2293,9 @@ pub fn eval_bif_site_with_kernel(
         site.fun_atom,
         site.arity,
     ) {
+        if site.fail_pc == NO_FAIL_PC {
+            notify_sandbox_mfa_denied(atoms, site.mod_atom, site.fun_atom, site.arity);
+        }
         return Err(RawWord::atom(ATOM_UNDEF));
     }
     if !is_erlang_atom(atoms, site.mod_atom) {
@@ -5882,6 +5897,7 @@ pub fn eval_nif_start_with_kernel(
     let fun_atom = fdesc.fun_atom;
     let arity = fdesc.arity;
     if !sandbox_allows_mfa(env.code_server, atoms, mod_atom, fun_atom, arity) {
+        notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, arity);
         let arity_u = arity as usize;
         let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
         *reds = reds.saturating_sub(1);
@@ -6057,9 +6073,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         && let Some(atoms) = env.atoms
         && !sandbox_allows_mfa(Some(cs), atoms, mod_atom, fun_atom, arity)
     {
+        notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, arity);
         let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
         *reds = reds.saturating_sub(1);
-        let is_erlang = is_erlang_atom(atoms, mod_atom);
         return raise_bif_error_frames(
             env,
             pc,
@@ -6067,11 +6083,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             RawWord::atom(ATOM_UNDEF),
             (mod_atom, fun_atom),
             args_copy.as_slice(),
-            if is_erlang {
-                Some("erl_erts_errors")
-            } else {
-                None
-            },
+            None,
             None,
             is_tail,
         )
@@ -7345,9 +7357,10 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             args: [Op16::x_reg(0), Op16::x_reg(1), Op16::x_reg(2)],
             bif_ic_idx: u32::MAX,
         };
+        *env.reductions_left = *reds;
         match eval_bif_site_with_kernel(env, &synth_site, kctx.as_deref_mut()) {
             Ok(val) => {
-                *reds = reds.saturating_sub(1);
+                *reds = (*env.reductions_left).saturating_sub(1);
                 if exceeds_max_heap_kill(env) {
                     *env.pc = pc as u32;
                     *env.reductions_left = *reds;
@@ -7494,11 +7507,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         RawWord::atom(ATOM_UNDEF),
         (mod_atom, fun_atom),
         &args_copy[..arity_u],
-        if is_erlang {
-            Some("erl_erts_errors")
-        } else {
-            None
-        },
+        None,
         None,
         is_tail,
     )
@@ -13138,6 +13147,16 @@ pub fn is_native_bif_mfa_with_cs(
     let (Some(m), Some(f)) = (a.resolve(mod_atom), a.resolve(fun_atom)) else {
         return false;
     };
+    // `BIF_SLOT_ERL_BIN2ATOM` defers `erlang:binary_to_atom/1` and
+    // `erlang:binary_to_existing_atom/1` to `erlang.beam` whenever loaded so
+    // the BEAM wrapper runs once instead of double-firing call/return traces.
+    if m == "erlang"
+        && arity == 1
+        && matches!(f.as_str(), "binary_to_atom" | "binary_to_existing_atom")
+        && code_server.and_then(|cs| cs.get_active(mod_atom)).is_some()
+    {
+        return false;
+    }
     (m == "erlang"
         && (is_erlang_runtime_builtin_export(&f, arity)
             || matches!(

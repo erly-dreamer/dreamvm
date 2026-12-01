@@ -17,8 +17,10 @@
 
 use core::cell::Cell;
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+
+static NEXT_QUOTA_ACCOUNT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Action taken when an isolate exceeds a configured [`IsolateMemoryQuota`] limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +90,10 @@ pub enum IsolateQuotaAuditEvent {
 /// are delivered after the allocating quota scope returns and restores the previous
 /// scope. Direct quota checks and charges can deliver events synchronously.
 pub type IsolateQuotaAuditFn = Arc<dyn Fn(IsolateQuotaAuditEvent) + Send + Sync>;
+
+/// Callback invoked when a restricted sandbox surface blocks an external call (`M:F/A`)
+/// before reaching I/O or code-loading policies.
+pub type SandboxMfaDenyAuditFn = Arc<dyn Fn(&str, &str, u8) + Send + Sync>;
 
 /// Per-isolate memory and cardinality bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,16 +232,21 @@ impl CatCounter {
 
 /// Shared atomic quota ledger attached to one sandboxed `CoreVm` isolate.
 pub struct IsolateQuotaAccount {
+    id: u64,
     quota: IsolateMemoryQuota,
     cats: [CatCounter; NUM_CATS],
     ets_bin_retained: AtomicUsize,
     total_live: AtomicUsize,
+    reserved_total: AtomicUsize,
+    reserved_binary: AtomicUsize,
+    reserved_ets: AtomicUsize,
     ets_tables: AtomicUsize,
     processes: AtomicUsize,
     soft_watermark_emitted: AtomicBool,
     terminated_exceeded: AtomicBool,
     last_refusal: RwLock<Option<IsolateQuotaKind>>,
     audit_hook: RwLock<Option<IsolateQuotaAuditFn>>,
+    mfa_deny_audit_hook: RwLock<Option<SandboxMfaDenyAuditFn>>,
 }
 
 impl core::fmt::Debug for IsolateQuotaAccount {
@@ -255,16 +266,21 @@ impl IsolateQuotaAccount {
     #[must_use]
     pub fn new(quota: IsolateMemoryQuota) -> Arc<Self> {
         Arc::new(Self {
+            id: NEXT_QUOTA_ACCOUNT_ID.fetch_add(1, Ordering::Relaxed),
             quota,
             cats: Default::default(),
             ets_bin_retained: AtomicUsize::default(),
             total_live: AtomicUsize::new(0),
+            reserved_total: AtomicUsize::new(0),
+            reserved_binary: AtomicUsize::new(0),
+            reserved_ets: AtomicUsize::new(0),
             ets_tables: AtomicUsize::new(0),
             processes: AtomicUsize::new(0),
             soft_watermark_emitted: AtomicBool::new(false),
             terminated_exceeded: AtomicBool::new(false),
             last_refusal: RwLock::new(None),
             audit_hook: RwLock::new(None),
+            mfa_deny_audit_hook: RwLock::new(None),
         })
     }
 
@@ -290,6 +306,26 @@ impl IsolateQuotaAccount {
             .audit_hook
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Installs a callback invoked whenever a restricted sandbox surface blocks an external call.
+    pub fn set_mfa_deny_audit_hook(&self, hook: Option<SandboxMfaDenyAuditFn>) {
+        *self
+            .mfa_deny_audit_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Emits a structured notification to any installed sandbox MFA-denial audit hook.
+    pub fn notify_mfa_denied(&self, module: &str, function: &str, arity: u8) {
+        let hook = self
+            .mfa_deny_audit_hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = hook {
+            cb(module, function, arity);
+        }
     }
 
     fn emit_audit(&self, event: IsolateQuotaAuditEvent) {
@@ -332,9 +368,108 @@ impl IsolateQuotaAccount {
             return None;
         }
         self.cats[cat as usize].add(bytes);
-        let prev_total = self.total_live.fetch_add(bytes, Ordering::Relaxed);
+        let prev_total = self.total_live.fetch_add(bytes, Ordering::AcqRel);
+        self.consume_thread_pending_reservation(cat, bytes);
         let new_total = prev_total.saturating_add(bytes);
         self.crossed_soft_watermark(new_total)
+    }
+
+    #[inline]
+    fn release_reserved_counter(counter: &AtomicUsize, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(bytes))
+        });
+    }
+
+    #[inline]
+    fn consume_thread_pending_reservation(&self, cat: QuotaCategory, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let (take_tot, take_bin, take_ets) = THREAD_PENDING_RES.with(|cell| {
+            let mut st = cell.get();
+            if st.account_id != self.id || (st.total == 0 && st.binary == 0 && st.ets == 0) {
+                return (0, 0, 0);
+            }
+            let take_tot = st.total.min(bytes);
+            st.total -= take_tot;
+            let take_bin = if cat == QuotaCategory::Binary {
+                let t = st.binary.min(bytes);
+                st.binary -= t;
+                t
+            } else {
+                0
+            };
+            let take_ets = if cat == QuotaCategory::Ets {
+                let t = st.ets.min(bytes);
+                st.ets -= t;
+                t
+            } else {
+                0
+            };
+            cell.set(st);
+            (take_tot, take_bin, take_ets)
+        });
+        Self::release_reserved_counter(&self.reserved_total, take_tot);
+        Self::release_reserved_counter(&self.reserved_binary, take_bin);
+        Self::release_reserved_counter(&self.reserved_ets, take_ets);
+    }
+
+    #[inline]
+    fn is_active_on_current_thread(&self) -> bool {
+        if !has_active_isolate_quota() {
+            return false;
+        }
+        ACTIVE_ISOLATE_QUOTA.with(|slot| slot.borrow().as_ref().is_some_and(|q| q.id == self.id))
+    }
+
+    #[inline]
+    fn record_thread_pending_reservation(&self, total: usize, binary: usize, ets: usize) {
+        if total == 0 && binary == 0 && ets == 0 {
+            return;
+        }
+        if !self.is_active_on_current_thread() {
+            // Standalone call outside `with_isolate_quota`: no thread-local `OriginAlloc`
+            // hook or scope-exit flush will fire for `self`, so release immediately instead
+            // of leaking `reserved_*`.
+            Self::release_reserved_counter(&self.reserved_total, total);
+            Self::release_reserved_counter(&self.reserved_binary, binary);
+            Self::release_reserved_counter(&self.reserved_ets, ets);
+            return;
+        }
+        THREAD_PENDING_RES.with(|cell| {
+            let mut st = cell.get();
+            if st.account_id != self.id {
+                st = ThreadPendingReservation {
+                    account_id: self.id,
+                    total: 0,
+                    binary: 0,
+                    ets: 0,
+                };
+            }
+            st.total = st.total.saturating_add(total);
+            st.binary = st.binary.saturating_add(binary);
+            st.ets = st.ets.saturating_add(ets);
+            cell.set(st);
+        });
+    }
+
+    #[inline]
+    fn drain_thread_pending_for_self(&self) {
+        let (rel_tot, rel_bin, rel_ets) = THREAD_PENDING_RES.with(|cell| {
+            let st = cell.get();
+            if st.account_id != self.id || (st.total == 0 && st.binary == 0 && st.ets == 0) {
+                return (0, 0, 0);
+            }
+            cell.set(ThreadPendingReservation::default());
+            (st.total, st.binary, st.ets)
+        });
+        Self::release_reserved_counter(&self.reserved_total, rel_tot);
+        Self::release_reserved_counter(&self.reserved_binary, rel_bin);
+        Self::release_reserved_counter(&self.reserved_ets, rel_ets);
     }
 
     #[inline]
@@ -455,16 +590,20 @@ impl IsolateQuotaAccount {
     #[inline]
     #[must_use]
     pub fn remaining_total_bytes(&self) -> usize {
-        self.quota
-            .max_total_bytes
-            .saturating_sub(self.total_live_bytes())
+        let used = self
+            .total_live_bytes()
+            .saturating_add(self.reserved_total.load(Ordering::Acquire));
+        self.quota.max_total_bytes.saturating_sub(used)
     }
 
     /// Checks whether `extra_bytes` would fit within `max_total_bytes` without recording a refusal.
     #[inline]
     #[must_use]
     pub fn would_fit_total_bytes(&self, extra_bytes: usize) -> bool {
-        self.total_live_bytes().saturating_add(extra_bytes) <= self.quota.max_total_bytes
+        let used = self
+            .total_live_bytes()
+            .saturating_add(self.reserved_total.load(Ordering::Acquire));
+        used.saturating_add(extra_bytes) <= self.quota.max_total_bytes
     }
 
     /// Records a `TotalBytes` hard refusal for `requested` bytes at `current` live bytes.
@@ -478,22 +617,162 @@ impl IsolateQuotaAccount {
         );
     }
 
-    /// Checks whether adding `extra_bytes` of general process/heap memory fits within `max_total_bytes`.
-    /// Admission and allocation must run under the same serialized owner.
-    /// `OriginAlloc` records actual `Vec` capacity changes.
     #[inline]
-    pub fn check_total_bytes(&self, extra_bytes: usize) -> bool {
-        let cur = self.total_live_bytes();
-        if cur.saturating_add(extra_bytes) > self.quota.max_total_bytes {
+    fn reserve_total_atomic(&self, extra_bytes: usize) -> Result<(), usize> {
+        let max = self.quota.max_total_bytes;
+        let mut observed = 0usize;
+        self.reserved_total
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |res| {
+                let cur = self.total_live.load(Ordering::Acquire).saturating_add(res);
+                observed = cur;
+                let next_cur = cur.checked_add(extra_bytes)?;
+                (next_cur <= max).then_some(res.checked_add(extra_bytes)?)
+            })
+            .map(|_| ())
+            .map_err(|_| observed)
+    }
+
+    #[inline]
+    fn reserve_binary_atomic(&self, extra_bytes: usize) -> Result<(), usize> {
+        let max = self.quota.max_binary_bytes;
+        let mut observed = 0usize;
+        self.reserved_binary
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |res| {
+                let cur = self.binary_live_bytes().saturating_add(res);
+                observed = cur;
+                let next_cur = cur.checked_add(extra_bytes)?;
+                (next_cur <= max).then_some(res.checked_add(extra_bytes)?)
+            })
+            .map(|_| ())
+            .map_err(|_| observed)
+    }
+
+    #[inline]
+    fn reserve_ets_atomic(&self, extra_bytes: usize) -> Result<(), usize> {
+        let max = self.quota.max_ets_bytes;
+        let mut observed = 0usize;
+        self.reserved_ets
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |res| {
+                let cur = self.ets_live_bytes().saturating_add(res);
+                observed = cur;
+                let next_cur = cur.checked_add(extra_bytes)?;
+                (next_cur <= max).then_some(res.checked_add(extra_bytes)?)
+            })
+            .map(|_| ())
+            .map_err(|_| observed)
+    }
+
+    /// Atomically reserves `extra_bytes` of general process/heap memory against `max_total_bytes`
+    /// until the returned [`OwnedQuotaReservation`] is dropped.
+    pub fn try_reserve_total_bytes(
+        self: &Arc<Self>,
+        extra_bytes: usize,
+    ) -> Option<OwnedQuotaReservation> {
+        match self.reserve_total_atomic(extra_bytes) {
+            Ok(()) => Some(OwnedQuotaReservation {
+                account: Arc::clone(self),
+                total: extra_bytes,
+                binary: 0,
+                ets: 0,
+            }),
+            Err(cur) => {
+                self.note_hard_refusal(
+                    IsolateQuotaKind::TotalBytes,
+                    extra_bytes,
+                    cur,
+                    self.quota.max_total_bytes,
+                );
+                None
+            }
+        }
+    }
+
+    /// Atomically reserves `extra_bytes` of off-heap binary memory against `max_binary_bytes`
+    /// and `max_total_bytes` until the returned [`OwnedQuotaReservation`] is dropped.
+    pub fn try_reserve_binary_bytes(
+        self: &Arc<Self>,
+        extra_bytes: usize,
+    ) -> Option<OwnedQuotaReservation> {
+        if let Err(cur_bin) = self.reserve_binary_atomic(extra_bytes) {
+            self.note_hard_refusal(
+                IsolateQuotaKind::BinaryBytes,
+                extra_bytes,
+                cur_bin,
+                self.quota.max_binary_bytes,
+            );
+            return None;
+        }
+        if let Err(cur_tot) = self.reserve_total_atomic(extra_bytes) {
+            Self::release_reserved_counter(&self.reserved_binary, extra_bytes);
             self.note_hard_refusal(
                 IsolateQuotaKind::TotalBytes,
                 extra_bytes,
-                cur,
+                cur_tot,
                 self.quota.max_total_bytes,
             );
-            return false;
+            return None;
         }
-        true
+        Some(OwnedQuotaReservation {
+            account: Arc::clone(self),
+            total: extra_bytes,
+            binary: extra_bytes,
+            ets: 0,
+        })
+    }
+
+    /// Atomically reserves `extra_bytes` of ETS memory against `max_ets_bytes` and
+    /// `max_total_bytes` until the returned [`OwnedQuotaReservation`] is dropped.
+    pub fn try_reserve_ets_bytes(
+        self: &Arc<Self>,
+        extra_bytes: usize,
+    ) -> Option<OwnedQuotaReservation> {
+        if let Err(cur_ets) = self.reserve_ets_atomic(extra_bytes) {
+            self.note_hard_refusal(
+                IsolateQuotaKind::EtsBytes,
+                extra_bytes,
+                cur_ets,
+                self.quota.max_ets_bytes,
+            );
+            return None;
+        }
+        if let Err(cur_tot) = self.reserve_total_atomic(extra_bytes) {
+            Self::release_reserved_counter(&self.reserved_ets, extra_bytes);
+            self.note_hard_refusal(
+                IsolateQuotaKind::TotalBytes,
+                extra_bytes,
+                cur_tot,
+                self.quota.max_total_bytes,
+            );
+            return None;
+        }
+        Some(OwnedQuotaReservation {
+            account: Arc::clone(self),
+            total: extra_bytes,
+            binary: 0,
+            ets: extra_bytes,
+        })
+    }
+
+    /// Atomically reserves `extra_bytes` of general process/heap memory against `max_total_bytes`
+    /// using lock-free `fetch_update` admission. Subsequent `OriginAlloc` charges on this thread
+    /// consume the reservation, and scope exit releases any unused remainder.
+    #[inline]
+    pub fn check_total_bytes(&self, extra_bytes: usize) -> bool {
+        match self.reserve_total_atomic(extra_bytes) {
+            Ok(()) => {
+                self.record_thread_pending_reservation(extra_bytes, 0, 0);
+                true
+            }
+            Err(cur) => {
+                self.note_hard_refusal(
+                    IsolateQuotaKind::TotalBytes,
+                    extra_bytes,
+                    cur,
+                    self.quota.max_total_bytes,
+                );
+                false
+            }
+        }
     }
 
     /// Checks whether allocating `extra_bytes` of off-heap binary memory fits within both
@@ -502,19 +781,22 @@ impl IsolateQuotaAccount {
     #[inline]
     #[must_use]
     pub fn would_fit_binary_bytes(&self, extra_bytes: usize) -> bool {
-        let cur_bin = self.binary_live_bytes();
-        let cur_tot = self.total_live_bytes();
+        let cur_bin = self
+            .binary_live_bytes()
+            .saturating_add(self.reserved_binary.load(Ordering::Acquire));
+        let cur_tot = self
+            .total_live_bytes()
+            .saturating_add(self.reserved_total.load(Ordering::Acquire));
         cur_bin.saturating_add(extra_bytes) <= self.quota.max_binary_bytes
             && cur_tot.saturating_add(extra_bytes) <= self.quota.max_total_bytes
     }
 
-    /// Enforces `max_binary_bytes` and `max_total_bytes`, recording a hard refusal (and tripping
-    /// `TerminateIsolate` when configured) if `extra_bytes` exceeds either bound.
-    /// Like [`Self::check_total_bytes`], this preflight leaves allocation to its caller.
+    /// Atomically reserves `extra_bytes` against `max_binary_bytes` and `max_total_bytes`,
+    /// recording a hard refusal (and tripping `TerminateIsolate` when configured) if either
+    /// bound would be exceeded.
     #[inline]
     pub fn enforce_binary_bytes(&self, extra_bytes: usize) -> bool {
-        let cur_bin = self.binary_live_bytes();
-        if cur_bin.saturating_add(extra_bytes) > self.quota.max_binary_bytes {
+        if let Err(cur_bin) = self.reserve_binary_atomic(extra_bytes) {
             self.note_hard_refusal(
                 IsolateQuotaKind::BinaryBytes,
                 extra_bytes,
@@ -523,15 +805,25 @@ impl IsolateQuotaAccount {
             );
             return false;
         }
-        self.check_total_bytes(extra_bytes)
+        if let Err(cur_tot) = self.reserve_total_atomic(extra_bytes) {
+            Self::release_reserved_counter(&self.reserved_binary, extra_bytes);
+            self.note_hard_refusal(
+                IsolateQuotaKind::TotalBytes,
+                extra_bytes,
+                cur_tot,
+                self.quota.max_total_bytes,
+            );
+            return false;
+        }
+        self.record_thread_pending_reservation(extra_bytes, extra_bytes, 0);
+        true
     }
 
-    /// Checks `max_ets_bytes` and `max_total_bytes` prior to inserting into an ETS table.
-    /// The caller owns the subsequent allocation, as in [`Self::check_total_bytes`].
+    /// Atomically reserves `extra_bytes` against `max_ets_bytes` and `max_total_bytes` prior
+    /// to inserting into an ETS table.
     #[inline]
     pub fn enforce_ets_bytes(&self, extra_bytes: usize) -> bool {
-        let cur_ets = self.ets_live_bytes();
-        if cur_ets.saturating_add(extra_bytes) > self.quota.max_ets_bytes {
+        if let Err(cur_ets) = self.reserve_ets_atomic(extra_bytes) {
             self.note_hard_refusal(
                 IsolateQuotaKind::EtsBytes,
                 extra_bytes,
@@ -540,25 +832,49 @@ impl IsolateQuotaAccount {
             );
             return false;
         }
-        self.check_total_bytes(extra_bytes)
-    }
-
-    /// Charges `extra_bytes` of `SplitAtomTable` delta memory directly (since `AtomTable`
-    /// uses standard `String`/`HashMap` rather than `OriginAlloc`).
-    /// Call under the same serialized admission owner as [`Self::check_total_bytes`].
-    pub fn try_charge_atom_bytes(&self, extra_bytes: usize) -> bool {
-        let cur_tot = self.total_live_bytes();
-        if cur_tot.saturating_add(extra_bytes) > self.quota.max_total_bytes {
+        if let Err(cur_tot) = self.reserve_total_atomic(extra_bytes) {
+            Self::release_reserved_counter(&self.reserved_ets, extra_bytes);
             self.note_hard_refusal(
-                IsolateQuotaKind::AtomBytes,
+                IsolateQuotaKind::TotalBytes,
                 extra_bytes,
                 cur_tot,
                 self.quota.max_total_bytes,
             );
             return false;
         }
-        self.record_cat_alloc(QuotaCategory::Atom, extra_bytes);
+        self.record_thread_pending_reservation(extra_bytes, 0, extra_bytes);
         true
+    }
+
+    /// Atomically charges `extra_bytes` of `SplitAtomTable` delta memory against `max_total_bytes`
+    /// using lock-free `try_update` admission.
+    pub fn try_charge_atom_bytes(&self, extra_bytes: usize) -> bool {
+        let max = self.quota.max_total_bytes;
+        let mut observed = 0usize;
+        let res = self
+            .total_live
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                let cur = live.saturating_add(self.reserved_total.load(Ordering::Acquire));
+                observed = cur;
+                let next_cur = cur.checked_add(extra_bytes)?;
+                (next_cur <= max).then_some(live.checked_add(extra_bytes)?)
+            });
+        match res {
+            Ok(prev_live) => {
+                if extra_bytes > 0 {
+                    self.cats[QuotaCategory::Atom as usize].add(extra_bytes);
+                    let new_total = prev_live.saturating_add(extra_bytes);
+                    if let Some(used_bytes) = self.crossed_soft_watermark(new_total) {
+                        self.emit_soft_watermark(used_bytes);
+                    }
+                }
+                true
+            }
+            Err(_) => {
+                self.note_hard_refusal(IsolateQuotaKind::AtomBytes, extra_bytes, observed, max);
+                false
+            }
+        }
     }
 
     /// Attempts to reserve one ETS table slot against `max_ets_tables`.
@@ -667,15 +983,54 @@ impl IsolateQuotaAccount {
     }
 }
 
+/// Scoped RAII reservation holding in-flight quota bytes across an allocation until drop.
+pub struct OwnedQuotaReservation {
+    account: Arc<IsolateQuotaAccount>,
+    total: usize,
+    binary: usize,
+    ets: usize,
+}
+
+impl Drop for OwnedQuotaReservation {
+    fn drop(&mut self) {
+        IsolateQuotaAccount::release_reserved_counter(&self.account.reserved_total, self.total);
+        IsolateQuotaAccount::release_reserved_counter(&self.account.reserved_binary, self.binary);
+        IsolateQuotaAccount::release_reserved_counter(&self.account.reserved_ets, self.ets);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ThreadPendingReservation {
+    account_id: u64,
+    total: usize,
+    binary: usize,
+    ets: usize,
+}
+
 thread_local! {
     static ACTIVE_ISOLATE_QUOTA_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static ACTIVE_ISOLATE_QUOTA: std::cell::RefCell<Option<Arc<IsolateQuotaAccount>>> =
         const { std::cell::RefCell::new(None) };
     // At most one allocator-generated watermark can cross per isolate.
     static PENDING_SOFT_WATERMARK: Cell<Option<NonZeroUsize>> = const { Cell::new(None) };
+    static THREAD_PENDING_RES: Cell<ThreadPendingReservation> =
+        const { Cell::new(ThreadPendingReservation { account_id: 0, total: 0, binary: 0, ets: 0 }) };
     static PROVISIONAL_QUOTA_MODE: Cell<bool> = const { Cell::new(false) };
     static PROVISIONAL_QUOTA_TRIPPED: Cell<bool> = const { Cell::new(false) };
     static PROVISIONAL_QUOTA_GC_HELPFUL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Releases any unconsumed thread-local quota reservation attached to the active isolate quota.
+#[inline]
+pub fn flush_thread_pending_reservations() {
+    if !has_active_isolate_quota() {
+        return;
+    }
+    ACTIVE_ISOLATE_QUOTA.with(|slot| {
+        if let Some(q) = slot.borrow().as_ref() {
+            q.drain_thread_pending_for_self();
+        }
+    });
 }
 
 /// Fast 1-instruction TLS flag check (`false` on host VMs and outside isolate turns).
@@ -755,9 +1110,15 @@ pub fn with_isolate_quota<R>(quota: Option<&Arc<IsolateQuotaAccount>>, f: impl F
         prev_active: bool,
         prev_arc: Option<Arc<IsolateQuotaAccount>>,
         prev_watermark: Option<NonZeroUsize>,
+        prev_pending: ThreadPendingReservation,
     }
     impl Drop for RestoreGuard {
         fn drop(&mut self) {
+            ACTIVE_ISOLATE_QUOTA.with(|slot| {
+                if let Some(cur) = slot.borrow().as_ref() {
+                    cur.drain_thread_pending_for_self();
+                }
+            });
             let arc = self.prev_arc.take();
             let active = self.prev_active;
             ACTIVE_ISOLATE_QUOTA.with(|slot| {
@@ -765,6 +1126,7 @@ pub fn with_isolate_quota<R>(quota: Option<&Arc<IsolateQuotaAccount>>, f: impl F
             });
             ACTIVE_ISOLATE_QUOTA_ACTIVE.with(|flag| flag.set(active));
             PENDING_SOFT_WATERMARK.with(|watermark| watermark.set(self.prev_watermark));
+            THREAD_PENDING_RES.with(|pending| pending.set(self.prev_pending));
         }
     }
 
@@ -780,6 +1142,7 @@ pub fn with_isolate_quota<R>(quota: Option<&Arc<IsolateQuotaAccount>>, f: impl F
         prev_active,
         prev_arc,
         prev_watermark: PENDING_SOFT_WATERMARK.with(Cell::take),
+        prev_pending: THREAD_PENDING_RES.with(Cell::take),
     };
     let result = f();
     let watermark = PENDING_SOFT_WATERMARK.with(Cell::take);
@@ -803,6 +1166,11 @@ impl<T> OptionReplaceExt<T> for Option<T> {
 
 /// Installs or clears a persistent [`IsolateQuotaAccount`] on a scheduler worker thread.
 pub fn install_thread_isolate_quota(quota: Option<Arc<IsolateQuotaAccount>>) {
+    ACTIVE_ISOLATE_QUOTA.with(|slot| {
+        if let Some(prev) = slot.borrow().as_ref() {
+            prev.drain_thread_pending_for_self();
+        }
+    });
     let active = quota.is_some();
     ACTIVE_ISOLATE_QUOTA.with(|slot| {
         *slot.borrow_mut() = quota;
@@ -810,6 +1178,7 @@ pub fn install_thread_isolate_quota(quota: Option<Arc<IsolateQuotaAccount>>) {
     ACTIVE_ISOLATE_QUOTA_ACTIVE.with(|flag| flag.set(active));
     if !active {
         PENDING_SOFT_WATERMARK.with(|w| w.set(None));
+        THREAD_PENDING_RES.with(|p| p.set(ThreadPendingReservation::default()));
     }
 }
 
@@ -906,5 +1275,91 @@ mod tests {
             account.last_refusal_kind(),
             Some(IsolateQuotaKind::MailboxMessages)
         );
+    }
+
+    #[test]
+    fn atomic_quota_admission_never_exceeds_ceiling_under_contention() {
+        use std::sync::Barrier;
+
+        let cap = 256usize;
+        let chunk = 32usize;
+        let threads = 8usize;
+
+        // 1. `try_charge_atom_bytes` across contending threads never admits more than `cap`.
+        let atom_acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: cap,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        let bar = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            let a = Arc::clone(&atom_acct);
+            let b = Arc::clone(&bar);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut admitted = 0usize;
+                for _ in 0..16 {
+                    if a.try_charge_atom_bytes(chunk) {
+                        admitted += chunk;
+                    }
+                }
+                admitted
+            }));
+        }
+        let total_admitted: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_admitted, cap);
+        assert_eq!(atom_acct.total_live_bytes(), cap);
+
+        // 2. `try_reserve_binary_bytes` / `try_reserve_ets_bytes` / `try_reserve_total_bytes`
+        //    keep held reservations strictly within ceilings under concurrent pressure.
+        let res_acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: cap,
+            max_binary_bytes: cap,
+            max_ets_bytes: cap,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        let bar2 = Arc::new(Barrier::new(threads));
+        let mut handles2 = Vec::new();
+        for tid in 0..threads {
+            let a = Arc::clone(&res_acct);
+            let b = Arc::clone(&bar2);
+            handles2.push(std::thread::spawn(move || {
+                b.wait();
+                let mut held = Vec::new();
+                for _ in 0..16 {
+                    let g = match tid % 3 {
+                        0 => a.try_reserve_binary_bytes(chunk),
+                        1 => a.try_reserve_ets_bytes(chunk),
+                        _ => a.try_reserve_total_bytes(chunk),
+                    };
+                    if let Some(guard) = g {
+                        held.push(guard);
+                    }
+                }
+                let admitted = held.len() * chunk;
+                // Keep reservations held until all threads finish racing so the
+                // total sum of admitted bytes across threads must stay `<= cap`.
+                b.wait();
+                drop(held);
+                admitted
+            }));
+        }
+        let held_sum: usize = handles2.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(held_sum, cap);
+        // After dropping all guards, reservations return to 0 and full-cap checks succeed
+        // both inside and outside an active isolate quota scope.
+        with_isolate_quota(Some(&res_acct), || {
+            assert!(res_acct.check_total_bytes(cap));
+            flush_thread_pending_reservations();
+            assert!(res_acct.enforce_binary_bytes(cap));
+            flush_thread_pending_reservations();
+            assert!(res_acct.enforce_ets_bytes(cap));
+            flush_thread_pending_reservations();
+        });
+        assert!(res_acct.check_total_bytes(cap));
+        assert!(res_acct.enforce_binary_bytes(cap));
+        assert!(res_acct.enforce_ets_bytes(cap));
     }
 }

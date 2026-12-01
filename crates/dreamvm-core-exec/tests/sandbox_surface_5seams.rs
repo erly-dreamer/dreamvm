@@ -509,3 +509,120 @@ secret() -> 42.
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn sandbox_dag_flattening_return_send_and_exit_copies_respect_isolate_quota() {
+    use dreamvm_core_heap::quota::{
+        ExhaustionPolicy, IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+    };
+
+    let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
+    let scratch = std::env::temp_dir().join(format!("dreamvm_dag_quota_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let dag_src = r#"-module(dag_quota_probe).
+-export([return_dag/0, send_dag/0, exit_dag_multi_watchers/0]).
+
+make_dag(0, Acc) -> Acc;
+make_dag(N, Acc) -> make_dag(N - 1, {Acc, Acc}).
+
+return_dag() ->
+    make_dag(26, {0, 0}).
+
+send_dag() ->
+    Sink = spawn(fun() -> receive _ -> ok end end),
+    Dag = make_dag(26, {0, 0}),
+    Sink ! Dag,
+    ok.
+
+add_monitors(0, _Child) -> ok;
+add_monitors(N, Child) ->
+    monitor(process, Child),
+    add_monitors(N - 1, Child).
+
+exit_dag_multi_watchers() ->
+    % Small DAG (~4095 tuples = ~12k words = ~96 KiB flattened) copied across 10 monitors:
+    % 1 copy fits under 256 KiB, but 1 + 10 = 11 copies (~1 MiB) must exceed 256 KiB quota.
+    Self = self(),
+    Child = spawn(fun() ->
+        receive go -> exit(make_dag(11, {0, 0})) end
+    end),
+    add_monitors(10, Child),
+    Child ! go,
+    receive
+        {'DOWN', _, process, Child, _} -> Self
+    after 200 ->
+        timeout
+    end.
+"#;
+    let beam = compile_erl_to_bytes(&scratch, "dag_quota_probe", dag_src);
+
+    // 1. Normal return of shared exponential DAG under 256 KiB isolate quota terminates cleanly
+    //    instead of flattening > 1 GiB.
+    {
+        let acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 256 * 1024,
+            on_exhaustion: ExhaustionPolicy::TerminateIsolate,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut cs = CodeServer::new();
+        load_module(&mut cs, &atoms, &beam);
+        let mut cluster = SimCluster::with_code_and_atoms(1, 7, Arc::new(cs), atoms);
+        let pid = cluster.spawn_beam_mfa("dag_quota_probe", "return_dag", &[]);
+        with_isolate_quota(Some(&acct), || {
+            cluster.run_until_quiescent(1_000, 4_000);
+        });
+        assert!(
+            acct.is_terminated_by_quota(),
+            "DAG normal return exceeding isolate quota must trigger quota termination instead of OOM"
+        );
+        let _ = cluster.completed_record(pid);
+    }
+
+    // 2. Inter-process send of shared exponential DAG under 256 KiB quota fails with system_limit
+    //    / quota termination instead of flattening > 1 GiB.
+    {
+        let acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 256 * 1024,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut cs = CodeServer::new();
+        load_module(&mut cs, &atoms, &beam);
+        let mut cluster = SimCluster::with_code_and_atoms(1, 8, Arc::new(cs), atoms);
+        let pid = cluster.spawn_beam_mfa("dag_quota_probe", "send_dag", &[]);
+        with_isolate_quota(Some(&acct), || {
+            cluster.run_until_quiescent(1_000, 4_000);
+        });
+        let rec = cluster.completed_record(pid).expect("send_dag must finish");
+        assert!(
+            rec.uncaught_exception.is_some() || acct.last_refusal_kind().is_some(),
+            "DAG send exceeding quota must raise system_limit / record hard refusal, got {rec:?}"
+        );
+    }
+
+    // 3. `detach_fault_reasons` multiplies reason size by `1 + is_watched + links + monitors`.
+    {
+        let acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 256 * 1024,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut cs = CodeServer::new();
+        load_module(&mut cs, &atoms, &beam);
+        let mut cluster = SimCluster::with_code_and_atoms(1, 9, Arc::new(cs), atoms);
+        let _pid = cluster.spawn_beam_mfa("dag_quota_probe", "exit_dag_multi_watchers", &[]);
+        with_isolate_quota(Some(&acct), || {
+            cluster.run_until_quiescent(2_000, 4_000);
+        });
+        assert!(
+            acct.last_refusal_kind().is_some(),
+            "11x multiplied exit reason copies (~1 MiB) must trigger quota refusal under 256 KiB cap"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}

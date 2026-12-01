@@ -925,10 +925,22 @@ park_loop(State) ->
             };
 
             // Payload layout at `48..`:
-            // `[min_next_ref_id: 8][min_next_unique: 8][kernel_io_ready: 1][unicode_stdio: 1][epoch: 8][max_mod_id: 4][atom_len: 4]`
+            // `[min_next_ref_id: 8][min_next_unique: 8][min_elapsed_monotonic_ns: 8][kernel_io_ready: 1][unicode_stdio: 1][epoch: 8][max_mod_id: 4][atom_len: 4]`
+            for bad_mono in [0u64, (i64::MAX as u64 / 2) + 1] {
+                let mut bad = good_bytes.clone();
+                bad[48 + 16..48 + 24].copy_from_slice(&bad_mono.to_le_bytes());
+                let bad = reseal_sha256(bad);
+                assert!(
+                    matches!(
+                        PrevalidatedBootImage::from_bytes(&bad),
+                        Err(SnapshotDecodeError::CorruptPayload(_))
+                    ),
+                    "min_elapsed_monotonic_ns = {bad_mono} must fail immediately with CorruptPayload"
+                );
+            }
             {
                 let mut bad_max_mod = good_bytes.clone();
-                bad_max_mod[48 + 26..48 + 30].copy_from_slice(&u32::MAX.to_le_bytes());
+                bad_max_mod[48 + 34..48 + 38].copy_from_slice(&u32::MAX.to_le_bytes());
                 let bad_max_mod = reseal_sha256(bad_max_mod);
                 assert!(
                     matches!(
@@ -940,7 +952,7 @@ park_loop(State) ->
             }
             {
                 let mut bad_atom_len = good_bytes.clone();
-                bad_atom_len[48 + 30..48 + 34].copy_from_slice(&u32::MAX.to_le_bytes());
+                bad_atom_len[48 + 38..48 + 42].copy_from_slice(&u32::MAX.to_le_bytes());
                 let bad_atom_len = reseal_sha256(bad_atom_len);
                 assert!(
                     matches!(
@@ -1121,6 +1133,126 @@ fn snapshot_restore_keeps_the_system_logger_setting() {
             assert_eq!(
                 after, before,
                 "a cached boot keeps the system_logger setting"
+            );
+        })
+        .expect("spawn test thread")
+        .join()
+        .expect("test thread");
+}
+
+const MONO_AND_LIMIT_PROBE_ERL: &str = r#"
+-module(snap_mono_limit_probe).
+-export([start_timer_and_read_mono/0, read_mono/0, timer_alive/0, alloc_big_binary/1]).
+
+start_timer_and_read_mono() ->
+    P = spawn(fun() ->
+        receive
+            after 1000 -> ok
+        end
+    end),
+    true = register(snap_mono_timer, P),
+    erlang:monotonic_time(nanosecond).
+
+read_mono() ->
+    erlang:monotonic_time(nanosecond).
+
+timer_alive() ->
+    is_pid(whereis(snap_mono_timer)) andalso is_process_alive(whereis(snap_mono_timer)).
+
+alloc_big_binary(N) ->
+    byte_size(binary:copy(<<1>>, N)).
+"#;
+
+#[test]
+fn snapshot_restore_advances_monotonic_watermark_and_enforces_max_memory() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let oracle = OtpOraclePool::global().expect("pinned C-BEAM oracle");
+            let compiled = oracle
+                .compile_erl(MONO_AND_LIMIT_PROBE_ERL, Duration::from_secs(15))
+                .expect("compile snap_mono_limit_probe.erl");
+
+            let mut boot_vm =
+                VmIsolate::with_config(dreamvm_host_runtime::core_vm::VmIsolateConfig {
+                    schedulers: 1,
+                    multi_threaded: false,
+                    ..dreamvm_host_runtime::core_vm::VmIsolateConfig::default()
+                });
+            boot_vm
+                .load_bytes(&compiled.bytes, "snap_mono_limit_probe.beam")
+                .expect("load probe");
+            let decode_i128 = |out: ExecOutcome| -> i128 {
+                match out {
+                    ExecOutcome::Value(Term::SmallInteger(v)) => i128::from(v),
+                    ExecOutcome::Value(Term::Integer(v)) => i128::from(v),
+                    ExecOutcome::Value(Term::BigInt(ref b)) => {
+                        let mut mag = 0u128;
+                        for (i, &byte) in b.digits.iter().enumerate() {
+                            mag |= u128::from(byte) << (i * 8);
+                        }
+                        match b.sign {
+                            erly_etf::Sign::Positive => mag as i128,
+                            erly_etf::Sign::Negative => -(mag as i128),
+                        }
+                    }
+                    other => panic!("expected integer monotonic_time, got {other:?}"),
+                }
+            };
+
+            let before_mono = decode_i128(
+                boot_vm
+                    .run_scheduled_etf("snap_mono_limit_probe", "start_timer_and_read_mono", &[])
+                    .expect("start_timer_and_read_mono"),
+            );
+
+            let captured = boot_vm
+                .capture_snapshot_before_listen()
+                .expect("capture snapshot");
+            let bytes = captured.to_bytes();
+            let image = PrevalidatedBootImage::from_bytes(&bytes).expect("decode boot image");
+
+            // Restore with default config: monotonic time must be >= pre-capture watermark and
+            // restored timer process must still be alive (not expired prematurely).
+            let mut restored = VmIsolate::from_snapshot(&image).expect("restore");
+            let after_mono = decode_i128(
+                restored
+                    .run_scheduled_etf("snap_mono_limit_probe", "read_mono", &[])
+                    .expect("read_mono"),
+            );
+            assert!(
+                after_mono >= before_mono,
+                "monotonic_time regressed across snapshot restore: before={before_mono}, after={after_mono}"
+            );
+            let alive = restored
+                .run_scheduled_etf("snap_mono_limit_probe", "timer_alive", &[])
+                .expect("timer_alive");
+            assert_eq!(
+                alive,
+                ExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("true"))),
+                "restored WaitingTimer process must not expire prematurely on restore"
+            );
+
+            // Restore with tight `max_memory` ceiling via `from_snapshot_with_config_and_memory_limit`
+            // and verify `check_effective_memory_limit()` reports overflow when exceeded.
+            let mut limited = VmIsolate::from_snapshot_with_config_and_memory_limit(
+                &image,
+                dreamvm_host_runtime::core_vm::VmIsolateConfig {
+                    schedulers: 1,
+                    multi_threaded: false,
+                    ..dreamvm_host_runtime::core_vm::VmIsolateConfig::default()
+                },
+                Some(64 * 1024),
+            )
+            .expect("restore with max_memory");
+            let _ = limited.run_scheduled_etf(
+                "snap_mono_limit_probe",
+                "alloc_big_binary",
+                &[Term::Integer(512 * 1024)],
+            );
+            assert!(
+                limited.check_effective_memory_limit().is_err(),
+                "snapshot-restored VM with max_memory=64 KiB must enforce ceiling via check_effective_memory_limit"
             );
         })
         .expect("spawn test thread")

@@ -1919,8 +1919,10 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let Some(&site) = env.module.bif_sites.get(insn.imm_u32() as usize) else {
                     return TurnOutcome::fault(FAULT_BAD_INSN);
                 };
+                *env.reductions_left = reds;
                 match eval_bif_site_with_kernel(env, &site, kctx.as_deref_mut()) {
                     Ok(res) => {
+                        reds = *env.reductions_left;
                         if *env.gc_reductions != 0 {
                             bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
                         }
@@ -2322,6 +2324,11 @@ pub fn run_turn_with_kernel_osr_tracked(
                     }
                     Err(ERR_PORT_BUSY_PARK) => return park_on_busy_port(env, pc, reds),
                     Err(atom_err) => {
+                        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = 0;
+                            return TurnOutcome::YIELD;
+                        }
                         // The `send` instruction fails as the `erlang:send/2` BIF does: its
                         // frame, with both arguments, tops the stacktrace.
                         let send = env.atoms.map_or(0, |a| a.intern("send"));

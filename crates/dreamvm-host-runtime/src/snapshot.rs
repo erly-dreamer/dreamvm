@@ -364,6 +364,7 @@ pub struct PrevalidatedBootImage {
     atoms: Vec<String>,
     min_next_ref_id: u64,
     min_next_unique: u64,
+    min_elapsed_monotonic_ns: u64,
     kernel_io_ready: bool,
     pub(crate) unicode_stdio: bool,
     epoch: u64,
@@ -409,6 +410,7 @@ impl core::fmt::Debug for PrevalidatedBootImage {
             .field("boot_bin_count", &self.boot_bins.len())
             .field("min_next_ref_id", &self.min_next_ref_id)
             .field("min_next_unique", &self.min_next_unique)
+            .field("min_elapsed_monotonic_ns", &self.min_elapsed_monotonic_ns)
             .finish()
     }
 }
@@ -947,6 +949,7 @@ impl PrevalidatedBootImage {
     fn encode_envelope_into(&self, out: &mut Vec<u8>) {
         write_u64(out, self.min_next_ref_id);
         write_u64(out, self.min_next_unique);
+        write_u64(out, self.min_elapsed_monotonic_ns);
         write_bool(out, self.kernel_io_ready);
         write_bool(out, self.unicode_stdio);
         write_u64(out, self.epoch);
@@ -1116,6 +1119,12 @@ impl PrevalidatedBootImage {
         if !(1..=i64::MAX as u64 / 2).contains(&min_next_unique) {
             return Err(SnapshotDecodeError::CorruptPayload(format!(
                 "invalid unique-integer watermark {min_next_unique}"
+            )));
+        }
+        let min_elapsed_monotonic_ns = cur.read_u64()?;
+        if !(1..=i64::MAX as u64 / 2).contains(&min_elapsed_monotonic_ns) {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "invalid monotonic-clock watermark {min_elapsed_monotonic_ns}"
             )));
         }
         let kernel_io_ready = cur.read_bool()?;
@@ -1364,6 +1373,7 @@ impl PrevalidatedBootImage {
             atoms,
             min_next_ref_id,
             min_next_unique,
+            min_elapsed_monotonic_ns,
             kernel_io_ready,
             unicode_stdio,
             epoch,
@@ -1675,6 +1685,7 @@ impl VmIsolate {
             atoms,
             min_next_ref_id,
             min_next_unique: dreamvm_core_heap::clock::unique_watermark() as u64,
+            min_elapsed_monotonic_ns: dreamvm_core_heap::clock::monotonic_elapsed_watermark_ns(),
             kernel_io_ready: self.is_kernel_io_ready(),
             unicode_stdio: self.config().unicode_stdio,
             epoch: cs_snap.epoch,
@@ -1746,12 +1757,79 @@ impl VmIsolate {
     /// Returns [`SnapshotDecodeError`] if snapshot validation or subsystem rehydration fails.
     pub fn from_snapshot_with_config(
         image: &PrevalidatedBootImage,
+        config: VmIsolateConfig,
+    ) -> Result<Self, SnapshotDecodeError> {
+        Self::from_snapshot_with_config_and_memory_limit(image, config, None)
+    }
+
+    /// Instantiates a [`crate::VmIsolate`] from `image` with explicit [`crate::VmIsolateConfig`]
+    /// and an optional VM-wide `max_memory` byte ceiling (enforced via `IsolateMemoryQuota`
+    /// without imposing sandbox I/O realm restrictions).
+    ///
+    /// # Errors
+    /// Returns [`SnapshotDecodeError`] if snapshot validation or subsystem rehydration fails.
+    #[doc(hidden)]
+    pub fn from_snapshot_with_config_and_memory_limit(
+        image: &PrevalidatedBootImage,
         mut config: VmIsolateConfig,
+        max_memory: Option<u64>,
     ) -> Result<Self, SnapshotDecodeError> {
         if config.seed == VmIsolateConfig::DEFAULT_SEED {
             config.seed = fresh_os_csprng_u64();
         }
-        Self::restore_from_snapshot_inner(image, config, None)
+        let isolate_cfg = max_memory.map(|max_mem| {
+            let max_total = usize::try_from(max_mem).unwrap_or(usize::MAX);
+            crate::isolate::IsolateConfig::new(crate::isolate::IsolateId(0))
+                .with_max_delta_atoms(usize::MAX)
+                .with_memory_quota(dreamvm_core_heap::quota::IsolateMemoryQuota {
+                    max_total_bytes: max_total,
+                    ..dreamvm_core_heap::quota::IsolateMemoryQuota::unlimited()
+                })
+                .with_io_realm(crate::isolate::VirtualIoRealm {
+                    clock_entropy: crate::isolate::ClockEntropyProvider::HostDefault,
+                    ..crate::isolate::VirtualIoRealm::default()
+                })
+        });
+        let atom_limit = config.atom_limit.0;
+        Self::restore_from_snapshot_impl(
+            image,
+            config,
+            isolate_cfg,
+            Some(atom_limit),
+            false,
+            &[],
+            false,
+        )
+        .map_err(|err| match err {
+            crate::core_vm::IsolateBootError::SnapshotDecode(e) => e,
+            other => SnapshotDecodeError::RehydrateFailed(other.to_string()),
+        })
+    }
+
+    /// Checks any configured VM-wide memory ceiling (either direct `memory_quota` or a
+    /// snapshot-restored `max_memory` isolate quota account).
+    ///
+    /// # Errors
+    /// Returns `Err((used_bytes, limit_bytes))` when live memory exceeds the configured limit.
+    #[doc(hidden)]
+    pub fn check_effective_memory_limit(&self) -> Result<(), (u64, u64)> {
+        self.check_memory_limit()?;
+        if self.memory_quota().is_none()
+            && let Some(st) = self.isolate_state()
+        {
+            let q = &st.quota_account;
+            let limit = q.quota().max_total_bytes;
+            if limit < usize::MAX {
+                let used = q.total_live_bytes();
+                if used > limit {
+                    return Err((used as u64, limit as u64));
+                }
+                if q.is_terminated_by_quota() {
+                    return Err((used.max(limit.saturating_add(1)) as u64, limit as u64));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn restore_from_snapshot_inner(
@@ -1781,6 +1859,26 @@ impl VmIsolate {
         explicit_atom_limit: Option<dreamvm_core_word::AtomLimit>,
         preload_boot_support: bool,
         host_beam_modules: &[(Vec<u8>, String)],
+    ) -> Result<Self, crate::core_vm::IsolateBootError> {
+        Self::restore_from_snapshot_impl(
+            image,
+            config,
+            isolate_cfg,
+            explicit_atom_limit,
+            preload_boot_support,
+            host_beam_modules,
+            true,
+        )
+    }
+
+    fn restore_from_snapshot_impl(
+        image: &PrevalidatedBootImage,
+        config: VmIsolateConfig,
+        isolate_cfg: Option<crate::isolate::IsolateConfig>,
+        explicit_atom_limit: Option<dreamvm_core_word::AtomLimit>,
+        preload_boot_support: bool,
+        host_beam_modules: &[(Vec<u8>, String)],
+        apply_realm: bool,
     ) -> Result<Self, crate::core_vm::IsolateBootError> {
         let _ = crate::core_vm::retain_core_bif_registrations();
         let tpl = image.ensure_template()?;
@@ -2123,11 +2221,16 @@ impl VmIsolate {
                     cold_meta: a.cold_meta.clone(),
                 });
             }
-            // The image checked out. References and unique integers minted from here on,
-            // by the restored processes or the setup below, must not collide with the
-            // image's (`code_server` keys each cached code path with a unique integer).
+            // The image checked out. References, unique integers, and monotonic timestamps
+            // minted from here on must advance past the image's watermarks so restored
+            // timers do not expire prematurely and `erlang:monotonic_time` never moves backward.
             advance_ref_id_past(image.min_next_ref_id);
             dreamvm_core_heap::clock::advance_unique_past(image.min_next_unique as i64);
+            dreamvm_core_heap::clock::advance_monotonic_past_ns(image.min_elapsed_monotonic_ns);
+            let now_ms =
+                u64::try_from(dreamvm_core_heap::clock::monotonic_elapsed_duration().as_millis())
+                    .unwrap_or(u64::MAX);
+            sim.seed_initial_clock_ms(now_ms);
             sim.restore_snapshot_actors(restored_actors, &image.registered_names);
 
             let mut vm = Self::assemble_from_restored_parts(
@@ -2147,7 +2250,7 @@ impl VmIsolate {
             for (bytes, label) in host_beam_modules {
                 vm.load_bytes(bytes, label)?;
             }
-            if let Some(ref st) = isolate_state {
+            if apply_realm && let Some(ref st) = isolate_state {
                 st.apply_realm_policies(&mut vm)?;
             }
             Ok(vm)
@@ -3125,6 +3228,7 @@ mod tests {
         let mut envelope = Vec::new();
         write_u64(&mut envelope, watermark);
         write_u64(&mut envelope, 1); // Unique-integer watermark
+        write_u64(&mut envelope, 1); // Monotonic-clock watermark
         envelope.extend_from_slice(&[0, 0]); // I/O flags
         write_u64(&mut envelope, 0); // Code epoch
         write_u32(&mut envelope, 2); // Generation 1 may be a hole.
@@ -3589,5 +3693,20 @@ mod tests {
             corrupt_reason(decode_ets_table_rec(&mut SnapReader::new(&bytes)).map(|_| ()))
                 .contains("collection length 5")
         );
+    }
+
+    #[test]
+    fn monotonic_clock_watermark_advances_monotonically_without_regressing() {
+        let before = dreamvm_core_heap::clock::monotonic_elapsed_watermark_ns();
+        let target = before.saturating_add(5_000_000);
+        dreamvm_core_heap::clock::advance_monotonic_past_ns(target);
+        let after = dreamvm_core_heap::clock::monotonic_elapsed_watermark_ns();
+        assert!(
+            after >= target,
+            "advance_monotonic_past_ns must raise watermark to at least {target}, got {after}"
+        );
+        // Advancing to an older watermark must never move the clock backward.
+        dreamvm_core_heap::clock::advance_monotonic_past_ns(1);
+        assert!(dreamvm_core_heap::clock::monotonic_elapsed_watermark_ns() >= after);
     }
 }

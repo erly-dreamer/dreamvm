@@ -250,6 +250,7 @@ pub(crate) fn deliver(
     handle: RawWord,
     tracee: RawWord,
     payload: &DetachedTerm,
+    has_scheduler_id: Option<bool>,
 ) {
     let Some(tracer) = dir
         .trace_registry
@@ -286,14 +287,18 @@ pub(crate) fn deliver(
     };
     let with_ts = kind.as_str() == "trace_ts";
     // A `scheduler_id` tracee's message carries its scheduler before the
-    // timestamp; a tracer module gets it in the options map instead.
+    // timestamp; a tracer module gets it in the options map instead. Prefer the
+    // flag captured when the trace tuple was staged over the mutable registry.
     let with_sched = !tracer.meta
-        && dir
-            .trace_registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .tracee(tracer.session, event_tracee)
-            .is_some_and(|t| t.flags & actor_trace_flags::TF_SCHED_NO != 0);
+        && match has_scheduler_id {
+            Some(flag) => flag,
+            None => dir
+                .trace_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tracee(tracer.session, event_tracee)
+                .is_some_and(|t| t.flags & actor_trace_flags::TF_SCHED_NO != 0),
+        };
     let end = elements.len() - usize::from(with_ts) - usize::from(with_sched);
     let scheduler = with_sched.then(|| elements[end]);
     let rest = elements.get(3..end).unwrap_or(&[]);

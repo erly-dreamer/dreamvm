@@ -105,6 +105,11 @@ pub enum KernelTurnEvent {
         tracer: RawWord,
         payload: DetachedTerm,
     },
+    TraceDeliverMeta {
+        tracer: RawWord,
+        payload: DetachedTerm,
+        has_scheduler_id: bool,
+    },
     SetTrace {
         target: RawWord,
         session: Option<i64>,
@@ -171,7 +176,9 @@ impl KernelTurnEvent {
             | Self::Exit { target, .. }
             | Self::TargetRequest { target, .. }
             | Self::PortExit { target, .. } => Some(*target),
-            Self::TraceDeliver { tracer, .. } => Some(*tracer),
+            Self::TraceDeliver { tracer, .. } | Self::TraceDeliverMeta { tracer, .. } => {
+                Some(*tracer)
+            }
             Self::AliasSend { .. }
             | Self::TracedAliasSend { .. }
             | Self::CausalAliasSend { .. }
@@ -300,12 +307,8 @@ fn send_monitor_report(
 
 /// The millisecond clock `long_schedule` measures with (`erts_timestamp_millis`).
 fn schedule_clock_ms() -> u64 {
-    u64::try_from(
-        dreamvm_core_heap::clock::core_monotonic_epoch()
-            .elapsed()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
+    u64::try_from(dreamvm_core_heap::clock::monotonic_elapsed_duration().as_millis())
+        .unwrap_or(u64::MAX)
 }
 
 /// `trace_sched` (`erl_trace.c`): `{trace, Pid, What, Where}` for each session
@@ -318,7 +321,7 @@ fn sched_traces(
     what: &str,
     bits: u32,
     exiting: bool,
-) -> Vec<(RawWord, DetachedTerm)> {
+) -> Vec<(RawWord, DetachedTerm, bool)> {
     let Some(cold) = actor.exec.cold_suspended.as_ref() else {
         return Vec::new();
     };
@@ -354,7 +357,8 @@ fn sched_traces(
                 tflags,
                 &[what_w, where_w],
             );
-            (tracer, payload)
+            let has_sched = (tflags & dreamvm_core_actor::actor_trace_flags::TF_SCHED_NO) != 0;
+            (tracer, payload, has_sched)
         })
         .collect()
 }
@@ -439,6 +443,36 @@ fn own_queue_off_heap(env: &InterpTurnEnv<'_, '_>) -> bool {
         .is_some_and(|c| c.off_heap_message_queue)
 }
 
+/// Detaches `word` out of `heap`, bounding the copy to the active isolate's remaining
+/// memory quota (in words) when a quota is active. Records a `TotalBytes` hard refusal
+/// on overflow before returning `Err(TermTooLarge)`.
+fn detach_quota_bounded(
+    heap: &mut RegionOwner,
+    word: RawWord,
+    share_literals: bool,
+) -> Result<DetachedTerm, TermTooLarge> {
+    if let Some(acct) = dreamvm_core_heap::quota::with_current_isolate_quota(Arc::clone) {
+        let max_words = acct.remaining_total_bytes() / size_of::<RawWord>();
+        let res = if share_literals {
+            DetachedTerm::from_owner_sharing_literals_within(heap, word, max_words)
+        } else {
+            DetachedTerm::from_owner_within(heap, word, max_words)
+        };
+        if res.is_err() {
+            acct.record_total_bytes_refusal(
+                acct.remaining_total_bytes()
+                    .saturating_add(size_of::<RawWord>()),
+                acct.total_live_bytes(),
+            );
+        }
+        res
+    } else if share_literals {
+        Ok(DetachedTerm::from_owner_sharing_literals(heap, word))
+    } else {
+        Ok(DetachedTerm::from_owner(heap, word))
+    }
+}
+
 /// Queues `msg` for the local process `target` and returns the copy reduction
 /// charge derived directly from the detached word count (`0` second traversal).
 /// `to` is the destination as written, which the send trace reports.
@@ -449,11 +483,11 @@ fn send_local_message(
     target: RawWord,
     msg: RawWord,
     priority: bool,
-) -> u32 {
+) -> Result<u32, u32> {
     let (seq_token, target, msg) = crate::trace_ops::on_send(env, kctx, to, target, msg);
     let to_self = target == env.self_pid;
     if !to_self && !kctx.dir.is_alive(target) {
-        return 0;
+        return Ok(0);
     }
     let causal_token = if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0 {
         crate::provenance::prepare_causal_hop(
@@ -475,9 +509,14 @@ fn send_local_message(
     {
         env.mailbox.hold_self_send(msg);
         kctx.events.push(KernelTurnEvent::HeldSelfSend { target });
-        return 0;
+        return Ok(0);
     }
-    let payload = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
+    let Ok(payload) = detach_quota_bounded(env.heap, msg, true) else {
+        let sys_limit = env
+            .atoms
+            .map_or(ATOM_BADARG, |atoms| atoms.intern("system_limit"));
+        return Err(sys_limit);
+    };
     let copy_reductions = copy_words_to_reductions(payload.heap_words());
     kctx.events.push(match (causal_token, seq_token) {
         (Some(causal_token), seq_token) => KernelTurnEvent::CausalSend {
@@ -493,7 +532,7 @@ fn send_local_message(
         },
         (None, None) => KernelTurnEvent::Send { target, payload },
     });
-    copy_reductions
+    Ok(copy_reductions)
 }
 
 const SOCKET_MON_SENTINEL_TAG: u64 = 0xFB;
@@ -771,7 +810,7 @@ pub fn emit_beam_send_with_opts(
     };
 
     if dst.as_pid().is_some() {
-        let copy_reductions = send_local_message(env, kctx, dst, dst, msg, priority);
+        let copy_reductions = send_local_message(env, kctx, dst, dst, msg, priority)?;
         return Ok(SentMessage {
             status: "ok",
             copy_reductions,
@@ -787,7 +826,7 @@ pub fn emit_beam_send_with_opts(
             ))
             .map(SentMessage::uncharged);
         }
-        let copy_reductions = send_local_message(env, kctx, dst, reg_target, msg, priority);
+        let copy_reductions = send_local_message(env, kctx, dst, reg_target, msg, priority)?;
         return Ok(SentMessage {
             status: "ok",
             copy_reductions,
@@ -820,7 +859,12 @@ pub fn emit_beam_send_with_opts(
         } else {
             None
         };
-        let det = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
+        let Ok(det) = detach_quota_bounded(env.heap, msg, true) else {
+            let sys_limit = env
+                .atoms
+                .map_or(ATOM_BADARG, |atoms| atoms.intern("system_limit"));
+            return Err(sys_limit);
+        };
         let copy_reductions = copy_words_to_reductions(det.heap_words());
         kctx.events.push(match (causal_token, seq_token) {
             (Some(ctok), sq) => KernelTurnEvent::CausalAliasSend {
@@ -879,7 +923,8 @@ pub fn emit_beam_send_with_opts(
                     ))
                     .map(SentMessage::uncharged);
                 }
-                let copy_reductions = send_local_message(env, kctx, dst, reg_target, msg, priority);
+                let copy_reductions =
+                    send_local_message(env, kctx, dst, reg_target, msg, priority)?;
                 return Ok(SentMessage {
                     status: "ok",
                     copy_reductions,
@@ -1241,8 +1286,12 @@ fn trace_self_receive(
         msg_w,
     );
     let _ = env.saved_words.pop();
-    for (tracer, payload) in events {
-        kept.push(KernelTurnEvent::TraceDeliver { tracer, payload });
+    for (tracer, payload, has_scheduler_id) in events {
+        kept.push(KernelTurnEvent::TraceDeliverMeta {
+            tracer,
+            payload,
+            has_scheduler_id,
+        });
     }
 }
 
@@ -2927,13 +2976,20 @@ pub fn try_eval_kernel_bif<'code>(
                     }))
                 }
                 Err(ERR_PORT_BUSY_PARK) => Some(Err(Err(park_on_busy_port(env, pc, *reds)))),
-                Err(atom_err) => Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(atom_err),
-                ))),
+                Err(atom_err) => {
+                    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = 0;
+                        return Some(Err(Err(TurnOutcome::YIELD)));
+                    }
+                    Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(atom_err),
+                    )))
+                }
             }
         }
         ("exit", 2 | 3) | ("exit_signal", 2 | 3) => Some(eval_send_exit_signal_bif(
@@ -7473,16 +7529,34 @@ fn eval_one_process_info_item(
             "binary" => {
                 let infos = env.heap.bins.live_binary_infos();
                 let mut list = RawWord::nil();
+                let box_u64 = |env: &mut InterpTurnEnv<'_, '_>, v: u64| -> RawWord {
+                    if v <= dreamvm_core_word::SMALL_MAX as u64 {
+                        RawWord::small(v as i64)
+                    } else {
+                        let mut word = RawWord::small(0);
+                        let ov = env
+                            .heap
+                            .with_heap_mut(|h| {
+                                word = dreamvm_core_heap::bigint::from_u64(h, v);
+                            })
+                            .and_then(|(_, ov)| ov);
+                        if let Some(ov) = ov {
+                            env.heap
+                                .absorb_overflow(ov, 0, core::slice::from_mut(&mut word));
+                        }
+                        word
+                    }
+                };
                 for &(id, sz, rc) in infos.iter().rev() {
                     env.saved_words.push(list);
-                    let t = alloc_tuple_gc(
-                        env,
-                        &[
-                            RawWord::small(id as i64),
-                            RawWord::small(sz as i64),
-                            RawWord::small(rc as i64),
-                        ],
-                    );
+                    let id_w = box_u64(env, id);
+                    env.saved_words.push(id_w);
+                    let sz_w = box_u64(env, sz as u64);
+                    env.saved_words.push(sz_w);
+                    let rc_w = box_u64(env, rc as u64);
+                    let sz_reloc = env.saved_words.pop().unwrap_or(sz_w);
+                    let id_reloc = env.saved_words.pop().unwrap_or(id_w);
+                    let t = alloc_tuple_gc(env, &[id_reloc, sz_reloc, rc_w]);
                     let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
                     list = alloc_cons_gc(env, t, prev);
                 }
@@ -10194,6 +10268,7 @@ impl SchedulerShard {
         let prev_in_progress = self.in_progress_slot.replace(slot_idx);
         let stepped = self.step_popped_slot_with(slot_idx, reduction_budget, custom_beam);
         self.in_progress_slot = prev_in_progress;
+        dreamvm_core_heap::quota::flush_thread_pending_reservations();
         stepped
     }
 
@@ -10252,6 +10327,10 @@ impl SchedulerShard {
                 shard_dir.set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
                 shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
                 return false;
+            }
+            // A runnable process entering a turn is no longer hibernating.
+            if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+                cold.hibernated = None;
             }
             // A process bound to an offline scheduler waits for it, as on OTP; unbound
             // ones keep running because a pid names its scheduler.
@@ -10317,7 +10396,7 @@ impl SchedulerShard {
                 cold.reductions_overdraft = cold.reductions_overdraft.saturating_add(past);
             }
             if (actor_gates & gate_bits::TRACE_RUNNING) != 0 {
-                for (tracer, payload) in sched_traces(
+                for (tracer, payload, has_sched) in sched_traces(
                     actor,
                     &self.code_server,
                     &self.atoms,
@@ -10325,13 +10404,14 @@ impl SchedulerShard {
                     dreamvm_core_actor::actor_trace_flags::TF_SCHED_MASK,
                     false,
                 ) {
-                    send_trace(
+                    send_trace_with_sched(
                         &self.dir,
                         &self.code_server,
                         &self.atoms,
                         tracer,
                         pid,
                         payload,
+                        Some(has_sched),
                     );
                 }
             }
@@ -10730,7 +10810,10 @@ impl SchedulerShard {
             let mut legacy_msgs = core::mem::take(&mut self.outbox);
             for m in legacy_msgs.drain(..) {
                 let det = if let Some(Some(sender)) = self.slots.get_mut(slot_idx as usize) {
-                    DetachedTerm::from_owner(&mut sender.exec.heap, m.payload)
+                    match detach_quota_bounded(&mut sender.exec.heap, m.payload, false) {
+                        Ok(det) => det,
+                        Err(TermTooLarge) => continue,
+                    }
                 } else {
                     DetachedTerm::immediate(m.payload)
                 };
@@ -10762,19 +10845,34 @@ impl SchedulerShard {
         if !gc_traces.is_empty() {
             let at = events
                 .iter()
-                .rposition(|e| matches!(e, KernelTurnEvent::TraceDeliver { .. }))
+                .rposition(|e| {
+                    matches!(
+                        e,
+                        KernelTurnEvent::TraceDeliver { .. }
+                            | KernelTurnEvent::TraceDeliverMeta { .. }
+                    )
+                })
                 .map_or(0, |i| i + 1);
             events.splice(
                 at..at,
                 gc_traces
                     .into_iter()
-                    .map(|(tracer, payload)| KernelTurnEvent::TraceDeliver { tracer, payload }),
+                    .map(
+                        |(tracer, payload, has_scheduler_id)| KernelTurnEvent::TraceDeliverMeta {
+                            tracer,
+                            payload,
+                            has_scheduler_id,
+                        },
+                    ),
             );
         }
 
         // The collector hears of areas this turn retired before anyone hears of the
         // turn's results, as OTP queues the notice inside the retiring BIF.
         self.notify_literal_area_collector(pid);
+        // Enqueue children spawned during this turn ahead of local receivers woken by
+        // subsequent sends in the same turn, preserving causal `spawn -> send` order.
+        self.drain_pending_spawns();
         // Flush ordered `KernelTurnEvent`s BEFORE actor exit signals so causal FIFO holds!
         for ev in events.drain(..) {
             self.dispatch_turn_event(slot_idx, pid, ev);
@@ -10841,11 +10939,15 @@ impl SchedulerShard {
                     return true;
                 }
 
-                let normal_ret = if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                    Some(DetachedTerm::from_owner(&mut actor.exec.heap, ret_val))
-                } else {
-                    Some(DetachedTerm::immediate(ret_val))
-                };
+                let (normal_ret, quota_killed) =
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        match detach_quota_bounded(&mut actor.exec.heap, ret_val, false) {
+                            Ok(det) => (Some(det), false),
+                            Err(TermTooLarge) => (None, true),
+                        }
+                    } else {
+                        (Some(DetachedTerm::immediate(ret_val)), false)
+                    };
                 self.record_flight_event(
                     turn_gates_out,
                     pid,
@@ -10855,13 +10957,24 @@ impl SchedulerShard {
                     consumed_reds,
                     outcome.kind as u64,
                 );
-                self.terminate_actor(
-                    slot_idx,
-                    true,
-                    normal_ret,
-                    None,
-                    DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
-                );
+                if quota_killed {
+                    let killed = DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed));
+                    self.terminate_actor(
+                        slot_idx,
+                        true,
+                        None,
+                        Some((ATOM_EXIT, killed.clone())),
+                        killed,
+                    );
+                } else {
+                    self.terminate_actor(
+                        slot_idx,
+                        true,
+                        normal_ret,
+                        None,
+                        DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
+                    );
+                }
             }
             TurnOutcomeView::Fault(code) => {
                 if self_term.is_none() {
@@ -10941,10 +11054,13 @@ impl SchedulerShard {
                             acct.remaining_total_bytes() / size_of::<RawWord>()
                         })
                     };
-                    // A watched process's record keeps a second copy of the exit reason.
-                    let exit_copies = 1 + usize::from(self.results.as_ref().is_some_and(|r| {
-                        r.lock().unwrap_or_else(|e| e.into_inner()).is_watched(pid)
-                    }));
+                    // Account for the base exit reason, any watched result record copy,
+                    // and every link/monitor recipient copy that `terminate_actor` clones.
+                    let exit_copies =
+                        1 + usize::from(self.results.as_ref().is_some_and(|r| {
+                            r.lock().unwrap_or_else(|e| e.into_inner()).is_watched(pid)
+                        })) + actor.exec.links.len()
+                            + actor.exec.monitors.len();
                     match detach_fault_reasons(actor, &self.atoms, code, budget, exit_copies) {
                         Ok(reasons) => reasons,
                         Err(TermTooLarge) => {
@@ -11067,9 +11183,14 @@ impl SchedulerShard {
                             .as_mut()
                             .is_some_and(|c| core::mem::take(&mut c.dirty_nif_done));
                         if done {
+                            if let Some(c) = actor.exec.cold_suspended.as_mut() {
+                                c.parked_on_internal_wait = false;
+                            }
                             actor.hot.status = ActorStatus::Runnable;
                             self.run_queue.push_back(slot_idx);
                         } else {
+                            ensure_cold_state(&mut actor.exec.cold_suspended)
+                                .parked_on_internal_wait = true;
                             actor.hot.status = ActorStatus::WaitingRecv;
                         }
                     }
@@ -11086,9 +11207,14 @@ impl SchedulerShard {
                             .as_ref()
                             .is_some_and(|c| c.process_info_reply.is_some());
                         if answered {
+                            if let Some(c) = actor.exec.cold_suspended.as_mut() {
+                                c.parked_on_internal_wait = false;
+                            }
                             actor.hot.status = ActorStatus::Runnable;
                             self.run_queue.push_back(slot_idx);
                         } else {
+                            ensure_cold_state(&mut actor.exec.cold_suspended)
+                                .parked_on_internal_wait = true;
                             actor.hot.status = ActorStatus::WaitingRecv;
                         }
                     }
@@ -11207,6 +11333,9 @@ impl SchedulerShard {
                             .peek_at_cursor(actor.hot.msg_head, &mut probe_cur)
                             .is_some()
                     {
+                        if let Some(c) = actor.exec.cold_suspended.as_mut() {
+                            c.hibernated = None;
+                        }
                         actor.hot.status = ActorStatus::Runnable;
                         self.run_queue.push_back(slot_idx);
                     } else if actor.should_compact_parked_beam_slack() {
@@ -11403,7 +11532,9 @@ impl SchedulerShard {
                 let Some(msg) = actor.exec.mailbox.take_self_send() else {
                     return;
                 };
-                let payload = DetachedTerm::from_owner_sharing_literals(&mut actor.exec.heap, msg);
+                let Ok(payload) = detach_quota_bounded(&mut actor.exec.heap, msg, true) else {
+                    return;
+                };
                 self.dispatch_turn_event(
                     sender_slot,
                     from_pid,
@@ -11637,6 +11768,41 @@ impl SchedulerShard {
                         tracer,
                         from_pid,
                         &payload,
+                        None,
+                    );
+                } else if tracer.as_port().is_some() {
+                    write_trace_to_port(
+                        &self.dir,
+                        &self.code_server,
+                        &self.atoms,
+                        tracer,
+                        from_pid,
+                        &payload,
+                    );
+                } else {
+                    self.route_signal(
+                        tracer,
+                        SignalEnvelope::Message {
+                            from: from_pid,
+                            payload,
+                        },
+                    );
+                }
+            }
+            KernelTurnEvent::TraceDeliverMeta {
+                tracer,
+                payload,
+                has_scheduler_id,
+            } => {
+                if dreamvm_core_actor::trace_registry::is_module_tracer(tracer) {
+                    crate::tracer_module::deliver(
+                        &self.dir,
+                        &self.code_server,
+                        &self.atoms,
+                        tracer,
+                        from_pid,
+                        &payload,
+                        Some(has_scheduler_id),
                     );
                 } else if tracer.as_port().is_some() {
                     write_trace_to_port(
@@ -12366,7 +12532,7 @@ impl SchedulerShard {
         if (actor.hot.gates & gate_bits::TRACE_RUNNING) == 0 {
             return;
         }
-        for (tracer, payload) in sched_traces(
+        for (tracer, payload, has_sched) in sched_traces(
             actor,
             &self.code_server,
             &self.atoms,
@@ -12374,13 +12540,14 @@ impl SchedulerShard {
             dreamvm_core_actor::actor_trace_flags::TF_SCHED_MASK,
             false,
         ) {
-            send_trace(
+            send_trace_with_sched(
                 &self.dir,
                 &self.code_server,
                 &self.atoms,
                 tracer,
                 pid,
                 payload,
+                Some(has_sched),
             );
         }
     }
@@ -12415,7 +12582,7 @@ impl SchedulerShard {
         }
         let sched_traced = (actor.hot.gates & gate_bits::TRACE_RUNNING) != 0;
         if sched_traced && !scheduled {
-            for (tracer, payload) in sched_traces(
+            for (tracer, payload, has_sched) in sched_traces(
                 &actor,
                 &self.code_server,
                 &self.atoms,
@@ -12423,13 +12590,14 @@ impl SchedulerShard {
                 dreamvm_core_actor::actor_trace_flags::TF_SCHED_MASK,
                 false,
             ) {
-                send_trace(
+                send_trace_with_sched(
                     &self.dir,
                     &self.code_server,
                     &self.atoms,
                     tracer,
                     actor.hot.pid,
                     payload,
+                    Some(has_sched),
                 );
             }
         }
@@ -12920,7 +13088,7 @@ impl SchedulerShard {
 
         // `erts_continue_exit_process` reports the finished exit last.
         if sched_traced {
-            for (tracer, payload) in sched_traces(
+            for (tracer, payload, has_sched) in sched_traces(
                 &actor,
                 &self.code_server,
                 &self.atoms,
@@ -12928,13 +13096,14 @@ impl SchedulerShard {
                 dreamvm_core_actor::actor_trace_flags::TF_EXITING,
                 true,
             ) {
-                send_trace(
+                send_trace_with_sched(
                     &self.dir,
                     &self.code_server,
                     &self.atoms,
                     tracer,
                     pid,
                     payload,
+                    Some(has_sched),
                 );
             }
         }
@@ -13822,6 +13991,16 @@ impl SimCluster {
 
     /// Rehydrates resident BEAM actors from `PrevalidatedBootImage` (`OldSpace::StaticBorrowed` or
     /// `OldSpace::SharedSlice`) at their exact `(sched_id, slot_idx, generation)` coordinates.
+    /// Seeds the cluster's initial virtual clock and every shard's timer wheel to `now_ms`
+    /// before restoring `WaitingTimer` actors from a boot snapshot.
+    pub fn seed_initial_clock_ms(&mut self, now_ms: u64) {
+        self.virtual_ms = self.virtual_ms.max(now_ms);
+        self.dir.seed_virtual_clock_ms(now_ms);
+        for shard in &mut self.shards {
+            shard.timer_wheel.current_ms = shard.timer_wheel.current_ms.max(now_ms);
+        }
+    }
+
     pub fn restore_snapshot_actors(
         &mut self,
         actors: Vec<RestoredActorInput>,
@@ -16748,7 +16927,14 @@ pub(crate) fn deliver_queued_port_traces(
     kctx: &mut KernelTurnCtx<'_>,
     port: RawWord,
 ) {
-    let queued = |e: &KernelTurnEvent| matches!(e, KernelTurnEvent::TraceDeliver { tracer, .. } if *tracer == port);
+    let queued = |e: &KernelTurnEvent| {
+        matches!(
+            e,
+            KernelTurnEvent::TraceDeliver { tracer, .. }
+                | KernelTurnEvent::TraceDeliverMeta { tracer, .. }
+                if *tracer == port
+        )
+    };
     if !kctx.events.iter().any(queued) {
         return;
     }
@@ -16758,7 +16944,30 @@ pub(crate) fn deliver_queued_port_traces(
     for event in std::mem::take(kctx.events) {
         match event {
             KernelTurnEvent::TraceDeliver { tracer, payload } if tracer == port => {
-                send_trace(kctx.dir, code_server, atoms, tracer, env.self_pid, payload);
+                send_trace_with_sched(
+                    kctx.dir,
+                    code_server,
+                    atoms,
+                    tracer,
+                    env.self_pid,
+                    payload,
+                    None,
+                );
+            }
+            KernelTurnEvent::TraceDeliverMeta {
+                tracer,
+                payload,
+                has_scheduler_id,
+            } if tracer == port => {
+                send_trace_with_sched(
+                    kctx.dir,
+                    code_server,
+                    atoms,
+                    tracer,
+                    env.self_pid,
+                    payload,
+                    Some(has_scheduler_id),
+                );
             }
             other => kctx.events.push(other),
         }
@@ -16790,8 +16999,28 @@ pub(crate) fn send_trace(
     tracee: RawWord,
     payload: DetachedTerm,
 ) {
+    send_trace_with_sched(dir, code_server, atoms, tracer, tracee, payload, None);
+}
+
+pub(crate) fn send_trace_with_sched(
+    dir: &PidSlotDirectory,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    tracer: RawWord,
+    tracee: RawWord,
+    payload: DetachedTerm,
+    has_scheduler_id: Option<bool>,
+) {
     if dreamvm_core_actor::trace_registry::is_module_tracer(tracer) {
-        crate::tracer_module::deliver(dir, code_server, atoms, tracer, tracee, &payload);
+        crate::tracer_module::deliver(
+            dir,
+            code_server,
+            atoms,
+            tracer,
+            tracee,
+            &payload,
+            has_scheduler_id,
+        );
     } else if tracer.as_port().is_some() {
         write_trace_to_port(dir, code_server, atoms, tracer, tracee, &payload);
     } else {
@@ -16870,7 +17099,16 @@ fn trace_link_signal(
             tflags,
             &[what_w, other],
         );
-        send_trace(dir, code_server, atoms, tracer, pid, payload);
+        let has_sched = (tflags & dreamvm_core_actor::actor_trace_flags::TF_SCHED_NO) != 0;
+        send_trace_with_sched(
+            dir,
+            code_server,
+            atoms,
+            tracer,
+            pid,
+            payload,
+            Some(has_sched),
+        );
     }
 }
 
@@ -16931,8 +17169,8 @@ fn flush_receive_traces(
             sender,
             msg_w,
         );
-        for (tracer, det) in event {
-            send_trace(dir, code_server, atoms, tracer, pid, det);
+        for (tracer, det, has_sched) in event {
+            send_trace_with_sched(dir, code_server, atoms, tracer, pid, det, Some(has_sched));
         }
     }
     actor.hot.young_top = actor.exec.heap.young_used() as u32;

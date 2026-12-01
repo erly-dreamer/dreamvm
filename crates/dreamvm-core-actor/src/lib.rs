@@ -574,8 +574,12 @@ impl LocalTimerWheel {
     #[must_use]
     pub fn now(&self) -> core::time::Duration {
         let wheel = core::time::Duration::from_millis(self.current_ms);
-        self.origin
-            .map_or(wheel, |origin| origin.elapsed().max(wheel))
+        self.origin.map_or(wheel, |origin| {
+            let offset = core::time::Duration::from_nanos(
+                dreamvm_core_heap::clock::monotonic_base_offset_ns(),
+            );
+            origin.elapsed().saturating_add(offset).max(wheel)
+        })
     }
 
     /// The wheel millisecond at which `delay_ms` from now has fully passed.
@@ -2646,6 +2650,10 @@ pub struct ColdSuspendedState {
     /// wait twice. OTP's caller waits for `code_server`'s reply in a receive that
     /// other messages do not end (`code_server:call/1`).
     pub parked_on_code_op: bool,
+    /// Parked waiting on an internal scheduler/runtime completion (`AwaitDirty`,
+    /// `ProcessInfoWait`, or `TraceChangeWait`): ordinary mailbox messages must not
+    /// spuriously wake the actor before the internal completion signal arrives.
+    pub parked_on_internal_wait: bool,
     pub last_fault_pc: u32,
     /// The fault code a process that faulted stopped with, which a monitor set up
     /// on it afterwards reports.
@@ -2811,6 +2819,7 @@ impl ColdSuspendedState {
                 explicit_unalias_aliases: Vec::new_in(OriginAlloc::new()),
                 parked_on_busy_port: false,
                 parked_on_code_op: false,
+                parked_on_internal_wait: false,
                 last_fault_pc: 0,
                 fault_code: 0,
                 reductions_overdraft: 0,
@@ -2914,6 +2923,7 @@ impl ColdSuspendedState {
                 explicit_unalias_aliases: clone_proc_vec(&self.explicit_unalias_aliases),
                 parked_on_busy_port: self.parked_on_busy_port,
                 parked_on_code_op: self.parked_on_code_op,
+                parked_on_internal_wait: self.parked_on_internal_wait,
                 last_fault_pc: self.last_fault_pc,
                 fault_code: self.fault_code,
                 reductions_overdraft: self.reductions_overdraft,
@@ -4347,12 +4357,9 @@ impl Actor {
         {
             return false;
         }
-        if self
-            .exec
-            .cold_suspended
-            .as_ref()
-            .is_some_and(|c| c.parked_on_busy_port || c.parked_on_code_op)
-        {
+        if self.exec.cold_suspended.as_ref().is_some_and(|c| {
+            c.parked_on_busy_port || c.parked_on_code_op || c.parked_on_internal_wait
+        }) {
             return false;
         }
         if let Some(cold) = self.exec.cold_suspended.as_mut()
@@ -4387,6 +4394,7 @@ impl Actor {
     pub fn wake_from_park(&mut self) -> bool {
         if let Some(cold) = self.exec.cold_suspended.as_mut() {
             cold.parked_on_code_op = false;
+            cold.parked_on_internal_wait = false;
         }
         if self.hot.status == ActorStatus::Suspended {
             if let Some(cold) = self.exec.cold_suspended.as_mut() {
@@ -6312,5 +6320,108 @@ mod tests {
 
         assert_eq!(cold.set_save_calls(0), Some(2));
         assert!(cold.last_calls.is_empty());
+    }
+
+    #[test]
+    fn detach_sharing_literals_within_blocks_exponential_dag() {
+        use crate::kernel::DetachedTerm;
+
+        let mut owner = dreamvm_core_heap::RegionOwner::with_capacity(4096, 0);
+        let (root, _) = owner
+            .with_heap_mut(|h| {
+                let mut cur = h.alloc_tuple2(RawWord::small(0), RawWord::small(0));
+                for _ in 0..26 {
+                    cur = h.alloc_tuple2(cur, cur);
+                }
+                cur
+            })
+            .unwrap();
+        // `T26` flattens to > 2^27 words (> 1 GiB) if unbounded; budgeted detach must fail fast.
+        assert!(
+            DetachedTerm::from_owner_sharing_literals_within(&mut owner, root, 4096).is_err(),
+            "exponential shared DAG must be rejected by word budget instead of flattening"
+        );
+    }
+
+    #[test]
+    fn internal_wait_park_suppresses_message_wake_and_handles_suspended_resume() {
+        use crate::kernel::{
+            DetachedTerm, PidSlotDirectory, SignalEnvelope, SignalFoldResult,
+            fold_signal_into_actor,
+        };
+
+        let m = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut actor = Actor::new_beam(RawWord::local_pid(0, 0, 1), Arc::clone(&m), 256, 0);
+        actor.hot.status = ActorStatus::WaitingRecv;
+        actor.cold_mut().parked_on_internal_wait = true;
+
+        // Spurious normal message must NOT wake an internal wait park (`AwaitDirty` / `ProcessInfoWait` / `TraceChangeWait`).
+        assert!(!actor.wake_on_message(&mut wheel));
+        assert_eq!(actor.hot.status, ActorStatus::WaitingRecv);
+        assert!(
+            actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .unwrap()
+                .parked_on_internal_wait
+        );
+
+        // `wake_from_park` clears the flag and makes the actor runnable.
+        assert!(actor.wake_from_park());
+        assert_eq!(actor.hot.status, ActorStatus::Runnable);
+        assert!(
+            !actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .unwrap()
+                .parked_on_internal_wait
+        );
+
+        // Verify `TraceChanged`, `ProcessInfoReply`, and `DirtyNifDone` delivered while
+        // `ActorStatus::Suspended` route through `wake_from_park()` and promote
+        // `suspend_prior_status = Runnable` so a later resume wakes cleanly instead of wedging.
+        let dir = PidSlotDirectory::new(1, 10, 11, 12);
+        for sig in [
+            SignalEnvelope::TraceChanged,
+            SignalEnvelope::ProcessInfoReply {
+                result: DetachedTerm::immediate(RawWord::small(0)),
+            },
+            SignalEnvelope::DirtyNifDone,
+        ] {
+            let mut a = Actor::new_beam(RawWord::local_pid(0, 0, 2), Arc::clone(&m), 256, 0);
+            a.hot.status = ActorStatus::WaitingRecv;
+            {
+                let cold = a.cold_mut();
+                cold.parked_on_internal_wait = true;
+                cold.suspend_prior_status = ActorStatus::WaitingRecv;
+                match &sig {
+                    SignalEnvelope::TraceChanged => {
+                        cold.trace_change_wait = Some(TraceChangeWait {
+                            pending: 1,
+                            matches: 1,
+                        });
+                    }
+                    SignalEnvelope::ProcessInfoReply { .. } => {
+                        cold.process_info_wait = Some(RawWord::local_pid(0, 0, 99));
+                    }
+                    _ => {}
+                }
+            }
+            a.hot.status = ActorStatus::Suspended;
+
+            let res = fold_signal_into_actor(&mut a, sig, &dir, &mut wheel);
+            assert!(matches!(res, SignalFoldResult::KeepRunning { woke: false }));
+            assert_eq!(a.hot.status, ActorStatus::Suspended);
+            let cold = a.exec.cold_suspended.as_ref().unwrap();
+            assert!(!cold.parked_on_internal_wait);
+            assert_eq!(
+                cold.suspend_prior_status,
+                ActorStatus::Runnable,
+                "waking a suspended internal-wait actor must promote suspend_prior_status to Runnable"
+            );
+        }
     }
 }

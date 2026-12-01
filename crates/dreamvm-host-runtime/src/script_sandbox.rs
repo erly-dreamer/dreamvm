@@ -446,6 +446,7 @@ impl ScriptSandboxBuilder {
             ..VirtualIoRealm::strict_pure()
         };
         let isolate_id = IsolateId(NEXT_SANDBOX_ID.fetch_add(1, Ordering::Relaxed));
+        let mfa_audit_sink = Arc::clone(&audit_bridge);
         let iso_cfg = IsolateConfig::new(isolate_id)
             .with_max_delta_atoms(self.atom_delta_limit as usize)
             .with_memory_quota(self.memory_quota)
@@ -488,6 +489,56 @@ impl ScriptSandboxBuilder {
             st.apply_realm_policies(&mut vm)?;
             vm
         };
+
+        if let Some(st) = vm.isolate_state() {
+            let sink = Arc::clone(&mfa_audit_sink);
+            let id_raw = isolate_id.0;
+            st.quota_account.set_mfa_deny_audit_hook(Some(Arc::new(
+                move |module, function, arity| {
+                    let event = match (module, function, arity) {
+                        (
+                            "file" | "prim_file" | "filelib" | "file_io_server" | "disk_log",
+                            _,
+                            _,
+                        ) => AuditEvent::VfsDenied {
+                            op: format!("{module}:{function}/{arity}"),
+                            path: String::new(),
+                        },
+                        (
+                            "gen_tcp" | "gen_udp" | "gen_sctp" | "inet" | "prim_inet" | "socket"
+                            | "prim_socket" | "net" | "prim_net" | "ssl" | "httpc" | "erl_epmd"
+                            | "net_kernel" | "net_adm",
+                            _,
+                            _,
+                        ) => AuditEvent::NetEgressDenied {
+                            op: format!("{module}:{function}/{arity}"),
+                            target: String::new(),
+                        },
+                        ("os", "cmd", _) | ("erlang", "open_port", _) => AuditEvent::PortDenied {
+                            kind: format!("{module}:{function}/{arity}"),
+                            target: String::new(),
+                        },
+                        ("erlang", f, _) if f.starts_with("port_") || f == "ports" => {
+                            AuditEvent::PortDenied {
+                                kind: format!("{module}:{function}/{arity}"),
+                                target: String::new(),
+                            }
+                        }
+                        ("erlang", "load_nif", _) => AuditEvent::NifLoadRejected {
+                            path: format!("{module}:{function}/{arity}"),
+                        },
+                        _ => AuditEvent::CodeLoadRejected {
+                            module: module.to_owned(),
+                            reason: format!("sandbox_surface_denied:{module}:{function}/{arity}"),
+                        },
+                    };
+                    sink.record(AuditRecord {
+                        isolate_id: id_raw,
+                        event,
+                    });
+                },
+            )));
+        }
 
         let mut pending_loads: Vec<(String, Vec<u8>)> = Vec::new();
         let mut code_path = CodePath::new();
@@ -935,13 +986,13 @@ impl ScriptSandbox {
                 sim.clear_completed_records();
                 sim.clear_halt_status();
             }
+            self.vm.drain_resource_finalizers();
         };
         if let Some(st) = iso_st {
             st.enter_scope(run_reset);
         } else {
             run_reset();
         }
-        self.vm.drain_resource_finalizers();
     }
 
     fn eval_call_detached<Args: ScriptCallArgs>(
@@ -1005,14 +1056,18 @@ impl ScriptSandbox {
                     .vm
                     .sim_cluster_mut()
                     .expect("ScriptSandbox always runs in single-scheduler mode");
-                sim.spawn_beam_mfa(module, function, &det_args)
+                let pid = sim.spawn_beam_mfa(module, function, &det_args);
+                drop(det_args);
+                pid
             })
         } else {
             let sim = self
                 .vm
                 .sim_cluster_mut()
                 .expect("ScriptSandbox always runs in single-scheduler mode");
-            sim.spawn_beam_mfa(module, function, &det_args)
+            let pid = sim.spawn_beam_mfa(module, function, &det_args);
+            drop(det_args);
+            pid
         };
 
         if let Some(sim) = self.vm.sim_cluster_mut() {
@@ -1178,9 +1233,9 @@ impl ScriptSandbox {
         cs: &Arc<dreamvm_core_code::CodeServer>,
         atoms: &Arc<AtomTable>,
     ) -> Result<Vec<DetachedTerm>, ScriptEvalError> {
-        let mut owner = RegionOwner::with_literals(256, 64, cs.global_literals());
-        let mut encode_err: Option<CoreEncodeError> = None;
-        let mut encode_one = |owner: &mut RegionOwner| -> Result<Vec<RawWord>, CoreEncodeError> {
+        let encode_and_detach = || -> Result<Vec<DetachedTerm>, ScriptEvalError> {
+            let mut owner = RegionOwner::with_literals(256, 64, cs.global_literals());
+            let mut encode_err: Option<CoreEncodeError> = None;
             let result = owner.with_heap_mut(|heap| {
                 let mut sink = HeapMutSink::new(heap, atoms)
                     .with_shared_cold_table(&cs.resources)
@@ -1194,27 +1249,26 @@ impl ScriptSandbox {
                 }
             });
             if let Some(err) = encode_err {
-                return Err(err);
+                return Err(ScriptEvalError::Encode(err));
             }
-            let (mut words, ov) = result.ok_or(CoreEncodeError::SystemLimit)?;
+            let (mut words, ov) =
+                result.ok_or(ScriptEvalError::Encode(CoreEncodeError::SystemLimit))?;
             if let Some(overflow) = ov {
                 owner.absorb_overflow(overflow, 0, &mut words);
             }
-            Ok(words)
+            let mut det_args = Vec::with_capacity(words.len());
+            for w in words {
+                det_args.push(DetachedTerm::from_owner(&mut owner, w));
+            }
+            drop(owner);
+            Ok(det_args)
         };
 
-        let words = if let Some(st) = self.vm.isolate_state() {
-            st.enter_scope(|| encode_one(&mut owner))
+        if let Some(st) = self.vm.isolate_state() {
+            st.enter_scope(encode_and_detach)
         } else {
-            encode_one(&mut owner)
+            encode_and_detach()
         }
-        .map_err(ScriptEvalError::Encode)?;
-
-        let mut det_args = Vec::with_capacity(words.len());
-        for w in words {
-            det_args.push(DetachedTerm::from_owner(&mut owner, w));
-        }
-        Ok(det_args)
     }
 
     fn cleanup_failed_call(&mut self, pid: RawWord) {
@@ -1234,13 +1288,13 @@ impl ScriptSandbox {
                 let _ = sim.run_with_fuel_and_quota(1_000, None);
                 sim.discard_completed_record(pid);
             }
+            self.vm.drain_resource_finalizers();
         };
         if let Some(st) = iso_st {
             st.enter_scope(run_reap);
         } else {
             run_reap();
         }
-        self.vm.drain_resource_finalizers();
     }
 
     fn is_top_level_mfa_callable(&self, module: &str, function: &str, arity: u8) -> bool {
@@ -1278,3 +1332,140 @@ impl ScriptSandbox {
 /// Type-level proof helper ensuring `NodeIdentityTable` / `SharedColdResourceTable` imports
 /// stay aligned with [`VmIsolate`].
 const _: fn(&NodeIdentityTable, &SharedColdResourceTable) = |_, _| {};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct VecAuditSink(Mutex<Vec<AuditEvent>>);
+    impl AuditSink for VecAuditSink {
+        fn record(&self, record: AuditRecord) {
+            self.0.lock().unwrap().push(record.event);
+        }
+    }
+
+    fn compile_erl(mod_name: &str, src: &str) -> Vec<u8> {
+        let dir = std::env::temp_dir().join(format!(
+            "dreamvm_script_sandbox_test_{}_{mod_name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let erl = dir.join(format!("{mod_name}.erl"));
+        std::fs::write(&erl, src).unwrap();
+        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+            .expect("pinned OTP installation required");
+        let erlc = otp.executable("erlc").expect("erlc");
+        let out = dreamvm_test::toolchain::output_bounded(
+            std::process::Command::new(erlc)
+                .args(["-o", dir.to_str().unwrap(), erl.to_str().unwrap()])
+                .env("ERL_CRASH_DUMP", "/dev/null"),
+            std::time::Duration::from_secs(20),
+        );
+        assert!(out.status.success(), "erlc failed: {out:?}");
+        let bytes = std::fs::read(dir.join(format!("{mod_name}.beam"))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        bytes
+    }
+
+    #[test]
+    fn script_sandbox_repeated_calls_do_not_drift_quota_bytes_and_audit_blocked_mfas() {
+        let probe_src = r#"-module(sb_audit_drift_probe).
+-export([echo_bin/1, try_blocked_mfas/0]).
+
+echo_bin(Bin) when is_binary(Bin) ->
+    <<Bin/binary, Bin/binary>>.
+
+expect_undef(F) ->
+    try F() of
+        V -> {unexpected, V}
+    catch
+        error:undef -> undef
+    end.
+
+try_blocked_mfas() ->
+    undef = expect_undef(fun() -> os:cmd("echo hi") end),
+    undef = expect_undef(fun() -> erlang:open_port({spawn, "echo"}, []) end),
+    undef = expect_undef(fun() -> file:read_file("/etc/hostname") end),
+    undef = expect_undef(fun() -> gen_tcp:connect("127.0.0.1", 1, []) end),
+    42.
+"#;
+        let beam = compile_erl("sb_audit_drift_probe", probe_src);
+        let sink = Arc::new(VecAuditSink(Mutex::new(Vec::new())));
+
+        let mut sb = ScriptSandbox::builder()
+            .with_beam_module_named("sb_audit_drift_probe", beam)
+            .with_audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>)
+            .build()
+            .expect("build ScriptSandbox");
+
+        // 1. Repeated calls with binary arguments must not drift `IsolateQuotaAccount` bytes
+        //    once the single-slot recycled heap pool is warmed up.
+        let payload = "a".repeat(1024);
+        let expected = "a".repeat(2048);
+        for _ in 0..2 {
+            let _: String = sb
+                .eval_call(
+                    "sb_audit_drift_probe",
+                    "echo_bin",
+                    (payload.clone(),),
+                    50_000,
+                )
+                .expect("warmup call");
+        }
+        let baseline_snap = sb.memory_snapshot();
+        assert_eq!(baseline_snap.binary_bytes, 0);
+        let baseline = baseline_snap.total_bytes();
+
+        for _ in 0..25 {
+            let out: String = sb
+                .eval_call(
+                    "sb_audit_drift_probe",
+                    "echo_bin",
+                    (payload.clone(),),
+                    50_000,
+                )
+                .expect("echo_bin call");
+            assert_eq!(out, expected);
+        }
+        let after_snap = sb.memory_snapshot();
+        assert_eq!(after_snap.binary_bytes, 0);
+        let after = after_snap.total_bytes();
+        assert_eq!(
+            after, baseline,
+            "IsolateQuotaAccount live bytes drifted across repeated ScriptSandbox calls: baseline={baseline_snap:?}, after={after_snap:?}"
+        );
+
+        // 2. Blocked external MFAs in PureScript must emit structured AuditEvents before raising `undef`.
+        let res: i64 = sb
+            .eval_call("sb_audit_drift_probe", "try_blocked_mfas", (), 50_000)
+            .expect("try_blocked_mfas");
+        assert_eq!(res, 42);
+
+        let events = sink.0.lock().unwrap().clone();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AuditEvent::PortDenied { kind, .. } if kind == "os:cmd/1")),
+            "expected PortDenied audit for os:cmd/1, got {events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AuditEvent::PortDenied { kind, .. } if kind == "erlang:open_port/2")
+            ),
+            "expected PortDenied audit for erlang:open_port/2, got {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AuditEvent::VfsDenied { op, .. } if op == "file:read_file/1")),
+            "expected VfsDenied audit for file:read_file/1, got {events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AuditEvent::NetEgressDenied { op, .. } if op == "gen_tcp:connect/3")
+            ),
+            "expected NetEgressDenied audit for gen_tcp:connect/3, got {events:?}"
+        );
+    }
+}

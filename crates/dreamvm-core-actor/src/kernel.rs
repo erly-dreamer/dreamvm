@@ -426,7 +426,31 @@ impl DetachedTerm {
     /// `copy_literals`, erl_message.c and erl_process.c). The slab keeps `src`'s literal
     /// snapshot, and materializing it makes the receiver adopt that snapshot.
     pub fn from_owner_sharing_literals(src: &mut RegionOwner, word: RawWord) -> Self {
-        Self::detach(src, word, true, usize::MAX).expect("a valid term in DetachedTerm::from_owner")
+        Self::from_owner_sharing_literals_within(src, word, usize::MAX)
+            .expect("an unbounded copy is never too large")
+    }
+
+    /// [`Self::from_owner_sharing_literals`], giving up before the copy passes `max_words` words.
+    ///
+    /// # Errors
+    ///
+    /// [`TermTooLarge`] when the copy needs more than `max_words` words.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::from_owner`].
+    pub fn from_owner_sharing_literals_within(
+        src: &mut RegionOwner,
+        word: RawWord,
+        max_words: usize,
+    ) -> Result<Self, TermTooLarge> {
+        match Self::detach(src, word, true, max_words) {
+            Ok(term) => Ok(term),
+            Err(DetachStop::TooLarge) => Err(TermTooLarge),
+            Err(DetachStop::Malformed) => {
+                panic!("a valid term in DetachedTerm::from_owner_sharing_literals")
+            }
+        }
     }
 
     fn detach(
@@ -4276,9 +4300,17 @@ impl PidSlotDirectory {
         if self.use_real_time.load(Ordering::Acquire)
             && let Some(origin) = self.real_time_origin.get()
         {
-            return u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let offset = Duration::from_nanos(dreamvm_core_heap::clock::monotonic_base_offset_ns());
+            return u64::try_from(origin.elapsed().saturating_add(offset).as_millis())
+                .unwrap_or(u64::MAX);
         }
         self.virtual_clock_ms.load(Ordering::Acquire)
+    }
+
+    /// Seeds `virtual_clock_ms` to at least `now_ms` (e.g., when restoring a boot snapshot).
+    #[inline]
+    pub fn seed_virtual_clock_ms(&self, now_ms: u64) {
+        self.virtual_clock_ms.fetch_max(now_ms, Ordering::AcqRel);
     }
 
     /// The precise time on `current_clock_ms`'s clock, for timeout rounding.
@@ -4286,7 +4318,8 @@ impl PidSlotDirectory {
         if self.use_real_time.load(Ordering::Acquire)
             && let Some(origin) = self.real_time_origin.get()
         {
-            return origin.elapsed();
+            let offset = Duration::from_nanos(dreamvm_core_heap::clock::monotonic_base_offset_ns());
+            return origin.elapsed().saturating_add(offset);
         }
         Duration::from_millis(self.virtual_clock_ms.load(Ordering::Acquire))
     }
@@ -6344,13 +6377,15 @@ pub fn fold_signal_into_actor(
             let matches = wait.matches;
             cold.trace_change_wait = None;
             cold.process_info_reply = Some(DetachedTerm::immediate(RawWord::small(matches)));
-            let woke = matches!(
+            let woke = if matches!(
                 actor.hot.status,
-                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
-            );
-            if woke {
-                actor.hot.status = ActorStatus::Runnable;
-            }
+                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer | ActorStatus::Suspended
+            ) {
+                actor.wake_from_park()
+            } else {
+                cold.parked_on_internal_wait = false;
+                false
+            };
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::TraceClean { cleaner } => {
@@ -6607,31 +6642,40 @@ pub fn fold_signal_into_actor(
             }
             cold.process_info_wait = None;
             cold.process_info_reply = Some(result);
-            let woke = matches!(
+            let woke = if matches!(
                 actor.hot.status,
-                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
-            );
-            if woke {
-                actor.hot.status = ActorStatus::Runnable;
-            }
+                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer | ActorStatus::Suspended
+            ) {
+                actor.wake_from_park()
+            } else {
+                cold.parked_on_internal_wait = false;
+                false
+            };
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::DirtyNifDone => {
-            // A parked caller re-runs now. One still finishing the turn that
-            // started the job keeps the completion for its park to observe.
-            let woke = matches!(
-                actor.hot.status,
-                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
-            );
-            if woke {
-                actor.hot.status = ActorStatus::Runnable;
+            // A parked caller re-runs now (or becomes runnable upon resume if suspended).
+            // One still finishing the turn that started the job keeps the completion for
+            // its park to observe.
+            let parked = actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|c| c.parked_on_internal_wait);
+            let woke = if parked
+                && matches!(
+                    actor.hot.status,
+                    ActorStatus::WaitingRecv | ActorStatus::WaitingTimer | ActorStatus::Suspended
+                ) {
+                actor.wake_from_park()
             } else {
                 actor
                     .exec
                     .cold_suspended
                     .get_or_insert_with(crate::ColdSuspendedState::new_empty)
                     .dirty_nif_done = true;
-            }
+                false
+            };
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::DebugControl(op) => {

@@ -612,7 +612,7 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
         slice_policy: limits.slice_policy,
     };
     let vm = if let Some(&snapshot) = ACTIVE_BOOT_SNAPSHOT.get() {
-        VmIsolate::from_snapshot_with_config(snapshot, cfg)
+        VmIsolate::from_snapshot_with_config_and_memory_limit(snapshot, cfg, limits.max_memory)
             .map_err(|e| format!("failed to restore compiled boot snapshot: {e}"))?
     } else {
         #[cfg(feature = "aot")]
@@ -663,7 +663,7 @@ pub(crate) fn build_core_vm_from_boot_snapshot(
     let online = schedulers_online.clamp(1, total);
     let cfg = VmIsolateConfig {
         schedulers: total,
-        multi_threaded: false,
+        multi_threaded: total > 1,
         max_turns: usize::MAX,
         unicode_stdio: dreamvm_host_runtime::core_vm::host_locale_is_utf8(),
         seed: 0xC0DE_2905_2026,
@@ -672,8 +672,9 @@ pub(crate) fn build_core_vm_from_boot_snapshot(
         environment,
         slice_policy: limits.slice_policy,
     };
-    let vm = VmIsolate::from_snapshot_with_config(snapshot, cfg)
-        .map_err(|e| format!("failed to restore cached boot snapshot: {e}"))?;
+    let vm =
+        VmIsolate::from_snapshot_with_config_and_memory_limit(snapshot, cfg, limits.max_memory)
+            .map_err(|e| format!("failed to restore cached boot snapshot: {e}"))?;
     finish_core_vm_setup(vm, mode, online, jit_startup_grace)
 }
 
@@ -741,7 +742,7 @@ fn finish_core_vm_setup(
             }
         }
     }
-    if let Err((used, limit)) = vm.check_memory_limit() {
+    if let Err((used, limit)) = vm.check_effective_memory_limit() {
         return Err(format!(
             "VM memory usage ({used} bytes) exceeds configured max_memory limit ({limit} bytes)"
         ));
