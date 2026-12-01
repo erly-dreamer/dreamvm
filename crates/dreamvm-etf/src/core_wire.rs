@@ -1214,9 +1214,6 @@ pub fn prepare_binary_to_term<'a>(
         if declared_len == 0 {
             return Err(CoreEtfErr::BadArg);
         }
-        if declared_len > opts.max_decompressed_bytes {
-            return Err(CoreEtfErr::SystemLimit);
-        }
         let (inflated_v131, compressed_used) =
             decompress_etf_body_bounded(zlib_stream, declared_len, opts.max_decompressed_bytes)?;
         // `[used]` counts the whole compressed frame; the term need not fill
@@ -1273,6 +1270,9 @@ pub fn prepare_binary_to_term<'a>(
     })
 }
 
+/// Maximum nesting depth of `TAG_LOCAL_EXT` (`121`) headers accepted in one term.
+const MAX_LOCAL_EXT_NESTING: usize = 64;
+
 /// Prepares the `LOCAL_EXT` term at the front of `local_body`: its hash must
 /// match the term's own bytes before anything is decoded, as `decoded_size`
 /// checks it in `external.c`.
@@ -1283,19 +1283,31 @@ fn prepare_local<'a>(
     safe_atoms: Option<&AtomTable>,
 ) -> Result<PreparedBinaryToTerm<'a>, CoreEtfErr> {
     let seed = local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
-    let Some((hdr, inner)) = local_body.split_first_chunk::<5>() else {
-        return Err(CoreEtfErr::BadArg);
-    };
-    if hdr[0] != TAG_LOCAL_EXT {
+    let mut cur = local_body;
+    let mut expected = 0u32;
+    let mut prefix_bytes = 0usize;
+    let mut depth = 0usize;
+    while let Some((hdr, rest)) = cur.split_first_chunk::<5>() {
+        if hdr[0] != TAG_LOCAL_EXT {
+            break;
+        }
+        depth += 1;
+        if depth > MAX_LOCAL_EXT_NESTING {
+            return Err(CoreEtfErr::BadArg);
+        }
+        expected = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+        prefix_bytes += 5;
+        cur = rest;
+    }
+    if depth == 0 {
         return Err(CoreEtfErr::BadArg);
     }
-    let expected = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
     let opts = EtfDecodeOpts {
         local: true,
         ..opts
     };
-    let extent = term_extent(inner, safe_atoms, opts.max_bytes, opts.max_containers, true)?;
-    let term = &inner[..extent];
+    let extent = term_extent(cur, safe_atoms, opts.max_bytes, opts.max_containers, true)?;
+    let term = &cur[..extent];
     let mut hasher = SelectedBlockHash::new(seed, term.len());
     hasher.push(term);
     if hasher.finish().ok_or(CoreEtfErr::BadArg)? != expected {
@@ -1308,8 +1320,8 @@ fn prepare_local<'a>(
         units: v131.len() as u64,
         v131: Cow::Owned(v131),
         opts,
-        // The version byte, the `LOCAL_EXT` header and the term.
-        span: Some(1 + 5 + term.len()),
+        // The version byte, the `LOCAL_EXT` header(s) and the term.
+        span: Some(1 + prefix_bytes + term.len()),
     })
 }
 
@@ -1386,12 +1398,10 @@ fn decompress_etf_body_bounded(
     if declared_len == 0 {
         return Err(CoreEtfErr::BadArg);
     }
-    if declared_len > max_decompressed {
-        return Err(CoreEtfErr::SystemLimit);
-    }
+    let eff_max = max_decompressed.min(MAX_ETF_BYTES);
 
     // Prepend `ETF_VERSION_MAGIC` at byte 0 so callers decode zero-copy with `decode_etf_v131_*`.
-    let initial_cap = declared_len.min(64 * 1024).saturating_add(1);
+    let initial_cap = declared_len.min(eff_max).min(64 * 1024).saturating_add(1);
     let mut out = Vec::with_capacity(initial_cap);
     out.push(ETF_VERSION_MAGIC);
 
@@ -1400,7 +1410,7 @@ fn decompress_etf_body_bounded(
         inflater: Decompress::new(true),
         done: false,
     };
-    let inflate_cap = (max_decompressed as u64).saturating_add(1);
+    let inflate_cap = (eff_max as u64).saturating_add(1);
     let mut limited = (&mut reader).take(inflate_cap);
     let mut scratch = [0u8; 16 * 1024];
     loop {
@@ -1413,7 +1423,7 @@ fn decompress_etf_body_bounded(
     }
 
     let inflated_len = out.len().saturating_sub(1);
-    if inflated_len > max_decompressed {
+    if inflated_len > eff_max {
         return Err(CoreEtfErr::SystemLimit);
     }
     if !reader.done || inflated_len != declared_len {
@@ -1569,6 +1579,7 @@ fn term_extent(
     let eff_max_bytes = max_bytes.min(MAX_ETF_BYTES);
     let mut pos = 0usize;
     let mut pending_terms = 1usize;
+    let mut local_ext_depth = 0usize;
     let max_pending = max_containers.saturating_add(1);
 
     while pending_terms > 0 {
@@ -1730,6 +1741,9 @@ fn term_extent(
                 }
                 for _ in 0..field_count {
                     check_safe_atom(body, &mut pos, atoms)?;
+                    if pos > eff_max_bytes {
+                        return Err(CoreEtfErr::SystemLimit);
+                    }
                 }
                 pending_terms = pending_terms
                     .checked_add(field_count)
@@ -1783,11 +1797,24 @@ fn term_extent(
                     return Err(CoreEtfErr::SystemLimit);
                 }
             }
+            TAG_LOCAL_EXT if local => {
+                local_ext_depth += 1;
+                if local_ext_depth > MAX_LOCAL_EXT_NESTING {
+                    return Err(CoreEtfErr::BadArg);
+                }
+                let _ = safe_read_slice(body, &mut pos, 4)?;
+                pending_terms = pending_terms
+                    .checked_add(1)
+                    .ok_or(CoreEtfErr::SystemLimit)?;
+                if pending_terms > max_pending {
+                    return Err(CoreEtfErr::SystemLimit);
+                }
+            }
             _ => return Err(CoreEtfErr::BadArg),
         }
-    }
-    if pos > eff_max_bytes {
-        return Err(CoreEtfErr::SystemLimit);
+        if pos > eff_max_bytes {
+            return Err(CoreEtfErr::SystemLimit);
+        }
     }
     Ok(pos)
 }
@@ -2223,3 +2250,264 @@ pub fn alloc_detached_binary(slab: &mut DetachedEtfSlab, bytes: &[u8]) -> RawWor
 
 // Unused constants check: make sure SMALL_MIN / SMALL_MAX stay verified against RawWord bounds.
 const _: () = assert!(SMALL_MIN < 0 && SMALL_MAX > 0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_heap::etf_wire::VmIdentity;
+    use dreamvm_core_word::NodeIdentityTable;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn compressed_huge_declared_len_with_corrupt_or_short_zlib_returns_badarg() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "dream_test@localhost", 1);
+        let ctx = EtfContext {
+            atoms: &atoms,
+            nodes: &nodes,
+            local_id: &local_id,
+            cold_table: None,
+        };
+
+        // 16#FFFFFFFF declared length + corrupt zlib byte -> BadArg (OTP badarg), not SystemLimit.
+        let corrupt = [
+            ETF_VERSION_MAGIC,
+            TAG_COMPRESSED,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
+            0x00,
+        ];
+        assert_eq!(
+            binary_to_term_to_detached(&corrupt, ctx).err(),
+            Some(CoreEtfErr::BadArg)
+        );
+
+        // Declared length > cap + truncated zlib header -> BadArg.
+        let mut trunc = vec![ETF_VERSION_MAGIC, TAG_COMPRESSED];
+        trunc.extend_from_slice(&((MAX_DECOMPRESSED_ETF_BYTES as u32) + 1).to_be_bytes());
+        trunc.extend_from_slice(&[0x78, 0x9C]);
+        assert_eq!(
+            binary_to_term_to_detached(&trunc, ctx).err(),
+            Some(CoreEtfErr::BadArg)
+        );
+
+        // Declared length > cap + valid short zlib stream (produces 2 bytes != declared_len) -> BadArg.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[TAG_SMALL_INTEGER_EXT, 42]).unwrap();
+        let short_zlib = enc.finish().unwrap();
+        let mut mismatch = vec![ETF_VERSION_MAGIC, TAG_COMPRESSED, 0xFF, 0xFF, 0xFF, 0xFF];
+        mismatch.extend_from_slice(&short_zlib);
+        assert_eq!(
+            binary_to_term_to_detached(&mismatch, ctx).err(),
+            Some(CoreEtfErr::BadArg)
+        );
+
+        // Declared length > cap + valid zlib stream that genuinely inflates past cap -> SystemLimit.
+        let payload = vec![0u8; 4096];
+        let mut enc2 = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc2.write_all(&payload).unwrap();
+        let big_zlib = enc2.finish().unwrap();
+        let mut real_bomb = vec![ETF_VERSION_MAGIC, TAG_COMPRESSED];
+        real_bomb.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        real_bomb.extend_from_slice(&big_zlib);
+        assert_eq!(
+            binary_to_term_to_detached_with_opts(
+                &real_bomb,
+                ctx,
+                CoreBinaryToTermOpts {
+                    max_decompressed_bytes: 512,
+                    ..Default::default()
+                }
+            )
+            .err(),
+            Some(CoreEtfErr::SystemLimit)
+        );
+    }
+
+    #[test]
+    fn term_extent_rejects_oversized_input_early_in_loop() {
+        // Large tuple whose element #500 would be an invalid tag (255), far past `max_bytes = 32`.
+        // An in-loop `pos > eff_max_bytes` check stops at ~32 bytes with `SystemLimit` instead of
+        // walking all the way to the invalid tag at element #500 (`BadArg`).
+        let mut body = vec![TAG_LARGE_TUPLE_EXT];
+        body.extend_from_slice(&600u32.to_be_bytes());
+        for _ in 0..500 {
+            body.push(TAG_SMALL_INTEGER_EXT);
+            body.push(1);
+        }
+        body.push(255); // invalid tag well beyond byte 32
+        for _ in 501..600 {
+            body.push(TAG_SMALL_INTEGER_EXT);
+            body.push(1);
+        }
+        assert_eq!(
+            term_extent(&body, None, 32, 1024, false),
+            Err(CoreEtfErr::SystemLimit)
+        );
+    }
+
+    #[test]
+    fn term_extent_and_prepare_local_handle_nested_local_ext_with_depth_cap() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "dream_local@localhost", 1);
+        let ctx = EtfContext {
+            atoms: &atoms,
+            nodes: &nodes,
+            local_id: &local_id,
+            cold_table: None,
+        };
+
+        // Nested `TAG_LOCAL_EXT` inside `term_extent` with `local == true` succeeds,
+        // while `local == false` rejects it.
+        let nested_in_tuple = [
+            TAG_SMALL_TUPLE_EXT,
+            1,
+            TAG_LOCAL_EXT,
+            1,
+            2,
+            3,
+            4,
+            TAG_SMALL_INTEGER_EXT,
+            42,
+        ];
+        assert_eq!(
+            term_extent(&nested_in_tuple, None, 1024, 1024, true),
+            Ok(nested_in_tuple.len())
+        );
+        assert_eq!(
+            term_extent(&nested_in_tuple, None, 1024, 1024, false),
+            Err(CoreEtfErr::BadArg)
+        );
+
+        // Chained `TAG_LOCAL_EXT` (`<<131, 121, H:32, 121, H:32, 97, 42>>`) decodes with exact `[used]`.
+        let seed = 0x1234_5678;
+        let payload = [TAG_SMALL_INTEGER_EXT, 42];
+        let mut h = SelectedBlockHash::new(seed, payload.len());
+        h.push(&payload);
+        let hash_bytes = h.finish().unwrap().to_be_bytes();
+        let mut double_local = vec![ETF_VERSION_MAGIC, TAG_LOCAL_EXT];
+        double_local.extend_from_slice(&hash_bytes);
+        double_local.push(TAG_LOCAL_EXT);
+        double_local.extend_from_slice(&hash_bytes);
+        double_local.extend_from_slice(&payload);
+        double_local.extend_from_slice(&[99, 99]); // trailing ignored bytes
+
+        let (slab, used) = binary_to_term_to_detached_with_opts(
+            &double_local,
+            ctx,
+            CoreBinaryToTermOpts {
+                local_hash_seed: Some(seed),
+                used: false,
+                ..Default::default()
+            },
+        )
+        .expect("double LOCAL_EXT should decode");
+        assert_eq!(slab.root.as_small(), Some(42));
+        assert_eq!(used, 1 + 5 + 5 + payload.len());
+
+        // Excessive `TAG_LOCAL_EXT` nesting fails cleanly with `BadArg`.
+        let mut deep = Vec::new();
+        for _ in 0..100 {
+            deep.push(TAG_LOCAL_EXT);
+            deep.extend_from_slice(&hash_bytes);
+        }
+        deep.extend_from_slice(&payload);
+        assert_eq!(
+            term_extent(&deep, None, 4096, 4096, true),
+            Err(CoreEtfErr::BadArg)
+        );
+    }
+
+    #[test]
+    fn exact_max_decompressed_bytes_cap_is_monotonic_across_modes() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "dream_cap@localhost", 1);
+        let ctx = EtfContext {
+            atoms: &atoms,
+            nodes: &nodes,
+            local_id: &local_id,
+            cold_table: None,
+        };
+
+        // `<<131, 109, 0, 0, 0, 3, "abc">>` has body length 8 (`1 + 4 + 3`).
+        let body = [TAG_BINARY_EXT, 0, 0, 0, 3, b'a', b'b', b'c'];
+        let cap = body.len();
+        let mut plain = vec![ETF_VERSION_MAGIC];
+        plain.extend_from_slice(&body);
+        let mut plain_trailing = plain.clone();
+        plain_trailing.extend_from_slice(b"trailing_bytes");
+
+        let exact_opts = CoreBinaryToTermOpts {
+            max_decompressed_bytes: cap,
+            ..Default::default()
+        };
+        let exact_safe_opts = CoreBinaryToTermOpts {
+            safe: true,
+            max_decompressed_bytes: cap,
+            ..Default::default()
+        };
+        let under_opts = CoreBinaryToTermOpts {
+            max_decompressed_bytes: cap - 1,
+            ..Default::default()
+        };
+
+        assert!(binary_to_term_to_detached_with_opts(&plain, ctx, exact_opts).is_ok());
+        assert!(binary_to_term_to_detached_with_opts(&plain_trailing, ctx, exact_opts).is_ok());
+        assert!(binary_to_term_to_detached_with_opts(&plain, ctx, exact_safe_opts).is_ok());
+        assert!(
+            binary_to_term_to_detached_with_opts(&plain_trailing, ctx, exact_safe_opts).is_ok()
+        );
+        assert_eq!(
+            binary_to_term_to_detached_with_opts(&plain, ctx, under_opts).err(),
+            Some(CoreEtfErr::SystemLimit)
+        );
+        assert_eq!(
+            binary_to_term_to_detached_with_opts(&plain_trailing, ctx, under_opts).err(),
+            Some(CoreEtfErr::SystemLimit)
+        );
+
+        // Compressed exact cap (`declared_len == cap`).
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&body).unwrap();
+        let zlib = enc.finish().unwrap();
+        let mut comp = vec![ETF_VERSION_MAGIC, TAG_COMPRESSED];
+        comp.extend_from_slice(&(cap as u32).to_be_bytes());
+        comp.extend_from_slice(&zlib);
+        assert!(binary_to_term_to_detached_with_opts(&comp, ctx, exact_opts).is_ok());
+        assert!(binary_to_term_to_detached_with_opts(&comp, ctx, exact_safe_opts).is_ok());
+        assert_eq!(
+            binary_to_term_to_detached_with_opts(&comp, ctx, under_opts).err(),
+            Some(CoreEtfErr::SystemLimit)
+        );
+
+        // LOCAL_EXT exact cap (`inner_term.len() == cap`).
+        let seed = 0xCAFE_BABE;
+        let mut hasher = SelectedBlockHash::new(seed, body.len());
+        hasher.push(&body);
+        let hash = hasher.finish().unwrap().to_be_bytes();
+        let mut local = vec![ETF_VERSION_MAGIC, TAG_LOCAL_EXT];
+        local.extend_from_slice(&hash);
+        local.extend_from_slice(&body);
+        let exact_local = CoreBinaryToTermOpts {
+            local_hash_seed: Some(seed),
+            max_decompressed_bytes: cap,
+            ..Default::default()
+        };
+        let under_local = CoreBinaryToTermOpts {
+            local_hash_seed: Some(seed),
+            max_decompressed_bytes: cap - 1,
+            ..Default::default()
+        };
+        assert!(binary_to_term_to_detached_with_opts(&local, ctx, exact_local).is_ok());
+        assert_eq!(
+            binary_to_term_to_detached_with_opts(&local, ctx, under_local).err(),
+            Some(CoreEtfErr::SystemLimit)
+        );
+    }
+}

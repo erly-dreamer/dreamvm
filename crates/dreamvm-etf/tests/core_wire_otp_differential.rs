@@ -388,7 +388,9 @@ fn local_used_safe_and_zip_bomb_protection() {
         Some(CoreEtfErr::BadArg)
     );
 
-    // Zip-bomb 1: declared uncompressed length > cap rejected BEFORE allocation!
+    // Zip-bomb 1: declared uncompressed length > cap with truncated zlib header returns `BadArg`
+    // (matching OTP 29.1.2 `badarg`) without allocating `declared_len` bytes, while
+    // `core_compressed_header_probe` still flags `hi == 2`.
     let mut bomb_header = vec![131, TAG_COMPRESSED];
     bomb_header.extend_from_slice(&((MAX_DECOMPRESSED_ETF_BYTES as u32) + 1).to_be_bytes());
     bomb_header.extend_from_slice(&[0x78, 0x9C]);
@@ -399,7 +401,7 @@ fn local_used_safe_and_zip_bomb_protection() {
     owner.with_heap_mut(|heap| {
         assert_eq!(
             binary_to_term_to_heap(&bomb_header, heap, ctx),
-            Err(CoreEtfErr::SystemLimit)
+            Err(CoreEtfErr::BadArg)
         );
     });
 
