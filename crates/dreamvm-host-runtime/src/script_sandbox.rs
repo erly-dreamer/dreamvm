@@ -20,8 +20,7 @@ use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::quota::IsolateQuotaKind;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_EXIT, ATOM_UNDEF, AtomLimit, AtomTable, FrozenAtomBase, NodeIdentityTable,
-    RawWord,
+    ATOM_ERROR, ATOM_EXIT, AtomLimit, AtomTable, FrozenAtomBase, NodeIdentityTable, RawWord,
 };
 use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, HeapMutSink, OwnedTerm,
@@ -446,7 +445,6 @@ impl ScriptSandboxBuilder {
             ..VirtualIoRealm::strict_pure()
         };
         let isolate_id = IsolateId(NEXT_SANDBOX_ID.fetch_add(1, Ordering::Relaxed));
-        let mfa_audit_sink = Arc::clone(&audit_bridge);
         let iso_cfg = IsolateConfig::new(isolate_id)
             .with_max_delta_atoms(self.atom_delta_limit as usize)
             .with_memory_quota(self.memory_quota)
@@ -489,56 +487,6 @@ impl ScriptSandboxBuilder {
             st.apply_realm_policies(&mut vm)?;
             vm
         };
-
-        if let Some(st) = vm.isolate_state() {
-            let sink = Arc::clone(&mfa_audit_sink);
-            let id_raw = isolate_id.0;
-            st.quota_account.set_mfa_deny_audit_hook(Some(Arc::new(
-                move |module, function, arity| {
-                    let event = match (module, function, arity) {
-                        (
-                            "file" | "prim_file" | "filelib" | "file_io_server" | "disk_log",
-                            _,
-                            _,
-                        ) => AuditEvent::VfsDenied {
-                            op: format!("{module}:{function}/{arity}"),
-                            path: String::new(),
-                        },
-                        (
-                            "gen_tcp" | "gen_udp" | "gen_sctp" | "inet" | "prim_inet" | "socket"
-                            | "prim_socket" | "net" | "prim_net" | "ssl" | "httpc" | "erl_epmd"
-                            | "net_kernel" | "net_adm",
-                            _,
-                            _,
-                        ) => AuditEvent::NetEgressDenied {
-                            op: format!("{module}:{function}/{arity}"),
-                            target: String::new(),
-                        },
-                        ("os", "cmd", _) | ("erlang", "open_port", _) => AuditEvent::PortDenied {
-                            kind: format!("{module}:{function}/{arity}"),
-                            target: String::new(),
-                        },
-                        ("erlang", f, _) if f.starts_with("port_") || f == "ports" => {
-                            AuditEvent::PortDenied {
-                                kind: format!("{module}:{function}/{arity}"),
-                                target: String::new(),
-                            }
-                        }
-                        ("erlang", "load_nif", _) => AuditEvent::NifLoadRejected {
-                            path: format!("{module}:{function}/{arity}"),
-                        },
-                        _ => AuditEvent::CodeLoadRejected {
-                            module: module.to_owned(),
-                            reason: format!("sandbox_surface_denied:{module}:{function}/{arity}"),
-                        },
-                    };
-                    sink.record(AuditRecord {
-                        isolate_id: id_raw,
-                        event,
-                    });
-                },
-            )));
-        }
 
         let mut pending_loads: Vec<(String, Vec<u8>)> = Vec::new();
         let mut code_path = CodePath::new();
@@ -1022,27 +970,29 @@ impl ScriptSandbox {
             return Err(ScriptEvalError::FuelExhausted { budget_reds: 0 });
         }
 
-        let cs = self.vm.code_server();
-        let policy = cs.sandbox_policy();
-        if !policy
-            .allowed_modules
-            .allows_module_call(policy.surface, module)
-        {
-            return Err(ScriptEvalError::Undef {
-                module: module.to_owned(),
-                function: function.to_owned(),
-                arity,
-            });
+        match self.check_top_level_mfa(module, function, arity_u8) {
+            TopLevelMfaCheck::Allowed => {}
+            TopLevelMfaCheck::PolicyDenied => {
+                if let Some(st) = self.vm.isolate_state() {
+                    st.quota_account
+                        .notify_mfa_denied(module, function, arity_u8);
+                }
+                return Err(ScriptEvalError::Undef {
+                    module: module.to_owned(),
+                    function: function.to_owned(),
+                    arity,
+                });
+            }
+            TopLevelMfaCheck::Undef => {
+                return Err(ScriptEvalError::Undef {
+                    module: module.to_owned(),
+                    function: function.to_owned(),
+                    arity,
+                });
+            }
         }
 
-        let top_level_callable = self.is_top_level_mfa_callable(module, function, arity_u8);
-        if !top_level_callable {
-            return Err(ScriptEvalError::Undef {
-                module: module.to_owned(),
-                function: function.to_owned(),
-                arity,
-            });
-        }
+        let cs = self.vm.code_server();
 
         let atoms = Arc::clone(self.vm.atoms());
         let before_refusals = self.counters.memory_refusals.load(Ordering::Relaxed);
@@ -1176,15 +1126,7 @@ impl ScriptSandbox {
                 {
                     return Err(ScriptEvalError::MemoryQuotaExceeded);
                 }
-                if cls_atom == ATOM_ERROR && word.as_atom() == Some(ATOM_UNDEF) {
-                    if !top_level_callable {
-                        return Err(ScriptEvalError::Undef {
-                            module: module.to_owned(),
-                            function: function.to_owned(),
-                            arity,
-                        });
-                    }
-                } else if cls_atom == ATOM_ERROR
+                if cls_atom == ATOM_ERROR
                     && system_limit_atom.is_some_and(|sys| word.as_atom() == Some(sys))
                 {
                     if hit_atom_exhaust
@@ -1297,7 +1239,7 @@ impl ScriptSandbox {
         }
     }
 
-    fn is_top_level_mfa_callable(&self, module: &str, function: &str, arity: u8) -> bool {
+    fn check_top_level_mfa(&self, module: &str, function: &str, arity: u8) -> TopLevelMfaCheck {
         let cs = self.vm.code_server();
         let atoms = self.vm.atoms();
         let policy = cs.sandbox_policy();
@@ -1307,26 +1249,46 @@ impl ScriptSandbox {
             .allows_module_call(policy.surface, module)
             || (required_surface_for_mfa(module, function, arity) as u8) > (policy.surface as u8)
         {
-            return false;
+            return TopLevelMfaCheck::PolicyDenied;
         }
 
         if let Some(slot) = CoreBifRegistry::resolve_by_names(module, function, arity) {
-            return policy.bif_mask.is_slot_allowed(slot);
+            return if policy.bif_mask.is_slot_allowed(slot) {
+                TopLevelMfaCheck::Allowed
+            } else {
+                TopLevelMfaCheck::PolicyDenied
+            };
         }
 
         if let (Some(mod_atom), Some(fun_atom)) = (atoms.lookup(module), atoms.lookup(function))
             && cs.resolve_export(mod_atom, fun_atom, arity).is_some()
         {
-            return cs.is_mfa_surface_allowed(atoms, mod_atom, fun_atom, arity);
+            return if cs.is_mfa_surface_allowed(atoms, mod_atom, fun_atom, arity) {
+                TopLevelMfaCheck::Allowed
+            } else {
+                TopLevelMfaCheck::PolicyDenied
+            };
         }
 
-        dreamvm_bif_stdlib::is_canonical_bif(module, function, u32::from(arity))
+        if dreamvm_bif_stdlib::is_canonical_bif(module, function, u32::from(arity))
             || dreamvm_core_exec::beam_ops::is_standalone_erlang_export(
                 module,
                 function,
                 usize::from(arity),
             )
+        {
+            TopLevelMfaCheck::Allowed
+        } else {
+            TopLevelMfaCheck::Undef
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopLevelMfaCheck {
+    Allowed,
+    PolicyDenied,
+    Undef,
 }
 
 /// Type-level proof helper ensuring `NodeIdentityTable` / `SharedColdResourceTable` imports

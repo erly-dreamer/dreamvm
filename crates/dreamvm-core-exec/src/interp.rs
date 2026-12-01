@@ -753,6 +753,14 @@ pub fn run_turn_with_kernel_osr_tracked(
                         });
                     if send_blocked {
                         let send = env.atoms.map_or(0, |a| a.intern("send"));
+                        if let Some(atoms) = env.atoms {
+                            crate::beam_ops::notify_sandbox_mfa_denied(
+                                atoms,
+                                dreamvm_core_word::ATOM_ERLANG,
+                                send,
+                                2,
+                            );
+                        }
                         match crate::beam_ops::raise_bif_error_frames(
                             env,
                             pc,
@@ -760,7 +768,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                             RawWord::atom(dreamvm_core_word::ATOM_UNDEF),
                             (dreamvm_core_word::ATOM_ERLANG, send),
                             &[dst_pid, msg],
-                            Some("erl_erts_errors"),
+                            None,
                             None,
                             false,
                         ) {
@@ -2292,6 +2300,14 @@ pub fn run_turn_with_kernel_osr_tracked(
                         });
                     if send_blocked {
                         let send = env.atoms.map_or(0, |a| a.intern("send"));
+                        if let Some(atoms) = env.atoms {
+                            crate::beam_ops::notify_sandbox_mfa_denied(
+                                atoms,
+                                dreamvm_core_word::ATOM_ERLANG,
+                                send,
+                                2,
+                            );
+                        }
                         match crate::beam_ops::raise_bif_error_frames(
                             env,
                             pc,
@@ -2299,7 +2315,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                             RawWord::atom(dreamvm_core_word::ATOM_UNDEF),
                             (dreamvm_core_word::ATOM_ERLANG, send),
                             &[dst_pid, msg],
-                            Some("erl_erts_errors"),
+                            None,
                             None,
                             false,
                         ) {

@@ -10,10 +10,11 @@
 //! growth, ETS table creation and row insertion, `SplitAtomTable` delta interning,
 //! process spawning, and mailbox enqueueing) consult [`IsolateQuotaAccount`] *before*
 //! performing infallible `Vec` growth so quota exhaustion returns `SystemLimit` cleanly
-//! or triggers [`ExhaustionPolicy::TerminateIsolate`]. Byte checks are preflights.
-//! The isolate scheduler owns admission and the subsequent allocation. Atomic
-//! counters allow observation and custody accounting across threads. They do
-//! not reserve bytes between a check and its allocation.
+//! or triggers [`ExhaustionPolicy::TerminateIsolate`]. Byte checks atomically reserve
+//! in-flight bytes against the per-isolate counters (`reserved_total`, `reserved_binary`,
+//! `reserved_ets`) so concurrent schedulers cannot overshoot a hard cap simultaneously;
+//! subsequent `OriginAlloc` charges on the calling thread consume the pending reservation
+//! and scope/guard exit releases any unused remainder.
 
 use core::cell::Cell;
 use core::num::NonZeroUsize;
@@ -458,6 +459,45 @@ impl IsolateQuotaAccount {
     }
 
     #[inline]
+    fn current_thread_pending_for_self(&self) -> (usize, usize, usize) {
+        if !has_active_isolate_quota() {
+            return (0, 0, 0);
+        }
+        THREAD_PENDING_RES.with(|cell| {
+            let st = cell.get();
+            if st.account_id == self.id {
+                (st.total, st.binary, st.ets)
+            } else {
+                (0, 0, 0)
+            }
+        })
+    }
+
+    #[inline]
+    fn release_thread_pending_up_to(&self, total: usize, binary: usize, ets: usize) {
+        if total == 0 && binary == 0 && ets == 0 {
+            return;
+        }
+        let (rel_tot, rel_bin, rel_ets) = THREAD_PENDING_RES.with(|cell| {
+            let mut st = cell.get();
+            if st.account_id != self.id || (st.total == 0 && st.binary == 0 && st.ets == 0) {
+                return (0, 0, 0);
+            }
+            let rt = st.total.min(total);
+            let rb = st.binary.min(binary);
+            let re = st.ets.min(ets);
+            st.total -= rt;
+            st.binary -= rb;
+            st.ets -= re;
+            cell.set(st);
+            (rt, rb, re)
+        });
+        Self::release_reserved_counter(&self.reserved_total, rel_tot);
+        Self::release_reserved_counter(&self.reserved_binary, rel_bin);
+        Self::release_reserved_counter(&self.reserved_ets, rel_ets);
+    }
+
+    #[inline]
     fn drain_thread_pending_for_self(&self) {
         let (rel_tot, rel_bin, rel_ets) = THREAD_PENDING_RES.with(|cell| {
             let st = cell.get();
@@ -574,7 +614,14 @@ impl IsolateQuotaAccount {
 
     #[inline]
     pub fn record_ets_bin_retain(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         self.ets_bin_retained.fetch_add(bytes, Ordering::Relaxed);
+        // `estimate_ets_term_bytes` reserves both `ets` and `total` for retained `RefcBin`
+        // payloads even though `RefcBin` backing is already accounted in `total_live` via
+        // `OriginAlloc<Binaries>`. Release both pending counters as custody attaches.
+        self.release_thread_pending_up_to(bytes, 0, bytes);
     }
 
     #[inline]
@@ -668,17 +715,26 @@ impl IsolateQuotaAccount {
         self: &Arc<Self>,
         extra_bytes: usize,
     ) -> Option<OwnedQuotaReservation> {
-        match self.reserve_total_atomic(extra_bytes) {
-            Ok(()) => Some(OwnedQuotaReservation {
-                account: Arc::clone(self),
-                total: extra_bytes,
-                binary: 0,
-                ets: 0,
-            }),
+        let (pend_tot, _, _) = self.current_thread_pending_for_self();
+        let need_tot = extra_bytes.saturating_sub(pend_tot);
+        match self.reserve_total_atomic(need_tot) {
+            Ok(()) => {
+                let via_thread = self.is_active_on_current_thread();
+                if via_thread {
+                    self.record_thread_pending_reservation(need_tot, 0, 0);
+                }
+                Some(OwnedQuotaReservation {
+                    account: Arc::clone(self),
+                    total: need_tot,
+                    binary: 0,
+                    ets: 0,
+                    via_thread_pending: via_thread,
+                })
+            }
             Err(cur) => {
                 self.note_hard_refusal(
                     IsolateQuotaKind::TotalBytes,
-                    extra_bytes,
+                    need_tot,
                     cur,
                     self.quota.max_total_bytes,
                 );
@@ -693,30 +749,38 @@ impl IsolateQuotaAccount {
         self: &Arc<Self>,
         extra_bytes: usize,
     ) -> Option<OwnedQuotaReservation> {
-        if let Err(cur_bin) = self.reserve_binary_atomic(extra_bytes) {
+        let (pend_tot, pend_bin, _) = self.current_thread_pending_for_self();
+        let need_bin = extra_bytes.saturating_sub(pend_bin);
+        let need_tot = extra_bytes.saturating_sub(pend_tot);
+        if let Err(cur_bin) = self.reserve_binary_atomic(need_bin) {
             self.note_hard_refusal(
                 IsolateQuotaKind::BinaryBytes,
-                extra_bytes,
+                need_bin,
                 cur_bin,
                 self.quota.max_binary_bytes,
             );
             return None;
         }
-        if let Err(cur_tot) = self.reserve_total_atomic(extra_bytes) {
-            Self::release_reserved_counter(&self.reserved_binary, extra_bytes);
+        if let Err(cur_tot) = self.reserve_total_atomic(need_tot) {
+            Self::release_reserved_counter(&self.reserved_binary, need_bin);
             self.note_hard_refusal(
                 IsolateQuotaKind::TotalBytes,
-                extra_bytes,
+                need_tot,
                 cur_tot,
                 self.quota.max_total_bytes,
             );
             return None;
         }
+        let via_thread = self.is_active_on_current_thread();
+        if via_thread {
+            self.record_thread_pending_reservation(need_tot, need_bin, 0);
+        }
         Some(OwnedQuotaReservation {
             account: Arc::clone(self),
-            total: extra_bytes,
-            binary: extra_bytes,
+            total: need_tot,
+            binary: need_bin,
             ets: 0,
+            via_thread_pending: via_thread,
         })
     }
 
@@ -726,30 +790,38 @@ impl IsolateQuotaAccount {
         self: &Arc<Self>,
         extra_bytes: usize,
     ) -> Option<OwnedQuotaReservation> {
-        if let Err(cur_ets) = self.reserve_ets_atomic(extra_bytes) {
+        let (pend_tot, _, pend_ets) = self.current_thread_pending_for_self();
+        let need_ets = extra_bytes.saturating_sub(pend_ets);
+        let need_tot = extra_bytes.saturating_sub(pend_tot);
+        if let Err(cur_ets) = self.reserve_ets_atomic(need_ets) {
             self.note_hard_refusal(
                 IsolateQuotaKind::EtsBytes,
-                extra_bytes,
+                need_ets,
                 cur_ets,
                 self.quota.max_ets_bytes,
             );
             return None;
         }
-        if let Err(cur_tot) = self.reserve_total_atomic(extra_bytes) {
-            Self::release_reserved_counter(&self.reserved_ets, extra_bytes);
+        if let Err(cur_tot) = self.reserve_total_atomic(need_tot) {
+            Self::release_reserved_counter(&self.reserved_ets, need_ets);
             self.note_hard_refusal(
                 IsolateQuotaKind::TotalBytes,
-                extra_bytes,
+                need_tot,
                 cur_tot,
                 self.quota.max_total_bytes,
             );
             return None;
         }
+        let via_thread = self.is_active_on_current_thread();
+        if via_thread {
+            self.record_thread_pending_reservation(need_tot, 0, need_ets);
+        }
         Some(OwnedQuotaReservation {
             account: Arc::clone(self),
-            total: extra_bytes,
+            total: need_tot,
             binary: 0,
-            ets: extra_bytes,
+            ets: need_ets,
+            via_thread_pending: via_thread,
         })
     }
 
@@ -758,15 +830,17 @@ impl IsolateQuotaAccount {
     /// consume the reservation, and scope exit releases any unused remainder.
     #[inline]
     pub fn check_total_bytes(&self, extra_bytes: usize) -> bool {
-        match self.reserve_total_atomic(extra_bytes) {
+        let (pend_tot, _, _) = self.current_thread_pending_for_self();
+        let need_tot = extra_bytes.saturating_sub(pend_tot);
+        match self.reserve_total_atomic(need_tot) {
             Ok(()) => {
-                self.record_thread_pending_reservation(extra_bytes, 0, 0);
+                self.record_thread_pending_reservation(need_tot, 0, 0);
                 true
             }
             Err(cur) => {
                 self.note_hard_refusal(
                     IsolateQuotaKind::TotalBytes,
-                    extra_bytes,
+                    need_tot,
                     cur,
                     self.quota.max_total_bytes,
                 );
@@ -781,14 +855,17 @@ impl IsolateQuotaAccount {
     #[inline]
     #[must_use]
     pub fn would_fit_binary_bytes(&self, extra_bytes: usize) -> bool {
+        let (pend_tot, pend_bin, _) = self.current_thread_pending_for_self();
+        let need_bin = extra_bytes.saturating_sub(pend_bin);
+        let need_tot = extra_bytes.saturating_sub(pend_tot);
         let cur_bin = self
             .binary_live_bytes()
             .saturating_add(self.reserved_binary.load(Ordering::Acquire));
         let cur_tot = self
             .total_live_bytes()
             .saturating_add(self.reserved_total.load(Ordering::Acquire));
-        cur_bin.saturating_add(extra_bytes) <= self.quota.max_binary_bytes
-            && cur_tot.saturating_add(extra_bytes) <= self.quota.max_total_bytes
+        cur_bin.saturating_add(need_bin) <= self.quota.max_binary_bytes
+            && cur_tot.saturating_add(need_tot) <= self.quota.max_total_bytes
     }
 
     /// Atomically reserves `extra_bytes` against `max_binary_bytes` and `max_total_bytes`,
@@ -796,26 +873,29 @@ impl IsolateQuotaAccount {
     /// bound would be exceeded.
     #[inline]
     pub fn enforce_binary_bytes(&self, extra_bytes: usize) -> bool {
-        if let Err(cur_bin) = self.reserve_binary_atomic(extra_bytes) {
+        let (pend_tot, pend_bin, _) = self.current_thread_pending_for_self();
+        let need_bin = extra_bytes.saturating_sub(pend_bin);
+        let need_tot = extra_bytes.saturating_sub(pend_tot);
+        if let Err(cur_bin) = self.reserve_binary_atomic(need_bin) {
             self.note_hard_refusal(
                 IsolateQuotaKind::BinaryBytes,
-                extra_bytes,
+                need_bin,
                 cur_bin,
                 self.quota.max_binary_bytes,
             );
             return false;
         }
-        if let Err(cur_tot) = self.reserve_total_atomic(extra_bytes) {
-            Self::release_reserved_counter(&self.reserved_binary, extra_bytes);
+        if let Err(cur_tot) = self.reserve_total_atomic(need_tot) {
+            Self::release_reserved_counter(&self.reserved_binary, need_bin);
             self.note_hard_refusal(
                 IsolateQuotaKind::TotalBytes,
-                extra_bytes,
+                need_tot,
                 cur_tot,
                 self.quota.max_total_bytes,
             );
             return false;
         }
-        self.record_thread_pending_reservation(extra_bytes, extra_bytes, 0);
+        self.record_thread_pending_reservation(need_tot, need_bin, 0);
         true
     }
 
@@ -823,26 +903,29 @@ impl IsolateQuotaAccount {
     /// to inserting into an ETS table.
     #[inline]
     pub fn enforce_ets_bytes(&self, extra_bytes: usize) -> bool {
-        if let Err(cur_ets) = self.reserve_ets_atomic(extra_bytes) {
+        let (pend_tot, _, pend_ets) = self.current_thread_pending_for_self();
+        let need_ets = extra_bytes.saturating_sub(pend_ets);
+        let need_tot = extra_bytes.saturating_sub(pend_tot);
+        if let Err(cur_ets) = self.reserve_ets_atomic(need_ets) {
             self.note_hard_refusal(
                 IsolateQuotaKind::EtsBytes,
-                extra_bytes,
+                need_ets,
                 cur_ets,
                 self.quota.max_ets_bytes,
             );
             return false;
         }
-        if let Err(cur_tot) = self.reserve_total_atomic(extra_bytes) {
-            Self::release_reserved_counter(&self.reserved_ets, extra_bytes);
+        if let Err(cur_tot) = self.reserve_total_atomic(need_tot) {
+            Self::release_reserved_counter(&self.reserved_ets, need_ets);
             self.note_hard_refusal(
                 IsolateQuotaKind::TotalBytes,
-                extra_bytes,
+                need_tot,
                 cur_tot,
                 self.quota.max_total_bytes,
             );
             return false;
         }
-        self.record_thread_pending_reservation(extra_bytes, 0, extra_bytes);
+        self.record_thread_pending_reservation(need_tot, 0, need_ets);
         true
     }
 
@@ -989,13 +1072,22 @@ pub struct OwnedQuotaReservation {
     total: usize,
     binary: usize,
     ets: usize,
+    via_thread_pending: bool,
 }
 
 impl Drop for OwnedQuotaReservation {
     fn drop(&mut self) {
-        IsolateQuotaAccount::release_reserved_counter(&self.account.reserved_total, self.total);
-        IsolateQuotaAccount::release_reserved_counter(&self.account.reserved_binary, self.binary);
-        IsolateQuotaAccount::release_reserved_counter(&self.account.reserved_ets, self.ets);
+        if self.via_thread_pending {
+            self.account
+                .release_thread_pending_up_to(self.total, self.binary, self.ets);
+        } else {
+            IsolateQuotaAccount::release_reserved_counter(&self.account.reserved_total, self.total);
+            IsolateQuotaAccount::release_reserved_counter(
+                &self.account.reserved_binary,
+                self.binary,
+            );
+            IsolateQuotaAccount::release_reserved_counter(&self.account.reserved_ets, self.ets);
+        }
     }
 }
 

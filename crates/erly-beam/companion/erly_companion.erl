@@ -231,15 +231,26 @@ cover_instrument(Module, Source, NumSites, OriginalBin, Anchor)
             %% `cover_lock(Module)` during cleanup/nodedown).
             case register_cleanup(Anchor, Action) of
                 ok ->
-                    Result = with_cover_lock(Module, fun() ->
-                        cover_start(Module, Bin, NumSites, OriginalBin, Anchor, Owner)
-                    end),
-                    case Result of
-                        {ok, _} ->
-                            Result;
-                        {error, _} ->
-                            unregister_cleanup(Anchor, Action),
-                            Result
+                    Committed = try
+                        with_cover_lock(Module, fun() ->
+                            cover_start(Module, Bin, NumSites, OriginalBin, Anchor, Owner)
+                        end)
+                    of
+                        {ok, _} = Ok ->
+                            {keep, Ok};
+                        {error, _} = ErrRes ->
+                            {retract, ErrRes}
+                    catch
+                        Class:Reason:Stack ->
+                            _ = unregister_cleanup(Anchor, Action),
+                            erlang:raise(Class, Reason, Stack)
+                    end,
+                    case Committed of
+                        {keep, OkRes} ->
+                            OkRes;
+                        {retract, FailRes} ->
+                            _ = unregister_cleanup(Anchor, Action),
+                            FailRes
                     end;
                 {error, Reason} ->
                     {error, {anchor, Reason}}
@@ -319,7 +330,7 @@ register_cleanup(Anchor, Action) ->
 unregister_cleanup(undefined, _Action) ->
     ok;
 unregister_cleanup(Anchor, Action) ->
-    Anchor ! {remove, Action},
+    _ = request_reply(Anchor, {remove, Action}),
     ok.
 
 %% Scan, parse, and compile instrumented source for `Module`.
@@ -437,10 +448,10 @@ cover_uncover(_, _) ->
 %% does not depend on action count (update_anchor, dismiss_anchor, and a
 %% form-patch start registering its teardown).
 %%
-%% `Request` is `{update, NewActions}`, `{add, Action}`, or `dismiss`; this
-%% helper builds the matching anchor message (`{update, NewActions, self(),
-%% Ref}`, `{add, Action, self(), Ref}`, or `{dismiss, self(), Ref}`) carrying
-%% a fresh `Ref`. The anchor echoes
+%% `Request` is `{update, NewActions}`, `{add, Action}`, `{remove, Action}`,
+%% or `dismiss`; this helper builds the matching anchor message (`{update,
+%% NewActions, self(), Ref}`, `{add, Action, self(), Ref}`, `{remove, Action,
+%% self(), Ref}`, or `{dismiss, self(), Ref}`) carrying a fresh `Ref`. The anchor echoes
 %% the ref in `{anchor_reply, Ref, Reply}`, so a reply that lands after
 %% a timeout is correlated with its own invocation and can never satisfy
 %% a later call from this process. The monitor is scoped to this RPC;
@@ -455,6 +466,7 @@ request_reply(AnchorPid, Request) ->
     Msg = case Request of
         {update, NewActions} -> {update, NewActions, self(), Ref};
         {add, Action} -> {add, Action, self(), Ref};
+        {remove, Action} -> {remove, Action, self(), Ref};
         dismiss -> {dismiss, self(), Ref}
     end,
     AnchorPid ! Msg,
@@ -544,9 +556,10 @@ anchor_loop(LocalNodeName, Actions) ->
             %% acquires the module lock or publishes anything.
             From ! {anchor_reply, Ref, ok},
             anchor_loop(LocalNodeName, Actions ++ [Action]);
-        {remove, Action} ->
+        {remove, Action, From, Ref} ->
             %% A form-patch start that was refused before publishing retracts
-            %% its pre-registered teardown action.
+            %% its pre-registered teardown action synchronously.
+            From ! {anchor_reply, Ref, ok},
             anchor_loop(LocalNodeName, lists:delete(Action, Actions));
         {cleanup, From, Ref} ->
             %% Synchronous cleanup: collect failures and report them.

@@ -742,7 +742,7 @@ fn finish_core_vm_setup(
             }
         }
     }
-    if let Err((used, limit)) = vm.check_effective_memory_limit() {
+    if let Err((used, limit)) = vm.check_memory_limit() {
         return Err(format!(
             "VM memory usage ({used} bytes) exceeds configured max_memory limit ({limit} bytes)"
         ));

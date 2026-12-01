@@ -104,11 +104,7 @@ pub enum KernelTurnEvent {
     TraceDeliver {
         tracer: RawWord,
         payload: DetachedTerm,
-    },
-    TraceDeliverMeta {
-        tracer: RawWord,
-        payload: DetachedTerm,
-        has_scheduler_id: bool,
+        has_scheduler_id: Option<bool>,
     },
     SetTrace {
         target: RawWord,
@@ -176,9 +172,7 @@ impl KernelTurnEvent {
             | Self::Exit { target, .. }
             | Self::TargetRequest { target, .. }
             | Self::PortExit { target, .. } => Some(*target),
-            Self::TraceDeliver { tracer, .. } | Self::TraceDeliverMeta { tracer, .. } => {
-                Some(*tracer)
-            }
+            Self::TraceDeliver { tracer, .. } => Some(*tracer),
             Self::AliasSend { .. }
             | Self::TracedAliasSend { .. }
             | Self::CausalAliasSend { .. }
@@ -502,6 +496,7 @@ fn send_local_message(
         None
     };
     if to_self
+        && !dreamvm_core_heap::quota::has_active_isolate_quota()
         && seq_token.is_none()
         && causal_token.is_none()
         && !priority
@@ -1287,10 +1282,10 @@ fn trace_self_receive(
     );
     let _ = env.saved_words.pop();
     for (tracer, payload, has_scheduler_id) in events {
-        kept.push(KernelTurnEvent::TraceDeliverMeta {
+        kept.push(KernelTurnEvent::TraceDeliver {
             tracer,
             payload,
-            has_scheduler_id,
+            has_scheduler_id: Some(has_scheduler_id),
         });
     }
 }
@@ -10845,23 +10840,17 @@ impl SchedulerShard {
         if !gc_traces.is_empty() {
             let at = events
                 .iter()
-                .rposition(|e| {
-                    matches!(
-                        e,
-                        KernelTurnEvent::TraceDeliver { .. }
-                            | KernelTurnEvent::TraceDeliverMeta { .. }
-                    )
-                })
+                .rposition(|e| matches!(e, KernelTurnEvent::TraceDeliver { .. }))
                 .map_or(0, |i| i + 1);
             events.splice(
                 at..at,
                 gc_traces
                     .into_iter()
                     .map(
-                        |(tracer, payload, has_scheduler_id)| KernelTurnEvent::TraceDeliverMeta {
+                        |(tracer, payload, has_scheduler_id)| KernelTurnEvent::TraceDeliver {
                             tracer,
                             payload,
-                            has_scheduler_id,
+                            has_scheduler_id: Some(has_scheduler_id),
                         },
                     ),
             );
@@ -11759,37 +11748,7 @@ impl SchedulerShard {
                     );
                 }
             }
-            KernelTurnEvent::TraceDeliver { tracer, payload } => {
-                if dreamvm_core_actor::trace_registry::is_module_tracer(tracer) {
-                    crate::tracer_module::deliver(
-                        &self.dir,
-                        &self.code_server,
-                        &self.atoms,
-                        tracer,
-                        from_pid,
-                        &payload,
-                        None,
-                    );
-                } else if tracer.as_port().is_some() {
-                    write_trace_to_port(
-                        &self.dir,
-                        &self.code_server,
-                        &self.atoms,
-                        tracer,
-                        from_pid,
-                        &payload,
-                    );
-                } else {
-                    self.route_signal(
-                        tracer,
-                        SignalEnvelope::Message {
-                            from: from_pid,
-                            payload,
-                        },
-                    );
-                }
-            }
-            KernelTurnEvent::TraceDeliverMeta {
+            KernelTurnEvent::TraceDeliver {
                 tracer,
                 payload,
                 has_scheduler_id,
@@ -11802,7 +11761,7 @@ impl SchedulerShard {
                         tracer,
                         from_pid,
                         &payload,
-                        Some(has_scheduler_id),
+                        has_scheduler_id,
                     );
                 } else if tracer.as_port().is_some() {
                     write_trace_to_port(
@@ -15394,6 +15353,7 @@ struct PoolWorkerSpawner {
     done_pair: Arc<(Mutex<()>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     results: SharedCompletedRecords,
+    initial_shards: Vec<Mutex<Option<SchedulerShard>>>,
     state: Mutex<PoolWorkerHandles>,
 }
 
@@ -15403,6 +15363,10 @@ impl PoolWorkerSpawner {
         if guard.shutdown || !self.dir.shards[i].mark_worker_started() {
             return;
         }
+        let prebuilt_shard = self
+            .initial_shards
+            .get(i)
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
         let count = self.count;
         let reduction_budget = self.reduction_budget;
         let dir_c = Arc::clone(&self.dir);
@@ -15425,16 +15389,18 @@ impl PoolWorkerSpawner {
             .name(format!("dream-sched-{i}"))
             .stack_size(crate::BEAM_INTERP_STACK_SIZE)
             .spawn(move || {
-                let mut shard = SchedulerShard::with_observability(
-                    i as u16,
-                    dir_c.current_clock_ms(),
-                    Arc::clone(&dir_c),
-                    init_cs,
-                    Arc::clone(&atoms_c),
-                    ring_c,
-                    gates_c,
-                    Some(Arc::clone(&results_c)),
-                );
+                let mut shard = prebuilt_shard.unwrap_or_else(|| {
+                    SchedulerShard::with_observability(
+                        i as u16,
+                        dir_c.current_clock_ms(),
+                        Arc::clone(&dir_c),
+                        init_cs,
+                        Arc::clone(&atoms_c),
+                        ring_c,
+                        gates_c,
+                        Some(Arc::clone(&results_c)),
+                    )
+                });
                 shard.code_publication = Some(CodePublication {
                     latest: Arc::clone(&latest_cs_c),
                     version: Arc::clone(&cs_ver_c),
@@ -15708,6 +15674,7 @@ impl MultiSchedulerPool {
             done_pair: Arc::clone(&done_pair),
             shutdown: Arc::clone(&shutdown),
             results: Arc::clone(&results),
+            initial_shards: Vec::new(),
             state: Mutex::new(PoolWorkerHandles {
                 shutdown: false,
                 handles: Vec::with_capacity(count.min(4)),
@@ -15728,6 +15695,108 @@ impl MultiSchedulerPool {
             shard_dir.set_lazy_spawner(Arc::clone(&spawner_cb));
         }
         worker_spawner.spawn_worker(0);
+
+        Self {
+            code_server,
+            atoms,
+            dir,
+            flight_ring,
+            default_gates,
+            latest_cs,
+            cs_version,
+            code_coord,
+            beam_factory,
+            factory_version,
+            halt_status,
+            target_actor,
+            done_pair,
+            shutdown,
+            results,
+            worker_spawner,
+        }
+    }
+
+    /// Promotes a pre-populated [`SimCluster`] (e.g. after `restore_snapshot_actors`) into
+    /// a multi-threaded [`MultiSchedulerPool`] preserving every restored shard, actor, timer,
+    /// and directory registration in place.
+    pub fn from_sim_cluster(sim: SimCluster, reduction_budget: u32) -> Self {
+        let SimCluster {
+            code_server,
+            atoms,
+            dir,
+            flight_ring,
+            default_gates,
+            shards,
+            results,
+            active_on_loads,
+            code_cell: latest_cs,
+            ..
+        } = sim;
+        atoms.attach_fun_table(Arc::clone(&code_server.fun_identities));
+        dir.set_per_shard_threads(true);
+        dir.enable_real_time_clock();
+        let count = dir.num_schedulers();
+        let cs_version = Arc::new(AtomicU64::new(1));
+        let has_active_on_loads = Arc::new(AtomicBool::new(!active_on_loads.is_empty()));
+        let code_coord = Arc::new(Mutex::new(active_on_loads));
+        let beam_factory: Arc<RwLock<Option<CustomBeamFactory>>> = Arc::new(RwLock::new(None));
+        let factory_version = Arc::new(AtomicU64::new(0));
+        let halt_status = Arc::new(AtomicI64::new(NO_HALT_STATUS));
+        let target_actor = Arc::new(AtomicU64::new(0));
+        let done_pair = Arc::new((Mutex::new(()), Condvar::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let mut initial_shards = Vec::with_capacity(shards.len());
+        let mut eager_workers = Vec::new();
+        for (idx, mut shard) in shards.into_iter().enumerate() {
+            if idx == 0 || !shard.active_slot_indices.is_empty() || shard.has_work() {
+                eager_workers.push(idx);
+            }
+            shard.results = Some(Arc::clone(&results));
+            initial_shards.push(Mutex::new(Some(shard)));
+        }
+
+        let worker_spawner = Arc::new(PoolWorkerSpawner {
+            count,
+            reduction_budget,
+            dir: Arc::clone(&dir),
+            atoms: Arc::clone(&atoms),
+            flight_ring: Arc::clone(&flight_ring),
+            default_gates: Arc::clone(&default_gates),
+            latest_cs: Arc::clone(&latest_cs),
+            cs_version: Arc::clone(&cs_version),
+            code_coord: Arc::clone(&code_coord),
+            has_active_on_loads,
+            beam_factory: Arc::clone(&beam_factory),
+            factory_version: Arc::clone(&factory_version),
+            halt_status: Arc::clone(&halt_status),
+            target_actor: Arc::clone(&target_actor),
+            done_pair: Arc::clone(&done_pair),
+            shutdown: Arc::clone(&shutdown),
+            results: Arc::clone(&results),
+            initial_shards,
+            state: Mutex::new(PoolWorkerHandles {
+                shutdown: false,
+                handles: Vec::with_capacity(count.min(4)),
+            }),
+        });
+
+        let spawner_cb: Arc<dyn Fn(u16) + Send + Sync> = {
+            let weak_ws = Arc::downgrade(&worker_spawner);
+            Arc::new(move |sched_id: u16| {
+                if let Some(ws) = weak_ws.upgrade()
+                    && (sched_id as usize) < ws.count
+                {
+                    ws.spawn_worker(sched_id as usize);
+                }
+            })
+        };
+        for shard_dir in &dir.shards {
+            shard_dir.set_lazy_spawner(Arc::clone(&spawner_cb));
+        }
+        for idx in eager_workers {
+            worker_spawner.spawn_worker(idx);
+        }
 
         Self {
             code_server,
@@ -16927,14 +16996,7 @@ pub(crate) fn deliver_queued_port_traces(
     kctx: &mut KernelTurnCtx<'_>,
     port: RawWord,
 ) {
-    let queued = |e: &KernelTurnEvent| {
-        matches!(
-            e,
-            KernelTurnEvent::TraceDeliver { tracer, .. }
-                | KernelTurnEvent::TraceDeliverMeta { tracer, .. }
-                if *tracer == port
-        )
-    };
+    let queued = |e: &KernelTurnEvent| matches!(e, KernelTurnEvent::TraceDeliver { tracer, .. } if *tracer == port);
     if !kctx.events.iter().any(queued) {
         return;
     }
@@ -16943,18 +17005,7 @@ pub(crate) fn deliver_queued_port_traces(
     };
     for event in std::mem::take(kctx.events) {
         match event {
-            KernelTurnEvent::TraceDeliver { tracer, payload } if tracer == port => {
-                send_trace_with_sched(
-                    kctx.dir,
-                    code_server,
-                    atoms,
-                    tracer,
-                    env.self_pid,
-                    payload,
-                    None,
-                );
-            }
-            KernelTurnEvent::TraceDeliverMeta {
+            KernelTurnEvent::TraceDeliver {
                 tracer,
                 payload,
                 has_scheduler_id,
@@ -16966,7 +17017,7 @@ pub(crate) fn deliver_queued_port_traces(
                     tracer,
                     env.self_pid,
                     payload,
-                    Some(has_scheduler_id),
+                    has_scheduler_id,
                 );
             }
             other => kctx.events.push(other),

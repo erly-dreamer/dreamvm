@@ -70,8 +70,9 @@ fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
     atom_id == ATOM_ERLANG || atoms.eq_str(atom_id, "erlang")
 }
 
+#[doc(hidden)]
 #[inline]
-fn notify_sandbox_mfa_denied(atoms: &AtomTable, mod_atom: u32, fun_atom: u32, arity: u8) {
+pub fn notify_sandbox_mfa_denied(atoms: &AtomTable, mod_atom: u32, fun_atom: u32, arity: u8) {
     if !dreamvm_core_heap::quota::has_active_isolate_quota() {
         return;
     }

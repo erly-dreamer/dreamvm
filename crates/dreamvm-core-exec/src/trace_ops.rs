@@ -188,7 +188,7 @@ pub(crate) fn admit_trace_deliver(
     session: Option<i64>,
     tracer: RawWord,
 ) -> bool {
-    admit_trace_batch(dir, events, &[], session, tracer)
+    admit_trace_batch_count(dir, events, 0, session, tracer)
 }
 
 /// [`admit_trace_deliver`] for a producer that also holds `batch`, the events
@@ -213,14 +213,7 @@ fn admit_trace_batch_count(
     });
     let pending_in_turn = events
         .iter()
-        .filter(|ev| {
-            matches!(
-                ev,
-                KernelTurnEvent::TraceDeliver { tracer: t, .. }
-                    | KernelTurnEvent::TraceDeliverMeta { tracer: t, .. }
-                    if *t == tracer
-            )
-        })
+        .filter(|ev| matches!(ev, KernelTurnEvent::TraceDeliver { tracer: t, .. } if *t == tracer))
         .count()
         + batch_for_tracer;
     dir.trace_registry
@@ -230,17 +223,6 @@ fn admit_trace_batch_count(
             Some(session_id),
             mailbox_len.saturating_add(pending_in_turn),
         )
-}
-
-fn admit_trace_batch(
-    dir: &dreamvm_core_actor::PidSlotDirectory,
-    events: &[KernelTurnEvent],
-    batch: &[(RawWord, DetachedTerm)],
-    session: Option<i64>,
-    tracer: RawWord,
-) -> bool {
-    let in_batch = batch.iter().filter(|&&(t, _)| t == tracer).count();
-    admit_trace_batch_count(dir, events, in_batch, session, tracer)
 }
 
 /// Emits `{trace[_ts], Self, Tag, Data}` when `TF_PROCS` is enabled and `tracer != Self`.
@@ -269,10 +251,10 @@ pub fn emit_proc_trace_event(
             &[tag_w, data_word],
         );
         flush_gc_traces(env, kctx.events);
-        kctx.events.push(KernelTurnEvent::TraceDeliverMeta {
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: tracer_pid,
             payload: det,
-            has_scheduler_id: (trace_flags & actor_trace_flags::TF_SCHED_NO) != 0,
+            has_scheduler_id: Some((trace_flags & actor_trace_flags::TF_SCHED_NO) != 0),
         });
     }
 }
@@ -312,7 +294,13 @@ impl ProcessTracer {
 impl TurnPortTraces<'_> {
     /// Sends `payload` from `from` to a process tracer at once, or queues it
     /// behind the turn's earlier signals to that tracer.
-    fn deliver(&mut self, from: RawWord, tracer: RawWord, payload: DetachedTerm) {
+    fn deliver(
+        &mut self,
+        from: RawWord,
+        tracer: RawWord,
+        payload: DetachedTerm,
+        has_scheduler_id: Option<bool>,
+    ) {
         let now = ProcessTracer::of(tracer).filter(|_| {
             !self
                 .events
@@ -321,9 +309,11 @@ impl TurnPortTraces<'_> {
         });
         match now {
             Some(process) => self.send_now(process, from, payload),
-            None => self
-                .events
-                .push(KernelTurnEvent::TraceDeliver { tracer, payload }),
+            None => self.events.push(KernelTurnEvent::TraceDeliver {
+                tracer,
+                payload,
+                has_scheduler_id,
+            }),
         }
     }
 
@@ -339,7 +329,7 @@ impl TurnPortTraces<'_> {
 
 impl dreamvm_core_actor::port_trace::PortTraceSink for TurnPortTraces<'_> {
     fn port_trace(&mut self, trace: dreamvm_core_actor::port_trace::PortTrace) {
-        self.deliver(trace.port, trace.tracer, trace.payload);
+        self.deliver(trace.port, trace.tracer, trace.payload, None);
     }
 }
 
@@ -455,7 +445,12 @@ impl PortCallProfile {
         let ts = self.spec.timestamp;
         let mut sink = port_traces(kctx);
         let mut send = |who: RawWord, active: bool, mfa: Option<(u32, u32, u32)>| {
-            sink.deliver(who, receiver, profile_message(atoms, ts, who, active, mfa));
+            sink.deliver(
+                who,
+                receiver,
+                profile_message(atoms, ts, who, active, mfa),
+                None,
+            );
         };
         if let Some(mfa) = caller {
             send(env.self_pid, false, mfa);
@@ -686,12 +681,14 @@ pub fn emit_spawn_traces(
     let mut traces = Vec::new();
     if parent_traced {
         for (session, flags, tracer) in own_tracers(env, actor_trace_flags::TF_PROCS) {
+            let has_sched = (flags & actor_trace_flags::TF_SCHED_NO) != 0;
             let spawn = &[atom("spawn"), child, mfa];
             traces.push((
                 session,
                 parent,
                 tracer,
                 build_trace_detached_on_owner(env.heap, atoms, parent, flags, spawn),
+                has_sched,
             ));
             if linked {
                 let link = &[atom("link"), child];
@@ -700,17 +697,20 @@ pub fn emit_spawn_traces(
                     parent,
                     tracer,
                     build_trace_detached_on_owner(env.heap, atoms, parent, flags, link),
+                    has_sched,
                 ));
             }
         }
     }
     for t in child_tracers {
+        let has_sched = (t.flags & actor_trace_flags::TF_SCHED_NO) != 0;
         let spawned = &[atom("spawned"), parent, mfa];
         traces.push((
             t.session,
             child,
             t.tracer,
             build_trace_detached_on_owner(env.heap, atoms, child, t.flags, spawned),
+            has_sched,
         ));
         if linked {
             let linked_ev = &[atom("getting_linked"), parent];
@@ -719,13 +719,14 @@ pub fn emit_spawn_traces(
                 child,
                 t.tracer,
                 build_trace_detached_on_owner(env.heap, atoms, child, t.flags, linked_ev),
+                has_sched,
             ));
         }
     }
     let dir = kctx.dir;
     let mut delivered_this_batch: Vec<RawWord> = Vec::new();
     let mut filtered = Vec::with_capacity(traces.len());
-    for (session, from, tracer, payload) in traces {
+    for (session, from, tracer, payload, has_sched) in traces {
         let in_batch = delivered_this_batch
             .iter()
             .filter(|&&t| t == tracer)
@@ -743,9 +744,7 @@ pub fn emit_spawn_traces(
                     .filter(|ev| {
                         matches!(
                             ev,
-                            KernelTurnEvent::TraceDeliver { tracer: t, .. }
-                                | KernelTurnEvent::TraceDeliverMeta { tracer: t, .. }
-                                if *t == tracer
+                            KernelTurnEvent::TraceDeliver { tracer: t, .. } if *t == tracer
                         )
                     })
                     .count();
@@ -761,12 +760,12 @@ pub fn emit_spawn_traces(
         };
         if allowed {
             delivered_this_batch.push(tracer);
-            filtered.push((from, tracer, payload));
+            filtered.push((from, tracer, payload, has_sched));
         }
     }
     let mut sink = port_traces(kctx);
-    for (from, tracer, payload) in filtered {
-        sink.deliver(from, tracer, payload);
+    for (from, tracer, payload, has_sched) in filtered {
+        sink.deliver(from, tracer, payload, Some(has_sched));
     }
 }
 
@@ -796,6 +795,7 @@ pub fn monitor_busy_port(kctx: &mut KernelTurnCtx<'_>, pid: RawWord, port: RawWo
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: receiver,
             payload,
+            has_scheduler_id: None,
         });
     }
 }
@@ -808,10 +808,10 @@ fn flush_gc_traces(env: &mut InterpTurnEnv<'_, '_>, events: &mut Vec<KernelTurnE
         && !cold.pending_gc_traces.is_empty()
     {
         for (tracer, payload, has_scheduler_id) in take_gc_traces(cold, atoms, env.self_pid) {
-            events.push(KernelTurnEvent::TraceDeliverMeta {
+            events.push(KernelTurnEvent::TraceDeliver {
                 tracer,
                 payload,
-                has_scheduler_id,
+                has_scheduler_id: Some(has_scheduler_id),
             });
         }
     }
@@ -1480,10 +1480,10 @@ fn trace_call_for_session(
                 )
             };
             flush_gc_traces(env, kctx.events);
-            kctx.events.push(KernelTurnEvent::TraceDeliverMeta {
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: tracer_pid,
                 payload: det,
-                has_scheduler_id: (trace_flags & actor_trace_flags::TF_SCHED_NO) != 0,
+                has_scheduler_id: Some((trace_flags & actor_trace_flags::TF_SCHED_NO) != 0),
             });
         }
     }
@@ -1592,10 +1592,10 @@ pub fn on_return_traced(
                 &[ret_from_atom, mfa_tup, ret_now],
             );
             flush_gc_traces(env, kctx.events);
-            kctx.events.push(KernelTurnEvent::TraceDeliverMeta {
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: tracer_pid,
                 payload: det,
-                has_scheduler_id: (trace_flags & actor_trace_flags::TF_SCHED_NO) != 0,
+                has_scheduler_id: Some((trace_flags & actor_trace_flags::TF_SCHED_NO) != 0),
             });
         }
         if hook.return_to && admit_trace_deliver(kctx.dir, kctx.events, hook_session, tracer_pid) {
@@ -1624,10 +1624,10 @@ pub fn on_return_traced(
                 &[RawWord::atom(atoms.intern("return_to")), where_w],
             );
             flush_gc_traces(env, kctx.events);
-            kctx.events.push(KernelTurnEvent::TraceDeliverMeta {
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: tracer_pid,
                 payload: det,
-                has_scheduler_id: (trace_flags & actor_trace_flags::TF_SCHED_NO) != 0,
+                has_scheduler_id: Some((trace_flags & actor_trace_flags::TF_SCHED_NO) != 0),
             });
         }
         ret_val = env.saved_words.pop().unwrap_or(ret_val);
@@ -1742,10 +1742,10 @@ pub fn unwind_exception_traces(
             &[exc_from_atom, mfa_reloc, exc_pair],
         );
         flush_gc_traces(env, kc.events);
-        kc.events.push(KernelTurnEvent::TraceDeliverMeta {
+        kc.events.push(KernelTurnEvent::TraceDeliver {
             tracer: tracer_pid,
             payload: det,
-            has_scheduler_id: (trace_flags & actor_trace_flags::TF_SCHED_NO) != 0,
+            has_scheduler_id: Some((trace_flags & actor_trace_flags::TF_SCHED_NO) != 0),
         });
     }
     reason
@@ -1991,10 +1991,10 @@ pub fn emit_send_trace(
         let det =
             build_trace_detached_on_owner(env.heap, atoms, env.self_pid, trace_flags, &fields);
         flush_gc_traces(env, kctx.events);
-        kctx.events.push(KernelTurnEvent::TraceDeliverMeta {
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: tracer_pid,
             payload: det,
-            has_scheduler_id: (trace_flags & actor_trace_flags::TF_SCHED_NO) != 0,
+            has_scheduler_id: Some((trace_flags & actor_trace_flags::TF_SCHED_NO) != 0),
         });
     }
     env.saved_words.truncate(base);
@@ -2265,7 +2265,7 @@ pub fn build_send_trace(
     pid: RawWord,
     to: RawWord,
     msg_word: RawWord,
-) -> Vec<(RawWord, DetachedTerm)> {
+) -> Vec<(RawWord, DetachedTerm, bool)> {
     let Some(cold) = cold else {
         return Vec::new();
     };
@@ -2278,7 +2278,7 @@ pub fn build_send_trace(
     } else {
         "send"
     });
-    let mut out = Vec::new();
+    let mut out: Vec<(RawWord, DetachedTerm, bool)> = Vec::new();
     for (session, flags, tracer) in tracers {
         let pattern = dir
             .trace_registry
@@ -2297,13 +2297,14 @@ pub fn build_send_trace(
                 }
             }
         };
-        if !admit_trace_batch(dir, staged, &out, session, tracer) {
+        let in_batch = out.iter().filter(|&&(t, _, _)| t == tracer).count();
+        if !admit_trace_batch_count(dir, staged, in_batch, session, tracer) {
             continue;
         }
         let mut fields = vec![RawWord::atom(op), msg_word, to];
         fields.extend(extra);
         let det = build_trace_detached_on_owner(heap, atoms, pid, flags, &fields);
-        out.push((tracer, det));
+        out.push((tracer, det, (flags & actor_trace_flags::TF_SCHED_NO) != 0));
     }
     out
 }
@@ -2432,6 +2433,7 @@ pub fn prepare_seq_send(
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: seq_tracer,
             payload: ev_det,
+            has_scheduler_id: None,
         });
     }
 
@@ -2619,6 +2621,7 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
             kc.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: seq_tracer,
                 payload: ev_det,
+                has_scheduler_id: None,
             });
         }
     } else if env
@@ -2772,6 +2775,7 @@ pub fn emit_spawn_seq_trace(
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: seq_tracer,
             payload: event,
+            has_scheduler_id: None,
         });
     }
 }
@@ -5653,6 +5657,7 @@ fn eval_seq_trace_print(
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: seq_tracer,
             payload: ev_det,
+            has_scheduler_id: None,
         });
     }
     Ok(RawWord::atom(ATOM_TRUE))

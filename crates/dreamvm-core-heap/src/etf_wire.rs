@@ -3604,6 +3604,13 @@ fn decode_body_slice(
                     None
                 }
             }
+            121 if opts.local => {
+                // `TAG_LOCAL_EXT` (`121`): `prepare_binary_to_term` already verified the
+                // 4-byte block hash and nesting cap; step over the 4-byte hash to decode
+                // the enclosed subterm directly into the current frame.
+                let _ = r.read_u32_be()?;
+                None
+            }
             other => return Err(EtfDecodeErr::UnsupportedTag(other)),
         };
 

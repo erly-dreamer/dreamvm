@@ -1556,6 +1556,7 @@ impl VmIsolate {
         config: VmIsolateConfig,
         kernel_io_ready: bool,
         isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
+        vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
     ) -> Self {
         let shared_resources = shared_cs.resources.clone();
         let res_key = shared_resources.table_id();
@@ -1565,11 +1566,22 @@ impl VmIsolate {
             &shared_cs.ets,
             Arc::clone(&ets_registry),
         );
-        #[cfg(feature = "ets")]
         let sched_count = config.schedulers.max(1);
+        let pooled = config.multi_threaded && sched_count > 1;
+        let slice_budget = SliceBudgetHandle::new(config.slice_policy);
+        let initial_multi_slice_budget = slice_budget.load_turn_budget();
         let dir = Arc::clone(&sim.dir);
         dir.set_process_limit(config.process_limit.0);
-        let code_view = sim.code_server_view();
+        dir.context_reductions
+            .store(initial_multi_slice_budget, Ordering::Relaxed);
+        let (cluster, code_view) = if pooled {
+            let pool = MultiSchedulerPool::from_sim_cluster(sim, initial_multi_slice_budget);
+            let cv = pool.code_server_view();
+            (CoreClusterBackend::Multi(pool), cv)
+        } else {
+            let cv = sim.code_server_view();
+            (CoreClusterBackend::Single(sim), cv)
+        };
         #[cfg(feature = "grains")]
         let grain_exits = crate::grain_beam::register_beam_vm_attachment(
             &atoms,
@@ -1577,7 +1589,6 @@ impl VmIsolate {
             code_view.clone(),
             &shared_cs.nodes,
         );
-        let cluster = CoreClusterBackend::Single(sim);
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
@@ -1649,7 +1660,15 @@ impl VmIsolate {
             #[cfg(feature = "ports")]
             port_host: Arc::clone(&port_host),
             rustler_lease: rustler_lease.clone(),
-            dirty_bif_waker: std::sync::OnceLock::new(),
+            dirty_bif_waker: match pooled {
+                true => std::sync::OnceLock::from(register_core_vm_dirty_waker(
+                    res_key,
+                    &dir,
+                    &atoms,
+                    &shared_resources,
+                )),
+                false => std::sync::OnceLock::new(),
+            },
             #[cfg(feature = "ports")]
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
@@ -1658,8 +1677,12 @@ impl VmIsolate {
             grain_exits,
             os_signal_scope: RwLock::new(None),
             vm_context,
-            memory_quota: None,
-            charged_atom_bytes: core::sync::atomic::AtomicUsize::new(0),
+            memory_quota: vm_quota.clone(),
+            charged_atom_bytes: core::sync::atomic::AtomicUsize::new(if vm_quota.is_some() {
+                atoms.memory().allocated
+            } else {
+                0
+            }),
             tty_output: {
                 let cs = Arc::clone(&shared_cs);
                 Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
@@ -1668,11 +1691,11 @@ impl VmIsolate {
         dir.set_subsystems(Some(
             Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
         ));
-
-        let slice_budget = SliceBudgetHandle::new(config.slice_policy);
-        let initial_multi_slice_budget = slice_budget.load_turn_budget();
-        dir.context_reductions
-            .store(initial_multi_slice_budget, Ordering::Relaxed);
+        if pooled {
+            for shard in &dir.shards {
+                shard.doorbell.notify();
+            }
+        }
         Self {
             cluster,
             dir,
@@ -2235,12 +2258,14 @@ impl VmIsolate {
     fn release_vm_custody(&mut self) {
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
-                // Drop every actor's heap, mailbox, process dictionary, and timer wheel
-                // before draining resource finalizers.
+                // Drop every actor's heap, mailbox, process dictionary, timer wheel,
+                // and completed result records before draining resource finalizers.
                 sim.shards.clear();
+                sim.clear_completed_records();
             }
             CoreClusterBackend::Multi(pool) => {
                 pool.shutdown_and_join();
+                pool.clear_completed_records();
             }
         }
         #[cfg(any(feature = "fs", feature = "net", feature = "ports"))]

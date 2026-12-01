@@ -1228,14 +1228,27 @@ pub fn prepare_binary_to_term<'a>(
                 ..local
             });
         }
-        if safe_atoms.is_some() {
-            term_extent(
+        if safe_atoms.is_some() || opts.local_hash_seed.is_some() {
+            let (extent, last_local) = term_extent_with_local(
                 body,
                 safe_atoms,
                 decode_opts.max_bytes,
                 decode_opts.max_containers,
-                false,
+                opts.local_hash_seed.is_some(),
             )?;
+            if let Some((hash_start, expected)) = last_local {
+                let seed = opts.local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
+                verify_local_ext_hash(seed, &body[hash_start..extent], expected)?;
+                return Ok(PreparedBinaryToTerm {
+                    v131: Cow::Owned(inflated_v131),
+                    opts: EtfDecodeOpts {
+                        local: true,
+                        ..decode_opts
+                    },
+                    units: declared_len as u64,
+                    span,
+                });
+            }
         }
         return Ok(PreparedBinaryToTerm {
             v131: Cow::Owned(inflated_v131),
@@ -1248,23 +1261,32 @@ pub fn prepare_binary_to_term<'a>(
         return prepare_local(rest, opts.local_hash_seed, decode_opts, safe_atoms);
     }
     // The term decodes from the front of the input. When `safe` walks it
-    // anyway, or the input is longer than the decoder accepts, only the
-    // term's own bytes are kept.
-    let v131 = if safe_atoms.is_some() || rest.len() > decode_opts.max_bytes {
-        let extent = term_extent(
+    // anyway, when `local_hash_seed` permits inner `TAG_LOCAL_EXT` wrappers,
+    // or when the input is longer than the decoder accepts, inspect the term.
+    let mut final_opts = decode_opts;
+    let v131 = if safe_atoms.is_some()
+        || rest.len() > decode_opts.max_bytes
+        || (opts.local_hash_seed.is_some() && rest.contains(&TAG_LOCAL_EXT))
+    {
+        let (extent, last_local) = term_extent_with_local(
             rest,
             safe_atoms,
             decode_opts.max_bytes,
             decode_opts.max_containers,
-            false,
+            opts.local_hash_seed.is_some(),
         )?;
+        if let Some((hash_start, expected)) = last_local {
+            let seed = opts.local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
+            verify_local_ext_hash(seed, &rest[hash_start..extent], expected)?;
+            final_opts.local = true;
+        }
         &bytes[..1 + extent]
     } else {
         bytes
     };
     Ok(PreparedBinaryToTerm {
         v131: Cow::Borrowed(v131),
-        opts: decode_opts,
+        opts: final_opts,
         units: 0,
         span: None,
     })
@@ -1272,6 +1294,15 @@ pub fn prepare_binary_to_term<'a>(
 
 /// Maximum nesting depth of `TAG_LOCAL_EXT` (`121`) headers accepted in one term.
 const MAX_LOCAL_EXT_NESTING: usize = 64;
+
+fn verify_local_ext_hash(seed: u32, slice: &[u8], expected: u32) -> Result<(), CoreEtfErr> {
+    let mut hasher = SelectedBlockHash::new(seed, slice.len());
+    hasher.push(slice);
+    if hasher.finish().ok_or(CoreEtfErr::BadArg)? != expected {
+        return Err(CoreEtfErr::BadArg);
+    }
+    Ok(())
+}
 
 /// Prepares the `LOCAL_EXT` term at the front of `local_body`: its hash must
 /// match the term's own bytes before anything is decoded, as `decoded_size`
@@ -1306,13 +1337,17 @@ fn prepare_local<'a>(
         local: true,
         ..opts
     };
-    let extent = term_extent(cur, safe_atoms, opts.max_bytes, opts.max_containers, true)?;
-    let term = &cur[..extent];
-    let mut hasher = SelectedBlockHash::new(seed, term.len());
-    hasher.push(term);
-    if hasher.finish().ok_or(CoreEtfErr::BadArg)? != expected {
+    let (extent, inner_local) =
+        term_extent_with_local(cur, safe_atoms, opts.max_bytes, opts.max_containers, true)?;
+    if depth.saturating_add(usize::from(inner_local.is_some())) > MAX_LOCAL_EXT_NESTING {
         return Err(CoreEtfErr::BadArg);
     }
+    let term = &cur[..extent];
+    let (hash_slice, hash_expected) = match inner_local {
+        Some((inner_start, inner_expected)) => (&term[inner_start..], inner_expected),
+        None => (term, expected),
+    };
+    verify_local_ext_hash(seed, hash_slice, hash_expected)?;
     let mut v131 = Vec::with_capacity(1 + term.len());
     v131.push(ETF_VERSION_MAGIC);
     v131.extend_from_slice(term);
@@ -1568,6 +1603,7 @@ fn check_safe_node(
 /// walked without decoding it. With `safe_atoms`, every atom the term names
 /// must already exist, as `binary_to_term(Bin, [safe])` requires. A term
 /// longer than `max_bytes` is `system_limit`.
+#[cfg(test)]
 fn term_extent(
     body: &[u8],
     safe_atoms: Option<&AtomTable>,
@@ -1575,11 +1611,26 @@ fn term_extent(
     max_containers: usize,
     local: bool,
 ) -> Result<usize, CoreEtfErr> {
+    term_extent_with_local(body, safe_atoms, max_bytes, max_containers, local)
+        .map(|(extent, _)| extent)
+}
+
+/// Like [`term_extent`], also returning `(hash_start, expected_hash)` for the
+/// last `TAG_LOCAL_EXT` (`121`) encountered inside `body`, matching OTP's
+/// single `(hash_start, expected_hash)` cursor in `external.c` `decoded_size`.
+fn term_extent_with_local(
+    body: &[u8],
+    safe_atoms: Option<&AtomTable>,
+    max_bytes: usize,
+    max_containers: usize,
+    local: bool,
+) -> Result<(usize, Option<(usize, u32)>), CoreEtfErr> {
     let atoms = safe_atoms;
     let eff_max_bytes = max_bytes.min(MAX_ETF_BYTES);
     let mut pos = 0usize;
     let mut pending_terms = 1usize;
     let mut local_ext_depth = 0usize;
+    let mut last_local_ext: Option<(usize, u32)> = None;
     let max_pending = max_containers.saturating_add(1);
 
     while pending_terms > 0 {
@@ -1802,7 +1853,8 @@ fn term_extent(
                 if local_ext_depth > MAX_LOCAL_EXT_NESTING {
                     return Err(CoreEtfErr::BadArg);
                 }
-                let _ = safe_read_slice(body, &mut pos, 4)?;
+                let expected = safe_read_u32_be(body, &mut pos)?;
+                last_local_ext = Some((pos, expected));
                 pending_terms = pending_terms
                     .checked_add(1)
                     .ok_or(CoreEtfErr::SystemLimit)?;
@@ -1816,7 +1868,7 @@ fn term_extent(
             return Err(CoreEtfErr::SystemLimit);
         }
     }
-    Ok(pos)
+    Ok((pos, last_local_ext))
 }
 
 // ============================================================================
@@ -2409,6 +2461,48 @@ mod tests {
         .expect("double LOCAL_EXT should decode");
         assert_eq!(slab.root.as_small(), Some(42));
         assert_eq!(used, 1 + 5 + 5 + payload.len());
+
+        // Nested `TAG_LOCAL_EXT` inside an outer tuple (`<<131, 104, 1, 121, H:32, 97, 42>>`)
+        // verifies `H` over `<<97, 42>>` when `local_hash_seed` is set and rejects a bad hash
+        // or missing `local_hash_seed`, matching OTP 29 `external.c` `decoded_size`.
+        let mut tuple_nested = vec![ETF_VERSION_MAGIC, TAG_SMALL_TUPLE_EXT, 1, TAG_LOCAL_EXT];
+        tuple_nested.extend_from_slice(&hash_bytes);
+        tuple_nested.extend_from_slice(&payload);
+        let (tuple_slab, tuple_used) = binary_to_term_to_detached_with_opts(
+            &tuple_nested,
+            ctx,
+            CoreBinaryToTermOpts {
+                local_hash_seed: Some(seed),
+                ..Default::default()
+            },
+        )
+        .expect("tuple containing nested LOCAL_EXT should decode");
+        assert_eq!(tuple_used, tuple_nested.len());
+        assert_eq!(tuple_slab.root.tag(), dreamvm_core_word::TAG_TUPLE);
+
+        assert_eq!(
+            binary_to_term_to_detached_with_opts(
+                &tuple_nested,
+                ctx,
+                CoreBinaryToTermOpts::default()
+            )
+            .err(),
+            Some(CoreEtfErr::BadArg)
+        );
+        let mut bad_tuple_nested = tuple_nested.clone();
+        bad_tuple_nested[4] ^= 0x01;
+        assert_eq!(
+            binary_to_term_to_detached_with_opts(
+                &bad_tuple_nested,
+                ctx,
+                CoreBinaryToTermOpts {
+                    local_hash_seed: Some(seed),
+                    ..Default::default()
+                },
+            )
+            .err(),
+            Some(CoreEtfErr::BadArg)
+        );
 
         // Excessive `TAG_LOCAL_EXT` nesting fails cleanly with `BadArg`.
         let mut deep = Vec::new();

@@ -52,7 +52,7 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 7;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -375,6 +375,7 @@ pub struct PrevalidatedBootImage {
     active_export_stubs: HashSet<(u32, u32, u8)>,
     fun_entries: Vec<((u32, [u8; 16]), u32)>,
     fun_identities: Vec<(u32, FunIdentity)>,
+    retired_lambdas: Vec<(u32, Arc<dreamvm_core_code::RetiredLambdas>)>,
     literal_words: WordsBacking,
     literal_blocks: Vec<(usize, usize, Vec<ColdHandleId>)>,
     persistent_terms: Vec<PersistentSnapshotEntry>,
@@ -1008,6 +1009,23 @@ impl PrevalidatedBootImage {
             }
         }
 
+        write_u32(out, self.retired_lambdas.len() as u32);
+        for (mod_id, rl) in &self.retired_lambdas {
+            write_u32(out, *mod_id);
+            write_u32(out, rl.module);
+            out.extend_from_slice(&rl.md5);
+            write_u32(out, rl.lambdas.len() as u32);
+            for d in &rl.lambdas {
+                write_u32(out, d.fun_atom);
+                out.push(d.arity);
+                out.extend_from_slice(&d.num_free.to_le_bytes());
+                write_u32(out, d.entry_pc);
+                write_u32(out, d.index);
+                write_u32(out, d.old_index);
+                write_u32(out, d.old_uniq);
+            }
+        }
+
         write_u32(out, self.literal_blocks.len() as u32);
         for (base, len, cids) in &self.literal_blocks {
             write_u32(out, *base as u32);
@@ -1191,10 +1209,12 @@ impl PrevalidatedBootImage {
 
         let fe_len = cur.read_len(24)?;
         let mut fun_entries = Vec::with_capacity(fe_len);
+        let mut fun_entry_ids = HashSet::with_capacity(fe_len);
         for _ in 0..fe_len {
             let m = cur.read_u32()?;
             let uniq = cur.read_arr16()?;
             let id = cur.read_u32()?;
+            fun_entry_ids.insert(id);
             fun_entries.push(((m, uniq), id));
         }
 
@@ -1202,7 +1222,7 @@ impl PrevalidatedBootImage {
         let mut fun_identities = Vec::with_capacity(fi_len);
         for _ in 0..fi_len {
             let mod_id = cur.read_u32()?;
-            if module_generations.get(mod_id as usize) != Some(&true) {
+            if (mod_id as usize) >= max_mod_id {
                 return Err(SnapshotDecodeError::CorruptPayload(format!(
                     "fun identity generation {mod_id} has no module record"
                 )));
@@ -1226,6 +1246,60 @@ impl PrevalidatedBootImage {
                     lambdas: lambdas.into_boxed_slice(),
                 },
             ));
+        }
+
+        let rl_len = cur.read_len(28)?;
+        let mut retired_lambdas = Vec::with_capacity(rl_len);
+        let mut retired_lambda_ids = HashSet::with_capacity(rl_len);
+        for _ in 0..rl_len {
+            let mod_id = cur.read_u32()?;
+            if (mod_id as usize) >= max_mod_id {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "retired lambda generation {mod_id} exceeds the module table"
+                )));
+            }
+            let module = cur.read_u32()?;
+            let md5 = cur.read_arr16()?;
+            let l_len = cur.read_len(23)?;
+            let mut descs = Vec::with_capacity(l_len);
+            for _ in 0..l_len {
+                let fun_atom = cur.read_u32()?;
+                let arity = cur.read_u8()?;
+                let num_free = u16::from_le_bytes([cur.read_u8()?, cur.read_u8()?]);
+                let entry_pc = cur.read_u32()?;
+                let index = cur.read_u32()?;
+                let old_index = cur.read_u32()?;
+                let old_uniq = cur.read_u32()?;
+                descs.push(dreamvm_core_code::LambdaDesc {
+                    fun_atom,
+                    arity,
+                    num_free,
+                    entry_pc,
+                    index,
+                    old_index,
+                    old_uniq,
+                });
+            }
+            retired_lambda_ids.insert(mod_id);
+            retired_lambdas.push((
+                mod_id,
+                Arc::new(dreamvm_core_code::RetiredLambdas {
+                    module,
+                    md5,
+                    lambdas: descs.into_boxed_slice(),
+                }),
+            ));
+        }
+
+        for &(mod_id, _) in &fun_identities {
+            if module_generations.get(mod_id as usize) != Some(&true)
+                && !fun_entry_ids.contains(&mod_id)
+                && !retired_lambda_ids.contains(&mod_id)
+            {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "fun identity generation {mod_id} has no module record"
+                )));
+            }
         }
 
         let lb_len = cur.read_len(12)?;
@@ -1384,6 +1458,7 @@ impl PrevalidatedBootImage {
             active_export_stubs,
             fun_entries,
             fun_identities,
+            retired_lambdas,
             literal_words: WordsBacking::Static(&[]),
             literal_blocks,
             persistent_terms,
@@ -1696,6 +1771,7 @@ impl VmIsolate {
             active_export_stubs: cs_snap.active_export_stubs,
             fun_entries: cs_snap.fun_entries,
             fun_identities: cs_snap.fun_identities,
+            retired_lambdas: cs_snap.retired_lambdas,
             literal_words: WordsBacking::Shared(Arc::from(cs_snap.literal_words)),
             literal_blocks: cs_snap.literal_blocks,
             persistent_terms: cs_snap.persistent_terms,
@@ -1763,7 +1839,7 @@ impl VmIsolate {
     }
 
     /// Instantiates a [`crate::VmIsolate`] from `image` with explicit [`crate::VmIsolateConfig`]
-    /// and an optional VM-wide `max_memory` byte ceiling (enforced via `IsolateMemoryQuota`
+    /// and an optional VM-wide `max_memory` byte ceiling (enforced via `CoreVmSubsystems::memory_quota`
     /// without imposing sandbox I/O realm restrictions).
     ///
     /// # Errors
@@ -1777,24 +1853,14 @@ impl VmIsolate {
         if config.seed == VmIsolateConfig::DEFAULT_SEED {
             config.seed = fresh_os_csprng_u64();
         }
-        let isolate_cfg = max_memory.map(|max_mem| {
-            let max_total = usize::try_from(max_mem).unwrap_or(usize::MAX);
-            crate::isolate::IsolateConfig::new(crate::isolate::IsolateId(0))
-                .with_max_delta_atoms(usize::MAX)
-                .with_memory_quota(dreamvm_core_heap::quota::IsolateMemoryQuota {
-                    max_total_bytes: max_total,
-                    ..dreamvm_core_heap::quota::IsolateMemoryQuota::unlimited()
-                })
-                .with_io_realm(crate::isolate::VirtualIoRealm {
-                    clock_entropy: crate::isolate::ClockEntropyProvider::HostDefault,
-                    ..crate::isolate::VirtualIoRealm::default()
-                })
-        });
+        let vm_quota =
+            max_memory.map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes);
         let atom_limit = config.atom_limit.0;
         Self::restore_from_snapshot_impl(
             image,
             config,
-            isolate_cfg,
+            None,
+            vm_quota,
             Some(atom_limit),
             false,
             &[],
@@ -1804,32 +1870,6 @@ impl VmIsolate {
             crate::core_vm::IsolateBootError::SnapshotDecode(e) => e,
             other => SnapshotDecodeError::RehydrateFailed(other.to_string()),
         })
-    }
-
-    /// Checks any configured VM-wide memory ceiling (either direct `memory_quota` or a
-    /// snapshot-restored `max_memory` isolate quota account).
-    ///
-    /// # Errors
-    /// Returns `Err((used_bytes, limit_bytes))` when live memory exceeds the configured limit.
-    #[doc(hidden)]
-    pub fn check_effective_memory_limit(&self) -> Result<(), (u64, u64)> {
-        self.check_memory_limit()?;
-        if self.memory_quota().is_none()
-            && let Some(st) = self.isolate_state()
-        {
-            let q = &st.quota_account;
-            let limit = q.quota().max_total_bytes;
-            if limit < usize::MAX {
-                let used = q.total_live_bytes();
-                if used > limit {
-                    return Err((used as u64, limit as u64));
-                }
-                if q.is_terminated_by_quota() {
-                    return Err((used.max(limit.saturating_add(1)) as u64, limit as u64));
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn restore_from_snapshot_inner(
@@ -1864,6 +1904,7 @@ impl VmIsolate {
             image,
             config,
             isolate_cfg,
+            None,
             explicit_atom_limit,
             preload_boot_support,
             host_beam_modules,
@@ -1871,10 +1912,12 @@ impl VmIsolate {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn restore_from_snapshot_impl(
         image: &PrevalidatedBootImage,
         config: VmIsolateConfig,
         isolate_cfg: Option<crate::isolate::IsolateConfig>,
+        vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
         explicit_atom_limit: Option<dreamvm_core_word::AtomLimit>,
         preload_boot_support: bool,
         host_beam_modules: &[(Vec<u8>, String)],
@@ -1909,10 +1952,12 @@ impl VmIsolate {
             let (at, st) = crate::isolate::build_isolate_atoms_and_state(frozen_atoms, iso);
             (at, Some(st))
         } else {
-            let at = Arc::new(AtomTable::with_frozen_base_and_limit(
-                frozen_atoms,
-                effective_limit,
-            ));
+            let at = dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
+                Arc::new(AtomTable::with_frozen_base_and_limit(
+                    frozen_atoms,
+                    effective_limit,
+                ))
+            });
             (at, None)
         };
 
@@ -1921,7 +1966,7 @@ impl VmIsolate {
             if let Some(ref st) = isolate_state {
                 st.enter_scope(f)
             } else {
-                f()
+                dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), f)
             }
         };
 
@@ -2025,6 +2070,7 @@ impl VmIsolate {
                 active_export_stubs: &image.active_export_stubs,
                 fun_entries: &image.fun_entries,
                 fun_identities: &image.fun_identities,
+                retired_lambdas: &image.retired_lambdas,
                 literal_source: image.literal_words.to_literal_source(),
                 literal_blocks,
                 persistent_terms: &image.persistent_terms,
@@ -2147,7 +2193,9 @@ impl VmIsolate {
                 .unwrap_or(1);
             let mut effective_cfg = config.clone();
             effective_cfg.schedulers = effective_cfg.schedulers.max(max_actor_sched);
-            effective_cfg.multi_threaded = false;
+            if is_isolate {
+                effective_cfg.multi_threaded = false;
+            }
 
             let cs_arc = Arc::new(cs);
             let mut sim = SimCluster::with_code_and_atoms(
@@ -2233,6 +2281,16 @@ impl VmIsolate {
             sim.seed_initial_clock_ms(now_ms);
             sim.restore_snapshot_actors(restored_actors, &image.registered_names);
 
+            if let Some(ref q) = vm_quota {
+                let proc_table = sim.dir.process_table_bytes().0;
+                let atom_alloc = atoms.memory().allocated;
+                q.record_cat_alloc(
+                    dreamvm_core_heap::quota::QuotaCategory::Processes,
+                    proc_table,
+                );
+                q.record_cat_alloc(dreamvm_core_heap::quota::QuotaCategory::Atom, atom_alloc);
+            }
+
             let mut vm = Self::assemble_from_restored_parts(
                 sim,
                 Arc::clone(&atoms),
@@ -2243,6 +2301,7 @@ impl VmIsolate {
                 effective_cfg,
                 image.kernel_io_ready,
                 isolate_state.clone(),
+                vm_quota.clone(),
             );
             if preload_boot_support {
                 vm.preload_boot_support_modules()?;
@@ -3246,7 +3305,7 @@ mod tests {
         write_u32(&mut envelope, 0); // Lambdas
         // Empty remaining collections, unset flags and options, the default
         // `system_logger`, and zero ETS next ID.
-        envelope.extend_from_slice(&[0; 5 * 4 + 7 + 8 + 3 * 4 + 8 + 3 * 4]);
+        envelope.extend_from_slice(&[0; 6 * 4 + 7 + 8 + 3 * 4 + 8 + 3 * 4]);
         envelope
     }
 

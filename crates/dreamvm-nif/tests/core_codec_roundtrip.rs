@@ -1019,6 +1019,77 @@ fn cross_vm_owned_term_rewrites_cold_handles_and_externalizes_foreign_identities
             assert_eq!(hdr & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
         })
         .unwrap();
+
+    // 3. Capture `owned_b` in VM B WITHOUT `with_vm_arcs`, then encode back into VM A:
+    //    externalized `node_a@host` PID, Port, Ref, and live cold handle internalize back
+    //    into VM A's native local representations!
+    let owned_b = owner_b
+        .with_turn_read(root_b, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms_b, &scratch)
+                .with_shared_cold_table(&res_b)
+                .with_node_table(&nodes_b)
+                .with_local_node(&node_b_atom, 2);
+            OwnedTerm::decode_beam(&dec, bw).unwrap()
+        })
+        .unwrap();
+    let mut owner_back = RegionOwner::with_capacity(256, 32);
+    let (root_back, ov_back) = owner_back
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms_a)
+                .with_shared_cold_table(&res_a)
+                .with_node_table(&nodes_a)
+                .with_local_node("node_a@host", 1);
+            owned_b.encode_beam(&mut sink).unwrap()
+        })
+        .unwrap();
+    assert!(ov_back.is_none());
+    assert!(
+        !owner_back.cold.is_empty(),
+        "live cold handle returning to its home VM must reunite with custody"
+    );
+    owner_back
+        .with_turn_read(root_back, |read, bw| {
+            let tup_idx = bw.raw().ptr_index();
+            let slice = read.space_slice(bw.raw().0);
+            let r_raw = slice[tup_idx + 1];
+            let pid_raw = slice[tup_idx + 2];
+            let port_raw = slice[tup_idx + 3];
+            let ref_raw = slice[tup_idx + 4];
+            assert!(
+                read_cold_handle(read, BrandWord::from_raw_unchecked_brand(r_raw)).is_some(),
+                "home-VM resource reference must reunite with HDR_COLD_HANDLE"
+            );
+            assert!(
+                pid_raw.as_pid().is_some(),
+                "home-VM PID must internalize to immediate"
+            );
+            assert!(
+                port_raw.as_port().is_some(),
+                "home-VM Port must internalize to immediate"
+            );
+            let ref_hdr = read.space_slice(ref_raw.0)[ref_raw.ptr_index()].0;
+            assert_eq!(ref_hdr & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
+        })
+        .unwrap();
+
+    // 4. `TurnDecoder::with_shared_cold_table` without `with_vm_arcs` still retains the
+    //    originating `SharedColdResourceTable` on `OwnedTerm` rather than falling back to
+    //    a foreign `fallback_resources` table.
+    let owned_no_arcs = owner_a
+        .with_turn_read(root_a, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms_a, &scratch)
+                .with_shared_cold_table(&res_a)
+                .with_node_table(&nodes_a)
+                .with_local_node(&node_a_atom, 1);
+            OwnedTerm::decode_beam(&dec, bw).unwrap()
+        })
+        .unwrap();
+    let (dec_res, _, _, _): (CoreResource<Payload>, ErlyPid, ErlyPort, ErlyRef) = owned_no_arcs
+        .decode_with_tables(&atoms_b, Some(&res_b), Some(&nodes_b), &node_b_atom, 2)
+        .unwrap();
+    assert_eq!(dec_res.with_value(|p| p.0).unwrap(), 11);
 }
 
 #[test]

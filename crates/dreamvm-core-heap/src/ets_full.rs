@@ -1702,11 +1702,12 @@ impl FixedTombstoneKey {
                 boxed_row: None,
             }
         } else {
+            let (key_row, extracted_word) = row.extract_key_only_pivot(key_word);
             Self {
                 key_hash,
                 inline_key,
-                key_word,
-                boxed_row: Some(row.clone()),
+                key_word: extracted_word,
+                boxed_row: Some(key_row),
             }
         }
     }
@@ -1738,7 +1739,7 @@ impl FixedTombstoneKey {
 enum SetSlot {
     Empty,
     Tombstone,
-    FixedTombstone(Box<FixedTombstoneKey>),
+    FixedTombstone(FixedTombstoneKey),
     Occupied(SetEntry),
 }
 
@@ -2031,11 +2032,14 @@ impl SetShard {
     }
 
     fn maybe_grow(&mut self, atoms: Option<&AtomTable>) {
-        if (self.len + self.tombstones + 1) * 2 > self.slots.len() {
+        if (self.len + self.tombstones + 1) * 2 > self.slots.len()
+            || !self.fixed_overflow.is_empty()
+        {
+            let min_cap = (self.len.saturating_add(1) * 2).next_power_of_two().max(16);
             let next_cap = if (self.len + 1) * 4 <= self.slots.len() {
-                self.slots.len()
+                self.slots.len().max(min_cap)
             } else {
-                (self.slots.len() * 2).max(16)
+                (self.slots.len() * 2).max(min_cap)
             };
             self.rehash(next_cap, atoms);
         }
@@ -2261,7 +2265,7 @@ impl SetShard {
                     entry.key_word,
                     &entry.row,
                 );
-                *slot = SetSlot::FixedTombstone(Box::new(ft));
+                *slot = SetSlot::FixedTombstone(ft);
             }
             self.len -= 1;
             if in_overflow {
@@ -2288,7 +2292,7 @@ struct BagEntry {
 enum BagSlot {
     Empty,
     Tombstone,
-    FixedTombstone(Box<FixedTombstoneKey>),
+    FixedTombstone(FixedTombstoneKey),
     Occupied(BagEntry),
 }
 
@@ -2529,10 +2533,13 @@ impl BagShard {
     }
 
     fn grow_or_rehash(&mut self) {
+        let min_cap = (self.key_count.saturating_add(1) * 2)
+            .next_power_of_two()
+            .max(16);
         let next_cap = if (self.key_count + 1) * 4 <= self.slots.len() {
-            self.slots.len()
+            self.slots.len().max(min_cap)
         } else {
-            (self.slots.len() * 2).max(16)
+            (self.slots.len() * 2).max(min_cap)
         };
         self.rehash(next_cap);
     }
@@ -2778,12 +2785,12 @@ impl BagShard {
         }
         let fixed_tomb = if kept == 0 && fixed {
             entry.rows.first().map(|first| {
-                Box::new(FixedTombstoneKey::from_entry(
+                FixedTombstoneKey::from_entry(
                     entry.key_hash,
                     entry.inline_key,
                     entry.key_word,
                     first,
-                ))
+                )
             })
         } else {
             None
@@ -2831,7 +2838,7 @@ impl BagShard {
                     entry.key_word,
                     first,
                 );
-                *slot = BagSlot::FixedTombstone(Box::new(ft));
+                *slot = BagSlot::FixedTombstone(ft);
             }
             let words: usize = entry.rows.iter().map(|r| r.words.len()).sum();
             self.key_count -= 1;

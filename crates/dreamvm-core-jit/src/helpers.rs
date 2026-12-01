@@ -2265,6 +2265,14 @@ pub extern "C" fn rt_exec_complex(
                             )
                         });
                     if send_blocked {
+                        if let Some(atoms) = env.atoms {
+                            dreamvm_core_exec::beam_ops::notify_sandbox_mfa_denied(
+                                atoms,
+                                dreamvm_core_word::ATOM_ERLANG,
+                                send,
+                                2,
+                            );
+                        }
                         return dreamvm_core_exec::beam_ops::raise_bif_error_frames(
                             env,
                             pc,
@@ -2272,7 +2280,7 @@ pub extern "C" fn rt_exec_complex(
                             RawWord::atom(dreamvm_core_word::ATOM_UNDEF),
                             (dreamvm_core_word::ATOM_ERLANG, send),
                             &[dst_pid, msg],
-                            Some("erl_erts_errors"),
+                            None,
                             None,
                             false,
                         );

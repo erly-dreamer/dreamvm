@@ -1234,25 +1234,27 @@ fn snapshot_restore_advances_monotonic_watermark_and_enforces_max_memory() {
             );
 
             // Restore with tight `max_memory` ceiling via `from_snapshot_with_config_and_memory_limit`
-            // and verify `check_effective_memory_limit()` reports overflow when exceeded.
+            // (and multi-threaded scheduler pool) and verify `check_memory_limit()` reports overflow.
             let mut limited = VmIsolate::from_snapshot_with_config_and_memory_limit(
                 &image,
                 dreamvm_host_runtime::core_vm::VmIsolateConfig {
-                    schedulers: 1,
-                    multi_threaded: false,
+                    schedulers: 2,
+                    multi_threaded: true,
                     ..dreamvm_host_runtime::core_vm::VmIsolateConfig::default()
                 },
                 Some(64 * 1024),
             )
             .expect("restore with max_memory");
+            assert!(limited.config().multi_threaded);
+            assert!(limited.sim_cluster_ref().is_none());
             let _ = limited.run_scheduled_etf(
                 "snap_mono_limit_probe",
                 "alloc_big_binary",
                 &[Term::Integer(512 * 1024)],
             );
             assert!(
-                limited.check_effective_memory_limit().is_err(),
-                "snapshot-restored VM with max_memory=64 KiB must enforce ceiling via check_effective_memory_limit"
+                limited.check_memory_limit().is_err(),
+                "snapshot-restored VM with max_memory=64 KiB must enforce ceiling via check_memory_limit"
             );
         })
         .expect("spawn test thread")

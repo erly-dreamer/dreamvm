@@ -1305,6 +1305,41 @@ impl ActiveIsolateState {
     }
 }
 
+pub(crate) fn mfa_denied_audit_event(module: &str, function: &str, arity: u8) -> AuditEvent {
+    match (module, function, arity) {
+        ("file" | "prim_file" | "filelib" | "file_io_server" | "disk_log", _, _) => {
+            AuditEvent::VfsDenied {
+                op: format!("{module}:{function}/{arity}"),
+                path: String::new(),
+            }
+        }
+        (
+            "gen_tcp" | "gen_udp" | "gen_sctp" | "inet" | "prim_inet" | "socket" | "prim_socket"
+            | "net" | "prim_net" | "ssl" | "httpc" | "erl_epmd" | "net_kernel" | "net_adm",
+            _,
+            _,
+        ) => AuditEvent::NetEgressDenied {
+            op: format!("{module}:{function}/{arity}"),
+            target: String::new(),
+        },
+        ("os", "cmd", _) | ("erlang", "open_port", _) => AuditEvent::PortDenied {
+            kind: format!("{module}:{function}/{arity}"),
+            target: String::new(),
+        },
+        ("erlang", f, _) if f.starts_with("port_") || f == "ports" => AuditEvent::PortDenied {
+            kind: format!("{module}:{function}/{arity}"),
+            target: String::new(),
+        },
+        ("erlang", "load_nif", _) => AuditEvent::NifLoadRejected {
+            path: format!("{module}:{function}/{arity}"),
+        },
+        _ => AuditEvent::CodeLoadRejected {
+            module: module.to_owned(),
+            reason: format!("sandbox_surface_denied:{module}:{function}/{arity}"),
+        },
+    }
+}
+
 pub(crate) fn build_isolate_atoms_and_state(
     frozen_base: Arc<FrozenAtomBase>,
     config: IsolateConfig,
@@ -1343,9 +1378,11 @@ pub(crate) fn build_isolate_atoms_and_state(
     });
 
     if config.audit_sink.is_some() {
-        let state = Arc::downgrade(&state);
+        let audit_state = Arc::downgrade(&state);
         quota_account.set_audit_hook(Some(Arc::new(move |ev| {
-            let Some(state) = state.upgrade() else { return };
+            let Some(state) = audit_state.upgrade() else {
+                return;
+            };
             state.emit_audit(match ev {
                 IsolateQuotaAuditEvent::MemorySoftWatermark {
                     used_bytes,
@@ -1375,6 +1412,13 @@ pub(crate) fn build_isolate_atoms_and_state(
                     limit,
                 },
             });
+        })));
+        let mfa_state = Arc::downgrade(&state);
+        quota_account.set_mfa_deny_audit_hook(Some(Arc::new(move |module, function, arity| {
+            let Some(state) = mfa_state.upgrade() else {
+                return;
+            };
+            state.emit_audit(mfa_denied_audit_event(module, function, arity));
         })));
     }
 

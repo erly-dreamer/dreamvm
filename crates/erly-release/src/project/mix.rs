@@ -408,7 +408,8 @@ fn def_list<'a>(code: &'a str, name: &str) -> Option<&'a str> {
             let inner = leading_list(trimmed)?;
             let after = &trimmed[inner.len() + 2..];
             let rest_of_line = after.split(['\n', '\r', ';']).next().unwrap_or("");
-            return rest_of_line.trim().is_empty().then_some(inner);
+            let rest_trimmed = rest_of_line.trim();
+            return (rest_trimmed.is_empty() || rest_trimmed.starts_with('#')).then_some(inner);
         }
         // Another arity or clause; keep looking.
     }

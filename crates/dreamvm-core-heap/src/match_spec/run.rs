@@ -65,6 +65,7 @@ pub(crate) enum Stop {
 /// Why a function call did not produce a value.
 enum Bad {
     Error,
+    Unsupported(&'static str),
 }
 
 type Eval = Result<RawWord, Stop>;
@@ -354,6 +355,7 @@ impl State<'_, '_> {
         match call {
             Ok(v) => Ok(v),
             Err(Bad::Error) => self.failed(),
+            Err(Bad::Unsupported(what)) => Err(Stop::Unsupported(what)),
         }
     }
 
@@ -934,7 +936,10 @@ impl State<'_, '_> {
                 if !self.is_fun(x) {
                     return Ok(boolean(false));
                 }
-                Ok(boolean(self.fun_arity(x) == Some(expected)))
+                let arity = self
+                    .fun_arity(x)
+                    .ok_or(Bad::Unsupported("is_function/2 without fun table"))?;
+                Ok(boolean(arity == expected))
             }
             Bif::IsRecord => self.is_record(x, y, args[2]),
             Bif::Abs => {

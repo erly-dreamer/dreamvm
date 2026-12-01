@@ -1185,7 +1185,9 @@ impl CoreEtsTable {
             let (ops, is_list) =
                 parse_counter_ops_syntax(heap, op_arg, self.keypos_1based, default_pos)?;
             let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
-            let _quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let _quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota()
+                && !self.table.member_in_heap(heap, key)
+            {
                 let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, patched);
                 let res = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
                     acct.try_reserve_ets_bytes(est)
@@ -2353,7 +2355,7 @@ impl CoreEtsRegistry {
             }
         }
 
-        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        let _byte_quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota() {
             let est = estimate_new_table_bytes(
                 opts.table_type,
                 opts.access,
@@ -2361,14 +2363,16 @@ impl CoreEtsRegistry {
                 effective_wc,
                 effective_dc,
             );
-            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                acct.enforce_ets_bytes(est)
-            })
-            .unwrap_or(true);
-            if !ok {
+            let res = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.try_reserve_ets_bytes(est)
+            });
+            if let Some(None) = res {
                 return Err(HeapErr::SystemLimit);
             }
-        }
+            res.flatten()
+        } else {
+            None
+        };
         // Acquire the isolate table-count reservation outside `self.inner.write()` so any
         // synchronous quota audit hook never executes under the ETS directory guard.
         // On a subsequent race failure below, `Drop` releases the reservation automatically.

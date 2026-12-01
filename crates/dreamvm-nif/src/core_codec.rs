@@ -1170,10 +1170,17 @@ pub trait TermSink {
         fallback_node_table()
     }
 
+    /// Borrow the sink's attached [`SharedColdResourceTable`], if any.
+    #[inline(always)]
+    fn shared_cold_table(&self) -> Option<&SharedColdResourceTable> {
+        None
+    }
+
     /// Identity of the sink's attached [`SharedColdResourceTable`], if any.
     #[inline(always)]
     fn shared_cold_table_id(&self) -> Option<usize> {
-        None
+        self.shared_cold_table()
+            .map(SharedColdResourceTable::table_id)
     }
 
     /// Allocate a `TAG_BOXED` multi-word sequence (such as `HDR_LOCAL_REF` or `HDR_EXTERNAL_ID`).
@@ -1706,9 +1713,9 @@ impl TermSink for HeapMutSink<'_, '_> {
     }
 
     #[inline(always)]
-    fn shared_cold_table_id(&self) -> Option<usize> {
+    fn shared_cold_table(&self) -> Option<&SharedColdResourceTable> {
         match self.resources {
-            ColdTableMut::Shared(table) => Some(table.table_id()),
+            ColdTableMut::Shared(table) => Some(table),
             ColdTableMut::Exclusive(_) | ColdTableMut::None => None,
         }
     }
@@ -1971,9 +1978,9 @@ impl TermSink for BifCtxSink<'_, '_> {
     }
 
     #[inline(always)]
-    fn shared_cold_table_id(&self) -> Option<usize> {
+    fn shared_cold_table(&self) -> Option<&SharedColdResourceTable> {
         match self.resources {
-            ColdTableMut::Shared(table) => Some(table.table_id()),
+            ColdTableMut::Shared(table) => Some(table),
             ColdTableMut::Exclusive(_) | ColdTableMut::None => None,
         }
     }
@@ -4363,7 +4370,14 @@ impl OwnedTerm {
         T: for<'a> BeamDecode<'a>,
     {
         let atoms = self.inner.atoms.as_ref().unwrap_or(fallback_atoms);
-        let resources = self.inner.resources.as_ref().or(fallback_resources);
+        let resources = self.inner.resources.as_ref().or_else(|| {
+            self.inner
+                .slab
+                .cold_refs
+                .is_empty()
+                .then_some(fallback_resources)
+                .flatten()
+        });
         let nodes = self.inner.nodes.as_ref().or(fallback_nodes);
         let scratch = TurnByteScratch::new();
         self.inner.slab.with_turn_read(&[], |read, root| {
@@ -4580,6 +4594,19 @@ trait TermRemap {
     fn foreign_local_node(&mut self) -> Result<Option<NodeSlot>, CoreEncodeError> {
         Ok(None)
     }
+
+    /// Whether `src_slot` in the source's node table resolves to the destination's
+    /// own `(local_node, creation)`, allowing `HDR_EXTERNAL_ID` values to be
+    /// internalized back into local immediate/boxed identities.
+    fn is_target_local_node(&self, _src_slot: NodeSlot) -> bool {
+        false
+    }
+
+    /// Destination [`SharedColdResourceTable`] used to reunite an internalized
+    /// reference with its live cold handle custody when available.
+    fn target_cold_table(&self) -> Option<&SharedColdResourceTable> {
+        None
+    }
 }
 
 impl<F: FnMut(u32) -> Result<RawWord, CoreEncodeError>> TermRemap for F {
@@ -4742,12 +4769,63 @@ fn copy_turn_read_to_slab_remapped(
                     external_ref_words(slot, &numbers).map_err(|_| CoreEncodeError::SystemLimit)?;
                 return Ok(push_boxed(owner, ext.as_words()));
             }
-        } else if subtag == HDR_EXTERNAL_ID && (HeaderWord(hdr).flags() & 0b11) == EXT_ID_KIND_REF {
-            let (slot, ids, len) = external_ref_parts(obj).ok_or(CoreEncodeError::SystemLimit)?;
-            let new_slot = remap.node(slot)?;
-            let ext = external_ref_words(new_slot, &ids[..len])
-                .map_err(|_| CoreEncodeError::SystemLimit)?;
-            return Ok(push_boxed(owner, ext.as_words()));
+        } else if subtag == HDR_EXTERNAL_ID {
+            let kind = HeaderWord(hdr).flags() & 0b11;
+            match kind {
+                EXT_ID_KIND_PID => {
+                    let slot = NodeSlot(HeaderWord(hdr).payload() as u32);
+                    let w1 = obj.get(1).ok_or(CoreEncodeError::SystemLimit)?.0;
+                    if remap.is_target_local_node(slot)
+                        && let Some(local_w) =
+                            RawWord::local_pid_from_numbers(w1 as u32, (w1 >> 32) as u32)
+                    {
+                        return Ok(local_w);
+                    }
+                }
+                EXT_ID_KIND_PORT => {
+                    let slot = NodeSlot(HeaderWord(hdr).payload() as u32);
+                    let w1 = obj.get(1).ok_or(CoreEncodeError::SystemLimit)?.0;
+                    if remap.is_target_local_node(slot)
+                        && let Some(local_w) = RawWord::port_from_number(w1)
+                    {
+                        return Ok(local_w);
+                    }
+                }
+                EXT_ID_KIND_REF => {
+                    let (slot, ids, len) =
+                        external_ref_parts(obj).ok_or(CoreEncodeError::SystemLimit)?;
+                    if remap.is_target_local_node(slot) && len <= 3 {
+                        let numbers = [
+                            ids.first().copied().unwrap_or(0),
+                            ids.get(1).copied().unwrap_or(0),
+                            ids.get(2).copied().unwrap_or(0),
+                        ];
+                        let from = owner.young_top;
+                        let target_cold = remap.target_cold_table();
+                        if let Some((Some(mut local_w), ov)) = owner.with_heap_mut(|h| {
+                            dreamvm_core_heap::etf_wire::alloc_local_ref_from_numbers(
+                                h,
+                                numbers,
+                                target_cold,
+                            )
+                        }) {
+                            if let Some(overflow) = ov {
+                                owner.absorb_overflow(
+                                    overflow,
+                                    from,
+                                    core::slice::from_mut(&mut local_w),
+                                );
+                            }
+                            return Ok(local_w);
+                        }
+                    }
+                    let new_slot = remap.node(slot)?;
+                    let ext = external_ref_words(new_slot, &ids[..len])
+                        .map_err(|_| CoreEncodeError::SystemLimit)?;
+                    return Ok(push_boxed(owner, ext.as_words()));
+                }
+                _ => {}
+            }
         }
         owner.reserve_young(layout.total_words);
         let dst = owner.young_top;
@@ -5102,6 +5180,8 @@ struct DecodeRemap<'a> {
     atoms: Option<(&'a AtomTable, &'a AtomTable)>,
     /// The decoder's node table, when node slots move to the codec's.
     nodes: Option<&'a NodeIdentityTable>,
+    /// Whether `HDR_COLD_HANDLE` entries are backed by a shared cold table.
+    preserve_cold: bool,
 }
 
 impl TermRemap for DecodeRemap<'_> {
@@ -5123,6 +5203,10 @@ impl TermRemap for DecodeRemap<'_> {
     fn target_atoms(&self) -> Option<&AtomTable> {
         self.atoms.map(|(_, to)| to)
     }
+
+    fn preserve_cold_handles(&self) -> bool {
+        self.preserve_cold
+    }
 }
 
 /// Writes an [`OwnedTerm`] into a sink whose atom, node, resource, or local
@@ -5131,8 +5215,10 @@ struct SinkRemap<'a, S> {
     sink: &'a mut S,
     /// The term's own atom table, when its atom ids are not the sink's.
     atoms: Option<&'a AtomTable>,
-    /// The term's node table, when its node slots are not the sink's.
-    nodes: Option<&'a NodeIdentityTable>,
+    /// The term's source node table.
+    src_nodes: &'a NodeIdentityTable,
+    /// Whether `src_nodes` differs from `sink.node_table()`.
+    remap_nodes: bool,
     /// Whether `HDR_COLD_HANDLE` entries belong to `sink`'s resource table.
     same_resources: bool,
     /// Source `(local_node, creation)` when it differs from `sink`'s local node.
@@ -5150,9 +5236,10 @@ impl<S: TermSink> TermRemap for SinkRemap<'_, S> {
     }
 
     fn node(&mut self, slot: NodeSlot) -> Result<NodeSlot, CoreEncodeError> {
-        match self.nodes {
-            Some(from) => remap_node_slot(from, self.sink.node_table(), slot),
-            None => Ok(slot),
+        if self.remap_nodes {
+            remap_node_slot(self.src_nodes, self.sink.node_table(), slot)
+        } else {
+            Ok(slot)
         }
     }
 
@@ -5174,6 +5261,18 @@ impl<S: TermSink> TermRemap for SinkRemap<'_, S> {
         let slot = self.sink.node_table().intern(name, creation);
         self.foreign_local_slot = Some(slot);
         Ok(Some(slot))
+    }
+
+    fn is_target_local_node(&self, src_slot: NodeSlot) -> bool {
+        self.src_nodes
+            .resolve(src_slot)
+            .is_some_and(|(name, creation)| {
+                name == self.sink.local_node_str() && creation == self.sink.local_creation()
+            })
+    }
+
+    fn target_cold_table(&self) -> Option<&SharedColdResourceTable> {
+        self.sink.shared_cold_table()
     }
 }
 
@@ -5231,7 +5330,7 @@ pub(crate) fn write_foreign_slab_to_sink<S: TermSink>(
     let src_nodes = src_atoms
         .node_table()
         .unwrap_or_else(|| fallback_node_table());
-    let nodes = (!core::ptr::eq(src_nodes, sink.node_table())).then_some(src_nodes);
+    let remap_nodes = !core::ptr::eq(src_nodes, sink.node_table());
     let atoms = (!core::ptr::eq(src_atoms, sink.atoms())).then_some(src_atoms);
     let same_resources = sink.shared_cold_table_id() == Some(src_resources.table_id());
     let (src_local_node, src_local_creation) = src_nodes
@@ -5240,7 +5339,7 @@ pub(crate) fn write_foreign_slab_to_sink<S: TermSink>(
     let foreign_local = (src_local_node != sink.local_node_str()
         || src_local_creation != sink.local_creation())
     .then_some((src_local_node.as_str(), src_local_creation));
-    if atoms.is_none() && nodes.is_none() && same_resources && foreign_local.is_none() {
+    if atoms.is_none() && !remap_nodes && same_resources && foreign_local.is_none() {
         return sink.write_detached_slab(slab);
     }
     if slab.words.is_empty() {
@@ -5250,7 +5349,8 @@ pub(crate) fn write_foreign_slab_to_sink<S: TermSink>(
         let mut remap = SinkRemap {
             sink: &mut *sink,
             atoms,
-            nodes,
+            src_nodes,
+            remap_nodes,
             same_resources,
             foreign_local,
             foreign_local_slot: None,
@@ -5273,7 +5373,7 @@ impl BeamEncode for OwnedTerm {
             .nodes
             .as_deref()
             .unwrap_or_else(|| fallback_node_table());
-        let nodes = (!core::ptr::eq(own_nodes, sink.node_table())).then_some(own_nodes);
+        let remap_nodes = !core::ptr::eq(own_nodes, sink.node_table());
         let atoms = self
             .inner
             .atoms
@@ -5281,13 +5381,13 @@ impl BeamEncode for OwnedTerm {
             .filter(|own| !core::ptr::eq(*own, sink.atoms()));
         let same_resources = match (self.inner.resources.as_deref(), sink.shared_cold_table_id()) {
             (Some(src), Some(dst_id)) => src.table_id() == dst_id,
-            (None, None) => true,
+            (None, None) => self.inner.slab.cold_refs.is_empty(),
             _ => false,
         };
         let foreign_local = (self.inner.local_node.as_str() != sink.local_node_str()
             || self.inner.creation != sink.local_creation())
         .then_some((self.inner.local_node.as_str(), self.inner.creation));
-        if atoms.is_none() && nodes.is_none() && same_resources && foreign_local.is_none() {
+        if atoms.is_none() && !remap_nodes && same_resources && foreign_local.is_none() {
             return sink.write_detached_slab(&self.inner.slab);
         }
         if self.inner.slab.words.is_empty() {
@@ -5297,7 +5397,8 @@ impl BeamEncode for OwnedTerm {
             let mut remap = SinkRemap {
                 sink: &mut *sink,
                 atoms,
-                nodes,
+                src_nodes: own_nodes,
+                remap_nodes,
                 same_resources,
                 foreign_local,
                 foreign_local_slot: None,
@@ -5337,12 +5438,23 @@ impl<'a> BeamDecode<'a> for OwnedTerm {
         let to_fallback_nodes =
             dec.nodes_arc.is_none() && !core::ptr::eq(dec.effective_nodes(), fallback_node_table());
         let nodes = to_fallback_nodes.then(|| dec.effective_nodes());
+        let shared_cold = dec.shared_cold_table();
+        let preserve_cold = shared_cold.is_some();
+        let resources = dec
+            .resources_arc
+            .cloned()
+            .or_else(|| shared_cold.map(|t| Arc::new(t.clone())));
         let (slab, atoms, off_vm_atoms) = match dec.atoms_arc {
             Some(atoms) => {
-                let mut remap = DecodeRemap { atoms: None, nodes };
-                let remap = (nodes.is_some()).then_some(&mut remap as &mut dyn TermRemap);
+                let mut remap = DecodeRemap {
+                    atoms: None,
+                    nodes,
+                    preserve_cold,
+                };
+                let remap =
+                    (nodes.is_some() || !preserve_cold).then_some(&mut remap as &mut dyn TermRemap);
                 (
-                    copy_turn_read_to_slab(dec.read, word.raw(), dec.shared_cold_table(), remap)
+                    copy_turn_read_to_slab(dec.read, word.raw(), shared_cold, remap)
                         .map_err(system_limit)?,
                     Arc::clone(atoms),
                     false,
@@ -5353,14 +5465,11 @@ impl<'a> BeamDecode<'a> for OwnedTerm {
                 let mut remap = DecodeRemap {
                     atoms: Some((dec.atoms, &own)),
                     nodes,
+                    preserve_cold,
                 };
-                let slab = copy_turn_read_to_slab(
-                    dec.read,
-                    word.raw(),
-                    dec.shared_cold_table(),
-                    Some(&mut remap),
-                )
-                .map_err(system_limit)?;
+                let slab =
+                    copy_turn_read_to_slab(dec.read, word.raw(), shared_cold, Some(&mut remap))
+                        .map_err(system_limit)?;
                 (slab, own, true)
             }
         };
@@ -5368,7 +5477,7 @@ impl<'a> BeamDecode<'a> for OwnedTerm {
             inner: Arc::new(OwnedTermInner {
                 slab,
                 atoms: Some(atoms),
-                resources: dec.resources_arc.cloned(),
+                resources,
                 nodes: dec.nodes_arc.cloned(),
                 local_node: local_node.clone(),
                 creation,

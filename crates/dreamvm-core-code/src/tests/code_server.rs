@@ -177,6 +177,7 @@ fn boot_restore_owns_the_captured_slot_epoch() {
             active_export_stubs: &snapshot.active_export_stubs,
             fun_entries: &snapshot.fun_entries,
             fun_identities: &snapshot.fun_identities,
+            retired_lambdas: &snapshot.retired_lambdas,
             literal_source: dreamvm_core_heap::literal_pool::LiteralWordsSource::Owned(
                 snapshot.literal_words,
             ),

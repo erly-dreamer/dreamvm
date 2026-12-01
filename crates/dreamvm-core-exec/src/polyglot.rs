@@ -211,7 +211,13 @@ fn trace_home_sends(
         events.extend(
             traces
                 .into_iter()
-                .map(|(tracer, payload)| KernelTurnEvent::TraceDeliver { tracer, payload }),
+                .map(
+                    |(tracer, payload, has_scheduler_id)| KernelTurnEvent::TraceDeliver {
+                        tracer,
+                        payload,
+                        has_scheduler_id: Some(has_scheduler_id),
+                    },
+                ),
         );
     };
     let turn: Vec<KernelTurnEvent> = events.drain(first_event..).collect();

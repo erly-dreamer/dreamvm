@@ -139,18 +139,6 @@ fast_ext_bif_gc_loop(N, Acc) ->
         "guard_fail_loop returned unexpected {res_guard:?}"
     );
 
-    let res_map = jit.execute_beam_mfa(
-        &cs,
-        &atoms,
-        "jit_refresh_probe",
-        "map_exact_gc_loop",
-        &[RawWord::small(1_500), RawWord::NIL],
-        128,
-        0,
-    );
-    // Note: map_exact_gc_loop expects a map; pass via helper call or initialize in Erlang.
-    drop(res_map);
-
     let res_ext = jit
         .execute_beam_mfa(
             &cs,

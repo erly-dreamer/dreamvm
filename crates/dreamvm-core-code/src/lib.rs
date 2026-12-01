@@ -4523,10 +4523,29 @@ impl CodeServer {
             .collect();
         fun_entries.sort_unstable_by_key(|&(k, _)| k);
 
+        let mut retired_lambdas: Vec<(u32, Arc<RetiredLambdas>)> = self
+            .shared
+            .retired_lambdas
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&k, v)| (k, Arc::clone(v)))
+            .collect();
+        retired_lambdas.sort_unstable_by_key(|&(k, _)| k);
+
+        let referenced_fun_ids: std::collections::HashSet<u32> = fun_entries
+            .iter()
+            .map(|&(_, id)| id)
+            .chain(retired_lambdas.iter().map(|&(id, _)| id))
+            .collect();
+
         let mut fun_identities = Vec::new();
-        for mod_id in 0..self.modules_by_id.len() {
-            if let Some(fi) = self.shared.fun_identities.get(mod_id as u32) {
-                fun_identities.push((mod_id as u32, fi.clone()));
+        for (mod_id, opt) in self.modules_by_id.iter().enumerate() {
+            let id = mod_id as u32;
+            if (opt.is_some() || referenced_fun_ids.contains(&id))
+                && let Some(fi) = self.shared.fun_identities.get(id)
+            {
+                fun_identities.push((id, fi.clone()));
             }
         }
 
@@ -4558,6 +4577,7 @@ impl CodeServer {
             active_export_stubs: (*self.active_export_stubs).clone(),
             fun_entries,
             fun_identities,
+            retired_lambdas,
             literal_words: lit_snap.to_vec(),
             literal_blocks,
             persistent_terms,
@@ -4653,7 +4673,11 @@ impl CodeServer {
             slots.insert(s.mod_atom, slot);
         }
 
-        let mut retired_lambdas = HashMap::new();
+        let mut retired_lambdas: HashMap<u32, Arc<RetiredLambdas>> = input
+            .retired_lambdas
+            .iter()
+            .map(|(id, rl)| (*id, Arc::clone(rl)))
+            .collect();
         for (idx, opt) in modules_by_id.iter().enumerate() {
             let Some(m) = opt else {
                 continue;
@@ -7922,6 +7946,7 @@ mod tests {
                 active_export_stubs: &snapshot.active_export_stubs,
                 fun_entries: &snapshot.fun_entries,
                 fun_identities: &snapshot.fun_identities,
+                retired_lambdas: &snapshot.retired_lambdas,
                 literal_source: dreamvm_core_heap::literal_pool::LiteralWordsSource::Owned(
                     snapshot.literal_words,
                 ),

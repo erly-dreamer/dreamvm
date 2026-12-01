@@ -2204,6 +2204,14 @@ impl CoreNodeInner {
                 cs.app_env.restore_boot_snapshot(Vec::new());
             }
         }
+        if !self.attached {
+            #[cfg(all(feature = "beam-core", feature = "grains"))]
+            crate::grain_beam::unregister_beam_vm_attachment(&self.atoms);
+            self.resources.fence_all_native_callables();
+            let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
+                &self.resources,
+            );
+        }
         #[cfg(feature = "beam-core")]
         {
             if let Some(lease) = self
@@ -2217,12 +2225,6 @@ impl CoreNodeInner {
             }
         }
         if !self.attached {
-            #[cfg(all(feature = "beam-core", feature = "grains"))]
-            crate::grain_beam::unregister_beam_vm_attachment(&self.atoms);
-            self.resources.fence_all_native_callables();
-            let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
-                &self.resources,
-            );
             let _ = self.resources.close();
         }
         // Dropping the claim restores the default action of every signal.

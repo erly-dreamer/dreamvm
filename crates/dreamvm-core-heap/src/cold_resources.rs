@@ -1401,15 +1401,10 @@ const fn splitmix64(mut z: u64) -> u64 {
 }
 
 fn next_generation_salt() -> u32 {
-    use core::hash::{BuildHasher, Hasher};
-    use std::collections::hash_map::RandomState;
-
     let seq = NEXT_TABLE_SEED.fetch_add(1, AtomicOrd::Relaxed);
-    let mut h = RandomState::new().build_hasher();
-    h.write_u64(seq);
     let mixed = splitmix64(
-        h.finish()
-            .wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0xD1B5_4A32_D192_ED03),
     ) as u32;
     if mixed == 0 { 1 } else { mixed }
 }
