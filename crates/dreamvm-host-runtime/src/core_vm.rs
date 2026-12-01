@@ -25,9 +25,10 @@ use dreamvm_core_heap::binary::{
     alloc_binary_raw, read_binary, read_binary_bytes_any_offset, read_bits_be_u64,
     sub_bitstring_slice_raw,
 };
+use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
-use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
+use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, Processes};
 use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_word::erly_bridge::{
@@ -1121,17 +1122,7 @@ impl Default for VmIsolate {
 
 impl Drop for VmIsolate {
     fn drop(&mut self) {
-        if let CoreClusterBackend::Multi(pool) = &mut self.cluster {
-            pool.shutdown_and_join();
-        }
-        #[cfg(feature = "grains")]
-        crate::grain_host::GrainHost::shutdown_standalone_for_atoms(Arc::as_ptr(&self.atoms), None);
-        // No process runs any more. The subsystems own the Rustler lease,
-        // whose callbacks own the directory, so the directory lets go of them.
-        self.dir.set_subsystems(None);
-        #[cfg(feature = "grains")]
-        crate::grain_beam::unregister_beam_vm_attachment(&self.atoms);
-        let _ = self.shared_cs.resources.close();
+        self.release_vm_custody();
     }
 }
 
@@ -2231,12 +2222,39 @@ impl VmIsolate {
     fn stop_in_place(&mut self) -> VmIsolateShutdownOutcome {
         let halted = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => sim.halt_status(),
-            CoreClusterBackend::Multi(pool) => {
-                let h = pool.halt_status();
-                pool.shutdown_and_join();
-                h
-            }
+            CoreClusterBackend::Multi(pool) => pool.halt_status(),
         };
+        self.release_vm_custody();
+        self.os_signals.take();
+        match halted {
+            Some(status) => VmIsolateShutdownOutcome::Halted { status },
+            None => VmIsolateShutdownOutcome::Drained,
+        }
+    }
+
+    fn release_vm_custody(&mut self) {
+        match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => {
+                // Drop every actor's heap, mailbox, process dictionary, and timer wheel
+                // before draining resource finalizers.
+                sim.shards.clear();
+            }
+            CoreClusterBackend::Multi(pool) => {
+                pool.shutdown_and_join();
+            }
+        }
+        #[cfg(any(feature = "fs", feature = "net", feature = "ports"))]
+        for raw in self.dir.all_live_pids() {
+            #[cfg(feature = "fs")]
+            let _ = self.file_registry.on_process_exit(raw);
+            #[cfg(feature = "net")]
+            let _ = self.socket_registry.on_process_exit(raw);
+            #[cfg(feature = "ports")]
+            let _ = self.port_host.on_linked_process_exit(
+                raw,
+                &DetachedTerm::immediate(RawWord::atom(dreamvm_core_word::ATOM_NORMAL)),
+            );
+        }
         #[cfg(feature = "ports")]
         {
             let mut traces = Vec::new();
@@ -2249,6 +2267,26 @@ impl VmIsolate {
                 }
             }
         }
+        #[cfg(feature = "ets")]
+        for table in self.ets_registry.tables() {
+            let _ = self
+                .ets_registry
+                .shutdown_owner_without_heir(table.owner_pid());
+        }
+        for raw in self.dir.all_live_pids() {
+            let _ = self.dir.begin_exit(raw);
+            self.dir.release_pid(raw);
+        }
+        let _ = self.dir.clear_bif_timers(None);
+        for shard in &self.dir.shards {
+            let mut spawns = Vec::new_in(OriginAlloc::new());
+            shard.drain_spawns(&mut spawns);
+            drop(spawns);
+            drop(shard.take_immigrants());
+        }
+        self.shared_cs.persistent_terms.erase_all();
+        while self.shared_cs.literals.switch_area() {}
+        self.shared_cs.app_env.restore_boot_snapshot(Vec::new());
         #[cfg(feature = "grains")]
         {
             crate::grain_host::GrainHost::shutdown_standalone_for_atoms(
@@ -2257,14 +2295,15 @@ impl VmIsolate {
             );
             crate::grain_beam::unregister_beam_vm_attachment(&self.atoms);
         }
+        // No process runs any more. The subsystems own the Rustler lease,
+        // whose callbacks own the directory, so the directory lets go of them.
+        self.dir.set_subsystems(None);
         self.shared_cs.resources.fence_all_native_callables();
         self.drain_resource_finalizers();
-        let _ = self.shared_cs.resources.close();
-        self.os_signals.take();
-        match halted {
-            Some(status) => VmIsolateShutdownOutcome::Halted { status },
-            None => VmIsolateShutdownOutcome::Drained,
+        if let Some(lease) = self.rustler_lease.take() {
+            lease.drain_finalizers(usize::MAX);
         }
+        let _ = self.shared_cs.resources.close();
     }
 
     /// Boots a [`VmIsolate`] from `config`, runs `body(&mut vm)`, then calls
@@ -2587,12 +2626,26 @@ impl VmIsolate {
             if quota.is_some() && !dreamvm_core_heap::quota::has_active_isolate_quota() {
                 dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), || {
                     args.iter()
-                        .map(|t| etf_to_detached(&atoms, &cs.global_literals(), t))
+                        .map(|t| {
+                            etf_to_detached_with_resources(
+                                &atoms,
+                                &cs.global_literals(),
+                                Some(&self.shared_cs.resources),
+                                t,
+                            )
+                        })
                         .collect()
                 })
             } else {
                 args.iter()
-                    .map(|t| etf_to_detached(&atoms, &cs.global_literals(), t))
+                    .map(|t| {
+                        etf_to_detached_with_resources(
+                            &atoms,
+                            &cs.global_literals(),
+                            Some(&self.shared_cs.resources),
+                            t,
+                        )
+                    })
                     .collect()
             };
         let spawn = |cluster: &mut CoreClusterBackend| match cluster {
@@ -2630,7 +2683,14 @@ impl VmIsolate {
         let cs = self.code_server();
         let det_args: Vec<DetachedTerm> = args
             .iter()
-            .map(|t| etf_to_detached(&self.atoms, &cs.global_literals(), t))
+            .map(|t| {
+                etf_to_detached_with_resources(
+                    &self.atoms,
+                    &cs.global_literals(),
+                    Some(&self.shared_cs.resources),
+                    t,
+                )
+            })
             .collect();
         let max_turns = self.config.max_turns;
         let limit_exceeded = || IsolateBootError::TurnLimitExceeded {
@@ -2722,7 +2782,14 @@ impl VmIsolate {
         let cs = self.code_server();
         let det_args: Vec<DetachedTerm> = args
             .iter()
-            .map(|t| etf_to_detached(&self.atoms, &cs.global_literals(), t))
+            .map(|t| {
+                etf_to_detached_with_resources(
+                    &self.atoms,
+                    &cs.global_literals(),
+                    Some(&self.shared_cs.resources),
+                    t,
+                )
+            })
             .collect();
         let start_reds = total_dir_reductions(&self.dir);
         let start_turns = total_dir_turns(&self.dir);
@@ -2964,6 +3031,7 @@ impl VmIsolate {
         &mut self,
         stop_flag: &core::sync::atomic::AtomicBool,
     ) -> Result<Option<i32>, IsolateBootError> {
+        self.enable_real_time_clock();
         let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
@@ -3265,10 +3333,11 @@ pub(crate) fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLoc
 fn etf_to_raw_word_in_fresh_owner(
     owner: &mut RegionOwner,
     atoms: &AtomTable,
+    cold_table: Option<&SharedColdResourceTable>,
     term: &EtfTerm,
 ) -> RawWord {
     let (mut root, ov) = owner
-        .with_heap_mut(|heap| alloc_etf_in_heap(heap, atoms, term))
+        .with_heap_mut(|heap| alloc_etf_in_heap(heap, atoms, cold_table, term))
         .expect("valid RegionOwner");
     if ov.is_some() {
         owner.collect_minor(core::slice::from_mut(&mut root), ov.as_ref());
@@ -3281,8 +3350,17 @@ pub(crate) fn etf_to_detached(
     lit_pool: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
     term: &EtfTerm,
 ) -> DetachedTerm {
+    etf_to_detached_with_resources(atoms, lit_pool, None, term)
+}
+
+fn etf_to_detached_with_resources(
+    atoms: &AtomTable,
+    lit_pool: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
+    cold_table: Option<&SharedColdResourceTable>,
+    term: &EtfTerm,
+) -> DetachedTerm {
     let mut owner = RegionOwner::with_literals(256, 64, lit_pool.clone());
-    let w = etf_to_raw_word_in_fresh_owner(&mut owner, atoms, term);
+    let w = etf_to_raw_word_in_fresh_owner(&mut owner, atoms, cold_table, term);
     DetachedTerm::from_owner(&mut owner, w)
 }
 
@@ -3306,7 +3384,12 @@ fn detached_to_etf_with_code(
         .expect("TurnRead over DetachedTerm copy")
 }
 
-fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) -> RawWord {
+fn alloc_etf_in_heap(
+    heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
+    cold_table: Option<&SharedColdResourceTable>,
+    term: &EtfTerm,
+) -> RawWord {
     match term {
         EtfTerm::SmallInteger(u) => RawWord::small(i64::from(*u)),
         EtfTerm::Integer(i) => RawWord::small(i64::from(*i)),
@@ -3320,7 +3403,7 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             }
             let words: Vec<RawWord> = elems
                 .iter()
-                .map(|e| alloc_etf_in_heap(heap, atoms, e))
+                .map(|e| alloc_etf_in_heap(heap, atoms, cold_table, e))
                 .collect();
             let need = 1 + words.len();
             let top = heap.young_top;
@@ -3337,9 +3420,9 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             }
         }
         EtfTerm::List { elements, tail } => {
-            let mut cur = alloc_etf_in_heap(heap, atoms, tail);
+            let mut cur = alloc_etf_in_heap(heap, atoms, cold_table, tail);
             for elem in elements.iter().rev() {
-                let h = alloc_etf_in_heap(heap, atoms, elem);
+                let h = alloc_etf_in_heap(heap, atoms, cold_table, elem);
                 let top = heap.young_top;
                 if h.as_overflow_ref().is_none()
                     && cur.as_overflow_ref().is_none()
@@ -3371,8 +3454,8 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
         EtfTerm::Map(pairs) => {
             let mut acc = alloc_flatmap_pairs_raw(heap, &[]).unwrap_or(RawWord::nil());
             for (k, v) in pairs {
-                let kw = alloc_etf_in_heap(heap, atoms, k);
-                let vw = alloc_etf_in_heap(heap, atoms, v);
+                let kw = alloc_etf_in_heap(heap, atoms, cold_table, k);
+                let vw = alloc_etf_in_heap(heap, atoms, cold_table, v);
                 if let Ok(next) = map_put_raw(heap, None, acc, kw, vw) {
                     acc = next;
                 }
@@ -3395,9 +3478,30 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             }
             None => RawWord::atom(atoms.intern("undefined")),
         },
-        EtfTerm::Reference(r) => match atoms.node_table().map(|nodes| ref_identity(nodes, r)) {
-            Some(Ok(identity)) => alloc_identity_in_heap(heap, identity),
-            _ => RawWord::atom(atoms.intern("undefined")),
+        EtfTerm::Reference(r) => match atoms.node_table() {
+            Some(nodes) => {
+                let (node, creation) = local_node_identity(nodes);
+                if r.node().as_str() == node
+                    && r.creation() == creation
+                    && r.ids().iter().skip(3).all(|&number| number == 0)
+                {
+                    let numbers = [
+                        r.ids().first().copied().unwrap_or(0),
+                        r.ids().get(1).copied().unwrap_or(0),
+                        r.ids().get(2).copied().unwrap_or(0),
+                    ];
+                    if let Some(word) = dreamvm_core_heap::etf_wire::alloc_local_ref_from_numbers(
+                        heap, numbers, cold_table,
+                    ) {
+                        return word;
+                    }
+                }
+                match dreamvm_core_word::erly_bridge::erly_ref_to_external_identity(nodes, r) {
+                    Ok(identity) => alloc_identity_in_heap(heap, identity),
+                    Err(_) => RawWord::atom(atoms.intern("undefined")),
+                }
+            }
+            None => RawWord::atom(atoms.intern("undefined")),
         },
         EtfTerm::Export(exp) => {
             let m = atoms.intern(exp.module.as_str());
@@ -3424,7 +3528,7 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             let m = atoms.intern(nf.module.as_str());
             let uniq_bin = alloc_binary_raw(heap, &nf.uniq);
             // The creator imports as any other pid does, keeping its node.
-            let cpid = alloc_etf_in_heap(heap, atoms, &EtfTerm::Pid(nf.pid.clone()));
+            let cpid = alloc_etf_in_heap(heap, atoms, cold_table, &EtfTerm::Pid(nf.pid.clone()));
             let packed = (u64::from(nf.index) << 32) | u64::from(m);
             let meta0 =
                 RawWord::small((i64::from(nf.arity) << 32) | i64::from(nf.old_index as u32));
@@ -3432,7 +3536,7 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             let mut payload = Vec::with_capacity(4 + nf.free_vars.len());
             payload.extend([meta0, meta1, uniq_bin, cpid]);
             for fv in &nf.free_vars {
-                payload.push(alloc_etf_in_heap(heap, atoms, fv));
+                payload.push(alloc_etf_in_heap(heap, atoms, cold_table, fv));
             }
             heap.alloc_closure(CLOSURE_FLAG_WIRE_FUN, packed, &payload)
         }
@@ -3446,7 +3550,7 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
                 .collect();
             let mut vals = Vec::with_capacity(rec.fields.len());
             for (_, v) in &rec.fields {
-                vals.push(alloc_etf_in_heap(heap, atoms, v));
+                vals.push(alloc_etf_in_heap(heap, atoms, cold_table, v));
             }
             let kt_w = if keys.is_empty() {
                 RawWord::EMPTY_TUPLE
@@ -3507,28 +3611,6 @@ fn alloc_identity_in_heap(
         ov.words.extend_from_slice(words);
         RawWord::overflow_ref(TAG_BOXED, idx)
     }
-}
-
-/// The VM term for host reference `r`, keeping every number it carries. A
-/// reference naming this VM's node and creation, with no nonzero number past
-/// the third and a first number in OTP's local range, is a local reference term as OTP's
-/// decoder makes it; any other stays foreign, so no two distinct references
-/// import as the same term.
-fn ref_identity(
-    nodes: &dreamvm_core_word::NodeIdentityTable,
-    r: &erly_symbols::Ref,
-) -> Result<
-    dreamvm_core_word::erly_bridge::EncodedIdentity,
-    dreamvm_core_word::erly_bridge::BridgeError,
-> {
-    use dreamvm_core_word::erly_bridge::{erly_ref_to_external_identity, erly_ref_to_identity};
-    let (node, creation) = local_node_identity(nodes);
-    if r.ids().iter().skip(3).all(|&number| number == 0)
-        && let Ok(local) = erly_ref_to_identity(nodes, &node, creation, r)
-    {
-        return Ok(local);
-    }
-    erly_ref_to_external_identity(nodes, r)
 }
 
 fn alloc_float_in_heap(heap: &mut HeapMut<'_>, v: f64) -> RawWord {
@@ -5608,7 +5690,7 @@ mod tests {
         };
         let subtag = |term: &EtfTerm| {
             let mut owner = RegionOwner::with_literals(256, 64, lits.clone());
-            let w = etf_to_raw_word_in_fresh_owner(&mut owner, &atoms, term);
+            let w = etf_to_raw_word_in_fresh_owner(&mut owner, &atoms, None, term);
             owner
                 .with_turn_read(w, |read, _| {
                     HeaderWord(read.space_slice(w.0)[w.ptr_index()].0).subtag_raw()
@@ -5656,7 +5738,7 @@ mod tests {
         let lits = cs.global_literals();
         let import = |term: &EtfTerm| {
             let mut owner = RegionOwner::with_literals(256, 64, lits.clone());
-            let w = etf_to_raw_word_in_fresh_owner(&mut owner, &atoms, term);
+            let w = etf_to_raw_word_in_fresh_owner(&mut owner, &atoms, None, term);
             let foreign = w.tag() == TAG_BOXED
                 && owner
                     .with_turn_read(w, |read, _| {
@@ -6276,6 +6358,71 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
             .eval_call("erlang", "is_alive", (), 10_000)
             .expect("Ring 3+ ScriptSandbox top-level erlang:is_alive/0 must succeed");
         assert!(!alive);
+    }
+
+    #[test]
+    fn host_etf_magic_reference_round_trip_preserves_live_cold_handle() {
+        let mut vm = VmIsolate::new();
+        let drops = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        struct DropCounter(Arc<core::sync::atomic::AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let cold = vm
+            .shared_cs
+            .resources
+            .alloc_resource(DropCounter(Arc::clone(&drops)));
+        let id = cold.id();
+        let hdr = dreamvm_core_heap::cold_resources::cold_handle_header(id.kind, id.generation);
+        let nums =
+            dreamvm_core_heap::etf_wire::local_ref_wire_numbers(hdr.0, u64::from(id.slot_idx));
+        let (local_node, creation) = local_node_atom(&vm.atoms);
+        let res_etf = EtfTerm::Reference(
+            erly_symbols::Ref::new(local_node, creation, &nums).expect("valid ref"),
+        );
+
+        // Pass `res_etf` into `persistent_term:put/2`: `alloc_etf_in_heap` must re-bind it
+        // to the live `HDR_COLD_HANDLE` custody so `persistent_term` keeps the resource alive
+        // even after Rust drops its own `cold` handle!
+        assert_eq!(
+            vm.run_scheduled_etf(
+                "persistent_term",
+                "put",
+                &[EtfTerm::Atom(Atom::known("etf_roundtrip_key")), res_etf],
+            )
+            .expect("persistent_term:put/2"),
+            ExecOutcome::Value(EtfTerm::Atom(Atom::known("ok")))
+        );
+        drop(cold);
+        vm.drain_resource_finalizers();
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "persistent_term must hold live ColdRef custody from round-tripped ETF Reference"
+        );
+
+        // Round-trip `persistent_term:get/1` back to host ETF and confirm it matches `nums`.
+        let fetched = vm
+            .run_scheduled_etf(
+                "persistent_term",
+                "get",
+                &[EtfTerm::Atom(Atom::known("etf_roundtrip_key"))],
+            )
+            .expect("persistent_term:get/1");
+        assert!(
+            matches!(fetched, ExecOutcome::Value(EtfTerm::Reference(ref r)) if r.ids() == nums)
+        );
+
+        // Stopping `VmIsolate` must release `persistent_term` / literal custody BEFORE
+        // draining finalizers, so the destructor runs inside `vm.stop()`.
+        assert_eq!(vm.stop(), VmIsolateShutdownOutcome::Drained);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "VmIsolate::stop must drop VM-held ColdRefs before draining finalizers"
+        );
     }
 }
 

@@ -1178,7 +1178,7 @@ impl<T: ResourceState> CoreResource<T> {
     /// object. A term for an explicitly retired slot does not count.
     fn join_or_adopt(inner: &CoreResourceBacking<T>, voucher: Voucher) -> Option<Arc<RustHold>> {
         let links = &inner.inner_ref().links;
-        let keeps = {
+        let mut keeps = {
             let mut links = lock_unpoisoned(links);
             if let Some(hold) = links.hold.upgrade() {
                 return Some(hold);
@@ -1193,8 +1193,9 @@ impl<T: ResourceState> CoreResource<T> {
             }
             keeps
         };
-        // The table lookups run with `links` released.
-        if !keeps.iter().any(ColdRef::is_current) {
+        // The table lookups run with `links` released; discard retired handles before republishing.
+        keeps.retain(ColdRef::is_current);
+        if keeps.is_empty() {
             return None;
         }
         let mut guard = lock_unpoisoned(links);

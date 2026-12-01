@@ -1544,27 +1544,31 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    /// `code:get_debug_info/1`'s literal list. Each entry's map keeps OTP's key
-    /// order, `frame_size, vars, calls`, which `MAP3` in `code_get_debug_info_1`
-    /// stores as given. This preserves the debug map's presentation order.
+    /// `code:get_debug_info/1`'s literal list. Each entry's map stores the
+    /// `frame_size`, `vars`, and `calls` keys in canonical `FlatMap` atom-id
+    /// order so `FLATMAP_FLAG_ALL_ATOMS | FLATMAP_FLAG_SORTED_CANON` holds.
     fn materialize_debug_info(
         &mut self,
         entries: &[crate::debug_info::DebugInfoEntry],
     ) -> Result<RawWord, BeamLoadError> {
-        let keys = [
+        let raw_keys = [
             RawWord::atom(self.atoms.intern("frame_size")),
             RawWord::atom(self.atoms.intern("vars")),
             RawWord::atom(self.atoms.intern("calls")),
         ];
+        let mut order = [0usize, 1, 2];
+        order.sort_unstable_by_key(|&i| raw_keys[i].0);
+        let keys = [raw_keys[order[0]], raw_keys[order[1]], raw_keys[order[2]]];
+        let flags = compute_flatmap_flags(&keys);
         let mut list = RawWord::nil();
         for entry in entries.iter().rev() {
-            let vals = [
+            let raw_vals = [
                 self.materialize_etf_term(&entry.frame_size)?,
                 self.materialize_etf_term(&entry.vars)?,
                 self.materialize_etf_term(&entry.calls)?,
             ];
+            let vals = [raw_vals[order[0]], raw_vals[order[1]], raw_vals[order[2]]];
             let line = self.materialize_etf_term(&entry.line)?;
-            let flags = compute_flatmap_flags(&keys);
             let kt_word = self.push_lit_tuple(&keys);
             let map_idx = self.lit_words.len();
             self.lit_words

@@ -5,7 +5,7 @@
 //! `OriginAlloc<Binary>` / `OriginAlloc<Processes>` with **zero `TermDocument` / `OwnedTerm` staging**.
 
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use dreamvm_core_heap::bigint::{
     from_i64, from_i128, from_u64, from_u128, to_i64_in_heap, to_i128_in_heap,
@@ -37,7 +37,7 @@ use dreamvm_core_heap::flatmap::{
     alloc_flatmap_pairs_with_atoms_raw, alloc_flatmap_sharing_keys,
     alloc_flatmap_with_descriptor_raw, flatmap_keys_word,
 };
-use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, map_put_raw};
+use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, dream_map_hash64, map_put_raw};
 use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
@@ -187,23 +187,44 @@ pub struct Truthy(pub bool);
 
 type KeptHandleMap = HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>;
 
-struct SmallPinPage {
-    slots: Box<[OnceLock<[u8; ON_HEAP_BIN_LIMIT]>], OriginAlloc<Binary>>,
-    next: OnceLock<Box<SmallPinPage, OriginAlloc<Binary>>>,
+const PIN_ARENA_MAX_PAGES: usize = 28;
+
+type PinPageSlots<T> = Box<[OnceCell<T>], OriginAlloc<Binary>>;
+type PinPageDir<T> = Box<[OnceCell<PinPageSlots<T>>; PIN_ARENA_MAX_PAGES], OriginAlloc<Binary>>;
+
+struct PinPages<T> {
+    dir: OnceCell<PinPageDir<T>>,
+    count: Cell<usize>,
 }
 
-impl SmallPinPage {
-    fn new() -> Box<Self, OriginAlloc<Binary>> {
-        let mut vec: Vec<OnceLock<[u8; ON_HEAP_BIN_LIMIT]>, OriginAlloc<Binary>> =
-            Vec::with_capacity_in(SMALL_PIN_PAGE_SLOTS, OriginAlloc::new());
-        vec.resize_with(SMALL_PIN_PAGE_SLOTS, OnceLock::new);
-        Box::new_in(
-            Self {
-                slots: vec.into_boxed_slice(),
-                next: OnceLock::new(),
-            },
-            OriginAlloc::new(),
-        )
+impl<T> PinPages<T> {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            dir: OnceCell::new(),
+            count: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn next_slot(&self, first_slots: usize) -> Option<&OnceCell<T>> {
+        let idx = self.count.get();
+        self.count.set(idx + 1);
+        let page_idx = (idx / first_slots + 1).ilog2() as usize;
+        let dir = self.dir.get_or_init(|| {
+            Box::new_in(
+                [const { OnceCell::new() }; PIN_ARENA_MAX_PAGES],
+                OriginAlloc::new(),
+            )
+        });
+        let page_cell = dir.get(page_idx)?;
+        let page = page_cell.get_or_init(|| {
+            let slots = first_slots << page_idx;
+            let mut vec = Vec::with_capacity_in(slots, OriginAlloc::new());
+            vec.resize_with(slots, OnceCell::new);
+            vec.into_boxed_slice()
+        });
+        page.get(idx - first_slots * ((1usize << page_idx) - 1))
     }
 }
 
@@ -222,28 +243,9 @@ impl PinnedRefc {
     }
 }
 
-struct RefcPinPage {
-    slots: [OnceLock<PinnedRefc>; REFC_PIN_PAGE_SLOTS],
-    next: OnceLock<Box<RefcPinPage, OriginAlloc<Binary>>>,
-}
-
-impl RefcPinPage {
-    fn new() -> Box<Self, OriginAlloc<Binary>> {
-        Box::new_in(
-            Self {
-                slots: core::array::from_fn(|_| OnceLock::new()),
-                next: OnceLock::new(),
-            },
-            OriginAlloc::new(),
-        )
-    }
-}
-
 struct CallPinArena {
-    small_head: OnceLock<Box<SmallPinPage, OriginAlloc<Binary>>>,
-    small_count: Cell<usize>,
-    refc_head: OnceLock<Box<RefcPinPage, OriginAlloc<Binary>>>,
-    refc_count: Cell<usize>,
+    small: PinPages<[u8; ON_HEAP_BIN_LIMIT]>,
+    refc: PinPages<PinnedRefc>,
     pinned_bytes: Cell<usize>,
 }
 
@@ -251,10 +253,8 @@ impl CallPinArena {
     #[inline(always)]
     const fn new() -> Self {
         Self {
-            small_head: OnceLock::new(),
-            small_count: Cell::new(0),
-            refc_head: OnceLock::new(),
-            refc_count: Cell::new(0),
+            small: PinPages::new(),
+            refc: PinPages::new(),
             pinned_bytes: Cell::new(0),
         }
     }
@@ -264,23 +264,12 @@ impl CallPinArena {
             return &[];
         }
         let len = bytes.len().min(ON_HEAP_BIN_LIMIT);
-        let idx = self.small_count.get();
-        self.small_count.set(idx + 1);
-        let page_idx = idx / SMALL_PIN_PAGE_SLOTS;
-        let slot_idx = idx % SMALL_PIN_PAGE_SLOTS;
-
-        let mut page = self.small_head.get_or_init(SmallPinPage::new).as_ref();
-        for _ in 0..page_idx {
-            page = page.next.get_or_init(SmallPinPage::new).as_ref();
-        }
         let mut arr = [0u8; ON_HEAP_BIN_LIMIT];
         if let (Some(dst), Some(src)) = (arr.get_mut(..len), bytes.get(..len)) {
-            for (d, s) in dst.iter_mut().zip(src.iter()) {
-                *d = *s;
-            }
+            dst.copy_from_slice(src);
         }
         self.pinned_bytes.set(self.pinned_bytes.get() + len);
-        let Some(slot) = page.slots.get(slot_idx) else {
+        let Some(slot) = self.small.next_slot(SMALL_PIN_PAGE_SLOTS) else {
             return &[];
         };
         let stored = slot.get_or_init(|| arr);
@@ -289,17 +278,8 @@ impl CallPinArena {
 
     fn pin_refc(&self, entry: PinnedRefc) -> &[u8] {
         let len = entry.as_slice().len();
-        let idx = self.refc_count.get();
-        self.refc_count.set(idx + 1);
-        let page_idx = idx / REFC_PIN_PAGE_SLOTS;
-        let slot_idx = idx % REFC_PIN_PAGE_SLOTS;
-
-        let mut page = self.refc_head.get_or_init(RefcPinPage::new).as_ref();
-        for _ in 0..page_idx {
-            page = page.next.get_or_init(RefcPinPage::new).as_ref();
-        }
         self.pinned_bytes.set(self.pinned_bytes.get() + len);
-        let Some(slot) = page.slots.get(slot_idx) else {
+        let Some(slot) = self.refc.next_slot(REFC_PIN_PAGE_SLOTS) else {
             return &[];
         };
         let stored = slot.get_or_init(|| entry);
@@ -461,12 +441,9 @@ impl<'a> Env<'a> {
             return None;
         }
         let st = self.0.state.borrow();
-        let table_id = st.atoms.table_id();
-        st.atoms.with_read_slice(|slice| {
-            slice.iter().enumerate().skip(1).find_map(|(idx, s)| {
-                (s == name).then_some(NifAtom::for_table(idx as u32, table_id))
-            })
-        })
+        st.atoms
+            .lookup(name)
+            .map(|id| NifAtom::for_table(id, st.atoms.table_id()))
     }
 
     #[inline(always)]
@@ -615,6 +592,8 @@ pub fn with_nif_env<'call, R>(
     let bin_vheap_slot = &mut ctx.heap.bin_vheap_young;
     let needs_gc_slot = &mut ctx.heap.needs_gc;
     let overflow_slot = &mut ctx.heap.overflow;
+    let old_writes_slot = &mut ctx.heap.old_writes;
+    let lit_upgrade_slot = &mut ctx.heap.lit_upgrade;
     let reborrowed = HeapMut {
         young: ctx.heap.young,
         young_top: *young_top_slot,
@@ -626,8 +605,8 @@ pub fn with_nif_env<'call, R>(
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
         overflow: overflow_slot.take(),
-        old_writes: None,
-        lit_upgrade: None,
+        old_writes: old_writes_slot.take(),
+        lit_upgrade: lit_upgrade_slot.take(),
     };
     let frame = NifEnvFrame {
         state: RefCell::new(NifCallState {
@@ -648,14 +627,18 @@ pub fn with_nif_env<'call, R>(
             bin_vheap_slot,
             needs_gc_slot,
             overflow_slot,
+            old_writes_slot,
+            lit_upgrade_slot,
             &frame,
         ),
-        |(yt, bv, ng, ov, frame_ref)| {
+        |(yt, bv, ng, ov, ow, lu, frame_ref)| {
             let mut st = frame_ref.state.borrow_mut();
             *yt = st.heap.young_top;
             *bv = st.heap.bin_vheap_young;
             *ng = st.heap.needs_gc;
             *ov = st.heap.overflow.take();
+            *ow = st.heap.old_writes.take();
+            *lu = st.heap.lit_upgrade.take();
         },
     );
     let out = f(Env(&frame));
@@ -1140,24 +1123,93 @@ impl<'a> NifTerm<'a> {
         if keys.len() != vals.len() {
             return Err(NifError::BadArg);
         }
-        if keys.len() > MAX_NIF_CONTAINER_LEN {
+        let n = keys.len();
+        if n > MAX_NIF_CONTAINER_LEN {
             return Err(NifError::RaiseAtom("system_limit"));
         }
-        let mut pairs = Vec::with_capacity(keys.len());
+        if n == 0 {
+            let mut st = env.0.state.borrow_mut();
+            let raw =
+                alloc_flatmap_pairs_raw(&mut st.heap, &[]).map_err(NifError::from_heap_err)?;
+            return Ok(Self { env, raw });
+        }
+        if n <= MAX_FLATMAP_ARITY {
+            let mut buf = [(RawWord::nil(), RawWord::nil()); MAX_FLATMAP_ARITY];
+            for (slot, (k, v)) in buf[..n].iter_mut().zip(keys.iter().zip(vals.iter())) {
+                *slot = (k.in_env(env).raw, v.in_env(env).raw);
+            }
+            let mut st = env.0.state.borrow_mut();
+            let slice = &mut buf[..n];
+            if n > 1 {
+                if slice.iter().all(|(k, _)| k.is_atom()) {
+                    slice.sort_unstable_by_key(|(k, _)| k.0);
+                    if slice
+                        .array_windows::<2>()
+                        .any(|[(a, _), (b, _)]| a.0 == b.0)
+                    {
+                        return Err(NifError::BadArg);
+                    }
+                } else if slice
+                    .iter()
+                    .all(|(k, _)| (k.0 & 0b110) == 0 && !k.is_atom())
+                {
+                    slice.sort_unstable_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
+                    if slice
+                        .array_windows::<2>()
+                        .any(|[(a, _), (b, _)]| a.0 == b.0)
+                    {
+                        return Err(NifError::BadArg);
+                    }
+                } else {
+                    slice.sort_by(|(a, _), (b, _)| {
+                        beam_cmp_in_heap(&st.heap, Some(st.atoms), *a, *b, true)
+                    });
+                    if slice.array_windows::<2>().any(|[(a, _), (b, _)]| {
+                        beam_eq_exact_in_heap(&st.heap, Some(st.atoms), *a, *b)
+                    }) {
+                        return Err(NifError::BadArg);
+                    }
+                }
+            }
+            let mut k_arr = [RawWord::nil(); MAX_FLATMAP_ARITY];
+            let mut v_arr = [RawWord::nil(); MAX_FLATMAP_ARITY];
+            for (i, &(k, v)) in slice.iter().enumerate() {
+                k_arr[i] = k;
+                v_arr[i] = v;
+            }
+            let flags = compute_flatmap_flags(&k_arr[..n]);
+            let kt_word = alloc_flatmap_keys(&mut st.heap, &k_arr[..n]);
+            let raw = alloc_flatmap_with_descriptor_raw(&mut st.heap, flags, kt_word, &v_arr[..n])
+                .map_err(NifError::from_heap_err)?;
+            return Ok(Self { env, raw });
+        }
+        let mut pairs = Vec::with_capacity(n);
         for (k, v) in keys.iter().zip(vals.iter()) {
             pairs.push((k.in_env(env).raw, v.in_env(env).raw));
         }
         let mut st = env.0.state.borrow_mut();
-        let mut keys: Vec<RawWord> = pairs.iter().map(|&(k, _)| k).collect();
-        keys.sort_by(|a, b| beam_cmp_in_heap(&st.heap, Some(st.atoms), *a, *b, true));
-        // Only `=:=` keys tie in term order, so a repeated key sits next to its copy.
-        if keys
-            .array_windows::<2>()
-            .any(|[a, b]| beam_eq_exact_in_heap(&st.heap, Some(st.atoms), *a, *b))
-        {
-            return Err(NifError::BadArg);
+        let funs = st.atoms.fun_table();
+        let mut seen: HashMap<u64, usize> = HashMap::with_capacity(n);
+        let mut collisions: Vec<(u64, usize)> = Vec::new();
+        for (idx, &(k, _)) in pairs.iter().enumerate() {
+            let h = dream_map_hash64(&st.heap, k, funs);
+            if let Some(&first_idx) = seen.get(&h) {
+                if beam_eq_exact_in_heap(&st.heap, Some(st.atoms), pairs[first_idx].0, k) {
+                    return Err(NifError::BadArg);
+                }
+                for &(ch, cidx) in &collisions {
+                    if ch == h && beam_eq_exact_in_heap(&st.heap, Some(st.atoms), pairs[cidx].0, k)
+                    {
+                        return Err(NifError::BadArg);
+                    }
+                }
+                collisions.push((h, idx));
+            } else {
+                seen.insert(h, idx);
+            }
         }
-        let raw = build_map_from_unique_pairs(&mut st, pairs)?;
+        let atoms = st.atoms;
+        let raw = alloc_hamt_from_pairs(&mut st.heap, Some(atoms), &pairs);
         Ok(Self { env, raw })
     }
 
@@ -1378,35 +1430,13 @@ fn map_put_in_state(
 
 fn build_map_from_unique_pairs(
     st: &mut NifCallState<'_>,
-    mut pairs: Vec<(RawWord, RawWord)>,
+    pairs: Vec<(RawWord, RawWord)>,
 ) -> NifResult<RawWord> {
     if pairs.len() <= MAX_FLATMAP_ARITY {
-        let all_imm = pairs.iter().all(|(k, _)| is_immediate_word(*k));
-        if all_imm {
-            return alloc_flatmap_pairs_raw(&mut st.heap, &pairs).map_err(NifError::from_heap_err);
-        }
-        // Insertion sort (`<= 32` entries) avoids `slice::sort_by` quicksort bounds-check codegen.
-        if pairs.iter().all(|(k, _)| k.is_atom()) {
-            pairs.sort_unstable_by_key(|(k, _)| k.0);
-        } else {
-            pairs.sort_by(|(ka, _), (kb, _)| {
-                beam_cmp_in_heap(&st.heap, Some(st.atoms), *ka, *kb, true)
-            });
-        }
-        let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
-        let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let flags = compute_flatmap_flags(&keys);
-        let kt_word = alloc_flatmap_keys(&mut st.heap, &keys);
-        return alloc_flatmap_with_descriptor_raw(&mut st.heap, flags, kt_word, &vals)
+        return alloc_flatmap_pairs_with_atoms_raw(&mut st.heap, Some(st.atoms), &pairs)
             .map_err(NifError::from_heap_err);
     }
-
-    let mut map = dreamvm_core_heap::hamt::alloc_empty_hamt_raw(&mut st.heap);
-    for (k, v) in pairs {
-        map = dreamvm_core_heap::hamt::hamt_insert_raw(&mut st.heap, Some(st.atoms), map, k, v)
-            .map_err(NifError::from_heap_err)?;
-    }
-    Ok(map)
+    Ok(alloc_hamt_from_pairs(&mut st.heap, Some(st.atoms), &pairs))
 }
 
 impl NifError {

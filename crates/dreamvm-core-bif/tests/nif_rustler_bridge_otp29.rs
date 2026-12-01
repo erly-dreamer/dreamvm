@@ -1716,3 +1716,56 @@ fn nif_atom_from_table_enforces_table_ownership() {
         assert!(bad.atom_to_string().is_err());
     });
 }
+
+#[test]
+fn with_nif_env_preserves_sideband_state_and_existing_atom_uses_lookup() {
+    use dreamvm_core_bif::nif_rustler_bridge::{NifTerm, ResourceTableRef, with_nif_env};
+    use dreamvm_core_heap::literal_pool::LiteralPool;
+
+    let atoms = AtomTable::with_bootstrap();
+    let existing_id = atoms.intern("nif_existing_lookup_probe");
+    let pool = LiteralPool::new();
+    let mut owner = RegionOwner::with_literals(256, 64, pool.snapshot());
+    owner.old_top = 4;
+    let upgraded_snap = {
+        pool.insert(2, Arc::from([]), |_, dst| {
+            dst[0] = RawWord::small(1);
+            dst[1] = RawWord::small(2);
+        });
+        pool.publish()
+    };
+
+    let ((), _) = owner
+        .with_bif_ctx(|ctx| {
+            ctx.heap.write_old_word(3, RawWord::small(42));
+            ctx.heap.request_literals(&upgraded_snap);
+            with_nif_env(ctx, &atoms, ResourceTableRef::None, None, |env| {
+                // `existing_atom` resolves via `AtomTable::lookup` without scanning.
+                let hit = env
+                    .existing_atom("nif_existing_lookup_probe")
+                    .expect("existing atom found");
+                assert_eq!(hit.to_term(env).raw(), RawWord::atom(existing_id));
+                assert!(env.existing_atom("nif_nonexistent_lookup_probe").is_none());
+
+                // Large map duplicate rejection (> 32 keys) via O(N) hash check.
+                let mut ks: Vec<NifTerm<'_>> = (0..40i64).map(|i| i.encode(env)).collect();
+                let mut vs: Vec<NifTerm<'_>> = (0..40i64).map(|i| (i * 2).encode(env)).collect();
+                let m = NifTerm::map_from_arrays(env, &ks, &vs).unwrap();
+                assert_eq!(m.map_size().unwrap(), 40);
+
+                ks.push(17i64.encode(env));
+                vs.push(999i64.encode(env));
+                assert!(NifTerm::map_from_arrays(env, &ks, &vs).is_err());
+            });
+            assert_eq!(
+                ctx.heap.old_writes.as_deref(),
+                Some(&[(3usize, RawWord::small(42))][..]),
+                "with_nif_env must preserve ctx.heap.old_writes"
+            );
+            assert!(
+                ctx.heap.lit_upgrade.is_some(),
+                "with_nif_env must preserve ctx.heap.lit_upgrade"
+            );
+        })
+        .unwrap();
+}

@@ -65,7 +65,6 @@ pub(crate) enum Stop {
 /// Why a function call did not produce a value.
 enum Bad {
     Error,
-    Unsupported(&'static str),
 }
 
 type Eval = Result<RawWord, Stop>;
@@ -355,7 +354,6 @@ impl State<'_, '_> {
         match call {
             Ok(v) => Ok(v),
             Err(Bad::Error) => self.failed(),
-            Err(Bad::Unsupported(what)) => Err(Stop::Unsupported(what)),
         }
     }
 
@@ -936,14 +934,7 @@ impl State<'_, '_> {
                 if !self.is_fun(x) {
                     return Ok(boolean(false));
                 }
-                match self.fun_arity(x) {
-                    Some(arity) => Ok(boolean(arity == expected)),
-                    // The VM's fun table is reachable through `self.run.atoms`,
-                    // but it records only each lambda's `(index, old_uniq)`, not
-                    // the arity a generation-keyed local fun would need, so the
-                    // call stays unsupported until it does.
-                    None => Err(Bad::Unsupported("is_function/2 on a local fun")),
-                }
+                Ok(boolean(self.fun_arity(x) == Some(expected)))
             }
             Bif::IsRecord => self.is_record(x, y, args[2]),
             Bif::Abs => {
@@ -1169,9 +1160,8 @@ impl State<'_, '_> {
             .is_some_and(|h| h & HDR_SUBTAG_MASK == HDR_CLOSURE)
     }
 
-    /// The arity a fun names in its own words: external, native, and wire funs
-    /// carry it directly, as `eval_is_function2` reads it. `None` for a local
-    /// fun whose arity lives in its module generation's lambda table.
+    /// The arity of a fun: external, native, and wire funs carry it directly;
+    /// local funs resolve their arity through the attached [`FunIdentityTable`].
     fn fun_arity(&self, w: RawWord) -> Option<i64> {
         let hdr = self.header(w)?;
         if hdr & HDR_SUBTAG_MASK != HDR_CLOSURE {
@@ -1186,7 +1176,9 @@ impl State<'_, '_> {
         } else if flags & CLOSURE_FLAG_WIRE_FUN != 0 {
             tail.get(2)?.as_small().map(|m0| (m0 >> 32) & 0xFF)
         } else {
-            None
+            dreamvm_core_word::local_fun_entry(tail, self.run.atoms.and_then(AtomTable::fun_table))
+                .and_then(|e| e.arity)
+                .map(i64::from)
         }
     }
 

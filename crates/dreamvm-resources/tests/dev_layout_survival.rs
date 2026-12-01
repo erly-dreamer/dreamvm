@@ -39,6 +39,8 @@ fn unchanged_layout_hash_survives_across_dylib_generations_while_changed_hash_qu
         total: Mutex::new(10),
     });
     let handle_id = res_g1.alloc_in_cold_table(&mut table);
+    let initial_slot_gen = handle_id.generation;
+    assert_ne!(initial_slot_gen, 0);
 
     // Advance to dylib_gen = 2 with the EXACT SAME layout_hash: handle must survive!
     register_dev_resource_layout(
@@ -83,8 +85,8 @@ fn unchanged_layout_hash_survives_across_dylib_generations_while_changed_hash_qu
         }
     );
 
-    // Verify ColdHandleId ABA slot generation stays independent from dylib_gen (1 vs 3)!
-    assert_eq!(handle_id.generation, 1);
+    // Verify ColdHandleId ABA slot generation stays independent from dylib_gen!
+    assert_eq!(handle_id.generation, initial_slot_gen);
     let _ = table.retire(handle_id.slot_idx, handle_id.generation);
     drop(recovered_g2);
     drop(res_g1);

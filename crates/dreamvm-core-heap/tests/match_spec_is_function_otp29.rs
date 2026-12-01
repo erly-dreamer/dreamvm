@@ -170,3 +170,87 @@ fn match_spec_is_function_arity_decides_from_the_fun_arity() {
         })
         .unwrap();
 }
+
+#[test]
+fn match_spec_is_function_arity_resolves_local_funs() {
+    use dreamvm_core_word::{CLOSURE_FLAG_HAS_MOD_ID, FunIdentity, FunIdentityTable, FunLambda};
+
+    let _guard = ORIGIN_LOCK.lock().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let funs = Arc::new(FunIdentityTable::default());
+    let mod_atom = atoms.intern("local_fun_ms_mod");
+    funs.record(
+        0,
+        FunIdentity {
+            module_atom: mod_atom,
+            uniq: [0x42; 16],
+            lambdas: vec![
+                FunLambda {
+                    index: 0,
+                    old_uniq: 1001,
+                    arity: 2,
+                },
+                FunLambda {
+                    index: 1,
+                    old_uniq: 1002,
+                    arity: 0,
+                },
+            ]
+            .into(),
+        },
+    );
+    atoms.attach_fun_table(funs);
+
+    let tab = EtsTable::with_atoms(EtsTableType::Set, 2, Arc::clone(&atoms)).unwrap();
+    let mut owner = RegionOwner::with_capacity(4096, 1024);
+    owner
+        .with_heap_mut(|heap| {
+            // Local funs carry `(lambda_pos << 32) | mod_id` with `CLOSURE_FLAG_HAS_MOD_ID`.
+            let mod_id = 0u64;
+            let local_arity2 =
+                heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, mod_id, &[RawWord::small(99)]);
+            let local_arity0 =
+                heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, (1u64 << 32) | mod_id, &[]);
+            let r1 = heap.alloc_tuple(&[RawWord::small(10), local_arity2]);
+            let r2 = heap.alloc_tuple(&[RawWord::small(20), local_arity0]);
+            tab.insert_in_heap(heap, r1).unwrap();
+            tab.insert_in_heap(heap, r2).unwrap();
+
+            assert_eq!(select_tags(heap, &tab, &atoms, 2), vec![10]);
+            assert_eq!(select_tags(heap, &tab, &atoms, 0), vec![20]);
+            assert_eq!(select_tags(heap, &tab, &atoms, 1), Vec::<i64>::new());
+            assert_eq!(select_tags(heap, &tab, &atoms, -1), Vec::<i64>::new());
+
+            // Also verify `match_spec::test` directly on a local fun without returning Unsupported.
+            let ms_word = clause_guarded_arity(heap, &atoms, 2);
+            let table_atom = RawWord::atom(atoms.intern("table"));
+            let hit = dreamvm_core_heap::match_spec::test(
+                heap,
+                &atoms,
+                &NO_PROCESS,
+                r1,
+                ms_word,
+                table_atom,
+            )
+            .expect("match_spec::test on local fun must succeed");
+            let hit_elems = heap.object_tail(hit, dreamvm_core_word::TAG_TUPLE).unwrap();
+            assert_eq!(hit_elems[1], RawWord::atom(dreamvm_core_word::ATOM_OK));
+            assert_eq!(hit_elems[2], RawWord::small(10));
+
+            let miss = dreamvm_core_heap::match_spec::test(
+                heap,
+                &atoms,
+                &NO_PROCESS,
+                r2,
+                ms_word,
+                table_atom,
+            )
+            .expect("match_spec::test non-matching arity must succeed");
+            let miss_elems = heap
+                .object_tail(miss, dreamvm_core_word::TAG_TUPLE)
+                .unwrap();
+            assert_eq!(miss_elems[1], RawWord::atom(dreamvm_core_word::ATOM_OK));
+            assert_eq!(miss_elems[2], RawWord::atom(dreamvm_core_word::ATOM_FALSE));
+        })
+        .unwrap();
+}

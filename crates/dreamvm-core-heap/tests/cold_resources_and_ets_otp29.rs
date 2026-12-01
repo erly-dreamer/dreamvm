@@ -179,7 +179,7 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
         let mut tbl = ColdResourceTable::new();
         let id_u64 = tbl.alloc_resource(0xCAFE_BABEu64);
         assert_eq!(id_u64.kind, ColdKind::Resource);
-        assert_eq!(id_u64.generation, 1);
+        assert_ne!(id_u64.generation, 0);
 
         let id_sock = tbl.alloc_resource(SocketState {
             fd: 17,
@@ -241,7 +241,11 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
 
         let reused = tbl.alloc_resource(999u64);
         assert_eq!(reused.slot_idx, id_u64.slot_idx);
-        assert_eq!(reused.generation, 2);
+        let expected_next = match id_u64.generation.wrapping_add(1) {
+            0 => 1,
+            n => n,
+        };
+        assert_eq!(reused.generation, expected_next);
         assert!(tbl.get::<u64>(id_u64.slot_idx, id_u64.generation).is_none());
         assert_eq!(
             tbl.get::<u64>(reused.slot_idx, reused.generation),

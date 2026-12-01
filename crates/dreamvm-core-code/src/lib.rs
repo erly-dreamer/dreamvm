@@ -4524,10 +4524,8 @@ impl CodeServer {
         fun_entries.sort_unstable_by_key(|&(k, _)| k);
 
         let mut fun_identities = Vec::new();
-        for (mod_id, opt) in self.modules_by_id.iter().enumerate() {
-            if opt.is_some()
-                && let Some(fi) = self.shared.fun_identities.get(mod_id as u32)
-            {
+        for mod_id in 0..self.modules_by_id.len() {
+            if let Some(fi) = self.shared.fun_identities.get(mod_id as u32) {
                 fun_identities.push((mod_id as u32, fi.clone()));
             }
         }
@@ -4655,6 +4653,41 @@ impl CodeServer {
             slots.insert(s.mod_atom, slot);
         }
 
+        let mut retired_lambdas = HashMap::new();
+        for (idx, opt) in modules_by_id.iter().enumerate() {
+            let Some(m) = opt else {
+                continue;
+            };
+            let mod_id = idx as u32;
+            if m.fun_entry_id != mod_id
+                && modules_by_id
+                    .get(m.fun_entry_id as usize)
+                    .and_then(|o| o.as_ref())
+                    .is_none()
+                && !m.lambdas.is_empty()
+            {
+                retired_lambdas.entry(m.fun_entry_id).or_insert_with(|| {
+                    Arc::new(RetiredLambdas {
+                        module: m.name_atom,
+                        md5: m.md5,
+                        lambdas: m.lambdas.iter().copied().collect(),
+                    })
+                });
+            }
+        }
+        let fun_entries: HashMap<(u32, [u8; 16]), u32> = input
+            .fun_entries
+            .iter()
+            .copied()
+            .filter(|&(_, entry_id)| {
+                modules_by_id
+                    .get(entry_id as usize)
+                    .and_then(|o| o.as_ref())
+                    .is_some()
+                    || fun_identities.get(entry_id).is_some()
+            })
+            .collect();
+
         let export_redirect = std::sync::OnceLock::new();
         if let Some(er) = input.export_redirect {
             let _ = export_redirect.set(er);
@@ -4712,8 +4745,8 @@ impl CodeServer {
                 autoload_handed_off: core::sync::atomic::AtomicBool::new(input.autoload_handed_off),
                 autoload_kept: core::sync::atomic::AtomicBool::new(input.autoload_kept),
                 code_server_started: core::sync::atomic::AtomicBool::new(input.code_server_started),
-                retired_lambdas: std::sync::RwLock::new(HashMap::new()),
-                fun_entries: std::sync::RwLock::new(input.fun_entries.iter().copied().collect()),
+                retired_lambdas: std::sync::RwLock::new(retired_lambdas),
+                fun_entries: std::sync::RwLock::new(fun_entries),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 staged_export_stubs: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -6667,6 +6700,23 @@ impl CodeServer {
             .unwrap_or_else(|e| e.into_inner())
             .entry((name_atom, module.md5))
             .or_insert(mod_id);
+        if module.fun_entry_id != mod_id
+            && self.get_by_id(module.fun_entry_id).is_none()
+            && !module.lambdas.is_empty()
+        {
+            self.shared
+                .retired_lambdas
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(module.fun_entry_id)
+                .or_insert_with(|| {
+                    Arc::new(RetiredLambdas {
+                        module: name_atom,
+                        md5: module.md5,
+                        lambdas: module.lambdas.iter().copied().collect(),
+                    })
+                });
+        }
         self.commit_export_stubs();
         if !module.imports_table.is_empty() {
             Arc::make_mut(&mut self.active_export_stubs).extend(
@@ -7819,5 +7869,132 @@ mod tests {
         );
         false_mod.attributes_lit = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 6);
         assert!(!false_mod.is_spec_verified(Some(&atoms)));
+    }
+
+    #[test]
+    fn boot_snapshot_preserves_fun_identity_and_retired_lambdas_across_purge_and_reload() {
+        let atoms = Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
+        let mod_name = atoms.intern("fun_snap_purge_mod");
+        let make_mod = |md5: [u8; 16], old_uniq: u32| {
+            let mut m =
+                CodeModule::new(mod_name, &[Insn::ret(0)], Arc::from([RawWord::NIL]), &[], 0);
+            m.md5 = md5;
+            let mut lams = Vec::new_in(OriginAlloc::new());
+            lams.push(LambdaDesc {
+                fun_atom: atoms.intern("-f/0-fun-0-"),
+                arity: 1,
+                num_free: 0,
+                entry_pc: 0,
+                index: 0,
+                old_index: 0,
+                old_uniq,
+            });
+            m.lambdas = lams.into_boxed_slice();
+            m
+        };
+
+        let md5_a = [0xAA; 16];
+        let md5_b = [0xBB; 16];
+
+        let mut cs = CodeServer::new();
+        atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
+
+        // Load g0 (md5_a) -> reload g1 (md5_b) -> purge g0 -> reload g2 (md5_a).
+        cs.register_module(make_mod(md5_a, 111));
+        let g0 = cs.active_id_of(mod_name).unwrap();
+        cs.register_module(make_mod(md5_b, 222));
+        let g1 = cs.active_id_of(mod_name).unwrap();
+        assert!(!cs.purge(mod_name, |_| 0));
+        assert!(cs.get_by_id(g0).is_none(), "g0 is purged");
+        cs.register_module(make_mod(md5_a, 111));
+        let g2 = cs.active_id_of(mod_name).unwrap();
+        assert_ne!(g2, g0);
+        assert_eq!(cs.get_by_id(g2).unwrap().fun_entry_id, g0);
+
+        // Export and restore boot snapshot.
+        let snapshot = cs.export_boot_snapshot();
+        let restored = CodeServer::from_boot_snapshot(
+            snapshot_codec::CodeServerRestoreInput {
+                epoch: snapshot.epoch,
+                modules_by_id: &snapshot.modules_by_id,
+                module_atoms_by_id: &snapshot.module_atoms_by_id,
+                slots: &snapshot.slots,
+                active_export_stubs: &snapshot.active_export_stubs,
+                fun_entries: &snapshot.fun_entries,
+                fun_identities: &snapshot.fun_identities,
+                literal_source: dreamvm_core_heap::literal_pool::LiteralWordsSource::Owned(
+                    snapshot.literal_words,
+                ),
+                literal_blocks: vec![],
+                persistent_terms: &snapshot.persistent_terms,
+                app_env: snapshot.app_env,
+                started_apps: &snapshot.started_apps,
+                autoload_paths: &snapshot.autoload_paths,
+                autoload_handed_off: snapshot.autoload_handed_off,
+                autoload_kept: snapshot.autoload_kept,
+                code_server_started: snapshot.code_server_started,
+                boot_started: snapshot.boot_started,
+                export_redirect: snapshot.export_redirect,
+                boot_init: snapshot.boot_init,
+                literal_area_collector: snapshot.literal_area_collector,
+                system_logger: snapshot.system_logger,
+                init_args: snapshot.init_args,
+                plain_args: snapshot.plain_args,
+                isolate_fresh_ics: false,
+            },
+            dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
+            |_| None,
+        );
+        let atoms_restored = Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
+        assert_eq!(atoms_restored.intern("fun_snap_purge_mod"), mod_name);
+        atoms_restored.attach_fun_table(Arc::clone(&restored.fun_identities));
+
+        // 1. `fun_generation(g0)` resolves to `g2` (no `{badfun, F}`).
+        let (target_gen, target_mod) = restored
+            .fun_generation(g0)
+            .expect("fun_generation must resolve purged fun_entry_id to reloaded g2");
+        assert_eq!(target_gen, g2);
+        assert_eq!(target_mod.md5, md5_a);
+        assert!(restored.fun_code(g0).is_some());
+        assert!(restored.fun_generation(g1).is_some());
+
+        // 2. `fun_identities` retains `g0`, so `=:=` and `phash2` succeed on restored closures.
+        assert!(restored.fun_identities.get(g0).is_some());
+        let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
+        let (f_g0, f_wire) = owner
+            .with_heap_mut(|h| {
+                let f0 = h.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, u64::from(g0), &[]);
+                let uniq_bin = dreamvm_core_heap::binary::alloc_binary_raw(h, &md5_a);
+                let meta0 = RawWord::small(1i64 << 32);
+                let meta1 = RawWord::small(111);
+                let fw = h.alloc_closure(
+                    dreamvm_core_word::CLOSURE_FLAG_WIRE_FUN,
+                    u64::from(mod_name),
+                    &[meta0, meta1, uniq_bin, RawWord::pid(0, 1)],
+                );
+                (f0, fw)
+            })
+            .unwrap()
+            .0;
+        owner
+            .with_turn_read(f_g0, |read, _| {
+                assert!(dreamvm_core_heap::compare::beam_eq_exact(
+                    *read,
+                    Some(&atoms_restored),
+                    f_g0,
+                    f_wire
+                ));
+                let h1 =
+                    dreamvm_core_heap::portable_hash::phash2_turn_read(read, &atoms_restored, f_g0)
+                        .expect("phash2 on restored g0 closure must succeed");
+                let h2 = dreamvm_core_heap::portable_hash::phash2_turn_read(
+                    read,
+                    &atoms_restored,
+                    f_wire,
+                )
+                .expect("phash2 on wire closure must succeed");
+                assert_eq!(h1, h2);
+            })
+            .unwrap();
     }
 }

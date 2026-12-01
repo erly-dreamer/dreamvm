@@ -226,3 +226,100 @@ fn a_stopped_vm_releases_the_resource_terms_it_held() {
     drop(resource);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
+
+/// Holding a `Node` handle across `vm.stop_blocking()` must not keep VM-side
+/// resource custody (such as persistent terms, ETS tables, or actor heaps) alive.
+#[test]
+fn holding_node_across_vm_stop_still_releases_vm_held_resources() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resource = Resource::new_unregistered(CountsDrops(Arc::clone(&drops)));
+    let vm = Vm::start_blocking(VmConfig::new().with_beam_bytes(
+        dreamvm_test_support::fixtures::fixture_bytes("resource_identity_probe").to_vec(),
+    ))
+    .expect("VM boots");
+    let _node = vm.node();
+    let kept: bool = _node
+        .eval_blocking(
+            "resource_identity_probe",
+            "keep",
+            std::slice::from_ref(&resource),
+            TIMEOUT,
+        )
+        .expect("resource_identity_probe:keep/1");
+    assert!(kept);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "Rust still holds it");
+    drop(resource);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "stopping the VM must release persistent_term/literal/ETS custody even while Node lives"
+    );
+}
+
+/// Two unnamed VMs that each allocate a `Resource<Catalog>` at slot 0 must not
+/// alias each other's resources across either `OwnedTerm` or `term_to_binary` ->
+/// `binary_to_term`.
+#[test]
+fn cross_vm_resource_terms_and_etf_bytes_do_not_alias_other_vm_slots() {
+    let vm_a = Vm::start_blocking(VmConfig::new()).expect("vm_a boots");
+    let vm_b = Vm::start_blocking(VmConfig::new()).expect("vm_b boots");
+    let res_a = Resource::new(Catalog(101));
+    let res_b = Resource::new(Catalog(202));
+
+    let term_a: OwnedTerm = vm_a
+        .node()
+        .eval_blocking("erlang", "hd", &[vec![res_a.clone()]], TIMEOUT)
+        .expect("vm_a resource OwnedTerm");
+    let term_b: OwnedTerm = vm_b
+        .node()
+        .eval_blocking("erlang", "hd", &[vec![res_b.clone()]], TIMEOUT)
+        .expect("vm_b resource OwnedTerm");
+
+    // (a) Passing `term_a` (from `vm_a`) into `vm_b` must rewrite it to an inert
+    // reference and NOT decode as `res_b` (`Catalog(202)`).
+    let echoed_in_b: OwnedTerm = vm_b
+        .node()
+        .eval_blocking("erlang", "hd", &[vec![term_a.clone()]], TIMEOUT)
+        .expect("vm_b echoes foreign OwnedTerm");
+    assert!(
+        echoed_in_b.decode::<Resource<Catalog>>().is_err(),
+        "foreign VM OwnedTerm must not alias destination VM slot-0 resource"
+    );
+    let is_ref_in_b: bool = vm_b
+        .node()
+        .eval_blocking("erlang", "is_reference", &[term_a], TIMEOUT)
+        .expect("is_reference/1 on foreign resource term");
+    assert!(is_ref_in_b);
+    assert_eq!(
+        term_b
+            .decode::<Resource<Catalog>>()
+            .expect("vm_b's own resource still decodes")
+            .with_value(|c| c.0)
+            .unwrap(),
+        202
+    );
+
+    // (b) `term_to_binary(ResA)` from unnamed `vm_a` decoded via `binary_to_term`
+    // in unnamed `vm_b` must produce an inert reference, NOT revive `vm_b`'s slot 0.
+    let wire_a: Bytes = vm_a
+        .node()
+        .eval_blocking(
+            "erlang",
+            "term_to_binary",
+            std::slice::from_ref(&res_a),
+            TIMEOUT,
+        )
+        .expect("vm_a term_to_binary");
+    let decoded_in_b: OwnedTerm = vm_b
+        .node()
+        .eval_blocking("erlang", "binary_to_term", &[wire_a], TIMEOUT)
+        .expect("vm_b binary_to_term");
+    assert!(
+        decoded_in_b.decode::<Resource<Catalog>>().is_err(),
+        "ETF bytes from unnamed vm_a must not revive unnamed vm_b's slot-0 resource"
+    );
+
+    assert_eq!(vm_a.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm_b.stop_blocking(), ShutdownOutcome::Drained);
+}

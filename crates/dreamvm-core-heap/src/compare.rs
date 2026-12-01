@@ -17,12 +17,12 @@ use core::hint::cold_path;
 
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_NATIVE_FUN,
-    CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FunIdentityTable, FunUniq,
-    HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
-    NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
-    TAG_TUPLE, local_fun_entry,
+    CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON,
+    FunIdentityTable, FunUniq, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
+    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC,
+    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK,
+    IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, TAG_BOXED, TAG_CONS,
+    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE, local_fun_entry,
 };
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
@@ -173,7 +173,7 @@ pub fn beam_eq_arith(
     if (ta != TAG_BOXED && tb != TAG_BOXED) && (ta != tb || !a.is_direct_ptr()) {
         return false;
     }
-    beam_cmp_turn_slow(read, a, b, false, None, atoms) == Ordering::Equal
+    beam_cmp_turn_slow(read, a, b, false, AtomOrder::Id, atoms) == Ordering::Equal
 }
 
 /// Total OTP 29 term comparison (`exact == true` for map-key order, where
@@ -194,13 +194,7 @@ pub fn beam_cmp(
     if a.0 == b.0 {
         return Ordering::Equal;
     }
-    match atoms {
-        Some(tbl) => tbl.with_read_slice(|slice| {
-            let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-            beam_cmp_turn_slow(read, a, b, exact, Some(&resolver), Some(tbl))
-        }),
-        None => beam_cmp_turn_slow(read, a, b, exact, None, None),
-    }
+    beam_cmp_turn_slow(read, a, b, exact, AtomOrder::from_table(atoms), atoms)
 }
 
 /// Exported `--emit=asm` verification seam for `beam_cmp` immediate fast-path codegen.
@@ -239,7 +233,7 @@ pub fn beam_eq_arith_in_heap(
     if a.0 == b.0 {
         return true;
     }
-    beam_cmp_heap_slow(heap, a, b, false, None, atoms) == Ordering::Equal
+    beam_cmp_heap_slow(heap, a, b, false, AtomOrder::Id, atoms) == Ordering::Equal
 }
 
 /// Total OTP 29 term comparison inside a BIF (`HeapMut`), including `TAG_OVERFLOW` objects.
@@ -258,13 +252,7 @@ pub fn beam_cmp_in_heap(
     if a.0 == b.0 {
         return Ordering::Equal;
     }
-    match atoms {
-        Some(tbl) => tbl.with_read_slice(|slice| {
-            let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-            beam_cmp_heap_slow(heap, a, b, exact, Some(&resolver), Some(tbl))
-        }),
-        None => beam_cmp_heap_slow(heap, a, b, exact, None, None),
-    }
+    beam_cmp_heap_slow(heap, a, b, exact, AtomOrder::from_table(atoms), atoms)
 }
 
 /// Exact structural equality (`=:=`) of two terms in any [`RawWordSource`], such as an ETF
@@ -291,13 +279,7 @@ pub fn beam_cmp_in_source<S: RawWordSource + ?Sized>(
         return Ordering::Equal;
     }
     let src = WordSrc(src);
-    match atoms {
-        Some(tbl) => tbl.with_read_slice(|slice| {
-            let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-            beam_cmp_generic::<true, _, _>(src, a, src, b, exact, Some(&resolver), atoms)
-        }),
-        None => beam_cmp_generic::<true, _, _>(src, a, src, b, exact, None, None),
-    }
+    beam_cmp_generic::<true, _, _>(src, a, src, b, exact, AtomOrder::from_table(atoms), atoms)
 }
 
 /// Crate-internal cross-source exact structural equality (`=:=`) across distinct
@@ -355,22 +337,26 @@ pub(crate) fn beam_cmp_cross<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSourc
     if ((a.0 | b.0) & TAG_MASK) == 0 {
         return (a.0 as i64).cmp(&(b.0 as i64));
     }
-    beam_cmp_cross_slow(sa, a, sb, b, exact, resolve_atom, tables)
+    let atom_order = match resolve_atom {
+        Some(res) => AtomOrder::Resolver(res),
+        None => AtomOrder::Id,
+    };
+    beam_cmp_cross_slow(sa, a, sb, b, exact, atom_order, tables)
 }
 
 #[cold]
 #[inline(never)]
-fn beam_cmp_cross_slow<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
+fn beam_cmp_cross_slow<'a, 'b, 'r, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
     sa: SA,
     a: RawWord,
     sb: SB,
     b: RawWord,
     exact: bool,
-    resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    atom_order: AtomOrder<'r, 's>,
     tables: Option<&AtomTable>,
 ) -> Ordering {
     cold_path();
-    beam_cmp_generic::<false, SA, SB>(sa, a, sb, b, exact, resolve_atom, tables)
+    beam_cmp_generic::<false, SA, SB>(sa, a, sb, b, exact, atom_order, tables)
 }
 
 #[cold]
@@ -399,30 +385,30 @@ fn beam_eq_exact_heap_slow(
 
 #[cold]
 #[inline(never)]
-fn beam_cmp_turn_slow<'s>(
+fn beam_cmp_turn_slow<'r, 's>(
     read: TurnRead<'_, '_>,
     a: RawWord,
     b: RawWord,
     exact: bool,
-    resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    atom_order: AtomOrder<'r, 's>,
     tables: Option<&AtomTable>,
 ) -> Ordering {
     cold_path();
-    beam_cmp_generic::<true, _, _>(&read, a, &read, b, exact, resolve_atom, tables)
+    beam_cmp_generic::<true, _, _>(&read, a, &read, b, exact, atom_order, tables)
 }
 
 #[cold]
 #[inline(never)]
-fn beam_cmp_heap_slow<'s>(
+fn beam_cmp_heap_slow<'r, 's>(
     heap: &HeapMut<'_>,
     a: RawWord,
     b: RawWord,
     exact: bool,
-    resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    atom_order: AtomOrder<'r, 's>,
     tables: Option<&AtomTable>,
 ) -> Ordering {
     cold_path();
-    beam_cmp_generic::<true, _, _>(heap, a, heap, b, exact, resolve_atom, tables)
+    beam_cmp_generic::<true, _, _>(heap, a, heap, b, exact, atom_order, tables)
 }
 
 // ============================================================================
@@ -620,30 +606,46 @@ fn beam_eq_exact_generic<
                             return false;
                         }
                         if all_a && all_b && ka != kb {
-                            // All-atom flatmaps are canonically sorted by `RawWord::atom(idx).0`.
+                            // Canonically sorted all-atom flatmaps order keys by `RawWord::atom(idx).0`.
                             return false;
                         }
-                        // Pointer coordinates identify keys only within the same source.
-                        let same_keys = (all_a && all_b)
-                            || ka.iter().zip(kb).all(|(&xa, &xb)| {
-                                words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb)
-                            });
-                        if same_keys || ka.len() == 1 {
-                            for (&xa, &xb) in va.iter().zip(vb).rev() {
-                                if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
-                                    stack.push((xa, xb));
+                        if ka.len() == 1 {
+                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, va[0], sb, vb[0]) {
+                                stack.push((va[0], vb[0]));
+                            }
+                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, ka[0], sb, kb[0]) {
+                                stack.push((ka[0], kb[0]));
+                            }
+                        } else {
+                            // Check keys positionally in `O(N)` with zero sorts and zero allocations;
+                            // fall back to sorted term order only when a positional key mismatches.
+                            let same_keys = (all_a && all_b)
+                                || ka.iter().zip(kb).all(|(&xa, &xb)| {
+                                    words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb)
+                                        || beam_eq_exact_generic::<SAME_SRC, SA, SB>(
+                                            sa, xa, sb, xb, tables,
+                                        )
+                                });
+                            if same_keys {
+                                for (&xa, &xb) in va.iter().zip(vb).rev() {
+                                    if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                        stack.push((xa, xb));
+                                    }
                                 }
+                            } else if beam_cmp_generic::<SAME_SRC, SA, SB>(
+                                sa,
+                                cur_a,
+                                sb,
+                                cur_b,
+                                true,
+                                AtomOrder::Id,
+                                tables,
+                            ) != Ordering::Equal
+                            {
+                                // Equal maps can store their keys in different orders: compare
+                                // both in term order, where only `=:=` keys tie.
+                                return false;
                             }
-                            if !same_keys && let (Some(&xa), Some(&xb)) = (ka.first(), kb.first()) {
-                                stack.push((xa, xb));
-                            }
-                        } else if beam_cmp_generic::<SAME_SRC, SA, SB>(
-                            sa, cur_a, sb, cur_b, true, None, tables,
-                        ) != Ordering::Equal
-                        {
-                            // Equal maps can store their keys in different orders: compare
-                            // both in term order, where only `=:=` keys tie.
-                            return false;
                         }
                     }
                     (HDR_FLATMAP | HDR_HAMT_NODE, HDR_FLATMAP | HDR_HAMT_NODE) => {
@@ -659,32 +661,17 @@ fn beam_eq_exact_generic<
                                     pairs: &mut [(RawWord, RawWord)],
                                     tables: Option<&AtomTable>,
                                 ) {
-                                    match tables {
-                                        Some(tbl) => tbl.with_read_slice(|slice| {
-                                            let resolver = |id: u32| {
-                                                slice
-                                                    .get(id as usize)
-                                                    .map(String::as_str)
-                                                    .unwrap_or("")
-                                            };
-                                            pairs.sort_by(|(ka, _), (kb, _)| {
-                                                beam_cmp_generic::<true, S, S>(
-                                                    src,
-                                                    *ka,
-                                                    src,
-                                                    *kb,
-                                                    true,
-                                                    Some(&resolver),
-                                                    tables,
-                                                )
-                                            });
-                                        }),
-                                        None => pairs.sort_by(|(ka, _), (kb, _)| {
-                                            beam_cmp_generic::<true, S, S>(
-                                                src, *ka, src, *kb, true, None, None,
-                                            )
-                                        }),
-                                    }
+                                    pairs.sort_by(|(ka, _), (kb, _)| {
+                                        beam_cmp_generic::<true, S, S>(
+                                            src,
+                                            *ka,
+                                            src,
+                                            *kb,
+                                            true,
+                                            AtomOrder::Id,
+                                            tables,
+                                        )
+                                    });
                                 }
                                 sort_map_keys(sa, &mut pa, tables);
                                 sort_map_keys(sb, &mut pb, tables);
@@ -797,20 +784,50 @@ fn beam_eq_exact_generic<
 // Iterative `beam_cmp_generic` (Exact OTP 29 Total & Arithmetic Term Ordering)
 // ============================================================================
 
-#[inline]
-fn cmp_atom_ids<'s>(ia: u32, ib: u32, resolve_atom: Option<&dyn Fn(u32) -> &'s str>) -> Ordering {
-    if ia == ib {
-        return Ordering::Equal;
+#[derive(Clone, Copy)]
+enum AtomOrder<'r, 's> {
+    /// Order by internal atom id (used when no atom table is supplied or only `=:=` matters).
+    Id,
+    /// Order by atom name lazily via lock-free `AtomTable::with_pair_str`.
+    Table(&'r AtomTable),
+    /// Order by a caller-provided resolver (`beam_cmp_cross`).
+    Resolver(&'r (dyn Fn(u32) -> &'s str + 'r)),
+}
+
+impl<'r, 's> AtomOrder<'r, 's> {
+    #[inline(always)]
+    const fn from_table(atoms: Option<&'r AtomTable>) -> Self {
+        match atoms {
+            Some(tbl) => Self::Table(tbl),
+            None => Self::Id,
+        }
     }
-    match resolve_atom {
-        Some(res) => res(ia).cmp(res(ib)).then_with(|| ia.cmp(&ib)),
-        None => ia.cmp(&ib),
+
+    #[inline(always)]
+    const fn is_by_id(self) -> bool {
+        matches!(self, Self::Id)
+    }
+
+    #[inline]
+    fn cmp(self, ia: u32, ib: u32) -> Ordering {
+        if ia == ib {
+            return Ordering::Equal;
+        }
+        match self {
+            Self::Id => ia.cmp(&ib),
+            Self::Table(tbl) => tbl
+                .with_pair_str(ia, ib, str::cmp)
+                .unwrap_or_else(|| ia.cmp(&ib))
+                .then_with(|| ia.cmp(&ib)),
+            Self::Resolver(res) => res(ia).cmp(res(ib)).then_with(|| ia.cmp(&ib)),
+        }
     }
 }
 
 fn beam_cmp_generic<
     'a,
     'b,
+    'r,
     's,
     const SAME_SRC: bool,
     SA: CompareSource<'a>,
@@ -821,7 +838,7 @@ fn beam_cmp_generic<
     sb: SB,
     b: RawWord,
     exact: bool,
-    resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    atom_order: AtomOrder<'r, 's>,
     tables: Option<&AtomTable>,
 ) -> Ordering {
     let mut stack: Vec<(RawWord, RawWord, bool)> = Vec::new();
@@ -853,7 +870,7 @@ fn beam_cmp_generic<
             1 => {
                 let ia = cur_a.as_atom().unwrap_or(0);
                 let ib = cur_b.as_atom().unwrap_or(0);
-                cmp_atom_ids(ia, ib, resolve_atom)
+                atom_order.cmp(ia, ib)
             }
             2 => cmp_references(sa, cur_a, sb, cur_b, tables.and_then(AtomTable::node_table)),
             3 => match cmp_closures_head(
@@ -861,7 +878,7 @@ fn beam_cmp_generic<
                 cur_a,
                 sb,
                 cur_b,
-                resolve_atom,
+                atom_order,
                 tables.and_then(AtomTable::fun_table),
             ) {
                 ClosureCmp::Done(ord) => ord,
@@ -926,8 +943,9 @@ fn beam_cmp_generic<
                 let hb = tb.first().map_or(0, |h| h.0);
                 let pa = ta.get(1).map_or(0, |w| w.0);
                 let pb = tb.get(1).map_or(0, |w| w.0);
-                let mod_ord = cmp_atom_ids((pa >> 32) as u32, (pb >> 32) as u32, resolve_atom)
-                    .then_with(|| cmp_atom_ids(pa as u32, pb as u32, resolve_atom))
+                let mod_ord = atom_order
+                    .cmp((pa >> 32) as u32, (pb >> 32) as u32)
+                    .then_with(|| atom_order.cmp(pa as u32, pb as u32))
                     .then_with(|| {
                         RawWord::native_rec_is_exported(ha)
                             .cmp(&RawWord::native_rec_is_exported(hb))
@@ -954,10 +972,9 @@ fn beam_cmp_generic<
                         {
                             for (&kwa, &kwb) in kea.iter().zip(keb.iter()) {
                                 if kwa != kwb {
-                                    let ord = cmp_atom_ids(
+                                    let ord = atom_order.cmp(
                                         kwa.as_atom().unwrap_or(0),
                                         kwb.as_atom().unwrap_or(0),
-                                        resolve_atom,
                                     );
                                     if ord != Ordering::Equal {
                                         key_ord = ord;
@@ -990,7 +1007,7 @@ fn beam_cmp_generic<
                         ka.len().cmp(&kb.len())
                     } else if ka.is_empty() {
                         Ordering::Equal
-                    } else if ka.len() == 1 || (all_a && all_b && resolve_atom.is_none()) {
+                    } else if ka.len() == 1 || (all_a && all_b && atom_order.is_by_id()) {
                         for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
                             if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
                                 stack.push((xa, xb, cur_exact));
@@ -1015,24 +1032,12 @@ fn beam_cmp_generic<
                         let pb_s = &mut pb[..n];
                         pa_s.sort_by(|(x, _), (y, _)| {
                             beam_cmp_generic::<true, SA, SA>(
-                                sa,
-                                *x,
-                                sa,
-                                *y,
-                                true,
-                                resolve_atom,
-                                tables,
+                                sa, *x, sa, *y, true, atom_order, tables,
                             )
                         });
                         pb_s.sort_by(|(x, _), (y, _)| {
                             beam_cmp_generic::<true, SB, SB>(
-                                sb,
-                                *x,
-                                sb,
-                                *y,
-                                true,
-                                resolve_atom,
-                                tables,
+                                sb, *x, sb, *y, true, atom_order, tables,
                             )
                         });
                         for (&(_, xa), &(_, xb)) in pa_s.iter().zip(pb_s.iter()).rev() {
@@ -1058,24 +1063,12 @@ fn beam_cmp_generic<
                         if pa.len() > 1 {
                             pa.sort_by(|(ka, _), (kb, _)| {
                                 beam_cmp_generic::<true, SA, SA>(
-                                    sa,
-                                    *ka,
-                                    sa,
-                                    *kb,
-                                    true,
-                                    resolve_atom,
-                                    tables,
+                                    sa, *ka, sa, *kb, true, atom_order, tables,
                                 )
                             });
                             pb.sort_by(|(ka, _), (kb, _)| {
                                 beam_cmp_generic::<true, SB, SB>(
-                                    sb,
-                                    *ka,
-                                    sb,
-                                    *kb,
-                                    true,
-                                    resolve_atom,
-                                    tables,
+                                    sb, *ka, sb, *kb, true, atom_order, tables,
                                 )
                             });
                         }
@@ -1407,11 +1400,7 @@ impl<'a> FunKey<'a> {
     /// (`utils.c`, `_TAG_HEADER_FUN`), then the `uniq` and arity ERTS's fun
     /// entry also keys on, so funs that are not `=:=` never tie, then the number
     /// of free variables.
-    fn cmp_entry<'s>(
-        &self,
-        other: &FunKey<'_>,
-        resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
-    ) -> Ordering {
+    fn cmp_entry<'r, 's>(&self, other: &FunKey<'_>, atom_order: AtomOrder<'r, 's>) -> Ordering {
         match (*self, *other) {
             (
                 Self::Native { packed, env },
@@ -1448,7 +1437,7 @@ impl<'a> FunKey<'a> {
             ) => old_uniq
                 .is_some()
                 .cmp(&old_uniq_b.is_some())
-                .then_with(|| cmp_atom_ids(module_atom, module_b, resolve_atom))
+                .then_with(|| atom_order.cmp(module_atom, module_b))
                 .then_with(|| {
                     (index, old_uniq, uniq, arity, env.len()).cmp(&(
                         index_b,
@@ -1469,8 +1458,9 @@ impl<'a> FunKey<'a> {
                     function_atom: function_b,
                     arity: arity_b,
                 },
-            ) => cmp_atom_ids(module_atom, module_b, resolve_atom)
-                .then_with(|| cmp_atom_ids(function_atom, function_b, resolve_atom))
+            ) => atom_order
+                .cmp(module_atom, module_b)
+                .then_with(|| atom_order.cmp(function_atom, function_b))
                 .then_with(|| arity.as_small().cmp(&arity_b.as_small())),
             (a, b) => a.rank().cmp(&b.rank()),
         }
@@ -1516,7 +1506,8 @@ fn flatmap_slices_from_tail<'a, S: CompareSource<'a>>(
     if arity > 32 {
         return None;
     }
-    let all_atoms = (HeaderWord(hdr).flags() & FLATMAP_FLAG_ALL_ATOMS) != 0;
+    const ALL_ATOMS_CANON: u8 = FLATMAP_FLAG_ALL_ATOMS | FLATMAP_FLAG_SORTED_CANON;
+    let all_atoms = (HeaderWord(hdr).flags() & ALL_ATOMS_CANON) == ALL_ATOMS_CANON;
     if arity == 0 {
         return Some((true, &[], &[]));
     }
@@ -1676,19 +1667,19 @@ fn cmp_port_or_pid<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(
 }
 
 #[inline]
-fn cmp_closures_head<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
+fn cmp_closures_head<'a, 'b, 'r, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
     sa: SA,
     a: RawWord,
     sb: SB,
     b: RawWord,
-    resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    atom_order: AtomOrder<'r, 's>,
     funs: Option<&FunIdentityTable>,
 ) -> ClosureCmp<'a, 'b> {
     let (Some(ta), Some(tb)) = (sa.object_tail(a, TAG_BOXED), sb.object_tail(b, TAG_BOXED)) else {
         return ClosureCmp::Done(a.0.cmp(&b.0));
     };
     let (ka, kb) = (FunKey::of(sa, ta, funs), FunKey::of(sb, tb, funs));
-    let ord = ka.cmp_entry(&kb, resolve_atom);
+    let ord = ka.cmp_entry(&kb, atom_order);
     if ord != Ordering::Equal || ka.env().is_empty() {
         return ClosureCmp::Done(ord);
     }

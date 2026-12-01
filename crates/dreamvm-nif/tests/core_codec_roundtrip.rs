@@ -890,3 +890,165 @@ fn map_pairs_key_by_exact_equality_with_the_vm_fun_table() {
         })
         .unwrap();
 }
+
+#[test]
+fn cross_vm_owned_term_rewrites_cold_handles_and_externalizes_foreign_identities() {
+    use dreamvm_core_heap::cold_resources::{SharedColdResourceTable, read_cold_handle};
+    use dreamvm_core_word::{
+        AtomTable, BrandWord, HDR_EXTERNAL_ID, HDR_LOCAL_REF, HDR_SUBTAG_MASK, NodeIdentityTable,
+    };
+    use dreamvm_resources::core_resource::CoreResource;
+    use erly_symbols::{Atom, Pid as ErlyPid, Port as ErlyPort, Ref as ErlyRef};
+
+    struct Payload(#[allow(dead_code)] u32);
+
+    let atoms_a = Arc::new(AtomTable::with_bootstrap());
+    let atoms_b = Arc::new(AtomTable::with_bootstrap());
+    let nodes_a = Arc::new(NodeIdentityTable::new());
+    let nodes_b = Arc::new(NodeIdentityTable::new());
+    nodes_a.set_local("node_a@host", 1);
+    nodes_b.set_local("node_b@host", 2);
+    let res_a = Arc::new(SharedColdResourceTable::new());
+    let res_b = Arc::new(SharedColdResourceTable::new());
+
+    let handle_a = CoreResource::new_unregistered(Payload(11));
+    let handle_b = CoreResource::new_unregistered(Payload(22));
+    // Pre-allocate slot 0 in `res_b` so any unrewritten slot-0 handle would alias `handle_b`.
+    let _b_keep = handle_b.shared_cold_ref(&res_b);
+
+    let pid_a = ErlyPid::new(Atom::known("node_a@host"), 7, 0, 1);
+    let port_a = ErlyPort::new(Atom::known("node_a@host"), 9, 1);
+    let ref_a = ErlyRef::new(Atom::known("node_a@host"), 1, &[1, 2, 3]).unwrap();
+
+    // Encode `(handle_a, pid_a, port_a, ref_a)` in VM A and capture as `OwnedTerm`.
+    let mut owner_a = RegionOwner::with_capacity(256, 32);
+    let (root_a, ov_a) = owner_a
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms_a)
+                .with_shared_cold_table(&res_a)
+                .with_node_table(&nodes_a)
+                .with_local_node("node_a@host", 1);
+            (
+                handle_a.clone(),
+                pid_a.clone(),
+                port_a.clone(),
+                ref_a.clone(),
+            )
+                .encode_beam(&mut sink)
+                .unwrap()
+        })
+        .unwrap();
+    assert!(ov_a.is_none());
+    let node_a_atom = Atom::known("node_a@host");
+    let node_b_atom = Atom::known("node_b@host");
+    let owned_a = owner_a
+        .with_turn_read(root_a, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms_a, &scratch)
+                .with_shared_cold_table(&res_a)
+                .with_node_table(&nodes_a)
+                .with_local_node(&node_a_atom, 1)
+                .with_vm_arcs(&atoms_a, Some(&res_a), Some(&nodes_a));
+            OwnedTerm::decode_beam(&dec, bw).unwrap()
+        })
+        .unwrap();
+
+    // 1. Encode into VM B with a DIFFERENT local node identity -> HDR_COLD_HANDLE becomes
+    //    HDR_EXTERNAL_ID (EXT_KIND_REF), no ColdRef inserted into owner_b.cold, and
+    //    pid_a/port_a/ref_a are externalized preserving node_a@host!
+    let mut owner_b = RegionOwner::with_capacity(256, 32);
+    let (root_b, ov_b) = owner_b
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms_b)
+                .with_shared_cold_table(&res_b)
+                .with_node_table(&nodes_b)
+                .with_local_node("node_b@host", 2);
+            owned_a.encode_beam(&mut sink).unwrap()
+        })
+        .unwrap();
+    assert!(ov_b.is_none());
+    assert!(
+        owner_b.cold.is_empty(),
+        "destination heap must not receive source VM ColdRef custody"
+    );
+    owner_b
+        .with_turn_read(root_b, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms_b, &scratch)
+                .with_shared_cold_table(&res_b)
+                .with_node_table(&nodes_b)
+                .with_local_node(&node_b_atom, 2);
+            let (_, dec_pid, dec_port, dec_ref): (ErlyRef, ErlyPid, ErlyPort, ErlyRef) =
+                BeamDecode::decode_beam(&dec, bw).unwrap();
+            let tup_idx = bw.raw().ptr_index();
+            let r_raw = read.space_slice(bw.raw().0)[tup_idx + 1];
+            let r_word = BrandWord::from_raw_unchecked_brand(r_raw);
+            assert!(
+                read_cold_handle(read, r_word).is_none(),
+                "foreign HDR_COLD_HANDLE must be rewritten to a plain reference"
+            );
+            let hdr = read.space_slice(r_raw.0)[r_raw.ptr_index()].0;
+            assert_eq!(hdr & HDR_SUBTAG_MASK, HDR_EXTERNAL_ID);
+            assert_eq!(dec_pid, pid_a);
+            assert_eq!(dec_port, port_a);
+            assert_eq!(dec_ref, ref_a);
+        })
+        .unwrap();
+
+    // 2. Encode into VM B with the SAME local node identity (e.g. both unnamed) ->
+    //    HDR_COLD_HANDLE becomes HDR_LOCAL_REF with zero destination ColdRef custody.
+    let mut owner_same = RegionOwner::with_capacity(256, 32);
+    let (root_same, ov_same) = owner_same
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms_b)
+                .with_shared_cold_table(&res_b)
+                .with_node_table(&nodes_b)
+                .with_local_node("node_a@host", 1);
+            owned_a.encode_beam(&mut sink).unwrap()
+        })
+        .unwrap();
+    assert!(ov_same.is_none());
+    assert!(owner_same.cold.is_empty());
+    owner_same
+        .with_turn_read(root_same, |read, bw| {
+            let tup_idx = bw.raw().ptr_index();
+            let r_raw = read.space_slice(bw.raw().0)[tup_idx + 1];
+            let r_word = BrandWord::from_raw_unchecked_brand(r_raw);
+            assert!(read_cold_handle(read, r_word).is_none());
+            let hdr = read.space_slice(r_raw.0)[r_raw.ptr_index()].0;
+            assert_eq!(hdr & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
+        })
+        .unwrap();
+}
+
+#[test]
+fn turn_byte_scratch_o1_pages_and_cohort_scalar_return() {
+    let scratch = TurnByteScratch::new();
+    let mut small_refs = Vec::new();
+    for i in 0..1_200usize {
+        let bytes = [(i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 0xA5];
+        small_refs.push((bytes, scratch.pin_inline(&bytes)));
+    }
+    for (expected, got) in &small_refs {
+        assert_eq!(*got, expected.as_slice());
+    }
+
+    let atoms = AtomTable::with_bootstrap();
+    let mut owner = RegionOwner::with_capacity(64, 16);
+    let mut out = [RawWord::NIL; dreamvm_nif::core_codec::MAX_BEAM_COHORT_ARITY];
+    let len = dreamvm_nif::encode_cohort_onto_owner(
+        &(10i64, 20i64, 30i64),
+        &mut owner,
+        &atoms,
+        None,
+        None,
+        "nonode@nohost",
+        0,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(len, 3);
+    assert_eq!(out[0].as_small(), Some(10));
+    assert_eq!(out[1].as_small(), Some(20));
+    assert_eq!(out[2].as_small(), Some(30));
+}

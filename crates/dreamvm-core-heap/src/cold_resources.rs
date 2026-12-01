@@ -1391,11 +1391,44 @@ impl Drop for PendingFinalizerQueue {
     }
 }
 
+static NEXT_TABLE_SEED: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+const fn splitmix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn next_generation_salt() -> u32 {
+    use core::hash::{BuildHasher, Hasher};
+    use std::collections::hash_map::RandomState;
+
+    let seq = NEXT_TABLE_SEED.fetch_add(1, AtomicOrd::Relaxed);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(seq);
+    let mixed = splitmix64(
+        h.finish()
+            .wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+    ) as u32;
+    if mixed == 0 { 1 } else { mixed }
+}
+
+#[inline]
+const fn shard_generation_salt(table_salt: u32, shard_idx: usize) -> u32 {
+    let seed = (table_salt as u64)
+        .wrapping_shl(32)
+        .wrapping_add(((shard_idx as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mixed = splitmix64(seed) as u32;
+    if mixed == 0 { 1 } else { mixed }
+}
+
 /// Unified generational table backing `HDR_COLD_HANDLE` (`0x5D`) `ResourceArc`s and `MagicRef`s.
 pub struct ColdResourceTable {
     slots: Vec<ColdSlot>,
     free_head: u32,
     live_count: usize,
+    initial_generation: u32,
     // A submitting keep may outlive the table's drain. The last sink owner
     // runs any items it leaves behind, after releasing the mutex.
     pending_sink: Arc<Mutex<PendingFinalizerQueue>>,
@@ -1413,6 +1446,7 @@ impl ColdResourceTable {
             slots: Vec::new(),
             free_head: NO_FREE_SLOT,
             live_count: 0,
+            initial_generation: next_generation_salt(),
             pending_sink: Arc::new(Mutex::new(PendingFinalizerQueue::new())),
         }
     }
@@ -1423,15 +1457,24 @@ impl ColdResourceTable {
             slots: Vec::with_capacity(cap),
             free_head: NO_FREE_SLOT,
             live_count: 0,
+            initial_generation: next_generation_salt(),
             pending_sink: Arc::new(Mutex::new(PendingFinalizerQueue::new())),
         }
     }
 
-    fn with_shared_sink(pending_sink: Arc<Mutex<PendingFinalizerQueue>>) -> Self {
+    fn with_shared_sink(
+        pending_sink: Arc<Mutex<PendingFinalizerQueue>>,
+        initial_generation: u32,
+    ) -> Self {
         Self {
             slots: Vec::new(),
             free_head: NO_FREE_SLOT,
             live_count: 0,
+            initial_generation: if initial_generation == 0 {
+                1
+            } else {
+                initial_generation
+            },
             pending_sink,
         }
     }
@@ -1477,7 +1520,7 @@ impl ColdResourceTable {
             }
         } else {
             let slot_idx = self.slots.len() as u32;
-            let generation = 1u32;
+            let generation = self.initial_generation;
             self.slots.push(ColdSlot {
                 generation,
                 entry: Some(entry),
@@ -2163,9 +2206,11 @@ struct SharedColdInner {
 impl Default for SharedColdInner {
     fn default() -> Self {
         let pending_sink = Arc::new(Mutex::new(PendingFinalizerQueue::new()));
-        let shards = core::array::from_fn(|_| {
+        let table_salt = next_generation_salt();
+        let shards = core::array::from_fn(|shard_idx| {
             ColdShard(RwLock::new(ColdResourceTable::with_shared_sink(
                 Arc::clone(&pending_sink),
+                shard_generation_salt(table_salt, shard_idx),
             )))
         });
         Self {
@@ -2872,8 +2917,9 @@ impl SharedColdResourceTable {
         while shard.slots.len() <= target_idx {
             let idx_u32 = shard.slots.len() as u32;
             let free_head = shard.free_head;
+            let init_gen = shard.initial_generation;
             shard.slots.push(ColdSlot {
-                generation: 1,
+                generation: init_gen,
                 entry: None,
                 next_free: free_head,
                 custody: Weak::new(),

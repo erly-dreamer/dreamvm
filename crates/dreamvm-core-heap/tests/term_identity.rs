@@ -585,3 +585,108 @@ fn loaded_funs_of_merged_lambda_rows_are_one_fun() {
         assert!(!beam_eq_exact_in_heap(heap, tables, first, other));
     });
 }
+
+#[test]
+fn unsorted_all_atoms_flatmap_preserves_equality_and_order_transitivity() {
+    use dreamvm_core_heap::compare::beam_eq_arith_in_heap;
+    use dreamvm_core_word::FLATMAP_FLAG_ALL_ATOMS;
+
+    let vm = Vm::new();
+    let k1 = RawWord::atom(vm.atoms.intern("alpha_key"));
+    let k2 = RawWord::atom(vm.atoms.intern("beta_key"));
+    let k3 = RawWord::atom(vm.atoms.intern("gamma_key"));
+    let (v1, v2, v3) = (RawWord::small(1), RawWord::small(2), RawWord::small(3));
+
+    with_heap(|heap| {
+        let tables = vm.tables();
+        // Canonically sorted all-atom flatmap (`ALL_ATOMS | SORTED_CANON`).
+        let sorted =
+            alloc_flatmap_pairs_with_atoms_raw(heap, tables, &[(k1, v1), (k2, v2), (k3, v3)])
+                .unwrap();
+        // Manually constructed unsorted all-atom flatmap carrying ONLY `FLATMAP_FLAG_ALL_ATOMS`
+        // (without `FLATMAP_FLAG_SORTED_CANON`), e.g. from uncanonical presentation order.
+        let unsorted_kt = alloc_flatmap_keys(heap, &[k3, k1, k2]);
+        let unsorted = alloc_flatmap_with_descriptor_raw(
+            heap,
+            FLATMAP_FLAG_ALL_ATOMS,
+            unsorted_kt,
+            &[v3, v1, v2],
+        )
+        .unwrap();
+        // A different-valued canonical map to verify `=<`/`>=` transitivity.
+        let greater = alloc_flatmap_pairs_with_atoms_raw(
+            heap,
+            tables,
+            &[(k1, v1), (k2, v2), (k3, RawWord::small(4))],
+        )
+        .unwrap();
+
+        for tbl in [tables, None] {
+            assert!(beam_eq_exact_in_heap(heap, tbl, sorted, unsorted));
+            assert!(beam_eq_exact_in_heap(heap, tbl, unsorted, sorted));
+            assert!(beam_eq_arith_in_heap(heap, tbl, sorted, unsorted));
+            assert!(beam_eq_arith_in_heap(heap, tbl, unsorted, sorted));
+            assert_eq!(
+                beam_cmp_in_heap(heap, tbl, sorted, unsorted, false),
+                Ordering::Equal
+            );
+            assert_eq!(
+                beam_cmp_in_heap(heap, tbl, unsorted, sorted, false),
+                Ordering::Equal
+            );
+            assert_eq!(
+                beam_cmp_in_heap(heap, tbl, sorted, greater, false),
+                Ordering::Less
+            );
+            assert_eq!(
+                beam_cmp_in_heap(heap, tbl, unsorted, greater, false),
+                Ordering::Less
+            );
+            assert_eq!(
+                beam_cmp_in_heap(heap, tbl, greater, unsorted, false),
+                Ordering::Greater
+            );
+        }
+    });
+}
+
+#[test]
+fn non_atom_flatmap_exact_eq_positional_and_reordered() {
+    use dreamvm_core_heap::binary::alloc_binary_raw;
+
+    let vm = Vm::new();
+    with_heap(|heap| {
+        let tables = vm.tables();
+        let b1 = alloc_binary_raw(heap, b"key_one");
+        let b2 = alloc_binary_raw(heap, b"key_two");
+        let b1_copy = alloc_binary_raw(heap, b"key_one");
+        let b2_copy = alloc_binary_raw(heap, b"key_two");
+
+        // Same positional order with distinct heap pointers (`b1 != b1_copy`).
+        let m1 = alloc_flatmap_pairs_with_atoms_raw(
+            heap,
+            tables,
+            &[(b1, RawWord::small(10)), (b2, RawWord::small(20))],
+        )
+        .unwrap();
+        let m2 = alloc_flatmap_pairs_with_atoms_raw(
+            heap,
+            tables,
+            &[(b1_copy, RawWord::small(10)), (b2_copy, RawWord::small(20))],
+        )
+        .unwrap();
+        assert!(beam_eq_exact_in_heap(heap, tables, m1, m2));
+
+        // Reversed positional order still compares `=:=` via fallback.
+        let rev_kt = alloc_flatmap_keys(heap, &[b2_copy, b1_copy]);
+        let m_rev = alloc_flatmap_with_descriptor_raw(
+            heap,
+            0,
+            rev_kt,
+            &[RawWord::small(20), RawWord::small(10)],
+        )
+        .unwrap();
+        assert!(beam_eq_exact_in_heap(heap, tables, m1, m_rev));
+        assert!(beam_eq_exact_in_heap(heap, tables, m_rev, m1));
+    });
+}

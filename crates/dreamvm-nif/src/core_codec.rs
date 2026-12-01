@@ -22,7 +22,7 @@
 //! - zero-copy `&'turn [u8]` / `&'turn str` borrows from off-heap `RefcBin`
 //!   buffers paired with [`TurnByteScratch`] for inline `<= 64`-byte `HeapBin`s.
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::fmt;
 use core::hash::BuildHasher;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -45,28 +45,32 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_exact_in_heap};
 use dreamvm_core_heap::etf_wire::local_ref_wire_numbers;
 use dreamvm_core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_with_atoms_raw, find_atom_key_fast,
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_with_atoms_raw,
+    alloc_flatmap_with_descriptor_raw, find_atom_key_fast,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, alloc_hamt_from_pairs, hamt_insert_raw};
+use dreamvm_core_heap::hamt::{
+    alloc_empty_hamt_raw, alloc_hamt_from_pairs, dream_map_hash64, hamt_insert_raw,
+};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TrackedBinBox,
-    TurnRead, alloc_tracked_bin_box, decode_header_layout,
+    TurnRead, alloc_tracked_bin_box, compute_flatmap_flags, decode_header_layout,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
 use dreamvm_core_word::erly_bridge::{
-    BridgeError, erly_pid_to_identity, erly_port_to_identity, erly_ref_to_identity,
+    BridgeError, EXT_ID_KIND_PID, EXT_ID_KIND_PORT, EXT_ID_KIND_REF, erly_pid_to_identity,
+    erly_port_to_identity, erly_ref_to_identity, external_ref_parts, external_ref_words,
     identity_to_erly_pid, identity_to_erly_port, identity_to_erly_ref, intern_atom_checked,
-    resolve_erly_atom,
+    raw_word_to_local_pid, raw_word_to_local_port, resolve_erly_atom,
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
     CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN,
     EMPTY_TUPLE_RAW, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_HAMT_NODE,
-    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag,
-    HeaderWord, NATIVE_FUN_WIRE_MAGIC, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN,
-    SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK, TAG_OVERFLOW,
-    TAG_TUPLE,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    HeaderSubtag, HeaderWord, NATIVE_FUN_WIRE_MAGIC, NodeIdentityTable, NodeSlot, RawWord,
+    SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK,
+    TAG_OVERFLOW, TAG_TUPLE, local_ref_from_numbers,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResource};
 use dreamvm_resources::{ResourceError, ResourceState};
@@ -460,45 +464,55 @@ impl FlatMapFieldCache {
 // TurnByteScratch & TurnDecoder<'turn>
 // ---------------------------------------------------------------------------
 
-/// One page of a [`TurnByteScratch`] chain. Page `k` holds `first_slots << k`
-/// slots, so `n` pins span `O(log n)` pages, and a filled slot never moves while
-/// the chain grows.
-struct ScratchPage<T> {
-    slots: Box<[OnceLock<T>], OriginAlloc<Binary>>,
-    next: OnceLock<ScratchPageBox<T>>,
+const SCRATCH_MAX_PAGES: usize = 28;
+
+type ScratchPageSlots<T> = Box<[OnceCell<T>], OriginAlloc<Binary>>;
+type ScratchPageDir<T> =
+    Box<[OnceCell<ScratchPageSlots<T>>; SCRATCH_MAX_PAGES], OriginAlloc<Binary>>;
+
+/// `O(1)` `!Sync` geometric page directory for [`TurnByteScratch`].
+/// Page `k` holds `first_slots << k` slots, so filled slots never move while
+/// the directory grows, and lookups index directly with zero linked-list walks
+/// and zero atomic synchronization.
+struct ScratchPages<T> {
+    dir: OnceCell<ScratchPageDir<T>>,
+    count: Cell<usize>,
 }
 
-type ScratchPageBox<T> = Box<ScratchPage<T>, OriginAlloc<Binary>>;
-
-impl<T> ScratchPage<T> {
-    fn new_boxed(slots: usize) -> ScratchPageBox<T> {
-        let mut vec = Vec::with_capacity_in(slots, OriginAlloc::new());
-        vec.resize_with(slots, OnceLock::new);
-        Box::new_in(
-            Self {
-                slots: vec.into_boxed_slice(),
-                next: OnceLock::new(),
-            },
-            OriginAlloc::new(),
-        )
+impl<T> ScratchPages<T> {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            dir: OnceCell::new(),
+            count: Cell::new(0),
+        }
     }
 
-    /// The slot for the `idx`-th pin of a chain whose first page holds
-    /// `first_slots` slots, allocating pages on the way as needed.
-    fn slot(
-        head: &OnceLock<ScratchPageBox<T>>,
-        first_slots: usize,
-        idx: usize,
-    ) -> Option<&OnceLock<T>> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.count.get()
+    }
+
+    #[inline]
+    fn next_slot(&self, first_slots: usize) -> Option<&OnceCell<T>> {
+        let idx = self.count.get();
+        self.count.set(idx + 1);
         // Pages before page `k` hold `first_slots * (2^k - 1)` slots in total.
-        let k = (idx / first_slots + 1).ilog2();
-        let mut slots = first_slots;
-        let mut page = head.get_or_init(|| Self::new_boxed(slots)).as_ref();
-        for _ in 0..k {
-            slots *= 2;
-            page = page.next.get_or_init(|| Self::new_boxed(slots)).as_ref();
-        }
-        page.slots.get(idx - first_slots * ((1 << k) - 1))
+        let page_idx = (idx / first_slots + 1).ilog2() as usize;
+        let dir = self.dir.get_or_init(|| {
+            Box::new_in(
+                [const { OnceCell::new() }; SCRATCH_MAX_PAGES],
+                OriginAlloc::new(),
+            )
+        });
+        let page_cell = dir.get(page_idx)?;
+        let page = page_cell.get_or_init(|| {
+            let slots = first_slots << page_idx;
+            let mut vec = Vec::with_capacity_in(slots, OriginAlloc::new());
+            vec.resize_with(slots, OnceCell::new);
+            vec.into_boxed_slice()
+        });
+        page.get(idx - first_slots * ((1usize << page_idx) - 1))
     }
 }
 
@@ -647,10 +661,8 @@ impl std::error::Error for DecodeFailure {
 /// Off-heap `RefcBin` values (`> 64` bytes) bypass this arena completely and
 /// borrow directly from [`TurnRead::bins`] with zero copies and zero allocations.
 pub struct TurnByteScratch {
-    small_head: OnceLock<ScratchPageBox<[u8; ON_HEAP_BIN_LIMIT]>>,
-    small_count: Cell<usize>,
-    large_head: OnceLock<ScratchPageBox<Box<[u8], OriginAlloc<Binary>>>>,
-    large_count: Cell<usize>,
+    small: ScratchPages<[u8; ON_HEAP_BIN_LIMIT]>,
+    large: ScratchPages<Box<[u8], OriginAlloc<Binary>>>,
     err_path: RefCell<Vec<DecodePathSeg>>,
     err_truncated: Cell<bool>,
     err_leaf: Cell<Option<RawWord>>,
@@ -665,8 +677,8 @@ impl Default for TurnByteScratch {
 impl fmt::Debug for TurnByteScratch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TurnByteScratch")
-            .field("small_pinned", &self.small_count.get())
-            .field("large_pinned", &self.large_count.get())
+            .field("small_pinned", &self.small.len())
+            .field("large_pinned", &self.large.len())
             .finish()
     }
 }
@@ -678,10 +690,8 @@ impl TurnByteScratch {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            small_head: OnceLock::new(),
-            small_count: Cell::new(0),
-            large_head: OnceLock::new(),
-            large_count: Cell::new(0),
+            small: ScratchPages::new(),
+            large: ScratchPages::new(),
             err_path: RefCell::new(Vec::new()),
             err_truncated: Cell::new(false),
             err_leaf: Cell::new(None),
@@ -697,13 +707,11 @@ impl TurnByteScratch {
             return self.pin_large(bytes);
         }
         let len = bytes.len();
-        let idx = self.small_count.get();
-        self.small_count.set(idx + 1);
         let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
         if let Some(dst) = buf.get_mut(..len) {
             dst.copy_from_slice(bytes);
         }
-        let Some(slot) = ScratchPage::slot(&self.small_head, SCRATCH_SMALL_FIRST_SLOTS, idx) else {
+        let Some(slot) = self.small.next_slot(SCRATCH_SMALL_FIRST_SLOTS) else {
             return &[];
         };
         let stored = slot.get_or_init(|| buf);
@@ -711,13 +719,11 @@ impl TurnByteScratch {
     }
 
     fn pin_large(&self, bytes: &[u8]) -> &[u8] {
-        let idx = self.large_count.get();
-        self.large_count.set(idx + 1);
         let mut vec: Vec<u8, OriginAlloc<Binary>> =
             Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
         vec.extend_from_slice(bytes);
         let boxed = vec.into_boxed_slice();
-        let Some(slot) = ScratchPage::slot(&self.large_head, SCRATCH_LARGE_FIRST_SLOTS, idx) else {
+        let Some(slot) = self.large.next_slot(SCRATCH_LARGE_FIRST_SLOTS) else {
             return &[];
         };
         slot.get_or_init(|| boxed).as_ref()
@@ -1164,6 +1170,12 @@ pub trait TermSink {
         fallback_node_table()
     }
 
+    /// Identity of the sink's attached [`SharedColdResourceTable`], if any.
+    #[inline(always)]
+    fn shared_cold_table_id(&self) -> Option<usize> {
+        None
+    }
+
     /// Allocate a `TAG_BOXED` multi-word sequence (such as `HDR_LOCAL_REF` or `HDR_EXTERNAL_ID`).
     ///
     /// # Errors
@@ -1486,21 +1498,85 @@ fn write_map_pairs_in_heap(
     atoms: &AtomTable,
     pairs: &[(RawWord, RawWord)],
 ) -> Result<RawWord, CoreEncodeError> {
-    let atoms = Some(atoms);
-    let mut sorted = pairs.to_vec();
-    sorted.sort_by(|(a, _), (b, _)| beam_cmp_in_heap(heap, atoms, *a, *b, true));
-    // Only `=:=` keys tie in term order, so a repeated key sits next to its copy.
-    if sorted
-        .array_windows::<2>()
-        .any(|[(a, _), (b, _)]| beam_eq_exact_in_heap(heap, atoms, *a, *b))
-    {
-        return Err(CoreEncodeError::MapDuplicateKey);
+    let n = pairs.len();
+    if n == 0 {
+        return alloc_flatmap_with_descriptor_raw(
+            heap,
+            compute_flatmap_flags(&[]),
+            RawWord::EMPTY_TUPLE,
+            &[],
+        )
+        .map_err(|_| CoreEncodeError::SystemLimit);
     }
-    if sorted.len() <= MAX_FLATMAP_ARITY {
-        return alloc_flatmap_pairs_with_atoms_raw(heap, atoms, &sorted)
+    let atoms_opt = Some(atoms);
+    if n <= MAX_FLATMAP_ARITY {
+        let mut buf = [(RawWord::nil(), RawWord::nil()); MAX_FLATMAP_ARITY];
+        let slice = &mut buf[..n];
+        slice.copy_from_slice(pairs);
+        if n > 1 {
+            if slice.iter().all(|(k, _)| k.is_atom()) {
+                slice.sort_unstable_by_key(|(k, _)| k.0);
+                if slice
+                    .array_windows::<2>()
+                    .any(|[(a, _), (b, _)]| a.0 == b.0)
+                {
+                    return Err(CoreEncodeError::MapDuplicateKey);
+                }
+            } else if slice
+                .iter()
+                .all(|(k, _)| (k.0 & 0b110) == 0 && !k.is_atom())
+            {
+                slice.sort_unstable_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
+                if slice
+                    .array_windows::<2>()
+                    .any(|[(a, _), (b, _)]| a.0 == b.0)
+                {
+                    return Err(CoreEncodeError::MapDuplicateKey);
+                }
+            } else {
+                slice.sort_by(|(a, _), (b, _)| beam_cmp_in_heap(heap, atoms_opt, *a, *b, true));
+                // Only `=:=` keys tie in term order, so a repeated key sits next to its copy.
+                if slice
+                    .array_windows::<2>()
+                    .any(|[(a, _), (b, _)]| beam_eq_exact_in_heap(heap, atoms_opt, *a, *b))
+                {
+                    return Err(CoreEncodeError::MapDuplicateKey);
+                }
+            }
+        }
+        let mut keys = [RawWord::nil(); MAX_FLATMAP_ARITY];
+        let mut vals = [RawWord::nil(); MAX_FLATMAP_ARITY];
+        for (i, &(k, v)) in slice.iter().enumerate() {
+            keys[i] = k;
+            vals[i] = v;
+        }
+        let flags = compute_flatmap_flags(&keys[..n]);
+        let kt_word = alloc_flatmap_keys(heap, &keys[..n]);
+        return alloc_flatmap_with_descriptor_raw(heap, flags, kt_word, &vals[..n])
             .map_err(|_| CoreEncodeError::SystemLimit);
     }
-    Ok(alloc_hamt_from_pairs(heap, atoms, &sorted))
+
+    // `O(N)` expected duplicate rejection using exact map hashes before bulk HAMT build.
+    let funs = atoms.fun_table();
+    let mut seen: HashMap<u64, usize> = HashMap::with_capacity(n);
+    let mut collisions: Vec<(u64, usize)> = Vec::new();
+    for (idx, &(k, _)) in pairs.iter().enumerate() {
+        let h = dream_map_hash64(heap, k, funs);
+        if let Some(&first_idx) = seen.get(&h) {
+            if beam_eq_exact_in_heap(heap, atoms_opt, pairs[first_idx].0, k) {
+                return Err(CoreEncodeError::MapDuplicateKey);
+            }
+            for &(ch, cidx) in &collisions {
+                if ch == h && beam_eq_exact_in_heap(heap, atoms_opt, pairs[cidx].0, k) {
+                    return Err(CoreEncodeError::MapDuplicateKey);
+                }
+            }
+            collisions.push((h, idx));
+        } else {
+            seen.insert(h, idx);
+        }
+    }
+    Ok(alloc_hamt_from_pairs(heap, atoms_opt, pairs))
 }
 
 fn write_bigint_in_heap(heap: &mut HeapMut<'_>, val: &BigInt) -> RawWord {
@@ -1627,6 +1703,14 @@ impl TermSink for HeapMutSink<'_, '_> {
     #[inline(always)]
     fn node_table(&self) -> &NodeIdentityTable {
         self.nodes.unwrap_or_else(|| fallback_node_table())
+    }
+
+    #[inline(always)]
+    fn shared_cold_table_id(&self) -> Option<usize> {
+        match self.resources {
+            ColdTableMut::Shared(table) => Some(table.table_id()),
+            ColdTableMut::Exclusive(_) | ColdTableMut::None => None,
+        }
     }
 
     #[inline]
@@ -1884,6 +1968,14 @@ impl TermSink for BifCtxSink<'_, '_> {
     #[inline(always)]
     fn node_table(&self) -> &NodeIdentityTable {
         self.nodes.unwrap_or_else(|| fallback_node_table())
+    }
+
+    #[inline(always)]
+    fn shared_cold_table_id(&self) -> Option<usize> {
+        match self.resources {
+            ColdTableMut::Shared(table) => Some(table.table_id()),
+            ColdTableMut::Exclusive(_) | ColdTableMut::None => None,
+        }
     }
 
     #[inline]
@@ -4476,6 +4568,18 @@ trait TermRemap {
     fn target_atoms(&self) -> Option<&AtomTable> {
         None
     }
+
+    /// Whether `HDR_COLD_HANDLE` entries belong to the destination table and
+    /// keep their custody (`false` rewrites them into inert references).
+    fn preserve_cold_handles(&self) -> bool {
+        true
+    }
+
+    /// Destination node slot for the source's local `(node, creation)` when it
+    /// differs from the destination's local node identity.
+    fn foreign_local_node(&mut self) -> Result<Option<NodeSlot>, CoreEncodeError> {
+        Ok(None)
+    }
 }
 
 impl<F: FnMut(u32) -> Result<RawWord, CoreEncodeError>> TermRemap for F {
@@ -4586,6 +4690,14 @@ fn copy_turn_read_to_slab_remapped(
     let mut work: Vec<RemapStep> = Vec::with_capacity(32);
     work.push(RemapStep::Copy(root));
 
+    let push_boxed = |owner: &mut RegionOwner, words: &[RawWord]| -> RawWord {
+        owner.reserve_young(words.len());
+        let dst = owner.young_top;
+        owner.young[dst..dst + words.len()].copy_from_slice(words);
+        owner.young_top = dst + words.len();
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst)
+    };
+
     let copy_boxed_words = |raw_src: RawWord,
                             idx: usize,
                             tag: u64,
@@ -4599,10 +4711,43 @@ fn copy_turn_read_to_slab_remapped(
             .get(idx..idx + layout.total_words)
             .ok_or(CoreEncodeError::SystemLimit)?;
         let hdr = obj[0].0;
-        if let Some(table) = cold_table
-            && let Some(cold) = decode_cold_handle(obj).and_then(|id| table.custody(id))
-        {
-            owner.cold.insert(cold);
+        let subtag = hdr & HDR_SUBTAG_MASK;
+        if subtag == HDR_COLD_HANDLE {
+            if !remap.preserve_cold_handles() {
+                let word1 = obj.get(1).ok_or(CoreEncodeError::SystemLimit)?.0;
+                let numbers = local_ref_wire_numbers(hdr, word1);
+                if let Some(slot) = remap.foreign_local_node()? {
+                    let ext = external_ref_words(slot, &numbers)
+                        .map_err(|_| CoreEncodeError::SystemLimit)?;
+                    return Ok(push_boxed(owner, ext.as_words()));
+                }
+                let (payload, ref_word1) =
+                    local_ref_from_numbers(numbers).ok_or(CoreEncodeError::SystemLimit)?;
+                let words = [
+                    RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, payload).0),
+                    RawWord(ref_word1),
+                ];
+                return Ok(push_boxed(owner, &words));
+            }
+            if let Some(table) = cold_table
+                && let Some(cold) = decode_cold_handle(obj).and_then(|id| table.custody(id))
+            {
+                owner.cold.insert(cold);
+            }
+        } else if subtag == HDR_LOCAL_REF {
+            if let Some(slot) = remap.foreign_local_node()? {
+                let word1 = obj.get(1).ok_or(CoreEncodeError::SystemLimit)?.0;
+                let numbers = local_ref_wire_numbers(hdr, word1);
+                let ext =
+                    external_ref_words(slot, &numbers).map_err(|_| CoreEncodeError::SystemLimit)?;
+                return Ok(push_boxed(owner, ext.as_words()));
+            }
+        } else if subtag == HDR_EXTERNAL_ID && (HeaderWord(hdr).flags() & 0b11) == EXT_ID_KIND_REF {
+            let (slot, ids, len) = external_ref_parts(obj).ok_or(CoreEncodeError::SystemLimit)?;
+            let new_slot = remap.node(slot)?;
+            let ext = external_ref_words(new_slot, &ids[..len])
+                .map_err(|_| CoreEncodeError::SystemLimit)?;
+            return Ok(push_boxed(owner, ext.as_words()));
         }
         owner.reserve_young(layout.total_words);
         let dst = owner.young_top;
@@ -4636,6 +4781,43 @@ fn copy_turn_read_to_slab_remapped(
                 if !w.is_direct_ptr() {
                     let out = if let Some(atom_id) = w.as_atom() {
                         remap.atom(atom_id)?
+                    } else if let Some(parts) = raw_word_to_local_pid(w) {
+                        if let Some(slot) = remap.foreign_local_node()? {
+                            let words = [
+                                RawWord(
+                                    HeaderWord::new(
+                                        HeaderSubtag::ExternalId,
+                                        EXT_ID_KIND_PID,
+                                        u64::from(slot.0),
+                                    )
+                                    .0,
+                                ),
+                                RawWord(
+                                    (u64::from(parts.packed_serial()) << 32)
+                                        | u64::from(parts.local_id()),
+                                ),
+                            ];
+                            push_boxed(&mut owner, &words)
+                        } else {
+                            w
+                        }
+                    } else if let Some(parts) = raw_word_to_local_port(w) {
+                        if let Some(slot) = remap.foreign_local_node()? {
+                            let words = [
+                                RawWord(
+                                    HeaderWord::new(
+                                        HeaderSubtag::ExternalId,
+                                        EXT_ID_KIND_PORT,
+                                        u64::from(slot.0),
+                                    )
+                                    .0,
+                                ),
+                                RawWord(parts.packed_port_id()),
+                            ];
+                            push_boxed(&mut owner, &words)
+                        } else {
+                            w
+                        }
                     } else {
                         w
                     };
@@ -4788,6 +4970,12 @@ fn copy_turn_read_to_slab(
     mut remap: Option<&mut dyn TermRemap>,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
     if !root.is_direct_ptr() {
+        if let Some(remap) = remap.as_mut()
+            && (raw_word_to_local_pid(root).is_some() || raw_word_to_local_port(root).is_some())
+            && remap.foreign_local_node()?.is_some()
+        {
+            return copy_turn_read_to_slab_remapped(read, root, cold_table, *remap);
+        }
         let mut owner = RegionOwner::with_capacity(32, 8);
         let final_root = if let (Some(atom_id), Some(remap)) = (root.as_atom(), remap.as_mut()) {
             remap.atom(atom_id)?
@@ -4937,14 +5125,19 @@ impl TermRemap for DecodeRemap<'_> {
     }
 }
 
-/// Writes an [`OwnedTerm`] into a sink whose atom or node tables differ from
-/// the term's own.
+/// Writes an [`OwnedTerm`] into a sink whose atom, node, resource, or local
+/// node identity differs from the term's own.
 struct SinkRemap<'a, S> {
     sink: &'a mut S,
     /// The term's own atom table, when its atom ids are not the sink's.
     atoms: Option<&'a AtomTable>,
     /// The term's node table, when its node slots are not the sink's.
     nodes: Option<&'a NodeIdentityTable>,
+    /// Whether `HDR_COLD_HANDLE` entries belong to `sink`'s resource table.
+    same_resources: bool,
+    /// Source `(local_node, creation)` when it differs from `sink`'s local node.
+    foreign_local: Option<(&'a str, u32)>,
+    foreign_local_slot: Option<NodeSlot>,
 }
 
 impl<S: TermSink> TermRemap for SinkRemap<'_, S> {
@@ -4966,12 +5159,69 @@ impl<S: TermSink> TermRemap for SinkRemap<'_, S> {
     fn target_atoms(&self) -> Option<&AtomTable> {
         Some(self.sink.atoms())
     }
+
+    fn preserve_cold_handles(&self) -> bool {
+        self.same_resources
+    }
+
+    fn foreign_local_node(&mut self) -> Result<Option<NodeSlot>, CoreEncodeError> {
+        let Some((name, creation)) = self.foreign_local else {
+            return Ok(None);
+        };
+        if let Some(slot) = self.foreign_local_slot {
+            return Ok(Some(slot));
+        }
+        let slot = self.sink.node_table().intern(name, creation);
+        self.foreign_local_slot = Some(slot);
+        Ok(Some(slot))
+    }
 }
 
-/// Materialize a `SPACE_DETACHED` [`DetachedTermSlab`] whose atoms and node slots came
-/// from `(src_atoms, src_atoms.node_table())` into `sink`, remapping atom IDs, `FlatMap`
-/// key order, and external `NodeSlot`s whenever `src_atoms` or its node table differs
-/// from `sink`.
+fn write_remapped_immediate<S: TermSink>(
+    slab: &DetachedTermSlab,
+    atoms: Option<&AtomTable>,
+    foreign_local: Option<(&str, u32)>,
+    sink: &mut S,
+) -> Result<RawWord, CoreEncodeError> {
+    if let (Some(atoms), Some(atom_id)) = (atoms, slab.root.as_atom()) {
+        let name = atoms.resolve(atom_id).ok_or(CoreEncodeError::SystemLimit)?;
+        return sink.intern_atom_str(&name);
+    }
+    if let Some((src_node, src_creation)) = foreign_local {
+        if let Some(parts) = raw_word_to_local_pid(slab.root) {
+            let slot = sink.node_table().intern(src_node, src_creation);
+            let words = [
+                RawWord(
+                    HeaderWord::new(HeaderSubtag::ExternalId, EXT_ID_KIND_PID, u64::from(slot.0)).0,
+                ),
+                RawWord((u64::from(parts.packed_serial()) << 32) | u64::from(parts.local_id())),
+            ];
+            return sink.write_boxed_words(&words);
+        }
+        if let Some(parts) = raw_word_to_local_port(slab.root) {
+            let slot = sink.node_table().intern(src_node, src_creation);
+            let words = [
+                RawWord(
+                    HeaderWord::new(
+                        HeaderSubtag::ExternalId,
+                        EXT_ID_KIND_PORT,
+                        u64::from(slot.0),
+                    )
+                    .0,
+                ),
+                RawWord(parts.packed_port_id()),
+            ];
+            return sink.write_boxed_words(&words);
+        }
+    }
+    sink.write_detached_slab(slab)
+}
+
+/// Materialize a `SPACE_DETACHED` [`DetachedTermSlab`] whose atoms, node slots,
+/// and resource handles came from `(src_atoms, src_atoms.node_table(), src_resources)`
+/// into `sink`, remapping atom IDs, `FlatMap` key order, external `NodeSlot`s,
+/// local identities, and foreign `HDR_COLD_HANDLE`s whenever the tables or local
+/// node identity differ from `sink`.
 pub(crate) fn write_foreign_slab_to_sink<S: TermSink>(
     slab: &DetachedTermSlab,
     src_atoms: &AtomTable,
@@ -4983,23 +5233,34 @@ pub(crate) fn write_foreign_slab_to_sink<S: TermSink>(
         .unwrap_or_else(|| fallback_node_table());
     let nodes = (!core::ptr::eq(src_nodes, sink.node_table())).then_some(src_nodes);
     let atoms = (!core::ptr::eq(src_atoms, sink.atoms())).then_some(src_atoms);
-    if atoms.is_none() && nodes.is_none() {
+    let same_resources = sink.shared_cold_table_id() == Some(src_resources.table_id());
+    let (src_local_node, src_local_creation) = src_nodes
+        .local()
+        .unwrap_or_else(|| ("nonode@nohost".to_owned(), 0));
+    let foreign_local = (src_local_node != sink.local_node_str()
+        || src_local_creation != sink.local_creation())
+    .then_some((src_local_node.as_str(), src_local_creation));
+    if atoms.is_none() && nodes.is_none() && same_resources && foreign_local.is_none() {
         return sink.write_detached_slab(slab);
     }
     if slab.words.is_empty() {
-        if let (Some(atoms), Some(atom_id)) = (atoms, slab.root.as_atom()) {
-            let name = atoms.resolve(atom_id).ok_or(CoreEncodeError::SystemLimit)?;
-            return sink.intern_atom_str(&name);
-        }
-        return sink.write_detached_slab(slab);
+        return write_remapped_immediate(slab, atoms, foreign_local, sink);
     }
     let remapped = slab.with_turn_read(&[], |read, root| {
         let mut remap = SinkRemap {
             sink: &mut *sink,
             atoms,
             nodes,
+            same_resources,
+            foreign_local,
+            foreign_local_slot: None,
         };
-        copy_turn_read_to_slab(read, root.raw(), Some(src_resources), Some(&mut remap))
+        copy_turn_read_to_slab(
+            read,
+            root.raw(),
+            same_resources.then_some(src_resources),
+            Some(&mut remap),
+        )
     })?;
     sink.write_detached_slab(&remapped)
 }
@@ -5018,26 +5279,35 @@ impl BeamEncode for OwnedTerm {
             .atoms
             .as_deref()
             .filter(|own| !core::ptr::eq(*own, sink.atoms()));
-        if atoms.is_none() && nodes.is_none() {
+        let same_resources = match (self.inner.resources.as_deref(), sink.shared_cold_table_id()) {
+            (Some(src), Some(dst_id)) => src.table_id() == dst_id,
+            (None, None) => true,
+            _ => false,
+        };
+        let foreign_local = (self.inner.local_node.as_str() != sink.local_node_str()
+            || self.inner.creation != sink.local_creation())
+        .then_some((self.inner.local_node.as_str(), self.inner.creation));
+        if atoms.is_none() && nodes.is_none() && same_resources && foreign_local.is_none() {
             return sink.write_detached_slab(&self.inner.slab);
         }
         if self.inner.slab.words.is_empty() {
-            if let (Some(atoms), Some(atom_id)) = (atoms, self.inner.slab.root.as_atom()) {
-                let name = atoms.resolve(atom_id).ok_or(CoreEncodeError::SystemLimit)?;
-                return sink.intern_atom_str(&name);
-            }
-            return sink.write_detached_slab(&self.inner.slab);
+            return write_remapped_immediate(&self.inner.slab, atoms, foreign_local, sink);
         }
         let remapped = self.inner.slab.with_turn_read(&[], |read, root| {
             let mut remap = SinkRemap {
                 sink: &mut *sink,
                 atoms,
                 nodes,
+                same_resources,
+                foreign_local,
+                foreign_local_slot: None,
             };
             copy_turn_read_to_slab(
                 read,
                 root.raw(),
-                self.inner.resources.as_deref(),
+                same_resources
+                    .then_some(self.inner.resources.as_deref())
+                    .flatten(),
                 Some(&mut remap),
             )
         })?;
@@ -5553,12 +5823,14 @@ impl_beam_cohort_encode!(
 );
 
 /// Encode a [`BeamCohortEncode`] argument list directly into a live [`BifCtx<'call>`]
-/// young heap (`OverflowScratch` fallback if full) without staging through ASTs or slabs.
+/// young heap (`OverflowScratch` fallback if full) without staging through ASTs or slabs,
+/// writing the encoded values into `out[..len]` and returning `len` in scalar registers.
 ///
 /// # Errors
 ///
 /// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn encode_cohort_to_bif_ctx<'call, C: BeamCohortEncode>(
     cohort: &C,
     ctx: &mut BifCtx<'call>,
@@ -5567,7 +5839,8 @@ pub fn encode_cohort_to_bif_ctx<'call, C: BeamCohortEncode>(
     nodes: Option<&NodeIdentityTable>,
     local_node: Option<&Atom>,
     creation: u32,
-) -> Result<([BifVal<'call>; MAX_BEAM_COHORT_ARITY], usize), CoreEncodeError> {
+    out: &mut [BifVal<'call>; MAX_BEAM_COHORT_ARITY],
+) -> Result<usize, CoreEncodeError> {
     let mut sink = BifCtxSink::new(ctx, atoms);
     if let Some(res) = resources {
         sink = sink.with_shared_cold_table(res);
@@ -5580,16 +5853,20 @@ pub fn encode_cohort_to_bif_ctx<'call, C: BeamCohortEncode>(
     }
     let mut raw_out = [RawWord::NIL; MAX_BEAM_COHORT_ARITY];
     let len = cohort.encode_cohort(&mut sink, &mut raw_out)?;
-    let vals = raw_out.map(BifVal::from_raw_unchecked_call);
-    Ok((vals, len))
+    for (dst, &src) in out[..len].iter_mut().zip(&raw_out[..len]) {
+        *dst = BifVal::from_raw_unchecked_call(src);
+    }
+    Ok(len)
 }
 
 /// Encode a [`BeamCohortEncode`] argument list directly into `owner`'s `SPACE_YOUNG`
-/// heap (`OverflowScratch` fallback absorbed in place) with zero AST staging.
+/// heap (`OverflowScratch` fallback absorbed in place) with zero AST staging,
+/// writing the encoded roots into `out[..len]` and returning `len` in scalar registers.
 ///
 /// # Errors
 ///
 /// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
     cohort: &C,
     owner: &mut RegionOwner,
@@ -5598,10 +5875,10 @@ pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
     nodes: Option<&NodeIdentityTable>,
     local_node: &str,
     creation: u32,
-) -> Result<([RawWord; MAX_BEAM_COHORT_ARITY], usize), CoreEncodeError> {
+    out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+) -> Result<usize, CoreEncodeError> {
     let from = owner.young_top;
     let mut err = None;
-    let mut raw_out = [RawWord::NIL; MAX_BEAM_COHORT_ARITY];
     let mut len = 0usize;
     let res = owner.with_heap_mut(|h| {
         let mut sink = HeapMutSink::new(h, atoms).with_local_node(local_node, creation);
@@ -5611,7 +5888,7 @@ pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
         if let Some(n) = nodes {
             sink = sink.with_node_table(n);
         }
-        match cohort.encode_cohort(&mut sink, &mut raw_out) {
+        match cohort.encode_cohort(&mut sink, out) {
             Ok(n) => len = n,
             Err(e) => err = Some(e),
         }
@@ -5621,9 +5898,9 @@ pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
     }
     let ((), overflow) = res.ok_or(CoreEncodeError::SystemLimit)?;
     if let Some(ov) = overflow {
-        owner.absorb_overflow(ov, from, &mut raw_out[..len]);
+        owner.absorb_overflow(ov, from, &mut out[..len]);
     }
-    Ok((raw_out, len))
+    Ok(len)
 }
 
 // ---------------------------------------------------------------------------

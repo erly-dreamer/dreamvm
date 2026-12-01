@@ -1688,7 +1688,8 @@ impl CoreNodeInner {
             return Ok(Vec::new());
         }
         let mut owner = RegionOwner::with_capacity(32 + Args::ARITY * 4, 8);
-        let (roots, len) = dreamvm_nif::encode_cohort_onto_owner(
+        let mut roots = [RawWord::NIL; dreamvm_nif::core_codec::MAX_BEAM_COHORT_ARITY];
+        let len = dreamvm_nif::encode_cohort_onto_owner(
             cohort,
             &mut owner,
             &self.atoms,
@@ -1696,6 +1697,7 @@ impl CoreNodeInner {
             Some(&self.nodes),
             self.node_atom.as_str(),
             self.creation(),
+            &mut roots,
         )?;
         let mut out = Vec::with_capacity(len);
         for &w in &roots[..len] {
@@ -2178,6 +2180,30 @@ impl CoreNodeInner {
                 let _ = j.join();
             }
         }
+        if !self.attached {
+            // Release all VM-side term custody (actor signal queues, timers,
+            // pending spawns, persistent terms, retired literal areas, and
+            // app_env) before draining finalizers and closing the resource
+            // table, so a surviving `Node` handle does not keep VM-side
+            // `ColdRef`s alive across `vm.stop_blocking()`.
+            for raw in self.dir.all_live_pids() {
+                let _ = self.dir.begin_exit(raw);
+                self.dir.release_pid(raw);
+            }
+            let _ = self.dir.clear_bif_timers(None);
+            for shard in &self.dir.shards {
+                let mut spawns = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
+                shard.drain_spawns(&mut spawns);
+                drop(spawns);
+                drop(shard.take_immigrants());
+            }
+            #[cfg(feature = "beam-core")]
+            if let Some(ref cs) = self.code_server {
+                cs.persistent_terms.erase_all();
+                while cs.literals.switch_area() {}
+                cs.app_env.restore_boot_snapshot(Vec::new());
+            }
+        }
         #[cfg(feature = "beam-core")]
         {
             if let Some(lease) = self
@@ -2194,6 +2220,9 @@ impl CoreNodeInner {
             #[cfg(all(feature = "beam-core", feature = "grains"))]
             crate::grain_beam::unregister_beam_vm_attachment(&self.atoms);
             self.resources.fence_all_native_callables();
+            let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
+                &self.resources,
+            );
             let _ = self.resources.close();
         }
         // Dropping the claim restores the default action of every signal.
@@ -7827,12 +7856,10 @@ impl HostBeamSubsystems {
 
     fn close_all_on_vm_stop(&self, dir: &PidSlotDirectory) {
         #[cfg_attr(
-            not(any(feature = "ets", feature = "fs", feature = "net", feature = "ports")),
+            not(any(feature = "fs", feature = "net", feature = "ports")),
             allow(unused_variables)
         )]
         for raw in dir.all_live_pids() {
-            #[cfg(feature = "ets")]
-            let _ = self.ets_registry.notify_owner_exit(raw);
             #[cfg(feature = "fs")]
             let _ = self.file_registry.on_process_exit(raw);
             #[cfg(feature = "net")]
@@ -7841,6 +7868,12 @@ impl HostBeamSubsystems {
             let _ = self
                 .port_host
                 .on_linked_process_exit(raw, &DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)));
+        }
+        #[cfg(feature = "ets")]
+        for table in self.ets_registry.tables() {
+            let _ = self
+                .ets_registry
+                .shutdown_owner_without_heir(table.owner_pid());
         }
         #[cfg(feature = "ports")]
         for port in self.port_host.live_ports() {

@@ -8,6 +8,7 @@
 use core::any::Any;
 use core::hint::cold_path;
 use core::ops::{Deref, Range};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_core_heap::bigint::{
@@ -25,10 +26,10 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_exact_in_heap};
 use dreamvm_core_heap::etf_wire::collect_map_pairs_iter;
 use dreamvm_core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_with_atoms_raw,
     alloc_flatmap_with_descriptor_raw,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_head_size, hamt_insert_raw};
+use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, dream_map_hash64, hamt_head_size};
 use dreamvm_core_heap::region::{
     BinBacking, HeapMut, OffHeapBinTable, TrackedBinBox, compute_flatmap_flags,
 };
@@ -281,31 +282,13 @@ pub fn alloc_tuple_in_heap(heap: &mut HeapMut<'_>, elems: &[RawWord]) -> RawWord
 pub fn build_map_from_unique_pairs(
     heap: &mut HeapMut<'_>,
     atoms: &AtomTable,
-    mut pairs: Vec<(RawWord, RawWord)>,
+    pairs: Vec<(RawWord, RawWord)>,
 ) -> Result<RawWord, BifErr> {
     if pairs.len() <= MAX_FLATMAP_ARITY {
-        let all_imm = pairs.iter().all(|(k, _)| is_immediate_word(*k));
-        if all_imm {
-            return alloc_flatmap_pairs_raw(heap, &pairs).map_err(BifErr::from_heap_err);
-        }
-        if pairs.iter().all(|(k, _)| k.is_atom()) {
-            pairs.sort_unstable_by_key(|(k, _)| k.0);
-        } else {
-            pairs.sort_by(|(ka, _), (kb, _)| beam_cmp_in_heap(heap, Some(atoms), *ka, *kb, true));
-        }
-        let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
-        let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let flags = compute_flatmap_flags(&keys);
-        let kt_word = alloc_flatmap_keys(heap, &keys);
-        return alloc_flatmap_with_descriptor_raw(heap, flags, kt_word, &vals)
+        return alloc_flatmap_pairs_with_atoms_raw(heap, Some(atoms), &pairs)
             .map_err(BifErr::from_heap_err);
     }
-
-    let mut map = alloc_empty_hamt_raw(heap);
-    for (k, v) in pairs {
-        map = hamt_insert_raw(heap, Some(atoms), map, k, v).map_err(BifErr::from_heap_err)?;
-    }
-    Ok(map)
+    Ok(alloc_hamt_from_pairs(heap, Some(atoms), &pairs))
 }
 
 impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
@@ -956,21 +939,101 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         &mut self,
         pairs: &[(RawWord, RawWord)],
     ) -> Result<RawWord, BifErr> {
-        if pairs.len() > MAX_CONTAINER_LEN {
+        let n = pairs.len();
+        if n > MAX_CONTAINER_LEN {
             return Err(BifErr::SystemLimit);
         }
-        // A stable sort brings `=:=` keys together in input order; the last one wins.
-        let heap = &self.ctx.heap;
-        let atoms = Some(self.atoms);
-        let mut sorted = pairs.to_vec();
-        sorted.sort_by(|(a, _), (b, _)| beam_cmp_in_heap(heap, atoms, *a, *b, true));
-        let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(sorted.len());
-        for (kr, vr) in sorted {
-            match unique.last_mut() {
-                Some((last, existing_v)) if beam_eq_exact_in_heap(heap, atoms, *last, kr) => {
-                    *existing_v = vr;
+        if n == 0 {
+            return alloc_flatmap_with_descriptor_raw(
+                &mut self.ctx.heap,
+                compute_flatmap_flags(&[]),
+                RawWord::EMPTY_TUPLE,
+                &[],
+            )
+            .map_err(BifErr::from_heap_err);
+        }
+        let atoms_opt = Some(self.atoms);
+        if n <= MAX_FLATMAP_ARITY {
+            // Single-sort, zero-`Vec` stack path; stable sort brings `=:=` keys
+            // together in input order so the last entry wins.
+            let mut buf = [(RawWord::nil(), RawWord::nil()); MAX_FLATMAP_ARITY];
+            let slice = &mut buf[..n];
+            slice.copy_from_slice(pairs);
+            let exact_by_word = if slice.iter().all(|(k, _)| k.is_atom()) {
+                slice.sort_by_key(|(k, _)| k.0);
+                true
+            } else if slice
+                .iter()
+                .all(|(k, _)| (k.0 & 0b110) == 0 && !k.is_atom())
+            {
+                slice.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
+                true
+            } else {
+                slice.sort_by(|(a, _), (b, _)| {
+                    beam_cmp_in_heap(&self.ctx.heap, atoms_opt, *a, *b, true)
+                });
+                false
+            };
+            let mut keys = [RawWord::nil(); MAX_FLATMAP_ARITY];
+            let mut vals = [RawWord::nil(); MAX_FLATMAP_ARITY];
+            let mut out_len = 0usize;
+            for &(kr, vr) in slice.iter() {
+                let same = out_len > 0
+                    && if exact_by_word {
+                        keys[out_len - 1].0 == kr.0
+                    } else {
+                        beam_eq_exact_in_heap(&self.ctx.heap, atoms_opt, keys[out_len - 1], kr)
+                    };
+                if same {
+                    vals[out_len - 1] = vr;
+                } else {
+                    keys[out_len] = kr;
+                    vals[out_len] = vr;
+                    out_len += 1;
                 }
-                _ => unique.push((kr, vr)),
+            }
+            let flags = compute_flatmap_flags(&keys[..out_len]);
+            let kt_word = alloc_flatmap_keys(&mut self.ctx.heap, &keys[..out_len]);
+            return alloc_flatmap_with_descriptor_raw(
+                &mut self.ctx.heap,
+                flags,
+                kt_word,
+                &vals[..out_len],
+            )
+            .map_err(BifErr::from_heap_err);
+        }
+
+        // `O(N)` expected last-wins dedup via `dream_map_hash64`.
+        let funs = self.atoms.fun_table();
+        let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(n);
+        let mut seen: HashMap<u64, usize> = HashMap::with_capacity(n);
+        let mut collisions: Vec<(u64, usize)> = Vec::new();
+        for &(kr, vr) in pairs {
+            let h = dream_map_hash64(&self.ctx.heap, kr, funs);
+            if let Some(&first_idx) = seen.get(&h) {
+                if beam_eq_exact_in_heap(&self.ctx.heap, atoms_opt, unique[first_idx].0, kr) {
+                    unique[first_idx].1 = vr;
+                    continue;
+                }
+                let mut replaced = false;
+                for &(ch, cidx) in &collisions {
+                    if ch == h
+                        && beam_eq_exact_in_heap(&self.ctx.heap, atoms_opt, unique[cidx].0, kr)
+                    {
+                        unique[cidx].1 = vr;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    let idx = unique.len();
+                    unique.push((kr, vr));
+                    collisions.push((h, idx));
+                }
+            } else {
+                let idx = unique.len();
+                unique.push((kr, vr));
+                seen.insert(h, idx);
             }
         }
         build_map_from_unique_pairs(&mut self.ctx.heap, self.atoms, unique)

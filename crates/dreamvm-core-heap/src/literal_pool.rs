@@ -781,7 +781,11 @@ impl LiteralPool {
     /// Publishes every inserted block and returns that snapshot.
     #[must_use]
     pub fn publish(&self) -> LiteralSnapshot {
-        let (latest, _replaced) = self.publish_locked(&mut self.shared.lock());
+        let (latest, replaced) = {
+            let mut state = self.shared.lock();
+            self.publish_locked(&mut state)
+        };
+        drop(replaced);
         latest
     }
 

@@ -179,8 +179,9 @@ impl CorePersistentTermTable {
         Arc::clone(&*self.current.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn publish(&self, next: PersistentTermSnapshot) {
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    fn publish(&self, next: PersistentTermSnapshot) -> Arc<PersistentTermSnapshot> {
+        let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
+        core::mem::replace(&mut *guard, Arc::new(next))
     }
 
     /// Retires `entry`'s block: through the literal-area collector when its value may
@@ -300,69 +301,90 @@ impl CorePersistentTermTable {
         value: RawWord,
         only_new: bool,
     ) -> Result<PersistentPutNewResult, HeapErr> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
-        self.with_covering(heap, prev.lit_version, |heap| {
-            let (hash, existing) = prev.find(heap, key, atoms);
-            if let Some(pos) = existing {
-                // `put_common`: an `EQ` value changes nothing and keeps its identity.
-                if term_eq_exact_cross(&*heap, prev.entries[pos].value, &*heap, value, Some(atoms))
-                {
-                    return Ok(PersistentPutNewResult::Ok);
+        let (result, retired, replaced) = self
+            .with_covering(heap, prev.lit_version, |heap| {
+                let (hash, existing) = prev.find(heap, key, atoms);
+                if let Some(pos) = existing {
+                    // `put_common`: an `EQ` value changes nothing and keeps its identity.
+                    if term_eq_exact_cross(
+                        &*heap,
+                        prev.entries[pos].value,
+                        &*heap,
+                        value,
+                        Some(atoms),
+                    ) {
+                        return (Ok(PersistentPutNewResult::Ok), None, None);
+                    }
+                    if only_new {
+                        return (Ok(PersistentPutNewResult::Conflict), None, None);
+                    }
                 }
-                if only_new {
-                    return Ok(PersistentPutNewResult::Conflict);
-                }
-            }
 
-            let mut cold_refs = Vec::new();
-            // The block is built addressed from `0`, then shifted to where the pool
-            // places it.
-            let mut words = Vec::new();
-            let stored = copy_terms_into(
-                heap,
-                &[key, value],
-                &mut words,
-                SPACE_LITERAL,
-                &mut |word, slot, generation| {
-                    for_each_cold_carrier(heap.lit, heap.cold, word, slot, generation, |cold| {
-                        push_unique(&mut cold_refs, cold);
+                let mut cold_refs = Vec::new();
+                // The block is built addressed from `0`, then shifted to where the pool
+                // places it.
+                let mut words = Vec::new();
+                let stored = match copy_terms_into(
+                    heap,
+                    &[key, value],
+                    &mut words,
+                    SPACE_LITERAL,
+                    &mut |word, slot, generation| {
+                        for_each_cold_carrier(
+                            heap.lit,
+                            heap.cold,
+                            word,
+                            slot,
+                            generation,
+                            |cold| {
+                                push_unique(&mut cold_refs, cold);
+                            },
+                        );
+                    },
+                ) {
+                    Ok(stored) => stored,
+                    Err(err) => return (Err(err), None, None),
+                };
+                let cold_refs: Arc<[ColdRef]> = Arc::from(cold_refs);
+                let words_len = words.len();
+                let block = self
+                    .literals
+                    .insert(words_len, Arc::clone(&cold_refs), |base, dst| {
+                        dst.copy_from_slice(&words);
+                        shift_literal_block(dst, base);
                     });
-                },
-            )?;
-            let cold_refs: Arc<[ColdRef]> = Arc::from(cold_refs);
-            let words_len = words.len();
-            let block = self
-                .literals
-                .insert(words_len, Arc::clone(&cold_refs), |base, dst| {
-                    dst.copy_from_slice(&words);
-                    shift_literal_block(dst, base);
+                let entry = Arc::new(PersistentEntry {
+                    hash,
+                    key: shift_literal_ptr(stored[0], block.base),
+                    value: shift_literal_ptr(stored[1], block.base),
+                    words_len,
+                    base: block.base,
+                    cold_refs,
+                    release_on_drop: OnceLock::new(),
                 });
-            let entry = Arc::new(PersistentEntry {
-                hash,
-                key: shift_literal_ptr(stored[0], block.base),
-                value: shift_literal_ptr(stored[1], block.base),
-                words_len,
-                base: block.base,
-                cold_refs,
-                release_on_drop: OnceLock::new(),
-            });
-            let lit_version = block.version.max(prev.lit_version);
+                let lit_version = block.version.max(prev.lit_version);
 
-            let mut entries = prev.entries.clone();
-            let retired = if let Some(pos) = existing {
-                Some(core::mem::replace(&mut entries[pos], entry))
-            } else {
-                entries.push(entry);
-                None
-            };
-            self.publish(PersistentTermSnapshot::reindexed(entries, lit_version));
-            if let Some(old) = retired {
-                self.retire(&old);
-            }
-            Ok(PersistentPutNewResult::Ok)
-        })
-        .0
+                let mut entries = prev.entries.clone();
+                let retired = if let Some(pos) = existing {
+                    Some(core::mem::replace(&mut entries[pos], entry))
+                } else {
+                    entries.push(entry);
+                    None
+                };
+                let replaced =
+                    self.publish(PersistentTermSnapshot::reindexed(entries, lit_version));
+                (Ok(PersistentPutNewResult::Ok), retired, Some(replaced))
+            })
+            .0;
+        drop(guard);
+        if let Some(old) = retired {
+            self.retire(&old);
+            drop(old);
+        }
+        drop((prev, replaced));
+        result
     }
 
     /// Removes `key` (`persistent_term:erase/1`), returning `true` when an
@@ -370,32 +392,41 @@ impl CorePersistentTermTable {
     /// closure key is erased whenever `=:=` calls the stored key and the probe
     /// equal.
     pub fn erase(&self, heap: &mut HeapMut<'_>, atoms: &AtomTable, key: RawWord) -> bool {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
         if prev.entries.is_empty() {
+            drop(guard);
+            drop(prev);
             return false;
         }
         let ((_, found), _) =
             self.with_covering(heap, prev.lit_version, |heap| prev.find(heap, key, atoms));
         let Some(pos) = found else {
+            drop(guard);
+            drop(prev);
             return false;
         };
         let mut entries = prev.entries.clone();
         let removed = entries.remove(pos);
-        self.publish(PersistentTermSnapshot::reindexed(entries, prev.lit_version));
+        let replaced = self.publish(PersistentTermSnapshot::reindexed(entries, prev.lit_version));
+        drop(guard);
         self.retire(&removed);
+        drop((removed, prev, replaced));
         true
     }
 
     /// Clears all entries (`erts_internal:erase_persistent_terms/0`).
     pub fn erase_all(&self) -> usize {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
-        self.publish(PersistentTermSnapshot::empty(prev.lit_version));
+        let replaced = self.publish(PersistentTermSnapshot::empty(prev.lit_version));
+        drop(guard);
         for entry in &prev.entries {
             self.retire(entry);
         }
-        prev.entries.len()
+        let count = prev.entries.len();
+        drop((prev, replaced));
+        count
     }
 
     /// Returns the live binding count and logical footprint for `persistent_term:info/0`.

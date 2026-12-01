@@ -2129,7 +2129,13 @@ pub(crate) fn build_hamt_in_heap(
     atoms: Option<&AtomTable>,
     pairs: &[(RawWord, RawWord)],
 ) -> RawWord {
-    build_hamt_iter(&mut HeapMutArena::new(heap, None, None, None), atoms, pairs)
+    build_hamt_iter(
+        &mut HeapMutArena::new(heap, None, None, None),
+        atoms,
+        pairs,
+        false,
+    )
+    .expect("build_hamt_in_heap with reject_duplicates = false is infallible")
 }
 
 impl RawWordSource for HeapMutArena<'_, '_> {
@@ -3733,25 +3739,42 @@ fn finalize_decoded_map(
     pairs: &mut [(RawWord, RawWord)],
 ) -> Result<RawWord, EtfDecodeErr> {
     let atoms = Some(ctx.atoms);
-    if pairs.len() > 1 {
-        if pairs.len() <= MAX_FLATMAP_ARITY && pairs.iter().all(|(key, _)| key.is_atom()) {
-            pairs.sort_unstable_by_key(|(key, _)| key.0);
-        } else {
-            pairs.sort_by(|(ka, _), (kb, _)| beam_cmp_in_source(&*arena, atoms, *ka, *kb, true));
-        }
-        // Only `=:=` keys tie in term order, so a repeated key sits next to its copy.
-        for pair_win in pairs.array_windows::<2>() {
-            let [(k0, _), (k1, _)] = pair_win;
-            if beam_eq_exact_in_source(&*arena, atoms, *k0, *k1) {
-                return Err(EtfDecodeErr::BadArg);
+    if pairs.len() <= MAX_FLATMAP_ARITY {
+        if pairs.len() > 1 {
+            if pairs.iter().all(|(key, _)| key.is_atom()) {
+                pairs.sort_unstable_by_key(|(key, _)| key.0);
+                if pairs
+                    .array_windows::<2>()
+                    .any(|[(k0, _), (k1, _)]| k0.0 == k1.0)
+                {
+                    return Err(EtfDecodeErr::BadArg);
+                }
+            } else if pairs
+                .iter()
+                .all(|(key, _)| (key.0 & 0b110) == 0 && !key.is_atom())
+            {
+                pairs.sort_unstable_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
+                if pairs
+                    .array_windows::<2>()
+                    .any(|[(k0, _), (k1, _)]| k0.0 == k1.0)
+                {
+                    return Err(EtfDecodeErr::BadArg);
+                }
+            } else {
+                pairs
+                    .sort_by(|(ka, _), (kb, _)| beam_cmp_in_source(&*arena, atoms, *ka, *kb, true));
+                // Only `=:=` keys tie in term order, so a repeated key sits next to its copy.
+                for pair_win in pairs.array_windows::<2>() {
+                    let [(k0, _), (k1, _)] = pair_win;
+                    if beam_eq_exact_in_source(&*arena, atoms, *k0, *k1) {
+                        return Err(EtfDecodeErr::BadArg);
+                    }
+                }
             }
         }
+        return arena.alloc_flatmap(pairs);
     }
-    if pairs.len() <= MAX_FLATMAP_ARITY {
-        arena.alloc_flatmap(pairs)
-    } else {
-        Ok(build_hamt_iter(arena, atoms, pairs))
-    }
+    build_hamt_iter(arena, atoms, pairs, true)
 }
 
 enum HamtBuildTask {
@@ -3771,13 +3794,16 @@ enum HamtBuildTask {
     },
 }
 
-/// Builds DREAM's 32-way CHAMP large-map trie over `pairs` (unique keys) without recursion
-/// and with zero `TAG_CONS` leaf allocations.
+/// Builds DREAM's 32-way CHAMP large-map trie over `pairs` without recursion
+/// and with zero `TAG_CONS` leaf allocations. When `reject_duplicates` is set,
+/// duplicate `=:=` keys (which always hash identically and reach the same
+/// `shift >= 65` collision bucket) are rejected in `O(N)` expected time.
 fn build_hamt_iter(
     arena: &mut impl DecodeArena,
     atoms: Option<&AtomTable>,
     pairs: &[(RawWord, RawWord)],
-) -> RawWord {
+    reject_duplicates: bool,
+) -> Result<RawWord, EtfDecodeErr> {
     let funs = atoms.and_then(AtomTable::fun_table);
     let mut entries: Vec<(u64, RawWord, RawWord)> = pairs
         .iter()
@@ -3834,6 +3860,13 @@ fn build_hamt_iter(
                         slice.sort_by(|(_, ka, _), (_, kb, _)| {
                             beam_cmp_in_source(&*arena, atoms, *ka, *kb, true)
                         });
+                        if reject_duplicates
+                            && slice.array_windows::<2>().any(|[(_, ka, _), (_, kb, _)]| {
+                                beam_eq_exact_in_source(&*arena, atoms, *ka, *kb)
+                            })
+                        {
+                            return Err(EtfDecodeErr::BadArg);
+                        }
                     }
                     let mut coll_words = Vec::with_capacity(1 + 2 * pair_cnt);
                     coll_words.push(crate::hamt::champ_collision_meta_word(pair_cnt));
@@ -3893,9 +3926,9 @@ fn build_hamt_iter(
         }
     }
 
-    results.pop().unwrap_or_else(|| {
+    Ok(results.pop().unwrap_or_else(|| {
         arena.alloc_hamt_node(crate::hamt::champ_header(true, 0, 0), &[RawWord::small(0)])
-    })
+    }))
 }
 
 // ============================================================================
@@ -4822,14 +4855,27 @@ mod wire_decode_tests {
             numbers,
             [
                 id.slot_idx & 0x3FFFF,
-                ((id.slot_idx >> 18) << 8) | ColdKind::Resource as u32,
-                0x8000_0000 | id.generation
+                ((id.slot_idx >> 18) << 8)
+                    | ColdKind::Resource as u32
+                    | ((id.generation & 0x8000_0000) >> 9),
+                0x8000_0000 | (id.generation & 0x7FFF_FFFF)
             ]
         );
         let (decoded_hdr, slot, decoded) = local_ref_words(numbers, Some(&table)).unwrap();
         assert_eq!(decoded_hdr, hdr);
         assert_eq!(slot, word1);
         assert!(decoded.is_some_and(|d| d.same_custody(&cold)));
+
+        // A second independent table salts its initial generation independently, so
+        // decoding `table`'s slot-0 wire numbers in `other` yields a plain local ref
+        // rather than aliasing `other`'s live slot-0 resource.
+        let other = SharedColdResourceTable::new();
+        let other_cold = other.alloc_resource(99u64);
+        assert_eq!(other_cold.id().slot_idx, id.slot_idx);
+        assert_ne!(other_cold.id().generation, id.generation);
+        let (other_hdr, _, other_decoded) = local_ref_words(numbers, Some(&other)).unwrap();
+        assert_eq!(other_hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
+        assert!(other_decoded.is_none());
     }
 
     #[test]
