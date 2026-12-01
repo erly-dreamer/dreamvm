@@ -119,6 +119,70 @@ fn restore_binding<'a>(
     }
 }
 
+/// Collect all variable names bound by a slice of Core Erlang clause patterns.
+///
+/// Traverses `Var`, `Alias`, and nested structural patterns (`Tuple`, `Cons`,
+/// `Values`, `Binary`/`Bitstr` values, `Map`/`MapPair` values, and
+/// `Record`/`RecordPair` values) iteratively without touching expression-only
+/// slots such as map keys or bitstring sizes.
+fn collect_pattern_vars<'a>(pats: &'a [Cerl], out: &mut Vec<&'a VarName>) {
+    let mut stack: Vec<&'a Cerl> = pats.iter().collect();
+    while let Some(pat) = stack.pop() {
+        match pat {
+            Cerl::Var(CVar { name, .. }) => out.push(name),
+            Cerl::Alias(a) => {
+                stack.push(&a.pat);
+                stack.push(&a.var);
+            }
+            Cerl::Tuple(t) => stack.extend(t.es.iter()),
+            Cerl::Cons(c) => {
+                stack.push(&c.hd);
+                stack.push(&c.tl);
+            }
+            Cerl::Values(v) => stack.extend(v.es.iter()),
+            Cerl::Binary(b) => {
+                for seg in &b.segments {
+                    stack.push(&seg.val);
+                }
+            }
+            Cerl::Bitstr(seg) => stack.push(&seg.val),
+            Cerl::Map(m) => {
+                for pair in &m.es {
+                    if let Cerl::MapPair(p) = pair {
+                        stack.push(&p.val);
+                    }
+                }
+            }
+            Cerl::MapPair(p) => stack.push(&p.val),
+            Cerl::Record(r) => {
+                for pair in &r.es {
+                    if let Cerl::RecordPair(p) = pair {
+                        stack.push(&p.val);
+                    }
+                }
+            }
+            Cerl::RecordPair(p) => stack.push(&p.val),
+            _ => {}
+        }
+    }
+}
+
+/// Exact-equality check for literal map keys, normalizing `SmallInteger` and
+/// `Integer` encodings of the same integer value.
+fn literal_key_eq(a: &Term, b: &Term) -> bool {
+    if a == b {
+        return true;
+    }
+    fn as_i128(t: &Term) -> Option<i128> {
+        match t {
+            Term::SmallInteger(v) => Some(i128::from(*v)),
+            Term::Integer(v) => Some(i128::from(*v)),
+            _ => None,
+        }
+    }
+    matches!((as_i128(a), as_i128(b)), (Some(x), Some(y)) if x == y)
+}
+
 impl ExtractCtx {
     /// Analyse the body of `init/1` (or a branch body), threading a
     /// let-binding environment down through `c_let` wrappers.
@@ -195,20 +259,32 @@ impl ExtractCtx {
                 }
             }
 
-            // case Arg of Clauses end -- analyse each clause body.
+            // case Arg of Clauses end -- analyse each clause body, shadowing
+            // variables bound by the clause's patterns across the body.
             Cerl::Case(CCase { clauses, .. }) => {
                 for clause in clauses {
-                    if let Cerl::Clause(CClause { body, .. }) = clause {
+                    if let Cerl::Clause(CClause { pats, body, .. }) = clause {
                         // Skip compiler-generated failure clauses:
                         // their guard is 'true' and body is a primop match_fail.
                         if is_match_fail_body(body) {
                             continue;
+                        }
+                        let mut bound = Vec::new();
+                        collect_pattern_vars(pats, &mut bound);
+                        let mut saved: Vec<(&VarName, Option<&Cerl>)> =
+                            Vec::with_capacity(bound.len());
+                        for name in bound {
+                            let old = env.remove(name);
+                            saved.push((name, old));
                         }
                         // Descend into all non-failure clauses unconditionally.
                         // The static extractor cannot evaluate guards, so it
                         // conservatively surfaces all reachable return shapes
                         // regardless of whether a runtime guard would fire.
                         self.analyse_with_env(body, env);
+                        for (name, old) in saved.into_iter().rev() {
+                            restore_binding(env, name, old);
+                        }
                     }
                 }
             }
@@ -451,6 +527,7 @@ impl ExtractCtx {
         // (or literal value) yields Known; a Var bound to a non-literal (a
         // call, an unresolved Var) yields Unknown for that field.
         let mut map: HashMap<&str, Option<&Term>> = HashMap::new();
+        let mut non_atom_literals: Vec<&Term> = Vec::new();
         let mut dynamic_key = false;
         let closed_base = matches!(
             resolve(env, base),
@@ -481,10 +558,23 @@ impl ExtractCtx {
                     };
                     map.insert(key_atom.as_str(), val_term);
                 }
-                // A literal non-atom key can never be one of the spec keys.
-                Cerl::Literal(_) => {
-                    if exact && absence_provable {
+                // A literal non-atom key can never be one of the spec keys,
+                // but a prior assoc (`=>`) still establishes it for a later
+                // exact update (`:=`) such as `#{1 => a, 1 := b}`.
+                Cerl::Literal(CLiteral { val: key_lit, .. }) => {
+                    if exact
+                        && absence_provable
+                        && !non_atom_literals
+                            .iter()
+                            .any(|seen| literal_key_eq(seen, key_lit))
+                    {
                         return None;
+                    }
+                    if !non_atom_literals
+                        .iter()
+                        .any(|seen| literal_key_eq(seen, key_lit))
+                    {
+                        non_atom_literals.push(key_lit);
                     }
                 }
                 _ => dynamic_key = true,
@@ -1811,6 +1901,49 @@ mod tests {
         assert!(
             ctx.extract_partial_map_cerl(&var_base, &missing, &env)
                 .is_some()
+        );
+
+        // Non-atom literal key: `#{1 => a, 1 := b}` must NOT be falsely rejected.
+        let non_atom_present = [
+            map_pair_op("assoc", lit_term(Term::Integer(1)), lit_atom("a")),
+            map_pair_op("exact", lit_term(Term::Integer(1)), lit_atom("b")),
+            map_pair_op("assoc", lit_atom("id"), lit_atom("w")),
+        ];
+        assert!(
+            ctx.extract_partial_map_cerl(&base, &non_atom_present, &env)
+                .is_some(),
+            "#{{1 => a, 1 := b}} must not be falsely rejected"
+        );
+    }
+
+    #[test]
+    fn case_clause_patterns_shadow_outer_env_bindings() {
+        // Outer `let L = [outer] in case Arg of L -> {ok, {#{}, L}} end`
+        // Inside the clause, `L` is rebound by the clause pattern (not `[outer]`),
+        // so the child list is unknown (Partial) rather than resolving to `[outer]`.
+        let outer_list = lit_term(proper_term_list(vec![child_map("outer")]));
+        let clause = Cerl::Clause(CClause {
+            anno: Vec::new(),
+            pats: vec![Cerl::Alias(crate::core_erlang::CAlias {
+                anno: Vec::new(),
+                var: Box::new(ssa_var("L")),
+                pat: Box::new(ssa_var("_Pat")),
+            })],
+            guard: Box::new(lit_atom("true")),
+            body: Box::new(cerl_supervisor_return(ssa_var("L"))),
+        });
+        let case_expr = Cerl::Case(CCase {
+            anno: Vec::new(),
+            arg: Box::new(ssa_var("Arg")),
+            clauses: vec![clause],
+        });
+        let root = let_one("L", outer_list, case_expr);
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&root);
+        assert!(
+            ctx.specs.is_empty(),
+            "shadowed clause variable must not resolve to outer let binding, got {:?}",
+            ctx.specs
         );
     }
 }

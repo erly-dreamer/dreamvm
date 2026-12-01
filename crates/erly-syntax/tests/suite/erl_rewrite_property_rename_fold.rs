@@ -647,6 +647,73 @@ fn rename_to_bif_used_in_a_record_default_is_refused() {
 }
 
 #[test]
+fn rename_rewrites_calls_inside_record_and_native_record_defaults() {
+    let record = Form::Record {
+        name: atom("r"),
+        fields: vec![RecordFieldDecl {
+            name: atom("x"),
+            default: Some(RecordFieldInit {
+                name: RecordFieldInitName::Named(atom("x")),
+                value: local_call("helper", vec![]),
+                anno: Anno::new(1),
+            }),
+            field_type: None,
+            anno: Anno::new(1),
+        }],
+        anno: Anno::new(1),
+    };
+    let native_record = Form::NativeRecord {
+        name: atom("nr"),
+        fields: vec![RecordFieldDecl {
+            name: atom("y"),
+            default: Some(RecordFieldInit {
+                name: RecordFieldInitName::Named(atom("y")),
+                value: local_call("helper", vec![]),
+                anno: Anno::new(2),
+            }),
+            field_type: None,
+            anno: Anno::new(2),
+        }],
+        anno: Anno::new(2),
+    };
+    let module = Module {
+        name: atom("m"),
+        forms: vec![
+            record,
+            native_record,
+            function_form("helper", 0, vec![atom_expr("ok")]),
+        ],
+    };
+    let out = RenameFunction {
+        from: FunRef {
+            name: atom("helper"),
+            arity: 0,
+        },
+        to: atom("renamed"),
+    }
+    .run(module)
+    .expect("rename succeeds");
+    match &out.forms[0] {
+        Form::Record { fields, .. } => {
+            assert_eq!(
+                fields[0].default.as_ref().unwrap().value,
+                local_call("renamed", vec![])
+            );
+        }
+        other => panic!("expected Record form, got {other:?}"),
+    }
+    match &out.forms[1] {
+        Form::NativeRecord { fields, .. } => {
+            assert_eq!(
+                fields[0].default.as_ref().unwrap().value,
+                local_call("renamed", vec![])
+            );
+        }
+        other => panic!("expected NativeRecord form, got {other:?}"),
+    }
+}
+
+#[test]
 fn rename_to_modern_type_test_is_refused_while_the_legacy_guard_is_used() {
     let guarded = Form::Function {
         name: atom("foo"),

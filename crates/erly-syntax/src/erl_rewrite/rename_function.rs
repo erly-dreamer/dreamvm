@@ -57,7 +57,9 @@ use erly_symbols::Atom;
 
 use crate::erl_rewrite::error::RewriteError;
 use crate::erl_rewrite::pass::Pass;
-use crate::erl_rewrite::walk::{walk_module_bodies_no_guards, walk_module_exprs_and_guards};
+use crate::erl_rewrite::walk::{
+    walk_module_bodies_and_record_defaults, walk_module_exprs_and_guards,
+};
 
 /// Renames a local function's name, preserving arity and updating every
 /// intra-module reference.
@@ -178,8 +180,11 @@ impl RenameFunction {
             module
         };
 
-        // Expression-level rename of call and fun-reference sites.
-        walk_module_bodies_no_guards(module, &mut |expr| Ok(self.rename_expr(expr, &self_name)))
+        // Expression-level rename of call and fun-reference sites (including
+        // `-record` and native record field default expressions).
+        walk_module_bodies_and_record_defaults(module, &mut |expr| {
+            Ok(self.rename_expr(expr, &self_name))
+        })
     }
 
     /// The pre-`is_` spelling of the type test the target names, when the

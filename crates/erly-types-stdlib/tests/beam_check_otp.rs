@@ -1398,3 +1398,102 @@ end
     let summary = check_beam_modules(&inputs, &library).expect("check with the Elixir library");
     assert!(summary.is_clean(), "{:?}", summary.diagnostics);
 }
+
+#[test]
+fn remote_library_type_bodies_lower_for_callback_compat_and_emptiness() {
+    let dir = TempDirGuard::new("library_body_lowering");
+    let lib_beam = compile_erlang(
+        &dir.0,
+        "lib_types.erl",
+        r#"
+-module(lib_types).
+-export_type([str_alias/0, empty_alias/0]).
+-type str_alias() :: binary().
+-type empty_alias() :: none().
+-type private_only() :: integer().
+-export([keep/1]).
+-spec keep(private_only()) -> ok.
+keep(_) -> ok.
+"#,
+    );
+    let beh_beam = compile_erlang(
+        &dir.0,
+        "beh_str.erl",
+        r#"
+-module(beh_str).
+-callback format(any()) -> binary().
+"#,
+    );
+    let impl_beam = compile_erlang(
+        &dir.0,
+        "impl_str.erl",
+        r#"
+-module(impl_str).
+-behaviour(beh_str).
+-export([format/1]).
+-spec format(any()) -> lib_types:str_alias().
+format(_) -> <<"ok">>.
+"#,
+    );
+    let empty_beam = compile_erlang(
+        &dir.0,
+        "uses_empty_lib_type.erl",
+        r#"
+-module(uses_empty_lib_type).
+-export([dead/1, private_use/1]).
+-spec dead(lib_types:empty_alias()) -> ok.
+dead(_) -> ok.
+-spec private_use(lib_types:private_only()) -> ok.
+private_use(_) -> ok.
+"#,
+    );
+
+    let library = |module: &Atom| {
+        if module.as_str() == "lib_types" {
+            Some(lib_beam.clone())
+        } else {
+            None
+        }
+    };
+
+    // 1. Implementation returning `lib_types:str_alias()` satisfies `-callback format(any()) -> binary()`.
+    let cb_summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("impl_str"), &impl_beam),
+            BeamModuleInput::new(Atom::known("beh_str"), &beh_beam),
+        ],
+        &library,
+    )
+    .expect("check behaviour + impl with library");
+    assert!(
+        cb_summary.is_clean(),
+        "lib_types:str_alias() == binary() must satisfy callback: {:?}",
+        cb_summary.diagnostics
+    );
+
+    // 2. Uninhabited remote library alias triggers EmptySpecDomain, and unexported private type stays UnresolvedRemoteType.
+    let empty_summary = check_beam_modules(
+        &[BeamModuleInput::new(
+            Atom::known("uses_empty_lib_type"),
+            &empty_beam,
+        )],
+        &library,
+    )
+    .expect("check empty + private library types");
+    assert!(
+        empty_summary
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == SpecDiagnosticKind::EmptySpecDomain && d.function.as_str() == "dead"),
+        "expected EmptySpecDomain for lib_types:empty_alias(), got: {:?}",
+        empty_summary.diagnostics
+    );
+    assert!(
+        empty_summary.diagnostics.iter().any(|d| {
+            d.kind == SpecDiagnosticKind::UnresolvedRemoteType
+                && d.function.as_str() == "private_use"
+        }),
+        "expected UnresolvedRemoteType for unexported lib_types:private_only(), got: {:?}",
+        empty_summary.diagnostics
+    );
+}

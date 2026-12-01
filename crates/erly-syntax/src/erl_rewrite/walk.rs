@@ -72,7 +72,7 @@ pub fn walk_module_bodies_no_guards(
     let forms = module
         .forms
         .into_iter()
-        .map(|form| walk_form(form, f, FilterMode::SkipGuardTests))
+        .map(|form| walk_form(form, f, FilterMode::SkipGuardTests, false))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Module {
         name: module.name,
@@ -91,7 +91,25 @@ pub(crate) fn walk_module_exprs_and_guards(
     let forms = module
         .forms
         .into_iter()
-        .map(|form| walk_form(form, f, FilterMode::IncludeGuards))
+        .map(|form| walk_form(form, f, FilterMode::IncludeGuards, true))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Module {
+        name: module.name,
+        forms,
+    })
+}
+
+/// Walk every body/pattern `Expr` in every `Form::Function` plus field default
+/// expressions in `Form::Record` and `Form::NativeRecord` while skipping guard
+/// contexts (`FilterMode::SkipGuardTests`).
+pub(crate) fn walk_module_bodies_and_record_defaults(
+    module: Module,
+    f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+) -> Result<Module, RewriteError> {
+    let forms = module
+        .forms
+        .into_iter()
+        .map(|form| walk_form(form, f, FilterMode::SkipGuardTests, true))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Module {
         name: module.name,
@@ -107,7 +125,7 @@ pub(crate) fn walk_form_bodies_no_guards(
     form: Form,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
 ) -> Result<Form, RewriteError> {
-    walk_form(form, f, FilterMode::SkipGuardTests)
+    walk_form(form, f, FilterMode::SkipGuardTests, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -118,6 +136,7 @@ fn walk_form(
     form: Form,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
     mode: FilterMode,
+    include_record_defaults: bool,
 ) -> Result<Form, RewriteError> {
     match form {
         Form::Function {
@@ -138,16 +157,14 @@ fn walk_form(
             })
         }
         // Record field defaults are expressions evaluated wherever the record
-        // is built, so a read-only scan must see them. Rewriting walks leave
-        // them alone.
-        Form::Record { name, fields, anno } if mode == FilterMode::IncludeGuards => {
-            Ok(Form::Record {
-                name,
-                fields: walk_record_defaults(fields, f, mode)?,
-                anno,
-            })
-        }
-        Form::NativeRecord { name, fields, anno } if mode == FilterMode::IncludeGuards => {
+        // is built, so scans and reference rewrites (like `RenameFunction`)
+        // visit them when `include_record_defaults` is true.
+        Form::Record { name, fields, anno } if include_record_defaults => Ok(Form::Record {
+            name,
+            fields: walk_record_defaults(fields, f, mode)?,
+            anno,
+        }),
+        Form::NativeRecord { name, fields, anno } if include_record_defaults => {
             Ok(Form::NativeRecord {
                 name,
                 fields: walk_record_defaults(fields, f, mode)?,

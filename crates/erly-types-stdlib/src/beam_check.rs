@@ -320,25 +320,149 @@ struct ModuleEvidence {
 struct ExportedTypes<'a> {
     checked: BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
     library: &'a dyn Fn(&Atom) -> Option<Vec<u8>>,
-    loaded: RefCell<BTreeMap<Atom, BTreeSet<TypeRef>>>,
+    /// Per-module cache of library `.beam` lookups. `Some(exported_types)` means
+    /// the library supplied a decodable `.beam` whose `spec_db` has already been
+    /// lowered into `TypeCtx`; `None` means the library could not supply it.
+    loaded: RefCell<BTreeMap<Atom, Option<BTreeSet<TypeRef>>>>,
 }
 
 impl ExportedTypes<'_> {
-    /// Whether library module `module` exports `tref`. A module the library
-    /// cannot supply, or whose debug metadata does not decode, exports nothing.
-    fn library_exports(&self, module: &Atom, tref: &TypeRef) -> bool {
-        let mut loaded = self.loaded.borrow_mut();
-        loaded
-            .entry(module.clone())
-            .or_insert_with(|| {
-                (self.library)(module)
-                    .and_then(|bytes| {
-                        extract_module_info(&BeamModuleInput::new(module.clone(), &bytes)).ok()
-                    })
-                    .map(|info| info.spec_db.exported_types)
-                    .unwrap_or_default()
-            })
-            .contains(tref)
+    /// Load and lower `module` (plus any transitive remote library modules
+    /// referenced by its type bodies) into `ctx` at most once.
+    fn ensure_library_module(
+        &self,
+        ctx: &TypeCtx,
+        module: &Atom,
+        analyzed_refs: &BTreeSet<ModuleRef>,
+    ) {
+        let mut queue = vec![module.clone()];
+        while let Some(cur) = queue.pop() {
+            if analyzed_refs.contains(&ModuleRef::from_atom(&cur)) {
+                continue;
+            }
+            if self.loaded.borrow().contains_key(&cur) {
+                continue;
+            }
+            let info = (self.library)(&cur).and_then(|bytes| {
+                extract_module_info(&BeamModuleInput::new(cur.clone(), &bytes)).ok()
+            });
+            if let Some(info) = info {
+                let _ = lower_spec_db(ctx, &info.spec_db);
+                let mut transitive = BTreeSet::new();
+                for decl in info.spec_db.types.values() {
+                    collect_remote_modules_in_type_expr(&decl.body, &mut transitive);
+                }
+                self.loaded
+                    .borrow_mut()
+                    .insert(cur, Some(info.spec_db.exported_types));
+                for dep in transitive {
+                    if !analyzed_refs.contains(&ModuleRef::from_atom(&dep))
+                        && !self.loaded.borrow().contains_key(&dep)
+                    {
+                        queue.push(dep);
+                    }
+                }
+            } else {
+                self.loaded.borrow_mut().insert(cur, None);
+            }
+        }
+    }
+
+    /// Check whether library module `module` exports `tref`, loading and
+    /// lowering `module` into `ctx` on first access. Returns `Some(true/false)`
+    /// when the library supplied a decodable `.beam`, or `None` when absent.
+    fn library_exports(
+        &self,
+        ctx: &TypeCtx,
+        module: &Atom,
+        tref: &TypeRef,
+        analyzed_refs: &BTreeSet<ModuleRef>,
+    ) -> Option<bool> {
+        self.ensure_library_module(ctx, module, analyzed_refs);
+        self.loaded
+            .borrow()
+            .get(module)
+            .and_then(|entry| entry.as_ref().map(|set| set.contains(tref)))
+    }
+}
+
+fn collect_remote_modules_in_spec_db(spec_db: &SpecDb, out: &mut BTreeSet<Atom>) {
+    for spec in spec_db.specs.values() {
+        for clause in &spec.clauses {
+            collect_remote_modules_in_ft(clause, out);
+        }
+    }
+    for cb in spec_db.callbacks.values() {
+        for clause in &cb.clauses {
+            collect_remote_modules_in_ft(clause, out);
+        }
+    }
+    for decl in spec_db.types.values() {
+        collect_remote_modules_in_type_expr(&decl.body, out);
+    }
+}
+
+fn collect_remote_modules_in_ft(ft: &FunctionType, out: &mut BTreeSet<Atom>) {
+    for arg in &ft.args {
+        collect_remote_modules_in_type_expr(arg, out);
+    }
+    collect_remote_modules_in_type_expr(&ft.result, out);
+    for c in &ft.constraints {
+        for arg in &c.args {
+            collect_remote_modules_in_type_expr(arg, out);
+        }
+    }
+}
+
+fn collect_remote_modules_in_type_expr(expr: &TypeExpr, out: &mut BTreeSet<Atom>) {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            TypeExpr::Var { .. }
+            | TypeExpr::Atom { .. }
+            | TypeExpr::Integer { .. }
+            | TypeExpr::Char { .. }
+            | TypeExpr::BigInteger { .. } => {}
+            TypeExpr::Range { low, high, .. } => {
+                stack.push(low);
+                stack.push(high);
+            }
+            TypeExpr::Binary {
+                base_size, unit, ..
+            } => {
+                stack.push(base_size);
+                stack.push(unit);
+            }
+            TypeExpr::Union { variants, .. } => stack.extend(variants.iter()),
+            TypeExpr::Annotated { body, .. } | TypeExpr::List { element: body, .. } => {
+                stack.push(body);
+            }
+            TypeExpr::Tuple { elements, .. } => stack.extend(elements.iter()),
+            TypeExpr::Map { entries, .. }
+            | TypeExpr::Record {
+                field_overrides: entries,
+                ..
+            } => {
+                for MapTypeEntry { key, value, .. } in entries {
+                    stack.push(key);
+                    stack.push(value);
+                }
+            }
+            TypeExpr::Fun { spec, .. } => match spec {
+                FunctionTypeShape::Any => {}
+                FunctionTypeShape::AnyArity { result } => stack.push(result),
+                FunctionTypeShape::Fixed { args, result } => {
+                    stack.extend(args.iter());
+                    stack.push(result);
+                }
+            },
+            TypeExpr::Call { module, args, .. } => {
+                if let Some(remote_mod) = module {
+                    out.insert(remote_mod.clone());
+                }
+                stack.extend(args.iter());
+            }
+        }
     }
 }
 
@@ -381,6 +505,17 @@ fn analyze_and_check(
         }
         declared_types_by_mod.insert(m.module_ref.clone(), all_declared);
         m.lowered = Some(lowered);
+    }
+
+    // Lower any remote library modules referenced by checked specs, callbacks,
+    // or local type aliases into `ctx` before Pass 2 emptiness and
+    // callback-compatibility checks run.
+    let mut remote_lib_mods = BTreeSet::new();
+    for m in &analyzed {
+        collect_remote_modules_in_spec_db(&m.spec_db, &mut remote_lib_mods);
+    }
+    for remote_mod in &remote_lib_mods {
+        exported_types_by_mod.ensure_library_module(&ctx, remote_mod, &analyzed_refs);
     }
 
     let mut by_atom: BTreeMap<Atom, usize> = BTreeMap::new();
@@ -1129,13 +1264,16 @@ fn check_remote_types_in_expr(
                                 .is_some_and(|set| set.contains(&tref))
                         }
                     } else {
-                        ctx.resolve_user_type_body(&tref, args.len()).is_some()
-                            || is_known_otp_stdlib_type(
-                                remote_mod.as_str(),
-                                name.as_str(),
-                                args.len(),
-                            )
-                            || exported_types_by_mod.library_exports(remote_mod, &tref)
+                        is_known_otp_stdlib_type(remote_mod.as_str(), name.as_str(), args.len())
+                            || match exported_types_by_mod.library_exports(
+                                ctx,
+                                remote_mod,
+                                &tref,
+                                analyzed_refs,
+                            ) {
+                                Some(is_exported) => is_exported,
+                                None => ctx.resolve_user_type_body(&tref, args.len()).is_some(),
+                            }
                     }
                 } else {
                     // An application wider than the representable type arity
