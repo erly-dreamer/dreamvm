@@ -73,6 +73,10 @@ pub fn remains_warm() -> bool {
 }
 EOF
 
+# Pre-create `<target>/tmp` just like `cargo-tmp-dir.sh` and `agent-pool-reset.sh`
+# do before Cargo first runs, so Cargo itself does not create `CACHEDIR.TAG`.
+mkdir -p "$source_target/tmp"
+
 cargo test --quiet \
     --manifest-path "$source_workspace/Cargo.toml" \
     --target-dir "$source_target" \

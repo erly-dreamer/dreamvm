@@ -57,6 +57,14 @@ for package in "$@"; do
     clean_args+=(-p "$package")
 done
 
+# Cargo only writes CACHEDIR.TAG when it creates the target directory itself,
+# whereas DREAM pre-creates `<target>/tmp` before invoking Cargo. Ensure the
+# standard tag exists on DreamVM-managed targets so `cargo clean -p` succeeds.
+if [[ ! -e "$target_dir/CACHEDIR.TAG" ]]; then
+    printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' \
+        >"$target_dir/CACHEDIR.TAG"
+fi
+
 cargo clean \
     --manifest-path "$manifest" \
     --target-dir "$target_dir" \

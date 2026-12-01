@@ -80,6 +80,10 @@ case "$fstype" in
         echo "Rust targets on tmpfs exhaust host memory; use an on-disk path." >&2
         exit 1;;
 esac
+if [[ ! -e "${TARGET_DIR}/CACHEDIR.TAG" ]]; then
+    printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' \
+        >"${TARGET_DIR}/CACHEDIR.TAG"
+fi
 
 CARGO_CONFIG="${REPO_ROOT}/.cargo/config.toml"
 

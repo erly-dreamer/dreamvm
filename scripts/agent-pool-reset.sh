@@ -59,6 +59,10 @@ case "$fstype" in
         echo "Rust targets on tmpfs exhaust host memory; use an on-disk path." >&2
         exit 1;;
 esac
+if [[ ! -e "$slot_target/CACHEDIR.TAG" ]]; then
+    printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' \
+        >"$slot_target/CACHEDIR.TAG"
+fi
 (
     cd "$slot_dir"
     git switch --force "$slot_branch" >/dev/null
@@ -118,7 +122,7 @@ fi
 # `tmp/` directory for build-script scratch data. Neither is a build artifact,
 # so neither should prevent an otherwise empty target from being seeded.
 slot_artifact="$(find "$slot_target" -mindepth 1 -maxdepth 1 \
-    ! -name .rustc_info.json ! -name tmp -print -quit)"
+    ! -name .rustc_info.json ! -name CACHEDIR.TAG ! -name tmp -print -quit)"
 if [[ -z "$slot_artifact" && -d "$main_target/debug" ]]; then
     rm -f "$slot_target/.rustc_info.json"
     : >"$pending_relocation"

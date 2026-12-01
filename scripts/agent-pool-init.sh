@@ -65,6 +65,10 @@ for ((i = 1; i <= slot_count; i++)); do
             echo "Rust targets on tmpfs exhaust host memory; use an on-disk path." >&2
             exit 1;;
     esac
+    if [[ ! -e "$slot_target/CACHEDIR.TAG" ]]; then
+        printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' \
+            >"$slot_target/CACHEDIR.TAG"
+    fi
     cat >"$slot_dir/.cargo/config.toml" <<EOF
 # Per-slot build isolation. Do NOT commit this file.
 [build]

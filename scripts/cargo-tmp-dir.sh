@@ -32,5 +32,9 @@ case "${fstype}" in
 esac
 
 mkdir -p "${tmp_dir}"
+if [[ ! -e "${target_dir}/CACHEDIR.TAG" ]]; then
+    printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' \
+        >"${target_dir}/CACHEDIR.TAG"
+fi
 
 printf '%s\n' "${tmp_dir}"
