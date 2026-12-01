@@ -66,7 +66,7 @@ pub struct Version(pub String);
 /// in a relup (they are translated by `systools:make_relup`) and surface as
 /// [`super::error::RelupError::HighLevelInstructionInRelup`].
 ///
-/// Per-variant struct types are re-exported from `erly-appup` (via the
+/// Per-variant struct types are re-exported from `erly_release::appup` (via the
 /// crate root) so the two crates share one definition of each shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LowLevelInstruction {

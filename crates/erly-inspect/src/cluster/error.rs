@@ -1,4 +1,4 @@
-//! Error types for `erly-cluster`.
+//! Error types for `erly_inspect::cluster`.
 //!
 //! Three error enumerations cover the three failure domains:
 //! - [`ClusterError`]: failures building an RPC request (encode-side).
@@ -141,14 +141,14 @@ pub enum ClusterError {
         /// Human-readable explanation of what was invalid.
         reason: &'static str,
     },
-    /// The `erly-rpc` state machine failed to encode the request
+    /// The `erly-dist` state machine failed to encode the request
     /// because spawn was not negotiated for this connection.
     Encode(SpawnNotNegotiated),
     /// A companion-library module is required for this verb but was not found
     /// on the peer node.
     ///
     /// The `module` field names the absent module (e.g. `erly_companion`).
-    /// Load the companion via `erly-anchor` before calling companion-backed
+    /// Load the companion via `erly_inspect::anchor` before calling companion-backed
     /// verbs.
     CompanionRequired {
         /// The atom name of the absent companion module.

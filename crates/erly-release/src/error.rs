@@ -222,7 +222,7 @@ pub enum ReleaseError {
     },
 
     /// The typed [`crate::Release::relup`] accessor failed to parse the
-    /// `relup` source bytes via `erly-relup`.
+    /// `relup` source bytes via `erly_release::relup`.
     ///
     /// The typed [`crate::relup::RelupError`] is preserved so callers can
     /// inspect the structured failure without string-parsing the message.
@@ -234,7 +234,7 @@ pub enum ReleaseError {
     },
 
     /// The typed [`crate::ApplicationDir::app`] accessor failed to parse the
-    /// `<App>.app` source bytes via `erly-app-resource`.
+    /// `<App>.app` source bytes via `erly_release::app_resource`.
     ///
     /// The typed [`crate::app_resource::AppResourceError`] is preserved so
     /// callers can inspect the structured failure without string-parsing the
@@ -247,7 +247,7 @@ pub enum ReleaseError {
     },
 
     /// The typed [`crate::Release::sys_config`] accessor failed to parse the
-    /// `sys.config` bytes via `erly-config`.
+    /// `sys.config` bytes via `erly_release::config`.
     ///
     /// The typed [`crate::config::SysConfigError`] is preserved so callers can
     /// inspect the structured failure (term parse, empty file, trailing term,
@@ -265,7 +265,7 @@ pub enum ReleaseError {
     },
 
     /// The typed [`crate::Release::vm_args`] accessor failed to parse the
-    /// `vm.args` bytes via `erly-config`.
+    /// `vm.args` bytes via `erly_release::config`.
     ///
     /// The typed [`crate::config::VmArgsError`] is preserved so callers can
     /// inspect the structured failure (invalid UTF-8, malformed flag) without

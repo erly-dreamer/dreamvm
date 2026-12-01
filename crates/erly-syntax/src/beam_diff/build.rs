@@ -22,7 +22,7 @@ pub(crate) fn from_parsed_beam(parsed: &ParsedBeam<'_>) -> Result<CompiledModule
     // The first atom-table entry is the module atom by BEAM
     // convention; AtU8 indices are 1-based and `atoms[0]` is the
     // module reference. A populated atom table is expected for any
-    // valid BEAM `erly-beam-format` accepts; the empty case is
+    // valid BEAM `erly-beam` accepts; the empty case is
     // representable but rare (typed instead of panicked).
     let atoms = parsed.atoms();
     let module_atom = match atoms.first() {

@@ -1,4 +1,4 @@
-//! Public types for `erly-behaviours`.
+//! Public types for `erly_syntax::behaviours`.
 
 use crate::erl_ast::{FunRef, FunctionType};
 use erly_symbols::Atom;
@@ -37,7 +37,7 @@ pub struct CallbackDecl {
     /// Callback function arity.
     pub arity: u32,
     /// Function-type clauses, one per `;`-separated clause in the source
-    /// `-callback`. Carried verbatim from `erly-erl-ast::FunctionType` so
+    /// `-callback`. Carried verbatim from `erly_syntax::erl_ast::FunctionType` so
     /// callers needing argument / return type structure can pattern-match.
     pub clauses: Vec<FunctionType>,
 }

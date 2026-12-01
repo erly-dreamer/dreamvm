@@ -119,7 +119,7 @@ pub use crate::deps::erly_erldist_blocking::{ConnectOptions, DistBlockingError, 
 
 // `Rpc` is an argument to `with_adapter`; `ZeroCreation` and `Term` are
 // payloads of `SupervisorClientError` variants. Re-exported so a caller
-// does not need `erly-rpc` / `erly-etf` as direct deps to name them.
+// does not need `erly-dist` / `erly-etf` as direct deps to name them.
 pub use crate::deps::erly_rpc::{Rpc, ZeroCreation};
 pub use erly_etf::Term;
 

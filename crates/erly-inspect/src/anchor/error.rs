@@ -1,4 +1,4 @@
-//! Error types for `erly-anchor`.
+//! Error types for `erly_inspect::anchor`.
 //!
 //! [`TermDescription`] is re-exported from `erly-etf` so callers
 //! pattern-matching [`AnchorError::UnexpectedReply`] can name the type
@@ -225,7 +225,7 @@ pub enum OrphanState {
 #[derive(Debug, thiserror::Error)]
 pub enum CompanionError {
     /// The peer's OTP major version falls outside the bundled
-    /// `erly-companion-beams` matrix.
+    /// `erly-beam` matrix.
     #[error(
         "peer OTP major {saw} is outside the bundled companion range \
          ({} - {})",

@@ -71,7 +71,7 @@
 //! ## Related crates
 //!
 //! - `erly-symbols` - the `Atom` and pid types this crate reuses.
-//! - `erly-cluster` - reads code server state from a live node into a
+//! - `erly_inspect::cluster` - reads code server state from a live node into a
 //!   [`Snapshot`].
 //!
 //! ## Runtime stance

@@ -4,7 +4,7 @@
 //! The crate is generic over any behaviour, not only OTP's standard set
 //! (`gen_server`, `gen_statem`, `gen_event`, `supervisor`,
 //! `application`). You pass a parsed [`Module`] value (typically lifted
-//! from a `.beam` file via `erly-beam-format` and `erly-erl-ast`); the
+//! from a `.beam` file via `erly-beam` and `erly_syntax::erl_ast`); the
 //! callback surface comes from the behaviour module's own `-callback`
 //! attributes, so it tracks the OTP version you run against with no
 //! hardcoded table.
@@ -81,15 +81,15 @@
 //!   missing.
 //!
 //! [`Module`], [`FunRef`], and [`FunctionType`] are re-exported from
-//! `erly-erl-ast` so the basic shapes are available without a direct dep
+//! `erly_syntax::erl_ast` so the basic shapes are available without a direct dep
 //! on it.
 //!
 //! ## Related crates
 //!
-//! - `erly-erl-ast` - the parsed Erlang abstract form (`Module`, `Form`)
+//! - `erly_syntax::erl_ast` - the parsed Erlang abstract form (`Module`, `Form`)
 //!   this crate walks.
-//! - `erly-beam-format` - lifts a `.beam` file's debug info chunk into an
-//!   `erly-erl-ast` `Module`; the usual way to produce the input.
+//! - `erly-beam` - lifts a `.beam` file's debug info chunk into an
+//!   `erly_syntax::erl_ast` `Module`; the usual way to produce the input.
 //! - `erly-symbols` - the `Atom` type used for behaviour and callback
 //!   names.
 //!
@@ -97,7 +97,7 @@
 //!
 //! Pure data and pure walkers: no I/O, no async, no logging. Every public
 //! type is `Send + Sync + 'static`. The surface is std-only plus
-//! `erly-symbols` and `erly-erl-ast`.
+//! `erly-symbols` and `erly_syntax::erl_ast`.
 //!
 //! The validator checks the compiler's *effective* exports: the union
 //! of the `-export` attributes, or every defined function when the
@@ -117,7 +117,7 @@ pub mod types;
 
 pub use types::{CallbackDecl, CallbackSurface, DeclaredBehaviour, Validation};
 
-// Re-exports so callers do not need a direct dep on erly-erl-ast.
+// Re-exports so callers do not need a direct dep on erly_syntax::erl_ast.
 pub use crate::erl_ast::{FunRef, FunctionType, Module};
 
 // `CallbackDecl::name` and the declared-behaviour names are `Atom`s.

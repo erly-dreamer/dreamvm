@@ -3,7 +3,7 @@
 //! A `Recipe` is a declarative description of a trace session: which
 //! MFA patterns to enable, which processes to flag, what limits to
 //! apply. The encoding helpers turn it into the `(Module, Function,
-//! Args)` triples we feed to `erly-rpc` for each remote `dbg:tp` /
+//! Args)` triples we feed to `erly-dist` for each remote `dbg:tp` /
 //! `dbg:tpl` / `dbg:p` call.
 //!
 //! Reference: `lib/runtime_tools/src/dbg.erl`:

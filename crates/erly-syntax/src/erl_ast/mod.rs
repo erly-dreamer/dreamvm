@@ -70,7 +70,7 @@
 //!
 //! - [`erly_etf`] - decodes the bytes of a `Dbgi` chunk into the
 //!   [`erly_etf::Term`] values this crate consumes.
-//! - `erly-beam-format` - reads the BEAM container; the `Dbgi` chunk
+//! - `erly-beam` - reads the BEAM container; the `Dbgi` chunk
 //!   carries an `erl_abstract_code` payload decoded by `erly-etf` and
 //!   parsed here.
 //! - [`erly_symbols`] - identity types ([`erly_symbols::Atom`])

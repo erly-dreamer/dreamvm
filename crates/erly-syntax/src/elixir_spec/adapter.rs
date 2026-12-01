@@ -1,6 +1,6 @@
 //! Core adapter: `crate::elixir_dbgi` -> `crate::spec::SpecDb`.
 //!
-//! Every type expression routes through `erly-erl-ast`'s existing
+//! Every type expression routes through `erly_syntax::erl_ast`'s existing
 //! parser (`parse_function_type` / `parse_type_expr`). No typespec
 //! grammar is implemented here.
 //!
@@ -35,7 +35,7 @@ use crate::elixir_spec::error::ElixirSpecError;
 /// Parse an `ElixirDbgi` value into a typed `SpecDb`.
 ///
 /// Walks `dbgi.specs`, `dbgi.types`, and `dbgi.callbacks`; parses each
-/// raw `Term` body via `erly-erl-ast`; and assembles a
+/// raw `Term` body via `erly_syntax::erl_ast`; and assembles a
 /// `crate::spec::SpecDb` keyed by `FunctionRef` / `TypeRef` against the
 /// Elixir module's `ModuleRef` (derived from `dbgi.module`).
 ///

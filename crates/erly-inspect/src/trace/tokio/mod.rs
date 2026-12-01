@@ -93,7 +93,7 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-trace-blocking` - blocking sibling with the same recipe
+//! - `erly_inspect::trace::blocking` - blocking sibling with the same recipe
 //!   shape and event stream.
 //! - `erly-trace-events` - the typed [`TraceEvent`] model and the
 //!   binary-to-event decoder used to parse the trace stream.
@@ -147,11 +147,11 @@ pub use erly_etf::Term;
 pub use erly_symbols::{Atom, NodeName};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
-// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// `NodeDown { reason, .. }` can name the types without adding `erly-dist`
 // as a direct dep.
 pub use crate::deps::erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
 // `TraceTokioClientError::SpawnNotNegotiated` carries this as its
 // `#[source]`, so callers matching on it need to be able to name it
-// without adding `erly-rpc` as a direct dep.
+// without adding `erly-dist` as a direct dep.
 pub use crate::deps::erly_rpc::SpawnNotNegotiated;

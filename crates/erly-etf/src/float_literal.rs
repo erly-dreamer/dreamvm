@@ -8,8 +8,8 @@
 //! syntax for either).
 //!
 //! Every pretty-printer in the workspace that emits a float literal
-//! calls [`push_float_literal`]: `erly-appup`, `erly-relup`,
-//! `erly-app-resource`, and `erly-erl-ast`. This mirrors how atom
+//! calls [`push_float_literal`]: `erly-release` (`appup`, `relup`,
+//! `app_resource`) and `erly-syntax` (`erl_ast`). This mirrors how atom
 //! quoting lives once in `erly_symbols::push_atom_name` per ADR 0004.
 
 use alloc::string::{String, ToString as _};

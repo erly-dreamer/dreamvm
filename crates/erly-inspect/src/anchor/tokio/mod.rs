@@ -102,7 +102,7 @@
 //! the peer's cleanup-on-disconnect). The bundled companion must match
 //! the peer's OTP major version; [`AsyncAnchorClient::install`] surfaces a
 //! typed error if no matching `.beam` is available (see
-//! `erly-companion-beams` for the supported range).
+//! `erly-beam` for the supported range).
 mod client;
 mod decoding;
 mod error;
@@ -112,7 +112,7 @@ pub use error::AnchorTokioClientError;
 
 // Re-export the codec's typed shapes so callers see the vocabulary this
 // crate hands back from one crate. The codec's `min_cleanup_timeout`
-// helper is not forwarded: reaching for it means taking the `erly-anchor`
+// helper is not forwarded: reaching for it means taking the `erly_inspect::anchor`
 // dependency deliberately.
 pub use crate::anchor::{
     ActionCountOverflow, ActionFailure, CleanupAction, CompanionError, MIN_COMPANION_VERSION,
@@ -128,12 +128,12 @@ pub use crate::deps::erly_erldist::{
 pub use crate::deps::erly_erldist_tokio::{ConnectOptions, DistTokioError};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
-// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// `NodeDown { reason, .. }` can name the types without adding `erly-dist`
 // as a direct dep.
 pub use crate::deps::erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
 // Re-export `Status` so callers can match on `NodeDown { status, .. }`
-// without adding `erly-rpc` as a direct dep.
+// without adding `erly-dist` as a direct dep.
 pub use crate::deps::erly_rpc::Status;
 
 // Re-export Term and the rpc identity types that appear in public error

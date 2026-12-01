@@ -1,7 +1,7 @@
 //! Pretty-printer for `.relup` values.
 //!
 //! Emits source-level Erlang -- the same shape OTP's `file:consult/1`
-//! would parse back. Mirrors `erly-appup`'s print.rs structure.
+//! would parse back. Mirrors `erly_release::appup`'s print.rs structure.
 //!
 //! For `code_change`, emits the shortest equivalent form: the 2-tuple form
 //! (mode omitted) when mode is the default `up`, the 3-tuple form otherwise.

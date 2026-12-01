@@ -1,4 +1,4 @@
-//! Error type for `erly-cluster-tokio`.
+//! Error type for `erly_inspect::cluster::tokio`.
 //!
 //! [`ClusterTokioClientError`] is the error surface returned by every
 //! [`crate::cluster::tokio::ClusterTokioClient`] method. Session-level failures (encode,

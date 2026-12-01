@@ -109,11 +109,11 @@ pub use erly_etf::Term;
 pub use erly_symbols::{Atom, NodeName};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
-// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// `NodeDown { reason, .. }` can name the types without adding `erly-dist`
 // as a direct dep.
 pub use crate::deps::erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
 // Re-export `SpawnNotNegotiated` so callers pattern-matching
 // `AppRuntimeClientError::SpawnNotNegotiated` can name the type without
-// adding `erly-rpc` as a direct dep.
+// adding `erly-dist` as a direct dep.
 pub use crate::deps::erly_rpc::SpawnNotNegotiated;

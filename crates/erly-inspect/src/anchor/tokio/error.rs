@@ -1,6 +1,6 @@
-//! Error type for `erly-anchor-tokio`.
+//! Error type for `erly_inspect::anchor::tokio`.
 //!
-//! Mirrors `erly-anchor::AnchorError` structurally, replacing the blocking
+//! Mirrors `erly_inspect::anchor::AnchorError` structurally, replacing the blocking
 //! adapter error bound with the boxed `dyn Error + Send + Sync` approach used
 //! by all tokio-tier capability crates (the adapter sends errors via the
 //! `DriveError` pathway in `AsyncClient`, not through a generic parameter).
@@ -10,7 +10,7 @@
 //! - `NodeDown` (dist channel closed before the reply arrived; async path).
 //! - `DriverGone` (async driver task exited unexpectedly).
 //!
-//! `OrphanedInstall` is re-used from `erly-anchor` directly via re-export.
+//! `OrphanedInstall` is re-used from `erly_inspect::anchor` directly via re-export.
 
 use std::error::Error as StdError;
 

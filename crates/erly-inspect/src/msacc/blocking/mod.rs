@@ -115,7 +115,7 @@ pub use crate::deps::erly_erldist_blocking::ConnectOptions;
 // Re-export the term and rpc-marker types carried by public error
 // variants (`BadRpc { reason }`, `UnexpectedReply { term }`,
 // `MsaccError::Etf`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
-// need no direct `erly-etf` / `erly-rpc` dependency.
+// need no direct `erly-etf` / `erly-dist` dependency.
 pub use crate::deps::erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::{DecodeError, Term};
 

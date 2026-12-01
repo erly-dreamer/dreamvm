@@ -1,6 +1,6 @@
 //! Error type for the async trace tokio wrapper.
 //!
-//! Mirrors `erly-trace-blocking::TraceClientError`, replacing
+//! Mirrors `erly_inspect::trace::blocking::TraceClientError`, replacing
 //! `DistBlockingError` with `DistTokioError` and the `BlockingError` impl
 //! with `From<DriveError<A::Error>>` required by `AsyncClient`.
 

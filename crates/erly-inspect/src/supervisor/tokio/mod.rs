@@ -100,12 +100,12 @@ pub use crate::supervisor::{
 };
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
-// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// `NodeDown { reason, .. }` can name the types without adding `erly-dist`
 // as a direct dep.
 pub use crate::deps::erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
 // Re-export `SpawnNotNegotiated` so callers pattern-matching
-// `SpawnNotNegotiated(_)` can name the type without adding `erly-rpc` as a
+// `SpawnNotNegotiated(_)` can name the type without adding `erly-dist` as a
 // direct dep.
 pub use crate::deps::erly_rpc::SpawnNotNegotiated;
 
@@ -120,7 +120,7 @@ pub use crate::deps::erly_erldist_tokio::{ConnectOptions, DistTokioError};
 
 // `Rpc` is an argument to `with_adapter`; `ZeroCreation` and `Term` are
 // payloads of `SupervisorClientError` variants. Re-exported so a caller
-// does not need `erly-rpc` / `erly-etf` as direct deps to name them.
+// does not need `erly-dist` / `erly-etf` as direct deps to name them.
 pub use crate::deps::erly_rpc::{Rpc, ZeroCreation};
 pub use erly_etf::Term;
 

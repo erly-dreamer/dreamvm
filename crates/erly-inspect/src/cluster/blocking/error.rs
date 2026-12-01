@@ -1,4 +1,4 @@
-//! Error type for `erly-cluster-blocking`.
+//! Error type for `erly_inspect::cluster::blocking`.
 //!
 //! [`ClusterClientError`] is the single error surface for all
 //! [`ClusterClient`](crate::cluster::blocking::ClusterClient) methods. It covers connection setup

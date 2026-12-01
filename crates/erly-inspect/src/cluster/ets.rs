@@ -636,7 +636,7 @@ fn parse_fixation(t: Term) -> Result<Option<EtsFixation>, ReplyParseError> {
 /// [`ClusterError::CompanionRequired`] when the module is absent.
 ///
 /// Reference: the `erly_companion:ets_first_keys/2` function provided by
-/// the `erly-companion-beams` companion module.
+/// the `erly-beam` companion module.
 pub fn first_keys(
     rpc: &mut Rpc,
     table: EtsTableId,

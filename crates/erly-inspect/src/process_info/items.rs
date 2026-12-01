@@ -216,7 +216,7 @@ impl Item {
     /// dictionary-key queries mix them into a custom `Vec<Item>`.
     ///
     /// This is the authoritative source for "every process_info key the
-    /// codec knows about". Callers (e.g. `erly-cluster::ProcessInfoKeys::all`)
+    /// codec knows about". Callers (e.g. `erly_inspect::cluster::ProcessInfoKeys::all`)
     /// delegate here so that adding a new variant to `Item` does not
     /// silently leave them out.
     pub fn all_unit_variants() -> &'static [Item] {

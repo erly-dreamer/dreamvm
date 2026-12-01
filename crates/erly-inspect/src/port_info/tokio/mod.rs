@@ -64,6 +64,6 @@ pub use erly_etf::Term;
 pub use erly_symbols::{NodeName, Port};
 
 // Re-export `SpawnNotNegotiated` so callers pattern-matching
-// `SpawnNotNegotiated(_)` can name the type without adding `erly-rpc` as a
+// `SpawnNotNegotiated(_)` can name the type without adding `erly-dist` as a
 // direct dep.
 pub use crate::deps::erly_rpc::SpawnNotNegotiated;

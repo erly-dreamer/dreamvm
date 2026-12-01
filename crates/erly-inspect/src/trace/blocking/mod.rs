@@ -75,7 +75,7 @@
 //! event stream is typed ([`TraceEvent`]) rather than raw tuples.
 //!
 //! For an async sibling with the same recipe shape, use
-//! `erly-trace-tokio`.
+//! `erly_inspect::trace::tokio`.
 //!
 //! ## Main entry points
 //!
@@ -98,7 +98,7 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-trace-tokio` - async tokio sibling with the same recipe
+//! - `erly_inspect::trace::tokio` - async tokio sibling with the same recipe
 //!   shape and event stream.
 //! - `erly-trace-events` - the typed [`TraceEvent`] model and the
 //!   binary-to-event decoder used to parse the trace stream.
@@ -139,7 +139,7 @@ pub use recipe::{
 pub use session::{SessionPoll, StopReason, TraceClient, TraceSession, TraceSummary};
 
 /// Internal recipe-encoding helpers and the session limit tracker,
-/// exposed for tests and the `erly-trace-tokio` sibling only.
+/// exposed for tests and the `erly_inspect::trace::tokio` sibling only.
 ///
 /// Production callers should not depend on this module: shape and
 /// signatures may change without notice. The integration tests under
@@ -173,5 +173,5 @@ pub use erly_symbols::{Atom, NodeName, Pid};
 
 // `TraceClientError::SpawnNotNegotiated` carries this as its `#[source]`,
 // so callers matching on it need to be able to name it without adding
-// `erly-rpc` as a direct dep.
+// `erly-dist` as a direct dep.
 pub use crate::deps::erly_rpc::SpawnNotNegotiated;

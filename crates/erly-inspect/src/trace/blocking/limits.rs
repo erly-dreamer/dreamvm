@@ -10,7 +10,7 @@ use crate::trace::blocking::recipe::Limits;
 /// Drives the per-session limits. One instance per `TraceSession`.
 ///
 /// Exposed (behind `#[doc(hidden)] _recipe_internals`) so the
-/// `erly-trace-tokio` sibling can enforce the same `max_events` /
+/// `erly_inspect::trace::tokio` sibling can enforce the same `max_events` /
 /// `max_duration` budget without duplicating the decision logic.
 #[derive(Debug)]
 pub struct LimitTracker {

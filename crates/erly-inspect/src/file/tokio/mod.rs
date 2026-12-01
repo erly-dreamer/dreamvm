@@ -62,7 +62,7 @@ pub use erly_symbols::NodeName;
 
 // Re-export the term and rpc-marker types carried by public error
 // variants (`BadRpc { reason }`, `ZeroCreation`, `SpawnNotNegotiated`) so
-// callers pattern-matching them need no direct `erly-etf` / `erly-rpc`
+// callers pattern-matching them need no direct `erly-etf` / `erly-dist`
 // dependency.
 pub use crate::deps::erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::Term;

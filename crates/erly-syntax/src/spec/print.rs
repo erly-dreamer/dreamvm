@@ -5,9 +5,9 @@
 //! Whitespace, parenthesisation, and column layout are this crate's
 //! choices; the meaning of the printed source is the contract.
 //!
-//! ## Reuse of erly-erl-ast's printer
+//! ## Reuse of erly_syntax::erl_ast's printer
 //!
-//! `erly-erl-ast` already prints the declaration and expression
+//! `erly_syntax::erl_ast` already prints the declaration and expression
 //! shapes this crate indexes. This crate delegates borrowed values to
 //! those entry points so atom quoting, type expressions, and function
 //! types remain implemented once.
@@ -100,7 +100,7 @@ pub fn print_spec(spec: &Spec) -> String {
 /// (`-spec Name(...) -> ...`); otherwise it emits the module-qualified
 /// remote form (`-spec Module:Name(...) -> ...`). Output ends in `.\n`.
 ///
-/// `home` is expected to be a `ModuleRef::Erlang(_)`; erly-spec only
+/// `home` is expected to be a `ModuleRef::Erlang(_)`; erly_syntax::spec only
 /// renders Erlang source. Non-Erlang variants fall through to the local
 /// form (no qualifier prefix); the surrounding `SpecDb` invariant
 /// (`SpecDb::module` is `ModuleRef::Erlang`) keeps that branch unreached

@@ -65,7 +65,7 @@
 //! - Correlate tags with their adjacent function or module forms.
 //! - Read OTP 27+ `-doc` module attributes (this crate scans `%`
 //!   comment blocks only; a `-doc` attribute parses as a wildcard
-//!   attribute in `erly-erl-ast`).
+//!   attribute in `erly_syntax::erl_ast`).
 
 mod scanner;
 mod types;

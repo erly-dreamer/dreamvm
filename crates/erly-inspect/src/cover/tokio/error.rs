@@ -1,6 +1,6 @@
-//! Error type for `erly-cover-tokio`.
+//! Error type for `erly_inspect::cover::tokio`.
 //!
-//! Mirrors `erly-cover-blocking::CoverClientError`, replacing blocking
+//! Mirrors `erly_inspect::cover::blocking::CoverClientError`, replacing blocking
 //! transport variants with tokio-specific `DriveError` variants.
 //!
 //! [`TermDescription`] is the canonical type re-exported from `erly-etf`,
@@ -59,7 +59,7 @@ pub enum CoverTokioClientError {
     /// The form-patch path is not implemented by this crate. Returned when
     /// [`CoverPath::FormPatch`] is requested, or when [`CoverPath::Auto`]
     /// resolves to it (e.g. `Branch` mode, or `Line`/`LineCounters` on a
-    /// peer without native coverage support). Use `erly-cover-blocking`
+    /// peer without native coverage support). Use `erly_inspect::cover::blocking`
     /// for form-patch coverage.
     #[error("form-patch path deferred: {reason}")]
     FormPatchDeferred {
@@ -163,7 +163,7 @@ pub enum CoverTokioClientError {
     )]
     CoverageSupportUndef,
 
-    /// Surfaces an `erly-cover-blocking` typed error that does not map to
+    /// Surfaces an `erly_inspect::cover::blocking` typed error that does not map to
     /// a tokio-specific variant. Use cases: blocking-only error variants
     /// (`InstrumentationFailed`, `CompanionRequired`, `AnchorRequired`,
     /// `AlreadyCovered`, `ActionCountOverflow`) that the tokio surface does

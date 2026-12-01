@@ -1,4 +1,4 @@
-//! Configuration types for `erly-cover-blocking`.
+//! Configuration types for `erly_inspect::cover::blocking`.
 //!
 //! The coverage *data model* (`CoverageSnapshot` and its sub-types) lives in
 //! `erly_trace::cover` so renderers / analyzers can consume it without the

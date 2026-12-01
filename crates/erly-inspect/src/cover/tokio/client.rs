@@ -195,7 +195,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// explicit [`CoverPath::Native`]. Returns
     /// [`CoverTokioClientError::FormPatchDeferred`] when the resolved path
     /// would be [`CoverPath::FormPatch`] (this crate drives the native path
-    /// only; use `erly-cover-blocking` for form-patch coverage). On success,
+    /// only; use `erly_inspect::cover::blocking` for form-patch coverage). On success,
     /// calls `set_coverage_mode` on the peer and records the instrumented
     /// module set.
     ///
@@ -209,8 +209,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         // Resolve the instrumentation path.
         let resolved_path = if config.path == CoverPath::FormPatch {
             return Err(CoverTokioClientError::FormPatchDeferred {
-                reason: "form-patch path is deferred in erly-cover-tokio v0.1; \
-                         use erly-cover-blocking for form-patch coverage",
+                reason: "form-patch path is deferred in erly-inspect's tokio cover client; \
+                         use erly_inspect::cover::blocking for form-patch coverage",
             });
         } else {
             let support = self.coverage_support().await?;
@@ -220,7 +220,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         if resolved_path == CoverPath::FormPatch {
             return Err(CoverTokioClientError::FormPatchDeferred {
                 reason: "Auto resolved to FormPatch (mode requires it or native not supported); \
-                         form-patch is deferred in erly-cover-tokio v0.1",
+                         form-patch is deferred in erly-inspect's tokio cover client",
             });
         }
 

@@ -53,7 +53,7 @@
 //! ## Background
 //!
 //! Erlang's compiler works on an *abstract form*, a typed AST for
-//! Erlang source. `erly-erl-ast` parses the `abstract_code` payload
+//! Erlang source. `erly_syntax::erl_ast` parses the `abstract_code` payload
 //! of a `.beam` chunk into Rust values; this crate transforms those
 //! values and hands back a new `Module` ready to feed back through
 //! `compile:forms/2`.
@@ -86,9 +86,9 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-erl-ast` - parses `.beam` abstract code into the `Module`
+//! - `erly_syntax::erl_ast` - parses `.beam` abstract code into the `Module`
 //!   this crate rewrites.
-//! - `erly-cover-types` / `erly-cover-blocking` - callers that
+//! - `erly-trace` / `erly-inspect` - callers that
 //!   drive the instrumentation passes for branch coverage.
 //!
 //! ## Runtime stance

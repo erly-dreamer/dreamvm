@@ -66,13 +66,13 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-cluster-blocking` - blocking client that owns the dist
+//! - `erly_inspect::cluster::blocking` - blocking client that owns the dist
 //!   connection and drives this codec. Start there if you want typed
 //!   replies over a TCP connection without managing the adapter
 //!   yourself.
-//! - `erly-cluster-tokio` - async tokio sibling.
-//! - `erly-rpc` - the sans-io RPC state machine this crate builds on.
-//! - `erly-erldist` - the distribution protocol codec and the
+//! - `erly_inspect::cluster::tokio` - async tokio sibling.
+//! - `erly-dist` - the sans-io RPC state machine this crate builds on.
+//! - `erly-dist` - the distribution protocol codec and the
 //!   [`Adapter`] trait.
 //!
 //! ## Runtime stance and limitations
@@ -81,7 +81,7 @@
 //! logging, no feature flags. The verbs cover the read-only OTP
 //! introspection surface plus `erlang:system_flag/2` (the one mutating
 //! BIF that shares this crate's call shape); broader mutation workflows
-//! live in the `erly-cluster-mutate` sibling. Recursive
+//! live in the mutation module sibling. Recursive
 //! supervision-tree walks return one level per call, and full ETS
 //! table scans are driven by the caller.
 mod error;
@@ -172,12 +172,12 @@ impl<T> std::fmt::Debug for ReplyParser<T> {
 // Adapter trait
 // ---------------------------------------------------------------------------
 
-// The canonical `Adapter` trait lives in `erly-erldist` (sans-io tier) so
+// The canonical `Adapter` trait lives in `erly-dist` (sans-io tier) so
 // `cluster::Session` stays generic over any transport without pulling
-// `erly-erldist-blocking`'s I/O machinery into this crate. The
-// `impl Adapter for DistConnection` lives in `erly-erldist-blocking`
+// `erly-dist`'s I/O machinery into this crate. The
+// `impl Adapter for DistConnection` lives in `erly-dist`
 // alongside `DistConnection` itself; callers wanting the blocking
-// shape add `erly-erldist-blocking` as their own dep.
+// shape add `erly-dist` as their own dep.
 pub use crate::deps::erly_erldist::Adapter;
 
 // ---------------------------------------------------------------------------
@@ -260,7 +260,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         // the close. Without this, the adapter's `send` returns its own
         // closed error and the caller would see `Adapter(_)` for every
         // call after the first, breaking reconnect logic that matches on
-        // `NodeDown`. See `erly-rpc::Rpc::close_reason`.
+        // `NodeDown`. See `erly-dist::Rpc::close_reason`.
         if let Some(reason) = self.rpc.close_reason().cloned() {
             self.rpc.cancel(pending_id);
             return Err(SessionError::NodeDown {
@@ -716,7 +716,7 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// from `table` in traversal order.
     ///
     /// Requires the `erly_companion` module to be loaded on the peer node
-    /// (e.g. via `erly-anchor`). Probes with `code:which(erly_companion)`
+    /// (e.g. via `erly_inspect::anchor`). Probes with `code:which(erly_companion)`
     /// first; surfaces [`ClusterError::CompanionRequired`] when the module
     /// is absent.
     ///

@@ -74,7 +74,7 @@ impl Release<'_> {
     /// period-terminated Erlang source text (`systools_relup:write_relup_file/2`
     /// emits it with `io:format(Fd, "%% ~s~n~tp.~n", ...)`), not ETF.  Parse
     /// failures surface as [`ReleaseError::Relup`] carrying the typed
-    /// `erly-relup` error.
+    /// `erly_release::relup` error.
     ///
     /// The parse runs on each call; callers that need the value repeatedly
     /// should cache the result themselves.
@@ -139,7 +139,7 @@ impl Release<'_> {
     /// [`crate::config::parse_sys_config`] -- `sys.config` is a single
     /// period-terminated Erlang term (`[{App, [{Key, Val}, ...]}, ...]`) read by
     /// OTP's `application_controller:scan_file/1`.  Parse failures surface as
-    /// [`ReleaseError::SysConfig`] carrying the typed `erly-config` error.
+    /// [`ReleaseError::SysConfig`] carrying the typed `erly_release::config` error.
     ///
     /// The walker maps both `sys.config` and `sys.config.src` to
     /// [`Self::sys_config_bytes`]; a `.src` file whose `${VAR}` placeholders are
@@ -163,7 +163,7 @@ impl Release<'_> {
     /// [`crate::config::parse_vm_args`] -- `vm.args` is a line-oriented flag file
     /// tokenised the way `erts/etc/common/erlexec.c` reads an `-args_file`.
     /// Parse failures surface as [`ReleaseError::VmArgs`] carrying the typed
-    /// `erly-config` error.
+    /// `erly_release::config` error.
     ///
     /// The parse runs on each call; callers that need the value repeatedly
     /// should cache the result themselves.

@@ -108,7 +108,7 @@ pub use crate::deps::erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, Pe
 pub use crate::deps::erly_erldist_tokio::ConnectOptions;
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
-// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// `NodeDown { reason, .. }` can name the types without adding `erly-dist`
 // as a direct dep.
 pub use crate::deps::erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
@@ -117,7 +117,7 @@ pub use crate::deps::erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // { term }`, `CprofError::Etf`, `CprofScope::Module`,
 // `CprofFunction::mfa`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
 // pattern-matching them need no direct `erly-etf` / `erly-symbols` /
-// `erly-rpc` dependency.
+// `erly-dist` dependency.
 pub use crate::deps::erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::{DecodeError, Term};
 pub use erly_symbols::{Atom, Mfa};

@@ -1,4 +1,4 @@
-//! Path selection for `erly-cover-blocking`.
+//! Path selection for `erly_inspect::cover::blocking`.
 //!
 //! [`CoverPath::Auto`] resolves at `begin()` via [`resolve_path`]: it probes
 //! `code:coverage_support/0` on the peer and picks `Native` when supported and

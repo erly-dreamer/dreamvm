@@ -10,7 +10,7 @@
 //! ## Quick start
 //!
 //! Build the metadata and specs terms with [`erly_etf::Term`] values (for
-//! example from `erly-beam-format`'s `DebugInfo::Elixir` payload) and call
+//! example from `erly-beam`'s `DebugInfo::Elixir` payload) and call
 //! [`parse_module`]:
 //!
 //! ```
@@ -56,7 +56,7 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-beam-format` - reads the BEAM IFF container and surfaces the
+//! - `erly-beam` - reads the BEAM IFF container and surfaces the
 //!   `Dbgi` chunk as `DebugInfo::Elixir { version, metadata, specs }`;
 //!   this crate decodes those fields.
 //! - [`erly_etf`] - decodes the external term format bytes the chunk

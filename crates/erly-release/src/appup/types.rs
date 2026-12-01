@@ -43,7 +43,7 @@ pub struct VersionedInstructions {
 pub enum VersionMatch {
     /// An exact version string (OTP `string()`).
     Exact(Version),
-    /// A PCRE regex binary (OTP `binary()`). erly-appup surfaces the
+    /// A PCRE regex binary (OTP `binary()`). erly_release::appup surfaces the
     /// raw bytes; it does not execute the regex.
     Regex(VersionRegex),
 }
@@ -55,7 +55,7 @@ pub struct Version(pub String);
 /// A regex version pattern (OTP `binary()`), carried as raw bytes.
 ///
 /// OTP encodes these as ETF binaries (e.g. `<<"^10\\.0$">>`). The
-/// canonical interpretation is OTP `re` PCRE syntax. erly-appup does
+/// canonical interpretation is OTP `re` PCRE syntax. erly_release::appup does
 /// not execute the regex; tool builders pick their own engine.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VersionRegex(pub Vec<u8>);
@@ -68,7 +68,7 @@ pub struct VersionRegex(pub Vec<u8>);
 ///
 /// The OTP doc groups these into high-level (the ones developers write)
 /// and low-level (the post-`systools` forms that `release_handler` drives
-/// directly). Both groups appear in practice; erly-appup surfaces all of
+/// directly). Both groups appear in practice; erly_release::appup surfaces all of
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Instruction {

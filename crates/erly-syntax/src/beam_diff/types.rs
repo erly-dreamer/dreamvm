@@ -1,4 +1,4 @@
-//! Public data types on the erly-beam-diff surface.
+//! Public data types on the erly_syntax::beam_diff surface.
 //!
 //! Identity types (`Atom`, `ModuleRef`, `FunctionRef`) come from
 //! `erly-symbols`; this crate does not redefine them.

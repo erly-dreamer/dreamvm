@@ -1,7 +1,7 @@
 //! Errors returned by [`crate::beam_diff::from_parsed_beam`].
 //!
 //! Construction-time errors propagate `BeamError` from
-//! `erly-beam-format` and `ParseError` from `erly-erl-ast` verbatim
+//! `erly-beam` and `ParseError` from `erly_syntax::erl_ast` verbatim
 //! (no re-wrapping noise). `MissingModuleAtom` covers the rare case
 //! where the input has neither a populated atom table nor a `-module`
 //! form; typed instead of panicked.
@@ -24,10 +24,10 @@ use erly_etf::TermDescription;
 /// `Debug`, so we inherit that surface to avoid wrapping noise.
 #[derive(Debug)]
 pub enum BeamDiffError {
-    /// A `erly-beam-format` accessor returned an error while pulling
+    /// A `erly-beam` accessor returned an error while pulling
     /// chunks for the compiled-module view.
     BeamFormat(BeamError),
-    /// A `erly-erl-ast::parse_forms` call failed while turning the
+    /// A `erly_syntax::erl_ast::parse_forms` call failed while turning the
     /// `Dbgi` chunk's abstract-code term into a form list.
     ErlAst(ParseError),
     /// The input's atom table is empty, so the module identity cannot
@@ -138,7 +138,7 @@ mod tests {
     use super::*;
 
     /// `MissingModuleAtom` is reachable only through `from_parsed_beam`
-    /// when the atom table is empty -- which `erly-beam-format`'s
+    /// when the atom table is empty -- which `erly-beam`'s
     /// public `ParsedBeam::parse` cannot produce (the `AtU8` chunk is
     /// mandatory). The variant exists as a typed-error contract for
     /// hand-rolled input shapes; this test verifies it constructs and

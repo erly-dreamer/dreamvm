@@ -36,7 +36,7 @@ use crate::erl_ast::parse_type::{parse_function_type, parse_type_expr};
 ///
 /// **No `raw_abstract_v1` wrapper at this boundary.** The Dbgi
 /// chunk stores `{erl_abstract_code, {AbstrCode, CompilerOpts}}`
-/// and `erly-beam-format` already pulls `AbstrCode` out as a bare
+/// and `erly-beam` already pulls `AbstrCode` out as a bare
 /// form list. The `{raw_abstract_v1, Forms}` shape is a `beam_lib`
 /// compatibility wrapper for callers asking for the legacy
 /// `abstract_code` chunk name; it never appears at this crate's

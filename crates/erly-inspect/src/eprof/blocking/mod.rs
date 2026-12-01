@@ -133,7 +133,7 @@ pub use crate::deps::erly_erldist_blocking::ConnectOptions;
 // `SetProcessTraceFailed { failed_pid }`, `BadRpc { reason }`,
 // `UnexpectedReply { term }`, `probe` -> `Atom`, `SpawnNotNegotiated`,
 // `ZeroCreation`) so callers need no direct `erly-etf` / `erly-symbols` /
-// `erly-rpc` dependency.
+// `erly-dist` dependency.
 pub use crate::deps::erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::Term;
 pub use erly_symbols::{Atom, Mfa, Pid};

@@ -125,7 +125,7 @@ pub use crate::deps::erly_erldist_blocking::ConnectOptions;
 // { term }`, `CprofError::Etf`, `CprofScope::Module`,
 // `CprofFunction::mfa`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
 // pattern-matching them need no direct `erly-etf` / `erly-symbols` /
-// `erly-rpc` dependency.
+// `erly-dist` dependency.
 pub use crate::deps::erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::{DecodeError, Term};
 pub use erly_symbols::{Atom, Mfa};

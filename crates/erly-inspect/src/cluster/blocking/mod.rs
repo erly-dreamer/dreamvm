@@ -45,7 +45,7 @@
 //! introspection BIFs) from an Erlang shell, except the reply is typed
 //! (`Vec<Pid>` rather than a raw list).
 //!
-//! If you need async rather than blocking, use `erly-cluster-tokio`. If you
+//! If you need async rather than blocking, use `erly_inspect::cluster::tokio`. If you
 //! need full protocol control (custom transport, pooling, etc.), use the
 //! [`crate::cluster`] codec directly.
 //!
@@ -72,13 +72,13 @@
 //! - `set_timeout` - per-RPC timeout control.
 //!
 //! The codec types are re-exported so you do not need a separate
-//! `erly-cluster` dependency for the common cases.
+//! `erly_inspect::cluster` dependency for the common cases.
 //!
 //! ## Related crates
 //!
-//! - `erly-cluster` - the sans-io codec. Use directly if you drive your own
+//! - `erly_inspect::cluster` - the sans-io codec. Use directly if you drive your own
 //!   transport.
-//! - `erly-cluster-tokio` - async tokio sibling with the same API shape.
+//! - `erly_inspect::cluster::tokio` - async tokio sibling with the same API shape.
 //!
 //! ## Runtime stance
 //!
@@ -92,7 +92,7 @@ pub mod error;
 pub use client::{ClusterClient, DEFAULT_TIMEOUT};
 pub use error::ClusterClientError;
 
-// Re-export the Adapter trait (canonical from erly-erldist) so callers
+// Re-export the Adapter trait (canonical from erly-dist) so callers
 // parameterised on `ClusterClient<A>` can name the bound without an extra dep.
 pub use crate::deps::erly_erldist_blocking::Adapter;
 
@@ -106,7 +106,7 @@ pub use crate::deps::erly_erldist::{
 };
 pub use crate::deps::erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
 
-// Re-export typed reply shapes from erly-cluster so callers need only
+// Re-export typed reply shapes from erly_inspect::cluster so callers need only
 // one dep for the live client and its result types.
 pub use crate::cluster::app::{
     ApplicationEntry, ChildCounts, ChildKind, ChildModules, ChildSpec, ChildState, SupervisionTree,

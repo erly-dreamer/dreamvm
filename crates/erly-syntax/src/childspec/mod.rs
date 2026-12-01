@@ -95,7 +95,7 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-core-erlang` - decodes OTP compiler output into the
+//! - `erly_syntax::core_erlang` - decodes OTP compiler output into the
 //!   [`crate::core_erlang::Module`] values this crate walks.
 //! - `erly-etf` - carries the [`erly_etf::Term`] values used for the
 //!   free-form `id` field and for literal child specs at the cerl level.

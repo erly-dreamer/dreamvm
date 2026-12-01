@@ -1,7 +1,7 @@
 //! `pub(crate)` helpers for decoding `erly_etf::Term` values in the
 //! Elixir Dbgi metadata shape.
 //!
-//! Mirrors `erly-erl-ast`'s decode_helpers but adapted for the Elixir Dbgi
+//! Mirrors `erly_syntax::erl_ast`'s decode_helpers but adapted for the Elixir Dbgi
 //! map structure (BEAM maps with atom keys, not tagged absform tuples).
 
 use erly_etf::Term;

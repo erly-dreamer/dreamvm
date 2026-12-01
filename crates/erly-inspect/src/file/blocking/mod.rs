@@ -97,7 +97,7 @@ pub use crate::deps::erly_erldist_blocking::{
 
 // Re-export the term and rpc-marker types carried by public error
 // variants (`BadRpc { reason }`, `ZeroCreation`) so callers
-// pattern-matching them need no direct `erly-etf` / `erly-rpc`
+// pattern-matching them need no direct `erly-etf` / `erly-dist`
 // dependency.
 pub use crate::deps::erly_rpc::{Rpc, ZeroCreation};
 pub use erly_etf::Term;

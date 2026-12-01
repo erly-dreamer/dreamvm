@@ -1,4 +1,4 @@
-//! Error type for `erly-elixir-spec`.
+//! Error type for `erly_syntax::elixir_spec`.
 
 use thiserror::Error;
 
@@ -13,12 +13,12 @@ use erly_etf::TermDescription;
 #[derive(Debug, Error)]
 pub enum ElixirSpecError {
     /// A spec, type, or callback body `Term` did not parse as a valid
-    /// typespec form via `erly-erl-ast`.
+    /// typespec form via `erly_syntax::erl_ast`.
     ///
     /// - `kind` names the declaration being parsed (`"spec"`,
     ///   `"type"`, `"typep"`, `"opaque"`, `"callback"`,
     ///   `"macrocallback"`).
-    /// - `source` carries the typed parse error from `erly-erl-ast`.
+    /// - `source` carries the typed parse error from `erly_syntax::erl_ast`.
     #[error("{kind} body parse failed: {source}")]
     ParseFailed {
         /// Which kind of declaration failed (`"spec"`, `"type"`, ...).
@@ -28,7 +28,7 @@ pub enum ElixirSpecError {
         source: crate::erl_ast::ParseError,
     },
 
-    /// A shape `erly-erl-ast` accepted but Elixir-specific assembly
+    /// A shape `erly_syntax::erl_ast` accepted but Elixir-specific assembly
     /// could not map: for example, a malformed spec `Exprs` list, a
     /// zero-clause spec, or a type arity overflow.
     ///

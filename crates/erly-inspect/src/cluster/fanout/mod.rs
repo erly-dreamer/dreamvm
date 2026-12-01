@@ -63,7 +63,7 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-cluster` - the per-node typed introspection codec this crate
+//! - `erly_inspect::cluster` - the per-node typed introspection codec this crate
 //!   drives against every peer.
 //! - `erly-dist-pool-blocking` - the multi-connection pool this crate
 //!   borrows. Owns connection lifecycle, reconnect policy, and the per-peer
@@ -110,7 +110,7 @@ pub use crate::deps::erly_erldist::Adapter;
 pub use erly_etf::Term;
 pub use erly_symbols::{Atom, NodeName};
 
-// Re-exports from erly-cluster (types in the public surface).
+// Re-exports from erly_inspect::cluster (types in the public surface).
 pub use crate::cluster::app::ApplicationEntry;
 pub use crate::cluster::ets::EtsTableId;
 pub use crate::cluster::process::{RegisteredEntry, WhereisTarget};

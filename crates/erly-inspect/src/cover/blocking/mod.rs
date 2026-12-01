@@ -62,7 +62,7 @@
 //! to `Function`, `FunctionCounters`, `Line`, and `LineCounters` granularity.
 //! The **form-patch** path works on OTP 26+ and Elixir modules: it reads a
 //! module's debug-info forms, inserts `counters:add` calls via the
-//! `erly-erl-rewrite` `Instrument` pass, recompiles, and hot-loads the
+//! `erly-syntax` (`erl_rewrite`) `Instrument` pass, recompiles, and hot-loads the
 //! instrumented module through an `erly_companion` helper on the peer. It also
 //! covers `Branch` mode, which the native path has no hook for.
 //!
@@ -94,15 +94,14 @@
 //! exported from `erly_trace::cover` so renderers and analyzers can consume
 //! it without pulling in the live stack.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-cover-tokio` - the async sibling. Same session shape, driven over a
-//!   tokio adapter.
-//! - `erly-cover-types` - the coverage data model shared by the live clients
-//!   and offline renderers.
-//! - `erly-cover` - a read-only parser for `.coverdata` files exported by
-//!   OTP's `cover:export`. Use it to read previously captured coverage
-//!   instead of driving a live session.
+//! - `erly_inspect::cover::tokio` - the async sibling. Same session shape,
+//!   driven over a tokio adapter.
+//! - `erly-trace` (`cover` feature) - the coverage data model shared by the
+//!   live clients and offline renderers, plus a read-only parser for
+//!   `.coverdata` files exported by OTP's `cover:export`. Use it to read
+//!   previously captured coverage instead of driving a live session.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -150,7 +149,7 @@ pub use session::CoverSession;
 // Re-export the term, identity, and rpc-marker types carried by public
 // error variants (`InstrumentationFailed { module }`, `AlreadyCovered`,
 // `NotCovered`, `BadRpc { reason }`, `SpawnNotNegotiated`) so callers
-// need no direct `erly-etf` / `erly-symbols` / `erly-rpc` dependency.
+// need no direct `erly-etf` / `erly-symbols` / `erly-dist` dependency.
 pub use crate::deps::erly_rpc::SpawnNotNegotiated;
 pub use erly_etf::Term;
 pub use erly_symbols::Atom;
@@ -171,7 +170,7 @@ pub use types::{
     CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage, ModuleFilter,
 };
 
-/// Semi-public internals for `erly-cover-tokio` to reuse native-path parse
+/// Semi-public internals for `erly_inspect::cover::tokio` to reuse native-path parse
 /// helpers without duplicating them.
 ///
 /// Production callers should not depend on this module: shape and signatures

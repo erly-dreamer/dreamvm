@@ -35,10 +35,10 @@
 //! Elixir compiles `@spec`, `@type`, `@opaque`, and `@callback`
 //! declarations to the same Erlang abstract-form typespec grammar that
 //! `-spec`, `-type`, `-opaque`, and `-callback` produce. The grammar is
-//! shared, so a single parser (in `erly-erl-ast`) handles both. This
+//! shared, so a single parser (in `erly_syntax::erl_ast`) handles both. This
 //! crate is the bridge: it takes the raw type-expression terms surfaced
-//! by `crate::elixir_dbgi`, hands each to `erly-erl-ast`, and assembles
-//! the results into the same [`crate::spec::SpecDb`] shape `erly-spec`
+//! by `crate::elixir_dbgi`, hands each to `erly_syntax::erl_ast`, and assembles
+//! the results into the same [`crate::spec::SpecDb`] shape `erly_syntax::spec`
 //! builds from an Erlang module's abstract code.
 //!
 //! ## Main entry points
@@ -57,9 +57,9 @@
 //!
 //! - `crate::elixir_dbgi` - decodes the `Dbgi` chunk of an Elixir `.beam`
 //!   file into the [`crate::elixir_dbgi::ElixirDbgi`] this crate consumes.
-//! - `erly-spec` - owns the output [`crate::spec::SpecDb`] type and builds
+//! - `erly_syntax::spec` - owns the output [`crate::spec::SpecDb`] type and builds
 //!   the same shape from an Erlang module's abstract code.
-//! - `erly-erl-ast` - the shared typespec parser (`parse_function_type`,
+//! - `erly_syntax::erl_ast` - the shared typespec parser (`parse_function_type`,
 //!   `parse_type_expr`) that every type expression is routed through.
 //! - `erly-etf` - the [`erly_etf::Term`] values `crate::elixir_dbgi`
 //!   surfaces and that this crate inspects.
@@ -90,7 +90,7 @@ pub use erly_etf::TermDescription;
 // error. All three are things this crate hands a caller.
 //
 // `ParseError` is aliased to the format it belongs to, following
-// `erly-project-lock` and the release-artifact crates: a bare
+// `erly-release` (`project_lock`) and the release-artifact modules: a bare
 // `ParseError` at this root would read as "the Elixir spec failed to
 // parse", when what failed is the Erlang abstract format underneath it.
 pub use crate::elixir_dbgi::ElixirDbgi;

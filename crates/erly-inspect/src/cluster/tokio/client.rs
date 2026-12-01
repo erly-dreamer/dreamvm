@@ -66,7 +66,7 @@ impl Drop for PendingCall<'_> {
 
 /// A connection-owning async client for BEAM-cluster introspection.
 ///
-/// Wraps the cluster codec (`erly-cluster`) and drives it with an async
+/// Wraps the cluster codec (`erly_inspect::cluster`) and drives it with an async
 /// adapter. Each method allocates a `(PendingId, DistMessage, ReplyParser<T>)`
 /// triple from the codec, sends the message, then polls the adapter until the
 /// reply arrives.
@@ -781,7 +781,7 @@ where
     /// from `table` in traversal order.
     ///
     /// Requires the `erly_companion` module to be loaded on the peer node
-    /// (e.g. via `erly-anchor`). Probes with `code:which(erly_companion)`
+    /// (e.g. via `erly_inspect::anchor`). Probes with `code:which(erly_companion)`
     /// first; surfaces `Cluster { source:
     /// SessionError::Cluster(CompanionRequired), .. }`
     /// when the module is absent.
@@ -1060,7 +1060,7 @@ where
 /// before `on_disconnect` purges the pending entry (which is what turns the
 /// next `rpc.poll` into [`Status::Unknown`]).
 ///
-/// Mirrors the sans-io helper in `erly-cluster`: a poll typically yields at
+/// Mirrors the sans-io helper in `erly_inspect::cluster`: a poll typically yields at
 /// most one `Closed` per batch; if several were ever observed, the last one
 /// wins.
 fn observe_close_reason(events: &[DistEvent]) -> Option<NodeDownReason> {

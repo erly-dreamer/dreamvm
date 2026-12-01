@@ -2,7 +2,7 @@
 //!
 //! Converts a `erly_etf::Term` (the result of OTP's `file:consult/1`
 //! re-encoded as ETF) into a typed [`Relup`]. The key difference from
-//! `erly-appup`'s parser is that script entries are **3-tuples**
+//! `erly_release::appup`'s parser is that script entries are **3-tuples**
 //! `{Vsn, Descr, Instructions}` (not 2-tuples), and version strings
 //! must be string() -- binary regex is not valid at this position.
 //!
@@ -12,8 +12,8 @@
 //! a build pipeline bypassed `systools:make_relup`.
 
 // Mirrors crate::appup::parse::* (term-shape helpers, sub-type parsers).
-// These are crate-private in erly-appup so we copy the relevant subset.
-// erly-appup's surface stays narrow; a future 1.0 sweep may consolidate.
+// These are crate-private in erly_release::appup so we copy the relevant subset.
+// erly_release::appup's surface stays narrow; a future 1.0 sweep may consolidate.
 
 use erly_etf::{Sign, Term};
 use erly_symbols::Atom;

@@ -52,7 +52,7 @@
 //! abstract forms). Comparing two `.beam` files byte-by-byte is noisy:
 //! recompiling the same source can shift line tables and reorder the
 //! literal pool. This crate lifts the chunks to typed values (via
-//! `erly-beam-format` and `erly-erl-ast`) and reports the structural
+//! `erly-beam` and `erly_syntax::erl_ast`) and reports the structural
 //! delta, axis by axis.
 //!
 //! If you are coming from the BEAM side: this is the typed, decomposed
@@ -72,9 +72,9 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-beam-format` parses `.beam` bytes into the `ParsedBeam` view
+//! - `erly-beam` parses `.beam` bytes into the `ParsedBeam` view
 //!   this crate consumes.
-//! - `erly-erl-ast` parses the abstract-form term from `Dbgi` into
+//! - `erly_syntax::erl_ast` parses the abstract-form term from `Dbgi` into
 //!   typed `Form`s.
 //! - `erly-etf` carries the `Term` values used in attribute and
 //!   compile-info entries.
@@ -105,7 +105,7 @@ mod types;
 // `ModuleDiff` needs no direct dep on the crates that define them.
 pub use erly_beam::{BeamError, Export, Import, ParsedBeam};
 // `ParseError` is aliased to the format it belongs to, following
-// `erly-project-lock` and the release-artifact crates: a bare
+// `erly-release` (`project_lock`) and the release-artifact modules: a bare
 // `ParseError` at this root would read as "the diff failed to parse",
 // when what failed is the Erlang abstract format underneath it.
 pub use crate::erl_ast::{Anno, Form, ParseError as ErlAstParseError};

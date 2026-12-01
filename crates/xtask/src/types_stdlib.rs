@@ -853,7 +853,7 @@ fn emit_atom(ctx: &TypeCtx, atom: &AtomKind) -> Result<String, String> {
         // Opaque reference: emit nominally, no body (D-OPAQUE-VIEW).
         // Outside the defining module an opaque is nominal; its body must
         // not be consulted. The emitter's opaque arm only fires for a
-        // module's own local opaques (erly-spec-lower renders remote opaque
+        // module's own local opaques (`erly_types::spec_lower` renders remote opaque
         // references as user_type). No define_body call is emitted.
         AtomKind::Opaque(r, args) => {
             let tr_expr = emit_type_ref(r)?;

@@ -63,7 +63,7 @@ pub fn min_cleanup_timeout(action_count: usize) -> Duration {
 ///
 /// Constructed by [`Anchor::install`], which:
 /// 1. Queries the peer's OTP major version.
-/// 2. Picks the matching `.beam` from `erly-companion-beams`.
+/// 2. Picks the matching `.beam` from `erly-beam`.
 /// 3. Loads it onto the peer via `code:load_binary/3`.
 /// 4. Probes the companion version; aborts on mismatch.
 /// 5. Calls `erly_companion:install_anchor/2` and holds the returned pid.
@@ -91,7 +91,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     /// 1. Query `erlang:system_info(otp_release)` to determine the peer's
     ///    OTP major (used to pick the bundled `.beam` if a load is
     ///    needed).
-    /// 2. Pick the matching `.beam` from `erly-companion-beams`; surface
+    /// 2. Pick the matching `.beam` from `erly-beam`; surface
     ///    [`CompanionError::PeerOtpUnsupported`] if none matches.
     /// 3. Probe `erly_companion:version/0` BEFORE loading. Branch:
     ///    - integer matching [`MIN_COMPANION_VERSION`] or higher: the
@@ -121,7 +121,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     // ProbeOutcome (a local enum), not on a raw RPC reply Term.  Every
     // drive_pending result is immediately passed to a same-file decode helper
     // (decode_otp_release, decode_load_binary) or to probe_companion_version,
-    // each of which carries its own badrpc guard via erly-anchor::decoding.
+    // each of which carries its own badrpc guard via erly_inspect::anchor::decoding.
     pub fn install(
         rpc: &'a mut Rpc,
         adapter: &'a mut A,
@@ -663,7 +663,7 @@ enum ProbeOutcome {
 /// `rpc.erl::rpcify_exception/1`). Any other `BadRpc` shape
 /// (nodedown, system_limit, ...) propagates unchanged.
 // erly-no-badrpc-check: the `match` here is on the Result of decode_version
-// (erly-anchor::decoding), which carries check_badrpc at its top and
+// (erly_inspect::anchor::decoding), which carries check_badrpc at its top and
 // surfaces AnchorError::BadRpc on any {badrpc, _} shape.  The match arm for
 // AnchorError::BadRpc then calls is_badrpc_undef to split the undef case from
 // all others; non-undef BadRpc propagates as Err(AnchorError::BadRpc{..}).

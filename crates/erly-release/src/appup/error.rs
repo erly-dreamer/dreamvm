@@ -1,4 +1,4 @@
-//! Error types for `erly-appup`.
+//! Error types for `erly_release::appup`.
 //!
 //! All variants surface structural problems in the input term; none
 //! carry source positions (`.appup` terms have none).

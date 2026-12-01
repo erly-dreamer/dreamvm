@@ -465,7 +465,7 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
 
         if self.reader.is_none() {
             // Enforce the wall-clock cap before starting each read. Mirrors
-            // the blocking sibling (`erly-trace-blocking` session.rs): a
+            // the blocking sibling (`erly_inspect::trace::blocking` session.rs): a
             // quiet stream that has already exceeded `max_duration` stops
             // here rather than starting the persistent reader.
             if let recipe::LimitDecision::StopMaxDuration = self.limits.check_duration() {

@@ -1,4 +1,4 @@
-//! Error types for `erly-app-resource`.
+//! Error types for `erly-release`'s `app_resource` codec.
 //!
 //! All variants surface structural problems in the input term or source bytes.
 //! `SourceParse` carries a source-position diagnostic from `erly_etf::consult`

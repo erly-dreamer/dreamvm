@@ -35,7 +35,7 @@
 //! introduces a named alias; `-callback init/1 :: (term()) -> {ok,
 //! term()}.` declares a behaviour callback. OTP's parser splits these
 //! declarations from function bodies into their own *forms*, and
-//! `erly-erl-ast` models each form as a tagged `Form` variant. This
+//! `erly_syntax::erl_ast` models each form as a tagged `Form` variant. This
 //! crate walks a form list once, classifies the contract forms into the
 //! matching [`SpecDb`] table, and gives you a typed index to query.
 //!
@@ -53,11 +53,11 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-erl-ast` - the parsed `Form` / `TypeExpr` / `FunctionType`
+//! - `erly_syntax::erl_ast` - the parsed `Form` / `TypeExpr` / `FunctionType`
 //!   types this crate indexes. The shared AST types that appear on the
 //!   public surface (`Anno`, `FunctionType`, `TypeConstraint`,
 //!   `TypeExpr`) are re-exported here so most callers do not need a
-//!   direct `erly-erl-ast` dependency.
+//!   direct `erly_syntax::erl_ast` dependency.
 //! - `erly-symbols` - the `ModuleRef` / `FunctionRef` / `TypeRef` /
 //!   `Atom` identity types used as keys.
 //!
@@ -87,9 +87,9 @@ pub use print::{
 };
 pub use types::{Callback, Spec, SpecDb, TypeDecl, TypeDeclKind};
 
-// Re-export the erly-erl-ast types that appear on `Spec`, `TypeDecl`,
+// Re-export the erly_syntax::erl_ast types that appear on `Spec`, `TypeDecl`,
 // `Callback`, and the public printer surface. Callers should not have
-// to add a separate `erly-erl-ast` dependency just to name a
+// to add a separate `erly_syntax::erl_ast` dependency just to name a
 // `FunctionType` or `TypeExpr` returned by this crate.
 pub use crate::erl_ast::{Anno, Form, FunctionType, TypeConstraint, TypeExpr};
 

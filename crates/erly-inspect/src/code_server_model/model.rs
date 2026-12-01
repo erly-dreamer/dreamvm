@@ -46,7 +46,7 @@ impl Snapshot {
     /// server does.
     ///
     /// Hand-constructed snapshots should call this before passing them to
-    /// operations. Snapshots derived from a live node via `erly-cluster`
+    /// operations. Snapshots derived from a live node via `erly_inspect::cluster`
     /// satisfy the invariant by construction.
     ///
     /// # Errors
@@ -88,7 +88,7 @@ pub struct ModuleState {
     pub old: Option<ModuleVersion>,
 
     /// Processes holding a reference to the `old` version. Empty when `old`
-    /// is `None`. Populated by `erly-cluster` snapshotting a live node, or
+    /// is `None`. Populated by `erly_inspect::cluster` snapshotting a live node, or
     /// by hand-construction in tests.
     pub holders_of_old: BTreeSet<Pid>,
 }

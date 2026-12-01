@@ -43,7 +43,7 @@
 //! if I vanish" pattern. The BEAM equivalent is a monitor-linked process
 //! that runs a cleanup function on `{nodedown, Node}`; this crate ships
 //! that companion process (bundled as `.beam` bytes via
-//! `erly-companion-beams`) and drives the install, update, ping,
+//! `erly-beam`) and drives the install, update, ping,
 //! cleanup, and dismiss RPCs from Rust.
 //!
 //! The handle borrows the caller's `Rpc` state machine and [`Adapter`] for
@@ -103,7 +103,7 @@ pub use types::CleanupAction;
 // fields, variants, and signatures (`CleanupAction::CoverUncover`,
 // `AnchorError::{UnexpectedReply, CleanupFailure, SpawnNotNegotiated}`,
 // `Anchor::anchor_pid`, `args_update_anchor`) so callers need no direct
-// `erly-etf` / `erly-symbols` / `erly-rpc` dependency.
+// `erly-etf` / `erly-symbols` / `erly-dist` dependency.
 pub use crate::deps::erly_rpc::SpawnNotNegotiated;
 pub use erly_etf::Term;
 pub use erly_symbols::{Atom, Pid};
@@ -115,7 +115,7 @@ pub use erly_symbols::{Atom, Pid};
 pub use crate::deps::erly_rpc::{Rpc, Status};
 pub use erly_symbols::NodeName;
 
-/// Internal codec helpers re-exported for `erly-anchor-tokio`.
+/// Internal codec helpers re-exported for `erly_inspect::anchor::tokio`.
 ///
 /// Not part of the public API contract; prefixed with `_` per workspace
 /// convention for sibling-crate-only internals. The decoding functions are

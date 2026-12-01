@@ -64,7 +64,7 @@
 //! - `erly-trace-events` - the format parser for the Op/Size frame and the
 //!   ETF body. Use it directly when you already have the bytes (for example a
 //!   file written by `dbg:trace_port(file, ...)`).
-//! - `erly-trace-blocking` and `erly-trace-tokio` - higher-level,
+//! - `erly_inspect::trace::blocking` and `erly_inspect::trace::tokio` - higher-level,
 //!   recipe-driven tracers that drive a remote node's `dbg` over the Erlang
 //!   distribution protocol and feed the resulting IP trace port through this
 //!   crate.
@@ -72,7 +72,7 @@
 //! ## Runtime stance and limitations
 //!
 //! Blocking. [`TracerClient`] blocks on the source's `read` call; there is no
-//! async surface at this layer. For async tracing use `erly-trace-tokio`,
+//! async surface at this layer. For async tracing use `erly_inspect::trace::tokio`,
 //! which drives this crate from one persistent blocking task per session.
 //!
 //! The framing has no resync: an unknown Op byte or a truncated header is

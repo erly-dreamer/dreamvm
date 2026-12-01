@@ -70,7 +70,7 @@ pub enum TermDescription {
     /// nine-bit value is `bitbinary(9b)`, where `bitbinary(2+1b)` reads
     /// naturally as two bytes *plus* one bit and overstates it exactly the
     /// way `binary(2)` did. Field shape and rendering match the local
-    /// `TermDescription::BitBinary` in `erly-erl-ast`.
+    /// `TermDescription::BitBinary` in `erly-syntax`.
     #[error("bitbinary({}b)", bit_total(*bytes, *bits_in_last_byte))]
     BitBinary {
         /// Length of the byte buffer, including the partially-filled final byte.

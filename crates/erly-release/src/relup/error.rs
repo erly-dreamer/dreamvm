@@ -1,4 +1,4 @@
-//! Error types for `erly-relup`.
+//! Error types for `erly-release`'s `relup` codec.
 //!
 //! All variants surface structural problems in the input term; none
 //! carry source positions (`.relup` terms have none).

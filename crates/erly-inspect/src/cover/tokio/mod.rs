@@ -2,7 +2,7 @@
 //! install instrumentation on a peer, snapshot counters, reset, and tear down
 //! cleanly.
 //!
-//! The async counterpart of `erly-cover-blocking`. Wraps OTP 27+'s
+//! The async counterpart of `erly_inspect::cover::blocking`. Wraps OTP 27+'s
 //! JIT-level coverage BIFs -- `code:coverage_support/0`,
 //! `code:set_coverage_mode/1`, `code:get_coverage/2`,
 //! `code:reset_coverage/1` -- and exposes them as an async session driven
@@ -79,16 +79,16 @@
 //! - [`coverage_support`] - standalone probe for `code:coverage_support/0`.
 //!
 //! The coverage data model ([`CoverageSnapshot`] and its sub-types) is
-//! re-exported from `erly-cover-blocking`, which in turn re-exports it from
-//! `erly-cover-types`. Renderers and analyzers can depend on
-//! `erly-cover-types` directly without pulling in the live stack.
+//! re-exported from `erly_inspect::cover::blocking`, which in turn re-exports
+//! it from `erly-trace` (`erly_trace::cover`). Renderers and analyzers can
+//! depend on `erly-trace` directly without pulling in the live stack.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-cover-blocking` - blocking sibling. Same native-path surface,
-//!   plus the form-patch path (OTP 26+, Elixir modules, `Branch` mode).
-//! - `erly-cover` - the sans-io codec shared by both clients.
-//! - `erly-cover-types` - the coverage data model on its own.
+//! - `erly_inspect::cover::blocking` - blocking sibling. Same native-path
+//!   surface, plus the form-patch path (OTP 26+, Elixir modules, `Branch` mode).
+//! - `erly-trace` (`cover` feature) - the sans-io `.coverdata` codec and data
+//!   model shared by both clients.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -100,10 +100,10 @@
 //!
 //! Only the native path is implemented. The form-patch path and the
 //! multi-peer `ClusterCoverSession` fan-out are not wired through this
-//! crate; requesting [`CoverPath::FormPatch`] (or an [`CoverPath::Auto`]
+//! async client; requesting [`CoverPath::FormPatch`] (or a [`CoverPath::Auto`]
 //! that resolves to it, e.g. `Branch` mode) returns
-//! [`CoverTokioClientError::FormPatchDeferred`]. Use `erly-cover-blocking`
-//! for form-patch coverage today.
+//! [`CoverTokioClientError::FormPatchDeferred`]. Use
+//! `erly_inspect::cover::blocking` for form-patch coverage today.
 //!
 //! [`begin`]: CoverTokioClient::begin
 //! [`snapshot`]: CoverTokioClient::snapshot
@@ -118,8 +118,8 @@ mod error;
 pub use client::CoverTokioClient;
 pub use error::CoverTokioClientError;
 
-// Re-export the shared types so this crate's callers don't need a separate
-// dep on erly-cover-blocking or erly-cover-types.
+// Re-export the shared types so callers don't need separate imports from
+// `erly_inspect::cover::blocking` or `erly-trace`.
 pub use crate::cover::blocking::{
     AnchorPolicy, BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverConfig, CoverPath,
     CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage, ModuleFilter,
@@ -127,7 +127,7 @@ pub use crate::cover::blocking::{
 };
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
-// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// `NodeDown { reason, .. }` can name the types without adding `erly-dist`
 // as a direct dep.
 pub use crate::deps::erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
@@ -138,7 +138,7 @@ pub use crate::deps::erly_erldist_tokio::ConnectOptions;
 
 // Re-export Term and the rpc identity types that appear in public error
 // variants so callers can name them without adding direct deps.
-// TermDescription is already re-exported via erly-cover-blocking above.
+// TermDescription is already re-exported via `crate::cover::blocking` above.
 pub use crate::deps::erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::Term;
 

@@ -129,7 +129,7 @@ pub use crate::deps::erly_erldist_tokio::ConnectOptions;
 pub use erly_symbols::{Atom, Pid};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
-// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// `NodeDown { reason, .. }` can name the types without adding `erly-dist`
 // as a direct dep.
 pub use crate::deps::erly_rpc_tokio::{ClosedReason, ShutdownResult};
 

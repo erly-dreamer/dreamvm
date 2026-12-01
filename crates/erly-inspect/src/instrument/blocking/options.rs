@@ -184,7 +184,7 @@ fn integer_term(n: u32) -> Term {
     } else {
         // n > i32::MAX: encode as BigInt rather than wrapping into a
         // negative integer the peer would reject with badarg. Matches
-        // the discipline applied in erly-cluster-mutate flag encoding
+        // the same flag-encoding discipline used by cluster mutation helpers
         // and erly-{eprof,fprof,cprof}-blocking ms-term helpers.
         let mut digits = (n as u64).to_le_bytes().to_vec();
         while digits.last() == Some(&0) {

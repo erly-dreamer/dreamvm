@@ -92,7 +92,7 @@ where
     }
 
     /// Explicit close. Equivalent to dropping the client; surfaced for
-    /// symmetry with `erly-erldist-blocking::DistConnection::close`.
+    /// symmetry with `erly_dist::blocking::DistConnection::close`.
     pub fn close(self) {
         drop(self);
     }
@@ -340,7 +340,7 @@ where
     /// from `table` in traversal order.
     ///
     /// Requires the `erly_companion` module to be loaded on the peer node
-    /// (e.g. via `erly-anchor`). Probes with `code:which(erly_companion)`
+    /// (e.g. via `erly_inspect::anchor`). Probes with `code:which(erly_companion)`
     /// first; surfaces `Cluster { source:
     /// SessionError::Cluster(CompanionRequired), .. }`
     /// when the module is absent.

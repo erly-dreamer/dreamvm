@@ -51,7 +51,7 @@ pub(crate) fn from_forms(module: ModuleRef, forms: Vec<Form>) -> Result<SpecDb, 
             Form::WildAttribute { name, value, anno } => match name.as_str() {
                 "export_type" => {
                     // OTP emits a `duplicated_export_type` warning for
-                    // repeated entries; erly-spec is a SpecDb model, not a
+                    // repeated entries; erly_syntax::spec is a SpecDb model, not a
                     // linter, so duplicate entries are silently deduped via
                     // BTreeSet::insert (the type is exported once, which is
                     // the correct structural result). Warning surface is
@@ -91,7 +91,7 @@ pub(crate) fn from_forms(module: ModuleRef, forms: Vec<Form>) -> Result<SpecDb, 
     // -optional_callbacks list itself. The cross-check against -callback
     // declarations is done separately in check_callback_information/1
     // (erl_lint.erl:1988-1999), called unconditionally at line 1410.
-    // erly-spec is a SpecDb builder, not a linter: we accept all entries
+    // erly_syntax::spec is a SpecDb builder, not a linter: we accept all entries
     // and expose orphans (entries with no matching -callback) via
     // SpecDb::orphaned_optional_callbacks rather than hard-erroring here.
     let optional_set: BTreeSet<FunctionRef> = optional_callbacks.into_iter().collect();
@@ -143,7 +143,7 @@ fn insert_type(
         // warn_redefined_builtin_type warning rather than an error.
         // erl_internal:is_type/2 (lib/stdlib/src/erl_internal.erl:469-516)
         // is the authority on which (name, arity) pairs are builtins.
-        // erly-spec is a model, not a linter; we accept the redefinition
+        // erly_syntax::spec is a model, not a linter; we accept the redefinition
         // silently (the second declaration wins, matching OTP's map:put
         // traversal order) and do not emit the warning -- warning surface
         // is deferred until a caller needs it.
@@ -763,7 +763,7 @@ mod tests {
     }
 
     // OTP allows redefinition of builtin types with a warning
-    // (warn_redefined_builtin_type). erly-spec accepts the redefinition
+    // (warn_redefined_builtin_type). erly_syntax::spec accepts the redefinition
     // silently; the second declaration wins.
 
     #[test]
@@ -824,14 +824,14 @@ mod tests {
 
     // OTP's erl_lint::check_callback_information/1 (erl_lint.erl:1988-1999)
     // emits {undefined_callback, MFA} for every -optional_callbacks entry
-    // that has no matching -callback declaration. erly-spec surfaces the
+    // that has no matching -callback declaration. erly_syntax::spec surfaces the
     // orphaned entries via SpecDb::orphaned_optional_callbacks rather than
     // hard-erroring (we are a SpecDb builder, not a linter).
 
     #[test]
     fn optional_callback_without_callback_decl_is_accepted() {
         // -optional_callbacks([foo/0]) with no -callback foo/0.
-        // erly-spec accepts the form and records the entry; the orphan is
+        // erly_syntax::spec accepts the form and records the entry; the orphan is
         // surfaced via orphaned_optional_callbacks(), not as an error.
         let forms = vec![wild_fa_list("optional_callbacks", &[("absent", 0)])];
         let db = from_forms(module(), forms)

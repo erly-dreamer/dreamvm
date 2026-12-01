@@ -47,7 +47,7 @@
 #      A bare daemon runs NO rex, so this TIMES OUT: the handshake + listener
 #      work (the daemon accepts the peer) but no rex server replies. Recorded as
 #      the finding (DREAM-as-responder throughput needs an OTP-release boot or an
-#      erpc method on the erly-rpc-tokio client).
+#      erpc method on the `erly-dist` tokio RPC client).
 #
 #   The workload MFA is `erlang:byte_size/1` -- a core BIF present identically
 #   on DREAM and C BEAM -- and the reply (the payload's size) doubles as a
@@ -338,7 +338,7 @@ wait_ping() {
 #   The design (Section 1.3) pictures node A messaging a registered echo proc on
 #   DREAM node B. Driving an arbitrary in-VM responder MFA into a running daemon
 #   needs either an OTP-release boot (a `rex`/echo gen_server up) or an erpc
-#   method on the `erly-rpc-tokio` AsyncClient (it exposes only the legacy rex
+#   method on the `erly-dist` AsyncClient (it exposes only the legacy rex
 #   `run_rpc` today; the DREAM daemon answers the *erpc spawn* path, proven by
 #   `dreamvm-host-runtime`'s erpc_spawn_reply_roundtrip, not legacy rex). Both
 #   are out of scope for a measurement rig. So the rig measures DREAM's dist

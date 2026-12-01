@@ -78,7 +78,7 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-beam-format` -- reads the `.beam` container Gleam also emits;
+//! - `erly-beam` -- reads the `.beam` container Gleam also emits;
 //!   use it for bytecode-level inspection where this crate covers the
 //!   type-level metadata.
 //! - `erly-etf` -- decodes Erlang external term format payloads carried by

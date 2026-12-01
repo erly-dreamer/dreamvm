@@ -194,7 +194,7 @@ fn expr_inhabited(
         // so inhabited iff `T` is.
         //
         // Note: the improper-list builtins do NOT come through here --
-        // `erly-erl-ast` routes them to `TypeExpr::Call` (preserving the
+        // `erly_syntax::erl_ast` routes them to `TypeExpr::Call` (preserving the
         // tail type), so they hit the `Call` arm.
         // `maybe_improper_list` includes the empty list (genuinely
         // inhabited); the two-arity `nonempty_improper_list` and

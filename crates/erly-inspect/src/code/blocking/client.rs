@@ -109,7 +109,7 @@ impl<A: Adapter> CodeClient<A> {
     }
 
     /// Explicit close. Equivalent to letting `CodeClient` drop;
-    /// surfaced for symmetry with `erly-erldist-blocking::DistConnection`.
+    /// surfaced for symmetry with `erly_dist::blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
     }

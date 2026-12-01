@@ -67,7 +67,7 @@
 //!   or a single [`LowLevelInstruction`] back to source-level Erlang.
 //! - [`Relup`] / [`VersionedScript`] / [`LowLevelInstruction`] - the typed
 //!   output. Per-variant instruction structs are re-exported from
-//!   `erly-appup` so the two crates share one definition.
+//!   `erly_release::appup` so the two crates share one definition.
 //! - [`RelupError`] / [`PrintError`] - typed errors for each failure mode.
 //!
 //! ## Related crates
@@ -75,7 +75,7 @@
 //! - [`erly_etf`] - the [`erly_etf::Term`] type this crate parses from.
 //! - [`erly_symbols`] - the [`erly_symbols::Atom`] identity type carried
 //!   by module and application names.
-//! - `erly-appup` - the per-application `.appup` parser; this crate
+//! - `erly_release::appup` - the per-application `.appup` parser; this crate
 //!   re-uses its low-level instruction struct types.
 //! - `erly_etf::consult` - the source-text parser [`from_source_bytes`]
 //!   composes with for the bytes path.
@@ -117,7 +117,7 @@ pub use erly_symbols::Atom;
 pub use print::{print_low_level_instruction, print_relup};
 pub use types::{LowLevelInstruction, Relup, Version, VersionedScript};
 
-// Re-export per-variant instruction types from erly-appup (ADR 0009).
+// Re-export per-variant instruction types from erly_release::appup (ADR 0009).
 pub use crate::appup::{
     CodeChangeMode, LoadLowInstruction, PurgeKind, RemoveLowInstruction, SuspendTarget,
     SuspendTimeout, SyncNodesSource,

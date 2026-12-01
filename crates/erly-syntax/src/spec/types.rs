@@ -1,4 +1,4 @@
-//! Public data types on the erly-spec surface.
+//! Public data types on the erly_syntax::spec surface.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,7 +27,7 @@ pub struct SpecDb {
     /// Functions named in `-optional_callbacks`. OTP's linter requires each
     /// entry to have a matching `-callback` declaration; entries that lack one
     /// are surfaced via [`SpecDb::orphaned_optional_callbacks`] rather than
-    /// rejected at build time (erly-spec is a SpecDb builder, not a linter).
+    /// rejected at build time (erly_syntax::spec is a SpecDb builder, not a linter).
     pub optional_callbacks: BTreeSet<FunctionRef>,
     /// Types named in `-export_type`. Membership is independent of
     /// whether the type is also declared locally; OTP allows
@@ -40,7 +40,7 @@ impl SpecDb {
     /// declaration.
     ///
     /// OTP's `erl_lint:check_callback_information/1` emits
-    /// `{undefined_callback, MFA}` for each such orphan. erly-spec
+    /// `{undefined_callback, MFA}` for each such orphan. erly_syntax::spec
     /// surfaces the same set as structured data rather than
     /// hard-erroring; callers that want lint-equivalent diagnostics can
     /// report these entries.

@@ -11,7 +11,7 @@
 //! crate's public API. For the other calls (install, ping, dismiss, load,
 //! version, otp_release) we build the `RpcEnvelope` inline: the shapes are
 //! trivial and the encoding module is not exposed as a public `_internals`
-//! surface in `erly-anchor`.
+//! surface in `erly_inspect::anchor`.
 //!
 //! ## Install and orphan semantics
 //!
@@ -182,7 +182,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// Steps (in order):
     /// 1. Query `erlang:system_info(otp_release)` to determine the peer's OTP
     ///    major (used to pick the bundled `.beam` if a load is needed).
-    /// 2. Pick the matching `.beam` from `erly-companion-beams`; surface
+    /// 2. Pick the matching `.beam` from `erly-beam`; surface
     ///    [`CompanionError::PeerOtpUnsupported`] if none matches.
     /// 3. Probe `erly_companion:version/0` BEFORE loading. Branch:
     ///    - integer >= [`MIN_COMPANION_VERSION`]: companion already loaded at
@@ -504,7 +504,7 @@ enum ProbeOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// RpcEnvelope builders (inline -- encoding module not pub in erly-anchor)
+// RpcEnvelope builders (inline -- encoding module not pub in erly_inspect::anchor)
 // ---------------------------------------------------------------------------
 
 fn proper_list(elems: Vec<Term>) -> Term {
@@ -713,11 +713,11 @@ fn is_badrpc_undef(reply: &Term) -> bool {
 #[cfg(test)]
 mod encode_action_tests {
     //! One test per `CleanupAction` variant. The sans-io codec in
-    //! `erly-anchor::encoding` is the canonical implementation; this test
+    //! `erly_inspect::anchor::encoding` is the canonical implementation; this test
     //! mod proves the local `encode_action` in this crate produces an
     //! equivalent `Term` shape so the tokio install path emits the same
     //! wire format as the blocking sibling. Mirrors
-    //! `crates/erly-anchor/src/encoding.rs` tests.
+    //! `crates/erly_inspect::anchor/src/encoding.rs` tests.
     use super::*;
 
     fn test_owner() -> erly_symbols::Ref {

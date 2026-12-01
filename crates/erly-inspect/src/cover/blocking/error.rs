@@ -1,4 +1,4 @@
-//! Error type for `erly-cover-blocking`.
+//! Error type for `erly_inspect::cover::blocking`.
 //!
 //! [`TermDescription`] is re-exported from `erly-etf` so callers can name the
 //! type behind [`CoverClientError::UnexpectedReply`] without a direct

@@ -1,4 +1,4 @@
-//! Public types for the `erly-anchor` crate.
+//! Public types for `erly_inspect::anchor`.
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Ref};
