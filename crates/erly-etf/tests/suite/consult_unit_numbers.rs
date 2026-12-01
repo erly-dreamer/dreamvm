@@ -429,3 +429,29 @@ fn integer_below_i128_min_is_bigint() {
         assert_eq!(b.sign, Sign::Negative);
     }
 }
+
+#[test]
+fn double_unary_signs_are_rejected_matching_otp() {
+    for src in [
+        b"- -42.".as_slice(),
+        b"+ -42.".as_slice(),
+        b"- -1.5.".as_slice(),
+        b"+ -1.5.".as_slice(),
+        b"+ +42.".as_slice(),
+        b"- +42.".as_slice(),
+    ] {
+        let err = parse_term(src).expect_err(&format!(
+            "{} must be rejected like OTP erl_parse:parse_term/1",
+            String::from_utf8_lossy(src)
+        ));
+        assert!(
+            matches!(
+                err.kind,
+                erly_etf::consult::ParseErrorKind::UnexpectedToken { .. }
+            ),
+            "expected UnexpectedToken for {}, got {:?}",
+            String::from_utf8_lossy(src),
+            err.kind
+        );
+    }
+}

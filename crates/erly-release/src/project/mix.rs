@@ -106,11 +106,17 @@ fn project_module(code: &str) -> &str {
 }
 
 /// The text between the first block-opening `do` in `s` and its matching
-/// `end`.
+/// `end`. Returns `None` when the definition uses `, do:` inline syntax instead
+/// of a `do ... end` block so it cannot steal a following module's body.
 fn block_body(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
-    let (start, _) = WordScan::new(s)
-        .find(|&(start, word)| word == "do" && bytes.get(start + 2) != Some(&b':'))?;
+    let (start, _) = WordScan::new(s).find(|&(start, word)| {
+        let is_atom = start > 0 && bytes[start - 1] == b':';
+        !is_atom && word == "do"
+    })?;
+    if bytes.get(start + 2) == Some(&b':') {
+        return None;
+    }
     let body = &s[start + 2..];
     Some(&body[..matching_end(body)?])
 }
@@ -133,7 +139,10 @@ fn project_keywords(code: &str) -> Option<Vec<Keyword<'_>>> {
     Some(
         split_top_level(list)
             .into_iter()
-            .filter_map(|entry| split_keyword(entry.trim()))
+            .filter_map(|entry| {
+                let entry = entry.trim();
+                keyword_entry(entry).or_else(|| keyword_tuple(entry))
+            })
             .collect(),
     )
 }
@@ -385,21 +394,23 @@ fn def_list<'a>(code: &'a str, name: &str) -> Option<&'a str> {
         }
         let rest = &code[start + name.len()..];
         let rest = rest.strip_prefix("()").unwrap_or(rest).trim_start();
-        let body = if let Some(block) = rest
+        if let Some(block) = rest
             .strip_prefix("do")
             .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
         {
-            &block[..matching_end(block)?]
-        } else if let Some(inline) = rest
+            return list_literal(&block[..matching_end(block)?]);
+        }
+        if let Some(inline) = rest
             .strip_prefix(',')
             .and_then(|r| r.trim_start().strip_prefix("do:"))
         {
-            inline
-        } else {
-            // Another arity or clause; keep looking.
-            continue;
-        };
-        return leading_list(body);
+            let trimmed = inline.trim_start();
+            let inner = leading_list(trimmed)?;
+            let after = &trimmed[inner.len() + 2..];
+            let rest_of_line = after.split(['\n', '\r', ';']).next().unwrap_or("");
+            return rest_of_line.trim().is_empty().then_some(inner);
+        }
+        // Another arity or clause; keep looking.
     }
     None
 }
@@ -1636,5 +1647,49 @@ mod tests {
             DepSource::Unknown("in_umbrella".to_string())
         );
         assert_eq!(dep(&deps, "b").source, DepSource::Registry);
+    }
+
+    #[test]
+    fn detect_mix_skips_inline_defmodule_supports_quoted_and_tuple_keywords_and_rejects_concat_list()
+     {
+        // Inline `defmodule Helper, do: ...` before the real MixProject must not steal the block.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "defmodule Helper, do: def helper, do: :ok\n\
+             defmodule Real.MixProject do\n\
+               use Mix.Project\n\
+               def project do\n\
+                 [\"app\": :real_app, {:version, \"0.1.0\"}, deps: [{:plug, \"~> 1.0\"}]]\n\
+               end\n\
+             end\n",
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(project.name, "real_app");
+        assert_eq!(project.deps.len(), 1);
+        assert_eq!(project.deps[0].name, "plug");
+
+        // `def deps do [...] ++ extra() end` is NOT a plain list literal and must return no deps.
+        let dir2 = tempfile::tempdir().unwrap();
+        write(
+            dir2.path(),
+            "mix.exs",
+            "defmodule Concat.MixProject do\n\
+               use Mix.Project\n\
+               def project do\n\
+                 [app: :concat_app] ++ extra()\n\
+               end\n\
+               defp deps do\n\
+                 [{:a, \"~> 1.0\"}] ++ more()\n\
+               end\n\
+             end\n",
+        );
+        let project2 = detect_mix(dir2.path()).unwrap().unwrap();
+        assert!(
+            project2.deps.is_empty(),
+            "concat list must not be parsed as plain list: {:?}",
+            project2.deps
+        );
     }
 }

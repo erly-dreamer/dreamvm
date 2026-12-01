@@ -280,3 +280,50 @@ fn the_frame_stack_is_reused_across_terms_without_leaking_state() {
         error.kind
     );
 }
+
+#[test]
+fn deeply_right_nested_cons_chain_parses_in_linear_time_and_handles_edge_cases() {
+    // 50,000-deep right-nested cons chain `[1 | [1 | ... | []]]`.
+    let depth = 50_000usize;
+    let mut src = String::with_capacity(depth * 6 + 4);
+    for _ in 0..depth {
+        src.push_str("[1|");
+    }
+    src.push_str("[]");
+    for _ in 0..depth {
+        src.push(']');
+    }
+    src.push('.');
+
+    let parsed = parse_term(src.as_bytes()).expect("50k right-nested cons chain parses");
+    match &parsed {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), depth);
+            assert_eq!(tail.as_ref(), &Term::Nil);
+        }
+        other => panic!("expected proper list, got {other:?}"),
+    }
+
+    // Head of inner tail list is itself a list: `[1 | [[2] | 3]]`.
+    assert_eq!(
+        parse_term(b"[1 | [[2] | 3]].").unwrap(),
+        Term::List {
+            elements: vec![
+                Term::SmallInteger(1),
+                Term::List {
+                    elements: vec![Term::SmallInteger(2)],
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+            tail: Box::new(Term::SmallInteger(3)),
+        }
+    );
+
+    // Comma after a closed tail list is invalid Erlang syntax (`[1 | [2, 3], 4].`).
+    let err = parse_term(b"[1 | [2, 3], 4].").expect_err("trailing comma after tail list");
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "unexpected error {:?}",
+        err.kind
+    );
+}

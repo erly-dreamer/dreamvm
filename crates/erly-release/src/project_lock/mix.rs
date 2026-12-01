@@ -13,6 +13,7 @@
 //! This parser uses a self-contained pure-Rust Elixir term lexical scanner and
 //! bounded recursive-descent parser (no `tree-sitter`, zero C dependencies).
 
+use std::collections::HashMap;
 use std::fmt;
 
 use super::error::LockfileError;
@@ -419,8 +420,9 @@ impl<'a> Lexer<'a> {
                 }
                 b':' => {
                     self.pos += 1;
-                    if self.pos < self.bytes.len() && self.bytes[self.pos] == b'"' {
-                        let s = self.scan_quoted(b'"')?;
+                    if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'"' | b'\'') {
+                        let quote = self.bytes[self.pos];
+                        let s = self.scan_quoted(quote)?;
                         tokens.push(Token {
                             kind: TokenKind::Atom(s),
                             start,
@@ -774,13 +776,16 @@ fn extract_lockfile(root: &Expr<'_>) -> Result<Lockfile, LockfileError> {
     // Mix reads only atom keys; a repeated key keeps its first position and
     // its last value.
     let mut latest: Vec<(&str, &Expr<'_>)> = Vec::with_capacity(entries.len());
+    let mut seen_idx: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
     for (key, value) in entries {
         let Expr::Atom(name) = *key else {
             continue;
         };
-        match latest.iter_mut().find(|(seen, _)| *seen == name) {
-            Some(slot) => slot.1 = value,
-            None => latest.push((name, value)),
+        if let Some(&idx) = seen_idx.get(name) {
+            latest[idx].1 = value;
+        } else {
+            seen_idx.insert(name, latest.len());
+            latest.push((name, value));
         }
     }
 
@@ -1039,4 +1044,32 @@ fn parse_git_entry(
         checksum_outer: None,
         checksum_inner: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_quoted_atom_keys_and_duplicate_last_wins() {
+        let lock = r#"%{
+  :'single_quoted' => {:hex, :single_quoted, "1.0.0", "aaaa", [:mix], [], "hexpm", "bbbb"},
+  :'single_quoted' => {:hex, :single_quoted, "2.0.0", "cccc", [:mix], [], "hexpm", "dddd"},
+  :"double_quoted" => {:hex, :double_quoted, "0.5.0", "eeee", [:mix], [], "hexpm", "ffff"}
+}"#;
+        let parsed =
+            parse_mix_lock(lock.as_bytes()).expect("mix.lock with single-quoted atom should parse");
+        assert_eq!(parsed.packages.len(), 2);
+        assert_eq!(parsed.packages[0].name, "single_quoted");
+        assert!(
+            matches!(
+                &parsed.packages[0].source,
+                PackageSource::Hex { package, version, .. }
+                    if package == "single_quoted" && version == "2.0.0"
+            ),
+            "unexpected source: {:?}",
+            parsed.packages[0].source
+        );
+        assert_eq!(parsed.packages[1].name, "double_quoted");
+    }
 }

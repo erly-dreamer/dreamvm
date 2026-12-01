@@ -127,11 +127,13 @@ struct BinaryFrame {
 ///
 /// `expecting_tail` is the discriminator between the two recursion points:
 /// `false` while an element is being parsed, `true` while the improper tail
-/// after `|` is.
+/// after `|` is. `closing_brackets` counts extra closing `]` delimiters owned
+/// by right-nested `[a | [b | ...]]` tails coalesced into this frame.
 #[derive(Default)]
 struct ListFrame {
     elements: Vec<Term>,
     expecting_tail: bool,
+    closing_brackets: usize,
 }
 
 /// `parse_map`'s state across its two `parse_term_expr` calls. `pending_key`
@@ -521,9 +523,7 @@ impl<'a> Parser<'a> {
         // re-entering the driver.
         match self.peek().map(|t| &t.kind) {
             Some(TokenKind::Integer(_)) => self.parse_integer_token(),
-            Some(TokenKind::NegativeInteger(_)) => self.parse_negative_integer_token(),
             Some(TokenKind::Float(_)) => self.parse_float_token(),
-            Some(TokenKind::NegativeFloat(_)) => self.parse_negative_float_token(),
             Some(TokenKind::CharLit(_)) => self.parse_char_token(),
             Some(other) => {
                 let found = format!("{other:?}");
@@ -560,28 +560,10 @@ impl<'a> Parser<'a> {
                 };
                 parse_integer_str(&raw, t.line, t.col)
             }
-            Some(TokenKind::NegativeInteger(_)) => {
-                // `- -42` -> double negation -> `42`
-                let t = self.advance().unwrap();
-                let raw = match &t.kind {
-                    TokenKind::NegativeInteger(s) => s[1..].to_string(), // strip leading '-'
-                    _ => unreachable!(),
-                };
-                parse_integer_str(&raw, t.line, t.col)
-            }
             Some(TokenKind::Float(_)) => {
                 let t = self.advance().unwrap();
                 let raw = match &t.kind {
                     TokenKind::Float(s) => format!("-{s}"),
-                    _ => unreachable!(),
-                };
-                parse_float_str(&raw, t.line, t.col)
-            }
-            Some(TokenKind::NegativeFloat(_)) => {
-                // `- -1.5` -> double negation -> `1.5`
-                let t = self.advance().unwrap();
-                let raw = match &t.kind {
-                    TokenKind::NegativeFloat(s) => s[1..].to_string(),
                     _ => unreachable!(),
                 };
                 parse_float_str(&raw, t.line, t.col)
@@ -726,8 +708,11 @@ impl<'a> Parser<'a> {
     /// it is the improper tail after `|`.
     fn list_accept(&mut self, f: &mut ListFrame, term: Term) -> Result<FrameStep, ParseError> {
         if f.expecting_tail {
-            // The improper tail closes the list on the `]` that must follow.
-            self.expect_kind("']'", |k| matches!(k, TokenKind::RBracket))?;
+            // The improper tail closes this list and every coalesced enclosing
+            // `[head | ...]` wrapper on its matching `]`.
+            for _ in 0..=f.closing_brackets {
+                self.expect_kind("']'", |k| matches!(k, TokenKind::RBracket))?;
+            }
             return Ok(FrameStep::Complete(cons_list(
                 std::mem::take(&mut f.elements),
                 term,
@@ -738,6 +723,9 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(t) if matches!(t.kind, TokenKind::RBracket) => {
                 self.advance();
+                for _ in 0..f.closing_brackets {
+                    self.expect_kind("']'", |k| matches!(k, TokenKind::RBracket))?;
+                }
                 Ok(FrameStep::Complete(cons_list(
                     std::mem::take(&mut f.elements),
                     Term::Nil,
@@ -745,6 +733,37 @@ impl<'a> Parser<'a> {
             }
             Some(t) if matches!(t.kind, TokenKind::Pipe) => {
                 self.advance();
+                // Coalesce right-nested `[a | [b | ...]]` directly into the
+                // current frame so deep cons chains parse in O(N) time and
+                // O(1) frame depth without O(N^2) tail appends.
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
+                    self.advance();
+                    match self.peek() {
+                        Some(t) if matches!(t.kind, TokenKind::RBracket) => {
+                            self.advance();
+                            for _ in 0..=f.closing_brackets {
+                                self.expect_kind("']'", |k| matches!(k, TokenKind::RBracket))?;
+                            }
+                            return Ok(FrameStep::Complete(cons_list(
+                                std::mem::take(&mut f.elements),
+                                Term::Nil,
+                            )));
+                        }
+                        None => {
+                            return Err(ParseError {
+                                line: self.last_line(),
+                                col: self.last_col(),
+                                kind: ParseErrorKind::UnexpectedEndOfInput {
+                                    expected: "']' or element",
+                                },
+                            });
+                        }
+                        _ => {
+                            f.closing_brackets += 1;
+                            return Ok(FrameStep::Descend);
+                        }
+                    }
+                }
                 f.expecting_tail = true;
                 Ok(FrameStep::Descend)
             }

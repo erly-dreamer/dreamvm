@@ -50,7 +50,9 @@ pub fn parse_header(
     for line in lines {
         if let Some(val) = line.strip_prefix("System version: ") {
             system_version = Some(val.trim_end().to_string());
-        } else if let Some(val) = line.strip_prefix("Slogan: ") {
+        } else if slogan_parts.is_empty()
+            && let Some(val) = line.strip_prefix("Slogan: ")
+        {
             slogan_parts.push(val);
         } else if let Some(val) = line.strip_prefix("Taints: ") {
             taints = Some(val.trim_end().to_string());
@@ -151,4 +153,28 @@ fn parse_version(version: &str) -> Result<Vec<u32>, CrashDumpError> {
                 })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slogan_prefix_only_consumed_once() {
+        let section = SectionRef {
+            tag: "erl_crash_dump",
+            id: Some("0.5"),
+            body_offset: 0,
+            body_len: 0,
+        };
+        let body = "Mon Dec  1 20:00:00 2026\n\
+                    Slogan: first line\n\
+                    Slogan: continuation with prefix\n\
+                    System version: Erlang/OTP 29\n\
+                    Slogan: stray after system version\n\
+                    Atoms: 10\n\
+                    Calling Thread: scheduler:1\n";
+        let hdr = parse_header(&section, body, false).expect("header parses");
+        assert_eq!(hdr.slogan, "first line\nSlogan: continuation with prefix");
+    }
 }
