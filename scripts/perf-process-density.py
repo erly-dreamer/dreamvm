@@ -73,6 +73,7 @@ DEFAULT_MAX_HOST_SWAP_DELTA_KIB = 1024
 MAX_TRANSCRIPT_BYTES = 1024 * 1024
 PINNED_OTP_PATTERN = re.compile(r'^erlang\s*=\s*"([^"]+)"', re.MULTILINE)
 RUNTIME_FLAG_ENV_KEYS = (
+    "DREAMVM_SCHEDULERS",
     "ERL_AFLAGS",
     "ERL_FLAGS",
     "ERL_ZFLAGS",
@@ -1648,6 +1649,8 @@ def measure_population(
     child_environment["ERL_CRASH_DUMP"] = os.fspath(
         control_path.parent / f"{runtime}-erl_crash.dump"
     )
+    if runtime == "dream":
+        child_environment["DREAMVM_SCHEDULERS"] = "1"
     session = ChildSession(
         runtime,
         command,

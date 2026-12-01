@@ -293,6 +293,7 @@ class PerfProcessDensityTest(unittest.TestCase):
         environment, provenance = HARNESS.runtime_environment(
             {
                 "PATH": "/bin",
+                "DREAMVM_SCHEDULERS": "8",
                 "ERL_FLAGS": "+S 8",
                 "ERL_AFLAGS": "+S 4",
                 "ERL_ZFLAGS": "+S 2",
@@ -308,6 +309,7 @@ class PerfProcessDensityTest(unittest.TestCase):
         self.assertEqual(
             provenance["scrubbed_keys"],
             [
+                "DREAMVM_SCHEDULERS",
                 "ERL_AFLAGS",
                 "ERL_CRASH_DUMP",
                 "ERL_FLAGS",

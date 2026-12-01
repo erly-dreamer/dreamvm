@@ -110,7 +110,10 @@ bash "$repo_root/scripts/invalidate-relocated-cargo-package.sh" \
 # of a cold build: tokio/syn/cranelift/...) are path-independent and hit
 # across worktrees; most workspace-member artifacts miss and rebuild. A slot
 # target that already has content keeps its own (better) incremental cache.
-main_target="$repo_root/target"
+main_target="${DREAMVM_MAIN_TARGET_DIR:-$HOME/dream-main-disk}"
+if [[ ! -d "$main_target/debug" ]]; then
+    main_target="$repo_root/target"
+fi
 # Cargo may leave its metadata file behind after a clean, and every slot owns a
 # `tmp/` directory for build-script scratch data. Neither is a build artifact,
 # so neither should prevent an otherwise empty target from being seeded.
