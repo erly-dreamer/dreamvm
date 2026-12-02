@@ -18,7 +18,7 @@ debug_frames() ->
     true = badarg_frame(dreamvm, context, [Arg]),
     true = badarg_frame(dreamvm, context_info, [Arg]),
     true = badarg_frame(dreamvm, incident_info, [Arg]),
-    true = badarg_frame(dreamvm_debug, arm_context, [Arg]),
+    true = badarg_frame(dreamvm_debug, arm_context, [Arg, #{}]),
     true = badarg_frame(dreamvm_debug, freeze, [Arg, self(), 10]),
     true = badarg_frame(dreamvm_debug, freeze, [process, Arg, 10]),
     true.
