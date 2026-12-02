@@ -1274,10 +1274,7 @@ async fn vm_stop_breaks_grain_host_cycle_and_releases_wal_store() {
 
     let async_ref = vm.node().grain::<AsyncWalGrain>("acct-1");
     assert_eq!(async_ref.call(7).await.expect("async call"), 7);
-    let sync_ref = vm
-        .node()
-        .sync_grain::<ReminderGrain>("acct-2")
-        .expect("sync grain ref");
+    let sync_ref = vm.node().sync_grain::<ReminderGrain>("acct-2");
     assert_eq!(
         sync_ref
             .call_blocking(true, Duration::from_secs(1))

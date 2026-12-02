@@ -1,4 +1,5 @@
-//! `dreamvm:build_info/0` and `dreamvm:resource_info/0,1` on the SDK host VM.
+//! `dreamvm:build_info/0`, `dreamvm:blocking_pool_info/0`, `dreamvm_native:info/0,1`,
+//! and `dreamvm_native:resource_info/0,1` on the SDK host VM.
 //!
 //! The `dreamvm_info_contract` module is real bytecode that calls the public
 //! functions, so the test covers the path BEAM code takes: the call is

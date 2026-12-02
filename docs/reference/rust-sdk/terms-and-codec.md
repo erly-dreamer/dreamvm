@@ -246,11 +246,12 @@ operations retain the raw term alongside decode errors:
 
 - `CallError::Decode { source, error }` and `EvalError::Decode { source, error }`
   keep the reply as an `OwnedTerm`.
-- Cohort-based BEAM calls (`Node::eval_args`, `AsyncCtx::apply_typed_caught`,
+- Cohort-based BEAM calls (`Node::eval`, `Node::eval_mfa`, `AsyncCtx::apply_typed_caught`,
   `Fiber::apply_typed_caught`, and `#[beam_module]` `eval::`, `apply::`, and
-  `fiber::` wrappers) return `ResultDecode(DecodeFailure)`, reporting the exact
-  field/index path (for example `expected i64 at .items[3].price, got atom 'nil'`)
-  and exposing `raw_term()` plus `fallback_decode::<T>()`.
+  `fiber::` wrappers) return `ResultDecode(DecodeFailure)` on structured decode
+  failures, reporting the exact field/index path (for example
+  `expected i64 at .items[3].price, got atom 'nil'`) and exposing `raw_term()`
+  plus `fallback_decode::<T>()`.
 
 `dreamvm::codec::raw::BeamCohortEncode` is implemented for `()` through
 16-element Rust tuples (`(A0,)`, `(A0, A1)`, ..., up to 16 arguments). The

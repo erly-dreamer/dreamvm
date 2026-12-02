@@ -2696,6 +2696,47 @@ impl<G: GrainSpec> GrainRef<G> {
         Req::from_grain_reply(reply)
     }
 
+    /// Call this grain asynchronously with a bounded `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError::HandoffFailed`] if `timeout` elapses before a reply arrives, or
+    /// [`GrainError`] on `StaleEpoch`, quorum/lease rejection, or handler failure.
+    pub async fn call_with_timeout<Req>(
+        &self,
+        req: Req,
+        timeout: Duration,
+    ) -> Result<Req::Reply, GrainError>
+    where
+        Req: GrainCall<G>,
+    {
+        let Some(runtime) = self.host.tokio_handle_opt() else {
+            return tokio::time::timeout(timeout, self.call(req))
+                .await
+                .map_err(|_| GrainError::HandoffFailed("grain call timed out".to_owned()))?;
+        };
+        let sleep = {
+            let _guard = runtime.enter();
+            tokio::time::sleep(timeout)
+        };
+        tokio::pin!(sleep);
+        let fut = self.call(req);
+        tokio::pin!(fut);
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+                return std::task::Poll::Ready(res);
+            }
+            let _guard = runtime.enter();
+            if let std::task::Poll::Ready(()) = sleep.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Err(GrainError::HandoffFailed(
+                    "grain call timed out".to_owned(),
+                )));
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
     /// Call this grain from a blocking OS thread with a bounded `timeout`.
     ///
     /// The calling thread waits for the reply; inside a multi-thread Tokio runtime the wait
@@ -2779,6 +2820,40 @@ impl<G: GrainSpec> GrainRef<G> {
         target_node: &NodeName,
     ) -> Result<ClusterGrainResidence, GrainError> {
         self.host.migrate_grain_to(&self.key, target_node).await
+    }
+
+    /// Blocking twin of [`Self::migrate_to`] (`features = ["grains", "cluster", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError::HandoffFailed`] if `timeout` elapses before migration finishes, or
+    /// [`GrainError`] if cluster routing is inactive or handoff fails.
+    #[cfg(feature = "cluster")]
+    pub fn migrate_to_blocking(
+        &self,
+        target_node: &NodeName,
+        timeout: Duration,
+    ) -> Result<ClusterGrainResidence, GrainError> {
+        let runtime = self
+            .host
+            .tokio_handle_opt()
+            .ok_or_else(|| GrainError::HandoffFailed("no Tokio runtime for the move".into()))?;
+        let host = Arc::clone(&self.host);
+        let key = self.key.clone();
+        let target = target_node.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = tx.send(host.migrate_grain_to(&key, &target).await);
+        });
+        crate::blocking::run(|| match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(GrainError::HandoffFailed(
+                "grain migration timed out".to_owned(),
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(GrainError::HandoffFailed(
+                "the runtime shut down during the move".into(),
+            )),
+        })
     }
 }
 
@@ -10198,6 +10273,51 @@ impl GrainHost {
         let reply_bytes = self
             .dispatch_polyglot_async_call(&key, None, None, payload)
             .await?;
+        decode_grain_bytes(&reply_bytes)
+    }
+
+    /// Blocking twin of [`Self::call_dynamic_grain`] with a bounded `timeout` (`feature = "tokio"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError`] on invalid key, timeout, codec failure, or grain error.
+    #[cfg(feature = "tokio")]
+    pub fn call_dynamic_grain_blocking<K, Req, Resp>(
+        self: &Arc<Self>,
+        grain_type: &str,
+        id: &K::Ref<'_>,
+        req: &Req,
+        timeout: Duration,
+    ) -> Result<Resp, GrainError>
+    where
+        K: GrainId,
+        Req: GrainCodec,
+        Resp: GrainCodec,
+    {
+        let owned_id = K::from_lookup(id);
+        let key = GrainKey::from_type_str(grain_type, owned_id.encode_grain_id())
+            .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
+        let payload = encode_grain_bytes(req)?;
+        let Some(runtime) = self.tokio_handle_opt() else {
+            let reply_bytes =
+                self.dispatch_async_call_blocking(&key, None, None, payload, timeout)?;
+            return decode_grain_bytes(&reply_bytes);
+        };
+        let host = Arc::clone(self);
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = tx.send(
+                host.dispatch_polyglot_async_call(&key, None, None, payload)
+                    .await,
+            );
+        });
+        let reply_bytes = crate::blocking::run(|| match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(GrainError::HandoffFailed(
+                "dynamic grain call timed out".to_owned(),
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(GrainError::GrainNotFound),
+        })?;
         decode_grain_bytes(&reply_bytes)
     }
 

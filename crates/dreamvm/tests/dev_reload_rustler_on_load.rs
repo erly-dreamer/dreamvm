@@ -136,7 +136,7 @@ load_mod(Bin) ->
         .eval_blocking(
             "dev_rustler_wrapper_mod",
             "dev_on_load_double",
-            &[21_i64],
+            [21_i64],
             Duration::from_secs(5),
         )
         .expect("call NIF in standard VM");
@@ -205,7 +205,7 @@ load_mod(Bin) ->
         .eval_blocking(
             "dev_rustler_wrapper_mod",
             "dev_on_load_double",
-            &[50_i64],
+            [50_i64],
             Duration::from_secs(5),
         )
         .expect("NIF remains bound after wrapper reload");
@@ -331,7 +331,7 @@ load(Bin) ->
         .eval_blocking(
             "dev_only_stub_mod",
             "call_double",
-            &[21_i64],
+            [21_i64],
             Duration::from_secs(5),
         )
         .expect("call stub");

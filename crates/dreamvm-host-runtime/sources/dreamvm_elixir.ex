@@ -20,21 +20,8 @@ defmodule DreamVM do
   @doc """
   Returns loaded code and JIT compilation metadata for `module`.
   """
-  @spec code_info(module()) :: map()
+  @spec code_info(module()) :: map() | :undefined
   def code_info(module), do: :dreamvm.code_info(module)
-
-  @doc """
-  Returns global runtime resource usage counters.
-  """
-  @spec resource_info() :: map()
-  def resource_info, do: :dreamvm.resource_info()
-
-  @doc """
-  Returns the live count for resource `label`, or `:undefined` when no
-  resource type is registered under that label.
-  """
-  @spec resource_info(atom()) :: non_neg_integer() | :undefined
-  def resource_info(label), do: :dreamvm.resource_info(label)
 
   @doc """
   Returns blocking pool queue depth and worker statistics.
@@ -49,9 +36,11 @@ defmodule DreamVM do
   def compat_report, do: :dreamvm.compat_report()
 
   @doc """
-  Captures a runtime snapshot using options `opts`.
+  Captures a runtime snapshot using options `opts` (keyword list or map).
   """
-  @spec snapshot(term()) :: term()
+  @spec snapshot(keyword() | map() | term()) :: term()
+  def snapshot(opts \\ %{})
+  def snapshot(opts) when is_list(opts), do: :dreamvm.snapshot(Map.new(opts))
   def snapshot(opts), do: :dreamvm.snapshot(opts)
 
   @doc """
@@ -76,8 +65,10 @@ defmodule DreamVM do
   @doc """
   Returns a live snapshot of top processes and allocator stripes.
   """
-  @spec top(map()) :: map()
-  def top(opts \\ %{}), do: :dreamvm.top(opts)
+  @spec top(keyword() | map()) :: map()
+  def top(opts \\ %{})
+  def top(opts) when is_list(opts), do: :dreamvm.top(Map.new(opts))
+  def top(opts), do: :dreamvm.top(opts)
 end
 
 defmodule DreamVM.Native do
@@ -86,6 +77,69 @@ defmodule DreamVM.Native do
   """
 
   @compile {:no_warn_undefined, [:dreamvm_native]}
+
+  @doc """
+  Returns an Elixir `Supervisor` child specification for a registered native Rust child.
+
+  Accepts either a child type atom (for example `:counter`) or a keyword list / map with
+  `:type` (required atom), optional `:arg` (default `nil`), optional `:name` (atom),
+  optional `:id` (defaults to `:name` or `:type`), optional `:restart` (default `:permanent`),
+  and optional `:shutdown` (default `5_000`).
+  """
+  @spec child_spec(atom() | keyword() | map()) :: map()
+  def child_spec(type) when is_atom(type), do: child_spec(type: type)
+
+  def child_spec(opts) when is_list(opts) do
+    type = Keyword.fetch!(opts, :type)
+    name = Keyword.get(opts, :name)
+
+    %{
+      id: Keyword.get(opts, :id, name || type),
+      start: {__MODULE__, :start_link, [opts]},
+      restart: Keyword.get(opts, :restart, :permanent),
+      shutdown: Keyword.get(opts, :shutdown, 5_000),
+      type: :worker
+    }
+  end
+
+  def child_spec(opts) when is_map(opts) do
+    type = Map.fetch!(opts, :type)
+    name = Map.get(opts, :name)
+
+    %{
+      id: Map.get(opts, :id, name || type),
+      start: {__MODULE__, :start_link, [opts]},
+      restart: Map.get(opts, :restart, :permanent),
+      shutdown: Map.get(opts, :shutdown, 5_000),
+      type: :worker
+    }
+  end
+
+  @doc """
+  Starts and links a registered native Rust child from an atom type or option keyword list / map.
+  """
+  @spec start_link(atom() | keyword() | map()) :: {:ok, pid()} | {:error, term()}
+  def start_link(type) when is_atom(type), do: :dreamvm_native.spawn_link(type, nil)
+
+  def start_link(opts) when is_list(opts) do
+    type = Keyword.fetch!(opts, :type)
+    arg = Keyword.get(opts, :arg)
+
+    case Keyword.get(opts, :name) do
+      nil -> :dreamvm_native.spawn_link(type, arg)
+      name -> :dreamvm_native.spawn_link(type, arg, name)
+    end
+  end
+
+  def start_link(opts) when is_map(opts) do
+    type = Map.fetch!(opts, :type)
+    arg = Map.get(opts, :arg)
+
+    case Map.get(opts, :name) do
+      nil -> :dreamvm_native.spawn_link(type, arg)
+      name -> :dreamvm_native.spawn_link(type, arg, name)
+    end
+  end
 
   @doc """
   Spawns and links a registered native Rust service under its `type` atom.
@@ -165,12 +219,6 @@ defmodule DreamVM.Sim do
   def active?, do: :dreamvm_sim.is_active()
 
   @doc """
-  Returns `true` when deterministic simulation mode is active.
-  """
-  @spec is_active() :: boolean()
-  def is_active, do: :dreamvm_sim.is_active()
-
-  @doc """
   Lists simulated cluster node names.
   """
   @spec node_names() :: [atom()] | {:error, :not_in_simulation}
@@ -183,9 +231,12 @@ defmodule DreamVM.Sim do
   def partition(side_a, side_b), do: :dreamvm_sim.partition(side_a, side_b)
 
   @doc """
-  Partitions links between `side_a` and `side_b` with options.
+  Partitions links between `side_a` and `side_b` with options (keyword list, map, or atom).
   """
-  @spec partition(term(), term(), term()) :: :ok | {:error, term()}
+  @spec partition(term(), term(), keyword() | map() | atom()) :: :ok | {:error, term()}
+  def partition(side_a, side_b, opts) when is_list(opts),
+    do: :dreamvm_sim.partition(side_a, side_b, Map.new(opts))
+
   def partition(side_a, side_b, opts), do: :dreamvm_sim.partition(side_a, side_b, opts)
 
   @doc """
@@ -246,9 +297,12 @@ defmodule DreamVM.Debug do
   def shadow_stack(target), do: :dreamvm_debug.shadow_stack(target)
 
   @doc """
-  Arms or disarms tail-call frame capture on `target` with `opts`.
+  Arms or disarms tail-call frame capture on `target` with `opts` (keyword list, map, or boolean).
   """
-  @spec shadow_stack(term(), term()) :: term()
+  @spec shadow_stack(term(), keyword() | map() | boolean()) :: term()
+  def shadow_stack(target, opts) when is_list(opts),
+    do: :dreamvm_debug.shadow_stack(target, Map.new(opts))
+
   def shadow_stack(target, opts), do: :dreamvm_debug.shadow_stack(target, opts)
 
   @doc """
@@ -304,12 +358,6 @@ defmodule DreamVM.Debug do
   """
   @spec lineage(term()) :: term()
   def lineage(target), do: :dreamvm_debug.lineage(target)
-
-  @doc """
-  Arms causal context propagation on the calling process with `metadata`.
-  """
-  @spec arm_context(term()) :: term()
-  def arm_context(metadata), do: :dreamvm_debug.arm_context(metadata)
 
   @doc """
   Arms causal context propagation on `target_or_rule` with `metadata`.

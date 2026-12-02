@@ -840,7 +840,9 @@ fn drive_home_turn(
                     // A scheduler-polled body runs again for what this turn
                     // answered; an external one is woken instead.
                     let answered = pdict_answered || apply_answered || slept;
-                    if (answered || fh.has_buffered_inbound()) && !fh.is_external() {
+                    if fh.has_pending_apply()
+                        || ((answered || fh.has_buffered_inbound()) && !fh.is_external())
+                    {
                         TurnOutcome::YIELD
                     } else {
                         TurnOutcome::WAITING_RECV

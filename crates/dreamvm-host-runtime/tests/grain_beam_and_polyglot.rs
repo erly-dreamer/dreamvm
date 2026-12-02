@@ -1222,7 +1222,7 @@ mod polyglot_cluster_suite {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use dreamvm_cluster::epmd::{EpmdLease, EpmdStrategy};
-    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+    use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
     use dreamvm_host_runtime::grain_host::{
         GrainCtx, GrainSpec, GrainStorageAdapter, ReentrancyPolicy, RequestId,
     };

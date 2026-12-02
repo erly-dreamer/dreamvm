@@ -351,7 +351,7 @@ fn a_reader_killed_while_its_read_waits_leaves_no_descriptor() {
     );
     let alive: i64 = vm
         .node()
-        .eval_blocking("erlang", "abs", &[-3_i64], TIMEOUT)
+        .eval_blocking("erlang", "abs", [-3_i64], TIMEOUT)
         .expect("VM still answers");
     assert_eq!(alive, 3);
 }

@@ -142,8 +142,6 @@ code-path overrides restore directly from `.rodata` while advancing local
 reference IDs and reseeding OS randomness; `daemon`, `erl`, and interactive
 tool subcommands boot from the embedded runtime bundle. Snapshot capture
 rejects open OS sockets, files, ports, and unserializable native resources.
-Rust `build.rs` scripts can emit the same `.rodata` artifact via
-`dreamvm_build::capture_bundle_snapshot_rodata`.
 
 On first host lookup, `otp` and `elixir` executables materialize OTP's
 `inet_gethost` port helper under

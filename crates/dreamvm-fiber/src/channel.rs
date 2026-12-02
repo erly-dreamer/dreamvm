@@ -56,8 +56,8 @@ pub enum FiberDesire {
         dest: FiberDest,
         /// Detached encoded request payload.
         req: Box<DetachedTermSlab>,
-        /// Timeout covering resolution, send, and reply wait.
-        timeout: Duration,
+        /// Monotonic deadline covering encoding, resolution, send, and reply wait (`None` = infinity).
+        deadline: Option<Instant>,
     },
     /// Bidirectional process link.
     Link {
@@ -84,6 +84,11 @@ pub enum FiberDesire {
         /// Target process.
         target: erly_symbols::Pid,
         /// Exit reason.
+        reason: Box<DetachedTermSlab>,
+    },
+    /// Terminate this fiber itself with an arbitrary encoded exit reason term.
+    ExitSelf {
+        /// Exact detached exit reason term.
         reason: Box<DetachedTermSlab>,
     },
     /// Enable or disable `trap_exit` on this fiber's own process.
@@ -131,10 +136,10 @@ impl std::fmt::Debug for FiberDesire {
             Self::Send { dest, .. } => f.debug_struct("Send").field("dest", dest).finish(),
             Self::Cast { dest, .. } => f.debug_struct("Cast").field("dest", dest).finish(),
             Self::Reply { to, .. } => f.debug_struct("Reply").field("to", to).finish(),
-            Self::Call { dest, timeout, .. } => f
+            Self::Call { dest, deadline, .. } => f
                 .debug_struct("Call")
                 .field("dest", dest)
-                .field("timeout", timeout)
+                .field("deadline", deadline)
                 .finish(),
             Self::Link { target } => f.debug_struct("Link").field("target", target).finish(),
             Self::Unlink { target } => f.debug_struct("Unlink").field("target", target).finish(),
@@ -147,6 +152,7 @@ impl std::fmt::Debug for FiberDesire {
                 .debug_struct("Exit")
                 .field("target", target)
                 .finish_non_exhaustive(),
+            Self::ExitSelf { .. } => f.debug_struct("ExitSelf").finish_non_exhaustive(),
             Self::TrapExit { enabled } => f
                 .debug_struct("TrapExit")
                 .field("enabled", enabled)

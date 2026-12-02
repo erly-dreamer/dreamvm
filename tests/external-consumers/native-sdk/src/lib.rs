@@ -19,7 +19,7 @@ use sdk::distribution::{
     NamedVm, VmCluster, VmClusterConfig, VmClusterError, VmNodeExt,
 };
 use sdk::embed::{
-    AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
+    AppKeysLoadError, ApplicationBundle, ApplicationBundleError, AtomLimit, BeamEnvironment,
     BeamEnvironmentError, BootError, BootExecError, ChildCommandInstallError,
     ChildCommandPolicyError, EmbeddedApplication, LimitError, RuntimeArchiveError, RuntimeBundle,
     RuntimeBundleError, SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError,
@@ -1181,6 +1181,7 @@ pub fn classify_import_error(error: &ImportError) -> &'static str {
         ImportError::Dispatch { .. } => "dispatch",
         ImportError::VmStopped => "vm_stopped",
         ImportError::InvalidReply => "invalid_reply",
+        ImportError::WorkerUnavailable(_) => "worker_unavailable",
     }
 }
 
@@ -2032,7 +2033,7 @@ mod wave_f_sdk_facade_contracts {
         let (res, stop) = Vm::run_blocking(VmConfig::new(), |node| -> Result<i64, String> {
             let timeout = Duration::from_secs(5);
             let doubled: i64 = node
-                .eval_args_blocking(
+                .eval_mfa_blocking(
                     &mfa!("native_sdk_consumer_typed", "typed_double", 1),
                     (21_i64,),
                     timeout,

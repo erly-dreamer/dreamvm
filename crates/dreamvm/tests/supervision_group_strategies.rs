@@ -145,7 +145,7 @@ fn group_strategies_keep_transactional_initial_start() {
         let error = node
             .spawn_supervisor_blocking(
                 SupervisorSpec::new()
-                    .named(supervisor_name.clone())
+                    .registered(supervisor_name.clone())
                     .strategy(strategy)
                     .children([first, failed, later]),
             )
@@ -172,7 +172,7 @@ fn group_strategies_keep_transactional_initial_start() {
         });
         node.spawn_supervisor_blocking(
             SupervisorSpec::new()
-                .named(supervisor_name)
+                .registered(supervisor_name)
                 .strategy(strategy)
                 .child(replacement),
         )
@@ -199,7 +199,7 @@ fn failed_initial_start_rolls_back_a_started_nested_subtree() {
     let nested = Child::supervisor(
         atom("rollback_nested_tree"),
         SupervisorSpec::new()
-            .named(atom("rollback_nested_supervisor"))
+            .registered(atom("rollback_nested_supervisor"))
             .child(nested_worker),
     );
     let failed = Child::process(atom("rollback_failure"), || {
@@ -227,7 +227,7 @@ fn failed_initial_start_rolls_back_a_started_nested_subtree() {
     );
     node.spawn_supervisor_blocking(
         SupervisorSpec::new()
-            .named(atom("rollback_nested_supervisor"))
+            .registered(atom("rollback_nested_supervisor"))
             .child(replacement_worker),
     )
     .expect("rollback releases both nested supervisor and worker names");
@@ -686,7 +686,7 @@ fn one_for_all_restarts_a_nested_process_home_tree() {
     let nested = Child::supervisor(
         atom("nested_tree"),
         SupervisorSpec::new()
-            .named(atom("nested_supervisor"))
+            .registered(atom("nested_supervisor"))
             .child(nested_worker),
     );
     let _supervisor = node
@@ -738,7 +738,7 @@ fn brutal_kill_of_a_nested_supervisor_releases_its_subtree_before_restart() {
     let nested = Child::supervisor(
         atom("nested_brutal_tree"),
         SupervisorSpec::new()
-            .named(atom("nested_brutal_supervisor"))
+            .registered(atom("nested_brutal_supervisor"))
             .child(worker),
     )
     .shutdown(Shutdown::BrutalKill);
@@ -791,7 +791,7 @@ fn timed_shutdown_of_a_nested_supervisor_escalates_the_whole_subtree() {
     let nested = Child::supervisor(
         atom("nested_timeout_tree"),
         SupervisorSpec::new()
-            .named(atom("nested_timeout_supervisor"))
+            .registered(atom("nested_timeout_supervisor"))
             .child(worker),
     )
     .shutdown(Shutdown::Timeout(Duration::from_millis(50)));

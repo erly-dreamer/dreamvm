@@ -22,7 +22,7 @@ pub enum CallError {
     #[error("call timed out")]
     Timeout,
     /// The server was gone or exited before replying: `noproc`, or its exit reason.
-    #[error("server is down: {0:?}")]
+    #[error("server is down: {}", .0.display_limited(1024))]
     ServerDown(OwnedTerm),
     /// The request could not be encoded.
     #[error("request encode error: {0}")]
@@ -52,6 +52,9 @@ pub enum CallError {
     /// The destination cannot be used from this node.
     #[error("{0}")]
     Destination(#[from] NodeDestError),
+    /// The host blocking worker pool could not start or panicked while driving the call.
+    #[error("call worker unavailable: {0}")]
+    WorkerUnavailable(String),
 }
 
 impl CallError {
@@ -67,6 +70,11 @@ impl CallError {
         } else {
             Self::Decode { source, error }
         }
+    }
+
+    #[cfg_attr(feature = "tokio", allow(dead_code))]
+    pub(crate) fn from_spawn_blocking(err: crate::oneshot::SpawnBlockingError) -> Self {
+        Self::WorkerUnavailable(err.to_string())
     }
 }
 
@@ -133,7 +141,7 @@ pub enum ResolveError {
     },
     /// `Module:whereis_name/1` returned something other than a pid
     /// (`undefined` when nothing is registered).
-    #[error("{module}:whereis_name/1 returned no pid: {returned:?}")]
+    #[error("{module}:whereis_name/1 returned no pid: {}", returned.display_limited(1024))]
     NotPid {
         /// The registry module.
         module: Atom,

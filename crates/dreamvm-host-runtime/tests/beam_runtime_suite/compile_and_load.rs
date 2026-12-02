@@ -31,7 +31,7 @@ fn source_compiles_loads_and_runs() {
         .expect("module loads");
     assert_eq!(module, atom("dyn_answer"));
     let answer: i64 = node
-        .eval_blocking("dyn_answer", "answer", &[7_i64], TIMEOUT)
+        .eval_blocking("dyn_answer", "answer", [7_i64], TIMEOUT)
         .expect("compiled code runs");
     assert_eq!(answer, 42);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

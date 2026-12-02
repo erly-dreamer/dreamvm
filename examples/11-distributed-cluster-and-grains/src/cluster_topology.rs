@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dreamvm::distribution::{NamedVm, VmCluster, VmClusterConfig};
 use dreamvm::grain::storage::GrainStorageAdapter;
-use dreamvm::grain::{GrainSpec, InMemoryGrainStore, enable_cluster_grains};
+use dreamvm::grain::{GrainSpec, InMemoryGrainStore};
 use dreamvm::prelude::*;
 
 use crate::hit_counter_grain::ApiHitCounter;
@@ -66,7 +66,7 @@ pub async fn start_cluster(nodes: &Nodes) -> Result<VmCluster, Error> {
         // ...and joins grain routing. The voter list is the full membership;
         // a node may serve `Consistency` grains only while it can reach a
         // majority of these voters.
-        enable_cluster_grains(member, nodes.all()).await?;
+        member.enable_cluster_grains(nodes.all()).await?;
     }
     // Each node now learns which peers are connected and builds the same
     // placement ring, so all three agree on which node owns which grain.

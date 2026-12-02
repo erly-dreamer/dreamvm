@@ -20,7 +20,7 @@ use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 #[cfg(feature = "beam-core")]
-use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
+use dreamvm_host_runtime::embedded_node::{VmCluster, VmClusterConfig};
 #[cfg(feature = "beam-core")]
 use dreamvm_host_runtime::{
     Delivery, NodeDest, ProcessExit, ProcessSpec, ShutdownOutcome, VmConfig,
@@ -531,7 +531,7 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
     // would not stop it: a hub-tier cluster refuses to partition.
     assert!(matches!(
         cluster.partition(std::slice::from_ref(&w1), std::slice::from_ref(&w2)),
-        Err(dreamvm_host_runtime::embedded::VmClusterError::HubTierPartition)
+        Err(dreamvm_host_runtime::embedded_node::VmClusterError::HubTierPartition)
     ));
 
     for (member, outcome) in cluster.stop().await {

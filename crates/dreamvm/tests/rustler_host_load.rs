@@ -66,7 +66,7 @@ fn host_load_runs_a_rustler_load_callback_once() {
         .eval_blocking(
             "counted_load_mod",
             "counted_load_double",
-            &[21_i64],
+            [21_i64],
             Duration::from_secs(5),
         )
         .expect("the NIF answers");

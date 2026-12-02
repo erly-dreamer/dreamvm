@@ -452,7 +452,7 @@ fn echo_specs() -> Vec<(&'static str, SpawnEcho)> {
                     ctx.ready();
                     while let Some(delivery) = ctx.recv::<(Pid, String)>().await {
                         if let Delivery::Info((from, text)) = delivery {
-                            let _ = ctx.send(from, text).await;
+                            let _ = ctx.send(from, text);
                         }
                     }
                     Ok(())
@@ -506,7 +506,6 @@ fn ping_from(node: &Node, kind: &str, echoes: Vec<Pid>) -> Vec<bool> {
                 let mut answers = Vec::new();
                 for echo in &echoes {
                     ctx.send(echo.clone(), (ctx.self_pid(), "ping".to_owned()))
-                        .await
                         .expect("send");
                     answers.push(matches!(
                         ctx.recv_timeout::<String>(wait).await,
@@ -548,7 +547,6 @@ fn ping_from(node: &Node, kind: &str, echoes: Vec<Pid>) -> Vec<bool> {
                     for echo in &echoes {
                         let me = ctx.self_pid();
                         ctx.send(echo.clone(), (me, "ping".to_owned()))
-                            .await
                             .expect("send");
                         answers.push(matches!(
                             ctx.recv_timeout::<String>(wait).await,
@@ -1214,8 +1212,7 @@ fn fibers_link_monitor_and_time_like_the_other_contexts() {
         .expect("watched process");
     let watched_pid = watched.pid();
     // A timer reference from a VM with another node name.
-    let other =
-        Vm::start_blocking(VmConfig::new().named_node("other@127.0.0.1")).expect("VM boots");
+    let other = Vm::start_blocking(VmConfig::new().node_name("other@127.0.0.1")).expect("VM boots");
     let foreign_timer = other.node().make_ref().expect("another VM's reference");
     let (tx, rx) = mpsc::channel();
     node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
@@ -1278,7 +1275,7 @@ fn a_down_in_flight_at_demonitor_never_arrives() {
         ctx.exit(&victim_pid, atom("kill")).expect("exit");
         ctx.demonitor(&monitor).expect("demonitor");
         let me = ctx.self_pid();
-        ctx.send(me, atom("marker")).await.expect("send to self");
+        ctx.send(me, atom("marker")).expect("send to self");
         let first = ctx.recv::<Atom>().await;
         let later = ctx.recv_timeout::<Atom>(Duration::from_millis(300)).await;
         let _ = tx.send((

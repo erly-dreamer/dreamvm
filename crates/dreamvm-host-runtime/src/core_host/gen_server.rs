@@ -513,142 +513,149 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        enum Parsed<Req, Cast> {
-            Call(RawWord, RawWord, Req),
-            Cast(Cast),
-            Info,
-        }
-        let atoms = Arc::clone(&self.inner.atoms);
-        let resources = Arc::clone(&self.inner.resources);
-        let parsed: Parsed<S::CallReq, S::CastMsg> = heap
-            .with_turn_read(msg, |read, bw| {
-                if msg.tag() != TAG_TUPLE {
-                    return Parsed::Info;
-                }
-                let s = read.space_slice(msg.0);
-                let idx = msg.ptr_index();
-                let Some(hdr) = s.get(idx).map(|w| w.0) else {
-                    return Parsed::Info;
-                };
-                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                    return Parsed::Info;
-                }
-                let arity = RawWord::header_payload(hdr);
-                let tag_atom = s.get(idx + 1).and_then(|w| w.as_atom());
-                let scratch = TurnByteScratch::new();
-                let dec = TurnDecoder::new(read, &atoms, &scratch)
-                    .with_shared_cold_table(&resources)
-                    .with_local_node(&self.inner.node_atom, self.inner.creation())
-                    .with_node_table(&self.inner.nodes)
-                    .with_vm_arcs(&atoms, Some(&resources), Some(&self.inner.nodes));
-                if arity == 3
-                    && tag_atom == Some(atom_gen_call)
-                    && let Some(from_bw) = read.tuple_element_1based(bw, 2)
-                    && read.tuple_arity(from_bw) == Some(2)
-                    && let Some(client_bw) = read.tuple_element_1based(from_bw, 1)
-                    && let Some(tag_bw) = read.tuple_element_1based(from_bw, 2)
-                    && let Some(req_bw) = read.tuple_element_1based(bw, 3)
-                    && let Ok(decoded_req) = S::CallReq::decode_beam(&dec, req_bw)
-                {
-                    return Parsed::Call(client_bw.raw(), tag_bw.raw(), decoded_req);
-                }
-                if arity == 2
-                    && tag_atom == Some(atom_gen_cast)
-                    && let Some(cast_bw) = read.tuple_element_1based(bw, 2)
-                    && let Ok(decoded_cast) = S::CastMsg::decode_beam(&dec, cast_bw)
-                {
-                    return Parsed::Cast(decoded_cast);
-                }
-                Parsed::Info
-            })
-            .unwrap_or(Parsed::Info);
+        let scope_owner = self.owner_for(self_pid).clone();
+        dreamvm_resources::core_resource::with_core_resource_owner(scope_owner, || {
+            enum Parsed<Req, Cast> {
+                Call(RawWord, RawWord, Req),
+                Cast(Cast),
+                Info,
+            }
+            let atoms = Arc::clone(&self.inner.atoms);
+            let resources = Arc::clone(&self.inner.resources);
+            let parsed: Parsed<S::CallReq, S::CastMsg> = heap
+                .with_turn_read(msg, |read, bw| {
+                    if msg.tag() != TAG_TUPLE {
+                        return Parsed::Info;
+                    }
+                    let s = read.space_slice(msg.0);
+                    let idx = msg.ptr_index();
+                    let Some(hdr) = s.get(idx).map(|w| w.0) else {
+                        return Parsed::Info;
+                    };
+                    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+                        return Parsed::Info;
+                    }
+                    let arity = RawWord::header_payload(hdr);
+                    let tag_atom = s.get(idx + 1).and_then(|w| w.as_atom());
+                    let scratch = TurnByteScratch::new();
+                    let dec = TurnDecoder::new(read, &atoms, &scratch)
+                        .with_shared_cold_table(&resources)
+                        .with_local_node(&self.inner.node_atom, self.inner.creation())
+                        .with_node_table(&self.inner.nodes)
+                        .with_vm_arcs(&atoms, Some(&resources), Some(&self.inner.nodes));
+                    if arity == 3
+                        && tag_atom == Some(atom_gen_call)
+                        && let Some(from_bw) = read.tuple_element_1based(bw, 2)
+                        && read.tuple_arity(from_bw) == Some(2)
+                        && let Some(client_bw) = read.tuple_element_1based(from_bw, 1)
+                        && let Some(tag_bw) = read.tuple_element_1based(from_bw, 2)
+                        && let Some(req_bw) = read.tuple_element_1based(bw, 3)
+                        && let Ok(decoded_req) = S::CallReq::decode_beam(&dec, req_bw)
+                    {
+                        return Parsed::Call(client_bw.raw(), tag_bw.raw(), decoded_req);
+                    }
+                    if arity == 2
+                        && tag_atom == Some(atom_gen_cast)
+                        && let Some(cast_bw) = read.tuple_element_1based(bw, 2)
+                        && let Ok(decoded_cast) = S::CastMsg::decode_beam(&dec, cast_bw)
+                    {
+                        return Parsed::Cast(decoded_cast);
+                    }
+                    Parsed::Info
+                })
+                .unwrap_or(Parsed::Info);
 
-        let _ = self.owner_for(self_pid);
-        let owner_ref = self
-            .cached_owner
-            .as_ref()
-            .expect("cached_owner initialized");
-        let mut pending_apply = None;
-        let mut ctx = CoreServiceCtx {
-            self_pid,
-            resource_owner: owner_ref,
-            inner: &self.inner,
-            heap: &mut *heap,
-            outbound,
-            alias_outbound,
-            pending_apply: &mut pending_apply,
-            last_apply_outcome: None,
-        };
+            let owner_ref = self
+                .cached_owner
+                .as_ref()
+                .expect("cached_owner initialized");
+            let mut pending_apply = None;
+            let mut ctx = CoreServiceCtx {
+                self_pid,
+                resource_owner: owner_ref,
+                inner: &self.inner,
+                heap: &mut *heap,
+                outbound,
+                alias_outbound,
+                pending_apply: &mut pending_apply,
+                last_apply_outcome: None,
+            };
 
-        // A panicking callback unwinds to the scheduler turn, which exits this
-        // process with `{rust_panic, Message}`. A panicking `terminate` still
-        // replies first, as gen_server's `after reply(From, Reply)` does.
-        let atoms = &self.inner.atoms;
-        let stop: Option<ServiceStopReason> = match parsed {
-            Parsed::Call(client, tag, req) => {
-                let from = GenCallFrom::detach(ctx.heap, client, tag);
-                match self.state.handle_call(from.clone(), req, &mut ctx) {
-                    CoreCallReply::Reply(rep) => match ctx.send_gen_reply(&from, &rep) {
-                        Ok(()) => None,
-                        Err(err) => {
-                            match terminate_caught(&mut self.state, atoms, "reply_encode_error") {
-                                Ok(_) => Some(ServiceStopReason::ReplyEncodeError(err)),
-                                Err(payload) => Some(ServiceStopReason::Panic(payload)),
+            // A panicking callback unwinds to the scheduler turn, which exits this
+            // process with `{rust_panic, Message}`. A panicking `terminate` still
+            // replies first, as gen_server's `after reply(From, Reply)` does.
+            let atoms = &self.inner.atoms;
+            let stop: Option<ServiceStopReason> = match parsed {
+                Parsed::Call(client, tag, req) => {
+                    let from = GenCallFrom::detach(ctx.heap, client, tag);
+                    match self.state.handle_call(from.clone(), req, &mut ctx) {
+                        CoreCallReply::Reply(rep) => match ctx.send_gen_reply(&from, &rep) {
+                            Ok(()) => None,
+                            Err(err) => {
+                                match terminate_caught(&mut self.state, atoms, "reply_encode_error")
+                                {
+                                    Ok(_) => Some(ServiceStopReason::ReplyEncodeError(err)),
+                                    Err(payload) => Some(ServiceStopReason::Panic(payload)),
+                                }
                             }
+                        },
+                        CoreCallReply::Defer => None,
+                        CoreCallReply::Stop { reason, reply } => {
+                            let stopped = terminate_caught(&mut self.state, atoms, &reason);
+                            let reply_err = reply
+                                .as_ref()
+                                .and_then(|rep| ctx.send_gen_reply(&from, rep).err());
+                            Some(match (stopped, reply_err) {
+                                (Err(payload), _) => ServiceStopReason::Panic(payload),
+                                (Ok(_), Some(err)) => ServiceStopReason::ReplyEncodeError(err),
+                                (Ok(reason_atom), None) => ServiceStopReason::Atom(reason_atom),
+                            })
                         }
-                    },
-                    CoreCallReply::Defer => None,
-                    CoreCallReply::Stop { reason, reply } => {
-                        let stopped = terminate_caught(&mut self.state, atoms, &reason);
-                        let reply_err = reply
-                            .as_ref()
-                            .and_then(|rep| ctx.send_gen_reply(&from, rep).err());
-                        Some(match (stopped, reply_err) {
-                            (Err(payload), _) => ServiceStopReason::Panic(payload),
-                            (Ok(_), Some(err)) => ServiceStopReason::ReplyEncodeError(err),
-                            (Ok(reason_atom), None) => ServiceStopReason::Atom(reason_atom),
-                        })
                     }
                 }
-            }
-            Parsed::Cast(cmsg) => match self.state.handle_cast(cmsg, &mut ctx) {
-                CoreCastAction::Continue => None,
-                CoreCastAction::Stop { reason } => {
-                    Some(match terminate_caught(&mut self.state, atoms, &reason) {
-                        Ok(atom) => ServiceStopReason::Atom(atom),
-                        Err(payload) => ServiceStopReason::Panic(payload),
-                    })
-                }
-            },
-            Parsed::Info => match self.state.handle_info(msg, &mut ctx) {
-                CoreCastAction::Continue => None,
-                CoreCastAction::Stop { reason } => {
-                    Some(match terminate_caught(&mut self.state, atoms, &reason) {
-                        Ok(atom) => ServiceStopReason::Atom(atom),
-                        Err(payload) => ServiceStopReason::Panic(payload),
-                    })
-                }
-            },
-        };
-
-        match stop {
-            Some(ServiceStopReason::Atom(reason_atom)) => ServiceTurnStep::stop_atom(reason_atom),
-            Some(ServiceStopReason::Panic(payload)) => ServiceTurnStep::Stop {
-                reason: rust_panic_exit_reason(heap, atoms, &*payload),
-            },
-            Some(ServiceStopReason::ReplyEncodeError(err)) => ServiceTurnStep::Stop {
-                reason: reply_encode_exit_reason(heap, atoms, &err),
-            },
-            None => match pending_apply {
-                Some((mod_name, fun_name, args, catch_exceptions)) => ServiceTurnStep::ApplyBeam {
-                    mod_name,
-                    fun_name,
-                    args,
-                    catch_exceptions,
+                Parsed::Cast(cmsg) => match self.state.handle_cast(cmsg, &mut ctx) {
+                    CoreCastAction::Continue => None,
+                    CoreCastAction::Stop { reason } => {
+                        Some(match terminate_caught(&mut self.state, atoms, &reason) {
+                            Ok(atom) => ServiceStopReason::Atom(atom),
+                            Err(payload) => ServiceStopReason::Panic(payload),
+                        })
+                    }
                 },
-                None => ServiceTurnStep::YieldMore,
-            },
-        }
+                Parsed::Info => match self.state.handle_info(msg, &mut ctx) {
+                    CoreCastAction::Continue => None,
+                    CoreCastAction::Stop { reason } => {
+                        Some(match terminate_caught(&mut self.state, atoms, &reason) {
+                            Ok(atom) => ServiceStopReason::Atom(atom),
+                            Err(payload) => ServiceStopReason::Panic(payload),
+                        })
+                    }
+                },
+            };
+
+            match stop {
+                Some(ServiceStopReason::Atom(reason_atom)) => {
+                    ServiceTurnStep::stop_atom(reason_atom)
+                }
+                Some(ServiceStopReason::Panic(payload)) => ServiceTurnStep::Stop {
+                    reason: rust_panic_exit_reason(heap, atoms, &*payload),
+                },
+                Some(ServiceStopReason::ReplyEncodeError(err)) => ServiceTurnStep::Stop {
+                    reason: reply_encode_exit_reason(heap, atoms, &err),
+                },
+                None => match pending_apply {
+                    Some((mod_name, fun_name, args, catch_exceptions)) => {
+                        ServiceTurnStep::ApplyBeam {
+                            mod_name,
+                            fun_name,
+                            args,
+                            catch_exceptions,
+                        }
+                    }
+                    None => ServiceTurnStep::YieldMore,
+                },
+            }
+        })
     }
 
     fn resume_after_apply(
@@ -659,31 +666,33 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        let _ = self.owner_for(self_pid);
-        let owner_ref = self
-            .cached_owner
-            .as_ref()
-            .expect("cached_owner initialized");
-        let mut pending_apply = None;
-        let mut ctx = CoreServiceCtx {
-            self_pid,
-            resource_owner: owner_ref,
-            inner: &self.inner,
-            heap,
-            outbound,
-            alias_outbound,
-            pending_apply: &mut pending_apply,
-            last_apply_outcome: Some(outcome.clone()),
-        };
-        self.state.on_apply_complete(outcome, &mut ctx);
-        match pending_apply {
-            Some((mod_name, fun_name, args, catch_exceptions)) => ServiceTurnStep::ApplyBeam {
-                mod_name,
-                fun_name,
-                args,
-                catch_exceptions,
-            },
-            None => ServiceTurnStep::YieldMore,
-        }
+        let scope_owner = self.owner_for(self_pid).clone();
+        dreamvm_resources::core_resource::with_core_resource_owner(scope_owner, || {
+            let owner_ref = self
+                .cached_owner
+                .as_ref()
+                .expect("cached_owner initialized");
+            let mut pending_apply = None;
+            let mut ctx = CoreServiceCtx {
+                self_pid,
+                resource_owner: owner_ref,
+                inner: &self.inner,
+                heap,
+                outbound,
+                alias_outbound,
+                pending_apply: &mut pending_apply,
+                last_apply_outcome: Some(outcome.clone()),
+            };
+            self.state.on_apply_complete(outcome, &mut ctx);
+            match pending_apply {
+                Some((mod_name, fun_name, args, catch_exceptions)) => ServiceTurnStep::ApplyBeam {
+                    mod_name,
+                    fun_name,
+                    args,
+                    catch_exceptions,
+                },
+                None => ServiceTurnStep::YieldMore,
+            }
+        })
     }
 }

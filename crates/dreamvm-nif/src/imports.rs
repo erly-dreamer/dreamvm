@@ -37,7 +37,7 @@ pub enum ImportError<E = core::convert::Infallible> {
     Raised(BeamException),
     /// The caller-supplied timeout elapsed before a reply arrived.
     Timeout,
-    /// The runtime does not include a BEAM execution engine (`feature = "beam"` disabled).
+    /// The runtime does not include a BEAM execution engine (`beam-core`, `beam-std`, or `full`).
     Unavailable,
     /// Encoding an import argument failed.
     Encode(CoreEncodeError),
@@ -54,6 +54,8 @@ pub enum ImportError<E = core::convert::Infallible> {
     },
     /// The VM stopped before the imported call completed.
     VmStopped,
+    /// The host blocking worker pool could not start or panicked while driving the import.
+    WorkerUnavailable(String),
     /// The runtime returned an invalid reply envelope.
     InvalidReply,
 }
@@ -68,15 +70,18 @@ impl<E: std::fmt::Debug> std::fmt::Display for ImportError<E> {
             } => write!(f, "undef: {module}:{function}/{arity} is not exported"),
             Self::Raised(exception) => write!(f, "import raised {exception}"),
             Self::Timeout => f.write_str("import timed out"),
-            Self::Unavailable => {
-                f.write_str("import requires a BEAM-enabled runtime (`feature = \"beam\"`)")
-            }
+            Self::Unavailable => f.write_str(
+                "import requires a BEAM-enabled runtime (enable dreamvm feature \"beam-core\", \"beam-std\", or \"full\")",
+            ),
             Self::Encode(err) => write!(f, "import argument encode failed: {err}"),
             Self::Decode(err) => write!(f, "import reply decode failed: {err}"),
             Self::ResultDecode(failure) => write!(f, "import reply decode failed: {failure}"),
             Self::Domain(err) => write!(f, "import returned error: {err:?}"),
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
             Self::VmStopped => f.write_str("VM stopped before import completed"),
+            Self::WorkerUnavailable(detail) => {
+                write!(f, "import worker unavailable: {detail}")
+            }
             Self::InvalidReply => f.write_str("invalid import reply"),
         }
     }
@@ -167,6 +172,7 @@ impl ImportError<core::convert::Infallible> {
             Self::Domain(never) => match never {},
             Self::Dispatch { source } => ImportError::Dispatch { source },
             Self::VmStopped => ImportError::VmStopped,
+            Self::WorkerUnavailable(detail) => ImportError::WorkerUnavailable(detail),
             Self::InvalidReply => ImportError::InvalidReply,
         }
     }
@@ -183,15 +189,7 @@ pub struct BeamModuleImportDeclaration {
     pub arity: u32,
 }
 
-/// Compatibility alias for [`BeamModuleImportDeclaration`].
-pub type BeamImportRegistration = BeamModuleImportDeclaration;
-
 inventory::collect!(BeamModuleImportDeclaration);
-
-/// Iterate every registered import (`#[beam_module]` / `#[import]`).
-pub fn registered_imports() -> impl Iterator<Item = &'static BeamModuleImportDeclaration> {
-    inventory::iter::<BeamModuleImportDeclaration>.into_iter()
-}
 
 /// Iterate every link-time [`BeamModuleImportDeclaration`] emitted by `#[beam_module]`.
 pub fn registered_beam_module_imports() -> impl Iterator<Item = &'static BeamModuleImportDeclaration>
@@ -912,7 +910,7 @@ fn encode_value_on_owner<T: BeamEncode>(
 /// Prepared same-PID service import retaining encoded arguments without borrowing
 /// the caller's callback context or local sources.
 pub struct ProcessImport<T> {
-    registration: &'static BeamImportRegistration,
+    registration: &'static BeamModuleImportDeclaration,
     arguments: ImportArgPack,
     _marker: PhantomData<fn() -> T>,
 }
@@ -931,7 +929,7 @@ impl<T> ProcessImport<T> {
     #[doc(hidden)]
     #[must_use]
     pub const fn new(
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         arguments: ImportArgPack,
     ) -> Self {
         Self {
@@ -943,13 +941,13 @@ impl<T> ProcessImport<T> {
 
     /// Borrow the target MFA registration.
     #[must_use]
-    pub const fn registration(&self) -> &'static BeamImportRegistration {
+    pub const fn registration(&self) -> &'static BeamModuleImportDeclaration {
         self.registration
     }
 
     /// Consume into `(registration, arguments)`.
     #[must_use]
-    pub fn into_parts(self) -> (&'static BeamImportRegistration, ImportArgPack) {
+    pub fn into_parts(self) -> (&'static BeamModuleImportDeclaration, ImportArgPack) {
         (self.registration, self.arguments)
     }
 }
@@ -997,7 +995,7 @@ pub trait BlockingImportHost: ImportArgumentEncoder {
     /// Returns [`ImportError`] on undef, exception, timeout, or VM shutdown.
     fn invoke_import_blocking(
         &self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
         timeout: Duration,
     ) -> Result<ImportReply, ImportError>;
@@ -1008,7 +1006,7 @@ pub trait AsyncImportHost: ImportArgumentEncoder + Sync {
     /// Invoke `registration` asynchronously on an isolated BEAM process with `timeout`.
     fn invoke_import_async(
         &self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
         timeout: Duration,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_;
@@ -1030,7 +1028,7 @@ impl<H: BlockingImportHost + ?Sized> BlockingImportHost for &H {
     #[inline]
     fn invoke_import_blocking(
         &self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
         timeout: Duration,
     ) -> Result<ImportReply, ImportError> {
@@ -1042,7 +1040,7 @@ impl<H: AsyncImportHost + ?Sized> AsyncImportHost for &H {
     #[inline]
     fn invoke_import_async(
         &self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
         timeout: Duration,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
@@ -1059,7 +1057,7 @@ pub trait FiberImportHost: ImportArgumentEncoder {
     /// Returns [`ImportError`] on undef, exception, timeout, or VM shutdown.
     fn invoke_import_fiber(
         &mut self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
         timeout: Duration,
     ) -> Result<ImportReply, ImportError>;
@@ -1082,7 +1080,7 @@ pub trait AsyncProcessImportHost: PrepareProcessImportHost + Send {
     /// Execute `registration` under the caller's own PID.
     fn invoke_process_import(
         &mut self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_;
 }
@@ -1096,7 +1094,7 @@ pub trait BlockingProcessImportHost: PrepareProcessImportHost {
     /// Returns [`ImportError`] on undef, exception, or VM shutdown.
     fn invoke_process_import(
         &mut self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
     ) -> Result<ImportReply, ImportError>;
 }
@@ -1110,7 +1108,7 @@ pub trait FiberProcessImportHost: PrepareProcessImportHost {
     /// Returns [`ImportError`] on undef, exception, or VM shutdown.
     fn invoke_process_import(
         &mut self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
     ) -> Result<ImportReply, ImportError>;
 }

@@ -1,9 +1,11 @@
 //! Requests DREAM's additive BEAM capability in the same Cargo graph.
 
+use std::time::Duration;
+
 use dreamvm::process::ProcessDest;
 use dreamvm::sandbox::{
-    BoundedRunError, EntryBudget, ExecOutcome, IsolateBootError, IsolateOutcome, VmIsolate,
-    VmIsolateBuilder, VmIsolateConfig, VmIsolateShutdownOutcome,
+    EtfTerm, IsolateBootError, IsolateConfig, IsolateEvalError, IsolateFuelBudget, IsolateId,
+    IsolateOutcome, VmIsolate, VmIsolateShutdownOutcome,
 };
 
 /// Build the full configuration, proving feature unification adds capability.
@@ -14,13 +16,18 @@ pub fn config() -> dreamvm::embed::VmConfig {
 
 /// Type-check the public `dreamvm::sandbox` and `ProcessDest` surfaces from an external crate.
 pub fn sandbox_and_dest_types_are_nameable(
-    builder: VmIsolateBuilder,
+    id: IsolateId,
     dest: impl Into<ProcessDest>,
-) -> Result<(VmIsolateConfig, VmIsolateShutdownOutcome), IsolateBootError> {
+) -> Result<(IsolateId, VmIsolateShutdownOutcome), IsolateBootError> {
     let _dest: ProcessDest = dest.into();
-    let _ = None::<(ExecOutcome, IsolateOutcome, BoundedRunError, EntryBudget)>;
-    let vm: VmIsolate = builder.build()?;
-    let cfg = vm.config().clone();
-    let shutdown = vm.stop();
-    Ok((cfg, shutdown))
+    let _ = None::<(
+        EtfTerm,
+        IsolateOutcome<i64>,
+        IsolateEvalError,
+        IsolateFuelBudget,
+    )>;
+    let vm = VmIsolate::new(IsolateConfig::new(id))?;
+    let got_id = vm.isolate_id();
+    let shutdown = vm.shutdown(Duration::from_secs(1));
+    Ok((got_id, shutdown))
 }

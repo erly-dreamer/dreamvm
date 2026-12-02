@@ -16,6 +16,7 @@ use dreamvm::sandbox::{
     PrevalidatedBootImage, SandboxSurface, ScriptEvalError, ScriptSandbox, ScriptSandboxError,
     VmIsolate,
 };
+use dreamvm_host_runtime::VmIsolate as CoreVmIsolate;
 use dreamvm_test::toolchain::OtpOraclePool;
 
 const SEC_PROBE_ERL: &str = r#"
@@ -619,11 +620,11 @@ fn app_zip_bytes_and_shared_boot_image_work_across_instances() {
     );
 
     // PrevalidatedBootImage shares immutable boot state across multiple sandboxes.
-    let mut vm = VmIsolate::builder()
+    let mut vm = CoreVmIsolate::builder()
         .preload_boot_support(true)
         .with_beam_module(extra_helper_beam(), "extra_helper.beam")
         .build()
-        .expect("build VmIsolate for boot snapshot");
+        .expect("build CoreVmIsolate for boot snapshot");
     let boot_image = Arc::new(
         PrevalidatedBootImage::from_bytes(
             &vm.capture_snapshot_before_listen()
@@ -696,10 +697,10 @@ fn vm_isolate_builder_seals_host_modules_before_boot_atoms_and_zero_delta_burn()
     use dreamvm::process::Atom;
     use dreamvm::process::raw::EtfTerm;
     use dreamvm::sandbox::{
-        AuditEvent, AuditSink, CborVecAuditSink, ClockEntropyProvider, CodeLoadPolicy, ExecOutcome,
-        IsolateBootError, IsolateConfig, IsolateId, IsolateOutcome, SignedCodeVerifier,
-        VirtualIoRealm, VmIsolate, VmIsolateConfig,
+        AuditEvent, AuditSink, CborVecAuditSink, ClockEntropyProvider, CodeLoadPolicy,
+        IsolateBootError, IsolateConfig, IsolateId, SignedCodeVerifier, VirtualIoRealm,
     };
+    use dreamvm_host_runtime::{ExecOutcome, IsolateOutcome, VmIsolate, VmIsolateConfig};
 
     // 1. Reject `SlicePolicy::Cooperative` when `.isolate_config(...)` is set (both fresh and snapshot).
     let coop_err = VmIsolate::builder()
@@ -1057,4 +1058,207 @@ fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
         terminating.eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (40_i64,), 100_000),
         Err(ScriptEvalError::MemoryQuotaExceeded)
     );
+}
+
+#[test]
+fn safe_vm_isolate_facade_load_eval_bridge_and_shutdown() {
+    use dreamvm::sandbox::{
+        EtfTerm, IsolateConfig, IsolateFuelBudget, IsolateId, IsolateOutcome, VirtualIoRealm,
+        VmIsolateShutdownOutcome,
+    };
+
+    let cfg = IsolateConfig::new(IsolateId(9001)).with_io_realm(VirtualIoRealm::strict_pure());
+    let iso = VmIsolate::new(cfg).expect("create safe VmIsolate");
+    assert_eq!(iso.isolate_id(), IsolateId(9001));
+
+    let loaded = iso
+        .load_beam(extra_helper_beam())
+        .expect("load_beam returns loaded module atom");
+    assert_eq!(loaded.as_str(), "extra_helper");
+
+    let typed: IsolateOutcome<i64> = iso
+        .eval_call(
+            "extra_helper",
+            "triple",
+            (14_i64,),
+            IsolateFuelBudget::new(20_000),
+        )
+        .expect("eval_call triple");
+    assert_eq!(typed, IsolateOutcome::Completed(42));
+
+    let etf = iso
+        .eval_etf(
+            "extra_helper",
+            "triple",
+            &[EtfTerm::SmallInteger(5)],
+            IsolateFuelBudget::new(20_000),
+        )
+        .expect("eval_etf triple");
+    assert_eq!(etf, IsolateOutcome::Completed(EtfTerm::SmallInteger(15)));
+
+    let snap = iso.memory_snapshot();
+    assert!(snap.total_bytes() > 0);
+
+    let (ep_a, ep_b) = iso.connect_bridge(IsolateId(9002), 1024);
+    ep_a.send(&EtfTerm::SmallInteger(7))
+        .expect("bridge send within cap");
+    assert_eq!(
+        iso.deliver_bridge_message(&ep_b, "nonexistent_proc")
+            .unwrap_err(),
+        dreamvm::sandbox::IsolateBridgeError::NoTarget("nonexistent_proc".to_owned())
+    );
+
+    let outcome = iso.shutdown(Duration::from_secs(1));
+    assert_eq!(outcome, VmIsolateShutdownOutcome::Drained);
+}
+
+#[test]
+fn vm_isolate_atom_delta_limit_blocks_unseen_mfa_and_args() {
+    use dreamvm::codec::EncodeError;
+    use dreamvm::sandbox::{
+        AuditEvent, CborVecAuditSink, EtfTerm, IsolateConfig, IsolateEvalError, IsolateFuelBudget,
+        IsolateId, IsolateOutcome, VirtualIoRealm, VmIsolate, VmIsolateShutdownOutcome,
+    };
+
+    // Freeze `extra_helper` / `triple` into a shared boot image, then boot a zero-delta
+    // isolate from it so only already-frozen atoms are allowed.
+    let template = VmIsolate::new(
+        IsolateConfig::new(IsolateId(9002)).with_io_realm(VirtualIoRealm::strict_pure()),
+    )
+    .expect("create template VmIsolate");
+    template
+        .load_beam(extra_helper_beam())
+        .expect("load extra_helper into template");
+    let boot_image = template
+        .capture_boot_image()
+        .expect("capture boot image with extra_helper");
+    assert_eq!(
+        template.shutdown(Duration::from_secs(1)),
+        VmIsolateShutdownOutcome::Drained
+    );
+
+    let audit = CborVecAuditSink::new();
+    let cfg = IsolateConfig::new(IsolateId(9003))
+        .with_max_delta_atoms(0)
+        .with_io_realm(VirtualIoRealm::strict_pure())
+        .with_audit_sink(audit.clone());
+    let iso = VmIsolate::from_snapshot(&boot_image, cfg).expect("create zero-delta VmIsolate");
+    let budget = IsolateFuelBudget::new(20_000);
+
+    // Frozen module & function atoms succeed under both eval_call and eval_etf.
+    let ok_typed: IsolateOutcome<i64> = iso
+        .eval_call("extra_helper", "triple", (14_i64,), budget)
+        .expect("frozen MFA succeeds under eval_call");
+    assert_eq!(ok_typed, IsolateOutcome::Completed(42));
+    let ok_etf = iso
+        .eval_etf(
+            "extra_helper",
+            "triple",
+            &[EtfTerm::SmallInteger(5)],
+            budget,
+        )
+        .expect("frozen MFA succeeds under eval_etf");
+    assert_eq!(ok_etf, IsolateOutcome::Completed(EtfTerm::SmallInteger(15)));
+
+    // Unseen module, function, and argument atoms are blocked for eval_call.
+    let err_call_mod = iso
+        .eval_call::<_, i64>("unseen_mod_eval_call_9003", "triple", (1_i64,), budget)
+        .expect_err("unseen module must fail under eval_call");
+    assert!(
+        matches!(
+            err_call_mod,
+            IsolateEvalError::Encode(EncodeError::SystemLimit)
+        ),
+        "expected Encode(SystemLimit) for unseen eval_call module, got {err_call_mod:?}"
+    );
+
+    let err_call_fun = iso
+        .eval_call::<_, i64>(
+            "extra_helper",
+            "unseen_fun_eval_call_9003",
+            (1_i64,),
+            budget,
+        )
+        .expect_err("unseen function must fail under eval_call");
+    assert!(
+        matches!(
+            err_call_fun,
+            IsolateEvalError::Encode(EncodeError::SystemLimit)
+        ),
+        "expected Encode(SystemLimit) for unseen eval_call function, got {err_call_fun:?}"
+    );
+
+    let unseen_call_arg = Atom::from_utf8(b"unseen_arg_eval_call_9003").expect("valid atom");
+    let err_call_arg = iso
+        .eval_call::<_, i64>("extra_helper", "triple", (unseen_call_arg,), budget)
+        .expect_err("unseen arg atom must fail under eval_call");
+    assert!(
+        matches!(
+            err_call_arg,
+            IsolateEvalError::Encode(EncodeError::SystemLimit)
+        ),
+        "expected Encode(SystemLimit) for unseen eval_call arg, got {err_call_arg:?}"
+    );
+
+    // Unseen module, function, and argument atoms (including nested) are blocked for eval_etf.
+    let err_etf_mod = iso
+        .eval_etf(
+            "unseen_mod_eval_etf_9003",
+            "triple",
+            &[EtfTerm::SmallInteger(1)],
+            budget,
+        )
+        .expect_err("unseen module must fail under eval_etf");
+    assert!(
+        matches!(
+            err_etf_mod,
+            IsolateEvalError::Encode(EncodeError::SystemLimit)
+        ),
+        "expected Encode(SystemLimit) for unseen eval_etf module, got {err_etf_mod:?}"
+    );
+
+    let err_etf_fun = iso
+        .eval_etf(
+            "extra_helper",
+            "unseen_fun_eval_etf_9003",
+            &[EtfTerm::SmallInteger(1)],
+            budget,
+        )
+        .expect_err("unseen function must fail under eval_etf");
+    assert!(
+        matches!(
+            err_etf_fun,
+            IsolateEvalError::Encode(EncodeError::SystemLimit)
+        ),
+        "expected Encode(SystemLimit) for unseen eval_etf function, got {err_etf_fun:?}"
+    );
+
+    let unseen_etf_arg = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(Atom::known("ok")),
+        EtfTerm::Atom(Atom::from_utf8(b"unseen_arg_eval_etf_9003").expect("valid atom")),
+    ]);
+    let err_etf_arg = iso
+        .eval_etf("extra_helper", "triple", &[unseen_etf_arg], budget)
+        .expect_err("unseen nested arg atom must fail under eval_etf");
+    assert!(
+        matches!(
+            err_etf_arg,
+            IsolateEvalError::Encode(EncodeError::SystemLimit)
+        ),
+        "expected Encode(SystemLimit) for unseen eval_etf arg, got {err_etf_arg:?}"
+    );
+
+    let exhausted_events = audit
+        .decode_records()
+        .expect("decode audit records")
+        .into_iter()
+        .filter(|r| matches!(r.event, AuditEvent::AtomDeltaExhausted { .. }))
+        .count();
+    assert!(
+        exhausted_events >= 6,
+        "expected at least 6 AtomDeltaExhausted audit records, got {exhausted_events}"
+    );
+
+    let outcome = iso.shutdown(Duration::from_secs(1));
+    assert_eq!(outcome, VmIsolateShutdownOutcome::Drained);
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use dreamvm_cluster::{DistNodeError, EpmdLease, EpmdStrategy};
 #[cfg(feature = "beam-core")]
 use dreamvm_host_runtime::Vm;
-use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
 use dreamvm_host_runtime::{ShutdownOutcome, VmConfig};
 #[cfg(feature = "beam-core")]
 use erly_symbols::Atom;

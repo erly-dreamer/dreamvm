@@ -49,7 +49,8 @@ request(Request) ->
 init(Flags, Plain) ->
     process_flag(trap_exit, true),
     loop(#{flags => Flags, plain => Plain, kernel => [], configfd => #{},
-           script_name => {[], []}, status => {started, started}}).
+           script_name => {[], []}, status => {started, started},
+           subscribed => []}).
 
 loop(State) ->
     receive
@@ -95,6 +96,9 @@ handle(From, get_plain_arguments, #{plain := Plain} = State) ->
 handle(From, get_status, #{status := Status} = State) ->
     From ! {init, Status},
     State;
+handle(From, {notify_when_started, Pid}, #{boot := _, subscribed := Subscribed} = State) ->
+    From ! {init, ok},
+    State#{subscribed := [Pid | Subscribed]};
 handle(From, {notify_when_started, _Pid}, State) ->
     From ! {init, started},
     State;
@@ -152,20 +156,27 @@ handle(From, {shutdown, Timeout}, State0) ->
 handle(_From, _Request, State) ->
     State.
 
-boot_done(BootPid, Result, #{boot := {From, BootPid, MRef, Script}, kernel := Kernel} = State) ->
+boot_done(BootPid, Result,
+          #{boot := {From, BootPid, MRef, Script},
+            kernel := Kernel,
+            subscribed := Subscribed} = State) ->
     erlang:demonitor(MRef, [flush]),
     %% The boot process started these and is their parent; kept newest
     %% first, the order init shuts them down in.
     Started = [{Name, Pid, BootPid} || {kernel_process, Name, _} <- Script,
                                        Pid <- [whereis(Name)], is_pid(Pid)],
     From ! {init, Result},
-    maps:remove(boot, State#{kernel := lists:reverse(Started) ++ Kernel});
+    [Pid ! {init, started} || Pid <- lists:reverse(Subscribed)],
+    maps:remove(boot, State#{kernel := lists:reverse(Started) ++ Kernel, subscribed := []});
 boot_done(_BootPid, _Result, State) ->
     State.
 
-boot_down(MRef, BootPid, Reason, #{boot := {From, BootPid, MRef, _Script}} = State) ->
+boot_down(MRef, BootPid, Reason,
+          #{boot := {From, BootPid, MRef, _Script},
+            subscribed := Subscribed} = State) ->
     From ! {init, {error, {boot_process_exit, Reason}}},
-    maps:remove(boot, State);
+    [Pid ! {init, started} || Pid <- lists:reverse(Subscribed)],
+    maps:remove(boot, State#{subscribed := []});
 boot_down(_MRef, _BootPid, _Reason, State) ->
     State.
 

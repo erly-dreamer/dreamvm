@@ -174,6 +174,19 @@ impl Backend {
     /// holding it panicked earlier. This method never panics while holding
     /// the lock itself.
     pub fn emit(&self, event: LogEvent) {
+        thread_local! {
+            static IN_EMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        struct EmitGuard;
+        impl Drop for EmitGuard {
+            fn drop(&mut self) {
+                IN_EMIT.with(|flag| flag.set(false));
+            }
+        }
+        if IN_EMIT.with(|flag| flag.replace(true)) {
+            return;
+        }
+        let _guard = EmitGuard;
         bridge_to_tracing(&event);
         let handlers: Vec<_> = self
             .handlers_read()

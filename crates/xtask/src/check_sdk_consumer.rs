@@ -333,10 +333,14 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         .ok_or_else(|| "native capability fixture must depend on dreamvm".to_owned())?;
     if native_sdk.rename.as_deref() != Some("sdk")
         || native_sdk.uses_default_features
-        || !matches!(native_sdk.features.as_slice(), [f] if f == "native-processes" || f == "actors")
+        || !(matches!(native_sdk.features.as_slice(), [f] if f == "actors")
+            || matches!(
+                native_sdk.features.as_slice(),
+                [a, b] if (a == "actors" && b == "fiber") || (a == "fiber" && b == "actors")
+            ))
     {
         return Err(format!(
-            "native capability fixture must rename the facade and request only native-processes/actors; rename={:?}, default_features={}, features={:?}",
+            "native capability fixture must rename the facade and request only actors (+ optional fiber); rename={:?}, default_features={}, features={:?}",
             native_sdk.rename, native_sdk.uses_default_features, native_sdk.features
         ));
     }
@@ -634,7 +638,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             "dreamvm",
             "--no-default-features",
             "--features",
-            "native-processes",
+            "actors,fiber",
             "--all-targets",
             "--",
             "-D",
@@ -686,7 +690,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             "dreamvm-host-runtime",
             "--no-default-features",
             "--features",
-            "native-processes",
+            "actors,fiber",
         ])
         .status()
         .map_err(|error| format!("failed to run native-only host-runtime tests: {error}"))?;

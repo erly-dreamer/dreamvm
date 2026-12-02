@@ -502,13 +502,13 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
     // 3. `BeamCohortEncode`: 0-arity `()`, single 2-tuple `((x, y),)`, single list `(items,)`,
     //    12-tuple, 16-tuple, and pre-encode `ArityMismatch` check!
     let z: i64 = node
-        .eval_args(&mfa!("f1_probe", "zero_arity", 0), (), timeout)
+        .eval_mfa(&mfa!("f1_probe", "zero_arity", 0), (), timeout)
         .await
         .expect("0-arity cohort");
     assert_eq!(z, 42);
 
     let pair_val: i64 = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "unpack_pair", 1),
             ((7_i64, 9_i64),),
             timeout,
@@ -518,7 +518,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
     assert_eq!(pair_val, 709);
 
     let list_sum: i64 = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "sum_list", 1),
             (vec![10_i64, 20, 30],),
             timeout,
@@ -528,7 +528,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
     assert_eq!(list_sum, 60);
 
     let s12: i64 = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "sum12", 12),
             (
                 1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64, 7_i64, 8_i64, 9_i64, 10_i64, 11_i64,
@@ -541,7 +541,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
     assert_eq!(s12, 78);
 
     let s16: i64 = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "sum16", 16),
             (
                 1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64, 7_i64, 8_i64, 9_i64, 10_i64, 11_i64,
@@ -554,7 +554,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
     assert_eq!(s16, 136);
 
     let arity_err = node
-        .eval_args::<i64, _>(&mfa!("f1_probe", "sum2", 3), (1_i64, 2_i64), timeout)
+        .eval_mfa::<_, i64>(&mfa!("f1_probe", "sum2", 3), (1_i64, 2_i64), timeout)
         .await
         .expect_err("arity mismatch caught before encoding");
     assert!(matches!(
@@ -604,7 +604,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
         })
         .expect("fun_async");
     let cb_val: i64 = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("erlang", "apply", 2),
             (&cb_fun, vec!["abcde".to_owned()]),
             timeout,
@@ -662,13 +662,13 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
 
     // 6. Source-preserving `DecodeFailure` at `.items[3].price` without re-running side effects!
     let init_ok: Atom = node
-        .eval_args(&mfa!("f1_probe", "init_side_effect_ets", 0), (), timeout)
+        .eval_mfa(&mfa!("f1_probe", "init_side_effect_ets", 0), (), timeout)
         .await
         .expect("init_side_effect_ets");
     assert_eq!(init_ok.as_str(), "ok");
 
     let corrupt_err = node
-        .eval_args::<StrictOrder, _>(
+        .eval_mfa::<_, StrictOrder>(
             &mfa!("f1_probe", "mutate_and_return_corrupt_order", 0),
             (),
             timeout,
@@ -697,7 +697,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
         ]
     );
     let runs: i64 = node
-        .eval_args(&mfa!("f1_probe", "side_effect_count", 0), (), timeout)
+        .eval_mfa(&mfa!("f1_probe", "side_effect_count", 0), (), timeout)
         .await
         .expect("side_effect_count");
     assert_eq!(
@@ -862,7 +862,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             .intern_atom("f1_unknown_tier_probe")
             .map_err(|e| e.to_string())?;
         let atoms_before = node
-            .eval_args::<u64, _>(
+            .eval_mfa::<_, u64>(
                 &mfa!("erlang", "system_info", 1),
                 (Atom::known("atom_count"),),
                 timeout,
@@ -870,7 +870,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             .await
             .map_err(|e| e.to_string())?;
         let bif_ok: Atom = node
-            .eval_args(
+            .eval_mfa(
                 &mfa!("f1_probe", "call_typed_bifs", 1),
                 (dyn_atom,),
                 timeout,
@@ -879,7 +879,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             .map_err(|e| e.to_string())?;
         assert_eq!(bif_ok.as_str(), "ok");
         let atoms_after = node
-            .eval_args::<u64, _>(
+            .eval_mfa::<_, u64>(
                 &mfa!("erlang", "system_info", 1),
                 (Atom::known("atom_count"),),
                 timeout,
@@ -897,7 +897,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             .iter()
             .fold(0_u64, |acc, &b| acc.wrapping_mul(131).wrapping_add(u64::from(b)));
         let (got_cpu, got_io): (u64, u64) = node
-            .eval_args(&mfa!("f1_probe", "call_dirty_bifs", 1), (payload,), timeout)
+            .eval_mfa(&mfa!("f1_probe", "call_dirty_bifs", 1), (payload,), timeout)
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(got_cpu, expected_cpu);
@@ -1103,7 +1103,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
     let node = vm.node();
     let timeout = Duration::from_secs(5);
     let res_key = node
-        .eval_args::<u64, _>(
+        .eval_mfa::<_, u64>(
             &mfa!("f1_order_rules", "current_resources_table_id", 0),
             (),
             timeout,
@@ -1115,7 +1115,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
     // Scenario A1: caller is killed with `exit(Pid, kill)` WHILE the dirty worker is still running.
     let drops_a1 = DIRTY_GATE.reset();
     let caller_a1: erly_symbols::Pid = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "spawn_parked_dirty_caller", 0),
             (),
             timeout,
@@ -1132,7 +1132,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
     );
 
     let down_reason_a1: Atom = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "kill_and_await", 1),
             (caller_a1,),
             timeout,
@@ -1165,7 +1165,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
     // `DirtyCallSlot::Finished(outcome)` sits in `vm.in_flight`, then `exit(Pid, kill)`!
     let drops_a2 = DIRTY_GATE.reset();
     let caller_a2: erly_symbols::Pid = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "spawn_parked_dirty_caller", 0),
             (),
             timeout,
@@ -1176,7 +1176,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
         .await
         .expect("wait_entered A2");
     let _: Atom = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "suspend_and_sync", 1),
             (caller_a2.clone(),),
             timeout,
@@ -1197,7 +1197,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
     assert_eq!(drops_a2.load(Ordering::SeqCst), 0);
 
     let down_reason_a2: Atom = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "kill_and_await", 1),
             (caller_a2,),
             timeout,
@@ -1365,7 +1365,7 @@ async fn typed_bif_preserves_named_local_and_remote_identities_normal_and_dirty(
     let remote_triple: IdentityTriple = (remote_pid, remote_port, remote_ref);
 
     let res: Atom = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("f1_probe", "verify_identity_roundtrip", 2),
             (local_triple, remote_triple),
             timeout,
@@ -1663,7 +1663,6 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
 
         let res_pre_info = stats.resumes.load(Ordering::SeqCst);
         proc.send(vault_pid.clone(), VaultInfoNotify(me))
-            .await
             .expect("send info");
         let Delivery::Info(info_msg): Delivery<(Atom, erly_symbols::Pid)> =
             proc.recv_timeout(timeout).await.expect("recv from_info")
@@ -1686,7 +1685,7 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
         api_secret: Atom,
     }
     let inspected: InspectedVault = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("dreamvm_native", "get_state", 2),
             (vault_pid.clone(), 2_000_i64),
             timeout,
@@ -1714,7 +1713,7 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
         "HibernateAfter::After must hibernate idle serialized service"
     );
     let dormant_state: Atom = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("dreamvm_native", "get_state", 2),
             (vault_pid.clone(), 2_000_i64),
             timeout,
@@ -1732,13 +1731,13 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
     assert_eq!(was_sens, 0);
 
     let sys_state: Atom = node
-        .eval_args(&mfa!("sys", "get_state", 1), (vault_pid.clone(),), timeout)
+        .eval_mfa(&mfa!("sys", "get_state", 1), (vault_pid.clone(),), timeout)
         .await
         .expect("sys:get_state sensitive");
     assert_eq!(sys_state, Atom::known("$redacted"));
 
     let native_state: Atom = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("dreamvm_native", "get_state", 2),
             (vault_pid.clone(), 2_000_i64),
             timeout,
@@ -1748,7 +1747,7 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
     assert_eq!(native_state, Atom::known("$redacted"));
 
     let tagged_state: (Atom, Atom) = node
-        .eval_args(
+        .eval_mfa(
             &mfa!("dreamvm_native", "inspect_state", 2),
             (vault_pid.clone(), 2_000_i64),
             timeout,

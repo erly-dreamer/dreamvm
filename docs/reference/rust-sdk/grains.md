@@ -18,9 +18,9 @@ rationale and workload selection, see
 
 | Cargo feature combination | Exposed `dreamvm::grain` surface |
 | --- | --- |
-| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `ActivationMode`, `DurabilityMode`, `FsWalConfig`, `FsWalGrainStore`, `GrainCodec`, `GrainEpoch`, `GrainError`, `GrainHost`, `GrainHostInfo`, `GrainId`, `GrainKey`, `GrainOptions`, `HotGrainSnapshot`, `InMemoryGrainStore`, `JournalFilter`, `MergeFn`, `PartitionPolicy`, `ReconcileRefusal`, `ReentrancyPolicy`, `ReminderDelivery`, `ReminderId`, `ReminderSchedule`, `RequestId`, `StorageError`, `SyncGrainCtx`, `SyncGrainRef`, `SyncGrainSpec`; custom storage SPI and fault-injection types live under `dreamvm::grain::storage` (`GrainStorageAdapter`, `StoreId`, `StaleEpoch`, `LoadedGrainRecord`, `SnapshotRecord`, `SnapshotPayloadKind`, `JournalRecord`, `JournalTurnKind`, `ReminderRecord`, `BranchId`, `BranchMeta`, `BranchRecord`, `ChainId`, `DedupEntry`, `DedupKey`, `MemFaultInjector`, `FaultAction`, `FaultOp`, `encode_grain_bytes`, `decode_grain_bytes`) |
-| `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_blocking`, `Node::register_grain_in_memory`, `Node::grain`, `Node::grain_blocking`, `Node::call_dynamic_grain`, `Node::cast_dynamic_grain`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
-| `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `enable_cluster_grains`, `GrainRef::migrate_to`, `ClusterGrainCoordinator`, `ClusterGrainResidence` |
+| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `ActivationMode`, `DurabilityMode`, `FsWalConfig`, `FsWalGrainStore`, `GrainCodec`, `GrainEpoch`, `GrainError`, `GrainHost`, `GrainHostInfo`, `GrainId`, `GrainKey`, `GrainOptions`, `HotGrainSnapshot`, `InMemoryGrainStore`, `JournalFilter`, `MergeFn`, `Node::evict_and_purge_grain_blocking`, `PartitionPolicy`, `ReconcileRefusal`, `ReentrancyPolicy`, `ReminderDelivery`, `ReminderId`, `ReminderSchedule`, `RequestId`, `StorageError`, `SyncGrainCtx`, `SyncGrainRef`, `SyncGrainSpec`; custom storage SPI and fault-injection types live under `dreamvm::grain::storage` (`GrainStorageAdapter`, `StoreId`, `StaleEpoch`, `LoadedGrainRecord`, `SnapshotRecord`, `SnapshotPayloadKind`, `JournalRecord`, `JournalTurnKind`, `ReminderRecord`, `BranchId`, `BranchMeta`, `BranchRecord`, `ChainId`, `DedupEntry`, `DedupKey`, `MemFaultInjector`, `FaultAction`, `FaultOp`, `encode_grain_bytes`, `decode_grain_bytes`) |
+| `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_in_memory`, `Node::grain`, `Node::call_dynamic_grain`, `Node::call_dynamic_grain_blocking`, `Node::cast_dynamic_grain`, `GrainRef::call_with_timeout`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_blocking`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
+| `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `NamedVm::enable_cluster_grains`, `GrainRef::migrate_to`, `GrainRef::migrate_to_blocking`, `ClusterGrainCoordinator`, `ClusterGrainResidence` |
 
 ## Identity, tokens, and codec traits
 
@@ -208,6 +208,7 @@ per-message replies.
 
 - `key(&self) -> &GrainKey`
 - `call<Req: GrainCall<G>>(&self, req: Req) -> Result<Req::Reply, GrainError>` (`async`)
+- `call_with_timeout<Req: GrainCall<G>>(&self, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>` (`async`)
 - `call_with_id<Req: GrainCall<G>>(&self, req_id: RequestId, req: Req) -> Result<Req::Reply, GrainError>` (`async`)
 - `call_blocking<Req: GrainCall<G>>(&self, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>`
 - `call_blocking_with_id<Req: GrainCall<G>>(&self, req_id: RequestId, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>`
@@ -216,7 +217,7 @@ per-message replies.
   cannot run meanwhile and the call fails after `timeout`, so async code on
   that runtime uses `call`)
 - `cast(&self, msg: G::Cast) -> Result<(), GrainError>`
-- `migrate_to(&self, target_node: &NodeName) -> Result<ClusterGrainResidence, GrainError>` (`async`, `feature = "cluster"`):
+- `migrate_to(&self, target_node: &NodeName) -> Result<ClusterGrainResidence, GrainError>` (`async`, `feature = "cluster"`, and blocking sibling `migrate_to_blocking(&self, target_node: &NodeName, timeout: Duration)`):
   preflights the target node before freezing the source or bumping the storage
   epoch (so a rejected move leaves the durable source running and unfenced),
   transfers state, `RequestDedupRing` entries, and active reminders to
@@ -250,19 +251,21 @@ configurations without Tokio:
 
 ### On `dreamvm::process::Node`
 
-- `node.register_grain::<G: GrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>` (and `register_grain_blocking::<G>`)
+- `node.register_grain::<G: GrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>`
 - `node.register_grain_in_memory::<G: GrainSpec>() -> Result<Arc<InMemoryGrainStore>, GrainError>`
-- `node.grain::<G: GrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> GrainRef<G>` (and `grain_blocking::<G>`)
-- `node.call_dynamic_grain::<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`):
+- `node.grain::<G: GrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> GrainRef<G>`
+- `node.call_dynamic_grain::<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`, and blocking sibling `call_dynamic_grain_blocking`):
   calls a dynamically-typed or BEAM-implemented (`dreamvm_grain` /
   `DreamVM.Grain`) grain by `(grain_type, id)`.
 - `node.cast_dynamic_grain::<K: GrainId, Msg: GrainCodec>(grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>`:
   sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain.
+- `node.evict_and_purge_grain_blocking(key: &GrainKey, timeout: Duration) -> Result<bool, GrainError>`:
+  evicts any resident activation for `key` and purges its stored state.
 - `node.register_sync_grain::<G: SyncGrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>`
-- `node.sync_grain::<G: SyncGrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> Result<SyncGrainRef<G>, GrainError>`
+- `node.sync_grain::<G: SyncGrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> SyncGrainRef<G>`
 - `node.grain_host() -> Arc<GrainHost>`
 - `node.grain_info() -> GrainHostInfo`
-- `dreamvm::grain::enable_cluster_grains(vm: &NamedVm, configured_voters) -> Result<Arc<ClusterGrainCoordinator>, GrainError>` (`async`, `features = ["grains", "cluster"]`):
+- `vm.enable_cluster_grains(configured_voters) -> Result<Arc<ClusterGrainCoordinator>, GrainError>` on `NamedVm` (`async`, `features = ["grains", "cluster"]`):
   enables distributed consistent-hash grain routing, residence caching, and live
   migration on `vm`. Every node that can host a durable grain type registers it
   with one shared store; with a store per node, a grain that later activates on

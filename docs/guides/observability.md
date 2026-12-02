@@ -264,11 +264,11 @@ Configure `[observability] health_bind` in `dreamvm.toml` (or pass
 `dreamvm daemon --healthz-addr HOST:PORT`) to serve `GET /healthz` and
 `GET /readyz` for orchestrators such as Kubernetes.
 
-To watch for leaked Rust resources, `dreamvm:resource_info/0` reports live
-allocation counts per registered resource type:
+To watch for leaked Rust resources, `dreamvm_native:resource_info/0` reports live
+allocation counts and leaked destructor counts per registered resource type:
 
 ```erlang
-#{socket_handle := LiveCount} = dreamvm:resource_info().
+#{socket_handle := #{live := LiveCount}} = dreamvm_native:resource_info().
 ```
 
 From Rust, query VM-managed live and peak byte counts across process memory,

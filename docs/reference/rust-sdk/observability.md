@@ -112,7 +112,7 @@ exits with `{calling_self, ...}`, and invalid arguments raise `badarg`):
 
 ## Resources, blocking pool, build provenance, and compatibility
 
-### `dreamvm_native:resource_info/0,1` and `dreamvm:resource_info/0,1`
+### `dreamvm_native:resource_info/0,1` (`DreamVM.Native.resource_info/0,1`)
 
 `dreamvm_native:resource_info/0,1` (`DreamVM.Native.resource_info/0,1`) reports
 both live instance counts and leaked destructor counts per registered
@@ -126,11 +126,9 @@ both live instance counts and leaked destructor counts per registered
 undefined = dreamvm_native:resource_info(unregistered_type).
 ```
 
-`dreamvm:resource_info/0,1` (`DreamVM.resource_info/0,1` in Elixir) returns the
-compact live-count projection (`#{socket_handle => 12}` and `12` or
-`undefined`). Counts are host-process-wide across all in-process `Vm` instances
-and remain non-zero until the last typed or erased handle drops; non-atom
-arguments to `/1` raise `badarg`.
+Counts are host-process-wide across all in-process `Vm` instances and remain
+non-zero until the last typed or erased handle drops; non-atom arguments to `/1`
+raise `badarg`.
 
 ### `dreamvm:blocking_pool_info/0` (`DreamVM.blocking_pool_info/0`)
 

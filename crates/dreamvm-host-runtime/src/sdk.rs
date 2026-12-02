@@ -33,8 +33,6 @@ use dreamvm_core_word::{
     ATOM_NORMAL, ATOM_UNDEFINED, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
     TAG_TUPLE, erly_bridge::erly_pid_to_local_raw_word,
 };
-#[cfg(feature = "fiber")]
-pub use dreamvm_fiber::Fiber;
 #[cfg(feature = "beam-core")]
 use dreamvm_nif::BeamException;
 use dreamvm_nif::ExceptionClass;
@@ -44,7 +42,7 @@ use dreamvm_nif::core_codec::{
     TurnDecoder, encode_to_detached_slab_with_node,
 };
 use dreamvm_nif::imports::{
-    AsyncImportHost, AsyncProcessImportHost, BeamImportRegistration, BlockingImportHost,
+    AsyncImportHost, AsyncProcessImportHost, BeamModuleImportDeclaration, BlockingImportHost,
     BlockingProcessImportHost, ImportArgBuilder, ImportArgPack, ImportArgumentEncoder, ImportError,
     ImportReply, PrepareProcessImportHost, ProcessImport, decode_import_reply,
     encode_arg_with_vm_tables,
@@ -372,7 +370,7 @@ pub enum SpawnError {
     /// reason `noproc`. The failed process is killed; like any exit, its pid
     /// and registered name are released when its scheduler retires it, which
     /// can follow this error by a moment.
-    #[error("initialization failed: {reason:?}")]
+    #[error("initialization failed: {}", reason.display_limited(1024))]
     InitFailed {
         /// The exact reason term the initializer returned.
         reason: OwnedTerm,
@@ -393,6 +391,20 @@ pub enum SpawnError {
         /// Configured initialization budget.
         timeout: Duration,
     },
+}
+
+impl SpawnError {
+    pub(crate) fn from_spawn_blocking(err: crate::oneshot::SpawnBlockingError) -> Self {
+        match err {
+            crate::oneshot::SpawnBlockingError::SpawnFailed(io) => Self::ThreadSpawnFailed {
+                kind: io.kind(),
+                message: io.to_string(),
+            },
+            crate::oneshot::SpawnBlockingError::Panicked => Self::FactoryPanicked {
+                message: "spawn blocking worker panicked".to_owned(),
+            },
+        }
+    }
 }
 
 /// Why [`Node::with_process`] returned no value from its body.
@@ -473,7 +485,7 @@ pub enum EvalError {
     #[error("evaluation timed out")]
     Timeout,
     /// The function raised an uncaught `error`, `exit`, or `throw`.
-    #[error("evaluation raised {}:{reason:?}", class.as_str())]
+    #[error("evaluation raised {}:{}", class.as_str(), reason.display_limited(1024))]
     Raised {
         /// The exception class.
         class: ExceptionClass,
@@ -495,6 +507,9 @@ pub enum EvalError {
     /// Return value failed `BeamDecode`; retains the exact [`OwnedTerm`] and field/index path.
     #[error("reply decode error: {0}")]
     ResultDecode(dreamvm_nif::DecodeFailure),
+    /// The host blocking worker pool could not start or panicked while driving the evaluation.
+    #[error("evaluation worker unavailable: {0}")]
+    WorkerUnavailable(String),
 }
 
 impl EvalError {
@@ -631,6 +646,8 @@ pub(crate) enum SupDeferred {
     Exit {
         pid: Pid,
         reason: Option<String>,
+        /// Full exit reason term preserved when cascading a parent exit.
+        reason_term: OwnedTerm,
         /// The reason is `normal`, `shutdown` or `{shutdown, _}`, which
         /// stops a transient child for good (`supervisor.erl` `do_restart/3`).
         graceful: bool,
@@ -643,6 +660,9 @@ pub(crate) enum SupDeferred {
     RetryRestart {
         id: Atom,
     },
+    /// A `SupervisorHandle` control command ordered behind earlier mailbox
+    /// deliveries and ahead of later `RetryRestart` attempts.
+    Command(SupCommand),
 }
 
 impl SupDeferred {
@@ -663,6 +683,7 @@ impl SupDeferred {
                 Some(Self::Exit {
                     pid,
                     reason: reason_atom,
+                    reason_term: reason,
                     graceful,
                 })
             }
@@ -854,7 +875,9 @@ mod init_gate_tests {
     fn gate_freed_after_exit<H>(node: &Node, spec: ProcessSpec<H>) -> bool {
         let (gate, _ready) = InitGate::new(None);
         let gate_alive = Arc::downgrade(&gate.0);
-        let (core_spec, _, _) = spec.into_core_spec(node.clone(), gate);
+        let (core_spec, _, _) = spec
+            .into_core_spec(node.clone(), gate)
+            .expect("local core spec");
         node.core.spawn_process(core_spec).expect("process starts");
         let deadline = Instant::now() + Duration::from_secs(5);
         while gate_alive.strong_count() > 0 {
@@ -1004,17 +1027,22 @@ impl AsyncCtx {
     /// # Errors
     ///
     /// Returns [`TryRecvError::Empty`] when no message is waiting, or
-    /// [`TryRecvError::Closed`] once the VM has stopped.
+    /// [`TryRecvError::Closed`] once the VM or this process has stopped and
+    /// no unread messages remain.
     pub fn try_recv<T>(&mut self) -> Result<Delivery<T>, TryRecvError>
     where
         T: for<'a> BeamDecode<'a>,
     {
         self.init_gate.mark_ready();
-        if self.node.core.inner.stopped.load(Ordering::Acquire) {
+        if let Some(det) = self.inner.try_recv_raw() {
+            return self.node.classify(&det).ok_or(TryRecvError::Closed);
+        }
+        if self.node.core.inner.stopped.load(Ordering::Acquire)
+            || !self.node.core.is_alive_raw(self.inner.raw_pid())
+        {
             return Err(TryRecvError::Closed);
         }
-        let det = self.inner.try_recv_raw().ok_or(TryRecvError::Empty)?;
-        self.node.classify(&det).ok_or(TryRecvError::Closed)
+        Err(TryRecvError::Empty)
     }
 
     /// Traps `signal` for this process: each occurrence arrives as
@@ -1102,7 +1130,7 @@ impl AsyncCtx {
     /// Returns [`SendError::NotRegistered`] for an unregistered name,
     /// [`SendError::Destination`] for a pid on another node when this VM has
     /// no distribution, and [`SendError::Encode`] for an unencodable message.
-    pub async fn send<M: BeamEncode>(
+    pub fn send<M: BeamEncode>(
         &self,
         target: impl Into<ProcessDest>,
         msg: M,
@@ -1654,6 +1682,452 @@ impl ThreadCtx<'_, '_> {
     pub fn read_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
         crate::process_effects::read_timer(self, timer)
     }
+
+    /// Borrows this VM's [`Node`] handle.
+    #[must_use]
+    pub const fn node(&self) -> &Node {
+        &self.node
+    }
+
+    /// `put(Key, Value)` with the atom `key` in this process's dictionary,
+    /// the same dictionary BEAM code applied on this pid reads with `get/1`.
+    /// Returns the previous value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] if `val` cannot be encoded or the previous value
+    /// does not decode as `Prev`.
+    pub fn pdict_put<V, Prev>(&mut self, key: &str, val: &V) -> Result<Option<Prev>, CallError>
+    where
+        V: BeamEncode,
+        Prev: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        self.inner.pdict_put(key, val)
+    }
+
+    /// `get(Key)` for the atom `key` in this process's dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] if the stored value does not decode as `V`.
+    pub fn pdict_get<V>(&mut self, key: &str) -> Result<Option<V>, CoreDecodeError>
+    where
+        V: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        self.inner.pdict_get(key)
+    }
+}
+
+/// Straight-line handle lent to a stackful fiber process body (`&mut Fiber<'_>`).
+///
+/// A `Fiber` lives solely on its coroutine stack on the pinned scheduler thread,
+/// so local variables across suspension points may freely include `!Send` types
+/// such as `std::rc::Rc`.
+#[cfg(feature = "fiber")]
+pub struct Fiber<'y> {
+    inner: dreamvm_fiber::Fiber<'y>,
+}
+
+#[cfg(feature = "fiber")]
+impl Fiber<'_> {
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn raw_pid(&self) -> RawWord {
+        self.inner.raw_pid()
+    }
+
+    /// Terminates this fiber itself with an arbitrary stop reason term.
+    pub(crate) fn exit_self(&mut self, reason: impl IntoStopReason) -> ! {
+        self.inner.exit_self(reason)
+    }
+
+    /// Traps `signal` for this process: each occurrence arrives as
+    /// [`Delivery::Signal`] until the process exits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrapSignalError::NotOwner`] unless the VM owns the OS signals,
+    /// and [`TrapSignalError::Uncatchable`] for SIGSTOP.
+    pub fn trap_signal(
+        &self,
+        signal: dreamvm_resources::os_signal::OsSignal,
+    ) -> Result<(), TrapSignalError> {
+        self.inner.trap_signal(signal)
+    }
+
+    /// Returns this fiber's canonical [`Pid`].
+    #[must_use]
+    pub fn self_pid(&self) -> Pid {
+        self.inner.self_pid()
+    }
+
+    /// Borrows this fiber's [`CoreResourceOwner`] capability.
+    #[inline(always)]
+    #[must_use]
+    pub const fn resource_owner(&self) -> &CoreResourceOwner {
+        self.inner.resource_owner()
+    }
+
+    /// Suspends until a mailbox message arrives and classifies it into [`Delivery<T>`].
+    pub fn recv<T>(&mut self) -> Delivery<T>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.inner.recv()
+    }
+
+    /// Non-blocking check for the next mailbox message, classified into [`Delivery<T>`].
+    pub fn try_recv<T>(&mut self) -> Option<Delivery<T>>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.inner.try_recv()
+    }
+
+    /// Suspends until a mailbox message arrives or `timeout` elapses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecvTimeout`] if `timeout` elapses before any message arrives.
+    pub fn recv_timeout<T>(&mut self, timeout: Duration) -> Result<Delivery<T>, RecvTimeout>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.inner.recv_timeout(timeout)
+    }
+
+    /// Cooperatively sleeps for `duration`.
+    pub fn sleep(&mut self, duration: Duration) {
+        self.inner.sleep(duration);
+    }
+
+    /// Sends a typed fire-and-forget message to `dest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError`] on unregistered name, remote unsupported, or encode failure.
+    pub fn send<M: BeamEncode>(
+        &mut self,
+        dest: impl Into<ProcessDest>,
+        msg: M,
+    ) -> Result<(), FiberSendError> {
+        self.inner.send(dest.into().into_fiber_dest(), msg)
+    }
+
+    /// Sends an OTP `{'$gen_cast', Msg}` envelope to `dest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError`] on unregistered name, remote unsupported, or encode failure.
+    pub fn cast<M: BeamEncode>(
+        &mut self,
+        dest: impl Into<ProcessDest>,
+        msg: M,
+    ) -> Result<(), FiberSendError> {
+        self.inner.cast(dest.into().into_fiber_dest(), msg)
+    }
+
+    /// Sends `{Tag, Reply}` back to the caller identified by [`ReplyTo`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberSendError`] if `reply` fails `BeamEncode`.
+    pub fn reply<R: BeamEncode>(&mut self, to: ReplyTo, reply: R) -> Result<(), FiberSendError> {
+        self.inner.reply(to, reply)
+    }
+
+    /// Performs a synchronous cooperative OTP `$gen_call` for a [`Request`] type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberCallError`] on timeout, `noproc`, server exit, self-call, or codec error.
+    pub fn call<R: Request>(
+        &mut self,
+        dest: impl Into<ProcessDest>,
+        req: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, FiberCallError> {
+        self.inner.call(dest.into().into_fiber_dest(), req, timeout)
+    }
+
+    /// Performs a synchronous cooperative OTP `$gen_call` with explicit request/reply types.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberCallError`] on timeout, `noproc`, server exit, self-call, or codec error.
+    pub fn call_raw<Req, Resp>(
+        &mut self,
+        dest: impl Into<ProcessDest>,
+        req: Req,
+        timeout: Duration,
+    ) -> Result<Resp, FiberCallError>
+    where
+        Req: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.inner
+            .call_raw(dest.into().into_fiber_dest(), req, timeout)
+    }
+
+    /// Establishes a bidirectional OTP link with `pid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` does not exist
+    /// while `trap_exit` is false, or distribution is unavailable.
+    pub fn link(&mut self, pid: &Pid) -> Result<(), ProcessEffectError> {
+        self.inner.link(pid)
+    }
+
+    /// Removes the bidirectional OTP link with `pid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped or distribution is unavailable.
+    pub fn unlink(&mut self, pid: &Pid) -> Result<(), ProcessEffectError> {
+        self.inner.unlink(pid)
+    }
+
+    /// Starts monitoring `pid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped or distribution is unavailable.
+    pub fn monitor(&mut self, pid: &Pid) -> Result<ProcessMonitor, ProcessEffectError> {
+        self.inner.monitor(pid)
+    }
+
+    /// Stops a monitor created by [`Self::monitor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped.
+    pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<(), ProcessEffectError> {
+        self.inner.demonitor(monitor)
+    }
+
+    /// Sends an exit signal `reason` to `pid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, distribution is unavailable,
+    /// or `reason` fails to encode.
+    pub fn exit(
+        &mut self,
+        pid: &Pid,
+        reason: impl IntoStopReason,
+    ) -> Result<(), ProcessEffectError> {
+        self.inner.exit(pid, reason)
+    }
+
+    /// Enables or disables `trap_exit` on this fiber's own process.
+    pub fn trap_exit(&mut self, enabled: bool) {
+        self.inner.trap_exit(enabled);
+    }
+
+    /// Registers a local process name for this fiber's own PID.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if `name` is `"undefined"` or already bound.
+    pub fn register(&mut self, name: &str) -> Result<(), String> {
+        self.inner.register(name)
+    }
+
+    /// Calls `M:F(Args)` as this fiber: the same pid, mailbox, and process dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberApplyError`] on encode/decode error or if BEAM execution is unavailable.
+    pub fn apply<A, Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> Result<Resp, FiberApplyError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.inner.apply(module, function, args)
+    }
+
+    /// Calls `M:F(Args)` as this fiber, catching BEAM exceptions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberApplyError`] on exception, codec error, or unavailable BEAM execution.
+    pub fn apply_caught<A, Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> Result<Resp, FiberApplyError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.inner.apply_caught(module, function, args)
+    }
+
+    /// Calls `M:F(Args)` as this fiber using a heterogeneous tuple of arguments, catching exceptions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberApplyError`] on arity mismatch, exception, codec error, or unavailable BEAM execution.
+    pub fn apply_typed_caught<Resp, Args>(
+        &mut self,
+        target: impl core::borrow::Borrow<Mfa>,
+        cohort: Args,
+    ) -> Result<Resp, FiberApplyError>
+    where
+        Args: dreamvm_nif::BeamCohortEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.inner.apply_typed_caught(target, cohort)
+    }
+
+    /// Evaluates `M:F(Args)` on an isolated runner actor with `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberApplyError`] on timeout, exception, codec error, or unavailable BEAM execution.
+    pub fn eval<A, Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<Resp, FiberApplyError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.inner.eval(module, function, args, timeout)
+    }
+
+    /// Evaluates a parsed [`Mfa`] on an isolated runner actor with `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberApplyError`] on arity mismatch, timeout, exception, or codec error.
+    pub fn eval_mfa<A, Resp>(
+        &mut self,
+        target: &Mfa,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<Resp, FiberApplyError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.inner.eval_mfa(target, args, timeout)
+    }
+
+    /// Evaluates a parsed [`Mfa`] with pre-encoded [`OwnedTerm`] arguments on an isolated runner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FiberApplyError`] on arity mismatch, timeout, exception, or codec error.
+    pub fn eval_terms_mfa(
+        &mut self,
+        target: &Mfa,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, FiberApplyError> {
+        self.inner.eval_terms_mfa(target, args, timeout)
+    }
+
+    /// `erlang:send_after(Time, Dest, Msg)`: sends `msg` to `to` after `delay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, encoding fails, or the timer worker fails.
+    pub fn send_after<M: BeamEncode>(
+        &mut self,
+        to: impl Into<ProcessDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        self.inner
+            .send_after(to.into().into_fiber_dest(), msg, delay)
+    }
+
+    /// `erlang:start_timer(Time, Dest, Msg)`: sends `{timeout, Ref, Msg}` to `to` after `delay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError`] if the VM stopped, encoding fails, or the timer worker fails.
+    pub fn start_timer<M: BeamEncode>(
+        &mut self,
+        to: impl Into<ProcessDest>,
+        msg: M,
+        delay: Duration,
+    ) -> Result<Ref, ProcessEffectError> {
+        self.inner
+            .start_timer(to.into().into_fiber_dest(), msg, delay)
+    }
+
+    /// `erlang:read_timer(TimerRef)`: the time left, or `None` if the timer is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn read_timer(&mut self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        self.inner.read_timer(timer)
+    }
+
+    /// `erlang:cancel_timer(TimerRef)`: the time that was left, or `None` if gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn cancel_timer(&mut self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        self.inner.cancel_timer(timer)
+    }
+}
+
+#[cfg(feature = "fiber")]
+impl ImportArgumentEncoder for Fiber<'_> {
+    fn begin_import_args(&self, arity: usize) -> Result<ImportArgBuilder<'_>, ImportError> {
+        self.inner.begin_import_args(arity)
+    }
+
+    fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
+        self.inner.encode_import_arg(value)
+    }
+}
+
+#[cfg(feature = "fiber")]
+impl PrepareProcessImportHost for Fiber<'_> {
+    fn check_process_import_available(&self) -> Result<(), ImportError> {
+        self.inner.check_process_import_available()
+    }
+}
+
+#[cfg(feature = "fiber")]
+impl dreamvm_nif::imports::FiberImportHost for Fiber<'_> {
+    fn invoke_import_fiber(
+        &mut self,
+        declaration: &'static BeamModuleImportDeclaration,
+        args: ImportArgPack,
+        timeout: Duration,
+    ) -> Result<ImportReply, ImportError> {
+        self.inner.invoke_import_fiber(declaration, args, timeout)
+    }
+}
+
+#[cfg(feature = "fiber")]
+impl dreamvm_nif::imports::FiberProcessImportHost for Fiber<'_> {
+    fn invoke_process_import(
+        &mut self,
+        declaration: &'static BeamModuleImportDeclaration,
+        args: ImportArgPack,
+    ) -> Result<ImportReply, ImportError> {
+        self.inner.invoke_process_import(declaration, args)
+    }
 }
 
 impl crate::process_effects::EffectHost for ThreadCtx<'_, '_> {
@@ -1691,11 +2165,16 @@ enum ProcessSpecAction {
     Build(ProcessSpecBuilderFn),
 }
 
+enum ProcessLink {
+    Handle(ProcessHandle),
+    Raw(RawWord),
+}
+
 /// Typestate specification for spawning a Rust process (`async_task`, `thread`, or `fiber`).
 #[must_use = "a process specification does nothing until it is spawned or added to a supervisor"]
 pub struct ProcessSpec<H = home::AsyncTask> {
     registered_name: Option<String>,
-    initial_link: Option<RawWord>,
+    initial_link: Option<ProcessLink>,
     stack_bytes: usize,
     trap_exit: bool,
     init_timeout: Option<Duration>,
@@ -1808,7 +2287,14 @@ impl ProcessSpec<home::Fiber> {
                     Ok(()) => init_gate.mark_ready(),
                     Err(e) => init_gate.mark_failed(e),
                 });
-                let spec = CoreProcessSpec::stackful_fiber_with_init(stack_bytes, Some(cb), body);
+                let spec = CoreProcessSpec::stackful_fiber_owned_with_init(
+                    stack_bytes,
+                    Some(cb),
+                    move |raw_fiber| {
+                        let mut fiber = Fiber { inner: raw_fiber };
+                        body(&mut fiber)
+                    },
+                );
                 (spec, true)
             })),
             _home: PhantomData,
@@ -1842,8 +2328,10 @@ impl<H> ProcessSpec<H> {
     }
 
     /// Establish an atomic bidirectional link to `parent` at spawn time.
+    ///
+    /// Spawning rejects a handle belonging to another VM with [`SpawnError::InitFailed`].
     pub fn link_to_parent(mut self, parent: ProcessHandle) -> Self {
-        self.initial_link = Some(parent.raw_pid());
+        self.initial_link = Some(ProcessLink::Handle(parent));
         self
     }
 
@@ -1857,17 +2345,29 @@ impl<H> ProcessSpec<H> {
         self,
         node: Node,
         init_gate: InitGate,
-    ) -> (CoreProcessSpec, bool, Option<Duration>) {
+    ) -> Result<(CoreProcessSpec, bool, Option<Duration>), SpawnError> {
+        let link_raw = match self.initial_link {
+            None => None,
+            Some(ProcessLink::Raw(raw)) => Some(raw),
+            Some(ProcessLink::Handle(parent)) => {
+                if !Arc::ptr_eq(&parent.node.core.inner, &node.core.inner) {
+                    let reason = OwnedTerm::encode(&(Atom::known("foreign_parent"), parent.pid()))
+                        .unwrap_or_else(|_| OwnedTerm::from_atom(Atom::known("badarg")));
+                    return Err(SpawnError::InitFailed { reason });
+                }
+                Some(parent.raw_pid())
+            }
+        };
         let ProcessSpecAction::Build(builder) = self.action;
         let (core, wait_init) = builder(node, self.stack_bytes, init_gate);
         let mut core = core.trap_exit(self.trap_exit);
         if let Some(name) = self.registered_name {
             core = core.named(name);
         }
-        if let Some(link_pid) = self.initial_link {
+        if let Some(link_pid) = link_raw {
             core = core.link_to(link_pid);
         }
-        (core, wait_init, self.init_timeout)
+        Ok((core, wait_init, self.init_timeout))
     }
 }
 
@@ -2070,6 +2570,15 @@ impl ServiceContext<'_> {
         crate::process_effects::cancel_timer(self, timer)
     }
 
+    /// `erlang:read_timer(TimerRef)`: the time left, or `None` if the timer is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn read_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        crate::process_effects::read_timer(self, timer)
+    }
+
     /// `erlang:monitor(process, Pid)`: the service receives
     /// `{'DOWN', Ref, process, Pid, Reason}` when `pid` exits, or at once with
     /// `noproc` when it is already gone. The monitor ends when the service
@@ -2111,7 +2620,7 @@ impl crate::process_effects::EffectHost for ServiceContext<'_> {
 
 /// Deferred concurrent reply future created by [`TypedCallReply::defer`].
 pub struct DeferredCallReply<R> {
-    runner: Box<dyn FnOnce(Node, ReplyTo) + Send>,
+    runner: Box<dyn FnOnce(Node, ReplyTo, RawWord) + Send>,
     _marker: PhantomData<fn() -> R>,
 }
 
@@ -2175,7 +2684,7 @@ pub struct TypedImport<S: ?Sized, Next> {
 }
 
 struct TypedImportInner<S: ?Sized, Next> {
-    registration: &'static BeamImportRegistration,
+    registration: &'static BeamModuleImportDeclaration,
     arguments: ImportArgPack,
     resume: TypedResume<S, Next>,
 }
@@ -2250,13 +2759,24 @@ impl<R, S: ?Sized> TypedCallReply<R, S> {
         Fut: Future<Output = R> + Send + 'static,
     {
         Self::Defer(DeferredCallReply {
-            runner: Box::new(move |node: Node, reply_to: ReplyTo| {
-                let tokio = node.core.inner.tokio.clone();
-                tokio.spawn(async move {
-                    let val = fut.await;
-                    let _ = node.reply(reply_to, val);
-                });
-            }),
+            runner: Box::new(
+                move |node: Node, reply_to: ReplyTo, service_raw_pid: RawWord| {
+                    let tokio = node.core.inner.tokio.clone();
+                    tokio.spawn(async move {
+                        let val = fut.await;
+                        if let Err(SendError::Encode(err)) = node.reply(reply_to, val) {
+                            #[cfg(feature = "logging")]
+                            tracing::error!(
+                                error = %err,
+                                "deferred typed service reply failed to encode; stopping service"
+                            );
+                            #[cfg(not(feature = "logging"))]
+                            let _ = &err;
+                            let _ = node.core.exit_raw(service_raw_pid, "bad_reply");
+                        }
+                    });
+                },
+            ),
             _marker: PhantomData,
         })
     }
@@ -2502,6 +3022,15 @@ impl SerializedServiceContext<'_> {
         crate::process_effects::cancel_timer(self, timer)
     }
 
+    /// `erlang:read_timer(TimerRef)`: the time left, or `None` if the timer is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ForeignTimer`] for another VM's timer.
+    pub fn read_timer(&self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        crate::process_effects::read_timer(self, timer)
+    }
+
     /// `erlang:monitor(process, Pid)` from this service.
     ///
     /// # Errors
@@ -2593,7 +3122,7 @@ impl AsyncProcessImportHost for SerializedServiceContext<'_> {
     #[allow(clippy::manual_async_fn)]
     fn invoke_process_import(
         &mut self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
         async move {
@@ -2697,34 +3226,43 @@ enum PreparedCallReply {
     Bare(DetachedTerm),
 }
 
+type DeferredCallRunner = Box<dyn FnOnce(Node, ReplyTo, RawWord) + Send>;
+
 /// What one dispatched typed call produced.
 pub struct CallDispatch<S: ?Sized> {
     reply: Option<PreparedCallReply>,
-    deferred: Option<Box<dyn FnOnce(Node, ReplyTo) + Send>>,
+    deferred: Option<DeferredCallRunner>,
     stop: Option<OwnedTerm>,
     hibernate: bool,
     timeout: Option<Duration>,
     /// A same-pid import whose resume yields the call's next dispatch.
-    import: Option<TypedImport<S, Option<CallDispatch<S>>>>,
+    import: Option<TypedImport<S, CallDispatch<S>>>,
+}
+
+fn reply_encode_stop_reason(err: CoreEncodeError) -> OwnedTerm {
+    OwnedTerm::encode(&(Atom::known("bad_reply"), err.to_string()))
+        .unwrap_or_else(|_| OwnedTerm::from_atom(Atom::known("bad_reply")))
 }
 
 impl<S: ?Sized + 'static> CallDispatch<S> {
-    /// Encodes `reply`'s reply value directly onto a `RegionOwner`; `None` when it does not encode.
+    /// Encodes `reply`'s reply value directly onto a `RegionOwner`; when reply
+    /// encoding fails, converts the dispatch into a service stop so the error is
+    /// never mistaken for an unhandled request (`bad_call`).
     fn from_reply<R: BeamEncode + 'static>(
         reply: TypedCallReply<R, S>,
         n: &crate::homes::CoreNodeInner,
         to: Option<&ReplyTo>,
-    ) -> Option<Self> {
-        let encode = |value: &R| -> Option<PreparedCallReply> {
+    ) -> Self {
+        let encode = |value: &R| -> Result<PreparedCallReply, CoreEncodeError> {
             let mut temp = RegionOwner::with_capacity(32, 8);
-            let reply_w = n.encode_on(value, &mut temp).ok()?;
+            let reply_w = n.encode_on(value, &mut temp)?;
             if let Some(to) = to {
                 let tag_w = to.tag.materialize_into(&mut temp);
-                Some(PreparedCallReply::Envelope(reply_message(
+                Ok(PreparedCallReply::Envelope(reply_message(
                     &mut temp, tag_w, reply_w,
                 )))
             } else {
-                Some(PreparedCallReply::Bare(DetachedTerm::from_owner(
+                Ok(PreparedCallReply::Bare(DetachedTerm::from_owner(
                     &mut temp, reply_w,
                 )))
             }
@@ -2738,24 +3276,36 @@ impl<S: ?Sized + 'static> CallDispatch<S> {
             import: None,
         };
         match reply {
-            TypedCallReply::Reply(rep) => dispatch.reply = Some(encode(&rep)?),
-            TypedCallReply::ReplyHibernate(rep) => {
-                dispatch.reply = Some(encode(&rep)?);
-                dispatch.hibernate = true;
-            }
-            TypedCallReply::ReplyTimeout { reply, after } => {
-                dispatch.reply = Some(encode(&reply)?);
-                dispatch.timeout = Some(after);
-            }
+            TypedCallReply::Reply(rep) => match encode(&rep) {
+                Ok(prepared) => dispatch.reply = Some(prepared),
+                Err(err) => dispatch.stop = Some(reply_encode_stop_reason(err)),
+            },
+            TypedCallReply::ReplyHibernate(rep) => match encode(&rep) {
+                Ok(prepared) => {
+                    dispatch.reply = Some(prepared);
+                    dispatch.hibernate = true;
+                }
+                Err(err) => dispatch.stop = Some(reply_encode_stop_reason(err)),
+            },
+            TypedCallReply::ReplyTimeout { reply, after } => match encode(&reply) {
+                Ok(prepared) => {
+                    dispatch.reply = Some(prepared);
+                    dispatch.timeout = Some(after);
+                }
+                Err(err) => dispatch.stop = Some(reply_encode_stop_reason(err)),
+            },
             TypedCallReply::NoReplyTimeout { after } => dispatch.timeout = Some(after),
             TypedCallReply::NoReply => {}
             TypedCallReply::Defer(DeferredCallReply { runner, .. }) => {
                 dispatch.deferred = Some(runner);
             }
-            TypedCallReply::StopWithReply { reply, reason } => {
-                dispatch.reply = Some(encode(&reply)?);
-                dispatch.stop = Some(reason);
-            }
+            TypedCallReply::StopWithReply { reply, reason } => match encode(&reply) {
+                Ok(prepared) => {
+                    dispatch.reply = Some(prepared);
+                    dispatch.stop = Some(reason);
+                }
+                Err(err) => dispatch.stop = Some(reply_encode_stop_reason(err)),
+            },
             TypedCallReply::Stop { reason, .. } => dispatch.stop = Some(reason),
             TypedCallReply::Import(import) => {
                 dispatch.import = Some(import.map(|next, ctx: &mut ServiceContext<'_>| {
@@ -2763,7 +3313,7 @@ impl<S: ?Sized + 'static> CallDispatch<S> {
                 }));
             }
         }
-        Some(dispatch)
+        dispatch
     }
 }
 
@@ -2784,7 +3334,11 @@ where
     ) -> Option<CallDispatch<S>> {
         let req = R::decode_beam(dec, req_bw).ok()?;
         let reply = <S as HandleCall<R>>::handle_call(service, req, ctx);
-        CallDispatch::from_reply(reply, &ctx.node.core.inner, ctx.current_from.as_ref())
+        Some(CallDispatch::from_reply(
+            reply,
+            &ctx.node.core.inner,
+            ctx.current_from.as_ref(),
+        ))
     }
 
     fn decode_serialized(
@@ -2821,7 +3375,7 @@ where
         let out_from = sync_ctx.current_from;
         let dispatched = CallDispatch::from_reply(reply, &cx.node.core.inner, out_from.as_ref());
         cx.current_from = out_from;
-        AsyncCallStep::Immediate(dispatched)
+        AsyncCallStep::Immediate(Some(dispatched))
     }
 }
 
@@ -2865,7 +3419,11 @@ where
         };
         AsyncCallStep::Future(Box::pin(async move {
             let reply = <S as AsyncHandleCall<R>>::handle_call(service, *req, cx).await;
-            CallDispatch::from_reply(reply, &cx.node().core.inner, cx.current_from.as_ref())
+            Some(CallDispatch::from_reply(
+                reply,
+                &cx.node().core.inner,
+                cx.current_from.as_ref(),
+            ))
         }))
     }
 }
@@ -3077,6 +3635,9 @@ struct TypedGenServerHome<S: TypedGenServer> {
     /// The host timer carrying the armed receive timeout, cancelled when the
     /// timeout is superseded or cleared.
     timeout_timer: Option<Ref>,
+    /// The host timer carrying the armed idle-hibernation check, cancelled on drop
+    /// or when dormant so idle checks never pile up.
+    hibernate_timer: Option<Ref>,
     /// The linked starter, which `sys:get_status/1` reports as the parent.
     parent: Option<RawWord>,
     /// Suspended by `sys:suspend/1`: only `sys` requests are handled.
@@ -3111,7 +3672,7 @@ type TypedStateInspectFn<S> = fn(
 
 /// A typed callback's same-pid import in flight.
 struct PendingTypedImport<S> {
-    registration: &'static BeamImportRegistration,
+    registration: &'static BeamModuleImportDeclaration,
     resume: PendingResume<S>,
 }
 
@@ -3194,7 +3755,7 @@ enum PendingResume<S> {
     /// A call's continuation, with the reply route it still holds.
     Call {
         reply_to: Option<ReplyTo>,
-        resume: TypedResume<S, Option<CallDispatch<S>>>,
+        resume: TypedResume<S, CallDispatch<S>>,
     },
     Action(TypedResume<S, TypedAction<S>>),
 }
@@ -3251,6 +3812,7 @@ impl<S> TurnResult<S> {
     fn absorb_call(
         &mut self,
         node: &Node,
+        service_raw_pid: RawWord,
         dispatched: CallDispatch<S>,
         reply_to: Option<ReplyTo>,
         reply: impl FnOnce(PreparedCallReply) -> Option<(Option<u64>, RawWord, Pid, DetachedTerm)>,
@@ -3260,7 +3822,7 @@ impl<S> TurnResult<S> {
         self.stop = dispatched.stop;
         if let Some(runner) = dispatched.deferred {
             if let Some(to) = reply_to {
-                runner(node.clone(), to);
+                runner(node.clone(), to, service_raw_pid);
             }
             return;
         }
@@ -3565,7 +4127,16 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         }
     }
 
-    fn arm_hibernate_check(&self) {
+    fn cancel_hibernate_timer(&mut self) {
+        if let Some(timer) = self.hibernate_timer.take() {
+            let _ = self.node.core.inner.timers.cancel_timer(&timer);
+        }
+    }
+
+    fn arm_hibernate_check(&mut self) {
+        if !matches!(self.state, TypedSlot::Active(_)) || self.hibernate_timer.is_some() {
+            return;
+        }
         let Some(TypedHibernation {
             after: HibernateAfter::After(idle),
             ..
@@ -3573,24 +4144,28 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         else {
             return;
         };
+        let remaining = idle.saturating_sub(self.last_activity.elapsed());
         let inner = &self.node.core.inner;
         if let Ok(tick) = dreamvm_nif::core_codec::encode_to_detached_slab(
             &Atom::known(TYPED_HIBERNATE_TICK),
             Arc::clone(&inner.atoms),
             None,
+        ) && let Ok(timer) = inner.timers.arm_for_host(
+            crate::fiber_types::FiberDest::RawPid(self.raw_pid),
+            remaining,
+            tick,
+            false,
         ) {
-            let _ = inner.timers.arm_for_host(
-                crate::fiber_types::FiberDest::RawPid(self.raw_pid),
-                idle,
-                tick,
-                false,
-            );
+            self.hibernate_timer = Some(timer);
         }
     }
 
     /// Keeps `service` working, or hibernates it when asked and supported.
     fn park(&mut self, service: S, hibernate: bool) {
         self.last_activity = Instant::now();
+        if hibernate && self.hibernation.is_some() {
+            self.cancel_hibernate_timer();
+        }
         self.state = match &self.hibernation {
             Some(hooks) if hibernate => TypedSlot::Dormant((hooks.hibernate)(service)),
             _ => TypedSlot::Active(service),
@@ -3609,6 +4184,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         {
             return false;
         }
+        self.hibernate_timer = None;
         if let Some(TypedHibernation {
             after: HibernateAfter::After(idle),
             hibernate,
@@ -3694,6 +4270,7 @@ impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
     fn drop(&mut self) {
         self.monitors.release(&self.node.core.inner, self.raw_pid);
         self.cancel_timer();
+        self.cancel_hibernate_timer();
     }
 }
 
@@ -3747,13 +4324,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         let mut service = match self.take_service() {
             Ok(Some(service)) => service,
             Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
-            Err(reason) => {
-                let inner = &self.node.core.inner;
-                return match inner.encode_detached(&reason) {
-                    Ok(reason) => ServiceTurnStep::Stop { reason },
-                    Err(_) => ServiceTurnStep::stop_atom(inner.atoms.intern("system_limit")),
-                };
-            }
+            Err(reason) => return self.stop_step(&reason),
         };
 
         let n = &self.node.core.inner;
@@ -3908,7 +4479,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 dispatched,
                 reply_to,
                 route_client,
-            } => result.absorb_call(&self.node, *dispatched, reply_to, |prepared| {
+            } => result.absorb_call(&self.node, self_pid, *dispatched, reply_to, |prepared| {
                 // The reply echoes the caller's exact tag; OTP's
                 // `gen:call` matches `{[alias | Mref], Reply}`, not `Mref`.
                 let det = match prepared {
@@ -4171,90 +4742,87 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        let Some(pending) = self.pending_import.take() else {
-            return ServiceTurnStep::YieldMore;
-        };
-        let mut service = match self.take_service() {
-            Ok(Some(service)) => service,
-            Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
-            Err(reason) => return self.stop_step(&reason),
-        };
-        let inner = Arc::clone(&self.node.core.inner);
-        // Without BEAM execution no import can be prepared, so none is pending.
-        #[cfg(feature = "beam-core")]
-        let reply =
-            crate::raw_gen_server::import_reply(heap, &inner, pending.registration, outcome);
-        #[cfg(not(feature = "beam-core"))]
-        let reply = {
-            let _ = outcome;
-            Err(ImportError::Unavailable)
-        };
-        let mut result = TurnResult::new();
-        match pending.resume {
-            PendingResume::Call { reply_to, resume } => {
-                let mut ctx = ServiceContext {
-                    raw_pid: self_pid,
-                    owner: &self.owner,
-                    node: &self.node,
-                    monitors: &self.monitors,
-                    current_from: reply_to,
-                    sent: Some(&mut self.sent),
-                };
-                let dispatched = resume(&mut service, reply, &mut ctx);
-                let reply_to = ctx.current_from.take();
-                match dispatched {
-                    Some(dispatched) => {
-                        // The resumed reply echoes the tag the call arrived with.
-                        let is_bare = matches!(dispatched.reply, Some(PreparedCallReply::Bare(_)));
-                        let route = reply_to.as_ref().map(|to| {
-                            let client_raw = reply_client(&inner, to).unwrap_or(RawWord::nil());
-                            let bare_tag = is_bare.then(|| to.tag.materialize_into(heap));
-                            (to.tag_ref_id, client_raw, to.client_pid.clone(), bare_tag)
-                        });
-                        result.absorb_call(&self.node, dispatched, reply_to, |prepared| {
-                            match prepared {
-                                PreparedCallReply::Envelope(det) => {
-                                    let (tag_ref_id, client_raw, route_client, _) = route?;
-                                    Some((tag_ref_id, client_raw, route_client, det))
-                                }
-                                PreparedCallReply::Bare(bare) => {
-                                    let (tag_ref_id, client_raw, route_client, bare_tag) = route?;
-                                    let tag_w = bare_tag?;
-                                    let reply_w = bare.materialize_into(heap);
-                                    Some((
-                                        tag_ref_id,
-                                        client_raw,
-                                        route_client,
-                                        reply_message(heap, tag_w, reply_w),
-                                    ))
-                                }
+        let owner = self.owner.clone();
+        dreamvm_resources::core_resource::with_core_resource_owner(owner, || {
+            let Some(pending) = self.pending_import.take() else {
+                return ServiceTurnStep::YieldMore;
+            };
+            let mut service = match self.take_service() {
+                Ok(Some(service)) => service,
+                Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
+                Err(reason) => return self.stop_step(&reason),
+            };
+            let inner = Arc::clone(&self.node.core.inner);
+            // Without BEAM execution no import can be prepared, so none is pending.
+            #[cfg(feature = "beam-core")]
+            let reply =
+                crate::raw_gen_server::import_reply(heap, &inner, pending.registration, outcome);
+            #[cfg(not(feature = "beam-core"))]
+            let reply = {
+                let _ = outcome;
+                Err(ImportError::Unavailable)
+            };
+            let mut result = TurnResult::new();
+            match pending.resume {
+                PendingResume::Call { reply_to, resume } => {
+                    let mut ctx = ServiceContext {
+                        raw_pid: self_pid,
+                        owner: &self.owner,
+                        node: &self.node,
+                        monitors: &self.monitors,
+                        current_from: reply_to,
+                        sent: Some(&mut self.sent),
+                    };
+                    let dispatched = resume(&mut service, reply, &mut ctx);
+                    let reply_to = ctx.current_from.take();
+                    // The resumed reply echoes the tag the call arrived with.
+                    let is_bare = matches!(dispatched.reply, Some(PreparedCallReply::Bare(_)));
+                    let route = reply_to.as_ref().map(|to| {
+                        let client_raw = reply_client(&inner, to).unwrap_or(RawWord::nil());
+                        let bare_tag = is_bare.then(|| to.tag.materialize_into(heap));
+                        (to.tag_ref_id, client_raw, to.client_pid.clone(), bare_tag)
+                    });
+                    result.absorb_call(&self.node, self_pid, dispatched, reply_to, |prepared| {
+                        match prepared {
+                            PreparedCallReply::Envelope(det) => {
+                                let (tag_ref_id, client_raw, route_client, _) = route?;
+                                Some((tag_ref_id, client_raw, route_client, det))
                             }
-                        });
-                    }
-                    // The resumed reply did not encode, as an unknown call stops.
-                    None => result.stop = Some(OwnedTerm::from_atom(Atom::known("bad_call"))),
+                            PreparedCallReply::Bare(bare) => {
+                                let (tag_ref_id, client_raw, route_client, bare_tag) = route?;
+                                let tag_w = bare_tag?;
+                                let reply_w = bare.materialize_into(heap);
+                                Some((
+                                    tag_ref_id,
+                                    client_raw,
+                                    route_client,
+                                    reply_message(heap, tag_w, reply_w),
+                                ))
+                            }
+                        }
+                    });
+                }
+                PendingResume::Action(resume) => {
+                    let mut ctx = ServiceContext {
+                        raw_pid: self_pid,
+                        owner: &self.owner,
+                        node: &self.node,
+                        monitors: &self.monitors,
+                        current_from: None,
+                        sent: Some(&mut self.sent),
+                    };
+                    result.absorb(resume(&mut service, reply, &mut ctx));
                 }
             }
-            PendingResume::Action(resume) => {
-                let mut ctx = ServiceContext {
-                    raw_pid: self_pid,
-                    owner: &self.owner,
-                    node: &self.node,
-                    monitors: &self.monitors,
-                    current_from: None,
-                    sent: Some(&mut self.sent),
-                };
-                result.absorb(resume(&mut service, reply, &mut ctx));
-            }
-        }
-        let handled = self.import_handled.take().map_or(
-            Handled::Words([RawWord::atom(ATOM_UNDEFINED), RawWord::atom(ATOM_UNDEFINED)]),
-            Handled::Detached,
-        );
-        let step = self.finish_turn(service, result, heap, self_pid, &handled);
-        self.wake_for_deferred();
-        self.sent.flush(outbound, alias_outbound);
-        step
+            let handled = self.import_handled.take().map_or(
+                Handled::Words([RawWord::atom(ATOM_UNDEFINED), RawWord::atom(ATOM_UNDEFINED)]),
+                Handled::Detached,
+            );
+            let step = self.finish_turn(service, result, heap, self_pid, &handled);
+            self.wake_for_deferred();
+            self.sent.flush(outbound, alias_outbound);
+            step
+        })
     }
 }
 
@@ -4709,7 +5277,7 @@ where
             };
             init(&mut init_ctx)
         })?;
-        let home = TypedGenServerHome {
+        let mut home = TypedGenServerHome {
             owner: seat.owner,
             _owner_down: seat.owner_down,
             state: TypedSlot::Active(state),
@@ -4724,6 +5292,7 @@ where
             import_handled: None,
             timeout_after: None,
             timeout_timer: None,
+            hibernate_timer: None,
             parent,
             suspended: false,
             trap_exit: S::trap_exit(),
@@ -5561,18 +6130,18 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                             next_from,
                             |sync_ctx| resume(&mut service, import_res, sync_ctx),
                         );
-                        dispatched_opt = next_disp;
+                        dispatched_opt = Some(next_disp);
                         remaining_from = rem_from;
                         continue;
                     }
 
                     let send_call_reply =
-                        |deferred: Option<Box<dyn FnOnce(Node, ReplyTo) + Send>>,
+                        |deferred: Option<DeferredCallRunner>,
                          prepared: Option<PreparedCallReply>,
                          rem_from: Option<ReplyTo>| {
                             if let Some(runner) = deferred {
                                 if let Some(to) = rem_from {
-                                    runner(node.clone(), to);
+                                    runner(node.clone(), to, core_ctx.raw_pid());
                                 }
                             } else if let Some(prep) = prepared {
                                 let det = match prep {
@@ -6174,6 +6743,15 @@ pub enum SpecError {
         /// The foreign or stale-incarnation PID.
         pid: Pid,
     },
+    /// Spawning the supervisor process itself failed (for example OS thread or fiber stack exhaustion).
+    #[error("supervisor process spawn failed: {0}")]
+    SpawnFailed(String),
+    /// The supervisor process exited or panicked before reporting initial startup completion.
+    #[error("supervisor terminated before reporting startup completion")]
+    StartupAborted,
+    /// The host blocking worker pool could not start or panicked while spawning the supervisor.
+    #[error("supervisor spawn worker unavailable: {0}")]
+    WorkerUnavailable(String),
 }
 
 /// Error returned by dynamic [`SupervisorHandle`] child operations.
@@ -6267,12 +6845,13 @@ impl Child {
             starter: Arc::new(Mutex::new(
                 move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
                     let mut spec = factory();
-                    if spec.initial_link.is_none() {
-                        spec.initial_link = Some(sup_raw_pid);
+                    let also_link_sup = if spec.initial_link.is_none() {
+                        spec.initial_link = Some(ProcessLink::Raw(sup_raw_pid));
+                        false
                     } else {
                         // Preserve user's `link_to_parent` AND link to the supervisor below!
-                    }
-                    let also_link_sup = spec.initial_link != Some(sup_raw_pid);
+                        true
+                    };
                     let handle = node
                         .spawn_process_waiting(spec, wait)
                         .map_err(|source| SupervisorChildStartError::Spawn { source })?;
@@ -6395,7 +6974,7 @@ impl Child {
 #[derive(Clone)]
 #[must_use = "a supervisor specification does nothing until it is spawned or nested"]
 pub struct SupervisorSpec {
-    name: Option<Atom>,
+    name: Option<String>,
     strategy: SupervisorStrategy,
     max_restarts: u32,
     period: Duration,
@@ -6444,8 +7023,14 @@ impl SupervisorSpec {
     }
 
     /// Register `name` locally for the supervisor process.
-    pub fn named(mut self, name: Atom) -> Self {
-        self.name = Some(name);
+    pub fn registered(mut self, name: Atom) -> Self {
+        self.name = Some(name.as_str().to_owned());
+        self
+    }
+
+    /// Register `name` locally for the supervisor process.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -6520,7 +7105,7 @@ pub struct SupervisorChildCounts {
     pub workers: usize,
 }
 
-enum SupCommand {
+pub(crate) enum SupCommand {
     StartChild {
         child: Child,
         reply: crate::oneshot::OneshotSender<Result<ProcessHandle, SupervisorOperationError>>,
@@ -7271,6 +7856,11 @@ fn should_restart_child(restart: RestartType, graceful: bool) -> bool {
     }
 }
 
+enum SupExit {
+    Atom(String),
+    Term(OwnedTerm),
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_supervisor<H: SupHost>(
     host: &mut H,
@@ -7280,7 +7870,7 @@ fn run_supervisor<H: SupHost>(
     tracker: SubtreeTracker,
     inbox: SupInbox,
     startup_tx: ReadySender<Result<(), SpecError>>,
-) -> Result<(), ProcessExit> {
+) -> Result<(), SupExit> {
     let mut drop_guard = SubtreeDropGuard {
         tracker: tracker.clone(),
         node: node.clone(),
@@ -7344,156 +7934,167 @@ fn run_supervisor<H: SupHost>(
     let mut restart_history: VecDeque<Instant> = VecDeque::new();
 
     loop {
-        // 1. Drain any pending dynamic `SupervisorHandle` commands.
-        while let Ok(cmd) = inbox.commands.try_recv() {
-            match cmd {
-                SupCommand::StartChild { child, reply } => {
-                    // supervisor.erl checks the specification before the id.
-                    if let Err(error) = child.validate(spec.auto_shutdown) {
-                        let _ = reply.send(Err(SupervisorOperationError::InvalidChild(error)));
-                        continue;
-                    }
-                    if let Some(existing) = entries.iter().find(|e| e.child.id == child.id) {
-                        let err = match &existing.running {
-                            Some(inst) => SupervisorOperationError::AlreadyStarted {
-                                id: child.id,
-                                process: inst.handle.clone(),
-                            },
-                            None => SupervisorOperationError::AlreadyPresent(child.id),
-                        };
-                        let _ = reply.send(Err(err));
-                        continue;
-                    }
-                    let started = host.with_ready_wait(&node, &mut stashed, |wait| {
-                        start_sup_entry(&node, sup_raw_pid, &tracker, &child, wait)
-                    });
-                    match started {
-                        Ok(inst) => {
-                            let h = inst.handle.clone();
-                            entries.push(SupEntry {
-                                child,
-                                running: Some(inst),
-                                restarting: false,
-                            });
-                            let _ = reply.send(Ok(h));
-                        }
-                        Err(source) => {
-                            let _ = reply.send(Err(SupervisorOperationError::StartFailed {
-                                id: child.id,
-                                source,
-                            }));
-                        }
-                    }
-                }
-                SupCommand::TerminateChild { id, reply } => {
-                    if let Some(idx) = entries.iter().position(|e| e.child.id == id) {
-                        shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
-                        if entries[idx].child.restart == RestartType::Temporary {
-                            entries.remove(idx);
-                        }
-                        let _ = reply.send(Ok(()));
-                    } else {
-                        let _ = reply.send(Err(SupervisorOperationError::NotFound(id)));
-                    }
-                }
-                SupCommand::RestartChild { id, reply } => {
-                    let Some(idx) = entries.iter().position(|e| e.child.id == id) else {
-                        let _ = reply.send(Err(SupervisorOperationError::NotFound(id)));
-                        continue;
-                    };
-                    if entries[idx].running.is_some() {
-                        let _ = reply.send(Err(SupervisorOperationError::Running(id)));
-                        continue;
-                    }
-                    let child_ref = &entries[idx].child;
-                    let started = host.with_ready_wait(&node, &mut stashed, |wait| {
-                        start_sup_entry(&node, sup_raw_pid, &tracker, child_ref, wait)
-                    });
-                    match started {
-                        Ok(inst) => {
-                            let h = inst.handle.clone();
-                            entries[idx].running = Some(inst);
-                            entries[idx].restarting = false;
-                            let _ = reply.send(Ok(h));
-                        }
-                        Err(source) => {
-                            let _ = reply
-                                .send(Err(SupervisorOperationError::StartFailed { id, source }));
-                        }
-                    }
-                }
-                SupCommand::DeleteChild { id, reply } => {
-                    let Some(idx) = entries.iter().position(|e| e.child.id == id) else {
-                        let _ = reply.send(Err(SupervisorOperationError::NotFound(id)));
-                        continue;
-                    };
-                    if entries[idx].running.is_some() {
-                        let _ = reply.send(Err(SupervisorOperationError::Running(id)));
-                        continue;
-                    }
-                    entries.remove(idx);
-                    let _ = reply.send(Ok(()));
-                }
-                SupCommand::WhichChildren { reply } => {
-                    // supervisor.erl lists the most recently started child first.
-                    let list = entries
-                        .iter()
-                        .rev()
-                        .map(|e| SupervisorChild {
-                            id: e.child.id.clone(),
-                            status: match &e.running {
-                                Some(inst) => SupervisorChildStatus::Running(inst.handle.clone()),
-                                None => SupervisorChildStatus::Stopped,
-                            },
-                            restart: e.child.restart,
-                            shutdown: e.child.shutdown,
-                            child_type: e.child.child_type,
-                            significant: e.child.significant,
-                        })
-                        .collect();
-                    let _ = reply.send(list);
-                }
-                SupCommand::CountChildren { reply } => {
-                    let mut counts = SupervisorChildCounts {
-                        specs: entries.len(),
-                        ..SupervisorChildCounts::default()
-                    };
-                    for e in &entries {
-                        if e.is_active(&node) {
-                            counts.active += 1;
-                        }
-                        match e.child.child_type {
-                            ChildType::Supervisor => counts.supervisors += 1,
-                            ChildType::Worker => counts.workers += 1,
-                        }
-                    }
-                    let _ = reply.send(counts);
-                }
-                SupCommand::ShutdownTree { reply } => {
-                    for entry in entries.iter_mut().rev() {
-                        shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
-                    }
-                    drop_guard.disarmed = true;
-                    let _ = reply.send(());
-                    return Ok(());
-                }
-            }
-        }
-
-        // 2. Process the oldest deferred delivery, else the next mailbox delivery.
-        let next = match stashed.pop_front() {
-            Some(deferred) => deferred,
-            None => {
-                let Some(delivery) = host.sup_recv() else {
-                    return Ok(());
-                };
-                let Some(deferred) = SupDeferred::from_delivery(delivery) else {
-                    continue;
-                };
-                deferred
-            }
+        // 1. Drain stashed deliveries/commands FIFO before pulling new commands or
+        //    blocking on the mailbox so no later event can overtake an earlier one.
+        let next = if let Some(deferred) = stashed.pop_front() {
+            deferred
+        } else if let Ok(cmd) = inbox.commands.try_recv() {
+            SupDeferred::Command(cmd)
+        } else {
+            let Some(delivery) = host.sup_recv() else {
+                return Ok(());
+            };
+            let Some(deferred) = SupDeferred::from_delivery(delivery) else {
+                continue;
+            };
+            deferred
         };
         let restart_range: std::ops::Range<usize> = match next {
+            SupDeferred::Command(cmd) => {
+                match cmd {
+                    SupCommand::StartChild { child, reply } => {
+                        // supervisor.erl checks the specification before the id.
+                        if let Err(error) = child.validate(spec.auto_shutdown) {
+                            let _ = reply.send(Err(SupervisorOperationError::InvalidChild(error)));
+                            continue;
+                        }
+                        if let Some(existing) = entries.iter().find(|e| e.child.id == child.id) {
+                            let err = match &existing.running {
+                                Some(inst) => SupervisorOperationError::AlreadyStarted {
+                                    id: child.id,
+                                    process: inst.handle.clone(),
+                                },
+                                None => SupervisorOperationError::AlreadyPresent(child.id),
+                            };
+                            let _ = reply.send(Err(err));
+                            continue;
+                        }
+                        let started = host.with_ready_wait(&node, &mut stashed, |wait| {
+                            start_sup_entry(&node, sup_raw_pid, &tracker, &child, wait)
+                        });
+                        match started {
+                            Ok(inst) => {
+                                let h = inst.handle.clone();
+                                entries.push(SupEntry {
+                                    child,
+                                    running: Some(inst),
+                                    restarting: false,
+                                });
+                                let _ = reply.send(Ok(h));
+                            }
+                            Err(source) => {
+                                let _ = reply.send(Err(SupervisorOperationError::StartFailed {
+                                    id: child.id,
+                                    source,
+                                }));
+                            }
+                        }
+                    }
+                    SupCommand::TerminateChild { id, reply } => {
+                        if let Some(idx) = entries.iter().position(|e| e.child.id == id) {
+                            shutdown_sup_entry(
+                                host,
+                                &node,
+                                &tracker,
+                                &mut entries[idx],
+                                &mut stashed,
+                            );
+                            if entries[idx].child.restart == RestartType::Temporary {
+                                entries.remove(idx);
+                            }
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            let _ = reply.send(Err(SupervisorOperationError::NotFound(id)));
+                        }
+                    }
+                    SupCommand::RestartChild { id, reply } => {
+                        let Some(idx) = entries.iter().position(|e| e.child.id == id) else {
+                            let _ = reply.send(Err(SupervisorOperationError::NotFound(id)));
+                            continue;
+                        };
+                        if entries[idx].running.is_some() {
+                            let _ = reply.send(Err(SupervisorOperationError::Running(id)));
+                            continue;
+                        }
+                        let child_ref = &entries[idx].child;
+                        let started = host.with_ready_wait(&node, &mut stashed, |wait| {
+                            start_sup_entry(&node, sup_raw_pid, &tracker, child_ref, wait)
+                        });
+                        match started {
+                            Ok(inst) => {
+                                let h = inst.handle.clone();
+                                entries[idx].running = Some(inst);
+                                entries[idx].restarting = false;
+                                let _ = reply.send(Ok(h));
+                            }
+                            Err(source) => {
+                                let _ = reply.send(Err(SupervisorOperationError::StartFailed {
+                                    id,
+                                    source,
+                                }));
+                            }
+                        }
+                    }
+                    SupCommand::DeleteChild { id, reply } => {
+                        let Some(idx) = entries.iter().position(|e| e.child.id == id) else {
+                            let _ = reply.send(Err(SupervisorOperationError::NotFound(id)));
+                            continue;
+                        };
+                        if entries[idx].running.is_some() {
+                            let _ = reply.send(Err(SupervisorOperationError::Running(id)));
+                            continue;
+                        }
+                        entries.remove(idx);
+                        let _ = reply.send(Ok(()));
+                    }
+                    SupCommand::WhichChildren { reply } => {
+                        // supervisor.erl lists the most recently started child first.
+                        let list = entries
+                            .iter()
+                            .rev()
+                            .map(|e| SupervisorChild {
+                                id: e.child.id.clone(),
+                                status: match &e.running {
+                                    Some(inst) => {
+                                        SupervisorChildStatus::Running(inst.handle.clone())
+                                    }
+                                    None => SupervisorChildStatus::Stopped,
+                                },
+                                restart: e.child.restart,
+                                shutdown: e.child.shutdown,
+                                child_type: e.child.child_type,
+                                significant: e.child.significant,
+                            })
+                            .collect();
+                        let _ = reply.send(list);
+                    }
+                    SupCommand::CountChildren { reply } => {
+                        let mut counts = SupervisorChildCounts {
+                            specs: entries.len(),
+                            ..SupervisorChildCounts::default()
+                        };
+                        for e in &entries {
+                            if e.is_active(&node) {
+                                counts.active += 1;
+                            }
+                            match e.child.child_type {
+                                ChildType::Supervisor => counts.supervisors += 1,
+                                ChildType::Worker => counts.workers += 1,
+                            }
+                        }
+                        let _ = reply.send(counts);
+                    }
+                    SupCommand::ShutdownTree { reply } => {
+                        for entry in entries.iter_mut().rev() {
+                            shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
+                        }
+                        drop_guard.disarmed = true;
+                        let _ = reply.send(());
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
             SupDeferred::Call { req, from } => {
                 answer_supervisor_gen_call(&node, &entries, req, from);
                 continue;
@@ -7517,6 +8118,7 @@ fn run_supervisor<H: SupHost>(
             SupDeferred::Exit {
                 pid: exited_pid,
                 reason: reason_atom,
+                reason_term,
                 graceful,
             } => {
                 // Check if our parent supervisor asked us to shut down!
@@ -7525,11 +8127,13 @@ fn run_supervisor<H: SupHost>(
                         shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
                     }
                     drop_guard.disarmed = true;
-                    let stop_reason = reason_atom.unwrap_or_else(|| "shutdown".to_owned());
-                    if stop_reason == "normal" {
+                    if reason_atom.as_deref() == Some("normal") {
                         return Ok(());
                     }
-                    return Err(ProcessExit::shutdown(stop_reason));
+                    if let Some(atom) = reason_atom {
+                        return Err(SupExit::Atom(atom));
+                    }
+                    return Err(SupExit::Term(reason_term));
                 }
 
                 // Find the child entry matching `exited_pid`; ignore unrelated linked processes!
@@ -7575,7 +8179,7 @@ fn run_supervisor<H: SupHost>(
                             shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
                         }
                         drop_guard.disarmed = true;
-                        return Err(ProcessExit::shutdown("shutdown"));
+                        return Err(SupExit::Atom("shutdown".to_owned()));
                     }
                     continue;
                 }
@@ -7590,7 +8194,7 @@ fn run_supervisor<H: SupHost>(
                         shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
                     }
                     drop_guard.disarmed = true;
-                    return Err(ProcessExit::shutdown("shutdown"));
+                    return Err(SupExit::Atom("shutdown".to_owned()));
                 }
 
                 // Determine group range to shut down (in reverse) and restart (in forward order).
@@ -7670,7 +8274,7 @@ fn run_supervisor<H: SupHost>(
                 shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
             }
             drop_guard.disarmed = true;
-            return Err(ProcessExit::shutdown("shutdown"));
+            return Err(SupExit::Atom("shutdown".to_owned()));
         }
         if matches!(spec.strategy, SupervisorStrategy::OneForAll) {
             for idx in restart_range.rev() {
@@ -7682,6 +8286,9 @@ fn run_supervisor<H: SupHost>(
         // `try_again_restart` to itself, so an earlier parent exit or call goes first.
         while let Some(delivery) = host.sup_try_recv() {
             stashed.extend(SupDeferred::from_delivery(delivery));
+        }
+        while let Ok(cmd) = inbox.commands.try_recv() {
+            stashed.push_back(SupDeferred::Command(cmd));
         }
         stashed.push_back(SupDeferred::RetryRestart {
             id: entries[failed_idx].child.id.clone(),
@@ -8393,15 +9000,25 @@ impl Node {
 
     /// Returns a typed [`crate::grain_host::SyncGrainRef`] for `id` (`feature = "grains"`).
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// Returns [`crate::grain_host::GrainError::InvalidKey`] if `G::GRAIN_TYPE` is invalid.
+    /// Enforces the 255-byte BEAM atom limit on `G::GRAIN_TYPE` at compile time.
+    /// Cannot panic at runtime for any valid `GRAIN_TYPE`.
     #[cfg(feature = "grains")]
+    #[must_use]
     pub fn sync_grain<G: crate::grain_host::SyncGrainSpec>(
         &self,
         id: &<G::Key as crate::grain_host::GrainId>::Ref<'_>,
-    ) -> Result<crate::grain_host::SyncGrainRef<G>, crate::grain_host::GrainError> {
-        self.grain_host().sync_grain::<G>(id)
+    ) -> crate::grain_host::SyncGrainRef<G> {
+        const {
+            assert!(
+                G::GRAIN_TYPE.len() <= 255,
+                "SyncGrainSpec::GRAIN_TYPE must fit within the 255-byte BEAM atom limit"
+            );
+        }
+        self.grain_host()
+            .sync_grain::<G>(id)
+            .expect("SyncGrainSpec::GRAIN_TYPE must be a valid <= 255-byte UTF-8 atom")
     }
 
     /// Registers an asynchronous [`crate::grain_host::GrainSpec`] backed by `store`
@@ -8413,20 +9030,6 @@ impl Node {
     /// registered as another kind of grain, or reminder rehydration fails.
     #[cfg(all(feature = "grains", feature = "tokio"))]
     pub fn register_grain<G: crate::grain_host::GrainSpec>(
-        &self,
-        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
-    ) -> Result<(), crate::grain_host::GrainError> {
-        self.grain_host().register_grain::<G>(store)
-    }
-
-    /// Blocking alias for [`Self::register_grain`] (`features = ["grains", "tokio"]`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or already
-    /// registered as another kind of grain, or reminder rehydration fails.
-    #[cfg(all(feature = "grains", feature = "tokio"))]
-    pub fn register_grain_blocking<G: crate::grain_host::GrainSpec>(
         &self,
         store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
     ) -> Result<(), crate::grain_host::GrainError> {
@@ -8455,30 +9058,23 @@ impl Node {
     ///
     /// # Panics
     ///
-    /// Panics only if `G::GRAIN_TYPE` exceeds the 255-byte BEAM atom limit.
+    /// Enforces the 255-byte BEAM atom limit on `G::GRAIN_TYPE` at compile time.
+    /// Cannot panic at runtime for any valid `GRAIN_TYPE`.
     #[cfg(all(feature = "grains", feature = "tokio"))]
     #[must_use]
     pub fn grain<G: crate::grain_host::GrainSpec>(
         &self,
         id: &<G::Key as crate::grain_host::GrainId>::Ref<'_>,
     ) -> crate::grain_host::GrainRef<G> {
+        const {
+            assert!(
+                G::GRAIN_TYPE.len() <= 255,
+                "GrainSpec::GRAIN_TYPE must fit within the 255-byte BEAM atom limit"
+            );
+        }
         self.grain_host()
             .grain::<G>(id)
             .expect("GrainSpec::GRAIN_TYPE must be a valid <= 255-byte UTF-8 atom")
-    }
-
-    /// Blocking alias for [`Self::grain`] (`features = ["grains", "tokio"]`).
-    ///
-    /// # Panics
-    ///
-    /// Panics only if `G::GRAIN_TYPE` exceeds the 255-byte BEAM atom limit.
-    #[cfg(all(feature = "grains", feature = "tokio"))]
-    #[must_use]
-    pub fn grain_blocking<G: crate::grain_host::GrainSpec>(
-        &self,
-        id: &<G::Key as crate::grain_host::GrainId>::Ref<'_>,
-    ) -> crate::grain_host::GrainRef<G> {
-        self.grain::<G>(id)
     }
 
     /// Calls a dynamically-typed or BEAM-implemented (`dreamvm_grain` / `DreamVM.Grain`) grain
@@ -8504,6 +9100,29 @@ impl Node {
             .await
     }
 
+    /// Synchronous blocking twin of [`Self::call_dynamic_grain`]
+    /// (`features = ["grains", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] on invalid key, codec error, timeout, or target failure.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub fn call_dynamic_grain_blocking<K, Req, Resp>(
+        &self,
+        grain_type: &str,
+        id: &K::Ref<'_>,
+        req: &Req,
+        timeout: Duration,
+    ) -> Result<Resp, crate::grain_host::GrainError>
+    where
+        K: crate::grain_host::GrainId,
+        Req: crate::grain_host::GrainCodec,
+        Resp: crate::grain_host::GrainCodec,
+    {
+        self.grain_host()
+            .call_dynamic_grain_blocking::<K, Req, Resp>(grain_type, id, req, timeout)
+    }
+
     /// Sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain
     /// (`features = ["grains", "tokio"]`).
     ///
@@ -8525,13 +9144,33 @@ impl Node {
             .cast_dynamic_grain::<K, Msg>(grain_type, id, msg)
     }
 
-    /// Attaches a distributed [`dreamvm_cluster::CoreDreamNode`] to this VM's [`crate::grain_host::GrainHost`],
-    /// enabling cross-node consistent-hash arbitration, residence caching, quorum lease fencing,
-    /// and live grain teleportation (`features = ["grains", "cluster"]`).
+    /// Evicts any live local activation for `key` and purges its persisted state and reminders
+    /// synchronously (`feature = "grains"`).
     ///
     /// # Errors
     ///
-    /// Returns [`crate::grain_host::GrainError`] if spawning the cluster grain endpoint fails.
+    /// Returns [`crate::grain_host::GrainError`] on invalid key, timeout, or storage failure.
+    #[cfg(feature = "grains")]
+    pub fn evict_and_purge_grain_blocking(
+        &self,
+        key: &crate::grain_host::GrainKey,
+        timeout: Duration,
+    ) -> Result<bool, crate::grain_host::GrainError> {
+        crate::blocking::run(|| {
+            self.grain_host()
+                .evict_and_purge_grain_blocking(key, timeout)
+        })
+    }
+
+    /// Attaches a distributed [`dreamvm_cluster::CoreDreamNode`] to this VM's [`crate::grain_host::GrainHost`].
+    ///
+    /// Prefer [`crate::embedded_node::NamedVm::enable_cluster_grains`] on the high-level SDK surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] if `core_node` belongs to a different VM or
+    /// spawning the cluster grain endpoint fails.
+    #[doc(hidden)]
     #[cfg(all(feature = "grains", feature = "cluster"))]
     pub async fn enable_grain_cluster(
         &self,
@@ -8541,6 +9180,13 @@ impl Node {
         Arc<dreamvm_cluster::grain_dist::ClusterGrainCoordinator>,
         crate::grain_host::GrainError,
     > {
+        if !Arc::ptr_eq(core_node.dir(), &self.core.inner.dir)
+            || !Arc::ptr_eq(core_node.atoms(), &self.core.inner.atoms)
+        {
+            return Err(crate::grain_host::GrainError::InvalidKey(
+                "CoreDreamNode belongs to a different VM instance".to_owned(),
+            ));
+        }
         self.grain_host()
             .enable_cluster_routing(self, core_node, configured_voters)
             .await
@@ -8969,7 +9615,7 @@ impl Node {
                         .decode_detached(&det)
                         .map_err(|e| CallError::decode(inner.owned_term(&det), e)),
                     Ok(Err(err)) => Err(err),
-                    Err(_) => Err(CallError::VmStopped),
+                    Err(err) => Err(CallError::WorkerUnavailable(err.to_string())),
                 };
                 outcomes.push(MultiCallOutcome {
                     destination,
@@ -9001,13 +9647,18 @@ impl Node {
                 receivers.push(rx);
             }
             let mut outcomes = Vec::with_capacity(dests.len());
-            for (destination, rx) in dests.into_iter().zip(receivers) {
-                let result = match rx.await {
-                    Ok(Ok(det)) => inner
-                        .decode_detached(&det)
-                        .map_err(|e| CallError::decode(inner.owned_term(&det), e)),
-                    Ok(Err(err)) => Err(err),
-                    Err(_) => Err(CallError::VmStopped),
+            for (destination, rx_res) in dests.into_iter().zip(receivers) {
+                let result = match rx_res {
+                    Err(err) => Err(CallError::from_spawn_blocking(err)),
+                    Ok(rx) => match rx.await {
+                        Ok(Ok(det)) => inner
+                            .decode_detached(&det)
+                            .map_err(|e| CallError::decode(inner.owned_term(&det), e)),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(CallError::from_spawn_blocking(
+                            crate::oneshot::SpawnBlockingError::Panicked,
+                        )),
+                    },
                 };
                 outcomes.push(MultiCallOutcome {
                     destination,
@@ -9125,7 +9776,7 @@ impl Node {
         wait: &mut ReadyWait<'_, '_>,
     ) -> Result<ProcessHandle, SpawnError> {
         let (init_gate, init_rx) = InitGate::new(wait.waker(self));
-        let (core_spec, wait_init, init_timeout) = spec.into_core_spec(self.clone(), init_gate);
+        let (core_spec, wait_init, init_timeout) = spec.into_core_spec(self.clone(), init_gate)?;
         let core = self
             .core
             .spawn_process(core_spec)
@@ -9168,7 +9819,7 @@ impl Node {
         let node = self.clone();
         crate::oneshot::spawn_blocking_async(move || node.spawn_process_inner(spec))
             .await
-            .map_err(|_| SpawnError::VmStopped)?
+            .map_err(SpawnError::from_spawn_blocking)?
     }
 
     fn spawn_process_monitored_inner<H>(
@@ -9181,7 +9832,14 @@ impl Node {
             .prepare_birth_monitor()
             .map_err(|e| self.map_spawn_error(e))?;
         let (init_gate, init_rx) = InitGate::new(wait.waker(self));
-        let (core_spec, wait_init, init_timeout) = spec.into_core_spec(self.clone(), init_gate);
+        let (core_spec, wait_init, init_timeout) =
+            match spec.into_core_spec(self.clone(), init_gate) {
+                Ok(parts) => parts,
+                Err(err) => {
+                    watcher.abort_before_spawn();
+                    return Err(err);
+                }
+            };
         let core = match self.core.spawn_process_with_monitor(core_spec, Some(entry)) {
             Ok(h) => h,
             Err(e) => {
@@ -9238,7 +9896,7 @@ impl Node {
         let node = self.clone();
         crate::oneshot::spawn_blocking_async(move || node.spawn_process_monitored_inner(spec))
             .await
-            .map_err(|_| SpawnError::VmStopped)?
+            .map_err(SpawnError::from_spawn_blocking)?
     }
 
     fn spawn_service_monitored_inner(
@@ -9294,7 +9952,7 @@ impl Node {
         let node = self.clone();
         crate::oneshot::spawn_blocking_async(move || node.spawn_service_monitored_inner(spec))
             .await
-            .map_err(|_| SpawnError::VmStopped)?
+            .map_err(SpawnError::from_spawn_blocking)?
     }
 
     fn spawn_service_inner(&self, spec: ServiceSpec) -> Result<ProcessHandle, SpawnError> {
@@ -9319,7 +9977,7 @@ impl Node {
         let node = self.clone();
         crate::oneshot::spawn_blocking_async(move || node.spawn_service_inner(spec))
             .await
-            .map_err(|_| SpawnError::VmStopped)?
+            .map_err(SpawnError::from_spawn_blocking)?
     }
 
     /// Spawns a single-instance [`TypedGenServer`] value synchronously.
@@ -9350,7 +10008,7 @@ impl Node {
             spawn_typed_service_inner(&node, Placement::default(), None, move |_ctx| Ok(service))
         })
         .await
-        .map_err(|_| SpawnError::VmStopped)?
+        .map_err(SpawnError::from_spawn_blocking)?
     }
 
     /// Spawns a single-instance [`TypedGenServer`] value synchronously under `name`.
@@ -9401,7 +10059,7 @@ impl Node {
             )
         })
         .await
-        .map_err(|_| SpawnError::VmStopped)?
+        .map_err(SpawnError::from_spawn_blocking)?
     }
 
     /// Spawns a single-instance [`TypedHibernate`] value synchronously.
@@ -9440,7 +10098,7 @@ impl Node {
             })
         })
         .await
-        .map_err(|_| SpawnError::VmStopped)?
+        .map_err(SpawnError::from_spawn_blocking)?
     }
 
     fn spawn_supervisor_with_parent(
@@ -9462,17 +10120,13 @@ impl Node {
             return Err(SpecError::VmStopped);
         }
         if let Some(ref sup_name) = spec.name {
-            if sup_name.as_str() == "undefined" {
-                return Err(SpecError::NameRegistrationFailed(
-                    sup_name.as_str().to_owned(),
-                ));
+            if sup_name == "undefined" || Atom::from_utf8(sup_name.as_bytes()).is_err() {
+                return Err(SpecError::NameRegistrationFailed(sup_name.clone()));
             }
-            if let Some(existing) = self.core.whereis(sup_name.as_str())
+            if let Some(existing) = self.core.whereis(sup_name)
                 && existing.is_alive()
             {
-                return Err(SpecError::NameRegistrationFailed(
-                    sup_name.as_str().to_owned(),
-                ));
+                return Err(SpecError::NameRegistrationFailed(sup_name.clone()));
             }
         }
 
@@ -9490,50 +10144,91 @@ impl Node {
         let sup_name_opt = spec.name.clone();
         let node_for_sup = self.clone();
         #[cfg(feature = "fiber")]
-        let mut proc_spec = ProcessSpec::fiber(move |fiber| {
-            run_supervisor(
-                fiber,
-                node_for_sup,
-                parent_raw,
-                spec,
-                tracker_for_fiber,
-                inbox,
-                startup_tx,
-            )
-        })
-        .trap_exit(true)
-        .stack_size(256 * 1024);
+        let core_spec = {
+            let mut proc_spec = ProcessSpec::fiber(move |fiber| {
+                match run_supervisor(
+                    fiber,
+                    node_for_sup,
+                    parent_raw,
+                    spec,
+                    tracker_for_fiber,
+                    inbox,
+                    startup_tx,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(SupExit::Atom(atom)) => Err(ProcessExit::shutdown(atom)),
+                    Err(SupExit::Term(term)) => fiber.exit_self(term),
+                }
+            })
+            .trap_exit(true)
+            .stack_size(256 * 1024);
+            if let Some(name) = sup_name_opt {
+                proc_spec = proc_spec.named(name);
+            }
+            if let Some(p_raw) = parent_raw {
+                proc_spec.initial_link = Some(ProcessLink::Raw(p_raw));
+            }
+            let (core_spec, _, _) = proc_spec
+                .into_core_spec(self.clone(), InitGate::noop())
+                .map_err(|err| SpecError::SpawnFailed(err.to_string()))?;
+            core_spec
+        };
         #[cfg(not(feature = "fiber"))]
-        let mut proc_spec = ProcessSpec::thread(move |mut tctx| {
-            tctx.ready();
-            run_supervisor(
-                &mut tctx,
-                node_for_sup,
-                parent_raw,
-                spec,
-                tracker_for_fiber,
-                inbox,
-                startup_tx,
-            )
-        })
-        .trap_exit(true);
-
-        if let Some(name) = sup_name_opt {
-            proc_spec = proc_spec.registered(name);
-        }
-        if let Some(p_raw) = parent_raw {
-            proc_spec.initial_link = Some(p_raw);
-        }
-
-        let (core_spec, _, _) = proc_spec.into_core_spec(self.clone(), InitGate::noop());
+        let core_spec = {
+            let node_for_exit = node_for_sup.clone();
+            let mut core_spec = CoreProcessSpec::thread_detached(move |raw_tctx| {
+                let mut tctx = ThreadCtx {
+                    inner: raw_tctx,
+                    node: node_for_sup.clone(),
+                    init_gate: InitGate::noop(),
+                };
+                match run_supervisor(
+                    &mut tctx,
+                    node_for_sup,
+                    parent_raw,
+                    spec,
+                    tracker_for_fiber,
+                    inbox,
+                    startup_tx,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(SupExit::Atom(atom)) => {
+                        let id = node_for_exit.core.inner.atoms.intern(&atom);
+                        Err(DetachedTerm::immediate(RawWord::atom(id)))
+                    }
+                    Err(SupExit::Term(term)) => {
+                        let det = node_for_exit
+                            .core
+                            .inner
+                            .encode_detached(&term)
+                            .unwrap_or_else(|_| {
+                                DetachedTerm::immediate(RawWord::atom(
+                                    node_for_exit.core.inner.atoms.intern("shutdown"),
+                                ))
+                            });
+                        Err(det)
+                    }
+                }
+            })
+            .trap_exit(true);
+            if let Some(name) = sup_name_opt {
+                core_spec = core_spec.named(name);
+            }
+            if let Some(p_raw) = parent_raw {
+                core_spec = core_spec.link_to(p_raw);
+            }
+            core_spec
+        };
         let core_spec = core_spec.with_initial_call("dreamvm_native", "supervisor", 0);
         let core_handle = self.core.spawn_process(core_spec).map_err(|e| match e {
             CoreSpawnError::VmStopped => SpecError::VmStopped,
             CoreSpawnError::NameRegistrationFailed(n) => SpecError::NameRegistrationFailed(n),
             CoreSpawnError::ProcessLimitReached => SpecError::ProcessLimitReached,
-            CoreSpawnError::ThreadPoolExhausted
-            | CoreSpawnError::ThreadSpawnFailed { .. }
-            | CoreSpawnError::InitFailed(_) => SpecError::VmStopped,
+            CoreSpawnError::ThreadPoolExhausted => {
+                SpecError::SpawnFailed("OS thread pool exhausted".to_owned())
+            }
+            CoreSpawnError::ThreadSpawnFailed { message, .. } => SpecError::SpawnFailed(message),
+            CoreSpawnError::InitFailed(reason) => SpecError::SpawnFailed(reason),
         })?;
         let sup_raw_pid = core_handle.raw_pid();
 
@@ -9560,7 +10255,13 @@ impl Node {
                 }
                 Err(err)
             }
-            Err(_) => Err(SpecError::VmStopped),
+            Err(_) => {
+                if self.core.inner.stopped.load(Ordering::Acquire) {
+                    Err(SpecError::VmStopped)
+                } else {
+                    Err(SpecError::StartupAborted)
+                }
+            }
         }
     }
 
@@ -9588,7 +10289,7 @@ impl Node {
         let node = self.clone();
         crate::oneshot::spawn_blocking_async(move || node.spawn_supervisor_with_parent(spec, None))
             .await
-            .map_err(|_| SpecError::VmStopped)?
+            .map_err(|err| SpecError::WorkerUnavailable(err.to_string()))?
     }
 
     /// Spawns a [`SupervisorSpec`] linked to `parent` synchronously so `parent` exiting cascades
@@ -9609,9 +10310,7 @@ impl Node {
         }
         let raw = erly_pid_to_local_raw_word(&parent, inner.node_atom.as_str(), inner.creation())
             .ok_or(SpecError::ParentNotLocal { pid: parent })?;
-        let handle = crate::blocking::run(|| self.spawn_supervisor_with_parent(spec, Some(raw)))?;
-        self.shutdown_track.record_top_supervisor(handle.clone());
-        Ok(handle)
+        crate::blocking::run(|| self.spawn_supervisor_with_parent(spec, Some(raw)))
     }
 
     /// Async twin of [`Self::spawn_supervisor_linked_blocking`].
@@ -9632,13 +10331,11 @@ impl Node {
         let raw = erly_pid_to_local_raw_word(&parent, inner.node_atom.as_str(), inner.creation())
             .ok_or(SpecError::ParentNotLocal { pid: parent })?;
         let node = self.clone();
-        let handle = crate::oneshot::spawn_blocking_async(move || {
+        crate::oneshot::spawn_blocking_async(move || {
             node.spawn_supervisor_with_parent(spec, Some(raw))
         })
         .await
-        .map_err(|_| SpecError::VmStopped)??;
-        self.shutdown_track.record_top_supervisor(handle.clone());
-        Ok(handle)
+        .map_err(|err| SpecError::WorkerUnavailable(err.to_string()))?
     }
 
     /// Loads raw `.beam` module bytes into the running VM (`feature = "beam-core"`).
@@ -9721,18 +10418,21 @@ impl Node {
 
     /// Evaluates `module:function(args)` on an isolated `.beam` runner synchronously.
     ///
+    /// `args` may be a homogeneous slice, array, or `Vec` of any [`BeamEncode`] type
+    /// (`&[T]`, `&[T; N]`, `[T; N]`, `Vec<T>`, `&Vec<T>`) or a heterogeneous tuple
+    /// (`()`, `(a0,)`, ..., up to 16-tuples).
+    ///
     /// # Errors
     ///
     /// Returns [`EvalError`] on undef, exception, timeout, or codec error.
-    pub fn eval_blocking<A, Resp>(
+    pub fn eval_blocking<A: ?Sized, Resp>(
         &self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs<A>,
         timeout: Duration,
     ) -> Result<Resp, EvalError>
     where
-        A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
         #[cfg(not(feature = "beam-core"))]
@@ -9752,72 +10452,139 @@ impl Node {
                     source,
                 }
             })?;
+            let n = &self.core.inner;
+            if n.stopped.load(Ordering::Acquire) {
+                return Err(EvalError::VmStopped);
+            }
+            if matches!(
+                n.backend,
+                crate::core_host::homes::CorePoolBackend::Native(_)
+            ) {
+                return Err(EvalError::Unavailable);
+            }
+            let packed = args
+                .encode_eval_args(
+                    &n.atoms,
+                    Some(&n.resources),
+                    Some(&n.nodes),
+                    &n.node_atom,
+                    n.creation(),
+                )
+                .map_err(EvalError::Encode)?;
+            drop(args);
             crate::blocking::run(|| {
-                let n = &self.core.inner;
-                let mut slabs = Vec::with_capacity(args.len());
-                for a in args {
-                    slabs.push(
-                        encode_to_detached_slab_with_node(
-                            a,
-                            Arc::clone(&n.atoms),
-                            Some(Arc::clone(&n.resources)),
-                            Some(&n.nodes),
-                            &n.node_atom,
-                            n.creation(),
-                        )
-                        .map_err(EvalError::Encode)?,
-                    );
-                }
-                let reply_slab = self
+                let slab = self
                     .core
-                    .eval_slab_blocking(module, function, &slabs, timeout)?;
-                let scratch = TurnByteScratch::new();
-                reply_slab
-                    .with_turn_read(&[], |read, root| {
-                        let dec = TurnDecoder::new(read, &n.atoms, &scratch)
-                            .with_local_node(&n.node_atom, n.creation())
-                            .with_shared_cold_table(&n.resources)
-                            .with_node_table(&n.nodes)
-                            .with_vm_arcs(&n.atoms, Some(&n.resources), Some(&n.nodes));
-                        Resp::decode_beam(&dec, root)
-                    })
-                    .map_err(|error| EvalError::Decode {
-                        source: OwnedTerm::from_vm_slab(
-                            reply_slab,
-                            Arc::clone(&n.atoms),
-                            Some(Arc::clone(&n.resources)),
-                            Some(Arc::clone(&n.nodes)),
-                            n.node_atom.clone(),
-                            n.creation(),
-                        ),
-                        error,
-                    })
+                    .eval_packed_blocking(module, function, &packed, timeout)?;
+                let reply = ImportReply {
+                    slab,
+                    atoms: Arc::clone(&n.atoms),
+                    resources: Some(Arc::clone(&n.resources)),
+                    nodes: Some(Arc::clone(&n.nodes)),
+                    local_node: n.node_atom.clone(),
+                    creation: n.creation(),
+                };
+                match decode_import_reply::<Resp>(reply) {
+                    Ok(val) => Ok(val),
+                    Err(ImportError::ResultDecode(f)) => Err(EvalError::ResultDecode(f)),
+                    Err(_) => Err(EvalError::VmStopped),
+                }
             })
         }
     }
 
     /// Evaluates `module:function(args)` asynchronously on an isolated `.beam` runner.
     ///
+    /// Borrowed arguments (`&[T]`, `&str`, tuples containing references) encode synchronously
+    /// into a detached argument pack before returning the future, so no `'static` bound is needed.
+    ///
     /// # Errors
     ///
     /// Returns [`EvalError`] on undef, exception, timeout, or codec error.
-    pub async fn eval<A, Resp>(
+    pub fn eval<A: ?Sized, Resp>(
         &self,
         module: &str,
         function: &str,
-        args: Vec<A>,
+        args: impl EvalArgs<A>,
         timeout: Duration,
-    ) -> Result<Resp, EvalError>
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
     where
-        A: BeamEncode + Send + 'static,
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
-        let node = self.clone();
         let m = module.to_owned();
         let f = function.to_owned();
-        crate::oneshot::spawn_blocking_async(move || node.eval_blocking(&m, &f, &args, timeout))
-            .await
-            .map_err(|_| EvalError::VmStopped)?
+        let prep: Result<ImportArgPack, EvalError> = {
+            #[cfg(not(feature = "beam-core"))]
+            {
+                let _ = &args;
+                Err(EvalError::Unavailable)
+            }
+            #[cfg(feature = "beam-core")]
+            {
+                if let Err(source) = Atom::from_utf8(module.as_bytes()) {
+                    Err(EvalError::InvalidModuleName {
+                        name: module.to_owned(),
+                        source,
+                    })
+                } else if let Err(source) = Atom::from_utf8(function.as_bytes()) {
+                    Err(EvalError::InvalidFunctionName {
+                        name: function.to_owned(),
+                        source,
+                    })
+                } else {
+                    let n = &self.core.inner;
+                    if n.stopped.load(Ordering::Acquire) {
+                        Err(EvalError::VmStopped)
+                    } else if matches!(
+                        n.backend,
+                        crate::core_host::homes::CorePoolBackend::Native(_)
+                    ) {
+                        Err(EvalError::Unavailable)
+                    } else {
+                        args.encode_eval_args(
+                            &n.atoms,
+                            Some(&n.resources),
+                            Some(&n.nodes),
+                            &n.node_atom,
+                            n.creation(),
+                        )
+                        .map_err(EvalError::Encode)
+                    }
+                }
+            }
+        };
+        drop(args);
+        let node = self.clone();
+        async move {
+            #[cfg(not(feature = "beam-core"))]
+            {
+                let _ = (node, m, f, timeout);
+                prep.map(|_| unreachable!("unavailable returned above"))
+            }
+            #[cfg(feature = "beam-core")]
+            {
+                let packed = prep?;
+                crate::oneshot::spawn_blocking_async(move || {
+                    let n = &node.core.inner;
+                    let slab = node.core.eval_packed_blocking(&m, &f, &packed, timeout)?;
+                    let reply = ImportReply {
+                        slab,
+                        atoms: Arc::clone(&n.atoms),
+                        resources: Some(Arc::clone(&n.resources)),
+                        nodes: Some(Arc::clone(&n.nodes)),
+                        local_node: n.node_atom.clone(),
+                        creation: n.creation(),
+                    };
+                    match decode_import_reply::<Resp>(reply) {
+                        Ok(val) => Ok(val),
+                        Err(ImportError::ResultDecode(f)) => Err(EvalError::ResultDecode(f)),
+                        Err(_) => Err(EvalError::VmStopped),
+                    }
+                })
+                .await
+                .map_err(|err| EvalError::WorkerUnavailable(err.to_string()))?
+            }
+        }
     }
 
     /// Evaluates `module:function(args)` synchronously on an isolated `.beam`
@@ -9928,183 +10695,64 @@ impl Node {
             node.eval_bounded_blocking(&m, &f, &args, budget)
         })
         .await
-        .map_err(|_| BoundedEvalError::Eval(EvalError::VmStopped))?
+        .map_err(|err| BoundedEvalError::Eval(EvalError::WorkerUnavailable(err.to_string())))?
     }
 
     /// Evaluates a parsed [`Mfa`] synchronously on an isolated `.beam` runner.
     ///
+    /// Validates `args.arity() == target.arity` before encoding any argument.
+    /// Accepts both homogeneous slices/arrays/vectors and heterogeneous tuples (`()`, `(a0,)`, ...).
+    ///
     /// # Errors
     ///
     /// Returns [`EvalError`] on arity mismatch, undef, exception, timeout, or codec error.
-    pub fn eval_mfa_blocking<A, Resp>(
+    pub fn eval_mfa_blocking<A: ?Sized, Resp>(
         &self,
-        target: &Mfa,
-        args: &[A],
+        target: impl core::borrow::Borrow<Mfa>,
+        args: impl EvalArgs<A>,
         timeout: Duration,
     ) -> Result<Resp, EvalError>
     where
-        A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
-        if args.len() != target.arity as usize {
+        let mfa = target.borrow();
+        let got = args.arity();
+        if got != mfa.arity as usize {
             return Err(EvalError::ArityMismatch {
-                module: target.module.as_str().to_owned(),
-                function: target.function.as_str().to_owned(),
-                expected: target.arity,
-                got: args.len() as u32,
+                module: mfa.module.as_str().to_owned(),
+                function: mfa.function.as_str().to_owned(),
+                expected: mfa.arity,
+                got: got as u32,
             });
         }
-        self.eval_blocking(
-            target.module.as_str(),
-            target.function.as_str(),
-            args,
-            timeout,
-        )
+        self.eval_blocking(mfa.module.as_str(), mfa.function.as_str(), args, timeout)
     }
 
     /// Async twin of [`Self::eval_mfa_blocking`].
     ///
+    /// Validates `args.arity() == target.arity` before encoding any argument, and encodes
+    /// borrowed arguments synchronously before awaiting (no `'static` bound required).
+    ///
     /// # Errors
     ///
     /// Returns [`EvalError`] on arity mismatch, undef, exception, timeout, or codec error.
-    pub async fn eval_mfa<A, Resp>(
-        &self,
-        target: &Mfa,
-        args: Vec<A>,
-        timeout: Duration,
-    ) -> Result<Resp, EvalError>
-    where
-        A: BeamEncode + Send + 'static,
-        Resp: for<'a> BeamDecode<'a> + Send + 'static,
-    {
-        if args.len() != target.arity as usize {
-            return Err(EvalError::ArityMismatch {
-                module: target.module.as_str().to_owned(),
-                function: target.function.as_str().to_owned(),
-                expected: target.arity,
-                got: args.len() as u32,
-            });
-        }
-        self.eval(
-            target.module.as_str(),
-            target.function.as_str(),
-            args,
-            timeout,
-        )
-        .await
-    }
-
-    /// Evaluates a [`Mfa`] synchronously on a crash-isolated `.beam` helper process using
-    /// a heterogeneous [`BeamCohortEncode`](dreamvm_nif::BeamCohortEncode) tuple (`()`, `(a0,)`,
-    /// ..., up to 16-tuples).
-    ///
-    /// `Args::ARITY` is validated against `target.arity` **before** encoding a single word,
-    /// and all arguments pack into one `SPACE_DETACHED` multi-root slab (or inline stack words
-    /// for `<= 8` immediates).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EvalError`] on arity mismatch, undef, uncaught exception, timeout,
-    /// encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
-    pub fn eval_args_blocking<Resp, Args>(
+    pub fn eval_mfa<A: ?Sized, Resp>(
         &self,
         target: impl core::borrow::Borrow<Mfa>,
-        cohort: Args,
-        timeout: Duration,
-    ) -> Result<Resp, EvalError>
-    where
-        Args: dreamvm_nif::BeamCohortEncode,
-        Resp: for<'a> BeamDecode<'a>,
-    {
-        let mfa = target.borrow();
-        if Args::ARITY != mfa.arity as usize {
-            return Err(EvalError::ArityMismatch {
-                module: mfa.module.as_str().to_owned(),
-                function: mfa.function.as_str().to_owned(),
-                expected: mfa.arity,
-                got: Args::ARITY as u32,
-            });
-        }
-        #[cfg(not(feature = "beam-core"))]
-        {
-            let _ = (cohort, timeout);
-            Err(EvalError::Unavailable)
-        }
-        #[cfg(feature = "beam-core")]
-        {
-            let n = &self.core.inner;
-            if n.stopped.load(Ordering::Acquire) {
-                return Err(EvalError::VmStopped);
-            }
-            if matches!(
-                n.backend,
-                crate::core_host::homes::CorePoolBackend::Native(_)
-            ) {
-                return Err(EvalError::Unavailable);
-            }
-            let packed = ImportArgPack::from_cohort(
-                &cohort,
-                &n.atoms,
-                Some(&n.resources),
-                Some(&n.nodes),
-                &n.node_atom,
-                n.creation(),
-            )
-            .map_err(EvalError::Encode)?;
-            drop(cohort);
-            crate::blocking::run(|| {
-                let slab = self.core.eval_packed_blocking(
-                    mfa.module.as_str(),
-                    mfa.function.as_str(),
-                    &packed,
-                    timeout,
-                )?;
-                let reply = ImportReply {
-                    slab,
-                    atoms: Arc::clone(&n.atoms),
-                    resources: Some(Arc::clone(&n.resources)),
-                    nodes: Some(Arc::clone(&n.nodes)),
-                    local_node: n.node_atom.clone(),
-                    creation: n.creation(),
-                };
-                match decode_import_reply::<Resp>(reply) {
-                    Ok(val) => Ok(val),
-                    Err(ImportError::ResultDecode(f)) => Err(EvalError::ResultDecode(f)),
-                    Err(_) => Err(EvalError::VmStopped),
-                }
-            })
-        }
-    }
-
-    /// Evaluates a [`Mfa`] asynchronously on a crash-isolated `.beam` helper process using
-    /// a heterogeneous [`BeamCohortEncode`](dreamvm_nif::BeamCohortEncode) tuple (`()`, `(a0,)`,
-    /// ..., up to 16-tuples).
-    ///
-    /// `Args::ARITY` is validated against `target.arity` **before** encoding a single word,
-    /// and borrowed arguments (`&str`, `&[u8]`, `&Fun<...>`) encode synchronously into a
-    /// single `SPACE_DETACHED` multi-root slab before awaiting (no `'static` bound required!).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EvalError`] on arity mismatch, undef, uncaught exception, timeout,
-    /// encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
-    pub fn eval_args<Resp, Args>(
-        &self,
-        target: impl core::borrow::Borrow<Mfa>,
-        cohort: Args,
+        args: impl EvalArgs<A>,
         timeout: Duration,
     ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
     where
-        Args: dreamvm_nif::BeamCohortEncode,
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
         let mfa = target.borrow().clone();
-        let prep: Result<ImportArgPack, EvalError> = if Args::ARITY != mfa.arity as usize {
+        let got = args.arity();
+        let prep: Result<ImportArgPack, EvalError> = if got != mfa.arity as usize {
             Err(EvalError::ArityMismatch {
                 module: mfa.module.as_str().to_owned(),
                 function: mfa.function.as_str().to_owned(),
                 expected: mfa.arity,
-                got: Args::ARITY as u32,
+                got: got as u32,
             })
         } else {
             #[cfg(not(feature = "beam-core"))]
@@ -10122,8 +10770,7 @@ impl Node {
                 ) {
                     Err(EvalError::Unavailable)
                 } else {
-                    ImportArgPack::from_cohort(
-                        &cohort,
+                    args.encode_eval_args(
                         &n.atoms,
                         Some(&n.resources),
                         Some(&n.nodes),
@@ -10134,7 +10781,7 @@ impl Node {
                 }
             }
         };
-        drop(cohort);
+        drop(args);
         let node = self.clone();
         async move {
             #[cfg(not(feature = "beam-core"))]
@@ -10168,7 +10815,7 @@ impl Node {
                     }
                 })
                 .await
-                .map_err(|_| EvalError::VmStopped)?
+                .map_err(|err| EvalError::WorkerUnavailable(err.to_string()))?
             }
         }
     }
@@ -10200,6 +10847,243 @@ impl Node {
         self.core.inner.verify_imports(declarations)
     }
 }
+
+// ============================================================================
+// `EvalArgs` Argument Packing Trait (`Node::eval` / `Node::eval_mfa`)
+// ============================================================================
+
+/// Marker for tuple-encoded heterogeneous arguments passed to [`Node::eval`] / [`Node::eval_mfa`].
+#[doc(hidden)]
+pub struct TupleEvalArgs;
+
+/// Arguments accepted by [`Node::eval`], [`Node::eval_blocking`], [`Node::eval_mfa`], and
+/// [`Node::eval_mfa_blocking`].
+///
+/// Implemented for homogeneous slices/arrays/vectors of any [`BeamEncode`] type (`&[T]`,
+/// `&[T; N]`, `[T; N]`, `Vec<T>`, `&Vec<T>`) as well as heterogeneous tuples (`()`, `(T0,)`,
+/// ..., up to 16-tuples).
+pub trait EvalArgs<Marker: ?Sized = Self> {
+    /// Number of arguments supplied by this value.
+    fn arity(&self) -> usize;
+
+    #[doc(hidden)]
+    fn encode_eval_args(
+        &self,
+        atoms: &Arc<dreamvm_core_word::AtomTable>,
+        resources: Option<&Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+        nodes: Option<&Arc<dreamvm_core_word::NodeIdentityTable>>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<ImportArgPack, CoreEncodeError>;
+}
+
+fn encode_slice_eval_args<T: BeamEncode>(
+    slice: &[T],
+    atoms: &Arc<dreamvm_core_word::AtomTable>,
+    resources: Option<&Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+    nodes: Option<&Arc<dreamvm_core_word::NodeIdentityTable>>,
+    local_node: &Atom,
+    creation: u32,
+) -> Result<ImportArgPack, CoreEncodeError> {
+    let mut builder = ImportArgBuilder::new(
+        slice.len(),
+        atoms,
+        resources.map(Arc::as_ref),
+        nodes.map(Arc::as_ref),
+        local_node,
+        creation,
+    );
+    for arg in slice {
+        builder.push_encode(arg)?;
+    }
+    builder.finish_encode()
+}
+
+impl<T: BeamEncode> EvalArgs<T> for &[T] {
+    fn arity(&self) -> usize {
+        self.len()
+    }
+
+    fn encode_eval_args(
+        &self,
+        atoms: &Arc<dreamvm_core_word::AtomTable>,
+        resources: Option<&Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+        nodes: Option<&Arc<dreamvm_core_word::NodeIdentityTable>>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<ImportArgPack, CoreEncodeError> {
+        encode_slice_eval_args(self, atoms, resources, nodes, local_node, creation)
+    }
+}
+
+impl<T: BeamEncode, const N: usize> EvalArgs<T> for &[T; N] {
+    fn arity(&self) -> usize {
+        N
+    }
+
+    fn encode_eval_args(
+        &self,
+        atoms: &Arc<dreamvm_core_word::AtomTable>,
+        resources: Option<&Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+        nodes: Option<&Arc<dreamvm_core_word::NodeIdentityTable>>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<ImportArgPack, CoreEncodeError> {
+        encode_slice_eval_args(
+            self.as_slice(),
+            atoms,
+            resources,
+            nodes,
+            local_node,
+            creation,
+        )
+    }
+}
+
+impl<T: BeamEncode, const N: usize> EvalArgs<T> for [T; N] {
+    fn arity(&self) -> usize {
+        N
+    }
+
+    fn encode_eval_args(
+        &self,
+        atoms: &Arc<dreamvm_core_word::AtomTable>,
+        resources: Option<&Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+        nodes: Option<&Arc<dreamvm_core_word::NodeIdentityTable>>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<ImportArgPack, CoreEncodeError> {
+        encode_slice_eval_args(
+            self.as_slice(),
+            atoms,
+            resources,
+            nodes,
+            local_node,
+            creation,
+        )
+    }
+}
+
+impl<T: BeamEncode> EvalArgs<T> for Vec<T> {
+    fn arity(&self) -> usize {
+        self.len()
+    }
+
+    fn encode_eval_args(
+        &self,
+        atoms: &Arc<dreamvm_core_word::AtomTable>,
+        resources: Option<&Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+        nodes: Option<&Arc<dreamvm_core_word::NodeIdentityTable>>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<ImportArgPack, CoreEncodeError> {
+        encode_slice_eval_args(
+            self.as_slice(),
+            atoms,
+            resources,
+            nodes,
+            local_node,
+            creation,
+        )
+    }
+}
+
+impl<T: BeamEncode> EvalArgs<T> for &Vec<T> {
+    fn arity(&self) -> usize {
+        self.len()
+    }
+
+    fn encode_eval_args(
+        &self,
+        atoms: &Arc<dreamvm_core_word::AtomTable>,
+        resources: Option<&Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+        nodes: Option<&Arc<dreamvm_core_word::NodeIdentityTable>>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<ImportArgPack, CoreEncodeError> {
+        encode_slice_eval_args(
+            self.as_slice(),
+            atoms,
+            resources,
+            nodes,
+            local_node,
+            creation,
+        )
+    }
+}
+
+impl EvalArgs<TupleEvalArgs> for () {
+    fn arity(&self) -> usize {
+        0
+    }
+
+    fn encode_eval_args(
+        &self,
+        atoms: &Arc<dreamvm_core_word::AtomTable>,
+        resources: Option<&Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+        nodes: Option<&Arc<dreamvm_core_word::NodeIdentityTable>>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<ImportArgPack, CoreEncodeError> {
+        ImportArgPack::from_cohort(
+            self,
+            atoms,
+            resources.map(Arc::as_ref),
+            nodes.map(Arc::as_ref),
+            local_node,
+            creation,
+        )
+    }
+}
+
+macro_rules! impl_tuple_eval_args {
+    ($($ty:ident),+ $(,)?) => {
+        impl<$($ty: BeamEncode),+> EvalArgs<TupleEvalArgs> for ($($ty,)+) {
+            fn arity(&self) -> usize {
+                <Self as dreamvm_nif::BeamCohortEncode>::ARITY
+            }
+
+            fn encode_eval_args(
+                &self,
+                atoms: &Arc<dreamvm_core_word::AtomTable>,
+                resources: Option<&Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+                nodes: Option<&Arc<dreamvm_core_word::NodeIdentityTable>>,
+                local_node: &Atom,
+                creation: u32,
+            ) -> Result<ImportArgPack, CoreEncodeError> {
+                ImportArgPack::from_cohort(
+                    self,
+                    atoms,
+                    resources.map(Arc::as_ref),
+                    nodes.map(Arc::as_ref),
+                    local_node,
+                    creation,
+                )
+            }
+        }
+    };
+}
+
+impl_tuple_eval_args!(T0);
+impl_tuple_eval_args!(T0, T1);
+impl_tuple_eval_args!(T0, T1, T2);
+impl_tuple_eval_args!(T0, T1, T2, T3);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4, T5);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4, T5, T6);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4, T5, T6, T7);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4, T5, T6, T7, T8);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
+impl_tuple_eval_args!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
+impl_tuple_eval_args!(
+    T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14
+);
+impl_tuple_eval_args!(
+    T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15
+);
 
 // ============================================================================
 // `#[beam_module]` Import Host Implementations (`Node`, `AsyncCtx`, `ThreadCtx`)
@@ -10234,7 +11118,7 @@ impl ImportArgumentEncoder for Node {
 impl BlockingImportHost for Node {
     fn invoke_import_blocking(
         &self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
         timeout: Duration,
     ) -> Result<ImportReply, ImportError> {
@@ -10272,7 +11156,7 @@ impl BlockingImportHost for Node {
 impl AsyncImportHost for Node {
     fn invoke_import_async(
         &self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
         timeout: Duration,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
@@ -10282,7 +11166,7 @@ impl AsyncImportHost for Node {
                 node.invoke_import_blocking(registration, args, timeout)
             })
             .await
-            .map_err(|_| ImportError::VmStopped)?
+            .map_err(|err| ImportError::WorkerUnavailable(err.to_string()))?
         }
     }
 }
@@ -10334,30 +11218,24 @@ impl PrepareProcessImportHost for AsyncCtx {
 }
 
 impl AsyncProcessImportHost for AsyncCtx {
-    fn invoke_process_import(
+    async fn invoke_process_import(
         &mut self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
-    ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
+    ) -> Result<ImportReply, ImportError> {
         self.init_gate.mark_ready();
-        async move {
-            #[cfg(not(feature = "beam-core"))]
-            {
-                let _ = (registration, args);
-                Err(ImportError::Unavailable)
-            }
-            #[cfg(feature = "beam-core")]
-            {
-                let reply = self
-                    .inner
-                    .apply_packed_caught::<OwnedTerm>(
-                        registration.module,
-                        registration.function,
-                        &args,
-                    )
-                    .await;
-                process_import_reply(&self.node, registration, reply)
-            }
+        #[cfg(not(feature = "beam-core"))]
+        {
+            let _ = (registration, args);
+            Err(ImportError::Unavailable)
+        }
+        #[cfg(feature = "beam-core")]
+        {
+            let reply = self
+                .inner
+                .apply_packed_caught::<OwnedTerm>(registration.module, registration.function, &args)
+                .await;
+            process_import_reply(&self.node, registration, reply)
         }
     }
 }
@@ -10387,7 +11265,7 @@ impl PrepareProcessImportHost for ThreadCtx<'_, '_> {
 impl BlockingProcessImportHost for ThreadCtx<'_, '_> {
     fn invoke_process_import(
         &mut self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
     ) -> Result<ImportReply, ImportError> {
         self.init_gate.mark_ready();
@@ -10403,7 +11281,7 @@ impl BlockingProcessImportHost for ThreadCtx<'_, '_> {
 #[cfg(feature = "beam-core")]
 pub(crate) fn process_import_reply_pub(
     node: &Node,
-    registration: &'static BeamImportRegistration,
+    registration: &'static BeamModuleImportDeclaration,
     reply: Result<OwnedTerm, EvalError>,
 ) -> Result<ImportReply, ImportError> {
     process_import_reply(node, registration, reply)
@@ -10412,7 +11290,7 @@ pub(crate) fn process_import_reply_pub(
 /// An `#[import(process)]` reply from a same-pid `apply_caught`.
 fn process_import_reply(
     node: &Node,
-    registration: &'static BeamImportRegistration,
+    registration: &'static BeamModuleImportDeclaration,
     reply: Result<OwnedTerm, EvalError>,
 ) -> Result<ImportReply, ImportError> {
     #[cfg(not(feature = "beam-core"))]
@@ -10425,15 +11303,12 @@ fn process_import_reply(
         #[cfg(not(feature = "beam-core"))]
         Err(_) => return Err(ImportError::Unavailable),
     };
-    let slab = encode_to_detached_slab_with_node(
-        &value,
-        Arc::clone(&n.atoms),
-        Some(Arc::clone(&n.resources)),
-        Some(&n.nodes),
-        &n.node_atom,
-        n.creation(),
-    )
-    .map_err(ImportError::Encode)?;
+    let slab = match value.into_slab() {
+        Some(slab) => slab,
+        None => {
+            unreachable!("freshly decoded OwnedTerm from apply_packed_caught is uniquely owned")
+        }
+    };
     Ok(ImportReply {
         slab,
         atoms: Arc::clone(&n.atoms),
@@ -10447,7 +11322,7 @@ fn process_import_reply(
 #[cfg(feature = "beam-core")]
 fn map_eval_to_import_error(
     err: EvalError,
-    registration: &'static BeamImportRegistration,
+    registration: &'static BeamModuleImportDeclaration,
 ) -> ImportError {
     match err {
         EvalError::Unavailable => ImportError::Unavailable,
@@ -10468,6 +11343,7 @@ fn map_eval_to_import_error(
         EvalError::Encode(e) => ImportError::Encode(e),
         EvalError::Decode { error, .. } => ImportError::Decode(error),
         EvalError::ResultDecode(f) => ImportError::ResultDecode(f),
+        EvalError::WorkerUnavailable(msg) => ImportError::WorkerUnavailable(msg),
     }
 }
 
@@ -10489,8 +11365,11 @@ pub struct VmConfig {
     #[cfg(feature = "beam-core")]
     start_applications: Vec<String>,
     /// Primary `logger` level a project manifest or `DREAMVM_LOG_LEVEL` selected.
-    #[cfg(feature = "beam-core")]
+    #[cfg(any(feature = "beam-core", feature = "logging"))]
     logger_level: Option<String>,
+    /// Ring capacity for the VM-owned logging backend (`[logging].ring_capacity`).
+    #[cfg(feature = "logging")]
+    log_ring_capacity: Option<usize>,
     #[cfg(feature = "beam-core")]
     runtime_bundle: Option<RuntimeBundle>,
     #[cfg(feature = "beam-core")]
@@ -10521,8 +11400,10 @@ impl VmConfig {
             plain_arguments: Vec::new(),
             #[cfg(feature = "beam-core")]
             start_applications: Vec::new(),
-            #[cfg(feature = "beam-core")]
+            #[cfg(any(feature = "beam-core", feature = "logging"))]
             logger_level: None,
+            #[cfg(feature = "logging")]
+            log_ring_capacity: None,
             #[cfg(feature = "beam-core")]
             runtime_bundle: None,
             #[cfg(feature = "beam-core")]
@@ -10533,13 +11414,6 @@ impl VmConfig {
     }
 
     /// Sets the local node name (e.g. `"app@127.0.0.1"`).
-    #[must_use]
-    pub fn named_node(mut self, name: impl Into<String>) -> Self {
-        self.core = self.core.node_name(name);
-        self
-    }
-
-    /// Sets the local node name.
     #[must_use]
     pub fn node_name(mut self, name: impl Into<String>) -> Self {
         self.core = self.core.node_name(name);
@@ -11110,9 +11984,14 @@ impl VmConfig {
             if !eff.start_apps.is_empty() {
                 cfg = cfg.start_applications(eff.start_apps.iter().cloned());
             }
-            if is_non_default("logging.level") {
-                cfg.logger_level = Some(eff.log_level.clone());
-            }
+        }
+        #[cfg(any(feature = "beam-core", feature = "logging"))]
+        if is_non_default("logging.level") {
+            cfg.logger_level = Some(eff.log_level.clone());
+        }
+        #[cfg(feature = "logging")]
+        if is_non_default("logging.ring_capacity") {
+            cfg.log_ring_capacity = Some(eff.log_ring_capacity);
         }
 
         Ok(cfg)
@@ -11711,7 +12590,8 @@ fn boot_failure(reason: OwnedTerm) -> crate::boot_error::BootExecError {
         };
     }
     BootExecError::Script(Box::new(std::io::Error::other(format!(
-        "application boot failed: {reason:?}"
+        "application boot failed: {}",
+        reason.display_limited(1024)
     ))))
 }
 
@@ -11753,6 +12633,19 @@ impl Vm {
         if let Some(ref policy) = config.child_commands {
             child_cleanup = install_child_commands(config.core.env_store(), policy, false)
                 .map_err(|e| BootError::Beam(Box::new(BeamBootError::child_commands(e))))?;
+        }
+
+        #[cfg(feature = "beam-core")]
+        if config.force_native_only
+            && (!config.start_applications.is_empty()
+                || !config.library_dirs.is_empty()
+                || config.runtime_bundle.is_some()
+                || config.app_bundle.is_some()
+                || !config.embedded_archives.is_empty())
+        {
+            return Err(BootError::Beam(Box::new(BeamBootError::application_boot(
+                crate::boot_error::BootExecError::Script(Box::new(EvalError::Unavailable)),
+            ))));
         }
 
         #[cfg(feature = "beam-core")]
@@ -11834,6 +12727,20 @@ impl Vm {
             CoreVm::start(config.core)?
         };
         let core_node = core_vm.node().clone();
+        #[cfg(feature = "logging")]
+        if let Some(backend) = core_node.inner.logging_backend() {
+            let threshold = config
+                .logger_level
+                .as_deref()
+                .and_then(crate::logging::Threshold::from_atom_name)
+                .unwrap_or_else(|| backend.primary_level());
+            let capacity = config
+                .log_ring_capacity
+                .unwrap_or(crate::logging::ring::DEFAULT_CAPACITY);
+            if config.logger_level.is_some() || config.log_ring_capacity.is_some() {
+                backend.configure(capacity, threshold);
+            }
+        }
         let node = Node {
             core: core_node,
             max_threads,
@@ -12333,7 +13240,7 @@ mod embedded_archive_tests {
         );
         let sum: i64 = vm
             .node()
-            .eval_blocking("arith", "add", &[19_i64, 23_i64], Duration::from_secs(5))
+            .eval_blocking("arith", "add", [19_i64, 23_i64], Duration::from_secs(5))
             .expect("arith:add/2 must resolve from EmbeddedArchive code path");
         assert_eq!(sum, 42);
     }

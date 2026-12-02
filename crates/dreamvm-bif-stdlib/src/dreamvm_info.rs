@@ -1,26 +1,22 @@
-//! `dreamvm:build_info/0` and `dreamvm:resource_info/0,1`: the first-party
-//! observability functions that read process-wide registries.
+//! `dreamvm:build_info/0`: the first-party observability function that reads
+//! the process-wide build provenance registry.
 //!
 //! The `dreamvm` namespace is not an OTP module; pure-BEAM code never calls it,
-//! so no differential oracle applies. Both functions describe the linked
-//! executable rather than one VM, which is why they live beside the other
-//! stateless BIFs and answer identically on every VM in the process:
+//! so no differential oracle applies. `build_info/0` describes the linked
+//! executable rather than one VM, which is why it lives beside the other
+//! stateless BIFs and answers identically on every VM in the process:
 //!
 //! - `build_info/0` projects the provenance that a `dreamvm build` executable
 //!   stamps through `dreamvm_cli::register_build_info`. A plain binary reports
 //!   `generated => false`, `undefined` provenance fields, and empty lists.
-//! - `resource_info/0,1` project the live counts of the resource types
-//!   registered through `#[resource]`.
 //!
-//! `dreamvm_native:info/0,1` and `dreamvm:blocking_pool_info/0` need VM state
-//! and are owned by the runtime crates.
+//! `dreamvm_native:info/0,1`, `dreamvm_native:resource_info/0,1`, and
+//! `dreamvm:blocking_pool_info/0` are owned by the runtime crates.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv};
 use dreamvm_core_word::RawWord;
-use dreamvm_resources::{
-    ApplicationBuildInfo, NativeCrate, build_info, resource_info_all, resource_info_one,
-};
+use dreamvm_resources::{ApplicationBuildInfo, NativeCrate, build_info};
 
 /// A binary term, or `undefined` when the provenance field is unavailable.
 fn optional_binary(
@@ -152,54 +148,8 @@ fn dreamvm_build_info<'call>(
     }
 }
 
-/// `dreamvm:resource_info/0`: live counts per registered resource label.
-///
-/// stability: candidate
-#[bif(module = "dreamvm", name = "resource_info", arity = 0)]
-fn dreamvm_resource_info_all<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    _args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let counts = resource_info_all();
-    let res = (|| -> Result<RawWord, BifErr> {
-        let mut pairs = Vec::with_capacity(counts.len());
-        for (name, count) in counts {
-            pairs.push((env.intern_atom(name)?, env.alloc_u64(count as u64)));
-        }
-        env.alloc_map_from_pairs(&pairs)
-    })();
-    match res {
-        Ok(w) => env.ret_raw(w),
-        Err(e) => BifRet::err(e),
-    }
-}
-
-/// `dreamvm:resource_info/1`: one label's live count, or `undefined`.
-///
-/// stability: candidate
-#[bif(module = "dreamvm", name = "resource_info", arity = 1)]
-fn dreamvm_resource_info_one<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let Some(name) = args.first().and_then(|name| env.atom_str(name.raw())) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    match resource_info_one(&name) {
-        Some(count) => {
-            let w = env.alloc_u64(count as u64);
-            env.ret_raw(w)
-        }
-        None => env.ret_atom_str("undefined"),
-    }
-}
-
 /// Link anchor retaining the `dreamvm:*` registrations in the assembled VM.
 pub(crate) fn link_anchor() -> usize {
-    let entries = [
-        dreamvm_build_info_shim as *const (),
-        dreamvm_resource_info_all_shim as *const (),
-        dreamvm_resource_info_one_shim as *const (),
-    ];
+    let entries = [dreamvm_build_info_shim as *const ()];
     core::hint::black_box(entries).len()
 }

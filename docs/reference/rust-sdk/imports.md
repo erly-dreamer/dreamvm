@@ -110,9 +110,9 @@ further than the top-level wrapper does.
 At startup, `node.verify_beam_module_exports()` checks every linked
 `#[beam_module]` inventory declaration against the loaded `CodeServer` exports,
 returning `BeamExportVerificationError` if any module, function, or arity is
-missing. Dynamic heterogeneous calls use
-`node.eval_args(&mfa!("mod", "fun", 2), (arg0, arg1), timeout).await`, which
-checks `Mfa.arity` before encoding argument words.
+missing. Dynamic heterogeneous calls pass a tuple directly to
+`node.eval_mfa(&mfa!("mod", "fun", 2), (arg0, arg1), timeout).await` (via
+`EvalArgs`), which checks `Mfa.arity` before encoding argument words.
 
 ## Choose a call mode
 
@@ -152,10 +152,11 @@ let result: i64 = node.eval_mfa_blocking(&absolute, &[-42_i64], std::time::Durat
 ```
 
 `eval_mfa` and `eval_mfa_blocking` check the MFA's arity against the argument
-count first; a mismatch returns `EvalError::Undef` without running anything.
-The async forms take their arguments as an owned `Vec`; the blocking forms take
-a slice. All arguments of one `eval` call share a Rust type; use `eval_args`,
-`OwnedTerm`, or a typed import when argument types differ.
+count first; a mismatch returns `EvalError::ArityMismatch` without running
+anything. Both async and blocking forms accept any `EvalArgs` implementation:
+slices (`&[T]`), arrays (`[T; N]`), `Vec<T>`, or heterogeneous tuples `()`
+through 16 elements `(A0, A1, ...)`. Pass `((x, y),)` for a single 2-tuple
+argument.
 
 If BEAM code raises, the helper exits and the caller receives
 `EvalError::Raised { class, reason }`. When the target is not exported, the
@@ -164,7 +165,8 @@ function is `Raised`. On timeout, DREAM kills the helper and returns
 `EvalError::Timeout`. A module or function name that cannot be a BEAM atom
 returns `EvalError::InvalidModuleName` or `EvalError::InvalidFunctionName`
 before dispatch. A return value that does not decode returns
-`EvalError::Decode`, retaining the returned term in `source`.
+`EvalError::Decode`, retaining the returned term in `source` (or
+`EvalError::ResultDecode` for typed cohort calls).
 
 ### Isolated calls from a fiber
 

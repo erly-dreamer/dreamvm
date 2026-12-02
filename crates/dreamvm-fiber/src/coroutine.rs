@@ -364,6 +364,22 @@ impl PinnedCoroutine {
     where
         F: FnOnce(&mut Fiber<'_>) -> Result<(), ProcessExit> + Send + 'static,
     {
+        Self::from_owned_body(build, move |mut fiber| body(&mut fiber))
+    }
+
+    /// Construct a stackful coroutine from a closure taking [`Fiber`] by value.
+    ///
+    /// Requests smaller than 64 KiB are raised to 64 KiB; requests exceeding the
+    /// addressable range fail with [`std::io::ErrorKind::InvalidInput`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if `build.stack_bytes` is out of range or OS
+    /// stack mapping allocation fails.
+    pub fn from_owned_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
+    where
+        F: FnOnce(Fiber<'_>) -> Result<(), ProcessExit> + Send + 'static,
+    {
         if build.stack_bytes > MAX_STACK_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -378,8 +394,8 @@ impl PinnedCoroutine {
             let first = channel::take_resume();
             debug_assert!(matches!(first, FiberResume::Start));
             let host = take_installed_host(&body_host_slot);
-            let mut fiber = Fiber::new(yielder, host);
-            match body(&mut fiber) {
+            let fiber = Fiber::new(yielder, host);
+            match body(fiber) {
                 Ok(()) => FiberTerminal::Normal,
                 Err(exit) if exit.reason_atom == "normal" => FiberTerminal::Normal,
                 Err(exit) => match Atom::from_utf8(exit.reason_atom.as_bytes()) {

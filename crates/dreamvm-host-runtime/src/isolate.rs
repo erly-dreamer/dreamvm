@@ -229,6 +229,18 @@ pub struct IsolateFuelBudget {
     pub window: Duration,
 }
 
+impl IsolateFuelBudget {
+    /// Creates a fuel budget granting up to `max_reds` reductions per call or window.
+    #[must_use]
+    pub fn new(max_reds: u64) -> Self {
+        Self {
+            reds_per_slice: max_reds.clamp(1, 4_000) as u32,
+            max_reds_per_window: max_reds,
+            window: Duration::from_millis(10),
+        }
+    }
+}
+
 impl Default for IsolateFuelBudget {
     fn default() -> Self {
         Self {
@@ -237,6 +249,50 @@ impl Default for IsolateFuelBudget {
             window: Duration::from_millis(10),
         }
     }
+}
+
+/// Errors returned when evaluating a BEAM call inside a sandboxed isolate.
+#[derive(Debug, thiserror::Error)]
+pub enum IsolateEvalError {
+    /// Underlying isolate execution or fuel-stepping error.
+    #[error("isolate execution failed: {0}")]
+    Boot(#[from] IsolateBootError),
+    /// Call metadata (module/function name or arity) is invalid.
+    #[error("invalid isolate call input: {0}")]
+    InvalidInput(String),
+    /// Encoding Rust call arguments into BEAM terms failed.
+    #[error("failed to encode isolate call arguments: {0}")]
+    Encode(#[from] dreamvm_nif::core_codec::CoreEncodeError),
+    /// Decoding the BEAM return value into the target Rust type failed.
+    #[error("failed to decode isolate return value: {0}")]
+    Decode(#[from] dreamvm_nif::core_codec::CoreDecodeError),
+    /// The called BEAM function terminated with an uncaught exception or exit signal.
+    #[error("isolate call raised {class}:{reason:?}")]
+    Exception {
+        /// Erlang exception class (`"error"`, `"exit"`, or `"throw"`).
+        class: String,
+        /// Exception reason term.
+        reason: EtfTerm,
+    },
+}
+
+/// Typed result of stepping a sandboxed isolate under a finite reduction fuel budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypedIsolateOutcome<T> {
+    /// The watched entry call returned a value before exhausting fuel.
+    Completed(T),
+    /// All runnable processes inside the isolate reached quiescence.
+    Idle {
+        /// Reductions consumed during this tranche.
+        consumed_reds: u64,
+    },
+    /// Preempted cleanly at a turn boundary after exhausting fuel.
+    FuelExhausted {
+        /// Reductions consumed before preemption.
+        consumed_reds: u64,
+    },
+    /// Isolate terminated due to `erlang:halt` or memory quota policy.
+    Terminated(IsolateExitReason),
 }
 
 /// Terminal reason when a sandboxed isolate exits or is killed by its resource policy.
@@ -1690,6 +1746,388 @@ impl VmIsolate {
         self.isolate_state().map(|st| st.config.id)
     }
 
+    /// Validates a signed `.beam` envelope (inline `"DRMSIG01" || sig[64]` trailer or detached
+    /// signature) against this isolate's active [`CodeLoadPolicy`] before interning atoms or
+    /// loading the module.
+    ///
+    /// # Errors
+    /// Returns [`IsolateBootError`] if the envelope is malformed, rejected by [`CodeLoadPolicy`],
+    /// or fails bytecode validation / `-on_load`.
+    pub fn load_signed_beam_envelope(
+        &mut self,
+        envelope: &[u8],
+    ) -> Result<String, IsolateBootError> {
+        let raw_beam = if envelope.len() > 72
+            && &envelope[envelope.len() - 72..envelope.len() - 64] == ED25519_BEAM_TRAILER_MAGIC
+        {
+            &envelope[..envelope.len() - 72]
+        } else {
+            envelope
+        };
+        let (mod_name, _md5) = dreamvm_core_code::beam_loader::probe_beam_module_meta(raw_beam)
+            .map_err(|e| IsolateBootError::BeamLoad {
+                label: "<signed_beam>".to_owned(),
+                detail: format!("{e:?}"),
+            })?;
+        let mod_atom = self.atoms().lookup(&mod_name).unwrap_or(u32::MAX);
+        if let Err(reason) = self
+            .code_server()
+            .check_code_load_policy(mod_atom, &mod_name, envelope)
+        {
+            return Err(IsolateBootError::BeamLoad {
+                label: mod_name,
+                detail: reason.to_owned(),
+            });
+        }
+        self.load_bytes(raw_beam, &mod_name)
+    }
+
+    /// Spawns `module:function(args...)` using typed `ScriptCallArgs` and decodes the return value
+    /// directly via `BeamDecode`, enforcing `max_reds` reduction fuel.
+    ///
+    /// # Errors
+    /// Returns [`IsolateEvalError`] on invalid inputs, argument encode failure, return decode
+    /// failure, uncaught BEAM exception, or internal execution failure.
+    pub fn eval_typed_with_fuel<Args, R>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &Args,
+        max_reds: u64,
+    ) -> Result<TypedIsolateOutcome<R>, IsolateEvalError>
+    where
+        Args: crate::script_sandbox::ScriptCallArgs,
+        R: for<'a> dreamvm_nif::core_codec::BeamDecode<'a>,
+    {
+        if module.is_empty() || module.chars().count() > 255 {
+            return Err(IsolateEvalError::InvalidInput(format!(
+                "invalid module atom {module:?}"
+            )));
+        }
+        if function.is_empty() || function.chars().count() > 255 {
+            return Err(IsolateEvalError::InvalidInput(format!(
+                "invalid function atom {function:?}"
+            )));
+        }
+        let cs = self.code_server();
+        let atoms = Arc::clone(self.atoms());
+        let encode_and_detach =
+            || -> Result<Vec<dreamvm_core_actor::DetachedTerm>, IsolateEvalError> {
+                atoms.try_intern(module).map_err(|_| {
+                    IsolateEvalError::Encode(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit)
+                })?;
+                atoms.try_intern(function).map_err(|_| {
+                    IsolateEvalError::Encode(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit)
+                })?;
+                let mut owner = dreamvm_core_heap::region::RegionOwner::with_literals(
+                    256,
+                    64,
+                    cs.global_literals(),
+                );
+                let mut encode_err = None;
+                let result = owner.with_heap_mut(|heap| {
+                    let mut sink = dreamvm_nif::core_codec::HeapMutSink::new(heap, &atoms)
+                        .with_shared_cold_table(&cs.resources)
+                        .with_node_table(&cs.nodes);
+                    match args.encode_all(&mut sink) {
+                        Ok(words) => words,
+                        Err(err) => {
+                            encode_err = Some(err);
+                            Vec::new()
+                        }
+                    }
+                });
+                if let Some(err) = encode_err {
+                    return Err(IsolateEvalError::Encode(err));
+                }
+                let (mut words, ov) = result.ok_or(IsolateEvalError::Encode(
+                    dreamvm_nif::core_codec::CoreEncodeError::SystemLimit,
+                ))?;
+                if let Some(overflow) = ov {
+                    owner.absorb_overflow(overflow, 0, &mut words);
+                }
+                let mut det_args = Vec::with_capacity(words.len());
+                for w in words {
+                    det_args.push(dreamvm_core_actor::DetachedTerm::from_owner(&mut owner, w));
+                }
+                drop(owner);
+                Ok(det_args)
+            };
+        let det_args = if let Some(st) = self.isolate_state().cloned() {
+            match st.enter_scope(encode_and_detach) {
+                Ok(det_args) => {
+                    if st.quota_account.is_terminated_by_quota() {
+                        st.enter_scope(|| drop(det_args));
+                        return Ok(TypedIsolateOutcome::Terminated(
+                            IsolateExitReason::MemoryQuotaExceeded(
+                                st.quota_account.last_refusal_kind(),
+                            ),
+                        ));
+                    }
+                    det_args
+                }
+                Err(err) => {
+                    if st.quota_account.is_terminated_by_quota() {
+                        return Ok(TypedIsolateOutcome::Terminated(
+                            IsolateExitReason::MemoryQuotaExceeded(
+                                st.quota_account.last_refusal_kind(),
+                            ),
+                        ));
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            encode_and_detach()?
+        };
+
+        let pid = if let Some(st) = self.isolate_state().cloned() {
+            let p =
+                st.enter_scope(|| -> Result<dreamvm_core_word::RawWord, IsolateEvalError> {
+                    let sim = self.sim_cluster_mut().ok_or_else(|| {
+                        IsolateEvalError::InvalidInput(
+                            "sandboxed isolate requires single-scheduler mode".to_owned(),
+                        )
+                    })?;
+                    let pid = sim.spawn_beam_mfa(module, function, &det_args);
+                    drop(det_args);
+                    Ok(pid)
+                })?;
+            *st.pending_call_pid
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p);
+            p
+        } else {
+            let sim = self.sim_cluster_mut().ok_or_else(|| {
+                IsolateEvalError::InvalidInput(
+                    "sandboxed isolate requires single-scheduler mode".to_owned(),
+                )
+            })?;
+            let pid = sim.spawn_beam_mfa(module, function, &det_args);
+            drop(det_args);
+            pid
+        };
+        if let Some(sim) = self.sim_cluster_mut() {
+            sim.clear_halt_status();
+            sim.set_target_actor(Some(pid));
+        }
+
+        let step = self.drive_cluster_with_fuel(max_reds)?;
+        let clear_pending = || {
+            if let Some(st) = self.isolate_state() {
+                *st.pending_call_pid
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        };
+
+        match step {
+            ClusterFuelStep::QuotaTerminated { .. } => {
+                clear_pending();
+                if let Some(sim) = self.sim_cluster_mut() {
+                    sim.set_target_actor(None);
+                }
+                let kind = self
+                    .isolate_state()
+                    .and_then(|st| st.quota_account.last_refusal_kind());
+                Ok(TypedIsolateOutcome::Terminated(
+                    IsolateExitReason::MemoryQuotaExceeded(kind),
+                ))
+            }
+            ClusterFuelStep::Halted { status, .. } => {
+                clear_pending();
+                if let Some(sim) = self.sim_cluster_mut() {
+                    sim.set_target_actor(None);
+                }
+                Ok(TypedIsolateOutcome::Terminated(IsolateExitReason::Halted(
+                    status,
+                )))
+            }
+            ClusterFuelStep::FuelExhausted { consumed_reds } => {
+                Ok(TypedIsolateOutcome::FuelExhausted { consumed_reds })
+            }
+            ClusterFuelStep::TargetCompleted { .. } | ClusterFuelStep::Quiescent { .. } => {
+                let has_record = self
+                    .sim_cluster_ref()
+                    .is_some_and(|s| s.has_completed_record(pid));
+                if !has_record {
+                    let consumed_reds = match step {
+                        ClusterFuelStep::Quiescent { consumed_reds }
+                        | ClusterFuelStep::TargetCompleted { consumed_reds } => consumed_reds,
+                        _ => 0,
+                    };
+                    return Ok(TypedIsolateOutcome::Idle { consumed_reds });
+                }
+                clear_pending();
+                if let Some(sim) = self.sim_cluster_mut() {
+                    sim.set_target_actor(None);
+                }
+                let rec = self
+                    .sim_cluster_mut()
+                    .and_then(|sim| sim.take_completed_record(pid));
+                let Some(mut rec) = rec else {
+                    return Ok(TypedIsolateOutcome::Idle { consumed_reds: 0 });
+                };
+                if let Some(ret) = rec.normal_return.take() {
+                    let exported = ret.with_own_binaries();
+                    self.release_in_scope((rec, ret));
+                    let mut owner = dreamvm_core_heap::region::RegionOwner::with_literals(
+                        64,
+                        16,
+                        cs.global_literals(),
+                    );
+                    let word = exported.materialize_into(&mut owner);
+                    let scratch = dreamvm_nif::core_codec::TurnByteScratch::new();
+                    let decoded = owner
+                        .with_turn_read(word, |read, bw| {
+                            let dec =
+                                dreamvm_nif::core_codec::TurnDecoder::new(read, &atoms, &scratch)
+                                    .with_vm_arcs(&atoms, None, Some(&cs.nodes))
+                                    .with_shared_cold_table(&cs.resources)
+                                    .with_node_table(&cs.nodes);
+                            R::decode_beam(&dec, bw)
+                        })
+                        .ok_or(IsolateEvalError::Decode(
+                            dreamvm_nif::core_codec::CoreDecodeError::WrongType {
+                                expected: "valid BEAM term",
+                                actual: "unreadable term",
+                            },
+                        ))??;
+                    return Ok(TypedIsolateOutcome::Completed(decoded));
+                }
+                let (cls_atom, rsn_det) = rec.uncaught_exception.take().unwrap_or_else(|| {
+                    let reason = core::mem::replace(
+                        &mut rec.exit_reason,
+                        dreamvm_core_actor::DetachedTerm::immediate(RawWord::nil()),
+                    );
+                    (dreamvm_core_word::ATOM_EXIT, reason)
+                });
+                let class = atoms
+                    .resolve(cls_atom)
+                    .unwrap_or_else(|| "error".to_owned());
+                let exported = rsn_det.with_own_binaries();
+                self.release_in_scope((rec, rsn_det));
+                let mut owner = dreamvm_core_heap::region::RegionOwner::with_literals(
+                    64,
+                    16,
+                    cs.global_literals(),
+                );
+                let word = exported.materialize_into(&mut owner);
+                let reason = owner
+                    .with_turn_read(word, |read, _| {
+                        crate::core_vm::raw_word_to_etf_with_code(read, &atoms, Some(&cs), word)
+                    })
+                    .unwrap_or_else(|| EtfTerm::Atom(Atom::known("undefined")));
+                Err(IsolateEvalError::Exception { class, reason })
+            }
+        }
+    }
+
+    /// Spawns `module:function(args...)` with dynamic [`EtfTerm`] arguments and runs up to
+    /// `max_reds` reductions, validating module/function/argument atom-delta and memory quotas
+    /// inside the isolate scope before spawning.
+    ///
+    /// # Errors
+    /// Returns [`IsolateEvalError`] on invalid inputs, atom/memory quota rejection during
+    /// argument encoding, or internal execution failure.
+    pub fn eval_etf_with_fuel(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[EtfTerm],
+        max_reds: u64,
+    ) -> Result<IsolateOutcome, IsolateEvalError> {
+        if module.is_empty() || module.chars().count() > 255 {
+            return Err(IsolateEvalError::InvalidInput(format!(
+                "invalid module atom {module:?}"
+            )));
+        }
+        if function.is_empty() || function.chars().count() > 255 {
+            return Err(IsolateEvalError::InvalidInput(format!(
+                "invalid function atom {function:?}"
+            )));
+        }
+        let atoms = Arc::clone(self.atoms());
+        let lits = self.code_server().global_literals();
+        let prepare_args = || -> Result<Vec<dreamvm_core_actor::DetachedTerm>, IsolateEvalError> {
+            atoms.try_intern(module).map_err(|_| {
+                IsolateEvalError::Encode(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit)
+            })?;
+            atoms.try_intern(function).map_err(|_| {
+                IsolateEvalError::Encode(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit)
+            })?;
+            let mut det_args = Vec::with_capacity(args.len());
+            for arg in args {
+                let det = try_etf_to_detached_checked(&atoms, &lits, arg).ok_or(
+                    IsolateEvalError::Encode(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit),
+                )?;
+                det_args.push(det);
+            }
+            Ok(det_args)
+        };
+        let det_args = if let Some(st) = self.isolate_state().cloned() {
+            match st.enter_scope(prepare_args) {
+                Ok(det_args) => {
+                    if st.quota_account.is_terminated_by_quota() {
+                        st.enter_scope(|| drop(det_args));
+                        return Ok(IsolateOutcome::Terminated(
+                            IsolateExitReason::MemoryQuotaExceeded(
+                                st.quota_account.last_refusal_kind(),
+                            ),
+                        ));
+                    }
+                    det_args
+                }
+                Err(err) => {
+                    if st.quota_account.is_terminated_by_quota() {
+                        return Ok(IsolateOutcome::Terminated(
+                            IsolateExitReason::MemoryQuotaExceeded(
+                                st.quota_account.last_refusal_kind(),
+                            ),
+                        ));
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            prepare_args()?
+        };
+
+        let pid = if let Some(st) = self.isolate_state().cloned() {
+            let p =
+                st.enter_scope(|| -> Result<dreamvm_core_word::RawWord, IsolateEvalError> {
+                    let sim = self.sim_cluster_mut().ok_or_else(|| {
+                        IsolateEvalError::InvalidInput(
+                            "sandboxed isolate requires single-scheduler mode".to_owned(),
+                        )
+                    })?;
+                    let pid = sim.spawn_beam_mfa(module, function, &det_args);
+                    drop(det_args);
+                    Ok(pid)
+                })?;
+            *st.pending_call_pid
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p);
+            p
+        } else {
+            let sim = self.sim_cluster_mut().ok_or_else(|| {
+                IsolateEvalError::InvalidInput(
+                    "sandboxed isolate requires single-scheduler mode".to_owned(),
+                )
+            })?;
+            let pid = sim.spawn_beam_mfa(module, function, &det_args);
+            drop(det_args);
+            pid
+        };
+        if let Some(sim) = self.sim_cluster_mut() {
+            sim.clear_halt_status();
+            sim.set_target_actor(Some(pid));
+        }
+        self.step_fuel_internal(max_reds, Some(pid))
+            .map(|(outcome, _)| outcome)
+            .map_err(IsolateEvalError::from)
+    }
+
     /// Spawns `module:function(args...)` and runs up to `max_reds` reductions, preempting cleanly
     /// with [`IsolateOutcome::FuelExhausted`] if `max_reds` is exhausted before completion.
     ///
@@ -1705,13 +2143,39 @@ impl VmIsolate {
         args: &[EtfTerm],
         max_reds: u64,
     ) -> Result<IsolateOutcome, IsolateBootError> {
+        let atoms = Arc::clone(self.atoms());
+        let check_atoms = || {
+            atoms.try_intern(module).is_ok()
+                && atoms.try_intern(function).is_ok()
+                && args.iter().all(|arg| check_atoms_internable(&atoms, arg))
+        };
         let pid = if let Some(st) = self.isolate_state().cloned() {
+            let atoms_ok = st.enter_scope(check_atoms);
+            if !atoms_ok {
+                if st.quota_account.is_terminated_by_quota() {
+                    return Ok(IsolateOutcome::Terminated(
+                        IsolateExitReason::MemoryQuotaExceeded(
+                            st.quota_account.last_refusal_kind(),
+                        ),
+                    ));
+                }
+                return Ok(IsolateOutcome::Completed(ExecOutcome::Exception {
+                    class: "error".to_owned(),
+                    reason: EtfTerm::Atom(erly_symbols::Atom::known("system_limit")),
+                }));
+            }
             let p = st.enter_scope(|| self.spawn_background_beam_mfa(module, function, args));
             *st.pending_call_pid
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p);
             p
         } else {
+            if !check_atoms() {
+                return Ok(IsolateOutcome::Completed(ExecOutcome::Exception {
+                    class: "error".to_owned(),
+                    reason: EtfTerm::Atom(erly_symbols::Atom::known("system_limit")),
+                }));
+            }
             self.spawn_background_beam_mfa(module, function, args)
         };
         if let Some(sim) = self.sim_cluster_mut() {
@@ -2126,7 +2590,7 @@ fn format_forensic_etf(term: &EtfTerm) -> String {
 }
 
 // ============================================================================
-// Explicit Cross-Isolate `IsolateBridge` (`CapabilityChannel`)
+// Explicit Cross-Isolate `IsolateBridge`
 // ============================================================================
 
 /// Errors returned by [`IsolateEndpoint::send`] and [`IsolateEndpoint::deliver_next_to_registered`].
@@ -2157,9 +2621,6 @@ struct BridgeQueue {
     closed: AtomicBool,
     audit: Option<Arc<dyn AuditSink>>,
 }
-
-/// Explicit capability-granted cross-isolate channel endpoint alias.
-pub type CapabilityChannel = IsolateEndpoint;
 
 /// One directional/bidirectional endpoint of an explicit [`IsolateBridge`] capability channel.
 ///
@@ -2260,6 +2721,7 @@ impl IsolateEndpoint {
     /// # Errors
     /// Returns [`IsolateBridgeError`] if no target is registered under `registered_target` or if
     /// `dest_vm`'s atom/memory quota rejects materializing the message.
+    #[doc(hidden)]
     pub fn deliver_next_to_registered(
         &self,
         dest_vm: &mut VmIsolate,
@@ -2361,6 +2823,24 @@ fn check_atoms_internable(atoms: &AtomTable, term: &EtfTerm) -> bool {
         EtfTerm::Map(pairs) => pairs
             .iter()
             .all(|(k, v)| check_atoms_internable(atoms, k) && check_atoms_internable(atoms, v)),
+        EtfTerm::Export(exp) => {
+            atoms.try_intern(exp.module.as_str()).is_ok()
+                && atoms.try_intern(exp.function.as_str()).is_ok()
+        }
+        EtfTerm::NewFun(nf) => {
+            atoms.try_intern(nf.module.as_str()).is_ok()
+                && nf
+                    .free_vars
+                    .iter()
+                    .all(|fv| check_atoms_internable(atoms, fv))
+        }
+        EtfTerm::NativeRecord(rec) => {
+            atoms.try_intern(rec.module.as_str()).is_ok()
+                && atoms.try_intern(rec.name.as_str()).is_ok()
+                && rec.fields.iter().all(|(k, v)| {
+                    atoms.try_intern(k.as_str()).is_ok() && check_atoms_internable(atoms, v)
+                })
+        }
         _ => true,
     }
 }

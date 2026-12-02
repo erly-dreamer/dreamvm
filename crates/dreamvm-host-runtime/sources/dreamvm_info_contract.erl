@@ -1,6 +1,6 @@
 %% Contract probes for the `dreamvm:*` and `dreamvm_native:*` observability
-%% functions (`build_info/0`, `resource_info/0,1`, `blocking_pool_info/0`,
-%% `dreamvm_native:info/0,1`).
+%% functions (`build_info/0`, `blocking_pool_info/0`, `dreamvm_native:info/0,1`,
+%% `dreamvm_native:resource_info/0,1`).
 -module(dreamvm_info_contract).
 -export([build_info/0, build_info_dynamic/0, resource_info/0,
          resource_info_one/0, resource_info_badarg/0, blocking_pool_info/0,
@@ -37,16 +37,19 @@ check_build_info(Other) ->
     render(Other).
 
 resource_info() ->
-    case dreamvm:resource_info() of
-        #{info_probe := 7, info_idle := 0} -> <<"ok">>;
+    case dreamvm_native:resource_info() of
+        #{info_probe := #{live := 7, leaked_destructors := 0},
+          info_idle := #{live := 0, leaked_destructors := 0}} -> <<"ok">>;
         Other -> render(Other)
     end.
 
 resource_info_one() ->
-    case {dreamvm:resource_info(info_probe),
-          dreamvm:resource_info(info_idle),
-          dreamvm:resource_info(unregistered)} of
-        {7, 0, undefined} -> <<"ok">>;
+    case {dreamvm_native:resource_info(info_probe),
+          dreamvm_native:resource_info(info_idle),
+          dreamvm_native:resource_info(unregistered)} of
+        {#{live := 7, leaked_destructors := 0},
+         #{live := 0, leaked_destructors := 0},
+         undefined} -> <<"ok">>;
         Other -> render(Other)
     end.
 
@@ -128,7 +131,7 @@ all_badarg(_) -> false.
 
 resource_info_badarg() ->
     Rejected = [begin
-                    try dreamvm:resource_info(Arg) of
+                    try dreamvm_native:resource_info(Arg) of
                         Result -> {Arg, Result}
                     catch
                         error:badarg -> badarg

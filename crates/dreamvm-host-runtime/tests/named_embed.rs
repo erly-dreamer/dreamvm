@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::time::Duration;
 
 use dreamvm_cluster::{EpmdOwnership, EpmdStartError, EpmdStrategy};
-use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedNodeError, NamedVm};
+use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedNodeError, NamedVm};
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig, VmNodeExt};
 use erly_epmd::tokio::EpmdClient;
 use erly_symbols::NodeName;

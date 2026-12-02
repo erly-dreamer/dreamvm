@@ -13,7 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use dreamvm_cluster::{EpmdOwnership, EpmdStrategy};
-use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
 use dreamvm_host_runtime::{Delivery, ProcessSpec, ShutdownOutcome, Vm, VmConfig};
 use dreamvm_nif::Bytes;
 use erly_dist::tokio::{
@@ -127,7 +127,7 @@ fn fastest_ring_eval(vm: &Vm) -> (Duration, i64) {
         let started = Instant::now();
         let count: i64 = vm
             .node()
-            .eval_blocking("ring", "run", &[2_i64, 2000_i64], Duration::from_secs(5))
+            .eval_blocking("ring", "run", [2_i64, 2000_i64], Duration::from_secs(5))
             .expect("ring:run/2 must complete");
         let elapsed = started.elapsed();
         if attempt == 0 {

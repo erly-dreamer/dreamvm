@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-dreamvm = { path = "../../../crates/dreamvm", default-features = false, features = ["beam"] }
+dreamvm = { path = "../../../crates/dreamvm", default-features = false, features = ["beam-core"] }

@@ -67,7 +67,7 @@ fn dropping_the_body_kills_the_process() {
                 let target = pid.borrow().clone().expect("inner pid");
                 watcher.monitor(&target).expect("monitor inner");
                 // The monitor reaches the inner process before this message does.
-                watcher.send(&target, 1_i64).await.expect("send");
+                watcher.send(&target, 1_i64).expect("send");
                 drive_until(&mut inner, || received.get()).await;
                 drop(inner);
                 assert_eq!(down_reason(watcher, &target).await, "killed");
@@ -124,7 +124,7 @@ fn a_returning_body_exits_normal_and_a_panicking_one_is_killed() {
                     drive_until(&mut inner, || pid.borrow().is_some()).await;
                     let target = pid.borrow().clone().expect("inner pid");
                     watcher.monitor(&target).expect("monitor inner");
-                    watcher.send(&target, 1_i64).await.expect("send");
+                    watcher.send(&target, 1_i64).expect("send");
                     match (panics, inner.await) {
                         (false, Ok(answer)) => assert_eq!(answer, Some(42)),
                         (true, Err(ProcessScopeError::Panicked(message))) => {

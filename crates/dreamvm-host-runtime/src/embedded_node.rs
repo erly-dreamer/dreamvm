@@ -302,7 +302,7 @@ impl NamedVm {
     /// Returns [`NamedNodeError`] when the VM, EPMD, or the listener fails; a
     /// VM that booted is stopped first.
     pub async fn start(vm: VmConfig, node: NamedNodeConfig) -> Result<Self, NamedNodeError> {
-        let vm_cfg = vm.named_node(node.name.as_str());
+        let vm_cfg = vm.node_name(node.name.as_str());
         #[cfg(feature = "beam-core")]
         let vm_cfg = vm_cfg.with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec());
         let vm = Vm::start(vm_cfg).await?;
@@ -330,7 +330,7 @@ impl NamedVm {
     ///
     /// Panics when called from inside a Tokio runtime; use [`Self::start`] there.
     pub fn start_blocking(vm: VmConfig, node: NamedNodeConfig) -> Result<Self, NamedNodeError> {
-        let vm_cfg = vm.named_node(node.name.as_str());
+        let vm_cfg = vm.node_name(node.name.as_str());
         #[cfg(feature = "beam-core")]
         let vm_cfg = vm_cfg.with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec());
         let vm = Vm::start_blocking(vm_cfg)?;
@@ -405,7 +405,28 @@ impl NamedVm {
         self.node.cluster_members()
     }
 
+    /// Enables distributed grain routing, consistent-hash arbitration, residence caching, and live
+    /// handoffs on this distributed VM (`features = ["grains", "cluster", "tokio"]`).
+    /// Calling it again, or from several tasks at once, returns the same coordinator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] if spawning the cluster grain endpoint fails.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub async fn enable_cluster_grains(
+        &self,
+        configured_voters: impl IntoIterator<Item = NodeName>,
+    ) -> Result<
+        Arc<dreamvm_cluster::grain_dist::ClusterGrainCoordinator>,
+        crate::grain_host::GrainError,
+    > {
+        self.node()
+            .enable_grain_cluster(Arc::clone(&self.node), configured_voters)
+            .await
+    }
+
     /// Borrows the underlying [`CoreDreamNode`].
+    #[doc(hidden)]
     #[must_use]
     pub fn core_node(&self) -> &Arc<CoreDreamNode> {
         &self.node
@@ -555,7 +576,7 @@ async fn spawn_membership_service(vm: &Vm, node: Weak<CoreDreamNode>) -> Result<
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let _ = ctx.send(reply_to, (req_ref, members)).await;
+                    let _ = ctx.send(reply_to, (req_ref, members));
                 }
                 Ok(())
             })
@@ -875,7 +896,7 @@ impl VmCluster {
     /// [`Self::heal`] runs may still arrive afterwards.
     ///
     /// ```
-    /// # use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
+    /// # use dreamvm_host_runtime::embedded_node::{VmCluster, VmClusterConfig};
     /// # use dreamvm_host_runtime::VmConfig;
     /// # use erly_symbols::NodeName;
     /// # #[tokio::main]

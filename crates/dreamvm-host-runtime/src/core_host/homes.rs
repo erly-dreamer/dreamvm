@@ -518,6 +518,29 @@ impl ProcessDest {
     pub(crate) const fn named(name: String) -> Self {
         Self(ProcessDestRepr::Named(name))
     }
+
+    #[cfg(feature = "fiber")]
+    pub(crate) fn into_fiber_dest(self) -> FiberDest {
+        match self.0 {
+            ProcessDestRepr::RawPid(raw) => FiberDest::RawPid(raw),
+            ProcessDestRepr::Handle(handle) => FiberDest::VmPid {
+                raw_pid: handle.raw_pid(),
+                pid: handle.pid().clone(),
+                vm_id: handle.node.inner.vm_id,
+            },
+            ProcessDestRepr::VmPid {
+                vm_id,
+                raw_pid,
+                pid,
+            } => FiberDest::VmPid {
+                raw_pid,
+                pid,
+                vm_id,
+            },
+            ProcessDestRepr::Pid(pid) => FiberDest::Pid(pid),
+            ProcessDestRepr::Named(name) => FiberDest::Named(name),
+        }
+    }
 }
 
 impl From<FiberDest> for ProcessDest {
@@ -3058,6 +3081,7 @@ pub struct CoreThreadCtx<'a> {
     inner: Arc<CoreNodeInner>,
     owner: CoreResourceOwner,
     unread_stash: VecDeque<DetachedTerm>,
+    local_pdict: HashMap<String, DetachedTerm>,
 }
 
 impl CoreThreadCtx<'_> {
@@ -3079,6 +3103,100 @@ impl CoreThreadCtx<'_> {
     #[must_use]
     pub const fn resource_owner(&self) -> &CoreResourceOwner {
         &self.owner
+    }
+
+    /// `put(Key, Value)` with the atom `key` in this process's dictionary, the
+    /// one BEAM code applied on this pid reads; returns the previous value.
+    pub fn pdict_put<V, Prev>(&mut self, key: &str, val: &V) -> Result<Option<Prev>, CallError>
+    where
+        V: NifBeamEncode,
+        Prev: for<'turn> NifBeamDecode<'turn>,
+    {
+        #[cfg(feature = "beam-core")]
+        if !matches!(self.inner.backend, CorePoolBackend::Native(_)) {
+            let key_atom = Atom::from_utf8(key.as_bytes()).map_err(|_| {
+                CallError::Encode(dreamvm_nif::core_codec::CoreEncodeError::AtomTooLong)
+            })?;
+            let key_det = self
+                .inner
+                .encode_detached(&key_atom)
+                .map_err(CallError::Encode)?;
+            let val_det = self.inner.encode_detached(val).map_err(CallError::Encode)?;
+            let mut unread = Vec::with_capacity(self.unread_stash.len());
+            while let Some(m) = self.unread_stash.pop_front() {
+                unread.push(m);
+            }
+            let outcome = self.raw_ctx.apply_beam(
+                "erlang".to_owned(),
+                "put".to_owned(),
+                vec![key_det, val_det],
+                true,
+                unread,
+            );
+            match outcome {
+                Some(Ok(det)) => {
+                    if det.as_atom() == Some(dreamvm_core_word::ATOM_UNDEFINED) {
+                        return Ok(None);
+                    }
+                    return self
+                        .inner
+                        .decode_detached(&det)
+                        .map(Some)
+                        .map_err(|e| CallError::decode(self.inner.owned_term(&det), e));
+                }
+                Some(Err(_)) | None => {
+                    return Err(CallError::VmStopped);
+                }
+            }
+        }
+        let encoded = self.inner.encode_detached(val).map_err(CallError::Encode)?;
+        match self.local_pdict.insert(key.to_owned(), encoded) {
+            Some(old) => self
+                .inner
+                .decode_detached(&old)
+                .map(Some)
+                .map_err(|e| CallError::decode(self.inner.owned_term(&old), e)),
+            None => Ok(None),
+        }
+    }
+
+    /// `get(Key)` for the atom `key` in this process's dictionary.
+    pub fn pdict_get<V>(&mut self, key: &str) -> Result<Option<V>, CoreDecodeError>
+    where
+        V: for<'turn> NifBeamDecode<'turn>,
+    {
+        #[cfg(feature = "beam-core")]
+        if !matches!(self.inner.backend, CorePoolBackend::Native(_)) {
+            let Some(atom_id) = lookup_atom_existing(&self.inner.atoms, key) else {
+                return Ok(None);
+            };
+            let key_det = DetachedTerm::immediate(RawWord::atom(atom_id));
+            let mut unread = Vec::with_capacity(self.unread_stash.len());
+            while let Some(m) = self.unread_stash.pop_front() {
+                unread.push(m);
+            }
+            let outcome = self.raw_ctx.apply_beam(
+                "erlang".to_owned(),
+                "get".to_owned(),
+                vec![key_det],
+                true,
+                unread,
+            );
+            return match outcome {
+                Some(Ok(det)) => {
+                    if det.as_atom() == Some(dreamvm_core_word::ATOM_UNDEFINED) {
+                        Ok(None)
+                    } else {
+                        self.inner.decode_detached(&det).map(Some)
+                    }
+                }
+                Some(Err(_)) | None => Ok(None),
+            };
+        }
+        match self.local_pdict.get(key) {
+            Some(det) => self.inner.decode_detached(det).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Registers `name` for this OS-thread actor.
@@ -4704,8 +4822,16 @@ impl FiberCoroutine for StackfulFiberDriver {
                         };
                         next_resume = FiberResume::SendResult(res);
                     }
-                    FiberDesire::Call { dest, req, timeout } => {
+                    FiberDesire::Call {
+                        dest,
+                        req,
+                        deadline,
+                    } => {
                         self.notify_init_ready();
+                        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                            next_resume = FiberResume::CallResult(Err(FiberCallError::Timeout));
+                            continue;
+                        }
                         let target_raw = match self.resolve_fiber_dest(&dest) {
                             Ok(Some(raw)) => raw,
                             Ok(None) => {
@@ -4762,7 +4888,8 @@ impl FiberCoroutine for StackfulFiberDriver {
                             )));
                             continue;
                         }
-                        let deadline = dreamvm_core_actor::instant_after(timeout);
+                        let deadline = deadline
+                            .unwrap_or_else(|| dreamvm_core_actor::instant_after(Duration::MAX));
                         if self
                             .inner
                             .wake_queue
@@ -4815,6 +4942,13 @@ impl FiberCoroutine for StackfulFiberDriver {
                             target,
                             &reason,
                         ));
+                    }
+                    FiberDesire::ExitSelf { reason } => {
+                        let word = crate::sdk::copy_slab_onto_owner(raw_ctx.heap, &reason)
+                            .unwrap_or_else(|| {
+                                RawWord::atom(self.inner.atoms.intern("system_limit"))
+                            });
+                        return self.emit_raise_exit_step(raw_ctx.heap, word);
                     }
                     FiberDesire::TrapExit { enabled } => {
                         self.wait_state = StackfulWaitState::PendingTrapExit {
@@ -4925,7 +5059,14 @@ impl FiberCoroutine for StackfulFiberDriver {
                         }
                         #[cfg(feature = "beam-core")]
                         {
-                            let det_args = import_pack_to_detached_terms(&args).unwrap_or_default();
+                            let Some(det_args) = import_pack_to_detached_terms(&args) else {
+                                next_resume = FiberResume::ApplyResult(Err(
+                                    dreamvm_fiber::FiberApplyError::Encode(
+                                        dreamvm_nif::core_codec::CoreEncodeError::SystemLimit,
+                                    ),
+                                ));
+                                continue;
+                            };
                             let arity = det_args.len() as u32;
                             let deadline = dreamvm_core_actor::instant_after(timeout);
                             if matches!(self.inner.backend, CorePoolBackend::Native(_)) {
@@ -5093,6 +5234,11 @@ type AsyncFactoryFn = Box<
 type ThreadBodyFn =
     Box<dyn FnOnce(&mut CoreThreadCtx<'_>) -> Result<DetachedTerm, DetachedTerm> + Send + 'static>;
 type ThreadFinalizerFn = Box<dyn FnOnce() + Send + 'static>;
+type FiberFactoryFn = Box<
+    dyn FnOnce(Arc<CoreNodeInner>) -> Result<Box<dyn FiberCoroutine>, CoreSpawnError>
+        + Send
+        + 'static,
+>;
 
 enum CoreProcessSpecKind {
     Async(AsyncFactoryFn),
@@ -5100,7 +5246,7 @@ enum CoreProcessSpecKind {
         body: ThreadBodyFn,
         finalizer: Option<ThreadFinalizerFn>,
     },
-    Fiber(Box<dyn FnOnce(Arc<CoreNodeInner>) -> Box<dyn FiberCoroutine> + Send + 'static>),
+    Fiber(FiberFactoryFn),
 }
 
 /// Unified process specification builder for `CoreNode::spawn_process`.
@@ -5172,6 +5318,27 @@ impl CoreProcessSpec {
         }
     }
 
+    /// Builds a bounded OS-thread process specification returning an arbitrary detached exit reason.
+    #[cfg_attr(feature = "fiber", allow(dead_code))]
+    pub(crate) fn thread_detached<F>(body: F) -> Self
+    where
+        F: FnOnce(&mut CoreThreadCtx<'_>) -> Result<(), DetachedTerm> + Send + 'static,
+    {
+        Self {
+            registered_name: None,
+            initial_link: None,
+            initial_call: None,
+            trap_exit: false,
+            kind: CoreProcessSpecKind::Thread {
+                body: Box::new(move |ctx| match body(ctx) {
+                    Ok(()) => Ok(DetachedTerm::immediate(RawWord::atom(ATOM_OK))),
+                    Err(reason) => Err(reason),
+                }),
+                finalizer: None,
+            },
+        }
+    }
+
     /// Attaches a teardown finalizer to a `CoreProcessSpec::thread` spec.
     /// The finalizer executes synchronously before `DrainThreadIdle` releases
     /// the `ThreadTierPool` permit!
@@ -5197,12 +5364,12 @@ impl CoreProcessSpec {
             initial_call: None,
             trap_exit: false,
             kind: CoreProcessSpecKind::Fiber(Box::new(move |inner| {
-                Box::new(CoreFiberAdapter {
+                Ok(Box::new(CoreFiberAdapter {
                     cached_owner: None,
                     coro,
                     inner,
                     finished: None,
-                })
+                }))
             })),
         }
     }
@@ -5225,21 +5392,38 @@ impl CoreProcessSpec {
     where
         F: FnOnce(&mut dreamvm_fiber::Fiber<'_>) -> Result<(), ProcessExit> + Send + 'static,
     {
+        Self::stackful_fiber_owned_with_init(stack_bytes, on_init, move |mut fiber| {
+            body(&mut fiber)
+        })
+    }
+
+    #[cfg(feature = "fiber")]
+    pub(crate) fn stackful_fiber_owned_with_init<F>(
+        stack_bytes: usize,
+        on_init: Option<FiberInitCallback>,
+        body: F,
+    ) -> Self
+    where
+        F: FnOnce(dreamvm_fiber::Fiber<'_>) -> Result<(), ProcessExit> + Send + 'static,
+    {
         Self {
             registered_name: None,
             initial_link: None,
             initial_call: None,
             trap_exit: false,
             kind: CoreProcessSpecKind::Fiber(Box::new(move |inner| {
-                let coro = PinnedCoroutine::from_body(
+                let coro = PinnedCoroutine::from_owned_body(
                     FiberBuild {
                         label: "fiber".to_owned(),
                         stack_bytes,
                     },
                     body,
                 )
-                .expect("allocate stackful fiber coroutine stack");
-                Box::new(StackfulFiberDriver {
+                .map_err(|err| CoreSpawnError::ThreadSpawnFailed {
+                    kind: err.kind(),
+                    message: format!("fiber stack allocation failed: {err}"),
+                })?;
+                Ok(Box::new(StackfulFiberDriver {
                     cached_owner: None,
                     coro,
                     inner,
@@ -5248,7 +5432,7 @@ impl CoreProcessSpec {
                     unread_stash: VecDeque::new(),
                     monitored_targets: HashMap::new(),
                     wait_state: StackfulWaitState::Initial,
-                })
+                }))
             })),
         }
     }
@@ -5944,9 +6128,28 @@ impl CoreBirthMonitorReceipt {
         }
         #[cfg(feature = "tokio")]
         {
-            match tokio::time::timeout(timeout, self.wait()).await {
+            let sleep = {
+                let _guard = self.inner.tokio.enter();
+                tokio::time::sleep(timeout)
+            };
+            tokio::pin!(sleep);
+            let wait = self.wait();
+            tokio::pin!(wait);
+            let inner_tokio = self.inner.tokio.clone();
+            let outcome = std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = wait.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(res));
+                }
+                let _guard = inner_tokio.enter();
+                if let Poll::Ready(()) = sleep.as_mut().poll(cx) {
+                    return Poll::Ready(Err(()));
+                }
+                Poll::Pending
+            })
+            .await;
+            match outcome {
                 Ok(res) => res,
-                Err(_) => {
+                Err(()) => {
                     if let Some(reason) = self
                         .state
                         .state
@@ -6281,10 +6484,17 @@ impl CoreNode {
                 }
                 let inner_coro = {
                     let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-                    dreamvm_resources::core_resource::with_core_resource_owner(
+                    match dreamvm_resources::core_resource::with_core_resource_owner(
                         owner.clone(),
                         || coro_builder(Arc::clone(&self.inner)),
-                    )
+                    ) {
+                        Ok(coro) => coro,
+                        Err(err) => {
+                            drop(drop_guard);
+                            dir.release_pid(raw_pid);
+                            return Err(err);
+                        }
+                    }
                 };
                 let coro = BoxedCoro {
                     _guard: drop_guard,
@@ -6384,6 +6594,7 @@ impl CoreNode {
                     inner: Arc::clone(&inner),
                     owner: owner_handle.clone(),
                     unread_stash: VecDeque::new(),
+                    local_pdict: HashMap::new(),
                 };
                 let ran = catch_unwind(AssertUnwindSafe(|| {
                     let _caught = CaughtDispatch::new();
@@ -11420,6 +11631,7 @@ mod custody_unit_tests {
             inner: Arc::clone(&inner),
             owner,
             unread_stash: VecDeque::new(),
+            local_pdict: HashMap::new(),
         };
 
         let make_down = |mon_ref: u64| -> DetachedTerm {

@@ -119,16 +119,17 @@ fn safe_binary_to_term_requires_an_active_export() {
 fn fiber_apply_eval_and_imports_preserve_in_body_undef_origin() {
     use dreamvm_host_runtime::{FiberApplyError, ProcessSpec};
     use dreamvm_nif::imports::{
-        BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgPack, ImportError,
+        BeamModuleImportDeclaration, FiberImportHost, FiberProcessImportHost, ImportArgPack,
+        ImportError,
     };
     use std::sync::mpsc;
 
-    static UNDEF_INSIDE_REG: BeamImportRegistration = BeamImportRegistration {
+    static UNDEF_INSIDE_REG: BeamModuleImportDeclaration = BeamModuleImportDeclaration {
         module: "undef_inside",
         function: "call",
         arity: 0,
     };
-    static MISSING_REG: BeamImportRegistration = BeamImportRegistration {
+    static MISSING_REG: BeamModuleImportDeclaration = BeamModuleImportDeclaration {
         module: "dream_no_such_fiber_mod",
         function: "missing",
         arity: 0,
@@ -240,11 +241,12 @@ fn fiber_apply_eval_and_imports_preserve_in_body_undef_origin() {
 fn fiber_and_eval_attribute_body_undef_after_self_delete_as_caught() {
     use dreamvm_host_runtime::{FiberApplyError, ProcessSpec};
     use dreamvm_nif::imports::{
-        BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgPack, ImportError,
+        BeamModuleImportDeclaration, FiberImportHost, FiberProcessImportHost, ImportArgPack,
+        ImportError,
     };
     use std::sync::mpsc;
 
-    static SELF_DELETE_REG: BeamImportRegistration = BeamImportRegistration {
+    static SELF_DELETE_REG: BeamModuleImportDeclaration = BeamModuleImportDeclaration {
         module: "self_delete_undef_probe",
         function: "call",
         arity: 0,
@@ -357,7 +359,8 @@ fn fiber_and_eval_attribute_body_undef_after_self_delete_as_caught() {
 fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
     use dreamvm_host_runtime::{BoundedEvalError, EntryBudget, FiberApplyError, ProcessSpec};
     use dreamvm_nif::imports::{
-        BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgPack, ImportError,
+        BeamModuleImportDeclaration, FiberImportHost, FiberProcessImportHost, ImportArgPack,
+        ImportError,
     };
     use std::sync::mpsc;
 
@@ -447,12 +450,12 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
         "erlang:error(undef) must stay Raised, got {direct_bif:?}"
     );
 
-    static IMP_EVAL_REG: BeamImportRegistration = BeamImportRegistration {
+    static IMP_EVAL_REG: BeamModuleImportDeclaration = BeamModuleImportDeclaration {
         module: "auto_sd_imp_eval",
         function: "call",
         arity: 0,
     };
-    static IMP_PROC_REG: BeamImportRegistration = BeamImportRegistration {
+    static IMP_PROC_REG: BeamModuleImportDeclaration = BeamModuleImportDeclaration {
         module: "auto_sd_imp_proc",
         function: "call",
         arity: 0,
@@ -511,7 +514,8 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
 fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
     use dreamvm_host_runtime::{BoundedEvalError, EntryBudget, FiberApplyError, ProcessSpec};
     use dreamvm_nif::imports::{
-        BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgPack, ImportError,
+        BeamModuleImportDeclaration, FiberImportHost, FiberProcessImportHost, ImportArgPack,
+        ImportError,
     };
     use std::sync::mpsc;
 
@@ -612,12 +616,12 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
         "missing target with backtrace_depth = 1 in eval_bounded_blocking must report Undef, got {bounded_missing:?}"
     );
 
-    static SPOOF_REG: BeamImportRegistration = BeamImportRegistration {
+    static SPOOF_REG: BeamModuleImportDeclaration = BeamModuleImportDeclaration {
         module: "spoofed_undef_probe",
         function: "f",
         arity: 0,
     };
-    static MISSING_BT1_REG: BeamImportRegistration = BeamImportRegistration {
+    static MISSING_BT1_REG: BeamModuleImportDeclaration = BeamModuleImportDeclaration {
         module: "dream_missing_bt1_mod",
         function: "missing",
         arity: 0,

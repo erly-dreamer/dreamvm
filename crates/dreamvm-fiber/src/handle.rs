@@ -2,7 +2,7 @@
 //! and typed `#[beam_module]` import host implementations.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use corosensei::Yielder;
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
@@ -18,7 +18,7 @@ use dreamvm_nif::core_codec::{
     OwnedTerm, TurnByteScratch, TurnDecoder, encode_to_detached_slab_with_node,
 };
 use dreamvm_nif::imports::{
-    BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgBuilder,
+    BeamModuleImportDeclaration, FiberImportHost, FiberProcessImportHost, ImportArgBuilder,
     ImportArgPack, ImportArgumentEncoder, ImportError, ImportReply, PrepareProcessImportHost,
     encode_arg_with_vm_tables,
 };
@@ -1432,11 +1432,12 @@ impl<'y> Fiber<'y> {
         Resp: for<'a> BeamDecode<'a>,
     {
         self.check_live()?;
+        let deadline = Instant::now().checked_add(timeout);
         let req_slab = self.encode_slab(&req).map_err(FiberCallError::Encode)?;
         match self.park(FiberDesire::Call {
             dest: dest.into(),
             req: Box::new(req_slab),
-            timeout,
+            deadline,
         })? {
             FiberResume::CallResult(Ok(reply_slab)) => self
                 .decode_slab(&reply_slab)
@@ -1534,6 +1535,18 @@ impl<'y> Fiber<'y> {
             target: pid.clone(),
             reason: Box::new(reason),
         })
+    }
+
+    /// Terminates this fiber itself with an arbitrary stop reason term.
+    #[doc(hidden)]
+    pub fn exit_self(&mut self, reason: impl IntoStopReason) -> ! {
+        let term = reason.into_stop_reason();
+        if let Ok(slab) = self.encode_slab(&term) {
+            let _ = self.park(FiberDesire::ExitSelf {
+                reason: Box::new(slab),
+            });
+        }
+        unwind_cancelled()
     }
 
     /// Enables or disables `trap_exit` on this fiber's own process.
@@ -2061,7 +2074,7 @@ impl ImportArgumentEncoder for Fiber<'_> {
 impl FiberImportHost for Fiber<'_> {
     fn invoke_import_fiber(
         &mut self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
         timeout: Duration,
     ) -> Result<ImportReply, ImportError> {
@@ -2094,7 +2107,7 @@ impl PrepareProcessImportHost for Fiber<'_> {
 impl FiberProcessImportHost for Fiber<'_> {
     fn invoke_process_import(
         &mut self,
-        registration: &'static BeamImportRegistration,
+        registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
     ) -> Result<ImportReply, ImportError> {
         if !self.host.beam_enabled {

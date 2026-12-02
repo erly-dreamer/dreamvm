@@ -138,7 +138,7 @@ fn async_home_is_traced_like_a_beam_process() {
         .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
             while let Some(delivery) = ctx.recv::<TraceReq>().await {
                 if let Delivery::Call { msg, from } = delivery {
-                    ctx.send(msg.caller(), msg.before_reply()).await.ok();
+                    ctx.send(msg.caller(), msg.before_reply()).ok();
                     ctx.reply(from, msg.sequence).ok();
                 }
             }
@@ -324,7 +324,7 @@ fn home_send_budget_counts_each_session_event_of_one_send() {
         .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
             while let Some(delivery) = ctx.recv::<Pid>().await {
                 if let Delivery::Info(caller) = delivery {
-                    ctx.send(ProcessDest::from(caller), atom("pong")).await.ok();
+                    ctx.send(ProcessDest::from(caller), atom("pong")).ok();
                 }
             }
             Ok(())

@@ -144,9 +144,6 @@ pub use dreamvm_nif::{
     BeamCohortEncode, BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration,
     DecodeFailure, mfa, registered_beam_module_imports,
 };
-/// Compatibility module alias for [`embedded_node`].
-#[cfg(all(feature = "runtime-base", feature = "cluster"))]
-pub use embedded_node as embedded;
 #[cfg(all(feature = "runtime-base", feature = "cluster"))]
 pub use embedded_node::{
     NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError, VmNodeExt,
@@ -155,12 +152,12 @@ pub use embedded_node::{
 pub use isolate::sign_beam_ed25519;
 #[cfg(feature = "beam-core")]
 pub use isolate::{
-    AuditEvent, AuditRecord, AuditSink, BoundedMemFs, CapabilityChannel, CborVecAuditSink,
-    ClockEntropyProvider, CodeLoadPolicy, ExhaustionPolicy, IpCidr, IsolateBridge,
-    IsolateBridgeError, IsolateConfig, IsolateEndpoint, IsolateExitReason, IsolateFuelBudget,
-    IsolateId, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateOutcome, IsolateSchedulerPool,
-    PortCapability, SignedCodeVerifier, SocketProvider, VfsProvider, VirtualDuplexPipe,
-    VirtualIoRealm, VirtualPipeRegistry, VirtualPortRegistry, VmProfile,
+    AuditEvent, AuditRecord, AuditSink, BoundedMemFs, CborVecAuditSink, ClockEntropyProvider,
+    CodeLoadPolicy, ExhaustionPolicy, IpCidr, IsolateBridge, IsolateBridgeError, IsolateConfig,
+    IsolateEndpoint, IsolateEvalError, IsolateExitReason, IsolateFuelBudget, IsolateId,
+    IsolateMemoryQuota, IsolateMemorySnapshot, IsolateOutcome, IsolateSchedulerPool,
+    PortCapability, SignedCodeVerifier, SocketProvider, TypedIsolateOutcome, VfsProvider,
+    VirtualDuplexPipe, VirtualIoRealm, VirtualPipeRegistry, VirtualPortRegistry, VmProfile,
     attach_signed_beam_envelope,
 };
 #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
@@ -178,24 +175,26 @@ pub use sdk::Fiber;
 pub use sdk::SignalStream;
 #[cfg(feature = "runtime-base")]
 pub use sdk::{
-    AsyncCall, AsyncCallStep, AsyncCtx, AsyncHandleCall, AtomInternError, AtomLimit, AutoShutdown,
-    BeamEnvironment, BeamEnvironmentError, BirthMonitorReceipt, BoundedEvalError, CallCons,
-    CallError, Child, ChildType, ConfigError, DEFAULT_STACK_BYTES, DeferredCallReply, Delivery,
-    Dest, DispatchTypedCalls, DownObject, EntryBudget, EvalError, FiberApplyError, FiberCallError,
-    FiberSendError, HandleCall, HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason,
-    IntrospectionError, LimitError, MemoryStats, Modules, MultiCallOutcome, NoMessage, Node,
-    NodeDest, NodeDestError, NodeDownReason, NodeInfo, NodeType, OsSignal, PidScopeError,
-    ProcessDest, ProcessEffectError, ProcessExit, ProcessHandle, ProcessHome, ProcessLimit,
-    ProcessMonitor, ProcessScopeError, ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout,
-    ReferenceMintError, RegisteredNameOwner, ReplyTo, ResolveError, RestartType, SendError,
-    SerializedServiceContext, ServiceContext, ServiceInitContext, ServiceSpec, Shutdown,
-    ShutdownError, ShutdownOutcome, SignalTrap, SliceBudgetHandle, SlicePolicy, SlicePolicyError,
-    SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
-    SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
-    SupervisorStrategy, ThreadCtx, TrapSignalError, TryRecvError, TypedAction, TypedCallReply,
-    TypedGenServer, TypedHibernate, TypedImport, Vm, VmConfig, WaitError, atom,
-    classify_delivery_slab, home,
+    AsyncCall, AsyncCtx, AsyncHandleCall, AtomInternError, AtomLimit, AutoShutdown,
+    BeamEnvironment, BeamEnvironmentError, BirthMonitorReceipt, BoundedEvalError, CallError, Child,
+    ChildType, ConfigError, DEFAULT_STACK_BYTES, DeferredCallReply, Delivery, DownObject,
+    EntryBudget, EvalArgs, EvalError, FiberApplyError, FiberCallError, FiberSendError, HandleCall,
+    HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason, IntrospectionError, LimitError,
+    MemoryStats, Modules, MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError,
+    NodeDownReason, NodeInfo, NodeType, OsSignal, PidScopeError, ProcessDest, ProcessEffectError,
+    ProcessExit, ProcessHandle, ProcessHome, ProcessLimit, ProcessMonitor, ProcessScopeError,
+    ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError,
+    RegisteredNameOwner, ReplyTo, ResolveError, RestartType, SendError, SerializedServiceContext,
+    ServiceContext, ServiceInitContext, ServiceSpec, Shutdown, ShutdownError, ShutdownOutcome,
+    SignalTrap, SliceBudgetHandle, SlicePolicy, SlicePolicyError, SpawnError, SpecError,
+    SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+    SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
+    TrapSignalError, TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate,
+    TypedImport, Vm, VmConfig, WaitError, atom, classify_delivery_slab, home,
 };
+#[cfg(feature = "runtime-base")]
+#[doc(hidden)]
+pub use sdk::{AsyncCallStep, CallCons, Dest, DispatchTypedCalls};
 #[cfg(feature = "beam-core")]
 pub use snapshot::{
     PrevalidatedBootImage, SNAPSHOT_FORMAT_VERSION, SnapshotCaptureError, SnapshotDecodeError,
@@ -234,7 +233,7 @@ mod single_link_tests {
         }
         // `#[bif]` functions and hand-written registrations alike.
         for mfa in [
-            ("dreamvm_grain", "__bif_register_type__", 3),
+            ("__dreamvm_host", "__bif_register_type__", 3),
             ("dreamvm", "snapshot", 1),
             ("dreamvm", "top", 0),
             ("__dreamvm_host", "start_native_child", 6),

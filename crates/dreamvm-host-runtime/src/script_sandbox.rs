@@ -111,9 +111,12 @@ pub enum ScriptEvalError {
     /// Evaluation exhausted `max_fuel_reds` reductions without completing.
     #[error("script evaluation exhausted {budget_reds} reduction fuel")]
     FuelExhausted {
-        /// Reduction budget supplied to the call.
+        /// Effective reduction budget applied to the call (clamped by `SandboxPolicy::max_fuel`).
         budget_reds: u64,
     },
+    /// Evaluation became quiescent without completing (for example, blocked in an unbounded `receive`).
+    #[error("script evaluation blocked (quiescent without completing)")]
+    Blocked,
     /// Evaluation exceeded the sandbox's [`IsolateMemoryQuota`]. This includes
     /// a script that raises a reason too large to copy out within the memory
     /// the quota has left.
@@ -966,7 +969,12 @@ impl ScriptSandbox {
                 "BEAM call arity {arity} exceeds 255"
             )));
         };
-        if max_fuel_reds == 0 {
+        let cs = self.vm.code_server();
+        let effective_fuel_reds = match cs.sandbox_policy().max_fuel {
+            Some(cap) => max_fuel_reds.min(cap),
+            None => max_fuel_reds,
+        };
+        if effective_fuel_reds == 0 {
             return Err(ScriptEvalError::FuelExhausted { budget_reds: 0 });
         }
 
@@ -991,8 +999,6 @@ impl ScriptSandbox {
                 });
             }
         }
-
-        let cs = self.vm.code_server();
 
         let atoms = Arc::clone(self.vm.atoms());
         let before_refusals = self.counters.memory_refusals.load(Ordering::Relaxed);
@@ -1027,7 +1033,7 @@ impl ScriptSandbox {
 
         let step = self
             .vm
-            .drive_cluster_with_fuel(max_fuel_reds)
+            .drive_cluster_with_fuel(effective_fuel_reds)
             .map_err(|err| ScriptEvalError::InvalidInput(err.to_string()))?;
 
         if let Some(sim) = self.vm.sim_cluster_mut() {
@@ -1043,7 +1049,7 @@ impl ScriptSandbox {
             ClusterFuelStep::FuelExhausted { .. } => {
                 self.cleanup_failed_call(pid);
                 Err(ScriptEvalError::FuelExhausted {
-                    budget_reds: max_fuel_reds,
+                    budget_reds: effective_fuel_reds,
                 })
             }
             ClusterFuelStep::QuotaTerminated { .. } => {
@@ -1089,9 +1095,7 @@ impl ScriptSandbox {
                     .and_then(|sim| sim.take_completed_record(pid));
                 let Some(mut rec) = rec else {
                     self.cleanup_failed_call(pid);
-                    return Err(ScriptEvalError::FuelExhausted {
-                        budget_reds: max_fuel_reds,
-                    });
+                    return Err(ScriptEvalError::Blocked);
                 };
 
                 if let Some(ret) = rec.normal_return.take() {

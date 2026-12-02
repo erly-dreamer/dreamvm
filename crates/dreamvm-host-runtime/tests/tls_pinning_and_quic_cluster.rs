@@ -75,7 +75,7 @@ impl TestCa {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_vm_mutual_tls_enforces_x509_cn_san_node_name_pinning() {
     use dreamvm_cluster::{EpmdLease, EpmdStrategy, NodeTlsConfig};
-    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+    use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
     use dreamvm_host_runtime::{AsyncCtx, Delivery, ProcessSpec, ShutdownOutcome, VmConfig};
     use erly_symbols::{Atom, NodeName, Pid};
 
@@ -149,7 +149,6 @@ async fn named_vm_mutual_tls_enforces_x509_cn_san_node_name_pinning() {
             ProcessSpec::async_task(|mut ctx| async move {
                 if let Some(Delivery::Info((reply_to, text))) = ctx.recv::<(Pid, String)>().await {
                     ctx.send(reply_to, format!("echo:{text}"))
-                        .await
                         .expect("send echo");
                 }
                 Ok(())
@@ -207,7 +206,7 @@ async fn named_vm_mutual_tls_enforces_x509_cn_san_node_name_pinning() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_two_node_multistream_quic_causal_lanes_bulk_offload_and_monitor_down() {
     use dreamvm_cluster::{EpmdLease, EpmdStrategy, NodeQuicConfig};
-    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+    use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
     use dreamvm_host_runtime::{
         AsyncCtx, Delivery, DownObject, ProcessSpec, ShutdownOutcome, VmConfig,
     };
@@ -290,7 +289,6 @@ async fn live_two_node_multistream_quic_causal_lanes_bulk_offload_and_monitor_do
                 }
                 if let Some(sender) = reply_target {
                     ctx.send(sender, (worker_idx as u64, 16u64))
-                        .await
                         .expect("send causal ack");
                 }
                 Ok(())
@@ -317,7 +315,6 @@ async fn live_two_node_multistream_quic_causal_lanes_bulk_offload_and_monitor_do
                     // Echo both checksum and the `384 KiB` payload back so both directions
                     // exercise Stream Class 2 ephemeral bulk transfers!
                     ctx.send(reply_to, (checksum, payload))
-                        .await
                         .expect("send bulk echo");
                 }
                 // Park until `vm2` shuts down so `vm1`'s remote monitor fires `'DOWN'`.
@@ -349,7 +346,6 @@ async fn live_two_node_multistream_quic_causal_lanes_bulk_offload_and_monitor_do
             for seq in 0..16u64 {
                 for target_pid in &pids_for_client {
                     ctx.send(target_pid.clone(), (self_pid.clone(), seq))
-                        .await
                         .expect("send causal");
                 }
             }

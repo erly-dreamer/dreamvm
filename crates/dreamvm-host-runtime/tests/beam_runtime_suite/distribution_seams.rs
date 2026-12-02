@@ -19,7 +19,7 @@ fn erlang<R: for<'a> dreamvm_nif::core_codec::BeamDecode<'a>>(vm: &Vm, function:
 
 #[test]
 fn a_named_vm_reports_its_name_and_adopted_creation_to_beam_and_rust() {
-    let vm = Vm::start_blocking(VmConfig::new().named_node("seams@127.0.0.1")).expect("VM boots");
+    let vm = Vm::start_blocking(VmConfig::new().node_name("seams@127.0.0.1")).expect("VM boots");
     assert_eq!(erlang::<Atom>(&vm, "node"), Atom::known("seams@127.0.0.1"));
 
     vm_core(&vm).adopt_creation(0x1234_5678);
@@ -123,7 +123,7 @@ fn every_home_reads_the_adopted_creation_live() {
     use erly_symbols::Pid;
     use std::sync::mpsc;
 
-    let vm = Vm::start_blocking(VmConfig::new().named_node("live@127.0.0.1")).expect("VM boots");
+    let vm = Vm::start_blocking(VmConfig::new().node_name("live@127.0.0.1")).expect("VM boots");
     let node = vm.node();
     let _echo = node
         .spawn_process_blocking(
@@ -186,7 +186,7 @@ fn a_handle_kept_across_adopt_creation_returns_a_live_pid() {
     use dreamvm_host_runtime::{Delivery, atom};
     use std::sync::mpsc;
 
-    let vm = Vm::start_blocking(VmConfig::new().named_node("kept@127.0.0.1")).expect("VM boots");
+    let vm = Vm::start_blocking(VmConfig::new().node_name("kept@127.0.0.1")).expect("VM boots");
     let node = vm.node();
     let (tx, rx) = mpsc::channel();
     let kept = node

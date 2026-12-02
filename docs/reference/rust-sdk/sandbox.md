@@ -96,7 +96,8 @@ assert_eq!(fact_5, 120);
 | Variant | Cause |
 | --- | --- |
 | `Undef { module, function, arity }` | Target MFA does not exist or is blocked by `SandboxPolicy` |
-| `FuelExhausted { budget_reds }` | Execution exceeded `max_fuel_reds` reductions; actor is reaped |
+| `FuelExhausted { budget_reds }` | Execution exceeded the effective fuel budget (`min(max_fuel_reds, policy.max_fuel)`); actor is reaped |
+| `Blocked` | Execution reached quiescence without completing the call (for example, blocked in a `receive` with no runnable producers) |
 | `MemoryQuotaExceeded` | Allocation exceeded `IsolateMemoryQuota`, including a raised reason too large to copy out within the remaining quota |
 | `AtomLimitExceeded` | New atom creation exceeded `atom_delta_limit` or atom byte quota |
 | `Exception { class, reason }` | Uncaught BEAM exception (`error`, `exit`, or `throw`) |
@@ -126,22 +127,20 @@ process the script spawned, makes a call that ends in `system_limit` or
 
 When an application runs multi-process or bridge-connected BEAM isolates that
 need shared pre-warmed boot images, custom `VirtualIoRealm` providers, or
-cooperative round-robin scheduling across tenants, pass an `IsolateConfig` via
-`VmIsolateBuilder::isolate_config(cfg)`, `VmIsolate::new_sandboxed_isolate(cfg)`,
-or `VmIsolate::isolate_from_snapshot(&image, cfg)` (reporting builder startup
-failures as `IsolateBootError`). `IsolateConfig` and `IsolateMemoryQuota` hold
-per-isolate capability restrictions, `VirtualIoRealm` policies, atom-delta caps,
-fuel budgets, and memory ceilings, whereas `VmIsolateConfig` holds base VM
-scheduler, turn, process-table, and atom-table settings (passed via
-`VmIsolateBuilder::vm_config(...)` or `VmIsolate::with_config(...)`). Starting
-`VmIsolateBuilder` without `.isolate_config(...)` runs an unrestricted local VM
-without capability restrictions, default-deny `VirtualIoRealm` policies, or
-`IsolateMemoryQuota` bounds.
+cooperative round-robin scheduling across tenants, construct a capability-gated
+`dreamvm::sandbox::VmIsolate` via `VmIsolate::new(cfg)` or
+`VmIsolate::from_snapshot(&image, cfg)`. `IsolateConfig` and
+`IsolateMemoryQuota` hold per-isolate capability restrictions, `VirtualIoRealm`
+policies, atom-delta caps, fuel budgets, and memory ceilings. Load modules with
+`load_beam(&bytes)` or `load_signed_beam(&envelope)`, evaluate typed calls with
+`eval_call` (or raw ETF terms with `eval_etf`), resume preempted slices with
+`resume_with_fuel`, and terminate cleanly with `shutdown(timeout)`.
 
 ```rust
+use std::time::Duration;
 use dreamvm::sandbox::{
-    CborVecAuditSink, ExhaustionPolicy, IsolateConfig, IsolateId,
-    IsolateMemoryQuota, VirtualIoRealm, VmIsolate,
+    CborVecAuditSink, ExhaustionPolicy, IsolateConfig, IsolateFuelBudget,
+    IsolateId, IsolateMemoryQuota, IsolateOutcome, VirtualIoRealm, VmIsolate,
 };
 
 let fixture = "priv/beam/factorial.beam";
@@ -158,11 +157,13 @@ let cfg = IsolateConfig::new(IsolateId(1))
     .with_io_realm(VirtualIoRealm::strict_pure())
     .with_audit_sink(audit);
 
-let isolate = VmIsolate::builder()
-    .isolate_config(cfg)
-    .with_beam_module(beam_bytes, "factorial.beam")
-    .build()?;
-assert_eq!(isolate.isolate_id(), Some(IsolateId(1)));
+let isolate = VmIsolate::new(cfg)?;
+isolate.load_beam(&beam_bytes)?;
+assert_eq!(isolate.isolate_id(), IsolateId(1));
+let outcome: IsolateOutcome<i64> =
+    isolate.eval_call("factorial", "fact", (5_i64,), IsolateFuelBudget::new(10_000))?;
+assert_eq!(outcome, IsolateOutcome::Completed(120));
+let _ = isolate.shutdown(Duration::from_secs(1));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -170,15 +171,17 @@ assert_eq!(isolate.isolate_id(), Some(IsolateId(1)));
   quiescent pre-listen boundary compacts live actor heaps into read-only
   old-generation slices, seals boot atoms, and freezes module bytecode and
   literals into a `PrevalidatedBootImage`. Multiple `VmIsolate` instances share
-  those immutable buffers while keeping private inline-cache side-tables,
-  advancing local reference IDs, and reseeding fresh OS randomness on restore.
+  those immutable buffers via `VmIsolate::from_snapshot` while keeping private
+  inline-cache side-tables, advancing local reference IDs, and reseeding fresh
+  OS randomness on restore.
 - **Per-isolate memory, atom, and fuel bounds:** `IsolateConfig` and
   `IsolateMemoryQuota` bound per-isolate heap, off-heap binary, ETS, process,
   atom-delta, and mailbox usage (`ExhaustionPolicy::RaiseSystemLimit` or
-  isolate-only termination without aborting the host process). `call_with_fuel`,
-  `resume_with_fuel`, and `IsolateSchedulerPool` preempt execution at reduction
-  boundaries and report `IsolateOutcome::Completed` or
-  `IsolateOutcome::FuelExhausted`.
+  isolate-only termination without aborting the host process). `eval_call`,
+  `eval_etf`, `resume_with_fuel`, and `IsolateSchedulerPool` preempt execution
+  at reduction boundaries and report `IsolateOutcome::Completed`,
+  `IsolateOutcome::Idle`, `IsolateOutcome::FuelExhausted`, or
+  `IsolateOutcome::Terminated`.
 - **Default-deny I/O realm (`VirtualIoRealm`):** Host filesystem, network, OS
   subprocess ports, clocks, and dynamic code loading remain blocked unless
   explicitly granted through `VfsProvider` (`BoundedMemFs`), `SocketProvider`
@@ -191,9 +194,9 @@ assert_eq!(isolate.isolate_id(), Some(IsolateId(1)));
   sibling isolates and redact processes marked with
   `process_flag(sensitive, true)`.
 - **Decoding `EtfTerm` (`erly_etf::Term`) integer tags:** When inspecting ETF
-  results from `call_with_fuel` or `IsolateBridge`, `Term::SmallInteger(u8)`,
-  `Term::Integer(i32)`, and `Term::BigInt(BigInt)` reflect the wire tag
+  results from `eval_etf` or `IsolateBridge`, `EtfTerm::SmallInteger(u8)`,
+  `EtfTerm::Integer(i32)`, and `EtfTerm::BigInt(BigInt)` reflect the wire tag
   (`SMALL_INTEGER_EXT`, `INTEGER_EXT`, and `SMALL_BIG_EXT` / `LARGE_BIG_EXT`),
   whose numeric ranges can overlap when an external encoder emits non-minimal
-  tags. Prefer `erly_etf::term_to_i64` or `erly_etf::term_to_u64` instead of
-  matching a single integer variant.
+  tags. Prefer `eval_call` for typed decoding, or `erly_etf::term_to_i64` /
+  `erly_etf::term_to_u64` instead of matching a single integer variant.

@@ -43,8 +43,8 @@ use dreamvm_core_word::{
     erly_bridge::erly_pid_to_local_raw_word,
 };
 use dreamvm_nif::imports::{
-    BeamImportRegistration, ImportArgBuilder, ImportArgPack, ImportArgumentEncoder, ImportError,
-    ImportReply, PrepareProcessImportHost, ProcessImport, decode_import_reply,
+    BeamModuleImportDeclaration, ImportArgBuilder, ImportArgPack, ImportArgumentEncoder,
+    ImportError, ImportReply, PrepareProcessImportHost, ProcessImport, decode_import_reply,
     encode_arg_with_vm_tables,
 };
 use dreamvm_nif::{BeamException, ExceptionClass};
@@ -326,7 +326,7 @@ impl Call {
 /// A suspended same-pid `.beam` call made from a callback.
 pub struct Apply<S, R> {
     state: S,
-    registration: &'static BeamImportRegistration,
+    registration: &'static BeamModuleImportDeclaration,
     arguments: ImportArgPack,
     resume: ImportResume<S, R>,
 }
@@ -1017,9 +1017,12 @@ enum Slot<S, D> {
 enum PendingApply<S> {
     Call(
         ImportResume<S, CallReply<S>>,
-        &'static BeamImportRegistration,
+        &'static BeamModuleImportDeclaration,
     ),
-    Action(ImportResume<S, Action<S>>, &'static BeamImportRegistration),
+    Action(
+        ImportResume<S, Action<S>>,
+        &'static BeamModuleImportDeclaration,
+    ),
 }
 
 enum Message {
@@ -1056,6 +1059,9 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     /// The host timer carrying the armed receive timeout, cancelled when the
     /// timeout is superseded or cleared.
     timeout_timer: Option<Ref>,
+    /// The host timer carrying the armed idle-hibernation check, cancelled on drop
+    /// or when dormant so idle checks never pile up.
+    hibernate_timer: Option<Ref>,
     suspended: bool,
     /// Mail that arrived while suspended, then mail that arrived before it was
     /// all handled after the resume, in arrival order.
@@ -1078,11 +1084,16 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         hibernate_after: HibernateAfter,
         parent: Option<RawWord>,
     ) -> Result<Self, crate::sdk::SpawnError> {
-        let state = G::init(args).map_err(|reason| crate::sdk::SpawnError::InitFailed {
-            reason: owned_term(&node.core.inner, &reason),
-        })?;
-        let init_timeout = G::init_timeout(&state);
-        let pending_continue = G::init_continue(&state);
+        let init_owner = seat.owner.clone();
+        let (state, init_timeout, pending_continue) =
+            dreamvm_resources::core_resource::with_core_resource_owner(init_owner, || {
+                let state = G::init(args).map_err(|reason| crate::sdk::SpawnError::InitFailed {
+                    reason: owned_term(&node.core.inner, &reason),
+                })?;
+                let init_timeout = G::init_timeout(&state);
+                let pending_continue = G::init_continue(&state);
+                Ok((state, init_timeout, pending_continue))
+            })?;
         let mut home = Self {
             owner: seat.owner,
             _owner_down: seat.owner_down,
@@ -1100,6 +1111,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             timeout_generation: 0,
             timeout_ms: None,
             timeout_timer: None,
+            hibernate_timer: None,
             suspended: false,
             deferred: VecDeque::new(),
             wake: WakeMarker::new(),
@@ -1170,18 +1182,28 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         }
     }
 
-    fn arm_hibernate_check(&self) {
-        if H::ENABLED
-            && let HibernateAfter::After(idle) = self.hibernate_after
-        {
+    fn cancel_hibernate_timer(&mut self) {
+        if let Some(timer) = self.hibernate_timer.take() {
+            let _ = self.node.core.inner.timers.cancel_timer(&timer);
+        }
+    }
+
+    fn arm_hibernate_check(&mut self) {
+        if !H::ENABLED || !matches!(self.slot, Slot::Active(_)) || self.hibernate_timer.is_some() {
+            return;
+        }
+        if let HibernateAfter::After(idle) = self.hibernate_after {
+            let remaining = idle.saturating_sub(self.last_activity.elapsed());
             let inner = &self.node.core.inner;
-            if let Ok(payload) = term_to_slab(inner, &EtfTerm::Atom(Atom::known(HIBERNATE_TICK))) {
-                let _ = inner.timers.arm_for_host(
+            if let Ok(payload) = term_to_slab(inner, &EtfTerm::Atom(Atom::known(HIBERNATE_TICK)))
+                && let Ok(timer) = inner.timers.arm_for_host(
                     FiberDest::RawPid(self.raw_pid),
-                    idle,
+                    remaining,
                     payload,
                     false,
-                );
+                )
+            {
+                self.hibernate_timer = Some(timer);
             }
         }
     }
@@ -1196,6 +1218,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
 
     fn hibernate(&mut self, state: G::State) {
         self.slot = if H::ENABLED {
+            self.cancel_hibernate_timer();
             Slot::Dormant(H::hibernate(state))
         } else {
             Slot::Active(state)
@@ -1273,6 +1296,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             None => self.cancel_timeout(),
         }
         self.slot = Slot::Active(state);
+        self.arm_hibernate_check();
         ServiceTurnStep::YieldMore
     }
 
@@ -1422,7 +1446,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
 
     /// `sys:handle_system_msg/6` for a gen_server: the callback first, then the defaults.
     fn system(&mut self, state: G::State, from: ReplyTo, request: EtfTerm) -> ServiceTurnStep {
-        let message = dreamvm_core_actor::substrate::classify_system_message(request);
+        let message = dreamvm_core_actor::substrate::classify_system_message(request.clone());
         let reply = match self.callback(|ctx| G::handle_sys(state, &message, ctx)) {
             Ok(reply) => reply,
             Err(panicked) => return panicked,
@@ -1434,17 +1458,18 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             }
             SysReply::Ignore { state } => (state, Some(from)),
         };
+        let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
         match message {
             SystemMessage::Suspend => {
                 self.suspended = true;
                 if let Some(from) = answered {
-                    self.reply(from, &EtfTerm::Atom(Atom::known("ok")));
+                    self.reply(from, &atom("ok"));
                 }
             }
             SystemMessage::Resume => {
                 self.suspended = false;
                 if let Some(from) = answered {
-                    self.reply(from, &EtfTerm::Atom(Atom::known("ok")));
+                    self.reply(from, &atom("ok"));
                 }
             }
             SystemMessage::GetStatus => {
@@ -1453,23 +1478,71 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
                     self.reply(from, &status);
                 }
             }
+            SystemMessage::GetState => {
+                if let Some(from) = answered {
+                    self.reply(
+                        from,
+                        &EtfTerm::Tuple(vec![atom("ok"), atom("opaque_rust_state")]),
+                    );
+                }
+            }
+            SystemMessage::ReplaceState(_) => {
+                if let Some(from) = answered {
+                    self.reply(
+                        from,
+                        &EtfTerm::Tuple(vec![
+                            atom("error"),
+                            EtfTerm::Tuple(vec![
+                                atom("callback_failed"),
+                                EtfTerm::Tuple(vec![
+                                    atom("gen_server"),
+                                    atom("system_replace_state"),
+                                ]),
+                                EtfTerm::Tuple(vec![atom("error"), atom("notsup")]),
+                            ]),
+                        ]),
+                    );
+                }
+            }
+            SystemMessage::ChangeCode { .. } if self.suspended => {
+                if let Some(from) = answered {
+                    self.reply(from, &atom("ok"));
+                }
+            }
+            SystemMessage::Debug(_) => {
+                if let Some(from) = answered {
+                    self.reply(from, &atom("unknown_debug"));
+                }
+            }
             // `sys.erl` answers `ok` before `system_terminate`, whoever gives the answer.
             SystemMessage::Terminate { reason } => {
                 if let Some(from) = answered {
-                    self.reply(from, &EtfTerm::Atom(Atom::known("ok")));
+                    self.reply(from, &atom("ok"));
                 }
                 return self.stop(&reason, state);
             }
-            _ => {}
+            _ => {
+                if let Some(from) = answered {
+                    self.reply(
+                        from,
+                        &EtfTerm::Tuple(vec![
+                            atom("error"),
+                            EtfTerm::Tuple(vec![atom("unknown_system_msg"), request]),
+                        ]),
+                    );
+                }
+            }
         }
-        // `system_continue` re-enters the loop with the same timeout.
-        if let Some(after_ms) = self.timeout_ms
+        // `system_continue` re-enters the loop with the same timeout only when running.
+        if !self.suspended
+            && let Some(after_ms) = self.timeout_ms
             && let Err(msg) = self.arm_timeout(after_ms)
         {
             let reason = Self::timer_worker_spawn_reason(&msg);
             return self.stop(&reason, state);
         }
         self.slot = Slot::Active(state);
+        self.arm_hibernate_check();
         ServiceTurnStep::YieldMore
     }
 
@@ -1521,6 +1594,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         let term = term_from_heap(heap, &inner, msg).ok()?;
         match &term {
             EtfTerm::Atom(a) if a.as_str() == HIBERNATE_TICK => {
+                self.hibernate_timer = None;
                 if self.last_activity.elapsed()
                     >= match self.hibernate_after {
                         HibernateAfter::After(idle) => idle,
@@ -1694,12 +1768,13 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     }
 }
 
-/// A server that ends releases the host timer of its receive timeout.
+/// A server that ends releases the host timers of its receive timeout and idle hibernation.
 impl<G: GenServer, H: HibernationMode<G::State>> Drop for RawGenServerHome<G, H> {
     fn drop(&mut self) {
         if let Some(timer) = self.timeout_timer.take() {
             let _ = self.node.core.inner.timers.cancel_timer(&timer);
         }
+        self.cancel_hibernate_timer();
     }
 }
 
@@ -1722,11 +1797,14 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        let step = self.handle_next(heap, msg, atom_gen_call);
-        self.wake_for_pending();
-        let step = self.finish_step(heap, step);
-        self.sent.flush(outbound, alias_outbound);
-        step
+        let owner = self.owner.clone();
+        dreamvm_resources::core_resource::with_core_resource_owner(owner, || {
+            let step = self.handle_next(heap, msg, atom_gen_call);
+            self.wake_for_pending();
+            let step = self.finish_step(heap, step);
+            self.sent.flush(outbound, alias_outbound);
+            step
+        })
     }
 
     fn resume_after_apply(
@@ -1737,37 +1815,40 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        let Some(pending) = self.pending_apply.take() else {
-            return ServiceTurnStep::YieldMore;
-        };
-        let state = match self.take_state() {
-            Ok(state) => state,
-            Err(reason) => return self.exit_step(&reason),
-        };
-        let inner = Arc::clone(&self.node.core.inner);
-        let reply = |registration: &'static BeamImportRegistration| {
-            import_reply(heap, &inner, registration, outcome)
-        };
-        let step = match pending {
-            PendingApply::Call(resume, registration) => {
-                let result = reply(registration);
-                match self.callback(|ctx| resume(state, result, ctx)) {
-                    Ok(next) => self.apply_call_reply(next),
-                    Err(panicked) => panicked,
+        let owner = self.owner.clone();
+        dreamvm_resources::core_resource::with_core_resource_owner(owner, || {
+            let Some(pending) = self.pending_apply.take() else {
+                return ServiceTurnStep::YieldMore;
+            };
+            let state = match self.take_state() {
+                Ok(state) => state,
+                Err(reason) => return self.exit_step(&reason),
+            };
+            let inner = Arc::clone(&self.node.core.inner);
+            let reply = |registration: &'static BeamModuleImportDeclaration| {
+                import_reply(heap, &inner, registration, outcome)
+            };
+            let step = match pending {
+                PendingApply::Call(resume, registration) => {
+                    let result = reply(registration);
+                    match self.callback(|ctx| resume(state, result, ctx)) {
+                        Ok(next) => self.apply_call_reply(next),
+                        Err(panicked) => panicked,
+                    }
                 }
-            }
-            PendingApply::Action(resume, registration) => {
-                let result = reply(registration);
-                match self.callback(|ctx| resume(state, result, ctx)) {
-                    Ok(next) => self.apply_action(next),
-                    Err(panicked) => panicked,
+                PendingApply::Action(resume, registration) => {
+                    let result = reply(registration);
+                    match self.callback(|ctx| resume(state, result, ctx)) {
+                        Ok(next) => self.apply_action(next),
+                        Err(panicked) => panicked,
+                    }
                 }
-            }
-        };
-        self.wake_for_pending();
-        let step = self.finish_step(heap, step);
-        self.sent.flush(outbound, alias_outbound);
-        step
+            };
+            self.wake_for_pending();
+            let step = self.finish_step(heap, step);
+            self.sent.flush(outbound, alias_outbound);
+            step
+        })
     }
 
     fn trap_exit(&self) -> bool {
@@ -1777,7 +1858,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
 
 /// An apply request; [`RawGenServerHome::finish_step`] places its arguments
 /// on the process heap.
-fn apply_step(registration: &'static BeamImportRegistration) -> ServiceTurnStep {
+fn apply_step(registration: &'static BeamModuleImportDeclaration) -> ServiceTurnStep {
     ServiceTurnStep::ApplyBeam {
         mod_name: registration.module.to_owned(),
         fun_name: registration.function.to_owned(),
@@ -1788,7 +1869,10 @@ fn apply_step(registration: &'static BeamImportRegistration) -> ServiceTurnStep 
 
 /// Whether `registration`'s target resolves to loaded code or a BIF of the VM.
 /// An export stub, such as one a loaded module's own call creates, does not.
-fn import_target_callable(inner: &CoreNodeInner, registration: &BeamImportRegistration) -> bool {
+fn import_target_callable(
+    inner: &CoreNodeInner,
+    registration: &BeamModuleImportDeclaration,
+) -> bool {
     let (Some(module), Some(function), Ok(arity)) = (
         inner.atoms.lookup(registration.module),
         inner.atoms.lookup(registration.function),
@@ -1815,7 +1899,7 @@ fn import_target_callable(inner: &CoreNodeInner, registration: &BeamImportRegist
 pub(crate) fn import_reply(
     heap: &mut RegionOwner,
     inner: &CoreNodeInner,
-    registration: &'static BeamImportRegistration,
+    registration: &'static BeamModuleImportDeclaration,
     outcome: BoundaryOutcome,
 ) -> Result<ImportReply, ImportError> {
     match outcome {

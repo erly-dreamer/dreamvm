@@ -180,6 +180,7 @@ pub mod __private {
     pub use dreamvm_host_runtime as host_runtime;
     #[cfg(feature = "dev-reload")]
     pub use dreamvm_host_runtime::dev_reload;
+    pub use dreamvm_host_runtime::{AsyncCallStep, CallCons, DispatchTypedCalls};
     pub use dreamvm_nif as nif;
     pub use dreamvm_nif::core_codec::{
         BifCtxSink, CachedAtomKey, FlatMapFieldCache, TurnByteScratch,
@@ -600,7 +601,7 @@ pub mod distribution {
     pub use dreamvm_cluster::{NodeQuicConfig, QuicDistStats, QuicTransportTuning};
     #[cfg(feature = "tls")]
     pub use dreamvm_cluster::{NodeTlsConfig, TlsVerifyMode};
-    pub use dreamvm_host_runtime::embedded::{
+    pub use dreamvm_host_runtime::embedded_node::{
         NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError,
         VmNodeExt,
     };
@@ -746,27 +747,25 @@ pub mod process {
     pub use crate::mfa;
     #[cfg(feature = "beam-core")]
     pub use crate::register_service;
-    pub use dreamvm_host_runtime::Dest as FiberDest;
     #[cfg(feature = "fiber")]
     pub use dreamvm_host_runtime::Fiber;
     #[cfg(feature = "tokio")]
     pub use dreamvm_host_runtime::SignalStream;
     pub use dreamvm_host_runtime::{
-        AsyncCall, AsyncCallStep, AsyncCtx, AsyncHandleCall, AtomInternError, AutoShutdown,
-        BirthMonitorReceipt, BoundedEvalError, CallCons, CallError, CallbackCtx, CallbackError,
-        CallbackResult, CallbackScope, Child, ChildType, CompileError, CompileStage,
-        DEFAULT_STACK_BYTES, DeferredCallReply, DispatchTypedCalls, EntryBudget, EvalError,
-        FiberApplyError, FiberCallError, FiberSendError, Fun, FunArgs, FunControl, HandleCall,
-        HibernateAfter, IntoCallbackReturn, IntoNodeDest, IntoServiceInit, IntoStopReason, Modules,
-        MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError, PidScopeError, ProcessDest,
-        ProcessEffectError, ProcessExit, ProcessHandle, ProcessHome, ProcessMonitor,
-        ProcessScopeError, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError,
-        RegisteredNameOwner, ResolveError, RestartType, SendError, SerializedServiceContext,
-        ServiceContext, ServiceInitContext, ServiceSpec, Shutdown, SpawnError, SpecError,
-        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
-        TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, TypedImport,
-        WaitError, async_calls, calls,
+        AsyncCall, AsyncCtx, AsyncHandleCall, AtomInternError, AutoShutdown, BirthMonitorReceipt,
+        BoundedEvalError, CallError, CallbackCtx, CallbackError, CallbackResult, CallbackScope,
+        Child, ChildType, CompileError, CompileStage, DEFAULT_STACK_BYTES, DeferredCallReply,
+        EntryBudget, EvalArgs, EvalError, FiberApplyError, FiberCallError, FiberSendError, Fun,
+        FunArgs, FunControl, HandleCall, HibernateAfter, IntoCallbackReturn, IntoNodeDest,
+        IntoServiceInit, IntoStopReason, Modules, MultiCallOutcome, NoMessage, Node, NodeDest,
+        NodeDestError, PidScopeError, ProcessDest, ProcessEffectError, ProcessExit, ProcessHandle,
+        ProcessHome, ProcessMonitor, ProcessScopeError, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout,
+        ReferenceMintError, RegisteredNameOwner, ResolveError, RestartType, SendError,
+        SerializedServiceContext, ServiceContext, ServiceInitContext, ServiceSpec, Shutdown,
+        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
+        SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedGenServer,
+        TypedHibernate, TypedImport, WaitError, async_calls, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalTrap, TrapSignalError};
     pub use dreamvm_nif_derive::NativeService as Service;
@@ -941,7 +940,7 @@ pub mod introspection {
     //! service or process state structs so `dreamvm_native:get_state/1,2` and
     //! crashdumps render live fields without runtime overhead on normal turns.
     pub use dreamvm_host_runtime::{IntrospectionError, MemoryStats, ProcessSummary};
-    pub use dreamvm_nif::core_codec::{DynInspect, Inspect, render_inspect_to_detached_slab};
+    pub use dreamvm_nif::core_codec::{DynInspect, Inspect};
     pub use dreamvm_nif_derive::NativeInspect as Inspect;
 }
 
@@ -1027,17 +1026,18 @@ mod doc_pages {
 /// Stability: each item keeps its home module's tier (`candidate` or
 /// `experimental`); both may change before 1.0.
 pub mod prelude {
-    pub use crate::codec::{Bytes, Decode, DecodeFailure, Encode, OwnedTerm};
-    pub use crate::embed::{
-        AtomLimit, LimitError, ProcessLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig,
+    pub use crate::codec::{
+        Bytes, Decode, DecodeError, DecodeFailure, Encode, EncodeError, OwnedTerm,
     };
+    pub use crate::embed::{ShutdownError, ShutdownOutcome, Vm, VmConfig};
     pub use crate::introspection::Inspect;
     pub use crate::messaging::{Delivery, DownObject, Request};
     pub use crate::process::{
-        AsyncCall, AsyncHandleCall, Atom, BirthMonitorReceipt, CallError, CallbackCtx,
-        CallbackError, CallbackResult, Child, Fun, FunControl, HandleCall, NoMessage, Node,
-        NodeName, Pid, ProcessDest, ProcessExit, ProcessHandle, ProcessSpec,
-        SerializedServiceContext, ServiceContext, ServiceInitContext, ServiceSpec, SpawnError,
-        SupervisorSpec, TypedAction, TypedCallReply, TypedGenServer, async_calls, atom, calls, mfa,
+        AsyncCall, AsyncCtx, AsyncHandleCall, Atom, CallError, CallbackError, CallbackResult,
+        Child, Fun, HandleCall, NoMessage, Node, NodeName, Pid, ProcessDest, ProcessExit,
+        ProcessHandle, ProcessSpec, RestartType, SerializedServiceContext, ServiceContext,
+        ServiceInitContext, ServiceSpec, Shutdown, SpawnError, SupervisorHandle, SupervisorSpec,
+        SupervisorStrategy, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, async_calls,
+        atom, calls, mfa,
     };
 }

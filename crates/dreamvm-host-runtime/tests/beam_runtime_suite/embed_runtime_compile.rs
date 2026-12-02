@@ -165,7 +165,7 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
     let _sup = node
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
-                .named(atom("test_sup"))
+                .registered(atom("test_sup"))
                 .intensity(5, Duration::from_secs(60))
                 .child(child),
         )

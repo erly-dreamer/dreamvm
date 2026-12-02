@@ -447,6 +447,10 @@ fn drive_home_turn(
                         args,
                         catch_exceptions,
                     } => {
+                        debug_assert!(
+                            apply_req.is_none(),
+                            "AsyncFutureHome::drain_commands must emit at most one ApplyBeam per turn"
+                        );
                         let mut raw_args = Vec::with_capacity(args.len());
                         for a in &args {
                             raw_args.push(a.materialize_into(&mut actor.exec.heap));
@@ -494,7 +498,7 @@ fn drive_home_turn(
                     // answered; an external one is woken instead.
                     let repoll =
                         (pdict_answered || slept || fh.has_buffered_inbound()) && !fh.is_external();
-                    if apply_req.is_some() || repoll {
+                    if apply_req.is_some() || fh.has_pending_apply() || repoll {
                         TurnOutcome::YIELD
                     } else {
                         TurnOutcome::WAITING_RECV

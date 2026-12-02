@@ -56,7 +56,7 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
     let error = node
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
-                .named(atom("failed_start_sup"))
+                .registered(atom("failed_start_sup"))
                 .children([started, cannot_start, must_not_start]),
         )
         .expect_err("an initial child init failure must fail the supervisor start call");
@@ -94,7 +94,7 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
     let _replacement = node
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
-                .named(atom("failed_start_sup"))
+                .registered(atom("failed_start_sup"))
                 .child(replacement_child),
         )
         .expect("failed startup releases the supervisor and child names");
@@ -138,7 +138,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
     let _supervisor: SupervisorHandle = node
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
-                .named(atom("doubler_sup"))
+                .registered(atom("doubler_sup"))
                 .intensity(5, Duration::from_secs(60))
                 .child(child),
         )

@@ -58,9 +58,7 @@ pub fn try_eval_dreamvm_debug_bif(
             | ("guardrails", 0)
             | ("arm_lineage", 2)
             | ("lineage", 1)
-            | ("arm_context", 1 | 2)
-            | ("context_info", 1)
-            | ("incident_info", 1)
+            | ("arm_context", 2)
     );
     if !known {
         return None;
@@ -82,10 +80,7 @@ pub fn try_eval_dreamvm_debug_bif(
         ("guardrails", 0) => list_guardrails(env, kctx),
         ("arm_lineage", 2) => arm_lineage(env, kctx, pc, reds),
         ("lineage", 1) => lineage_get(env, kctx, pc, reds),
-        ("arm_context", 1) => arm_context_current(env, kctx, pc, reds, ("dreamvm_debug", fname)),
         ("arm_context", 2) => arm_context_rule_or_pid(env, kctx, pc, reds),
-        ("context_info", 1) => get_context_info(env, kctx, pc, reds, ("dreamvm_debug", fname)),
-        ("incident_info", 1) => get_incident_info(env, kctx, pc, reds, ("dreamvm_debug", fname)),
         _ => unreachable!(),
     })
 }

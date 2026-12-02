@@ -356,15 +356,12 @@ fn installed_monitors_hear_of_an_exit_before_queued_ones() {
     let (installed, queued, order) = caller()
         .block_on(node.with_process(async |ctx| {
             let installed = ctx.monitor(&target_pid).expect("monitor");
-            ctx.send(target_pid.clone(), atom("go"))
-                .await
-                .expect("send go");
+            ctx.send(target_pid.clone(), atom("go")).expect("send go");
             in_last_turn.recv().expect("target in its last turn");
             let queued = ctx.monitor(&target_pid).expect("second monitor");
             // The monitor goes out with this process's next send: once a marker
             // sent to itself arrives, the request waits in the target's inbox.
             ctx.send(ctx.self_pid(), atom("sent"))
-                .await
                 .expect("send the marker");
             loop {
                 match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {

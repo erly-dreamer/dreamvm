@@ -24,9 +24,9 @@ owner node and lets DREAM route requests to it, move it, and fence it.
   `erl -name` nodes; Rust developers can think of it as a mesh of TCP
   connections with built-in naming and failure detection. `VmCluster` starts
   several such nodes in one program, which is handy for examples and tests.
-- **Clustered grains (`enable_cluster_grains`):** A grain is an actor
+- **Clustered grains (`NamedVm::enable_cluster_grains`):** A grain is an actor
   addressed by a name such as `"tenant-1"`. After every node runs
-  `enable_cluster_grains` with the same voter list, all nodes agree on a
+  `member.enable_cluster_grains(voters)` with the same voter list, all nodes agree on a
   placement ring that says which node owns each grain name, so
   `node.grain::<QuotaWallet>("tenant-1")` works the same from any node.
 - **Live migration (`migrate_to`):** The node where a grain is running can
@@ -49,7 +49,7 @@ owner node and lets DREAM route requests to it, move it, and fence it.
 
 1. **Step 1 - Form a 3-node cluster and call a remote wallet:** `alpha`,
    `beta`, and `gamma` start and connect, each registers both grain types and
-   runs `enable_cluster_grains`. The program picks a tenant name the ring
+   runs `member.enable_cluster_grains(...)`. The program picks a tenant name the ring
    places on `beta`, then tops up and spends credits from `alpha`. The wallet
    starts and runs on `beta`.
 2. **Step 2 - Move the wallet off `beta` before maintenance:** `beta`, the

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig, VmClusterError};
+use dreamvm_host_runtime::embedded_node::{VmCluster, VmClusterConfig, VmClusterError};
 use dreamvm_host_runtime::{Delivery, NodeDest, ProcessSpec, ShutdownOutcome, VmConfig};
 #[cfg(feature = "beam-core")]
 use dreamvm_nif::core_codec::OwnedTerm;
@@ -93,7 +93,7 @@ async fn two_named_vms_form_a_mesh_and_deliver_across_it() {
     // A Rust send on a to b's pid, and to the name on b, goes through a's
     // distribution rather than being dropped as a dead local pid.
     vm_a.node()
-        .with_process(async |ctx| ctx.send(target.clone(), 43_u64).await)
+        .with_process(async |ctx| ctx.send(target.clone(), 43_u64))
         .await
         .expect("a process on a")
         .expect("send to b's pid from a");

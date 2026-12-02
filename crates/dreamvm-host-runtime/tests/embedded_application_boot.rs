@@ -141,7 +141,7 @@ fn the_otp_profile_starts_kernel_and_stdlib_and_loads_bundled_code() {
     assert!(!running.iter().any(|a| a == "bundle_app"), "{running:?}");
     let tripled: i64 = vm
         .node()
-        .eval_blocking("bundle_calc", "triple", &[14_i64], Duration::from_secs(2))
+        .eval_blocking("bundle_calc", "triple", [14_i64], Duration::from_secs(2))
         .expect("autoload bundled module from RuntimeBundle");
     assert_eq!(tripled, 42);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

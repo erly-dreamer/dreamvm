@@ -9,7 +9,7 @@ use sdk::process::ServiceContext as SvcCtx;
 #[cfg(test)]
 use sdk::process::raw::Context as Ctx;
 
-use sdk::embed::BootError;
+use sdk::embed::{AtomLimit, BootError};
 use sdk::prelude::*;
 use sdk::process::{
     AsyncProcessSpec, AtomInternError, CallError, EvalError, FiberProcessSpec, NodeDest,
@@ -43,6 +43,7 @@ pub fn classify_call_error(error: &CallError) -> &'static str {
         CallError::DecodeRejected { .. } => "decode_rejected",
         CallError::Resolve(_) => "resolve",
         CallError::Destination(_) => "destination",
+        CallError::WorkerUnavailable(_) => "worker_unavailable",
     }
 }
 
@@ -959,7 +960,7 @@ mod tests {
             .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
                 let values = vec![1_u64, 2, 3];
                 assert_generated_length(process_imports::length(&mut context, values).await, beam);
-                context.send(context.self_pid(), 17_u64).await.unwrap();
+                context.send(context.self_pid(), 17_u64).unwrap();
                 assert!(matches!(
                     context.recv::<u64>().await,
                     Some(Delivery::Info(17))
@@ -1056,7 +1057,7 @@ mod tests {
                 context.ready();
                 // Signals between one pair of processes stay ordered, so the
                 // fault this send triggers reaches the monitor, never `noproc`.
-                context.send(&target, ()).await.unwrap();
+                context.send(&target, ()).unwrap();
                 while let Some(delivery) = context.recv::<()>().await {
                     if let Delivery::Down { reason: source, .. } = delivery {
                         reason.send(source.decode::<(Atom, String)>()).unwrap();

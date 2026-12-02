@@ -46,28 +46,3 @@ pub mod storage {
         decode_grain_bytes, encode_grain_bytes,
     };
 }
-
-/// Enable distributed grain routing, consistent-hash arbitration, residence caching, and live
-/// handoffs on a [`NamedVm`](crate::distribution::NamedVm) (`features = ["grains", "cluster"]`).
-/// Calling it again, or from several tasks at once, returns the same coordinator.
-///
-/// Every node that can host a durable grain type must register it with one shared store:
-/// each activation reads the store of the node it starts on, so with a store per node a
-/// grain that later activates on another node reads that node's older state. Lease
-/// heartbeats compare each durable type's [`storage::StoreId`], and a node
-/// that finds a peer storing the type elsewhere refuses to activate or move its grains with
-/// [`GrainError::StoreMismatch`] until that peer reports the same store.
-///
-/// # Errors
-///
-/// Returns [`GrainError`] if spawning the cluster grain endpoint fails; grains then stay
-/// unclustered, as before the call.
-#[cfg(all(feature = "cluster", feature = "tokio"))]
-pub async fn enable_cluster_grains(
-    vm: &crate::distribution::NamedVm,
-    configured_voters: impl IntoIterator<Item = erly_symbols::NodeName>,
-) -> Result<std::sync::Arc<ClusterGrainCoordinator>, GrainError> {
-    vm.node()
-        .enable_grain_cluster(std::sync::Arc::clone(vm.core_node()), configured_voters)
-        .await
-}

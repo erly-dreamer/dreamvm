@@ -65,7 +65,7 @@ pub enum CallbackError {
     #[error("badarg")]
     BadArg,
     /// Raises an explicit BEAM exception `(class, reason)` at the call site.
-    #[error("raised {class:?}: {reason:?}")]
+    #[error("raised {}:{}", class.as_str(), reason.display_limited(1024))]
     Raise {
         /// BEAM exception class (`error`, `exit`, `throw`).
         class: ExceptionClass,
@@ -789,7 +789,7 @@ impl dreamvm_nif::imports::AsyncProcessImportHost for CallbackCtx {
     #[allow(clippy::manual_async_fn)]
     fn invoke_process_import(
         &mut self,
-        registration: &'static dreamvm_nif::imports::BeamImportRegistration,
+        registration: &'static dreamvm_nif::imports::BeamModuleImportDeclaration,
         args: dreamvm_nif::imports::ImportArgPack,
     ) -> impl Future<Output = Result<dreamvm_nif::imports::ImportReply, dreamvm_nif::ImportError>>
     + Send
@@ -880,7 +880,8 @@ where
     }
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        let _ = self.body.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let taken = self.body.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(taken);
     }
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -970,7 +971,8 @@ where
     }
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        let _ = self.body.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let taken = self.body.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(taken);
     }
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -1252,10 +1254,15 @@ where
         self.creator_pid
     }
     fn close(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*guard, OnceCustody::Available(_)) {
-            *guard = OnceCustody::Closed;
-        }
+        let taken = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*guard, OnceCustody::Available(_)) {
+                Some(core::mem::replace(&mut *guard, OnceCustody::Closed))
+            } else {
+                None
+            }
+        };
+        drop(taken);
     }
     fn is_closed(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1485,48 +1492,58 @@ impl<'scope> ScopeSlotTable<'scope> {
 }
 
 struct ScopeGate {
-    closed: AtomicBool,
-    in_flight: AtomicUsize,
+    /// High bit (`CLOSED_BIT`) marks the gate closed; lower bits hold the live in-flight count.
+    /// Combining both in one atomic word eliminates cross-variable Dekker reordering.
+    state: AtomicUsize,
     done_mtx: Mutex<()>,
     done_cv: Condvar,
 }
 
 impl ScopeGate {
+    const CLOSED_BIT: usize = usize::MAX ^ (usize::MAX >> 1);
+
     fn new() -> Self {
         Self {
-            closed: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
+            state: AtomicUsize::new(0),
             done_mtx: Mutex::new(()),
             done_cv: Condvar::new(),
         }
     }
 
     fn try_enter(&self) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        if self.closed.load(Ordering::Acquire) {
-            if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-                let _g = self.done_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                self.done_cv.notify_all();
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & Self::CLOSED_BIT) != 0 {
+                return false;
             }
-            return false;
+            let next = cur + 1;
+            debug_assert!((next & Self::CLOSED_BIT) == 0, "ScopeGate count overflow");
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
         }
-        true
     }
 
     fn leave(&self) {
-        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let prev = self.state.fetch_sub(1, Ordering::AcqRel);
+        if (prev & !Self::CLOSED_BIT) == 1 && (prev & Self::CLOSED_BIT) != 0 {
             let _g = self.done_mtx.lock().unwrap_or_else(|e| e.into_inner());
             self.done_cv.notify_all();
         }
     }
 
+    fn is_closed(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & Self::CLOSED_BIT) != 0
+    }
+
     fn fence_and_drain(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.state.fetch_or(Self::CLOSED_BIT, Ordering::AcqRel);
         let mut guard = self.done_mtx.lock().unwrap_or_else(|e| e.into_inner());
-        while self.in_flight.load(Ordering::Acquire) > 0 {
+        while (self.state.load(Ordering::Acquire) & !Self::CLOSED_BIT) > 0 {
             guard = self.done_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -1566,7 +1583,7 @@ impl NativeCallableObj for ScopedProxyCallable {
         }
     }
     fn is_closed(&self) -> bool {
-        self.local_closed.load(Ordering::Acquire) || self.gate.closed.load(Ordering::Acquire)
+        self.local_closed.load(Ordering::Acquire) || self.gate.is_closed()
     }
     fn invoke(
         &self,

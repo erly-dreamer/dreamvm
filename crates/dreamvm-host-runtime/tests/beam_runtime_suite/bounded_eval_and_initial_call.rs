@@ -304,7 +304,7 @@ fn every_host_process_home_and_eval_runner_answers_descriptive_initial_call() {
     let node = vm.node();
 
     let eval_ic: (Atom, (Atom, Atom, u64)) = node
-        .eval_blocking("sdk_bounded_ic_probe", "my_ic", &[10_i64, 20_i64], TIMEOUT)
+        .eval_blocking("sdk_bounded_ic_probe", "my_ic", [10_i64, 20_i64], TIMEOUT)
         .expect("eval my_ic");
     assert_eq!(
         (

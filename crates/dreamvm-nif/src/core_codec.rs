@@ -4030,21 +4030,12 @@ impl std::hash::Hash for OwnedTerm {
 
 impl fmt::Debug for OwnedTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = f.debug_struct("OwnedTerm");
-        if let Some(atom) = self.as_atom() {
-            s.field("atom", &atom);
-        } else if let Some(n) = self.as_i64() {
-            s.field("integer", &n);
-        } else {
-            s.field("root", &self.inner.slab.root);
-        }
-        s.finish()
+        write!(f, "OwnedTerm({})", self.display_limited(512))
     }
 }
 
 /// Erlang term syntax, as `erlang:display/1` prints the term: `{badmatch,3}`,
-/// `[1,2]`, `'Quoted Atom'`, and a remote pid as `<Channel.Number.Serial>`. A
-/// term the printer cannot spell falls back to the [`Debug`](fmt::Debug) form.
+/// `[1,2]`, `'Quoted Atom'`, and a remote pid as `<Channel.Number.Serial>`.
 ///
 /// The output has no length limit, and a term that shares subterms prints
 /// each share in full, so a small term can print enormously. Use
@@ -4053,7 +4044,7 @@ impl fmt::Display for OwnedTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.render(None) {
             Some(bytes) => f.write_str(&String::from_utf8_lossy(&bytes)),
-            None => fmt::Debug::fmt(self, f),
+            None => f.write_str(&self.fallback_display()),
         }
     }
 }
@@ -4093,7 +4084,7 @@ impl OwnedTerm {
     pub fn display_limited(&self, max_bytes: usize) -> String {
         let mut text = match self.render(Some(max_bytes.saturating_add(1))) {
             Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            None => format!("{self:?}"),
+            None => self.fallback_display(),
         };
         if text.len() > max_bytes {
             let mut end = max_bytes;
@@ -4104,6 +4095,17 @@ impl OwnedTerm {
             text.push_str("...");
         }
         text
+    }
+
+    /// Safe fallback text when an [`OwnedTerm`] has no atom table attached or cannot be rendered.
+    fn fallback_display(&self) -> String {
+        if let Some(atom) = self.as_atom() {
+            atom.as_str().to_owned()
+        } else if let Some(n) = self.as_i64() {
+            n.to_string()
+        } else {
+            "<term>".to_owned()
+        }
     }
 
     /// The `%T` bytes of this term, up to `max_bytes`. A remote identity is
@@ -4249,6 +4251,14 @@ impl OwnedTerm {
     #[must_use]
     pub fn slab(&self) -> &DetachedTermSlab {
         &self.inner.slab
+    }
+
+    /// Consume this [`OwnedTerm`] and return its underlying [`DetachedTermSlab`] without
+    /// re-encoding when uniquely owned.
+    #[inline]
+    #[must_use]
+    pub fn into_slab(self) -> Option<DetachedTermSlab> {
+        Arc::try_unwrap(self.inner).ok().map(|inner| inner.slab)
     }
 
     /// Borrow the cached root [`Atom`] when this [`OwnedTerm`] holds an atom.

@@ -332,7 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reply = vm.node()
         .with_process(async |ctx| -> Result<String, Box<dyn std::error::Error>> {
             let me = ctx.self_pid();
-            ctx.send(&echo, (me, "ping".to_owned())).await?;
+            ctx.send(&echo, (me, "ping".to_owned()))?;
             let Delivery::Info(text) = ctx.recv_timeout::<String>(Duration::from_secs(1)).await?
             else {
                 return Err("expected the echo".into());

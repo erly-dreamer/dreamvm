@@ -211,10 +211,8 @@ fn process_imports_preserve_pid_mailbox_dictionary_and_thread_across_caught_erro
     node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
         let pid = ctx.self_pid();
         ctx.send(pid.clone(), (atom("left"), 7_u64))
-            .await
             .map_err(process_failure)?;
         ctx.send(pid.clone(), (atom("quote_request"), 120_u64, 20_u64))
-            .await
             .map_err(process_failure)?;
         let ProcessQuote { caller, quote } = process_rules::quote_in_process(&mut ctx)
             .await

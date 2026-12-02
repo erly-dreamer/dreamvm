@@ -443,7 +443,6 @@ mod same_pid_apply {
                         for sequence in 0..iterations {
                             if case == ApplyCase::WarmQueuedReceive {
                                 ctx.send(pid.clone(), (tag(), (pid.clone(), sequence)))
-                                    .await
                                     .expect("bounded self message is accepted");
                                 let value: (Pid, u64) = ctx
                                     .apply(MAILBOX, "take", &[tag()])

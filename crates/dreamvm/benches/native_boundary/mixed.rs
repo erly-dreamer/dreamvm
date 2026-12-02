@@ -101,7 +101,7 @@ fn start(node: &Node, home: Home) -> ProcessHandle {
                 while let Some(delivery) = ctx.recv::<Request>().await {
                     if let Delivery::Call { msg, from } = delivery {
                         if msg.mode == 1 {
-                            ctx.send(pid.clone(), payload(msg.sequence)).await.unwrap();
+                            ctx.send(pid.clone(), payload(msg.sequence)).unwrap();
                         }
                         let (function, args) = target(msg.mode, msg.sequence);
                         let stop = msg.mode == 2;

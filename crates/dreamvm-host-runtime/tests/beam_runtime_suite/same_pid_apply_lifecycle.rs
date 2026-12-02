@@ -137,7 +137,7 @@ fn dropping_a_body_while_its_apply_runs_kills_the_process() {
     caller().block_on(async {
         tokio::select! {
             _ = node.with_process(async |ctx| {
-                ctx.send(&watcher, ctx.self_pid()).await.expect("announce");
+                ctx.send(&watcher, ctx.self_pid()).expect("announce");
                 let _ = ctx.recv::<Atom>().await;
                 let _ = ctx.apply::<_, OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]).await;
             }) => panic!("the apply waits for a ping that never comes"),
@@ -154,7 +154,7 @@ fn abandoning_a_running_apply_kills_the_process() {
     let node = vm.node().clone();
     let (watcher, running, down) = watcher(&node);
     let outcome = caller().block_on(node.with_process(async |ctx| {
-        ctx.send(&watcher, ctx.self_pid()).await.expect("announce");
+        ctx.send(&watcher, ctx.self_pid()).expect("announce");
         let _ = ctx.recv::<Atom>().await;
         tokio::select! {
             _ = ctx.apply::<_, OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]) => "applied",
@@ -237,7 +237,7 @@ fn down_reason_after(node: &Node, process: &ProcessHandle, message: Atom) -> Str
     caller()
         .block_on(node.with_process(async |ctx| {
             ctx.monitor(&target).expect("monitor");
-            ctx.send(&target, message).await.expect("send");
+            ctx.send(&target, message).expect("send");
             match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
                 Ok(Delivery::Down { reason, .. }) => {
                     reason.as_atom().expect("atom reason").as_str().to_owned()
@@ -350,7 +350,7 @@ fn a_fiber_that_panics_after_an_apply_retires_on_its_thread() {
     let reason = caller()
         .block_on(node.with_process(async |ctx| {
             ctx.monitor(&target).expect("monitor");
-            ctx.send(&target, atom("go")).await.expect("go");
+            ctx.send(&target, atom("go")).expect("go");
             match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
                 Ok(Delivery::Down { reason, .. }) => reason,
                 other => panic!("expected the DOWN, got {other:?}"),
@@ -695,9 +695,8 @@ fn a_raw_call_keeps_its_exact_reply_tag_across_an_import() {
         .block_on(node.with_process(async |ctx| {
             let me = ctx.self_pid();
             let request = (atom("$gen_call"), (me, (atom("tag"), 42_i64)), atom("wait"));
-            ctx.send(&target, request).await.expect("call");
+            ctx.send(&target, request).expect("call");
             ctx.send(&target, (atom("release"), 9_i64))
-                .await
                 .expect("release");
             ctx.recv_timeout::<((Atom, i64), i64)>(TIMEOUT).await
         }))
@@ -706,5 +705,26 @@ fn a_raw_call_keeps_its_exact_reply_tag_across_an_import() {
         Ok(Delivery::Info(reply)) => assert_eq!(reply, ((atom("tag"), 42), 9)),
         other => panic!("expected {{Tag, Reply}}, got {other:?}"),
     }
+    let _ = vm.stop_blocking();
+}
+
+#[test]
+fn overlapping_same_pid_applies_queue_and_return_distinct_results() {
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .schedulers(2)
+            .with_beam_bytes(include_bytes!("../../fixtures/dreamvm_native_apply.beam").to_vec()),
+    )
+    .expect("VM boots");
+    let node = vm.node();
+    let (r1, r2) = caller()
+        .block_on(node.with_process(async |ctx| {
+            let f1 = ctx.apply_caught::<i64, i64>("erlang", "+", &[10, 20]);
+            let f2 = ctx.apply_caught::<i64, i64>("erlang", "*", &[6, 7]);
+            tokio::join!(f1, f2)
+        }))
+        .expect("with_process completes");
+    assert_eq!(r1.expect("first apply"), 30);
+    assert_eq!(r2.expect("second apply"), 42);
     let _ = vm.stop_blocking();
 }

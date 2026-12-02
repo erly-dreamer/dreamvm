@@ -228,8 +228,8 @@ running untrusted tenant rules or expressions on the calling Rust thread with
 strict reduction fuel, binary memory caps, and allowlisted BIF surfaces. See
 [Script sandbox](../guides/script-sandbox.md).
 
-**VmIsolate**: DREAM's isolated VM instance (`VmIsolateBuilder`,
-`VmIsolateConfig`) for bounding per-tenant memory quotas, atom-table growth,
+**VmIsolate**: DREAM's isolated VM instance (`VmIsolate`,
+`IsolateConfig`) for bounding per-tenant memory quotas, atom-table growth,
 reduction fuel, and default-deny virtual I/O inside one OS process. See
 [Trust and isolation](../concepts/trust-and-isolation.md) and
 [Sandbox and isolate reference](rust-sdk/sandbox.md).

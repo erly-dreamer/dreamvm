@@ -64,11 +64,12 @@ impl BeamException {
 
 impl std::fmt::Display for BeamException {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(atom) = self.reason.as_atom() {
-            write!(formatter, "{}:{}", self.class.as_str(), atom.as_str())
-        } else {
-            write!(formatter, "{}:{:?}", self.class.as_str(), self.reason)
-        }
+        write!(
+            formatter,
+            "{}:{}",
+            self.class.as_str(),
+            self.reason.display_limited(1024)
+        )
     }
 }
 

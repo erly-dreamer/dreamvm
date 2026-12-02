@@ -120,9 +120,7 @@ fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
     node.register_sync_grain::<SyncAvailCounter>(Arc::clone(&store) as Arc<dyn GrainStorageAdapter>)
         .expect("register SyncAvailCounter");
 
-    let g = node
-        .sync_grain::<TokioFreeSyncAdder>(&42)
-        .expect("sync_grain");
+    let g = node.sync_grain::<TokioFreeSyncAdder>(&42);
     let (v1, ep1) = g.call_blocking(32, Duration::from_secs(2)).expect("call 1");
     assert_eq!(v1, 42);
 
@@ -138,9 +136,7 @@ fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
     assert!(ep2 > ep1);
 
     // Exercise `SyncGrainSpec` + `PartitionPolicy::Availability` minority branch isolation & heal merge!
-    let avail = node
-        .sync_grain::<SyncAvailCounter>(&99)
-        .expect("SyncAvailCounter");
+    let avail = node.sync_grain::<SyncAvailCounter>(&99);
     // 1. Primary majority turn (`5 + 100 = 105`):
     node.grain_host().quorum().set_voters(3, 3);
     assert_eq!(
@@ -160,9 +156,7 @@ fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
         .expect("passivate minority branch");
 
     // Also test a `Fresh` never-activated majority key written ONLY in minority partition:
-    let fresh_avail = node
-        .sync_grain::<SyncAvailCounter>(&100)
-        .expect("fresh SyncAvailCounter");
+    let fresh_avail = node.sync_grain::<SyncAvailCounter>(&100);
     assert_eq!(
         fresh_avail
             .call_blocking(20, Duration::from_secs(2))
@@ -243,9 +237,7 @@ fn sync_primary_turn_rolls_back_state_on_handler_error() {
     node.register_sync_grain::<SyncRollbackGrain>(store)
         .expect("register sync rollback grain");
 
-    let g = node
-        .sync_grain::<SyncRollbackGrain>("k-sync-rb")
-        .expect("sync grain ref");
+    let g = node.sync_grain::<SyncRollbackGrain>("k-sync-rb");
     assert_eq!(
         g.call_blocking((1, 5, 0), Duration::from_secs(2)).unwrap(),
         15
@@ -1666,7 +1658,7 @@ mod async_sdk_tests {
         );
 
         // Exercise `SyncGrainSpec` + `call_blocking` (also works on Tokio-free `beam-core,grains`!):
-        let sg = node.sync_grain::<SyncAdderGrain>(&77).expect("sync_grain");
+        let sg = node.sync_grain::<SyncAdderGrain>(&77);
         let v = tokio::task::spawn_blocking(move || sg.call_blocking(23, Duration::from_secs(2)))
             .await
             .unwrap()
@@ -2098,7 +2090,7 @@ mod cluster_sdk_tests {
     };
     use dreamvm::grain::{
         DurabilityMode, GrainCtx, GrainError, GrainKey, GrainOptions, GrainSpec,
-        InMemoryGrainStore, PartitionPolicy, ReentrancyPolicy, RequestId, enable_cluster_grains,
+        InMemoryGrainStore, PartitionPolicy, ReentrancyPolicy, RequestId,
     };
     use dreamvm::prelude::NodeName;
 
@@ -2258,7 +2250,8 @@ mod cluster_sdk_tests {
                 .node()
                 .register_grain::<ClusteredGrain>(Arc::clone(&shared_store))
                 .expect("register ClusteredGrain");
-            enable_cluster_grains(member, voters.iter().cloned())
+            member
+                .enable_cluster_grains(voters.iter().cloned())
                 .await
                 .expect("enable_cluster_grains");
         }
@@ -2524,7 +2517,8 @@ mod cluster_sdk_tests {
         let ring_view = host.refresh_connected_ring_members().await;
 
         assert!(
-            enable_cluster_grains(member, [local.clone(), absent])
+            member
+                .enable_cluster_grains([local.clone(), absent])
                 .await
                 .is_err()
         );
@@ -2535,7 +2529,7 @@ mod cluster_sdk_tests {
         release.send(()).expect("release the name");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let coord = loop {
-            match enable_cluster_grains(member, [local.clone()]).await {
+            match member.enable_cluster_grains([local.clone()]).await {
                 Ok(coord) => break coord,
                 Err(err) => assert!(
                     std::time::Instant::now() < deadline,
@@ -2569,7 +2563,8 @@ mod cluster_sdk_tests {
                 .node()
                 .register_grain::<RestoreRefusingGrain>(Arc::clone(&store))
                 .expect("register");
-            enable_cluster_grains(member, voters.iter().cloned())
+            member
+                .enable_cluster_grains(voters.iter().cloned())
                 .await
                 .expect("enable_cluster_grains");
         }
@@ -2689,7 +2684,8 @@ mod cluster_sdk_tests {
                 .node()
                 .register_grain::<ShortLeaseConsistencyGrain>(Arc::clone(&shared_store))
                 .expect("register ShortLeaseConsistencyGrain");
-            enable_cluster_grains(member, voters.iter().cloned())
+            member
+                .enable_cluster_grains(voters.iter().cloned())
                 .await
                 .expect("enable_cluster_grains");
         }
@@ -2877,7 +2873,8 @@ mod cluster_sdk_tests {
                 .node()
                 .register_grain::<MovingHitCounter>(Arc::clone(&store))
                 .expect("register counter");
-            enable_cluster_grains(member, voters.iter().cloned())
+            member
+                .enable_cluster_grains(voters.iter().cloned())
                 .await
                 .expect("enable_cluster_grains");
         }
@@ -3026,7 +3023,8 @@ mod cluster_sdk_tests {
                     .register_grain::<SnapshotHitCounter>(Arc::clone(&store))
                     .expect("register counter");
             }
-            enable_cluster_grains(member, voters.iter().cloned())
+            member
+                .enable_cluster_grains(voters.iter().cloned())
                 .await
                 .expect("enable_cluster_grains");
         }
@@ -3214,7 +3212,8 @@ mod cluster_sdk_tests {
         }
         before_routing(&cluster).await;
         for member in cluster.members() {
-            enable_cluster_grains(member, voters.iter().map(|v| (*v).clone()))
+            member
+                .enable_cluster_grains(voters.iter().map(|v| (*v).clone()))
                 .await
                 .expect("enable_cluster_grains");
         }
@@ -3337,7 +3336,8 @@ mod cluster_sdk_tests {
                 .expect("register durable");
             node.register_grain::<Tally<false>>(Arc::new(InMemoryGrainStore::new()))
                 .expect("register volatile");
-            enable_cluster_grains(member, voters.iter().cloned())
+            member
+                .enable_cluster_grains(voters.iter().cloned())
                 .await
                 .expect("enable_cluster_grains");
         }
@@ -3397,7 +3397,8 @@ mod cluster_sdk_tests {
             .expect("register on A");
 
         for member in cluster.members() {
-            enable_cluster_grains(member, voters.clone())
+            member
+                .enable_cluster_grains(voters.clone())
                 .await
                 .expect("enable_cluster_grains");
         }
@@ -3518,7 +3519,8 @@ mod cluster_sdk_tests {
                 .node()
                 .register_grain::<ClusterReminderGrain>(store.clone())
                 .expect("register");
-            enable_cluster_grains(member, voters.clone())
+            member
+                .enable_cluster_grains(voters.clone())
                 .await
                 .expect("enable_cluster_grains");
         }
@@ -3605,7 +3607,8 @@ mod cluster_sdk_tests {
                 .node()
                 .register_grain::<ClusterReminderGrain>(store.clone())
                 .expect("register");
-            enable_cluster_grains(member, voters.clone())
+            member
+                .enable_cluster_grains(voters.clone())
                 .await
                 .expect("enable_cluster_grains");
         }

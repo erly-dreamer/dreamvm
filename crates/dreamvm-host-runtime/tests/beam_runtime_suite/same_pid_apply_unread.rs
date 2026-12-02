@@ -92,7 +92,7 @@ fn an_async_apply_receives_mail_the_home_set_aside() {
     vm.node()
         .spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
             let me = ctx.self_pid();
-            ctx.send(me, (atom("pre"), 1_i64)).await.expect("self-send");
+            ctx.send(me, (atom("pre"), 1_i64)).expect("self-send");
             let pong = ctx.call(atom("ponger"), Ping, TIMEOUT).await;
             assert_eq!(pong.expect("ponger answers"), atom("pong"));
             let taken: i64 = ctx

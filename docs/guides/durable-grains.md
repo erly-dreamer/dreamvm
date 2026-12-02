@@ -328,7 +328,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     vm.node()
         .register_sync_grain::<CounterGrain>(Arc::new(InMemoryGrainStore::new()))?;
 
-    let counter = vm.node().sync_grain::<CounterGrain>(&42)?;
+    let counter = vm.node().sync_grain::<CounterGrain>(&42);
     let total = counter.call_blocking(10, Duration::from_secs(2))?;
     assert_eq!(total, 10);
 
@@ -619,14 +619,13 @@ type with `durability: none` keeps no state to compare.
 
 ```rust,no_run
 use dreamvm::distribution::NamedVm;
-use dreamvm::grain::enable_cluster_grains;
 use dreamvm::prelude::NodeName;
 
 async fn wire_cluster_member(
     vm: &NamedVm,
     voters: Vec<NodeName>,
 ) -> Result<(), dreamvm::grain::GrainError> {
-    let _coord = enable_cluster_grains(vm, voters).await?;
+    let _coord = vm.enable_cluster_grains(voters).await?;
     Ok(())
 }
 ```
@@ -701,7 +700,7 @@ automatically after a heal, and on demand with `reconcile_branches`.
   stored for the next activation, so no turn runs on a state that is missing a
   branch and no branch is lost.
 - **After a heal.** Once a node with cluster routing
-  (`enable_cluster_grains`) that wrote branches is back in the majority, it
+  (`NamedVm::enable_cluster_grains`) that wrote branches is back in the majority, it
   sends a merge for each of those grains, a few at a time, to its main copy,
   wherever that copy runs, so a main copy that stayed active through the split
   converges without waiting to activate again. A main copy that is not running is left

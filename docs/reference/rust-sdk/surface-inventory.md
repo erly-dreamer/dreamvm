@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (146 verbs)
+## The BEAM-visible surface (140 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -33,13 +33,11 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `DreamVM.context/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.context_info/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.incident_info/1` | `experimental` | `dreamvm-embedded-bundles` |
-| `DreamVM.resource_info/0` | `experimental` | `dreamvm-embedded-bundles` |
-| `DreamVM.resource_info/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.snapshot/0` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.snapshot/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.top/0` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.top/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Debug.arm_break/2` | `experimental` | `dreamvm-embedded-bundles` |
-| `DreamVM.Debug.arm_context/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Debug.arm_context/2` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Debug.arm_lineage/2` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Debug.breakpoint/3` | `experimental` | `dreamvm-embedded-bundles` |
@@ -75,6 +73,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `DreamVM.LiveView.Adapter.handle_params/3` | `experimental` | `dreamvm-liveview` |
 | `DreamVM.LiveView.Adapter.mount/3` | `experimental` | `dreamvm-liveview` |
 | `DreamVM.LiveView.Adapter.render/1` | `experimental` | `dreamvm-liveview` |
+| `DreamVM.Native.child_spec/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Native.get_state/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Native.get_state/2` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Native.info/0` | `experimental` | `dreamvm-embedded-bundles` |
@@ -85,13 +84,13 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `DreamVM.Native.resource_info/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Native.spawn_link/2` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Native.spawn_link/3` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.start_link/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Sim.active?/0` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Sim.advance_time/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Sim.check_fs_fault/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Sim.clear_fs_faults/0` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Sim.heal_network/0` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Sim.inject_fs_fault/3` | `experimental` | `dreamvm-embedded-bundles` |
-| `DreamVM.Sim.is_active/0` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Sim.node_names/0` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Sim.partition/2` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Sim.partition/3` | `experimental` | `dreamvm-embedded-bundles` |
@@ -105,22 +104,17 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm:context/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm:context_info/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm:incident_info/1` | `experimental` | `dreamvm-core-exec` |
-| `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-stdlib` |
-| `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-stdlib` |
 | `dreamvm:snapshot/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:top/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:top/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_debug:arm_break/2` | `experimental` | `dreamvm-core-exec` |
-| `dreamvm_debug:arm_context/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:arm_context/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:arm_lineage/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:breakpoint/3` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:breakpoints/1` | `experimental` | `dreamvm-core-exec` |
-| `dreamvm_debug:context_info/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:freeze/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:freeze/3` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:guardrails/0` | `experimental` | `dreamvm-core-exec` |
-| `dreamvm_debug:incident_info/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:lineage/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:shadow_stack/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:shadow_stack/2` | `experimental` | `dreamvm-core-exec` |
@@ -172,38 +166,36 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (343 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (332 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm::prelude::*` names 49 common-path items.
+`use dreamvm::prelude::*` names 51 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (49 items)
+### Curated prelude (51 items)
 
 - `AsyncCall`
+- `AsyncCtx`
 - `AsyncHandleCall`
 - `Atom`
-- `AtomLimit`
-- `BirthMonitorReceipt`
 - `Bytes`
 - `CallError`
-- `CallbackCtx`
 - `CallbackError`
 - `CallbackResult`
 - `Child`
 - `Decode`
+- `DecodeError`
 - `DecodeFailure`
 - `Delivery`
 - `DownObject`
 - `Encode`
+- `EncodeError`
 - `Fun`
-- `FunControl`
 - `HandleCall`
 - `Inspect`
-- `LimitError`
 - `NoMessage`
 - `Node`
 - `NodeName`
@@ -212,17 +204,21 @@ The named modules below remain the complete facade.
 - `ProcessDest`
 - `ProcessExit`
 - `ProcessHandle`
-- `ProcessLimit`
 - `ProcessSpec`
 - `Request`
+- `RestartType`
 - `SerializedServiceContext`
 - `ServiceContext`
 - `ServiceInitContext`
 - `ServiceSpec`
+- `Shutdown`
 - `ShutdownError`
 - `ShutdownOutcome`
 - `SpawnError`
+- `SupervisorHandle`
 - `SupervisorSpec`
+- `SupervisorStrategy`
+- `ThreadCtx`
 - `TypedAction`
 - `TypedCallReply`
 - `TypedGenServer`
@@ -233,7 +229,7 @@ The named modules below remain the complete facade.
 - `calls`
 - `mfa`
 
-### `dreamvm::grain` (tier `experimental`, 34 items)
+### `dreamvm::grain` (tier `experimental`, 33 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -270,7 +266,6 @@ The named modules below remain the complete facade.
 | `SyncGrainCtx` | `dreamvm-host-runtime` |
 | `SyncGrainRef` | `dreamvm-host-runtime` |
 | `SyncGrainSpec` | `dreamvm-host-runtime` |
-| `enable_cluster_grains` | `dreamvm` |
 
 ### `dreamvm::grain::storage` (tier `experimental`, 20 items)
 
@@ -395,7 +390,7 @@ The named modules below remain the complete facade.
 | `Vm` | `dreamvm-host-runtime` |
 | `VmConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm::sandbox` (tier `experimental`, 57 items)
+### `dreamvm::sandbox` (tier `experimental`, 51 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -403,19 +398,15 @@ The named modules below remain the complete facade.
 | `AuditEvent` | `dreamvm-host-runtime` |
 | `AuditRecord` | `dreamvm-host-runtime` |
 | `AuditSink` | `dreamvm-host-runtime` |
-| `BeamExportVerificationError` | `dreamvm-host-runtime` |
 | `BifVisibilityMask` | `dreamvm-host-runtime` |
 | `BoundedMemFs` | `dreamvm-host-runtime` |
-| `BoundedRunError` | `dreamvm-host-runtime` |
-| `CapabilityChannel` | `dreamvm-host-runtime` |
 | `CborVecAuditSink` | `dreamvm-host-runtime` |
 | `ClockEntropyProvider` | `dreamvm-host-runtime` |
 | `CodeLoadPolicy` | `dreamvm-host-runtime` |
 | `DEFAULT_SCRIPT_ATOM_DELTA_LIMIT` | `dreamvm-host-runtime` |
 | `DEFAULT_SCRIPT_CLOCK_RESOLUTION_NS` | `dreamvm-host-runtime` |
 | `DEFAULT_SCRIPT_MAX_TOTAL_BYTES` | `dreamvm-host-runtime` |
-| `EntryBudget` | `dreamvm-host-runtime` |
-| `ExecOutcome` | `dreamvm-host-runtime` |
+| `EtfTerm` | `dreamvm-host-runtime` |
 | `ExhaustionPolicy` | `dreamvm-host-runtime` |
 | `IpCidr` | `dreamvm-host-runtime` |
 | `IsolateBootError` | `dreamvm-host-runtime` |
@@ -423,13 +414,14 @@ The named modules below remain the complete facade.
 | `IsolateBridgeError` | `dreamvm-host-runtime` |
 | `IsolateConfig` | `dreamvm-host-runtime` |
 | `IsolateEndpoint` | `dreamvm-host-runtime` |
+| `IsolateEvalError` | `dreamvm-host-runtime` |
 | `IsolateExitReason` | `dreamvm-host-runtime` |
 | `IsolateFuelBudget` | `dreamvm-host-runtime` |
 | `IsolateId` | `dreamvm-host-runtime` |
 | `IsolateMemoryQuota` | `dreamvm-host-runtime` |
 | `IsolateMemorySnapshot` | `dreamvm-host-runtime` |
-| `IsolateOutcome` | `dreamvm-host-runtime` |
-| `IsolateSchedulerPool` | `dreamvm-host-runtime` |
+| `IsolateOutcome` | `dreamvm` |
+| `IsolateSchedulerPool` | `dreamvm` |
 | `PortCapability` | `dreamvm-host-runtime` |
 | `PrevalidatedBootImage` | `dreamvm-host-runtime` |
 | `SandboxPolicy` | `dreamvm-host-runtime` |
@@ -449,11 +441,8 @@ The named modules below remain the complete facade.
 | `VirtualIoRealm` | `dreamvm-host-runtime` |
 | `VirtualPipeRegistry` | `dreamvm-host-runtime` |
 | `VirtualPortRegistry` | `dreamvm-host-runtime` |
-| `VmIsolate` | `dreamvm-host-runtime` |
-| `VmIsolateBuilder` | `dreamvm-host-runtime` |
-| `VmIsolateConfig` | `dreamvm-host-runtime` |
+| `VmIsolate` | `dreamvm` |
 | `VmIsolateShutdownOutcome` | `dreamvm-host-runtime` |
-| `VmProfile` | `dreamvm-host-runtime` |
 | `attach_signed_beam_envelope` | `dreamvm-host-runtime` |
 | `sign_beam_ed25519` | `dreamvm-host-runtime` |
 
@@ -475,12 +464,11 @@ The named modules below remain the complete facade.
 | `VmClusterError` | `dreamvm-host-runtime` |
 | `VmNodeExt` | `dreamvm-host-runtime` |
 
-### `dreamvm::process` (tier `experimental`, 103 items)
+### `dreamvm::process` (tier `experimental`, 100 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `AsyncCall` | `dreamvm-host-runtime` |
-| `AsyncCallStep` | `dreamvm-host-runtime` |
 | `AsyncCtx` | `dreamvm-host-runtime` |
 | `AsyncHandleCall` | `dreamvm-host-runtime` |
 | `AsyncProcessSpec` | `dreamvm` |
@@ -490,7 +478,6 @@ The named modules below remain the complete facade.
 | `AutoShutdown` | `dreamvm-host-runtime` |
 | `BirthMonitorReceipt` | `dreamvm-host-runtime` |
 | `BoundedEvalError` | `dreamvm-host-runtime` |
-| `CallCons` | `dreamvm-host-runtime` |
 | `CallError` | `dreamvm-host-runtime` |
 | `CallbackCtx` | `dreamvm-host-runtime` |
 | `CallbackError` | `dreamvm-host-runtime` |
@@ -502,13 +489,12 @@ The named modules below remain the complete facade.
 | `CompileStage` | `dreamvm-host-runtime` |
 | `DEFAULT_STACK_BYTES` | `dreamvm-host-runtime` |
 | `DeferredCallReply` | `dreamvm-host-runtime` |
-| `DispatchTypedCalls` | `dreamvm-host-runtime` |
 | `EntryBudget` | `dreamvm-host-runtime` |
+| `EvalArgs` | `dreamvm-host-runtime` |
 | `EvalError` | `dreamvm-host-runtime` |
 | `Fiber` | `dreamvm-host-runtime` |
 | `FiberApplyError` | `dreamvm-host-runtime` |
 | `FiberCallError` | `dreamvm-host-runtime` |
-| `FiberDest` | `dreamvm-host-runtime` |
 | `FiberProcessSpec` | `dreamvm` |
 | `FiberSendError` | `dreamvm-host-runtime` |
 | `Fun` | `dreamvm-host-runtime` |
@@ -645,7 +631,7 @@ The named modules below remain the complete facade.
 | `DEFAULT_DEBUG_TIMEOUT_SCALE` | `dreamvm-host-runtime` |
 | `scaled_deadline` | `dreamvm-host-runtime` |
 
-### `dreamvm::introspection` (tier `experimental`, 6 items)
+### `dreamvm::introspection` (tier `experimental`, 5 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -654,7 +640,6 @@ The named modules below remain the complete facade.
 | `IntrospectionError` | `dreamvm-host-runtime` |
 | `MemoryStats` | `dreamvm-host-runtime` |
 | `ProcessSummary` | `dreamvm-host-runtime` |
-| `render_inspect_to_detached_slab` | `dreamvm-nif` |
 
 ## API policy
 

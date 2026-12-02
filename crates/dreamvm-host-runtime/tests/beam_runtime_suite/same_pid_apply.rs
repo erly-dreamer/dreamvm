@@ -100,7 +100,7 @@ fn an_uncaught_undef_exits_with_the_call_on_the_stack() {
     let reason = caller()
         .block_on(node.with_process(async |watcher| {
             watcher.monitor(&target).expect("monitor applier");
-            watcher.send(&target, atom("go")).await.expect("send");
+            watcher.send(&target, atom("go")).expect("send");
             match watcher.recv_timeout::<OwnedTerm>(TIMEOUT).await {
                 Ok(Delivery::Down {
                     object: DownObject::Pid(pid),

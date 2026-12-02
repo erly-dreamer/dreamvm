@@ -176,19 +176,40 @@ end
 %{runtime: :dreamvm} = DreamVM.build_info()
 %{modules: 1} = DreamVM.code_info()
 %{module: :lists} = DreamVM.code_info(:lists)
-%{bytes: 42} = DreamVM.resource_info()
-%{target: :self} = DreamVM.resource_info(:self)
+false = function_exported?(DreamVM, :resource_info, 0)
+false = function_exported?(DreamVM, :resource_info, 1)
 %{workers: 4} = DreamVM.blocking_pool_info()
 %{status: :ok} = DreamVM.compat_report()
+{:snap, %{}} = DreamVM.snapshot()
 {:snap, :p} = DreamVM.snapshot(:p)
+{:snap, %{include_heap: true}} = DreamVM.snapshot(include_heap: true)
 {:incident, :i} = DreamVM.incident_info(:i)
 {:ctx, "req-1"} = DreamVM.context("req-1")
 {:ctx_info, :self} = DreamVM.context_info(:self)
 %{top: %{}} = DreamVM.top()
 %{top: %{limit: 5}} = DreamVM.top(%{limit: 5})
+%{top: %{limit: 7}} = DreamVM.top(limit: 7)
 
 {:ok, {:sl2, :m, :a}} = DreamVM.Native.spawn_link(:m, :a)
 {:ok, {:sl3, :m, :a, :reg_name}} = DreamVM.Native.spawn_link(:m, :a, :reg_name)
+{:ok, {:sl2, :counter, nil}} = DreamVM.Native.start_link(:counter)
+{:ok, {:sl2, :counter, 5}} = DreamVM.Native.start_link(type: :counter, arg: 5)
+{:ok, {:sl3, :counter, 5, :my_counter}} =
+  DreamVM.Native.start_link(type: :counter, arg: 5, name: :my_counter)
+%{
+  id: :my_counter,
+  start: {DreamVM.Native, :start_link, [[type: :counter, arg: 5, name: :my_counter]]},
+  restart: :permanent,
+  shutdown: 5_000,
+  type: :worker
+} = DreamVM.Native.child_spec(type: :counter, arg: 5, name: :my_counter)
+%{
+  id: :counter,
+  start: {DreamVM.Native, :start_link, [[type: :counter]]},
+  restart: :permanent,
+  shutdown: 5_000,
+  type: :worker
+} = DreamVM.Native.child_spec(:counter)
 {:gs1, :pid} = DreamVM.Native.get_state(:pid)
 {:gs2, :pid, 100} = DreamVM.Native.get_state(:pid, 100)
 {:is1, :pid} = DreamVM.Native.inspect_state(:pid)
@@ -199,10 +220,11 @@ end
 %{ntarget: :pid} = DreamVM.Native.resource_info(:pid)
 
 true = DreamVM.Sim.active?()
-true = DreamVM.Sim.is_active()
+false = function_exported?(DreamVM.Sim, :is_active, 0)
 [:a@localhost, :b@localhost] = DreamVM.Sim.node_names()
 {:part2, [:a], [:b]} = DreamVM.Sim.partition([:a], [:b])
 {:part3, [:a], [:b], :asym} = DreamVM.Sim.partition([:a], [:b], :asym)
+{:part3, [:a], [:b], %{one_way: true}} = DreamVM.Sim.partition([:a], [:b], one_way: true)
 :ok = DreamVM.Sim.heal_network()
 {:reset, :a, :b} = DreamVM.Sim.reset_link(:a, :b)
 {:delay, :a, :b, 25} = DreamVM.Sim.set_link_delay(:a, :b, 25)
@@ -213,6 +235,7 @@ true = DreamVM.Sim.is_active()
 
 {:ss1, :p} = DreamVM.Debug.shadow_stack(:p)
 {:ss2, :p, true} = DreamVM.Debug.shadow_stack(:p, true)
+{:ss2, :p, %{depth: 16}} = DreamVM.Debug.shadow_stack(:p, depth: 16)
 {:ab, :p, true} = DreamVM.Debug.arm_break(:p, true)
 {:bp, :lists, 10, true} = DreamVM.Debug.breakpoint(:lists, 10, true)
 {:bps, :lists} = DreamVM.Debug.breakpoints(:lists)
@@ -222,7 +245,7 @@ true = DreamVM.Sim.is_active()
 [:gr] = DreamVM.Debug.guardrails()
 {:al, :p, true} = DreamVM.Debug.arm_lineage(:p, true)
 {:lin, :p} = DreamVM.Debug.lineage(:p)
-{:ac1, "m"} = DreamVM.Debug.arm_context("m")
+false = function_exported?(DreamVM.Debug, :arm_context, 1)
 {:ac2, :p, "m"} = DreamVM.Debug.arm_context(:p, "m")
 false = function_exported?(DreamVM.Debug, :context_info, 1)
 false = function_exported?(DreamVM.Debug, :incident_info, 1)

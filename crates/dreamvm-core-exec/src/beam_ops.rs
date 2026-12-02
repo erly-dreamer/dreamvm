@@ -272,9 +272,7 @@ fn classify_host_intercept(
                     | ("guardrails", 0)
                     | ("arm_lineage", 2)
                     | ("lineage", 1)
-                    | ("arm_context", 1 | 2)
-                    | ("context_info", 1)
-                    | ("incident_info", 1)
+                    | ("arm_context", 2)
             )),
             "dreamvm" => Some(matches!(
                 (fname, arity),

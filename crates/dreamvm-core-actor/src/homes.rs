@@ -730,7 +730,15 @@ struct AsyncSharedMailbox {
     inbound_msgs: VecDeque<DetachedTerm>,
     waiting_for_msg: bool,
     sleeps: SleepRequests,
-    apply: ApplyState,
+    /// Next monotonic ID assigned to a same-pid [`ApplyBeam`] future.
+    apply_next: u64,
+    /// FIFO queue of pending same-pid [`ApplyBeam`] requests waiting for the
+    /// active apply (if any) to complete.
+    apply_queue: VecDeque<(u64, AsyncDriverCommand)>,
+    /// ID of the single same-pid [`ApplyBeam`] currently running on this actor.
+    apply_running: Option<u64>,
+    /// Completed same-pid [`ApplyBeam`] outcomes keyed by request ID.
+    apply_results: Vec<(u64, ApplyOutcome)>,
     /// The sequence of the next [`AsyncHandle::pdict`], which pairs its result
     /// with its command.
     pdict_next: u64,
@@ -750,16 +758,6 @@ struct SleepRequests {
     armed: Vec<(u64, u64)>,
     cancelled: Vec<u64>,
     fired: Vec<u64>,
-}
-
-/// Where the body's same-pid apply stands.
-enum ApplyState {
-    Idle,
-    /// The `ApplyBeam` command waits in the queue.
-    Queued,
-    /// The driver took the command; BEAM code runs as this process.
-    Running,
-    Done(Result<DetachedTerm, (RawWord, DetachedTerm)>),
 }
 
 /// The caller's side of an externally polled async home.
@@ -985,6 +983,7 @@ impl AsyncHandle {
                 args,
                 catch_exceptions,
             }),
+            id: None,
             finished: false,
         }
     }
@@ -1064,6 +1063,7 @@ impl Drop for Sleep<'_> {
 pub struct ApplyBeam<'a> {
     handle: &'a AsyncHandle,
     command: Option<AsyncDriverCommand>,
+    id: Option<u64>,
     finished: bool,
 }
 
@@ -1072,45 +1072,50 @@ impl Future for ApplyBeam<'_> {
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(command) = self.command.take() {
+            let mut assigned = 0;
             self.handle.update_and_poke(|g| {
-                g.apply = ApplyState::Queued;
-                g.commands.push_back(command);
+                assigned = g.apply_next;
+                g.apply_next += 1;
+                g.apply_queue.push_back((assigned, command));
             });
+            self.id = Some(assigned);
             return Poll::Pending;
         }
+        let Some(id) = self.id else {
+            return Poll::Pending;
+        };
         let mut g = self.handle.inner.lock().unwrap();
-        match core::mem::replace(&mut g.apply, ApplyState::Idle) {
-            ApplyState::Done(result) => {
-                drop(g);
-                self.finished = true;
-                Poll::Ready(result)
-            }
-            pending => {
-                g.apply = pending;
-                Poll::Pending
-            }
+        if let Some(pos) = g.apply_results.iter().position(|(rid, _)| *rid == id) {
+            let (_, result) = g.apply_results.swap_remove(pos);
+            drop(g);
+            self.finished = true;
+            Poll::Ready(result)
+        } else {
+            Poll::Pending
         }
     }
 }
 
 impl Drop for ApplyBeam<'_> {
     fn drop(&mut self) {
-        if self.command.is_some() || self.finished {
+        let Some(id) = self.id.filter(|_| !self.finished) else {
+            return;
+        };
+        let mut g = self.handle.inner.lock().unwrap();
+        if let Some(pos) = g.apply_results.iter().position(|(rid, _)| *rid == id) {
+            let _ = g.apply_results.swap_remove(pos);
             return;
         }
-        let mut g = self.handle.inner.lock().unwrap();
-        match core::mem::replace(&mut g.apply, ApplyState::Idle) {
-            ApplyState::Queued => g
-                .commands
-                .retain(|c| !matches!(c, AsyncDriverCommand::ApplyBeam { .. })),
-            ApplyState::Running => {
-                let abandoned = g.external.as_ref().is_some_and(|side| !side.closed);
-                drop(g);
-                if abandoned {
-                    self.handle.kill_now();
-                }
+        if let Some(pos) = g.apply_queue.iter().position(|(qid, _)| *qid == id) {
+            g.apply_queue.remove(pos);
+            return;
+        }
+        if g.apply_running == Some(id) {
+            let abandoned = g.external.as_ref().is_some_and(|side| !side.closed);
+            drop(g);
+            if abandoned {
+                self.handle.kill_now();
             }
-            ApplyState::Idle | ApplyState::Done(_) => {}
         }
     }
 }
@@ -1198,7 +1203,10 @@ impl AsyncFutureHome {
             inbound_msgs: VecDeque::new(),
             waiting_for_msg: false,
             sleeps: SleepRequests::default(),
-            apply: ApplyState::Idle,
+            apply_next: 0,
+            apply_queue: VecDeque::new(),
+            apply_running: None,
+            apply_results: Vec::new(),
             pdict_next: 0,
             pdict_results: Vec::new(),
             external: external.then(|| ExternalSide {
@@ -1253,7 +1261,16 @@ impl AsyncFutureHome {
     }
 
     pub fn deliver_apply_outcome(&mut self, res: Result<DetachedTerm, (RawWord, DetachedTerm)>) {
-        self.shared.lock().unwrap().apply = ApplyState::Done(res);
+        let mut g = self.shared.lock().unwrap();
+        if let Some(id) = g.apply_running.take() {
+            g.apply_results.push((id, res));
+        }
+    }
+
+    /// Whether another same-pid [`ApplyBeam`] request is queued behind the active one.
+    pub fn has_pending_apply(&self) -> bool {
+        let g = self.shared.lock().unwrap();
+        g.apply_running.is_none() && !g.apply_queue.is_empty()
     }
 
     /// Completes the [`AsyncHandle::pdict`] with sequence `seq` with the
@@ -1329,7 +1346,7 @@ impl AsyncFutureHome {
 
     pub fn drain_commands(&mut self) -> Vec<AsyncDriverCommand> {
         let mut g = self.shared.lock().unwrap();
-        let commands: Vec<_> = g
+        let mut commands: Vec<_> = g
             .commands
             .drain(..)
             .filter(|c| match c {
@@ -1337,11 +1354,11 @@ impl AsyncFutureHome {
                 _ => true,
             })
             .collect();
-        if commands
-            .iter()
-            .any(|c| matches!(c, AsyncDriverCommand::ApplyBeam { .. }))
+        if g.apply_running.is_none()
+            && let Some((id, cmd)) = g.apply_queue.pop_front()
         {
-            g.apply = ApplyState::Running;
+            g.apply_running = Some(id);
+            commands.push(cmd);
         }
         commands
     }

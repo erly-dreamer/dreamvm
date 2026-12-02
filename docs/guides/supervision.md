@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let supervisor = node.spawn_supervisor_blocking(
         SupervisorSpec::new()
-            .named(atom("webhook_supervisor"))
+            .registered(atom("webhook_supervisor"))
             .intensity(3, Duration::from_secs(60)),
     )?;
     let _ = supervisor;
@@ -78,7 +78,7 @@ fn build_tree() -> SupervisorSpec {
     .shutdown(Shutdown::Timeout(Duration::from_secs(5)));
 
     SupervisorSpec::new()
-        .named(atom("webhook_supervisor"))
+        .registered(atom("webhook_supervisor"))
         .intensity(3, Duration::from_secs(60))
         .child(worker)
 }

@@ -12,7 +12,7 @@ use dreamvm_core_actor::LingeringCodeProcess;
 use dreamvm_core_bif::registry::CoreBifRegistry;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv};
 use dreamvm_core_word::RawWord;
-use dreamvm_nif::imports::registered_imports;
+use dreamvm_nif::imports::registered_beam_module_imports;
 use dreamvm_resources::{
     LoadedDevCrateInfo, dev_dynamic_beam_imports_snapshot, dev_loaded_crates_snapshot,
     dev_resource_layouts_snapshot,
@@ -28,7 +28,7 @@ fn collect_dangling_imports(env: &CoreBifEnv<'_, '_, '_>) -> Vec<(String, String
         return Vec::new();
     };
     let mut out = Vec::new();
-    for import in registered_imports() {
+    for import in registered_beam_module_imports() {
         let Some(loaded) =
             lookup_atom_existing(env.atoms, import.module).and_then(|m| code.get_active(m))
         else {

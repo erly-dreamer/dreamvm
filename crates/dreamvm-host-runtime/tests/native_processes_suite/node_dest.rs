@@ -302,7 +302,7 @@ fn supervisor_specs_follow_otp_validation() {
     ));
 
     let duplicate = SupervisorSpec::new()
-        .named(atom("dup_sup"))
+        .registered(atom("dup_sup"))
         .child(worker("x"))
         .child(worker("x"));
     assert!(matches!(
@@ -326,7 +326,7 @@ async fn a_call_from_another_node_receives_the_typed_reply() {
     use std::net::SocketAddr;
 
     use dreamvm_cluster::epmd::{EpmdLease, EpmdStrategy};
-    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+    use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
     use dreamvm_test::toolchain::OtpInstallation;
     use erly_symbols::NodeName;
 
