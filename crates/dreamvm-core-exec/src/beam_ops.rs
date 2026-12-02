@@ -101,13 +101,15 @@ pub fn sandbox_allows_mfa(
     if !cs.is_mfa_surface_allowed(atoms, mod_atom, fun_atom, arity) {
         return false;
     }
-    if let Some(slot) = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)
+    let include_dev = cs.is_dev_reload_enabled();
+    if let Some(slot) =
+        CoreBifRegistry::resolve_atoms_checked(atoms, mod_atom, fun_atom, arity, include_dev)
         && !cs.is_bif_slot_allowed(slot)
     {
         return false;
     }
     if let Some(slot) =
-        CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity, true)
+        CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity, include_dev)
         && !cs.is_bif_slot_allowed(slot)
     {
         return false;
@@ -185,7 +187,13 @@ fn resolve_special_bif_slot(
     {
         return Some(BIF_SLOT_TERM_TO_STRING);
     }
-    CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)
+    CoreBifRegistry::resolve_atoms_checked(
+        atoms,
+        mod_atom,
+        fun_atom,
+        arity,
+        code_server.is_some_and(|cs| cs.is_dev_reload_enabled()),
+    )
 }
 
 #[inline]
@@ -2150,7 +2158,14 @@ pub fn try_eval_core_bif_ic(
             Some(eval_binary_to_term_core(env, atoms, arity, args_raw))
         }
         BIF_SLOT_ERL_MAKE_FUN => {
-            let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
+            let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+            let raw_slot = CoreBifRegistry::resolve_atoms_checked(
+                atoms,
+                mod_atom,
+                fun_atom,
+                arity,
+                include_dev,
+            )?;
             let made = eval_core_bif_slot(env, atoms, raw_slot, args_raw)?;
             // `make_fun_3` finds or makes the export entry (`erts_export_get_or_make_stub`).
             if made.is_ok()
@@ -2160,7 +2175,7 @@ pub fn try_eval_core_bif_ic(
                     args_raw[1].as_atom(),
                     args_raw[2].as_small().map(u8::try_from),
                 )
-                && CoreBifRegistry::resolve_atoms(atoms, m, f, a).is_none()
+                && CoreBifRegistry::resolve_atoms_checked(atoms, m, f, a, include_dev).is_none()
                 && sandbox_allows_mfa(Some(cs), atoms, m, f, a)
             {
                 cs.make_export_stub(m, f, a);
@@ -10479,8 +10494,9 @@ fn active_export(
         {
             return false;
         }
+        let include_dev = code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
         code_server.is_some_and(|cs| cs.export_entry_active(m, f, arity))
-            || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
+            || CoreBifRegistry::resolve_atoms_checked(atoms, m, f, arity, include_dev).is_some()
     })
 }
 
@@ -10494,7 +10510,8 @@ fn make_export_stub(
     arity: u32,
 ) {
     if let (Some(cs), Ok(arity)) = (code_server, u8::try_from(arity))
-        && CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_none()
+        && CoreBifRegistry::resolve_atoms_checked(atoms, m, f, arity, cs.is_dev_reload_enabled())
+            .is_none()
         && sandbox_allows_mfa(Some(cs), atoms, m, f, arity)
     {
         cs.make_export_stub(m, f, arity);
@@ -11043,8 +11060,9 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
 }
 
 fn is_pure_native_bif_module(cs: Option<&CodeServer>, m_atom: u32, m_name: &str) -> bool {
+    let include_dev = cs.is_some_and(|c| c.is_dev_reload_enabled());
     !cs.is_some_and(|c| c.get_active(m_atom).is_some() || c.may_have_code(m_atom))
-        && !CoreBifRegistry::public_exports_for_module(m_name).is_empty()
+        && !CoreBifRegistry::public_exports_for_module_checked(m_name, include_dev).is_empty()
 }
 
 fn eval_module_loaded(env: &InterpTurnEnv<'_, '_>, mod_w: RawWord) -> Result<RawWord, u32> {
@@ -11092,6 +11110,7 @@ fn eval_function_exported(
     let Some(f_str) = atoms.resolve(f_atom) else {
         return Ok(bool_word(false));
     };
+    let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
     if let Some(cs) = env.code_server
         && !cs.is_sandbox_trusted()
     {
@@ -11103,13 +11122,14 @@ fn eval_function_exported(
         {
             return Ok(bool_word(false));
         }
-        if let Some(slot) = CoreBifRegistry::resolve_by_names(&m_str, &f_str, ar)
+        if let Some(slot) =
+            CoreBifRegistry::resolve_by_names_checked(&m_str, &f_str, ar, include_dev)
             && !cs.is_bif_slot_allowed(slot)
         {
             return Ok(bool_word(false));
         }
     }
-    let yes = CoreBifRegistry::resolve_by_names(&m_str, &f_str, ar).is_some()
+    let yes = CoreBifRegistry::resolve_by_names_checked(&m_str, &f_str, ar, include_dev).is_some()
         || (m_str == "erlang" && is_erlang_runtime_builtin_export(&f_str, ar))
         || is_standalone_erlang_export(&m_str, &f_str, usize::from(ar))
         || (m_atom == env.module.name_atom && env.module.find_export(f_atom, ar).is_some())
@@ -11351,10 +11371,12 @@ fn eval_get_module_info(
     };
 
     let preloaded_exports: Vec<(u32, u32)> = if loaded_mod_opt.is_none() {
-        let mut v: Vec<(u32, u32)> = CoreBifRegistry::public_exports_for_module(&target_m_str)
-            .into_iter()
-            .map(|(fn_name, ar)| (atoms.intern(fn_name), u32::from(ar)))
-            .collect();
+        let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+        let mut v: Vec<(u32, u32)> =
+            CoreBifRegistry::public_exports_for_module_checked(&target_m_str, include_dev)
+                .into_iter()
+                .map(|(fn_name, ar)| (atoms.intern(fn_name), u32::from(ar)))
+                .collect();
         if target_m_str == "erlang" {
             for &(fn_name, ar) in &[
                 ("apply", 2u8),
@@ -13221,7 +13243,13 @@ pub fn is_native_bif_mfa_with_cs(
                     | ("list_to_port", 1)
                     | ("apply", 2 | 3)
             )))
-        || CoreBifRegistry::resolve_by_names(&m, &f, arity).is_some()
+        || CoreBifRegistry::resolve_by_names_checked(
+            &m,
+            &f,
+            arity,
+            code_server.is_some_and(|cs| cs.is_dev_reload_enabled()),
+        )
+        .is_some()
         || is_host_boot_bif_effective(code_server, mod_atom, &m, &f, arity)
         || (m == "erts_internal"
             && matches!(

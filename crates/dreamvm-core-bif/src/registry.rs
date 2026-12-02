@@ -1184,16 +1184,29 @@ impl CoreBifRegistry {
     }
 
     /// Resolves the public row a module loader replaces an Erlang function's
-    /// entry with, as [`Self::resolve_atoms`] does, and records that loaded
-    /// code now depends on it, so [`Self::retire_dev_bifs`] keeps it.
+    /// entry with (excluding dev-reloaded rows).
     pub fn resolve_atoms_for_entry_patch(
         atoms: &AtomTable,
         mod_atom: u32,
         fun_atom: u32,
         arity: u8,
     ) -> Option<usize> {
-        let slot = Self::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
-        if slot >= DEV_DYNAMIC_BIF_BASE {
+        Self::resolve_atoms_for_entry_patch_checked(atoms, mod_atom, fun_atom, arity, false)
+    }
+
+    /// Resolves the public row a module loader replaces an Erlang function's
+    /// entry with, including dev-reloaded rows only when `include_dev` is `true`,
+    /// and records that loaded code now depends on it so [`Self::retire_dev_bifs`]
+    /// keeps it.
+    pub fn resolve_atoms_for_entry_patch_checked(
+        atoms: &AtomTable,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+        include_dev: bool,
+    ) -> Option<usize> {
+        let slot = Self::resolve_atoms_checked(atoms, mod_atom, fun_atom, arity, include_dev)?;
+        if include_dev && slot >= DEV_DYNAMIC_BIF_BASE {
             let mut table = DEV_BIF_TABLE.write().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = table.dynamic_entries.get_mut(slot - DEV_DYNAMIC_BIF_BASE) {
                 entry.replaces_loaded_code = true;
@@ -1300,9 +1313,23 @@ impl CoreBifRegistry {
         None
     }
 
+    /// Resolves a public BIF by name, excluding process-global `dreamvm dev` registrations
+    /// so non-dev VMs and `ScriptSandbox` isolates stay isolated from dev hot-reload overlays.
     #[inline]
     pub fn resolve_by_names(module: &str, name: &str, arity: u8) -> Option<usize> {
-        Self::resolve_internal(module, name, arity, false, true)
+        Self::resolve_internal(module, name, arity, false, false)
+    }
+
+    /// Resolves a public BIF by name, consulting `dreamvm dev` registrations only when
+    /// `include_dev` is `true`.
+    #[inline]
+    pub fn resolve_by_names_checked(
+        module: &str,
+        name: &str,
+        arity: u8,
+        include_dev: bool,
+    ) -> Option<usize> {
+        Self::resolve_internal(module, name, arity, false, include_dev)
     }
 
     #[inline]
@@ -1310,15 +1337,41 @@ impl CoreBifRegistry {
         Self::resolve_internal(module, name, arity, true, true)
     }
 
+    /// Resolves a public or private NIF stub by name, consulting `dreamvm dev` registrations
+    /// only when `include_dev` is `true`.
+    #[inline]
+    pub fn resolve_nif_stub_by_names_checked(
+        module: &str,
+        name: &str,
+        arity: u8,
+        include_dev: bool,
+    ) -> Option<usize> {
+        Self::resolve_internal(module, name, arity, true, include_dev)
+    }
+
+    /// Resolves a public BIF by interned atoms, excluding process-global `dreamvm dev`
+    /// registrations.
     pub fn resolve_atoms(
         atoms: &AtomTable,
         mod_atom: u32,
         fun_atom: u32,
         arity: u8,
     ) -> Option<usize> {
+        Self::resolve_atoms_checked(atoms, mod_atom, fun_atom, arity, false)
+    }
+
+    /// Resolves a public BIF by interned atoms, consulting `dreamvm dev` registrations only
+    /// when `include_dev` is `true`.
+    pub fn resolve_atoms_checked(
+        atoms: &AtomTable,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+        include_dev: bool,
+    ) -> Option<usize> {
         atoms
             .with_pair_str(mod_atom, fun_atom, |m, f| {
-                Self::resolve_by_names(m, f, arity)
+                Self::resolve_internal(m, f, arity, false, include_dev)
             })
             .flatten()
     }
@@ -1360,8 +1413,18 @@ impl CoreBifRegistry {
         &CONTRIB_CORE_BIFS
     }
 
-    /// Collects all unique public `(function, arity)` entries registered for `module`.
+    /// Collects all unique public `(function, arity)` entries registered for `module`,
+    /// excluding process-global `dreamvm dev` overlays.
     pub fn public_exports_for_module(module: &str) -> Vec<(&'static str, u8)> {
+        Self::public_exports_for_module_checked(module, false)
+    }
+
+    /// Collects all unique public `(function, arity)` entries registered for `module`,
+    /// including `dreamvm dev` overlays only when `include_dev` is `true`.
+    pub fn public_exports_for_module_checked(
+        module: &str,
+        include_dev: bool,
+    ) -> Vec<(&'static str, u8)> {
         let mut out = Vec::new();
         for e in CORE_BIF_TABLE.iter().chain(CONTRIB_CORE_BIFS.iter()) {
             if e.module == module && !out.contains(&(e.name, e.arity)) {
@@ -1377,7 +1440,7 @@ impl CoreBifRegistry {
                 out.push((e.function, ar));
             }
         }
-        if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
+        if include_dev && HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
             let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
             for e in &table.dynamic_entries {
                 if e.is_public
@@ -3621,6 +3684,11 @@ mod adaptive_cost_tests {
             .expect("a new MFA from any package is admitted");
         assert_eq!(
             CoreBifRegistry::resolve_by_names(m, "added_by_leaf", 1),
+            None,
+            "non-dev callers must stay isolated from process-global dev BIF registrations"
+        );
+        assert_eq!(
+            CoreBifRegistry::resolve_by_names_checked(m, "added_by_leaf", 1, true),
             Some(added)
         );
     }
@@ -3655,13 +3723,25 @@ mod adaptive_cost_tests {
             CoreBifRegistry::retire_dev_bifs(crate_name, 2),
             DevBifRetirement::default()
         );
-        assert!(CoreBifRegistry::resolve_by_names(m, "kept", 1).is_some());
-        assert_eq!(CoreBifRegistry::resolve_by_names(m, "dropped", 1), None);
         assert_eq!(
-            CoreBifRegistry::resolve_nif_stub_by_names(m, "dropped_nif", 1),
+            CoreBifRegistry::resolve_by_names(m, "kept", 1),
+            None,
+            "default non-dev lookup must not expose dev BIFs"
+        );
+        assert!(CoreBifRegistry::resolve_by_names_checked(m, "kept", 1, true).is_some());
+        assert_eq!(
+            CoreBifRegistry::resolve_by_names_checked(m, "dropped", 1, true),
             None
         );
-        assert_eq!(CoreBifRegistry::public_exports_for_module(m), [("kept", 1)]);
+        assert_eq!(
+            CoreBifRegistry::resolve_nif_stub_by_names_checked(m, "dropped_nif", 1, true),
+            None
+        );
+        assert!(CoreBifRegistry::public_exports_for_module(m).is_empty());
+        assert_eq!(
+            CoreBifRegistry::public_exports_for_module_checked(m, true),
+            [("kept", 1)]
+        );
         let summary = CoreBifRegistry::dev_crate_generations()
             .into_iter()
             .find(|s| s.crate_name == crate_name)
@@ -3674,8 +3754,12 @@ mod adaptive_cost_tests {
             Some(dropped)
         );
         assert_eq!(
-            CoreBifRegistry::resolve_by_names(m, "dropped", 1),
+            CoreBifRegistry::resolve_by_names_checked(m, "dropped", 1, true),
             Some(dropped)
+        );
+        assert_eq!(
+            CoreBifRegistry::resolve_by_names_checked(m, "dropped", 1, false),
+            None
         );
     }
 }

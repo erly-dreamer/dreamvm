@@ -439,14 +439,19 @@ impl AbiStamp {
         Ok(())
     }
 
-    /// Scans raw `.so` / `.dylib` file bytes on disk for `"DRMDEV01"` `.dreamvm_abi_stamp`
-    /// records and verifies them byte-for-byte **before** `libc::dlopen` maps or initializes
-    /// the library (`ADR 0066`).
+    /// Locates and verifies the `64`-byte `__DREAMVM_ABI_STAMP` record in raw `.so` / `.dylib`
+    /// file bytes on disk **before** `libc::dlopen` maps or initializes the library (`ADR 0066`).
+    ///
+    /// For ELF and Mach-O shared libraries with symbol tables, resolves `__DREAMVM_ABI_STAMP`
+    /// directly by symbol address and section file offset so unrelated `"DRMDEV01"` strings in
+    /// `.rodata` or debuginfo never trigger false-positive rejections. When no binary symbol table
+    /// is present (such as raw test fixtures), scans for `"DRMDEV01"` candidates and accepts if
+    /// any 64-byte record matches `self`.
     ///
     /// # Errors
     ///
-    /// Returns [`PinnedDlopenError::MissingSymbol`] if no 64-byte `"DRMDEV01"` stamp is present,
-    /// or [`PinnedDlopenError::AbiMismatch`] if any stamp field mismatches `self`.
+    /// Returns [`PinnedDlopenError::MissingSymbol`] if no 64-byte stamp is present, or
+    /// [`PinnedDlopenError::AbiMismatch`] if the stamp mismatches `self`.
     pub fn verify_cdylib_bytes_before_dlopen(
         &self,
         file_bytes: &[u8],
@@ -460,29 +465,338 @@ impl AbiStamp {
                 ),
             });
         }
-        let mut found_any = false;
+
+        // 1. Prefer exact symbol-table lookup for ELF and Mach-O shared libraries so
+        //    `.rodata` / debuginfo strings containing `"DRMDEV01"` cannot cause false positives.
+        if let Some(symbol_lookup) = locate_abi_stamp_symbol_bytes(file_bytes) {
+            return match symbol_lookup {
+                Ok(raw) => self
+                    .verify(&Self::from_bytes(raw))
+                    .map_err(PinnedDlopenError::AbiMismatch),
+                Err(detail) => Err(PinnedDlopenError::MissingSymbol {
+                    symbol: ABI_STAMP_SYMBOL,
+                    detail,
+                }),
+            };
+        }
+
+        // 2. Fallback scan for synthetic test images or stripped binaries without a symbol table:
+        //    succeed if any `"DRMDEV01"` 64-byte window matches `self`, otherwise report the most
+        //    specific mismatch observed.
+        let mut best_mismatch: Option<(u8, AbiStampMismatch)> = None;
         let mut pos = 0usize;
         while pos + 64 <= file_bytes.len() {
             if file_bytes[pos..pos + 8] == ABI_STAMP_MAGIC {
                 let mut raw = [0u8; 64];
                 raw.copy_from_slice(&file_bytes[pos..pos + 64]);
-                self.verify(&Self::from_bytes(raw))
-                    .map_err(PinnedDlopenError::AbiMismatch)?;
-                found_any = true;
-                pos += 64;
+                match self.verify(&Self::from_bytes(raw)) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        let rank = mismatch_specificity(&err);
+                        if best_mismatch.as_ref().is_none_or(|(r, _)| rank > *r) {
+                            best_mismatch = Some((rank, err));
+                        }
+                    }
+                }
+                pos += 8;
             } else {
                 pos += 1;
             }
         }
-        if !found_any {
-            return Err(PinnedDlopenError::MissingSymbol {
-                symbol: ABI_STAMP_SYMBOL,
-                detail: "no 64-byte DRMDEV01 .dreamvm_abi_stamp found in binary before dlopen"
-                    .to_owned(),
-            });
+        if let Some((_, err)) = best_mismatch {
+            return Err(PinnedDlopenError::AbiMismatch(err));
         }
-        Ok(())
+        Err(PinnedDlopenError::MissingSymbol {
+            symbol: ABI_STAMP_SYMBOL,
+            detail: "no 64-byte .dreamvm_abi_stamp found in binary before dlopen".to_owned(),
+        })
     }
+}
+
+fn mismatch_specificity(err: &AbiStampMismatch) -> u8 {
+    match err {
+        AbiStampMismatch::InvalidMagic { .. } => 0,
+        AbiStampMismatch::VersionMismatch { .. } => 1,
+        AbiStampMismatch::RustcMismatch => 2,
+        AbiStampMismatch::BuildMismatch => 3,
+        AbiStampMismatch::CoreWordAbiMismatch => 4,
+    }
+}
+
+/// Attempts to locate the 64-byte `__DREAMVM_ABI_STAMP` symbol in an ELF or Mach-O image.
+///
+/// Returns `None` when `bytes` does not carry a parseable ELF or Mach-O symbol table (allowing
+/// callers to fall back to a magic scan). Returns `Some(Ok(stamp_bytes))` when found, or
+/// `Some(Err(detail))` when a valid binary has a symbol table but omits `__DREAMVM_ABI_STAMP`.
+fn locate_abi_stamp_symbol_bytes(bytes: &[u8]) -> Option<Result<[u8; 64], String>> {
+    if bytes.starts_with(b"\x7fELF") {
+        return locate_elf_abi_stamp(bytes);
+    }
+    if bytes.len() >= 4 {
+        let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if magic == 0xFEED_FACF || magic == 0xCFFA_EDFE {
+            return locate_macho64_abi_stamp(bytes, magic == 0xFEED_FACF);
+        }
+    }
+    None
+}
+
+fn read_u16_end(bytes: &[u8], off: usize, le: bool) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+    Some(if le {
+        u16::from_le_bytes(slice)
+    } else {
+        u16::from_be_bytes(slice)
+    })
+}
+
+fn read_u32_end(bytes: &[u8], off: usize, le: bool) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(if le {
+        u32::from_le_bytes(slice)
+    } else {
+        u32::from_be_bytes(slice)
+    })
+}
+
+fn read_u64_end(bytes: &[u8], off: usize, le: bool) -> Option<u64> {
+    let slice: [u8; 8] = bytes.get(off..off + 8)?.try_into().ok()?;
+    Some(if le {
+        u64::from_le_bytes(slice)
+    } else {
+        u64::from_be_bytes(slice)
+    })
+}
+
+fn cstr_at(table: &[u8], offset: usize) -> Option<&str> {
+    let tail = table.get(offset..)?;
+    let nul = tail.iter().position(|&b| b == 0)?;
+    core::str::from_utf8(&tail[..nul]).ok()
+}
+
+fn locate_elf_abi_stamp(bytes: &[u8]) -> Option<Result<[u8; 64], String>> {
+    let class = *bytes.get(4)?;
+    let data = *bytes.get(5)?;
+    let le = match data {
+        1 => true,
+        2 => false,
+        _ => return None,
+    };
+    let is_64 = match class {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+
+    let (e_shoff, e_shentsize, e_shnum) = if is_64 {
+        (
+            usize::try_from(read_u64_end(bytes, 40, le)?).ok()?,
+            usize::from(read_u16_end(bytes, 58, le)?),
+            usize::from(read_u16_end(bytes, 60, le)?),
+        )
+    } else {
+        (
+            usize::try_from(read_u32_end(bytes, 32, le)?).ok()?,
+            usize::from(read_u16_end(bytes, 46, le)?),
+            usize::from(read_u16_end(bytes, 48, le)?),
+        )
+    };
+    let min_shdr = if is_64 { 64 } else { 40 };
+    if e_shoff == 0 || e_shnum == 0 || e_shentsize < min_shdr {
+        return None;
+    }
+    let sh_end = e_shoff.checked_add(e_shentsize.checked_mul(e_shnum)?)?;
+    if sh_end > bytes.len() {
+        return None;
+    }
+
+    struct ElfSection {
+        sh_type: u32,
+        sh_addr: u64,
+        sh_offset: u64,
+        sh_size: u64,
+        sh_link: u32,
+        sh_entsize: u64,
+    }
+
+    let mut sections = Vec::with_capacity(e_shnum);
+    for idx in 0..e_shnum {
+        let base = e_shoff + idx * e_shentsize;
+        let sec = if is_64 {
+            ElfSection {
+                sh_type: read_u32_end(bytes, base + 4, le)?,
+                sh_addr: read_u64_end(bytes, base + 16, le)?,
+                sh_offset: read_u64_end(bytes, base + 24, le)?,
+                sh_size: read_u64_end(bytes, base + 32, le)?,
+                sh_link: read_u32_end(bytes, base + 40, le)?,
+                sh_entsize: read_u64_end(bytes, base + 56, le)?,
+            }
+        } else {
+            ElfSection {
+                sh_type: read_u32_end(bytes, base + 4, le)?,
+                sh_addr: u64::from(read_u32_end(bytes, base + 12, le)?),
+                sh_offset: u64::from(read_u32_end(bytes, base + 16, le)?),
+                sh_size: u64::from(read_u32_end(bytes, base + 20, le)?),
+                sh_link: read_u32_end(bytes, base + 24, le)?,
+                sh_entsize: u64::from(read_u32_end(bytes, base + 36, le)?),
+            }
+        };
+        sections.push(sec);
+    }
+
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_DYNSYM: u32 = 11;
+    let mut saw_symtab = false;
+
+    for target_type in [SHT_DYNSYM, SHT_SYMTAB] {
+        for sec in &sections {
+            if sec.sh_type != target_type {
+                continue;
+            }
+            let Some(strtab_sec) = sections.get(sec.sh_link as usize) else {
+                continue;
+            };
+            let (Ok(sym_off), Ok(sym_sz), Ok(str_off), Ok(str_sz)) = (
+                usize::try_from(sec.sh_offset),
+                usize::try_from(sec.sh_size),
+                usize::try_from(strtab_sec.sh_offset),
+                usize::try_from(strtab_sec.sh_size),
+            ) else {
+                continue;
+            };
+            let Some(strtab) = bytes.get(str_off..str_off.checked_add(str_sz)?) else {
+                continue;
+            };
+            let default_entsize = if is_64 { 24 } else { 16 };
+            let entsize = usize::try_from(sec.sh_entsize)
+                .ok()
+                .filter(|&e| e >= default_entsize)
+                .unwrap_or(default_entsize);
+            let Some(sym_end) = sym_off.checked_add(sym_sz) else {
+                continue;
+            };
+            if sym_end > bytes.len() {
+                continue;
+            }
+            saw_symtab = true;
+            let count = sym_sz / entsize;
+            for i in 0..count {
+                let sbase = sym_off + i * entsize;
+                let (st_name, st_shndx, st_value, st_size) = if is_64 {
+                    (
+                        read_u32_end(bytes, sbase, le)? as usize,
+                        read_u16_end(bytes, sbase + 6, le)? as usize,
+                        read_u64_end(bytes, sbase + 8, le)?,
+                        read_u64_end(bytes, sbase + 16, le)?,
+                    )
+                } else {
+                    (
+                        read_u32_end(bytes, sbase, le)? as usize,
+                        read_u16_end(bytes, sbase + 14, le)? as usize,
+                        u64::from(read_u32_end(bytes, sbase + 4, le)?),
+                        u64::from(read_u32_end(bytes, sbase + 8, le)?),
+                    )
+                };
+                if cstr_at(strtab, st_name) != Some(ABI_STAMP_SYMBOL) {
+                    continue;
+                }
+                if st_shndx == 0 || st_shndx >= sections.len() {
+                    continue;
+                }
+                if st_size != 0 && st_size < 64 {
+                    return Some(Err(format!(
+                        "ELF symbol `{ABI_STAMP_SYMBOL}` is too small ({st_size} < 64 bytes)"
+                    )));
+                }
+                let target_sec = &sections[st_shndx];
+                let delta = st_value.checked_sub(target_sec.sh_addr)?;
+                let file_off = usize::try_from(target_sec.sh_offset.checked_add(delta)?).ok()?;
+                let raw: [u8; 64] = bytes.get(file_off..file_off + 64)?.try_into().ok()?;
+                return Some(Ok(raw));
+            }
+        }
+    }
+
+    saw_symtab.then(|| {
+        Err(format!(
+            "ELF shared library does not export symbol `{ABI_STAMP_SYMBOL}`"
+        ))
+    })
+}
+
+fn locate_macho64_abi_stamp(bytes: &[u8], le: bool) -> Option<Result<[u8; 64], String>> {
+    const LC_SYMTAB: u32 = 0x2;
+    const LC_SEGMENT_64: u32 = 0x19;
+    let ncmds = read_u32_end(bytes, 16, le)? as usize;
+    let mut cmd_off = 32usize;
+
+    let mut sections: Vec<(u64, u64, u64)> = Vec::new(); // (addr, size, offset)
+    let mut symtab_cmd: Option<(usize, usize, usize, usize)> = None;
+
+    for _ in 0..ncmds {
+        let cmd = read_u32_end(bytes, cmd_off, le)?;
+        let cmdsize = read_u32_end(bytes, cmd_off + 4, le)? as usize;
+        if cmdsize < 8 || cmd_off.checked_add(cmdsize)? > bytes.len() {
+            return None;
+        }
+        if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
+            let nsects = read_u32_end(bytes, cmd_off + 64, le)? as usize;
+            let mut sect_off = cmd_off + 72;
+            for _ in 0..nsects {
+                if sect_off + 80 > cmd_off + cmdsize {
+                    break;
+                }
+                let addr = read_u64_end(bytes, sect_off + 32, le)?;
+                let size = read_u64_end(bytes, sect_off + 40, le)?;
+                let offset = u64::from(read_u32_end(bytes, sect_off + 48, le)?);
+                sections.push((addr, size, offset));
+                sect_off += 80;
+            }
+        } else if cmd == LC_SYMTAB && cmdsize >= 24 {
+            let symoff = read_u32_end(bytes, cmd_off + 8, le)? as usize;
+            let nsyms = read_u32_end(bytes, cmd_off + 12, le)? as usize;
+            let stroff = read_u32_end(bytes, cmd_off + 16, le)? as usize;
+            let strsize = read_u32_end(bytes, cmd_off + 20, le)? as usize;
+            symtab_cmd = Some((symoff, nsyms, stroff, strsize));
+        }
+        cmd_off += cmdsize;
+    }
+
+    let (symoff, nsyms, stroff, strsize) = symtab_cmd?;
+    let strtab = bytes.get(stroff..stroff.checked_add(strsize)?)?;
+    if symoff.checked_add(nsyms.checked_mul(16)?)? > bytes.len() {
+        return None;
+    }
+    let macho_sym = format!("_{ABI_STAMP_SYMBOL}");
+    for i in 0..nsyms {
+        let base = symoff + i * 16;
+        let n_strx = read_u32_end(bytes, base, le)? as usize;
+        let n_sect = *bytes.get(base + 5)? as usize;
+        let n_value = read_u64_end(bytes, base + 8, le)?;
+        let Some(name) = cstr_at(strtab, n_strx) else {
+            continue;
+        };
+        if name != macho_sym && name != ABI_STAMP_SYMBOL {
+            continue;
+        }
+        if n_sect == 0 || n_sect > sections.len() {
+            continue;
+        }
+        let (addr, size, offset) = sections[n_sect - 1];
+        let delta = n_value.checked_sub(addr)?;
+        if delta.checked_add(64)? > size {
+            return Some(Err(format!(
+                "Mach-O symbol `{ABI_STAMP_SYMBOL}` extends past its section"
+            )));
+        }
+        let file_off = usize::try_from(offset.checked_add(delta)?).ok()?;
+        let raw: [u8; 64] = bytes.get(file_off..file_off + 64)?.try_into().ok()?;
+        return Some(Ok(raw));
+    }
+
+    Some(Err(format!(
+        "Mach-O shared library does not export symbol `{ABI_STAMP_SYMBOL}`"
+    )))
 }
 
 impl fmt::Debug for AbiStamp {
@@ -699,65 +1013,111 @@ impl Default for DevHostProxyAlloc {
     }
 }
 
-#[cfg_attr(
-    not(all(
-        unix,
-        feature = "dev-reload",
-        any(debug_assertions, feature = "force-dev-reload")
-    )),
-    allow(dead_code)
-)]
-#[inline]
-pub(crate) fn validate_dev_reborrow_meta<T: 'static>(
-    stored: &ResourceLayoutMeta,
-    expected: &ResourceLayoutMeta,
-) -> bool {
-    let sz = core::mem::size_of::<T>();
-    let al = core::mem::align_of::<T>();
-    (stored.dylib_gen > 0 || expected.dylib_gen > 0)
-        && !stored.type_name.is_empty()
-        && stored.type_name == expected.type_name
-        && stored.layout_hash != 0
-        && stored.layout_hash == expected.layout_hash
-        && stored.size == sz
-        && expected.size == sz
-        && stored.align != 0
-        && stored.align == al
-        && expected.align == al
-}
-
-/// Reborrows `&'a T` from a type-erased `Arc` payload across `dreamvm dev` `cdylib` generations
-/// (`ADR 0066`): first attempts safe `Any::downcast_ref::<T>()`, and on cross-`cdylib` `TypeId`
-/// SVH miss verifies `dylib_gen > 0`, `type_name`, `layout_hash`, `size_of::<T>()`, and
-/// `align_of::<T>()` before borrowing the `RTLD_NODELETE`-pinned payload.
+/// Borrows `&'a T` from a type-erased resource payload using safe [`Any::downcast_ref`].
+///
+/// Cross-`cdylib` reloads mint a distinct `TypeId` per `dlopen` generation, so downcast returns
+/// `None` and callers surface a structured `{stale_dev_resource, Type, OldGen, NewGen}` quarantine
+/// instead of performing an unsound pointer cast across `#[repr(Rust)]` layouts.
 #[must_use]
 pub fn borrow_verified_dev_resource<'a, T: Any + Send + Sync + 'static>(
     any: &'a (dyn Any + Send + Sync),
     stored: &ResourceLayoutMeta,
     expected: &ResourceLayoutMeta,
 ) -> Option<&'a T> {
-    if let Some(typed) = any.downcast_ref::<T>() {
-        return Some(typed);
-    }
-    #[cfg(all(
-        unix,
-        feature = "dev-reload",
-        any(debug_assertions, feature = "force-dev-reload")
-    ))]
+    if (stored.is_cdylib || expected.is_cdylib)
+        && stored.dylib_gen > 0
+        && expected.dylib_gen > 0
+        && stored.dylib_gen != expected.dylib_gen
     {
-        if validate_dev_reborrow_meta::<T>(stored, expected) {
-            return Some(crate::dev_reload::dlopen_ffi::reborrow_checked_any::<T>(
-                any,
-            ));
-        }
+        return None;
     }
-    let _ = (stored, expected);
-    None
+    any.downcast_ref::<T>()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_minimal_elf64_with_stamp(stamp: [u8; 64], extra_rodata: &[u8]) -> Vec<u8> {
+        // Layout:
+        //   0x000..0x040: ELF64 header (64 B)
+        //   0x040..0x080: .rodata (stamp at 0x040, followed by extra_rodata)
+        //   dynstr: "\0__DREAMVM_ABI_STAMP\0"
+        //   dynsym: [null sym (24 B), __DREAMVM_ABI_STAMP sym (24 B)]
+        //   shdr[0..4]: null, .rodata, .dynstr, .dynsym
+        let mut buf = vec![0u8; 64];
+        let rodata_off = buf.len();
+        buf.extend_from_slice(&stamp);
+        buf.extend_from_slice(extra_rodata);
+        let rodata_sz = buf.len() - rodata_off;
+
+        let dynstr_off = buf.len();
+        let mut dynstr = Vec::new();
+        dynstr.push(0);
+        let name_off = dynstr.len() as u32;
+        dynstr.extend_from_slice(ABI_STAMP_SYMBOL.as_bytes());
+        dynstr.push(0);
+        buf.extend_from_slice(&dynstr);
+        let dynstr_sz = dynstr.len();
+
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+        let dynsym_off = buf.len();
+        buf.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+        let mut sym = [0u8; 24];
+        sym[0..4].copy_from_slice(&name_off.to_le_bytes());
+        sym[4] = (1 << 4) | 1; // STB_GLOBAL | STT_OBJECT
+        sym[6..8].copy_from_slice(&1u16.to_le_bytes()); // shndx = 1 (.rodata)
+        let rodata_vaddr = 0x1000u64;
+        sym[8..16].copy_from_slice(&rodata_vaddr.to_le_bytes());
+        sym[16..24].copy_from_slice(&64u64.to_le_bytes());
+        buf.extend_from_slice(&sym);
+        let dynsym_sz = 48usize;
+
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+        let shoff = buf.len() as u64;
+        let write_shdr = |buf: &mut Vec<u8>,
+                          sh_type: u32,
+                          sh_addr: u64,
+                          sh_offset: u64,
+                          sh_size: u64,
+                          sh_link: u32,
+                          sh_entsize: u64| {
+            let mut sh = [0u8; 64];
+            sh[4..8].copy_from_slice(&sh_type.to_le_bytes());
+            sh[16..24].copy_from_slice(&sh_addr.to_le_bytes());
+            sh[24..32].copy_from_slice(&sh_offset.to_le_bytes());
+            sh[32..40].copy_from_slice(&sh_size.to_le_bytes());
+            sh[40..44].copy_from_slice(&sh_link.to_le_bytes());
+            sh[56..64].copy_from_slice(&sh_entsize.to_le_bytes());
+            buf.extend_from_slice(&sh);
+        };
+        write_shdr(&mut buf, 0, 0, 0, 0, 0, 0); // [0] NULL
+        write_shdr(
+            &mut buf,
+            1,
+            rodata_vaddr,
+            rodata_off as u64,
+            rodata_sz as u64,
+            0,
+            0,
+        ); // [1] .rodata
+        write_shdr(&mut buf, 3, 0, dynstr_off as u64, dynstr_sz as u64, 0, 0); // [2] .dynstr
+        write_shdr(&mut buf, 11, 0, dynsym_off as u64, dynsym_sz as u64, 2, 24); // [3] .dynsym
+
+        // Fill ELF64 header
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&4u16.to_le_bytes());
+        buf
+    }
 
     #[test]
     fn the_stamp_carries_only_layout_relevant_runtime_features() {
@@ -785,5 +1145,58 @@ mod tests {
         assert_eq!(mismatch, AbiStampMismatch::BuildMismatch);
         assert!(mismatch.to_string().contains("features="), "{mismatch}");
         assert_eq!(host.verify(&host), Ok(()));
+    }
+
+    #[test]
+    fn rodata_magic_string_does_not_cause_false_positive_rejection() {
+        let host = AbiStamp::HOST;
+        let rodata_noise = b"error: no 64-byte DRMDEV01 .dreamvm_abi_stamp found in binary\0padding-padding-padding-padding-padding";
+
+        // 1. Real ELF64 with __DREAMVM_ABI_STAMP symbol + stray DRMDEV01 string in .rodata.
+        let elf = build_minimal_elf64_with_stamp(host.to_bytes(), rodata_noise);
+        host.verify_cdylib_bytes_before_dlopen(&elf)
+            .expect("valid ELF symbol must pass even with DRMDEV01 in .rodata");
+
+        // 2. ELF64 whose __DREAMVM_ABI_STAMP symbol has a mismatched digest must still fail
+        //    even if a valid stamp happens to appear elsewhere in .rodata.
+        let mut bad_stamp = host;
+        bad_stamp.core_word_digest[0] ^= 0xFF;
+        let bad_elf = build_minimal_elf64_with_stamp(bad_stamp.to_bytes(), &host.to_bytes());
+        assert!(matches!(
+            host.verify_cdylib_bytes_before_dlopen(&bad_elf),
+            Err(PinnedDlopenError::AbiMismatch(
+                AbiStampMismatch::CoreWordAbiMismatch
+            ))
+        ));
+
+        // 3. Synthetic non-ELF bytes containing both stray DRMDEV01 text and a valid stamp.
+        let mut synthetic = Vec::new();
+        synthetic.extend_from_slice(rodata_noise);
+        synthetic.extend_from_slice(&host.to_bytes());
+        host.verify_cdylib_bytes_before_dlopen(&synthetic)
+            .expect("fallback scan accepts when a valid 64-byte stamp is present");
+    }
+
+    #[test]
+    fn borrow_verified_dev_resource_uses_only_safe_any_downcast() {
+        #[derive(Debug, PartialEq)]
+        struct A(u64);
+        #[derive(Debug, PartialEq)]
+        struct B(u64);
+
+        let a: Box<dyn Any + Send + Sync> = Box::new(A(42));
+        let meta = ResourceLayoutMeta {
+            type_name: "same_name",
+            layout_hash: 0x1234,
+            dylib_gen: 1,
+            size: core::mem::size_of::<A>(),
+            align: core::mem::align_of::<A>(),
+            is_cdylib: true,
+        };
+        assert_eq!(
+            borrow_verified_dev_resource::<A>(&*a, &meta, &meta),
+            Some(&A(42))
+        );
+        assert_eq!(borrow_verified_dev_resource::<B>(&*a, &meta, &meta), None);
     }
 }

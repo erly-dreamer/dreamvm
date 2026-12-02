@@ -1,8 +1,7 @@
 #![allow(unsafe_code)]
-//! Audited FFI module (`< 150` LOC, `ADR 0066`): `RTLD_NODELETE` `dlopen`, ABI stamp, `Any` reborrow, `GlobalAlloc`.
+//! Audited FFI module (`< 150` LOC, `ADR 0066`): `RTLD_NODELETE` `dlopen`, ABI stamp, `GlobalAlloc`.
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::any::Any;
 use core::ffi::{CStr, c_char, c_void};
 use std::alloc::{System, alloc, alloc_zeroed, dealloc, realloc};
 use std::ffi::CString;
@@ -74,11 +73,6 @@ pub(crate) fn pinned_static_str(s: DevStaticStr) -> Option<&'static str> {
 }
 pub(crate) fn pinned_registration<T>(ptr: *const T) -> Option<&'static T> {
     unsafe { ptr.as_ref() }
-}
-pub(crate) fn reborrow_checked_any<T: Any + Send + Sync + 'static>(
-    any: &(dyn Any + Send + Sync),
-) -> &T {
-    unsafe { &*(any as *const (dyn Any + Send + Sync)).cast::<T>() }
 }
 
 pub(crate) extern "C" fn host_alloc_cb(s: usize, a: usize) -> *mut u8 {

@@ -817,6 +817,10 @@ impl LeafBuildDirs {
     /// located or extracted.
     pub(crate) fn for_cargo_dir(cargo_dir: &Path) -> Result<Self, String> {
         let cargo_target_dir = cargo_target_dir(cargo_dir)?;
+        Self::for_target_dir(cargo_target_dir)
+    }
+
+    pub(crate) fn for_target_dir(cargo_target_dir: PathBuf) -> Result<Self, String> {
         let work_dir = cargo_target_dir.join("dream-dev-rustler");
         std::fs::create_dir_all(&work_dir)
             .map_err(|error| format!("cannot create {}: {error}", work_dir.display()))?;

@@ -422,7 +422,7 @@ impl DevReloadRegistry {
                     .resource_hashes
                     .insert(label.to_owned(), (hash, next_gen))
                 {
-                    Some((old_hash, old_gen)) if old_hash != hash => {
+                    Some((old_hash, old_gen)) if old_gen != next_gen => {
                         ResourceReloadAction::QuarantinedStale {
                             label: label.to_owned(),
                             old_gen,

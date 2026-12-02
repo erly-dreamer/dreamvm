@@ -1030,8 +1030,9 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
         };
 
         let mut seen_names = HashSet::new();
-        let mut loader =
-            CoreModuleNifLoader::new(module_name).with_dev_reload(dev_reload, dylib_gen);
+        let mut loader = CoreModuleNifLoader::new(module_name)
+            .with_dev_reload(dev_reload, dylib_gen)
+            .with_cdylib_reload(dev.is_some());
         if let Some((_, dev_resources)) = dev {
             for res_decl in dev_resources {
                 if !seen_names.insert(res_decl.name) {

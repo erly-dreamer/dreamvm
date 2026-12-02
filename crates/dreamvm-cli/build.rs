@@ -21,11 +21,20 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
 
-    // `dreamvm dev`, `run`, and `test` load leaf crates into this executable in
-    // every profile, so leaves must resolve the host's exported symbols.
+    // `dreamvm dev`, `run`, and `test` load leaf `cdylib`s into this executable.
+    // Leaves receive all host callbacks via `DreamDevHostVtable` in
+    // `__dreamvm_dev_register`; the only symbol resolved via `dlsym(RTLD_DEFAULT, ...)`
+    // is `__DREAMVM_DEV_HOST_ALLOC`. Export only that symbol via `--dynamic-list`
+    // instead of `--export-dynamic` to keep `.dynstr` lean.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if std::env::var_os("CARGO_CFG_UNIX").is_some() && target_os != "macos" && target_os != "ios" {
-        println!("cargo:rustc-link-arg=-Wl,--export-dynamic");
+        let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+        let exports_path = out_dir.join("dreamvm_host_exports.syms");
+        write_if_changed(&exports_path, b"{\n  __DREAMVM_DEV_HOST_ALLOC;\n};\n");
+        println!(
+            "cargo:rustc-link-arg=-Wl,--dynamic-list={}",
+            exports_path.display()
+        );
     }
 
     embed_source();

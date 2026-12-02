@@ -958,6 +958,9 @@ pub struct ResourceLayoutMeta {
     pub size: usize,
     /// Physical byte alignment of the stored payload (`0` when unspecified).
     pub align: usize,
+    /// Whether this layout belongs to a `dlopen`-loaded `cdylib` generation (`true`)
+    /// rather than an in-process registration (`false`).
+    pub is_cdylib: bool,
 }
 
 impl ResourceLayoutMeta {
@@ -968,6 +971,7 @@ impl ResourceLayoutMeta {
         dylib_gen: 0,
         size: 0,
         align: 0,
+        is_cdylib: false,
     };
 
     /// Constructs layout metadata for a typed resource without explicit size/alignment bounds.
@@ -980,6 +984,7 @@ impl ResourceLayoutMeta {
             dylib_gen,
             size: 0,
             align: 0,
+            is_cdylib: false,
         }
     }
 
@@ -999,6 +1004,7 @@ impl ResourceLayoutMeta {
             dylib_gen,
             size,
             align,
+            is_cdylib: false,
         }
     }
 }
@@ -1821,8 +1827,13 @@ impl ColdResourceTable {
             let shape_mismatch = res.layout.size != 0
                 && expected.size != 0
                 && (res.layout.size != expected.size || res.layout.align != expected.align);
+            let cdylib_gen_mismatch = res.layout.is_cdylib
+                && expected.is_cdylib
+                && res.layout.dylib_gen != expected.dylib_gen;
             if res.layout.type_name == expected.type_name
-                && (res.layout.layout_hash != expected.layout_hash || shape_mismatch)
+                && (res.layout.layout_hash != expected.layout_hash
+                    || shape_mismatch
+                    || cdylib_gen_mismatch)
             {
                 let new_gen = expected
                     .dylib_gen

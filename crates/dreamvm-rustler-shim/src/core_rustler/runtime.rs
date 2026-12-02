@@ -311,6 +311,7 @@ struct RegisteredTypeMeta {
     size: usize,
     align: usize,
     dylib_gen: u32,
+    from_cdylib: bool,
 }
 
 impl RegisteredTypeMeta {
@@ -332,6 +333,7 @@ impl RegisteredTypeMeta {
             size: core::mem::size_of::<T>(),
             align: core::mem::align_of::<T>(),
             dylib_gen,
+            from_cdylib: false,
         }
     }
 }
@@ -534,7 +536,15 @@ impl CoreResourceDomain {
         let hash_changed = resource.layout.layout_hash != 0
             && expected_hash != 0
             && resource.layout.layout_hash != expected_hash;
-        if hash_changed || (resource.layout.dylib_gen > 0 && shape_changed) {
+        let gen_type_changed =
+            resource.layout.dylib_gen > 0 && resource.type_id != TypeId::of::<T>();
+        let cdylib_gen_changed =
+            reg_entry.is_some_and(|m| m.from_cdylib && m.dylib_gen != resource.layout.dylib_gen);
+        if hash_changed
+            || gen_type_changed
+            || cdylib_gen_changed
+            || (resource.layout.dylib_gen > 0 && shape_changed)
+        {
             let cur_gen = reg_entry.map_or(resource.layout.dylib_gen.saturating_add(1), |m| {
                 m.dylib_gen.max(resource.layout.dylib_gen.saturating_add(1))
             });
@@ -1027,6 +1037,7 @@ impl CoreResourceDomain {
                 size,
                 align,
                 dylib_gen: new_dylib_gen,
+                from_cdylib: false,
             },
         );
         self.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
@@ -1504,6 +1515,7 @@ pub struct CoreModuleNifLoader {
     prestaged: Vec<RegisteredTypeMeta>,
     dev_reload: bool,
     dylib_gen: u32,
+    from_cdylib: bool,
 }
 
 impl CoreModuleNifLoader {
@@ -1514,15 +1526,22 @@ impl CoreModuleNifLoader {
             prestaged: Vec::new(),
             dev_reload: false,
             dylib_gen: 0,
+            from_cdylib: false,
         }
     }
 
     /// Marks this transaction as a `dreamvm dev` hot reload (`ADR 0066`), preserving
-    /// `type_instance` across reloads whenever `layout_hash` is unchanged.
+    /// `type_instance` across in-process reloads whenever `layout_hash` is unchanged.
     #[must_use]
     pub fn with_dev_reload(mut self, dev_reload: bool, dylib_gen: u32) -> Self {
         self.dev_reload = dev_reload;
         self.dylib_gen = dylib_gen;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_cdylib_reload(mut self, from_cdylib: bool) -> Self {
+        self.from_cdylib = from_cdylib;
         self
     }
 
@@ -1629,6 +1648,7 @@ impl CoreModuleNifLoader {
                     if self.dylib_gen != 0 && meta.dylib_gen == 0 {
                         meta.dylib_gen = self.dylib_gen;
                     }
+                    meta.from_cdylib = self.from_cdylib;
                     let prior = reg.get(&tid).copied().or_else(|| {
                         if meta.type_name.is_empty() {
                             return None;
@@ -1639,6 +1659,7 @@ impl CoreModuleNifLoader {
                             .copied()
                     });
                     if let Some(prev) = prior
+                        && (!self.from_cdylib || prev.dylib_gen == meta.dylib_gen)
                         && meta.size == prev.size
                         && meta.align == prev.align
                         && if meta.layout_hash == 0 {

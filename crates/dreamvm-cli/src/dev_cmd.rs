@@ -186,13 +186,47 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
     ))
 }
 
+/// Strips Elixir `#` comments outside double-quoted string literals.
+fn strip_elixir_line_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut in_string = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if ch == '#' {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Whether the Mix project in `dir` declares Phoenix as a dependency (`{:phoenix, ...}`),
 /// ignoring whitespace and comments.
 pub(crate) fn mix_project_is_phoenix(dir: &Path) -> bool {
     let Ok(src) = std::fs::read_to_string(dir.join("mix.exs")) else {
         return false;
     };
-    let code = strip_elixir_comments_and_check_delims(&src).unwrap_or(src);
+    let code = strip_elixir_line_comments(&src);
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     compact.contains("{:phoenix,")
 }
@@ -218,15 +252,27 @@ pub struct LiveVmDevHandle {
     pub dir: Arc<dreamvm_core_actor::PidSlotDirectory>,
 }
 
+enum PrebuiltCrate {
+    /// Already built and loaded into `DevReloadRegistry` during startup prebuild; the first
+    /// `:erlang.load_nif/2` reuses `report` without calling `load_crate_generation` again.
+    Loaded(Box<DevCrateReloadReport>),
+    /// Built on disk (for example `--force-build` dependency crates), not yet loaded.
+    Built(PathBuf),
+}
+
 struct GlobalDevSession {
     project_root: PathBuf,
     dream_crates_dir: PathBuf,
     work_dir: PathBuf,
     cargo_target_dir: PathBuf,
     registry: Arc<DevReloadRegistry>,
-    /// Libraries the startup prebuild built, by crate manifest, which the
-    /// first `load_nif/2` of each crate loads without running Cargo again.
-    prebuilt: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// Explicitly resolved leaf crates from `dreamvm.toml` (`None` uses `discover_leaf_rust_crates`).
+    configured_leaves: Mutex<Option<Vec<DiscoveredLeafCrate>>>,
+    /// Project environment variables (including `--port`) applied directly to the VM's `EnvStore`.
+    project_env: Mutex<Vec<(String, std::ffi::OsString)>>,
+    /// Libraries the startup prebuild built/loaded, by crate manifest, which the
+    /// first `load_nif/2` of each crate consumes without rebuilding or double-mapping.
+    prebuilt: Mutex<HashMap<PathBuf, PrebuiltCrate>>,
     last_verdict: Mutex<String>,
     last_error_location: Mutex<Option<(String, usize)>>,
     live_vm: Mutex<Option<LiveVmDevHandle>>,
@@ -241,6 +287,18 @@ impl GlobalDevSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn resolved_leaves(&self) -> Result<Vec<DiscoveredLeafCrate>, String> {
+        if let Some(configured) = self
+            .configured_leaves
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(configured);
+        }
+        discover_leaf_rust_crates(&self.project_root)
     }
 }
 
@@ -340,6 +398,95 @@ fn remove_exited_generations(generations: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_tmpfs_path(path: &Path) -> bool {
+    let probe = path
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .unwrap_or_else(|| Path::new("/"));
+    // Linux `TMPFS_MAGIC` (`0x01021994`) and `RAMFS_MAGIC` (`0x858458f6`).
+    const TMPFS_MAGIC: u32 = 0x0102_1994;
+    const RAMFS_MAGIC: u32 = 0x8584_58f6;
+    rustix::fs::statfs(probe).is_ok_and(|st| {
+        let ftype = st.f_type as u32;
+        ftype == TMPFS_MAGIC || ftype == RAMFS_MAGIC
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_tmpfs_path(_path: &Path) -> bool {
+    false
+}
+
+fn project_dev_cache_hash(project_root: &Path) -> String {
+    let canonical = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in canonical.as_os_str().as_encoded_bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Resolves an external on-disk cache directory for leaf crate builds when no Cargo workspace
+/// manifest governs `cargo_dir`, avoiding placing `dream-dev-target` inside the user's project
+/// tree and never selecting a RAM-backed `tmpfs` mount.
+fn resolve_external_dev_target_dir(project_root: &Path) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("DREAMVM_DEV_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(explicit);
+    }
+    let hash = project_dev_cache_hash(project_root);
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(xdg).join("dreamvm/dev-targets").join(&hash));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".cache/dreamvm/dev-targets")
+                .join(&hash),
+        );
+    }
+    if let Some(tmpdir) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
+        candidates.push(
+            PathBuf::from(tmpdir)
+                .join("dreamvm-dev-targets")
+                .join(&hash),
+        );
+    }
+    candidates.push(std::env::temp_dir().join("dreamvm-dev-targets").join(&hash));
+    candidates
+        .into_iter()
+        .find(|candidate| !is_tmpfs_path(candidate) && std::fs::create_dir_all(candidate).is_ok())
+}
+
+fn resolve_dev_leaf_build_dirs(
+    project_root: &Path,
+    cargo_dir: &Path,
+) -> Result<crate::project::LeafBuildDirs, String> {
+    let explicit_env = std::env::var_os("DREAMVM_DEV_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let has_cargo_manifest = cargo_dir
+        .ancestors()
+        .any(|dir| dir.join("Cargo.toml").is_file());
+
+    if let Some(explicit) = explicit_env {
+        return crate::project::LeafBuildDirs::for_target_dir(explicit);
+    }
+
+    if !has_cargo_manifest
+        && let Some(external_target) = resolve_external_dev_target_dir(project_root)
+    {
+        return crate::project::LeafBuildDirs::for_target_dir(external_target);
+    }
+
+    crate::project::LeafBuildDirs::for_cargo_dir(cargo_dir)
+}
+
 /// The process-wide dev session. Its leaf builds use the Cargo configuration
 /// seen from `cargo_dir`, the directory of the project's Cargo manifest.
 fn ensure_global_dev_session(
@@ -356,7 +503,7 @@ fn ensure_global_dev_session(
         cargo_target_dir,
         work_dir,
         dream_crates_dir,
-    } = crate::project::LeafBuildDirs::for_cargo_dir(cargo_dir)?;
+    } = resolve_dev_leaf_build_dirs(project_root, cargo_dir)?;
     let generations = work_dir.join("generations");
     remove_exited_generations(&generations);
     let registry = Arc::new(crate::project::new_leaf_registry(&generations));
@@ -366,6 +513,8 @@ fn ensure_global_dev_session(
         work_dir,
         cargo_target_dir,
         registry,
+        configured_leaves: Mutex::new(None),
+        project_env: Mutex::new(Vec::new()),
         prebuilt: Mutex::new(HashMap::new()),
         last_verdict: Mutex::new("initial boot ready".to_owned()),
         last_error_location: Mutex::new(None),
@@ -409,6 +558,19 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
     let Ok(session) = ensure_global_dev_session(&cwd, &cwd) else {
         return;
     };
+    // Apply resolved project environment variables (including `--port`) directly into the VM's
+    // `EnvStore` so arbitrary `OsString` values and `"--"` literals never go through `-env` CLI
+    // token parsing or `.to_string_lossy()`.
+    {
+        let vm_env = vm.vm_context().env();
+        let project_env = session
+            .project_env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (name, value) in project_env.iter() {
+            vm_env.put(name, value);
+        }
+    }
     let rustler_lease = vm.rustler_lease();
     let cs_weak = Arc::downgrade(&cs);
     let atoms_arc = Arc::clone(vm.atoms());
@@ -445,12 +607,11 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                 | ForeignNifClassification::NotFoundOrUnrecognized => {}
             }
 
-            // 2. Discover `native/*/Cargo.toml` in project & `deps/*`!
-            let discovered =
-                discover_leaf_rust_crates(&session.project_root).and_then(|mut leaves| {
-                    leaves.extend(dependency_leaf_crates(&session.project_root)?);
-                    Ok(leaves)
-                });
+            // 2. Use resolved project leaves (`dreamvm.toml`, `native/*`, `crates/*`) + `deps/*`.
+            let discovered = session.resolved_leaves().and_then(|mut leaves| {
+                leaves.extend(dependency_leaf_crates(&session.project_root)?);
+                Ok(leaves)
+            });
             let leaves = match discovered {
                 Ok(leaves) => leaves,
                 Err(err) => {
@@ -485,84 +646,89 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&leaf.manifest_path);
-            let built = match prebuilt {
-                Some(cdylib_path) => Ok(cdylib_path),
+            let report_res: Result<DevCrateReloadReport, String> = match prebuilt {
+                // Already built and mapped at startup: reuse `report` without double-mapping via `dlopen`.
+                Some(PrebuiltCrate::Loaded(report)) => Ok(*report),
+                Some(PrebuiltCrate::Built(cdylib_path)) => session
+                    .registry
+                    .load_crate_generation(&leaf.package_name, &cdylib_path)
+                    .map_err(|err| {
+                        eprintln!(
+                            "[dreamvm dev] reload refused for `{}`: {err}",
+                            leaf.package_name
+                        );
+                        err.to_string()
+                    }),
                 None => {
                     eprintln!(
                         "[dreamvm dev] compiling Rust crate `{}` for `{mod_name}`...",
                         leaf.package_name
                     );
-                    build_dev_leaf_cdylib(
+                    match build_dev_leaf_cdylib(
                         &leaf,
                         &session.dream_crates_dir,
                         &session.work_dir,
                         &session.cargo_target_dir,
-                    )
+                    ) {
+                        Ok(cdylib_path) => session
+                            .registry
+                            .load_crate_generation(&leaf.package_name, &cdylib_path)
+                            .map_err(|err| {
+                                eprintln!(
+                                    "[dreamvm dev] reload refused for `{}`: {err}",
+                                    leaf.package_name
+                                );
+                                err.to_string()
+                            }),
+                        Err(diags) => {
+                            for d in &diags {
+                                eprintln!(
+                                    "[dreamvm dev] compile error at {}:{}:{}: {}",
+                                    d.file, d.line, d.column, d.message
+                                );
+                            }
+                            let summary = diags.first().map_or_else(
+                                || "cargo build failed".to_owned(),
+                                |d| d.message.clone(),
+                            );
+                            Err(summary)
+                        }
+                    }
                 }
             };
-            match built {
-                Ok(cdylib_path) => {
-                    match session
-                        .registry
-                        .load_crate_generation(&leaf.package_name, &cdylib_path)
+            match report_res {
+                Ok(report) => {
+                    if let Some(cs_live) = cs_weak.upgrade() {
+                        session
+                            .registry
+                            .notify_code_server(&cs_live, &atoms_arc, &report);
+                    }
+                    let verdict = format_reload_report_banner(&report);
+                    eprintln!("{verdict}");
+                    *session
+                        .last_verdict
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = verdict;
+                    if let Some(lease) = rustler_lease.as_ref()
+                        && let Some(res) = lease.on_module_load(
+                            mod_name,
+                            calling_pid,
+                            heap,
+                            load_info_word,
+                            predecessor_has_nif,
+                        )
                     {
-                        Ok(report) => {
-                            if let Some(cs_live) = cs_weak.upgrade() {
-                                session
-                                    .registry
-                                    .notify_code_server(&cs_live, &atoms_arc, &report);
-                            }
-                            let verdict = format_reload_report_banner(&report);
-                            eprintln!("{verdict}");
-                            *session
-                                .last_verdict
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = verdict;
-                            if let Some(lease) = rustler_lease.as_ref()
-                                && let Some(res) = lease.on_module_load(
-                                    mod_name,
-                                    calling_pid,
-                                    heap,
-                                    load_info_word,
-                                    predecessor_has_nif,
-                                )
-                            {
-                                Some(res)
-                            } else {
-                                Some(Ok(()))
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "[dreamvm dev] reload refused for `{}`: {err}",
-                                leaf.package_name
-                            );
-                            Some(Err(alloc_load_nif_error_tuple(
-                                heap,
-                                &atoms_arc,
-                                "load_failed",
-                                &err.to_string(),
-                            )))
-                        }
+                        Some(res)
+                    } else {
+                        Some(Ok(()))
                     }
                 }
-                Err(diags) => {
-                    for d in &diags {
-                        eprintln!(
-                            "[dreamvm dev] compile error at {}:{}:{}: {}",
-                            d.file, d.line, d.column, d.message
-                        );
-                    }
-                    let summary = diags
-                        .first()
-                        .map_or_else(|| "cargo build failed".to_owned(), |d| d.message.clone());
-                    Some(Err(alloc_load_nif_error_tuple(
-                        heap,
-                        &atoms_arc,
-                        "load_failed",
-                        &summary,
-                    )))
-                }
+                Err(summary) => Some(Err(alloc_load_nif_error_tuple(
+                    heap,
+                    &atoms_arc,
+                    "load_failed",
+                    &summary,
+                ))),
             }
         },
     )));
@@ -699,17 +865,25 @@ pub struct ConfigEnvMetadata {
     pub boot_only_keys: BTreeSet<(String, String)>,
 }
 
-/// One configuration value, kept in the language of the file it came from so a
-/// reload applies it with that language's meaning.
+/// One configuration value, either already evaluated by `Elixir.Config.Reader` on the live VM,
+/// an Elixir expression string, or a typed term from an Erlang `.config` file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConfigValue {
-    /// Canonical Elixir expression text from `config/*.exs`, evaluated by `Code.eval_string/1`.
+    /// Already-evaluated BEAM term produced by `Elixir.Config.Reader` on the live node.
+    Term(OwnedTerm),
+    /// Elixir expression text evaluated by `Code.eval_string/1`.
     Elixir(String),
     /// Typed term from an Erlang `.config` file.
     Erlang(erly_etf::Term),
 }
 
 impl ConfigValue {
+    /// An already-evaluated BEAM term value.
+    #[must_use]
+    pub const fn term(term: OwnedTerm) -> Self {
+        Self::Term(term)
+    }
+
     /// An Elixir expression value.
     #[must_use]
     pub fn elixir(src: &str) -> Self {
@@ -720,6 +894,7 @@ impl ConfigValue {
 impl std::fmt::Display for ConfigValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Term(term) => write!(f, "{term}"),
             Self::Elixir(src) => f.write_str(src),
             Self::Erlang(term) => f.write_str(erly_etf::consult::print_term(term).trim_end()),
         }
@@ -817,145 +992,6 @@ pub fn compute_three_rung_config_plan(
     rungs
 }
 
-/// One top-level statement of an Elixir config file.
-enum ConfigStatement {
-    /// `config :app, ...`: `(key, value)` pairs merged into the application's environment.
-    Config {
-        app: String,
-        entries: Vec<(String, String)>,
-    },
-    /// `import_config "path"`, with the path relative to the importing file.
-    Import(String),
-    /// Code live reload cannot evaluate, such as `if config_env() == :prod do` or a variable
-    /// binding.
-    Unsupported(String),
-}
-
-/// Parses multi-line Elixir `config :app, key: val` and `config :app, ModOrRootKey, ...`
-/// expressions of one self-contained file into a canonical nested snapshot
-/// (`app -> key -> value`). [`read_live_config`] reads a whole `config/` directory, following
-/// `import_config`; Erlang `.config` files go through [`parse_erlang_config_snapshot`].
-///
-/// Handles comments outside string literals, multi-line `"""..."""` heredocs, nested lists,
-/// tuples, and `%{...}` maps across lines, and deep-merges repeated keyword values in file
-/// order as Elixir's `Config` does.
-///
-/// # Errors
-///
-/// Returns an error string when config statements are malformed, delimiters or quotes are
-/// unbalanced, or the file contains a statement other than `import Config` and literal
-/// `config` calls.
-pub fn parse_elixir_config_snapshot(source: &str) -> Result<ConfigSnapshot, String> {
-    let mut out = ConfigSnapshot::new();
-    for statement in parse_elixir_config_statements(source)? {
-        match statement {
-            ConfigStatement::Config { app, entries } => {
-                merge_config_entries(&mut out, app, entries)
-            }
-            ConfigStatement::Import(path) => {
-                return Err(format!(
-                    "`import_config \"{path}\"` is followed only when reading a config directory"
-                ));
-            }
-            ConfigStatement::Unsupported(text) => {
-                return Err(format!("`{text}` is not a literal `config` statement"));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn merge_config_entries(out: &mut ConfigSnapshot, app: String, entries: Vec<(String, String)>) {
-    let app_map = out.entry(app).or_default();
-    for (key, value) in entries {
-        merge_config_value(app_map, &key, ConfigValue::Elixir(value));
-    }
-}
-
-fn parse_elixir_config_statements(source: &str) -> Result<Vec<ConfigStatement>, String> {
-    let stripped = strip_elixir_comments_and_check_delims(source)?;
-    let mut statements = Vec::new();
-    for stmt in split_elixir_top_level_statements(&stripped) {
-        let s = stmt.trim();
-        if s.is_empty() || s == "import Config" {
-            continue;
-        }
-        if let Some(path) = s.strip_prefix("import_config").map(|r| r.trim()).map(|r| {
-            r.strip_prefix('(')
-                .and_then(|r| r.strip_suffix(')'))
-                .unwrap_or(r)
-        }) {
-            statements.push(match import_config_path(path.trim()) {
-                Some(path) => ConfigStatement::Import(path),
-                None => ConfigStatement::Unsupported(first_line(s)),
-            });
-            continue;
-        }
-        let rest = if let Some(r) = s.strip_prefix("config ") {
-            r.trim()
-        } else if let Some(r) = s.strip_prefix("config(") {
-            r.strip_suffix(')').unwrap_or(r).trim()
-        } else {
-            statements.push(ConfigStatement::Unsupported(first_line(s)));
-            continue;
-        };
-
-        let args = split_top_level_commas(rest);
-        if args.len() < 2 {
-            return Err(format!(
-                "config syntax error in `{}`: expected `,` after application atom",
-                first_line(s)
-            ));
-        }
-        // `Config.config/2,3` take literal atoms; any other expression needs evaluation.
-        let Some(app) = literal_atom_name(&args[0]) else {
-            statements.push(ConfigStatement::Unsupported(first_line(s)));
-            continue;
-        };
-
-        // Distinguish 2-arg `config :app, k1: v1, k2: v2` vs 3-arg `config :app, RootKey, ...`
-        let second = args[1].trim();
-        let mut entries = Vec::new();
-        if is_top_level_kw_pair(second) || (args.len() == 2 && second.starts_with('[')) {
-            let kw_items = if args.len() == 2 && second.starts_with('[') && second.ends_with(']') {
-                split_top_level_commas(&second[1..second.len() - 1])
-            } else {
-                args[1..].to_vec()
-            };
-            for (k, v) in keyword_items(&kw_items)? {
-                entries.push((k, canonicalize_ws(&v)));
-            }
-        } else {
-            // 3-arg form: `config :app, MyApp.Endpoint, http: [port: 4000], server: true`
-            // or `config :app, :root_key, value`
-            let Some(root_key) = literal_atom_name(second) else {
-                statements.push(ConfigStatement::Unsupported(first_line(s)));
-                continue;
-            };
-            if args.len() < 3 {
-                return Err(format!(
-                    "config syntax error: missing value after `{second}`"
-                ));
-            }
-            let value = if args.len() == 3 && !is_top_level_kw_pair(args[2].trim()) {
-                canonicalize_ws(args[2].trim())
-            } else {
-                keyword_items(&args[2..])?;
-                let items = args[2..]
-                    .iter()
-                    .map(|p| canonicalize_ws(p.trim()))
-                    .filter(|p| !p.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("[{items}]")
-            };
-            entries.push((root_key, value));
-        }
-        statements.push(ConfigStatement::Config { app, entries });
-    }
-    Ok(statements)
-}
-
 /// Parses an Erlang `.config` / `sys.config` file into typed values.
 ///
 /// # Errors
@@ -983,402 +1019,9 @@ pub fn parse_erlang_config_snapshot(bytes: &[u8]) -> Result<ConfigSnapshot, Stri
         .collect())
 }
 
-/// Stores `new_val` under `key`, merging it into the previous value as Elixir's `Config` does.
-fn merge_config_value(
-    app_map: &mut BTreeMap<String, ConfigValue>,
-    key: &str,
-    new_val: ConfigValue,
-) {
-    let merged = match (app_map.get(key), &new_val) {
-        (Some(ConfigValue::Elixir(prev)), ConfigValue::Elixir(next)) => {
-            ConfigValue::Elixir(deep_merge_elixir_values(prev, next))
-        }
-        _ => new_val,
-    };
-    app_map.insert(key.to_owned(), merged);
-}
-
-/// Elixir `Config`'s `deep_merge/3`: when both values are keyword lists the result is
-/// `Keyword.merge(prev, next, &deep_merge/3)`, which keeps `prev`'s keys that `next` lacks in
-/// their order, then lists `next`'s keys in its order, merging values present in both
-/// recursively. Any other pair of values resolves to `next`.
-fn deep_merge_elixir_values(prev: &str, next: &str) -> String {
-    let (Some(prev_pairs), Some(next_pairs)) = (keyword_list_items(prev), keyword_list_items(next))
-    else {
-        return next.to_owned();
-    };
-    let mut merged: Vec<String> = prev_pairs
-        .iter()
-        .filter(|(key, _)| !next_pairs.iter().any(|(k, _)| k == key))
-        .map(|(key, value)| keyword_item(key, value))
-        .collect();
-    for (key, value) in &next_pairs {
-        let value = match prev_pairs.iter().find(|(k, _)| k == key) {
-            Some((_, prev_value)) => deep_merge_elixir_values(prev_value, value),
-            None => value.clone(),
-        };
-        merged.push(keyword_item(key, &value));
-    }
-    format!("[{}]", merged.join(", "))
-}
-
-/// The `(key, value)` items of a literal keyword list, written as `[k: v]` or `[{:k, v}]`, or
-/// `None` when `src` is any other value.
-fn keyword_list_items(src: &str) -> Option<Vec<(String, String)>> {
-    let inner = src.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let mut items = Vec::new();
-    for item in split_top_level_commas(inner) {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let pair = if let Some(tuple) = item.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
-            let [key, value] = <[String; 2]>::try_from(split_top_level_commas(tuple)).ok()?;
-            (literal_atom_name(&key)?, value.trim().to_owned())
-        } else {
-            let (key, value) = split_top_level_kw_pair(item)?;
-            (keyword_key(&key)?, value)
-        };
-        items.push(pair);
-    }
-    Some(items)
-}
-
-/// Writes one keyword list item, quoting a key that is not a plain identifier.
-fn keyword_item(key: &str, value: &str) -> String {
-    if is_identifier_atom(key) {
-        format!("{key}: {value}")
-    } else {
-        format!("\"{key}\": {value}")
-    }
-}
-
-/// The atom a keyword key written as `name:` or `"quoted name":` denotes, or `None` for any
-/// other key text, which Elixir rejects.
-fn keyword_key(raw: &str) -> Option<String> {
-    if let Some(quoted) = raw.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
-        return (!quoted.contains(['"', '\\']) && !quoted.contains("#{"))
-            .then(|| quoted.to_owned());
-    }
-    is_identifier_atom(raw).then(|| raw.to_owned())
-}
-
-/// Whether `name` can be written as an unquoted atom (`:name`) or keyword key (`name:`).
-fn is_identifier_atom(name: &str) -> bool {
-    let body = name.strip_suffix(['?', '!']).unwrap_or(name);
-    let mut chars = body.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
-}
-
-/// Splits `key: value` items, rejecting an item that is not a keyword pair as Elixir's parser
-/// does for keyword arguments.
-fn keyword_items(items: &[String]) -> Result<Vec<(String, String)>, String> {
-    let mut pairs = Vec::new();
-    for item in items {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let Some((key, value)) = split_top_level_kw_pair(item) else {
-            return Err(format!(
-                "config syntax error: expected `key: value` pair, found `{item}`"
-            ));
-        };
-        let Some(key) = keyword_key(&key) else {
-            return Err(format!(
-                "config syntax error: `{key}` is not a keyword key in `{item}`"
-            ));
-        };
-        pairs.push((key, value));
-    }
-    Ok(pairs)
-}
-
-fn strip_elixir_comments_and_check_delims(source: &str) -> Result<String, String> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut out = String::with_capacity(source.len());
-    let mut stack: Vec<char> = Vec::new();
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        if let Some((end, closed)) = literal_end(&chars, i) {
-            if !closed {
-                return Err("unterminated string literal in config file".to_owned());
-            }
-            out.extend(&chars[i..end]);
-            i = end;
-            continue;
-        }
-        match chars[i] {
-            '#' => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            open @ ('(' | '[' | '{') => {
-                stack.push(match open {
-                    '(' => ')',
-                    '[' => ']',
-                    _ => '}',
-                });
-                out.push(open);
-            }
-            close @ (')' | ']' | '}') => {
-                if stack.pop() != Some(close) {
-                    return Err(format!("unbalanced `{close}` in config file"));
-                }
-                out.push(close);
-            }
-            other => out.push(other),
-        }
-        i += 1;
-    }
-    if !stack.is_empty() {
-        return Err("unbalanced brackets or parentheses in config file".to_owned());
-    }
-    Ok(out)
-}
-
-fn split_elixir_top_level_statements(src: &str) -> Vec<String> {
-    let mut stmts = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    let chars: Vec<char> = src.chars().collect();
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        if let Some((end, _)) = literal_end(&chars, i) {
-            cur.extend(&chars[i..end]);
-            i = end;
-            continue;
-        }
-        let ch = chars[i];
-        match ch {
-            '(' | '[' | '{' => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ')' | ']' | '}' => {
-                depth -= 1;
-                cur.push(ch);
-            }
-            ';' if depth == 0 => {
-                if !cur.trim().is_empty() {
-                    stmts.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-            }
-            '\n' if depth == 0 => {
-                let t = cur.trim_end();
-                let continues = t.ends_with(',')
-                    || t.ends_with("<>")
-                    || t.ends_with("++")
-                    || t.ends_with("|>")
-                    || t.ends_with('=')
-                    || t.ends_with(':')
-                    || t.ends_with('+');
-                if continues {
-                    cur.push(' ');
-                } else if !t.is_empty() {
-                    stmts.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-            }
-            _ => cur.push(ch),
-        }
-        i += 1;
-    }
-    if !cur.trim().is_empty() {
-        stmts.push(cur);
-    }
-    stmts
-}
-
-/// End index (exclusive) of the string, charlist, quoted atom or `"""` heredoc starting at
-/// `chars[i]`, and whether its closing delimiter was found; `None` when no literal starts
-/// there. An unterminated literal runs to the end of input.
-fn literal_end(chars: &[char], i: usize) -> Option<(usize, bool)> {
-    let open = *chars.get(i)?;
-    if open != '"' && open != '\'' {
-        return None;
-    }
-    let heredoc = open == '"' && chars[i..].starts_with(&['"', '"', '"']);
-    let mut j = i + if heredoc { 3 } else { 1 };
-    while j < chars.len() {
-        if chars[j] == '\\' {
-            j += 2;
-        } else if heredoc && chars[j..].starts_with(&['"', '"', '"']) {
-            return Some((j + 3, true));
-        } else if !heredoc && chars[j] == open {
-            return Some((j + 1, true));
-        } else {
-            j += 1;
-        }
-    }
-    Some((chars.len(), false))
-}
-
-fn split_top_level_commas(src: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    let chars: Vec<char> = src.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if let Some((end, _)) = literal_end(&chars, i) {
-            cur.extend(&chars[i..end.min(chars.len())]);
-            i = end;
-            continue;
-        }
-        let ch = chars[i];
-        match ch {
-            '(' | '[' | '{' => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ')' | ']' | '}' => {
-                depth -= 1;
-                cur.push(ch);
-            }
-            ',' if depth == 0 => {
-                parts.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(ch),
-        }
-        i += 1;
-    }
-    if !cur.trim().is_empty() {
-        parts.push(cur);
-    }
-    parts
-}
-
-/// Splits `key: value` at its top-level keyword colon into the key as written and the value.
-fn split_top_level_kw_pair(src: &str) -> Option<(String, String)> {
-    let mut depth = 0i32;
-    let chars: Vec<char> = src.chars().collect();
-    let mut byte_pos = 0usize;
-    let mut i = 0usize;
-    while i < chars.len() {
-        if let Some((end, _)) = literal_end(&chars, i) {
-            byte_pos += chars[i..end].iter().map(|c| c.len_utf8()).sum::<usize>();
-            i = end;
-            continue;
-        }
-        let ch = chars[i];
-        match ch {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            ':' if depth == 0 => {
-                // Skip `:atom` leading colon and `::` type operator.
-                let prev_non_ws = i > 0 && !chars[i - 1].is_whitespace();
-                let next_is_space_or_end = i + 1 >= chars.len() || chars[i + 1].is_whitespace();
-                if prev_non_ws && next_is_space_or_end {
-                    let k = src[..byte_pos].trim().to_owned();
-                    let v = src[byte_pos + 1..].trim().to_owned();
-                    if !k.is_empty() && !v.is_empty() {
-                        return Some((k, v));
-                    }
-                }
-            }
-            _ => {}
-        }
-        byte_pos += ch.len_utf8();
-        i += 1;
-    }
-    None
-}
-
-fn is_top_level_kw_pair(src: &str) -> bool {
-    split_top_level_kw_pair(src).is_some()
-}
-
-/// The atom a literal `:name`, `:"quoted name"`, or `Alias.Name` token denotes, or `None` for
-/// any other expression. Aliases carry their `Elixir.` prefix.
-fn literal_atom_name(tok: &str) -> Option<String> {
-    let t = tok.trim();
-    if let Some(quoted) = t.strip_prefix(":\"").and_then(|q| q.strip_suffix('"')) {
-        return (!quoted.contains(['"', '\\']) && !quoted.contains("#{"))
-            .then(|| quoted.to_owned());
-    }
-    if let Some(name) = t.strip_prefix(':') {
-        return is_identifier_atom(name).then(|| name.to_owned());
-    }
-    let is_alias = !t.is_empty()
-        && t.split('.').all(|segment| {
-            let mut chars = segment.chars();
-            chars.next().is_some_and(|c| c.is_ascii_uppercase())
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-    if !is_alias {
-        return None;
-    }
-    // `Elixir` itself is the atom `Elixir`; any other alias gains the `Elixir.` prefix.
-    Some(if t == "Elixir" || t.starts_with("Elixir.") {
-        t.to_owned()
-    } else {
-        format!("Elixir.{t}")
-    })
-}
-
-/// The path template of an `import_config` argument: a string literal whose only
-/// interpolation is `#{config_env()}` (or the older `#{Mix.env()}`).
-fn import_config_path(arg: &str) -> Option<String> {
-    let body = arg.strip_prefix('"')?.strip_suffix('"')?;
-    let rest = body
-        .replace("#{config_env()}", "")
-        .replace("#{Mix.env()}", "");
-    (!rest.contains(['"', '\\']) && !rest.contains("#{")).then(|| body.to_owned())
-}
-
-/// Substitutes the configuration environment into an `import_config` path template.
-fn expand_import_path(template: &str, env: &str) -> String {
-    template
-        .replace("#{config_env()}", env)
-        .replace("#{Mix.env()}", env)
-}
-
-/// The first line of a statement, for messages.
-fn first_line(stmt: &str) -> String {
-    stmt.lines().next().unwrap_or(stmt).trim().to_owned()
-}
-
-fn canonicalize_ws(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut prev_ws = false;
-    let chars: Vec<char> = src.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if let Some((end, _)) = literal_end(&chars, i) {
-            out.extend(&chars[i..end]);
-            prev_ws = false;
-            i = end;
-            continue;
-        }
-        let ch = chars[i];
-        if ch.is_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            prev_ws = false;
-            out.push(ch);
-        }
-        i += 1;
-    }
-    out.trim().to_owned()
-}
-
 /// Turns a configuration value into the term for live `application:set_env/3` and
-/// `Mod:config_change/3` calls. Elixir expressions are evaluated on `node`; Erlang terms are
-/// already typed.
+/// `Mod:config_change/3` calls. Evaluated `Elixir.Config.Reader` values and Erlang terms are
+/// already typed; raw Elixir expressions are evaluated on `node`.
 ///
 /// # Errors
 ///
@@ -1386,6 +1029,7 @@ fn canonicalize_ws(src: &str) -> String {
 /// previous configuration.
 pub fn config_expr_to_owned_term(value: &ConfigValue, node: &Node) -> Result<OwnedTerm, String> {
     match value {
+        ConfigValue::Term(term) => Ok(term.clone()),
         ConfigValue::Elixir(expr) => {
             let t = expr.trim();
             node.eval_blocking::<String, (OwnedTerm, OwnedTerm)>(
@@ -2305,45 +1949,91 @@ pub fn discover_new_dep_ebins(
 // ============================================================================
 
 /// Current state served by the **Polyglot Dev Error Overlay** loopback server.
+///
+/// Diagnostics are keyed by subsystem (`"Rust"`, `"BEAM"`, `"Config"`, `"ABI"`, ...) so fixing
+/// one subsystem never clears unrelated active compile errors from another subsystem.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DevOverlayState {
     /// Monotonic revision incremented on every error or clean recovery.
     pub revision: u64,
-    /// Language / subsystem label (`"Rust"`, `"Elixir"`, `"Gleam"`, `"Erlang"`, `"Config"`, `"ABI"`).
-    pub subsystem: String,
-    /// Deduplicated root-cause diagnostics (`empty` means clean / auto-clear!).
-    pub diagnostics: Vec<DevCompileDiagnostic>,
+    /// Active diagnostics keyed by subsystem (`empty` means clean / auto-clear).
+    pub errors_by_subsystem: BTreeMap<String, Vec<DevCompileDiagnostic>>,
+}
+
+impl DevOverlayState {
+    /// Returns `true` when no subsystem has active diagnostics.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.errors_by_subsystem.is_empty()
+    }
+
+    /// Sets active diagnostics for `subsystem`, clearing the slot when `diagnostics` is empty.
+    pub fn set_subsystem_errors(
+        &mut self,
+        subsystem: &str,
+        diagnostics: Vec<DevCompileDiagnostic>,
+    ) {
+        if diagnostics.is_empty() {
+            self.clear_subsystem(subsystem);
+            return;
+        }
+        self.revision += 1;
+        self.errors_by_subsystem
+            .insert(subsystem.to_owned(), diagnostics);
+    }
+
+    /// Clears active diagnostics for `subsystem` without disturbing other subsystems.
+    pub fn clear_subsystem(&mut self, subsystem: &str) {
+        if self.errors_by_subsystem.remove(subsystem).is_some() {
+            self.revision += 1;
+        }
+    }
+
+    /// Clears active diagnostics across all subsystems.
+    pub fn clear_all(&mut self) {
+        if !self.errors_by_subsystem.is_empty() {
+            self.revision += 1;
+            self.errors_by_subsystem.clear();
+        }
+    }
 }
 
 /// Renders a self-contained, dismissible HTML snippet for the **Polyglot Dev Error Overlay**.
 ///
-/// When `state.diagnostics` is empty, renders an empty hidden container so an open browser
+/// When `state.errors_by_subsystem` is empty, renders an empty hidden container so an open browser
 /// clears any prior error banner immediately on clean save.
 #[must_use]
 pub fn render_dev_error_overlay_html(state: &DevOverlayState) -> String {
-    if state.diagnostics.is_empty() {
+    let mut flat: Vec<(&str, &DevCompileDiagnostic)> = Vec::new();
+    for (sub, diags) in &state.errors_by_subsystem {
+        for diag in diags {
+            flat.push((sub.as_str(), diag));
+        }
+    }
+    if flat.is_empty() {
         return format!(
             "<!-- dreamvm-dev-overlay:clean rev={} --><div id=\"dreamvm-dev-overlay\" data-status=\"clean\" data-rev=\"{}\" hidden></div>",
             state.revision, state.revision
         );
     }
-    let root = &state.diagnostics[0];
+    let (root_sub, root) = flat[0];
     let escaped_msg = html_escape(&root.message);
     let escaped_loc = html_escape(&format!("{}:{}:{}", root.file, root.line, root.column));
-    let escaped_sub = html_escape(if state.subsystem.is_empty() {
+    let escaped_sub = html_escape(if root_sub.is_empty() {
         "Polyglot Build"
     } else {
-        &state.subsystem
+        root_sub
     });
 
     let mut secondary_html = String::new();
-    if state.diagnostics.len() > 1 {
+    if flat.len() > 1 {
         secondary_html.push_str("<details style=\"margin-top:12px;\"><summary style=\"cursor:pointer;color:#94a3b8;\">Additional diagnostics (");
-        secondary_html.push_str(&(state.diagnostics.len() - 1).to_string());
+        secondary_html.push_str(&(flat.len() - 1).to_string());
         secondary_html.push_str(")</summary><ul style=\"margin-top:8px;padding-left:18px;\">");
-        for extra in &state.diagnostics[1..] {
+        for (sub, extra) in &flat[1..] {
             secondary_html.push_str(&format!(
-                "<li><code>{}</code>: {}</li>",
+                "<li><strong>[{}]</strong> <code>{}</code>: {}</li>",
+                html_escape(sub),
                 html_escape(&format!("{}:{}:{}", extra.file, extra.line, extra.column)),
                 html_escape(&extra.message)
             ));
@@ -2448,11 +2138,7 @@ impl DevOverlayServer {
                                     render_overlay_client_js(addr),
                                 )
                             } else if path.starts_with("/status.json") {
-                                let status = if snap.diagnostics.is_empty() {
-                                    "clean"
-                                } else {
-                                    "error"
-                                };
+                                let status = if snap.is_clean() { "clean" } else { "error" };
                                 let html_json = serde_json::to_string(
                                     &render_dev_error_overlay_html(&snap),
                                 )
@@ -2495,22 +2181,37 @@ impl DevOverlayServer {
         self.addr
     }
 
-    /// Publishes compilation/reload errors to the overlay (leaving Gen `N` alive).
-    pub fn publish_errors(&self, subsystem: &str, diagnostics: Vec<DevCompileDiagnostic>) {
+    /// Publishes compilation/reload errors for `subsystem` to the overlay (leaving Gen `N` alive
+    /// and preserving active diagnostics from other subsystems).
+    pub fn set_subsystem_errors(&self, subsystem: &str, diagnostics: Vec<DevCompileDiagnostic>) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.revision += 1;
-        guard.subsystem = subsystem.to_owned();
-        guard.diagnostics = diagnostics;
+        guard.set_subsystem_errors(subsystem, diagnostics);
     }
 
-    /// Clears all active errors on clean save/reload.
+    /// Clears active errors for `subsystem` without disturbing other subsystems.
+    pub fn clear_subsystem(&self, subsystem: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.clear_subsystem(subsystem);
+    }
+
+    /// Publishes compilation/reload errors for `subsystem` to the overlay (leaving Gen `N` alive).
+    pub fn publish_errors(&self, subsystem: &str, diagnostics: Vec<DevCompileDiagnostic>) {
+        self.set_subsystem_errors(subsystem, diagnostics);
+    }
+
+    /// Clears all active errors across every subsystem.
     pub fn clear(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !guard.diagnostics.is_empty() {
-            guard.revision += 1;
-            guard.subsystem.clear();
-            guard.diagnostics.clear();
-        }
+        guard.clear_all();
+    }
+
+    /// Returns a snapshot of the current overlay state.
+    #[must_use]
+    pub fn snapshot(&self) -> DevOverlayState {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -2603,7 +2304,7 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
             if let Some(session) = session_opt {
                 let mut reloaded = 0usize;
                 let mut problems = Vec::new();
-                let leaves = match discover_leaf_rust_crates(&session.project_root) {
+                let leaves = match session.resolved_leaves() {
                     Ok(leaves) => leaves,
                     Err(err) => {
                         return format!("[dreamvm dev] [r] cannot discover native crates: {err}");
@@ -3061,7 +2762,13 @@ fn run_beam_outer(
 
     // Prebuild the leaf Rust crates `dreamvm.toml` names, or `native/*` and `crates/*`.
     let leaves = match args.project_leaves.clone() {
-        Some(leaves) => leaves,
+        Some(leaves) => {
+            *session
+                .configured_leaves
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(leaves.clone());
+            leaves
+        }
         None => match discover_leaf_rust_crates(root) {
             Ok(leaves) => leaves,
             Err(err) => {
@@ -3070,6 +2777,19 @@ fn run_beam_outer(
             }
         },
     };
+    {
+        let mut env_store = session
+            .project_env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *env_store = args.project_env.clone();
+        if let Some(port) = args.port {
+            env_store.push((
+                "PORT".to_owned(),
+                std::ffi::OsString::from(port.to_string()),
+            ));
+        }
+    }
     let mut compile_errors = Vec::new();
     for leaf in &leaves {
         eprintln!(
@@ -3085,14 +2805,18 @@ fn run_beam_outer(
             Ok(cdylib_path) => match session
                 .registry
                 .load_crate_generation(&leaf.package_name, &cdylib_path)
-                .inspect(|_| {
+            {
+                Ok(report) => {
+                    eprintln!("{}", format_reload_report_banner(&report));
                     session
                         .prebuilt
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .insert(leaf.manifest_path.clone(), cdylib_path.clone());
-                }) {
-                Ok(report) => eprintln!("{}", format_reload_report_banner(&report)),
+                        .insert(
+                            leaf.manifest_path.clone(),
+                            PrebuiltCrate::Loaded(Box::new(report)),
+                        );
+                }
                 Err(err) => {
                     eprintln!("dreamvm dev: failed to load `{}`: {err}", leaf.package_name);
                     if args.once {
@@ -3147,7 +2871,10 @@ fn run_beam_outer(
                         .prebuilt
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .insert(leaf.manifest_path.clone(), cdylib_path);
+                        .insert(
+                            leaf.manifest_path.clone(),
+                            PrebuiltCrate::Built(cdylib_path),
+                        );
                 }
                 Err(diags) => {
                     for d in &diags {
@@ -3247,19 +2974,17 @@ fn run_beam_outer(
         spawn_nonblocking_shortcut_reader(Arc::clone(&stop_watcher));
     }
 
-    // The VM runs in this process, so the project context and `--port` reach
-    // it as `-env` flags.
+    // Project env vars and `--port` are applied directly into the VM's `EnvStore` inside
+    // `install_dev_hooks_on_core_vm`, preserving arbitrary `OsString` bytes and `"--"` values.
     let mut flags = Vec::new();
-    for (name, value) in &args.project_env {
-        flags.extend([
-            "-env".to_owned(),
-            name.clone(),
-            value.to_string_lossy().into_owned(),
-        ]);
-    }
-    if let Some(port) = args.port {
-        flags.extend(["-env".to_owned(), "PORT".to_owned(), port.to_string()]);
-    }
+    let default_sys_config = root.join("config/sys.config");
+    let user_passed_config = args.runner_args.iter().any(|a| a == "-config");
+    let push_sys_config_if_present = |flags: &mut Vec<String>| {
+        if !user_passed_config && default_sys_config.is_file() {
+            flags.push("-config".to_owned());
+            flags.push(default_sys_config.to_string_lossy().into_owned());
+        }
+    };
     let exit = match tool {
         BeamBuildTool::Mix { is_phoenix } => {
             let mut mix_args = if !args.runner_args.is_empty() {
@@ -3280,6 +3005,7 @@ fn run_beam_outer(
         }
         BeamBuildTool::Gleam => {
             flags.extend(collect_pa_flags_for_ebins(root, companion_ebin.as_deref()));
+            push_sys_config_if_present(&mut flags);
             if !args.runner_args.is_empty() {
                 flags.extend(args.runner_args.clone());
             } else if let Some(pkg) = parse_gleam_package_name(root) {
@@ -3290,6 +3016,7 @@ fn run_beam_outer(
         }
         BeamBuildTool::Rebar3 => {
             flags.extend(collect_pa_flags_for_ebins(root, companion_ebin.as_deref()));
+            push_sys_config_if_present(&mut flags);
             if !args.runner_args.is_empty() {
                 flags.extend(args.runner_args.clone());
             } else {
@@ -3302,6 +3029,7 @@ fn run_beam_outer(
         }
         BeamBuildTool::DreamManifest => {
             flags.extend(collect_pa_flags_for_ebins(root, companion_ebin.as_deref()));
+            push_sys_config_if_present(&mut flags);
             flags.extend(args.runner_args.clone());
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
@@ -3547,6 +3275,69 @@ impl WatchFailures {
     }
 }
 
+/// Captures file stamps for a single leaf Rust crate: its crate directory, any custom `[lib] path`
+/// directory outside `crate_dir`, and the enclosing workspace `Cargo.toml` / `Cargo.lock`.
+fn snapshot_leaf_rust_inputs(root: &Path, leaf: &DiscoveredLeafCrate) -> Result<Stamps, String> {
+    let mut stamps = snapshot_tree_mtimes(&leaf.crate_dir, &["rs", "toml"])?;
+    if let Some(lib_parent) = leaf.lib_root.parent()
+        && !lib_parent.starts_with(&leaf.crate_dir)
+    {
+        collect_mtimes(lib_parent, &["rs"], &mut stamps)?;
+    }
+    let mut extra_files = vec![leaf.manifest_path.clone(), leaf.lib_root.clone()];
+    extra_files.push(root.join("Cargo.toml"));
+    extra_files.push(root.join("Cargo.lock"));
+    if let Some(ws_dir) = leaf
+        .crate_dir
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("Cargo.toml").is_file())
+    {
+        extra_files.push(ws_dir.join("Cargo.toml"));
+        extra_files.push(ws_dir.join("Cargo.lock"));
+    }
+    stamps.extend(snapshot_files_mtimes(&extra_files)?);
+    Ok(stamps)
+}
+
+/// Captures BEAM source stamps across top-level `src/`, `include/`, and rebar3 umbrella
+/// `apps/*/src` + `apps/*/include`.
+fn snapshot_beam_source_inputs(root: &Path, tool: BeamBuildTool) -> Result<Stamps, String> {
+    let mut stamps = snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"])?;
+    if tool == BeamBuildTool::Rebar3 {
+        collect_mtimes(&root.join("include"), &["hrl"], &mut stamps)?;
+        let apps_dir = root.join("apps");
+        if let Some(entries) = absent_if_not_found(std::fs::read_dir(&apps_dir))
+            .map_err(|e| format!("cannot read {}: {e}", apps_dir.display()))?
+        {
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| format!("cannot read {}: {e}", apps_dir.display()))?;
+                let app_path = entry.path();
+                if app_path.is_dir() {
+                    collect_mtimes(&app_path.join("src"), &["erl", "hrl"], &mut stamps)?;
+                    collect_mtimes(&app_path.join("include"), &["hrl"], &mut stamps)?;
+                }
+            }
+        }
+    }
+    Ok(stamps)
+}
+
+fn snapshot_all_leaf_stamps(
+    root: &Path,
+    leaves: &[DiscoveredLeafCrate],
+) -> Result<BTreeMap<PathBuf, Stamps>, String> {
+    let mut out = BTreeMap::new();
+    for leaf in leaves {
+        out.insert(
+            leaf.manifest_path.clone(),
+            snapshot_leaf_rust_inputs(root, leaf)?,
+        );
+    }
+    Ok(out)
+}
+
 fn beam_outer_watch_loop(
     root: &Path,
     tool: BeamBuildTool,
@@ -3556,12 +3347,14 @@ fn beam_outer_watch_loop(
     stop: &AtomicBool,
 ) {
     let mut watch_failures = WatchFailures::default();
-    let native_stamps = || snapshot_tree_mtimes(&root.join("native"), &["rs", "toml"]);
-    let source_stamps = || snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
+    let source_stamps = || snapshot_beam_source_inputs(root, tool);
     let dep_stamps = || snapshot_files_mtimes(&dep_manifest_files(root));
-    let mut rust_stamps = watch_failures
-        .observe("native/", native_stamps())
+    let mut leaf_stamps: BTreeMap<PathBuf, Stamps> = session
+        .resolved_leaves()
+        .and_then(|leaves| snapshot_all_leaf_stamps(root, &leaves))
         .unwrap_or_default();
+    let mut failed_load_leaves: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut leaf_compile_errors: BTreeMap<PathBuf, Vec<DevCompileDiagnostic>> = BTreeMap::new();
     let mut rust_retry_at: Option<Instant> = None;
     let mut beam_src_stamps = watch_failures
         .observe("src/", source_stamps())
@@ -3586,107 +3379,153 @@ fn beam_outer_watch_loop(
             break;
         }
 
-        // 1. Watch `native/` Rust leaf crates -> incremental `build_dev_leaf_cdylib` + `RTLD_NODELETE` swap!
+        // 1. Watch every resolved leaf crate (`native/*`, `crates/*`, `dreamvm.toml`, custom `[lib] path`)
+        //    and rebuild/reload ONLY the leaf crate(s) whose source stamps changed.
         let retry_due = rust_retry_at.is_some_and(|at| Instant::now() >= at);
-        if let Some(next_rust) = watch_failures.observe("native/", native_stamps())
-            && (next_rust != rust_stamps || retry_due)
-        {
-            let mut load_failed = false;
-            let leaves = discover_leaf_rust_crates(root).unwrap_or_else(|err| {
-                load_failed = true;
-                eprintln!("[dreamvm dev] cannot discover Rust crates: {err} - retrying");
-                Vec::new()
-            });
-            let mut compile_errors = Vec::new();
-            for leaf in &leaves {
-                match build_dev_leaf_cdylib(
-                    leaf,
-                    &session.dream_crates_dir,
-                    &session.work_dir,
-                    &session.cargo_target_dir,
-                ) {
-                    Ok(cdylib_path) => {
-                        let loaded = session
-                            .registry
-                            .load_crate_generation(&leaf.package_name, &cdylib_path);
-                        if let Err(err) = &loaded {
-                            load_failed = true;
-                            eprintln!(
-                                "[dreamvm dev] failed to load `{}`: {err} - keeping previous generation active",
-                                leaf.package_name
-                            );
+        let leaves_res = session.resolved_leaves();
+        match leaves_res {
+            Err(err) => {
+                if retry_due || rust_retry_at.is_none() {
+                    eprintln!("[dreamvm dev] cannot discover Rust crates: {err} - retrying");
+                    rust_retry_at = Some(Instant::now() + RUST_RELOAD_RETRY);
+                }
+            }
+            Ok(leaves) => {
+                let mut changed_leaves = Vec::new();
+                let mut next_stamps_map = BTreeMap::new();
+                let mut any_stamp_err = false;
+                for leaf in &leaves {
+                    match snapshot_leaf_rust_inputs(root, leaf) {
+                        Ok(stamps) => {
+                            let is_changed = leaf_stamps.get(&leaf.manifest_path) != Some(&stamps);
+                            let is_retry =
+                                retry_due && failed_load_leaves.contains(&leaf.manifest_path);
+                            if is_changed || is_retry {
+                                changed_leaves.push(leaf);
+                            }
+                            next_stamps_map.insert(leaf.manifest_path.clone(), stamps);
                         }
-                        if let Ok(report) = loaded {
-                            let companion_ebin = sync_companion_modules_to_dev_ebin(root, &leaves)
-                                .unwrap_or_else(|err| {
-                                    eprintln!("dreamvm dev: {err}");
-                                    None
-                                });
-                            if let Some(companion_ebin) = companion_ebin
-                                && let Some(live) = session.live_vm_handle()
-                                && let Ok(entries) = std::fs::read_dir(companion_ebin)
-                            {
-                                for entry in entries.flatten() {
-                                    let ep = entry.path();
-                                    if ep.extension().is_some_and(|e| e == "beam")
-                                        && let Ok(bytes) = std::fs::read(&ep)
-                                    {
-                                        let _ = live.node.load_beam_bytes(&bytes);
+                        Err(err) => {
+                            any_stamp_err = true;
+                            let _ = watch_failures.observe("Rust leaf crates", Err(err));
+                        }
+                    }
+                }
+                if !any_stamp_err {
+                    let _ = watch_failures.observe("Rust leaf crates", Ok(Stamps::new()));
+                }
+                // Drop tracking for removed leaf manifests.
+                let active_manifests: BTreeSet<&PathBuf> =
+                    leaves.iter().map(|l| &l.manifest_path).collect();
+                leaf_stamps.retain(|k, _| active_manifests.contains(k));
+                failed_load_leaves.retain(|k| active_manifests.contains(k));
+                leaf_compile_errors.retain(|k, _| active_manifests.contains(k));
+
+                if !changed_leaves.is_empty() {
+                    for leaf in &changed_leaves {
+                        match build_dev_leaf_cdylib(
+                            leaf,
+                            &session.dream_crates_dir,
+                            &session.work_dir,
+                            &session.cargo_target_dir,
+                        ) {
+                            Ok(cdylib_path) => {
+                                leaf_compile_errors.remove(&leaf.manifest_path);
+                                let loaded = session
+                                    .registry
+                                    .load_crate_generation(&leaf.package_name, &cdylib_path);
+                                match loaded {
+                                    Ok(report) => {
+                                        failed_load_leaves.remove(&leaf.manifest_path);
+                                        if let Some(stamps) =
+                                            next_stamps_map.get(&leaf.manifest_path)
+                                        {
+                                            leaf_stamps
+                                                .insert(leaf.manifest_path.clone(), stamps.clone());
+                                        }
+                                        let companion_ebin =
+                                            sync_companion_modules_to_dev_ebin(root, &leaves)
+                                                .unwrap_or_else(|err| {
+                                                    eprintln!("dreamvm dev: {err}");
+                                                    None
+                                                });
+                                        if let Some(companion_ebin) = companion_ebin
+                                            && let Some(live) = session.live_vm_handle()
+                                            && let Ok(entries) = std::fs::read_dir(companion_ebin)
+                                        {
+                                            for entry in entries.flatten() {
+                                                let ep = entry.path();
+                                                if ep.extension().is_some_and(|e| e == "beam")
+                                                    && let Ok(bytes) = std::fs::read(&ep)
+                                                {
+                                                    let _ = live.node.load_beam_bytes(&bytes);
+                                                }
+                                            }
+                                        }
+                                        let failed = notify_live_vm_after_rust_reload(
+                                            session,
+                                            &leaf.package_name,
+                                            &report,
+                                        );
+                                        let mut banner = format_reload_report_banner(&report);
+                                        if let Some(note) = nif_load_failure_note(&failed) {
+                                            banner.push_str(", but ");
+                                            banner.push_str(&note);
+                                        }
+                                        eprintln!("{banner}");
+                                        *session
+                                            .last_verdict
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner) = banner;
+                                    }
+                                    Err(err) => {
+                                        failed_load_leaves.insert(leaf.manifest_path.clone());
+                                        eprintln!(
+                                            "[dreamvm dev] failed to load `{}`: {err} - keeping previous generation active",
+                                            leaf.package_name
+                                        );
                                     }
                                 }
                             }
-                            let failed = notify_live_vm_after_rust_reload(
-                                session,
-                                &leaf.package_name,
-                                &report,
-                            );
-                            let mut banner = format_reload_report_banner(&report);
-                            if let Some(note) = nif_load_failure_note(&failed) {
-                                banner.push_str(", but ");
-                                banner.push_str(&note);
+                            Err(diags) => {
+                                failed_load_leaves.remove(&leaf.manifest_path);
+                                if let Some(stamps) = next_stamps_map.get(&leaf.manifest_path) {
+                                    leaf_stamps.insert(leaf.manifest_path.clone(), stamps.clone());
+                                }
+                                if let Some(first) = diags.first() {
+                                    eprintln!(
+                                        "[dreamvm dev] Rust compile error ({}:{}:{}): {} — keeping previous generation active",
+                                        first.file, first.line, first.column, first.message
+                                    );
+                                }
+                                leaf_compile_errors.insert(leaf.manifest_path.clone(), diags);
                             }
-                            eprintln!("{banner}");
-                            *session
-                                .last_verdict
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = banner;
                         }
                     }
-                    Err(diags) => {
-                        if let Some(first) = diags.first() {
-                            eprintln!(
-                                "[dreamvm dev] Rust compile error ({}:{}:{}): {} — keeping previous generation active",
-                                first.file, first.line, first.column, first.message
-                            );
+
+                    let all_rust_errors: Vec<DevCompileDiagnostic> = leaf_compile_errors
+                        .values()
+                        .flat_map(|d| d.iter().cloned())
+                        .collect();
+                    *session
+                        .last_error_location
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = all_rust_errors
+                        .first()
+                        .map(|first| (first.file.clone(), first.line));
+                    if let Some(ov) = overlay {
+                        if all_rust_errors.is_empty() {
+                            ov.clear_subsystem("Rust");
+                        } else {
+                            ov.set_subsystem_errors("Rust", all_rust_errors);
                         }
-                        compile_errors.extend(diags);
                     }
-                }
-            }
-            // Publish once for the whole batch, so a later crate's clean build does not hide an
-            // earlier crate's error.
-            if !leaves.is_empty() {
-                *session
-                    .last_error_location
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = compile_errors
-                    .first()
-                    .map(|first| (first.file.clone(), first.line));
-                if let Some(ov) = overlay {
-                    if compile_errors.is_empty() {
-                        ov.clear();
+                    if failed_load_leaves.is_empty() {
+                        rust_retry_at = None;
                     } else {
-                        ov.publish_errors("Rust", compile_errors);
+                        rust_retry_at = Some(Instant::now() + RUST_RELOAD_RETRY);
                     }
                 }
-            }
-            // A compile error waits for the next edit; a failed load retries because nothing the
-            // user can edit will trigger it again.
-            if load_failed {
-                rust_retry_at = Some(Instant::now() + RUST_RELOAD_RETRY);
-            } else {
-                rust_retry_at = None;
-                rust_stamps = next_rust;
             }
         }
 
@@ -3704,14 +3543,43 @@ fn beam_outer_watch_loop(
             match run_external_producer_tool(tool_name, root, subcmd, &[]) {
                 Ok(true) => {
                     if let Some(ov) = overlay {
-                        ov.clear();
+                        ov.clear_subsystem("BEAM");
                     }
                     beam_outputs_pending = true;
                 }
-                Ok(false) => eprintln!(
-                    "[dreamvm dev] `{tool_name} {subcmd}` failed; the running code stays loaded until a save builds cleanly"
-                ),
-                Err(err) => eprintln!("[dreamvm dev] {err}"),
+                Ok(false) => {
+                    let msg = format!(
+                        "`{tool_name} {subcmd}` failed; the running code stays loaded until a save builds cleanly"
+                    );
+                    eprintln!("[dreamvm dev] {msg}");
+                    if let Some(ov) = overlay {
+                        ov.set_subsystem_errors(
+                            "BEAM",
+                            vec![DevCompileDiagnostic {
+                                file: root.display().to_string(),
+                                line: 1,
+                                column: 1,
+                                message: msg.clone(),
+                                rendered: msg,
+                            }],
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[dreamvm dev] {err}");
+                    if let Some(ov) = overlay {
+                        ov.set_subsystem_errors(
+                            "BEAM",
+                            vec![DevCompileDiagnostic {
+                                file: root.display().to_string(),
+                                line: 1,
+                                column: 1,
+                                message: err.clone(),
+                                rendered: err,
+                            }],
+                        );
+                    }
+                }
             }
         }
         // Load what the build produced; an unreadable output directory is retried on the next
@@ -3794,16 +3662,6 @@ fn beam_outer_watch_loop(
     }
 }
 
-/// Tells the user that edits to `path` need a restart.
-fn unevaluated_config_notice(path: &Path, state: &str) -> String {
-    format!(
-        "[dreamvm dev] {} {state} code other than `config` calls with literal values (such as \
-         `if` blocks or variables), so config reload is paused; restart `dreamvm dev` to apply \
-         config edits",
-        path.display()
-    )
-}
-
 /// Live config reload for the BEAM-outer watcher.
 struct ConfigWatch {
     dir: PathBuf,
@@ -3812,10 +3670,9 @@ struct ConfigWatch {
     /// Files the last read selected, including imports outside `config/`.
     files: Vec<PathBuf>,
     stamps: Stamps,
-    /// The configuration the running node has, or `None` while that is unknown because a file
-    /// could not be evaluated.
+    /// The configuration the running node has, or `None` before the initial baseline is captured
+    /// (for Elixir configs, once the live VM attaches).
     applied: Option<ConfigSnapshot>,
-    unevaluated: BTreeMap<PathBuf, String>,
     /// When a failed read is retried, and the error it reported.
     retry: Option<(Instant, String)>,
 }
@@ -3828,21 +3685,20 @@ impl ConfigWatch {
             files: Vec::new(),
             stamps: Stamps::new(),
             applied: None,
-            unevaluated: BTreeMap::new(),
             retry: None,
         };
-        match read_live_config(dir, env) {
-            Ok(live) => {
-                for path in live.unevaluated.keys() {
-                    eprintln!("{}", unevaluated_config_notice(path, "holds"));
+        let has_elixir_cfg = dir.join("config.exs").exists() || dir.join("runtime.exs").exists();
+        if !has_elixir_cfg {
+            // Erlang `sys.config` can be seeded immediately before the live VM attaches.
+            match read_live_config_on_node(dir, env, None) {
+                Ok(live) => {
+                    watch.files = live.files;
+                    watch.applied = Some(live.values);
                 }
-                watch.files = live.files;
-                watch.applied = live.unevaluated.is_empty().then_some(live.values);
-                watch.unevaluated = live.unevaluated;
-            }
-            Err(err) => {
-                eprintln!("[dreamvm dev] config reload is paused: {err}");
-                watch.retry = Some((Instant::now() + RUST_RELOAD_RETRY, err));
+                Err(err) => {
+                    eprintln!("[dreamvm dev] config reload is paused: {err}");
+                    watch.retry = Some((Instant::now() + RUST_RELOAD_RETRY, err));
+                }
             }
         }
         watch.stamps = failures
@@ -3866,6 +3722,47 @@ impl ConfigWatch {
         session: &GlobalDevSession,
         overlay: Option<&DevOverlayServer>,
     ) {
+        let live_opt = session.live_vm_handle();
+        let has_elixir_cfg =
+            self.dir.join("config.exs").exists() || self.dir.join("runtime.exs").exists();
+
+        // Seed the initial Elixir config baseline as soon as the live VM attaches, evaluating
+        // `config/config.exs` + `config/runtime.exs` via `Elixir.Config.Reader`.
+        if self.applied.is_none() && has_elixir_cfg && self.retry.is_none() {
+            let Some(live) = live_opt.as_ref() else {
+                return;
+            };
+            match read_live_config_on_node(&self.dir, &self.env, Some(&live.node)) {
+                Ok(initial) => {
+                    self.files = initial.files;
+                    self.applied = Some(initial.values);
+                    if let Some(stamps) = failures.observe("config files", self.snapshot()) {
+                        self.stamps = stamps;
+                    }
+                    if let Some(ov) = overlay {
+                        ov.clear_subsystem("Config");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[dreamvm dev] config baseline evaluation failed: {err}");
+                    if let Some(ov) = overlay {
+                        ov.set_subsystem_errors(
+                            "Config",
+                            vec![DevCompileDiagnostic {
+                                file: self.dir.display().to_string(),
+                                line: 1,
+                                column: 1,
+                                message: err.clone(),
+                                rendered: err.clone(),
+                            }],
+                        );
+                    }
+                    self.retry = Some((Instant::now() + RUST_RELOAD_RETRY, err));
+                }
+            }
+            return;
+        }
+
         let Some(stamps) = failures.observe("config files", self.snapshot()) else {
             return;
         };
@@ -3876,8 +3773,15 @@ impl ConfigWatch {
         if stamps == self.stamps && !retry_due {
             return;
         }
+        if has_elixir_cfg && live_opt.is_none() {
+            return;
+        }
         self.stamps = stamps;
-        let next = match read_live_config(&self.dir, &self.env) {
+        let next = match read_live_config_on_node(
+            &self.dir,
+            &self.env,
+            live_opt.as_ref().map(|l| &l.node),
+        ) {
             Ok(next) => next,
             Err(err) => {
                 // A read error (such as a permission) can clear without changing any stamp, so
@@ -3892,7 +3796,7 @@ impl ConfigWatch {
                             message: err.clone(),
                             rendered: err.clone(),
                         };
-                        ov.publish_errors("Config", vec![diag]);
+                        ov.set_subsystem_errors("Config", vec![diag]);
                     }
                 }
                 self.retry = Some((Instant::now() + RUST_RELOAD_RETRY, err));
@@ -3902,28 +3806,17 @@ impl ConfigWatch {
         if self.retry.take().is_some()
             && let Some(ov) = overlay
         {
-            ov.clear();
+            ov.clear_subsystem("Config");
         }
         self.files = next.files;
-        if !next.unevaluated.is_empty() {
-            for (path, source) in &next.unevaluated {
-                if self.unevaluated.get(path) != Some(source) {
-                    eprintln!("{}", unevaluated_config_notice(path, "holds"));
-                }
-            }
-            self.unevaluated = next.unevaluated;
-            self.applied = None;
-            return;
+        if let Some(updated_stamps) = failures.observe("config files", self.snapshot()) {
+            self.stamps = updated_stamps;
         }
-        self.unevaluated.clear();
         let Some(applied) = self.applied.take() else {
-            eprintln!(
-                "[dreamvm dev] config reload resumes from the current files; restart `dreamvm dev` to apply edits made while it was paused"
-            );
             self.applied = Some(next.values);
             return;
         };
-        let Some(live) = session.live_vm_handle() else {
+        let Some(live) = live_opt else {
             self.applied = Some(next.values);
             return;
         };
@@ -3955,47 +3848,156 @@ impl ConfigWatch {
 /// The configuration `dreamvm dev` applies to the running node when its files change.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveConfig {
-    /// The configuration Mix loads at boot. It is incomplete while `unevaluated` is not empty.
+    /// The evaluated configuration snapshot (`app -> key -> value`).
     pub values: ConfigSnapshot,
     /// Every file read, including imported files outside `config/`.
     pub files: Vec<PathBuf>,
-    /// Source text of each file holding code live reload cannot evaluate, such as an
-    /// `if config_env() == :prod do` block. While any exists, no live diff is applied.
-    pub unevaluated: BTreeMap<PathBuf, String>,
 }
 
-/// Reads `config_dir` the way Mix reads it at boot: `config.exs` with each `import_config` file
-/// expanded where it appears, then `runtime.exs` read on its own and deep-merged on top. `env`
-/// substitutes for `config_env()` in import paths. Other files, such as `test.exs` in a `dev`
-/// session, are read only when imported. A directory with neither Elixir file reads the Erlang
-/// `sys.config`.
+fn config_reader_opts_term(env: &str, disable_imports: bool) -> Result<OwnedTerm, String> {
+    let env_atom = Atom::from_utf8(env.as_bytes()).map_err(|e| format!("invalid MIX_ENV: {e}"))?;
+    let mut opts = vec![
+        OwnedTerm::encode(&(
+            OwnedTerm::from_atom(Atom::known("env")),
+            OwnedTerm::from_atom(env_atom),
+        ))
+        .map_err(|e| format!("encode env option: {e}"))?,
+        OwnedTerm::encode(&(
+            OwnedTerm::from_atom(Atom::known("target")),
+            OwnedTerm::from_atom(Atom::known("host")),
+        ))
+        .map_err(|e| format!("encode target option: {e}"))?,
+    ];
+    if disable_imports {
+        opts.push(
+            OwnedTerm::encode(&(
+                OwnedTerm::from_atom(Atom::known("imports")),
+                OwnedTerm::from_atom(Atom::known("disabled")),
+            ))
+            .map_err(|e| format!("encode imports option: {e}"))?,
+        );
+    }
+    OwnedTerm::encode(&opts).map_err(|e| format!("encode Config.Reader opts: {e}"))
+}
+
+fn decode_elixir_config_keyword_list(
+    term: &OwnedTerm,
+    source_desc: &str,
+) -> Result<ConfigSnapshot, String> {
+    let apps = term
+        .decode::<Vec<(Atom, Vec<(Atom, OwnedTerm)>)>>()
+        .map_err(|e| format!("unexpected Elixir.Config.Reader result for {source_desc}: {e}"))?;
+    let mut out = ConfigSnapshot::new();
+    for (app, kvs) in apps {
+        let app_entry = out.entry(app.as_str().to_owned()).or_default();
+        for (key, value) in kvs {
+            app_entry.insert(key.as_str().to_owned(), ConfigValue::Term(value));
+        }
+    }
+    Ok(out)
+}
+
+/// Reads `config_dir` the way Mix and OTP read it at boot:
+/// - When `config/config.exs` or `config/runtime.exs` exists, evaluates them natively on the live
+///   in-process `node` via `Elixir.Config.Reader.read_imports!/2`, `Elixir.Config.Reader.read!/2`,
+///   and `Elixir.Config.Reader.merge/2` with `[env: <env>, target: :host]`, supporting arbitrary
+///   Elixir expressions (`if config_env() == ...`, `System.get_env/1`, variables, `import_config`).
+/// - Otherwise, when `config/sys.config` exists, parses Erlang terms via
+///   [`parse_erlang_config_snapshot`].
 ///
 /// # Errors
 ///
-/// Returns a message naming the file when a read file is missing or unreadable, does not parse,
-/// is imported twice, or `runtime.exs` calls `import_config`, which Elixir also rejects.
-pub fn read_live_config(config_dir: &Path, env: &str) -> Result<LiveConfig, String> {
+/// Returns a message naming the file when a config file cannot be read, parsed, or evaluated, or
+/// when an Elixir config is requested without an active live [`Node`].
+pub fn read_live_config_on_node(
+    config_dir: &Path,
+    env: &str,
+    node: Option<&Node>,
+) -> Result<LiveConfig, String> {
     let mut out = LiveConfig::default();
     let main = config_dir.join("config.exs");
     let runtime = config_dir.join("runtime.exs");
     let sys_config = config_dir.join("sys.config");
-    if main.exists() {
-        read_elixir_config_file(&main, Some(env), &mut Vec::new(), &mut out)?;
-    }
-    if runtime.exists() {
-        // Mix reads `runtime.exs` into its own configuration, then merges it over the boot one.
-        let mut runtime_config = LiveConfig::default();
-        read_elixir_config_file(&runtime, None, &mut Vec::new(), &mut runtime_config)?;
-        for (app, entries) in runtime_config.values {
-            let app_map = out.values.entry(app).or_default();
-            for (key, value) in entries {
-                merge_config_value(app_map, &key, value);
+    let has_main = main.exists();
+    let has_runtime = runtime.exists();
+
+    if has_main || has_runtime {
+        let Some(node) = node else {
+            return Err(format!(
+                "{}: live Elixir VM is required to evaluate `Elixir.Config.Reader`",
+                config_dir.display()
+            ));
+        };
+        let timeout = Duration::from_secs(10);
+        let main_term = if has_main {
+            let path_str = main.to_str().ok_or_else(|| {
+                format!("{}: non-UTF-8 config path is not supported", main.display())
+            })?;
+            let path_term = OwnedTerm::from(path_str);
+            let opts = config_reader_opts_term(env, false)?;
+            let (cfg, imported): (OwnedTerm, Vec<String>) = node
+                .eval_blocking(
+                    "Elixir.Config.Reader",
+                    "read_imports!",
+                    &[path_term, opts],
+                    timeout,
+                )
+                .map_err(|err| format!("{}: {err}", main.display()))?;
+            for imported_path in imported {
+                let p = PathBuf::from(imported_path);
+                if !out.files.contains(&p) {
+                    out.files.push(p);
+                }
             }
-        }
-        out.files.extend(runtime_config.files);
-        out.unevaluated.extend(runtime_config.unevaluated);
+            if !out.files.contains(&main) {
+                out.files.push(main.clone());
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let runtime_term = if has_runtime {
+            let path_str = runtime.to_str().ok_or_else(|| {
+                format!(
+                    "{}: non-UTF-8 config path is not supported",
+                    runtime.display()
+                )
+            })?;
+            let path_term = OwnedTerm::from(path_str);
+            let opts = config_reader_opts_term(env, true)?;
+            let cfg: OwnedTerm = node
+                .eval_blocking("Elixir.Config.Reader", "read!", &[path_term, opts], timeout)
+                .map_err(|err| format!("{}: {err}", runtime.display()))?;
+            if !out.files.contains(&runtime) {
+                out.files.push(runtime.clone());
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let merged_term = match (main_term, runtime_term) {
+            (Some(base), Some(rt)) => node
+                .eval_blocking::<OwnedTerm, OwnedTerm>(
+                    "Elixir.Config.Reader",
+                    "merge",
+                    &[base, rt],
+                    timeout,
+                )
+                .map_err(|err| {
+                    format!("{}: Config.Reader.merge/2 failed: {err}", runtime.display())
+                })?,
+            (Some(base), None) => base,
+            (None, Some(rt)) => rt,
+            (None, None) => unreachable!(),
+        };
+        out.values =
+            decode_elixir_config_keyword_list(&merged_term, &config_dir.display().to_string())?;
+        return Ok(out);
     }
-    if !main.exists() && !runtime.exists() && sys_config.exists() {
+
+    if sys_config.exists() {
         let bytes = std::fs::read(&sys_config)
             .map_err(|e| format!("cannot read {}: {e}", sys_config.display()))?;
         out.values = parse_erlang_config_snapshot(&bytes)
@@ -4003,55 +4005,6 @@ pub fn read_live_config(config_dir: &Path, env: &str) -> Result<LiveConfig, Stri
         out.files.push(sys_config);
     }
     Ok(out)
-}
-
-fn read_elixir_config_file(
-    path: &Path,
-    imports_env: Option<&str>,
-    imported: &mut Vec<PathBuf>,
-    out: &mut LiveConfig,
-) -> Result<(), String> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if imported.contains(&canonical) {
-        return Err(format!("{} is imported more than once", path.display()));
-    }
-    imported.push(canonical);
-    let src = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    out.files.push(path.to_path_buf());
-    let statements =
-        parse_elixir_config_statements(&src).map_err(|err| format!("{}: {err}", path.display()))?;
-    if statements
-        .iter()
-        .any(|s| matches!(s, ConfigStatement::Unsupported(_)))
-    {
-        out.unevaluated.insert(path.to_path_buf(), src);
-        return Ok(());
-    }
-    for statement in statements {
-        match statement {
-            ConfigStatement::Config { app, entries } => {
-                merge_config_entries(&mut out.values, app, entries);
-            }
-            ConfigStatement::Import(template) => {
-                let Some(env) = imports_env else {
-                    return Err(format!(
-                        "{}: `import_config` is not allowed in this file",
-                        path.display()
-                    ));
-                };
-                let target = path
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .join(expand_import_path(&template, env));
-                read_elixir_config_file(&target, imports_env, imported, out)?;
-            }
-            ConfigStatement::Unsupported(_) => {}
-        }
-    }
-    Ok(())
 }
 
 // ============================================================================
@@ -4521,6 +4474,7 @@ fn handoff_listeners_to_replacement(
     }
 
     let mut pending_acks: BTreeSet<String> = held_listeners.keys().cloned().collect();
+    let mut ready_signaled = false;
     let mut ack_buf = Vec::new();
     let mut chunk = [0u8; 256];
     loop {
@@ -4531,7 +4485,7 @@ fn handoff_listeners_to_replacement(
         }
         match stream.read(&mut chunk) {
             Ok(0) => {
-                if pending_acks.is_empty() {
+                if pending_acks.is_empty() || ready_signaled {
                     break;
                 }
                 return HandoffOutcome::UnclaimedListeners(pending_acks.into_iter().collect());
@@ -4541,11 +4495,14 @@ fn handoff_listeners_to_replacement(
                 while let Some(nl) = ack_buf.iter().position(|&b| b == b'\n') {
                     let line_bytes: Vec<u8> = ack_buf.drain(..=nl).collect();
                     let line = String::from_utf8_lossy(&line_bytes);
-                    if let Some(label) = line.trim_end_matches(['\r', '\n']).strip_prefix("ACK ") {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if let Some(label) = trimmed.strip_prefix("ACK ") {
                         pending_acks.remove(label);
+                    } else if trimmed == "READY" {
+                        ready_signaled = true;
                     }
                 }
-                if pending_acks.is_empty() {
+                if pending_acks.is_empty() || ready_signaled {
                     break;
                 }
             }
@@ -4571,6 +4528,16 @@ fn handoff_listeners_to_replacement(
             let late =
                 collect_late_registrations(register_listener, held_listeners, &snapshot_keys);
             if late.is_empty() {
+                if ready_signaled && !pending_acks.is_empty() {
+                    // Replacement explicitly signaled `READY` without claiming these listeners:
+                    // drop them from `held_listeners` so removed ports do not deadlock future reloads.
+                    for removed in &pending_acks {
+                        eprintln!(
+                            "[dreamvm dev] dropping listener `{removed}` no longer bound by replacement"
+                        );
+                        held_listeners.remove(removed);
+                    }
+                }
                 HandoffOutcome::Transferred
             } else {
                 HandoffOutcome::NewListenersRegistered(late)
@@ -4579,6 +4546,17 @@ fn handoff_listeners_to_replacement(
         Ok(Some(status)) => HandoffOutcome::ReplacementExited(status.code()),
         Err(err) => HandoffOutcome::ChildWaitError(err.to_string()),
     }
+}
+
+#[cfg(unix)]
+fn default_handoff_budget() -> Duration {
+    const DEFAULT_MS: u64 = 20_000;
+    let ms = std::env::var("DREAMVM_DEV_HANDOFF_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MS);
+    Duration::from_millis(ms)
 }
 
 #[cfg(unix)]
@@ -5023,6 +5001,28 @@ fn run_rust_outer_unix_supervisor(
 
     let stop_keys = Arc::new(AtomicBool::new(false));
     spawn_nonblocking_shortcut_reader(Arc::clone(&stop_keys));
+
+    // Install `SIGINT` / `SIGTERM` traps so Ctrl-C or service stop terminates and reaps the
+    // active child process and drops the handoff `TempDir` cleanly.
+    let stop_signal = Arc::new(AtomicBool::new(false));
+    let _signal_guard = dreamvm_resources::os_signal::claim(|_| {})
+        .ok()
+        .map(|owner| {
+            let int_flag = Arc::clone(&stop_signal);
+            let term_flag = Arc::clone(&stop_signal);
+            let int_trap = owner
+                .trap(dreamvm_resources::os_signal::OsSignal::Int, move |_, _| {
+                    int_flag.store(true, Ordering::Release);
+                })
+                .ok();
+            let term_trap = owner
+                .trap(dreamvm_resources::os_signal::OsSignal::Term, move |_, _| {
+                    term_flag.store(true, Ordering::Release);
+                })
+                .ok();
+            (owner, int_trap, term_trap)
+        });
+
     let crate_root = outer_crate_root(root, args);
     let mut watch_failures = WatchFailures::default();
     let mut src_stamps = watch_failures
@@ -5041,6 +5041,22 @@ fn run_rust_outer_unix_supervisor(
         reap_pending_children(&mut state.unreaped_children, bin_name);
         drain_registered_listeners(&state.active_register_listener, &mut state.held_listeners);
 
+        if stop_signal.load(Ordering::Acquire) {
+            let _ = retire_prior_child(
+                &mut state.current_child,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+            );
+            shutdown_unreaped_children(
+                &mut state.unreaped_children,
+                bin_name,
+                Duration::from_secs(1),
+            );
+            stop_keys.store(true, Ordering::Release);
+            drop(sock_dir);
+            return ExitCode::from(130);
+        }
+
         if let Some(exit_code) = evaluate_active_child_status(
             state.current_child.try_wait(),
             bin_name,
@@ -5055,7 +5071,15 @@ fn run_rust_outer_unix_supervisor(
             return exit_code;
         }
 
-        std::thread::sleep(Duration::from_millis(200));
+        for _ in 0..4 {
+            if stop_signal.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if stop_signal.load(Ordering::Acquire) {
+            continue;
+        }
         let forced = FORCE_OUTER_REBUILD_REQUESTED.swap(false, Ordering::AcqRel);
         let next_stamps = watch_failures
             .observe(
@@ -5083,7 +5107,22 @@ fn run_rust_outer_unix_supervisor(
                 &[],
             ) {
                 eprintln!("[dreamvm dev] {err}; the running generation keeps serving");
+                if let Some(ov) = &overlay {
+                    ov.set_subsystem_errors(
+                        "BEAM",
+                        vec![DevCompileDiagnostic {
+                            file: root.display().to_string(),
+                            line: 1,
+                            column: 1,
+                            message: err.clone(),
+                            rendered: err,
+                        }],
+                    );
+                }
                 continue;
+            }
+            if let Some(ov) = &overlay {
+                ov.clear_subsystem("BEAM");
             }
         }
 
@@ -5101,13 +5140,13 @@ fn run_rust_outer_unix_supervisor(
         ) {
             Ok(p) => {
                 if let Some(ov) = &overlay {
-                    ov.clear();
+                    ov.clear_subsystem("Rust");
                 }
                 p
             }
             Err(diags) => {
                 if let Some(ov) = &overlay {
-                    ov.publish_errors("Rust", diags.clone());
+                    ov.set_subsystem_errors("Rust", diags.clone());
                 }
                 if let Some(first) = diags.first() {
                     eprintln!(
@@ -5129,7 +5168,7 @@ fn run_rust_outer_unix_supervisor(
                 args,
                 sock_dir: sock_dir.path(),
                 overlay: overlay.as_ref(),
-                handoff_budget: Duration::from_secs(2),
+                handoff_budget: default_handoff_budget(),
                 retire_grace: Duration::from_secs(5),
                 kill_reap_timeout: Duration::from_secs(1),
             },
@@ -6267,11 +6306,160 @@ mod rust_outer_supervisor_tests {
             state.held_listeners.keys().collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    #[ignore = "child helper invoked by dev_handoff_listener_removal_across_generations_does_not_deadlock"]
+    fn sdk_listener_removal_child_helper() {
+        let cfg = std::fs::read_to_string("handoff_remove.cfg").expect("read handoff_remove.cfg");
+        let mut ports = HashMap::new();
+        for line in cfg.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                ports.insert(k.trim().to_owned(), v.trim().to_owned());
+            }
+        }
+        let generation = std::env::var("DREAMVM_DEV_GENERATION").unwrap_or_default();
+        match generation.as_str() {
+            "1" => {
+                let _p1 = dreamvm_host_runtime::dev_reload::take_or_bind_listener(&ports["p1"])
+                    .expect("gen1 bind p1");
+                let _p2 = dreamvm_host_runtime::dev_reload::take_or_bind_listener(&ports["p2"])
+                    .expect("gen1 bind p2");
+                std::fs::write("gen1.ready", "ok").expect("write gen1.ready");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            "2" => {
+                // Generation 2 intentionally stops binding p2, claims only p1, and calls mark_ready().
+                let _p1 = dreamvm_host_runtime::dev_reload::take_or_bind_listener(&ports["p1"])
+                    .expect("gen2 claim p1");
+                dreamvm_host_runtime::dev_reload::mark_ready();
+                std::fs::write("gen2.ready", "ok").expect("write gen2.ready");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            other => panic!("unexpected DREAMVM_DEV_GENERATION={other:?}"),
+        }
+    }
+
+    #[test]
+    fn dev_handoff_listener_removal_across_generations_does_not_deadlock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let reserve_addr = || {
+            let l = TcpListener::bind("127.0.0.1:0").expect("reserve port");
+            l.local_addr().expect("local_addr").to_string()
+        };
+        let p1_addr = reserve_addr();
+        let p2_addr = reserve_addr();
+        std::fs::write(
+            root.join("handoff_remove.cfg"),
+            format!("p1={p1_addr}\np2={p2_addr}\n"),
+        )
+        .expect("write handoff_remove.cfg");
+
+        let self_bin = std::env::current_exe().expect("current_exe");
+        let mut args = test_dev_args();
+        args.runner_args = vec![
+            "--exact".to_owned(),
+            "dev_cmd::rust_outer_supervisor_tests::sdk_listener_removal_child_helper".to_owned(),
+            "--ignored".to_owned(),
+            "--nocapture".to_owned(),
+        ];
+
+        let generations = GenerationTracker::new();
+        let gen1_reg_sock = root.join("register-gen-1.sock");
+        let gen1_reg_listener =
+            bind_nonblocking_unix_listener(&gen1_reg_sock).expect("bind gen1 register");
+        let gen1_child = spawn_outer_generation(
+            &self_bin,
+            root,
+            &args,
+            &gen1_reg_sock,
+            None,
+            generations.active(),
+        )
+        .expect("spawn gen1");
+
+        struct Guard(OuterSupervisorState);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = retire_prior_child(
+                    &mut self.0.current_child,
+                    Duration::from_millis(200),
+                    Duration::from_secs(1),
+                );
+                shutdown_unreaped_children(
+                    &mut self.0.unreaped_children,
+                    "srv",
+                    Duration::from_secs(1),
+                );
+            }
+        }
+
+        let mut guard = Guard(OuterSupervisorState {
+            generations,
+            held_listeners: HashMap::new(),
+            active_register_sock_path: gen1_reg_sock,
+            active_register_listener: gen1_reg_listener,
+            current_child: gen1_child,
+            unreaped_children: Vec::new(),
+        });
+        let state = &mut guard.0;
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("gen1.ready").exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(root.join("gen1.ready").exists(), "gen1 did not reach ready");
+
+        drain_registered_listeners(&state.active_register_listener, &mut state.held_listeners);
+        assert_eq!(state.held_listeners.len(), 2);
+        assert!(state.held_listeners.contains_key(&p1_addr));
+        assert!(state.held_listeners.contains_key(&p2_addr));
+
+        // Gen 2 stops binding p2 and calls `mark_ready()` -> swap must succeed and drop p2.
+        let gen2 = state.generations.begin_attempt();
+        let swapped = attempt_outer_generation_swap(
+            state,
+            gen2,
+            &SwapContext {
+                bin_name: "srv",
+                rebuilt_bin: &self_bin,
+                root,
+                args: &args,
+                sock_dir: root,
+                overlay: None,
+                handoff_budget: Duration::from_secs(5),
+                retire_grace: Duration::from_secs(1),
+                kill_reap_timeout: Duration::from_secs(1),
+            },
+        );
+        assert!(
+            swapped,
+            "generation N+1 dropping an old listener and calling mark_ready() must not deadlock"
+        );
+        assert_eq!(state.generations.active(), 2);
+        assert!(state.held_listeners.contains_key(&p1_addr));
+        assert!(
+            !state.held_listeners.contains_key(&p2_addr),
+            "removed listener p2 must be dropped from held_listeners, got {:?}",
+            state.held_listeners.keys().collect::<Vec<_>>()
+        );
+    }
 }
 
 #[cfg(test)]
 mod config_reload_baseline_tests {
     use super::*;
+
+    fn snapshot(entries: &[(&str, &[(&str, &str)])]) -> ConfigSnapshot {
+        let mut out = ConfigSnapshot::new();
+        for &(app, kvs) in entries {
+            let map = out.entry(app.to_owned()).or_default();
+            for &(k, v) in kvs {
+                map.insert(k.to_owned(), ConfigValue::elixir(v));
+            }
+        }
+        out
+    }
 
     #[test]
     fn advance_config_baseline_preserves_deferred_compile_env_and_failed_apps() {
@@ -6280,16 +6468,16 @@ mod config_reload_baseline_tests {
         meta.compile_env_keys
             .insert(("my_app".to_owned(), "feature_flag".to_owned()));
 
-        let initial = parse_elixir_config_snapshot(
-            "config :my_app, feature_flag: false, rate: 10\nconfig :other_app, pool_size: 2\n",
-        )
-        .expect("parse initial");
+        let initial = snapshot(&[
+            ("my_app", &[("feature_flag", "false"), ("rate", "10")]),
+            ("other_app", &[("pool_size", "2")]),
+        ]);
 
         // Save 1: edit compile_env key + live key on `my_app` together, plus `other_app`.
-        let save1 = parse_elixir_config_snapshot(
-            "config :my_app, feature_flag: true, rate: 25\nconfig :other_app, pool_size: 8\n",
-        )
-        .expect("parse save1");
+        let save1 = snapshot(&[
+            ("my_app", &[("feature_flag", "true"), ("rate", "25")]),
+            ("other_app", &[("pool_size", "8")]),
+        ]);
         let plan1 = compute_three_rung_config_plan(&initial, &save1, &meta);
         assert!(
             plan1.contains(&ConfigReloadRung::Rung3CompileEnvRestart {
@@ -6317,10 +6505,10 @@ mod config_reload_baseline_tests {
 
         // Save 2: user reverts only `feature_flag` back to `false` while keeping `rate: 25`.
         // Because `my_app` retained its previous baseline, `rate: 10 -> 25` still diffs and runs!
-        let save2 = parse_elixir_config_snapshot(
-            "config :my_app, feature_flag: false, rate: 25\nconfig :other_app, pool_size: 8\n",
-        )
-        .expect("parse save2");
+        let save2 = snapshot(&[
+            ("my_app", &[("feature_flag", "false"), ("rate", "25")]),
+            ("other_app", &[("pool_size", "8")]),
+        ]);
         let plan2 = compute_three_rung_config_plan(&baseline1, &save2, &meta);
         assert_eq!(
             plan2,
@@ -6338,10 +6526,10 @@ mod config_reload_baseline_tests {
         assert_eq!(baseline2, save2);
 
         // Save 3: `my_app` succeeds while `other_app` fails live apply -> only `my_app` advances.
-        let save3 = parse_elixir_config_snapshot(
-            "config :my_app, feature_flag: false, rate: 30\nconfig :other_app, pool_size: 999\n",
-        )
-        .expect("parse save3");
+        let save3 = snapshot(&[
+            ("my_app", &[("feature_flag", "false"), ("rate", "30")]),
+            ("other_app", &[("pool_size", "999")]),
+        ]);
         let plan3 = compute_three_rung_config_plan(&baseline2, &save3, &meta);
         let applied3: BTreeSet<String> = ["my_app".to_owned()].into_iter().collect();
         let baseline3 = advance_config_baseline(&baseline2, &save3, &plan3, &applied3);
@@ -6353,10 +6541,14 @@ mod config_reload_baseline_tests {
         );
 
         // Save 4: boot-only `kernel` flag + normal `kernel` key together defers `kernel` baseline.
-        let save4 = parse_elixir_config_snapshot(
-            "config :my_app, feature_flag: false, rate: 30\nconfig :other_app, pool_size: 8\nconfig :kernel, start_distribution: false, logger_level: :debug\n",
-        )
-        .expect("parse save4");
+        let save4 = snapshot(&[
+            ("my_app", &[("feature_flag", "false"), ("rate", "30")]),
+            ("other_app", &[("pool_size", "8")]),
+            (
+                "kernel",
+                &[("start_distribution", "false"), ("logger_level", ":debug")],
+            ),
+        ]);
         let plan4 = compute_three_rung_config_plan(&baseline3, &save4, &meta);
         assert!(plan4.contains(&ConfigReloadRung::Rung3HeldListenerVmSwap {
             parameter: "kernel.start_distribution".to_owned(),
@@ -6457,69 +6649,19 @@ mod watcher_and_project_tests {
         write(&dir.join(name), source);
     }
 
-    #[test]
-    fn config_reload_pauses_while_a_file_cannot_be_evaluated() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("config");
-        write_config(
-            &dir,
-            "config.exs",
-            "import Config\nconfig :logger, level: :info\n",
-        );
-        let session = ensure_global_dev_session(tmp.path(), tmp.path()).expect("session");
-        let mut failures = WatchFailures::default();
-        let mut watch = ConfigWatch::start(&dir, "dev", &mut failures);
-        assert_eq!(
-            watch.applied.as_ref().unwrap()["logger"]["level"],
-            ConfigValue::elixir(":info")
-        );
-
-        // Elixir still sets `level` here; a diff against the partial read would remove it.
-        write_config(
-            &dir,
-            "config.exs",
-            "import Config\nif config_env() == :dev do\n  config :logger, level: :info\nend\n",
-        );
-        watch.poll(&mut failures, &session, None);
-        assert_eq!(
-            watch.applied, None,
-            "no live diff while a file cannot be evaluated"
-        );
-
-        write_config(
-            &dir,
-            "config.exs",
-            "import Config\nconfig :logger, level: :debug\n",
-        );
-        watch.poll(&mut failures, &session, None);
-        assert_eq!(
-            watch.applied.as_ref().unwrap()["logger"]["level"],
-            ConfigValue::elixir(":debug"),
-            "reload resumes from the next complete read"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_failed_config_read_is_retried_without_another_save() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("config");
-        let file = dir.join("config.exs");
-        write_config(
-            &dir,
-            "config.exs",
-            "import Config\nconfig :my_app, port: 4000\n",
-        );
+        let file = dir.join("sys.config");
+        write_config(&dir, "sys.config", "[{my_app, [{port, 4000}]}].\n");
         let session = ensure_global_dev_session(tmp.path(), tmp.path()).expect("session");
         let mut failures = WatchFailures::default();
         let mut watch = ConfigWatch::start(&dir, "dev", &mut failures);
 
-        write_config(
-            &dir,
-            "config.exs",
-            "import Config\nconfig :my_app, port: 4001\n",
-        );
+        write_config(&dir, "sys.config", "[{my_app, [{port, 4001}]}].\n");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
         let unreadable = std::fs::read(&file).is_err();
         watch.poll(&mut failures, &session, None);
@@ -6532,37 +6674,110 @@ mod watcher_and_project_tests {
         watch.retry.as_mut().unwrap().0 = Instant::now();
         watch.poll(&mut failures, &session, None);
         assert_eq!(
-            watch.applied.as_ref().unwrap()["my_app"]["port"],
-            ConfigValue::elixir("4001")
+            watch.applied.as_ref().unwrap()["my_app"]["port"].to_string(),
+            "4001"
         );
     }
 
     #[test]
-    fn config_watch_covers_imports_outside_the_config_directory() {
+    fn per_leaf_watcher_tracks_crates_dir_custom_lib_root_and_rebar3_umbrella_apps() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("config");
-        write_config(
-            &dir,
-            "config.exs",
-            "import Config\nimport_config \"../shared/common.exs\"\n",
-        );
+        let root = tmp.path();
         write(
-            &tmp.path().join("shared/common.exs"),
-            "import Config\nconfig :my_app, mode: :one\n",
+            &root.join("crates/alpha/Cargo.toml"),
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n[lib]\npath = \"../../shared_rs/alpha_root.rs\"\n",
         );
-        let session = ensure_global_dev_session(tmp.path(), tmp.path()).expect("session");
-        let mut failures = WatchFailures::default();
-        let mut watch = ConfigWatch::start(&dir, "dev", &mut failures);
+        write(&root.join("shared_rs/alpha_root.rs"), "pub fn a() {}\n");
         write(
-            &tmp.path().join("shared/common.exs"),
-            "import Config\nconfig :my_app, mode: :other\n",
+            &root.join("native/beta/Cargo.toml"),
+            "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n",
         );
-        watch.poll(&mut failures, &session, None);
+        write(&root.join("native/beta/src/lib.rs"), "pub fn b() {}\n");
+
+        let leaves = discover_leaf_rust_crates(root).expect("discover both crates/ and native/");
+        assert_eq!(leaves.len(), 2);
+        let alpha = leaves.iter().find(|l| l.package_name == "alpha").unwrap();
+        let beta = leaves.iter().find(|l| l.package_name == "beta").unwrap();
+
+        let alpha_before = snapshot_leaf_rust_inputs(root, alpha).expect("alpha stamps");
+        let beta_before = snapshot_leaf_rust_inputs(root, beta).expect("beta stamps");
+
+        // Editing alpha's custom lib_root outside crate_dir changes ONLY alpha's stamps.
+        write(
+            &root.join("shared_rs/alpha_root.rs"),
+            "pub fn a() -> i32 { 2 }\n",
+        );
+        assert_ne!(
+            alpha_before,
+            snapshot_leaf_rust_inputs(root, alpha).expect("alpha after")
+        );
         assert_eq!(
-            watch.applied.as_ref().unwrap()["my_app"]["mode"],
-            ConfigValue::elixir(":other"),
-            "saving only the imported file reloads it"
+            beta_before,
+            snapshot_leaf_rust_inputs(root, beta).expect("beta unchanged")
         );
+
+        // Rebar3 source watcher covers top-level `src/`, `include/`, and umbrella `apps/*/src`.
+        write(&root.join("apps/web/src/web.erl"), "-module(web).\n");
+        write(&root.join("include/common.hrl"), "-define(X, 1).\n");
+        let rebar_before = snapshot_beam_source_inputs(root, BeamBuildTool::Rebar3).expect("rebar");
+        assert!(rebar_before.contains_key(&root.join("apps/web/src/web.erl")));
+        assert!(rebar_before.contains_key(&root.join("include/common.hrl")));
+        write(
+            &root.join("apps/web/src/web.erl"),
+            "-module(web).\n-export([]).\n",
+        );
+        assert_ne!(
+            rebar_before,
+            snapshot_beam_source_inputs(root, BeamBuildTool::Rebar3).expect("rebar after")
+        );
+    }
+
+    #[test]
+    fn dev_overlay_state_retains_errors_per_subsystem() {
+        let mut state = DevOverlayState::default();
+        assert!(state.is_clean());
+        let diag = |file: &str, msg: &str| DevCompileDiagnostic {
+            file: file.to_owned(),
+            line: 1,
+            column: 1,
+            message: msg.to_owned(),
+            rendered: String::new(),
+        };
+
+        state.set_subsystem_errors("Rust", vec![diag("native/a/src/lib.rs", "rust type error")]);
+        state.set_subsystem_errors("Config", vec![diag("config/runtime.exs", "syntax error")]);
+        assert!(!state.is_clean());
+        assert_eq!(state.errors_by_subsystem.len(), 2);
+
+        // Clearing Config must retain active Rust compile errors.
+        state.clear_subsystem("Config");
+        assert!(!state.is_clean());
+        assert!(state.errors_by_subsystem.contains_key("Rust"));
+        assert!(!state.errors_by_subsystem.contains_key("Config"));
+        let html = render_dev_error_overlay_html(&state);
+        assert!(html.contains("rust type error"), "{html}");
+
+        // Clearing Rust now makes the overlay clean.
+        state.clear_subsystem("Rust");
+        assert!(state.is_clean());
+        assert!(render_dev_error_overlay_html(&state).contains("data-status=\"clean\""));
+    }
+
+    #[test]
+    fn external_dev_target_dir_stays_outside_project_and_avoids_tmpfs() {
+        let tmp = tempfile::tempdir().unwrap();
+        if let Some(dir) = resolve_external_dev_target_dir(tmp.path()) {
+            assert!(
+                !dir.starts_with(tmp.path()),
+                "external leaf target dir must live outside the user's project: {}",
+                dir.display()
+            );
+            assert!(
+                !is_tmpfs_path(&dir),
+                "external leaf target dir must not reside on tmpfs: {}",
+                dir.display()
+            );
+        }
     }
 
     #[test]
@@ -6762,23 +6977,24 @@ mod watcher_and_project_tests {
             &tmp.path().join("test.config"),
             "[{my_app, [{mode, test}]}].\n",
         );
-        let config = read_live_config(tmp.path(), "dev").expect("sys.config parses");
+        let config = read_live_config_on_node(tmp.path(), "dev", None).expect("sys.config parses");
         let app = &config.values["my_app"];
         assert_eq!(app["mode"].to_string(), "prod");
         assert!(matches!(app["label"], ConfigValue::Erlang(_)));
 
         write(&tmp.path().join("sys.config"), "[{my_app, oops}].\n");
-        let err =
-            read_live_config(tmp.path(), "dev").expect_err("a malformed sys.config is an error");
+        let err = read_live_config_on_node(tmp.path(), "dev", None)
+            .expect_err("a malformed sys.config is an error");
         assert!(err.contains("sys.config"), "error names the file: {err}");
 
-        // A Mix project's Elixir files take precedence over a stray `sys.config`.
+        // A Mix project's Elixir files take precedence over a stray `sys.config` and require
+        // a live Elixir VM (`Elixir.Config.Reader`).
         write(
             &tmp.path().join("config.exs"),
-            "config :my_app, port: 4000\n",
+            "import Config\nconfig :my_app, port: 4000\n",
         );
-        let config = read_live_config(tmp.path(), "dev").expect("config.exs parses");
-        assert_eq!(config.values["my_app"]["port"], ConfigValue::elixir("4000"));
-        assert!(!config.values["my_app"].contains_key("mode"));
+        let err = read_live_config_on_node(tmp.path(), "dev", None)
+            .expect_err("config.exs requires live Elixir.Config.Reader node");
+        assert!(err.contains("Elixir.Config.Reader"), "{err}");
     }
 }

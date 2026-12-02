@@ -10,7 +10,7 @@ use dreamvm_core_bif::{
     BifRet, BifVal, CoreBifEnv, CoreBifRegistration, CoreBifRegistry, TARGET_NS_PER_RED,
     WARMUP_STAGE_WARMED,
 };
-use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::beam_loader::load_beam_module_with;
 use dreamvm_core_exec::cluster::{ClusterFuelStep, SimCluster};
 use dreamvm_core_word::{ATOM_OK, RawWord};
 use dreamvm_test::toolchain::OtpOraclePool;
@@ -98,12 +98,17 @@ fn enable_real_clock(cluster: &mut SimCluster) {
 }
 
 fn compile_and_load(cluster: &mut SimCluster, erl_src: &str) {
+    cluster.code_server.set_dev_reload_enabled(true);
     let pool = OtpOraclePool::global().expect("pinned C-BEAM oracle must be available");
     let compiled = pool
         .compile_erl(erl_src, Duration::from_secs(5))
         .expect("compile inline Erlang fixture");
-    let module =
-        load_beam_module(&compiled.bytes, &cluster.atoms).expect("load compiled .beam fixture");
+    let module = load_beam_module_with(
+        &compiled.bytes,
+        &cluster.atoms,
+        cluster.code_server.load_options(),
+    )
+    .expect("load compiled .beam fixture");
     cluster
         .load_beam_module(module, 4_000, 256)
         .expect("commit module into CodeServer");

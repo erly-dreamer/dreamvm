@@ -6036,6 +6036,7 @@ impl CodeServer {
         beam_loader::LoadOptions {
             line_breakpoints: self.debugger.enabled() && self.debugger.line_breakpoints(),
             coverage_mode: self.coverage_mode(),
+            include_dev_bifs: self.is_dev_reload_enabled(),
         }
     }
 

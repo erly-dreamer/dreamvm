@@ -34,12 +34,10 @@ pub use abi::{
 pub use builder::{
     CargoWorkspace, DevCompileDiagnostic, DiscoveredLeafCrate, SdkDependencies,
     build_dev_leaf_cdylib, cargo_workspace, discover_leaf_rust_crates, foreign_sdk_path_message,
-    in_checkout, missing_rlib_crate_type, parse_leaf_manifest, scan_crate_type_layout_hashes,
-    sdk_checkout, sdk_dependencies,
+    in_checkout, missing_rlib_crate_type, parse_leaf_manifest, sdk_checkout, sdk_dependencies,
 };
 pub use listener_handoff::{
-    ENV_HANDOFF_SOCK, ENV_LISTEN_MAP, ENV_REGISTER_SOCK, take_or_bind_listener,
-    take_or_bind_tcp_listener,
+    ENV_HANDOFF_SOCK, ENV_LISTEN_MAP, ENV_REGISTER_SOCK, mark_ready, take_or_bind_listener,
 };
 #[cfg(unix)]
 pub use listener_handoff::{recv_listener_scm_rights, send_listener_scm_rights};

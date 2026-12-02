@@ -290,7 +290,9 @@ pub fn register_dev_resource_layout_shaped(
     align: usize,
     live_fn: Option<fn() -> usize>,
 ) {
-    let meta = ResourceLayoutMeta::with_shape(resource_label, layout_hash, dylib_gen, size, align);
+    let mut meta =
+        ResourceLayoutMeta::with_shape(resource_label, layout_hash, dylib_gen, size, align);
+    meta.is_cdylib = dylib_gen > 0 && align != 0;
     let mut table = DEV_RESOURCE_LAYOUTS
         .write()
         .unwrap_or_else(PoisonError::into_inner);

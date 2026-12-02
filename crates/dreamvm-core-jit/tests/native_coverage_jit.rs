@@ -65,6 +65,7 @@ sum_loop(N, Acc) ->
         LoadOptions {
             line_breakpoints: false,
             coverage_mode: CoverageMode::None,
+            ..LoadOptions::default()
         },
     )
     .unwrap();
@@ -95,6 +96,7 @@ sum_loop(N, Acc) ->
         LoadOptions {
             line_breakpoints: false,
             coverage_mode: CoverageMode::FunctionCounters,
+            ..LoadOptions::default()
         },
     )
     .unwrap();
@@ -104,6 +106,7 @@ sum_loop(N, Acc) ->
         LoadOptions {
             line_breakpoints: false,
             coverage_mode: CoverageMode::LineCounters,
+            ..LoadOptions::default()
         },
     )
     .unwrap();
@@ -258,6 +261,7 @@ sum_loop(N, Acc) ->
             LoadOptions {
                 line_breakpoints: false,
                 coverage_mode: mode,
+                ..LoadOptions::default()
             },
         )
         .unwrap();

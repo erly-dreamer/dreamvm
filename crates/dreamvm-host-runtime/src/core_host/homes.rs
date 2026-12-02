@@ -8857,27 +8857,31 @@ impl CoreVm {
                     }),
                     active_export: Arc::new(move |m, f, arity| {
                         u8::try_from(arity).is_ok_and(|arity| {
-                            export_view.current().export_entry_active(m, f, arity)
-                                || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms(
+                            let cs_curr = export_view.current();
+                            cs_curr.export_entry_active(m, f, arity)
+                                || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms_checked(
                                     &atoms_export,
                                     m,
                                     f,
                                     arity,
+                                    cs_curr.is_dev_reload_enabled(),
                                 )
                                 .is_some()
                         })
                     }),
                     make_export_stub: Arc::new(move |m, f, arity| {
+                        let cs_curr = stub_view.current();
                         if let Ok(arity) = u8::try_from(arity)
-                            && dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms(
+                            && dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms_checked(
                                 &atoms_stub,
                                 m,
                                 f,
                                 arity,
+                                cs_curr.is_dev_reload_enabled(),
                             )
                             .is_none()
                         {
-                            stub_view.current().make_export_stub(m, f, arity);
+                            cs_curr.make_export_stub(m, f, arity);
                         }
                     }),
                     dirty_done: Arc::new(move |pid| {

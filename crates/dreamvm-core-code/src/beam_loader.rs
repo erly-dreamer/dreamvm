@@ -158,6 +158,8 @@ pub struct LoadOptions {
     pub line_breakpoints: bool,
     /// Active runtime coverage mode (`code:set_coverage_mode/1`) latched when lowering.
     pub coverage_mode: CoverageMode,
+    /// Whether entry-patch lowering may resolve process-global `dreamvm dev` BIFs.
+    pub include_dev_bifs: bool,
 }
 
 const BEAMFILE_EXECUTABLE_LINE: u32 = 1;
@@ -490,6 +492,7 @@ pub fn load_beam_module_with(
     let mut ctx = LowerCtx::new(mod_atom, atoms, &label_to_pc);
     ctx.line_breakpoints = options.line_breakpoints;
     ctx.coverage_mode = effective_cov_mode;
+    ctx.include_dev_bifs = options.include_dev_bifs;
     for t in &lit_terms {
         let w = ctx.materialize_etf_term(t)?;
         ctx.lit_table_roots.push(w);
@@ -936,6 +939,7 @@ struct LowerCtx<'a> {
     /// [`LoadOptions::line_breakpoints`].
     line_breakpoints: bool,
     coverage_mode: CoverageMode,
+    include_dev_bifs: bool,
     /// The line of the `debug_line` being lowered.
     debug_line: u32,
     debug_line_sites: Vec<DebugLineSite>,
@@ -979,6 +983,7 @@ impl<'a> LowerCtx<'a> {
             x_regs_needed: 0,
             line_breakpoints: false,
             coverage_mode: CoverageMode::None,
+            include_dev_bifs: false,
             debug_line: 0,
             debug_line_sites: Vec::new(),
             debug_item_lines: Vec::new(),
@@ -1018,11 +1023,12 @@ impl<'a> LowerCtx<'a> {
                 if on_load_entry_pc != Some(fd.entry_pc)
                     && !declines
                     && (kernel_bif
-                        || dreamvm_core_bif::CoreBifRegistry::resolve_atoms_for_entry_patch(
+                        || dreamvm_core_bif::CoreBifRegistry::resolve_atoms_for_entry_patch_checked(
                             self.atoms,
                             mod_atom,
                             fd.fun_atom,
                             fd.arity,
+                            self.include_dev_bifs,
                         )
                         .is_some())
                 {

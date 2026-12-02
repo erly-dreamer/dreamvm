@@ -25,7 +25,7 @@ use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_host_runtime::dev_reload::{
     AbiStamp, AbiStampMismatch, DevReloadRegistry, ForeignNifClassification,
     PrecompiledNifDiagnostic, ResourceReloadAction, ServiceReloadAction, build_dev_leaf_cdylib,
-    classify_nif_artifact, discover_leaf_rust_crates, scan_crate_type_layout_hashes,
+    classify_nif_artifact, discover_leaf_rust_crates,
 };
 use dreamvm_rustler_shim as rustler;
 
@@ -348,12 +348,14 @@ fn compute<'ctx, 'call, 'vm>(
         .load_crate_generation("dev_probe_leaf", &cdylib_g1)
         .expect("load gen 1");
     assert_eq!(rep1.dylib_gen, 1);
-    let slot = CoreBifRegistry::resolve_by_names("dev_probe_mod", "compute", 0)
+    let slot = CoreBifRegistry::resolve_by_names_checked("dev_probe_mod", "compute", 0, true)
         .expect("dev_probe_mod:compute/0 registered");
-    let make_slot = CoreBifRegistry::resolve_by_names("dev_probe_mod", "make_counter", 1)
-        .expect("make_counter/1 registered");
-    let bump_slot = CoreBifRegistry::resolve_by_names("dev_probe_mod", "bump_counter", 1)
-        .expect("bump_counter/1 registered");
+    let make_slot =
+        CoreBifRegistry::resolve_by_names_checked("dev_probe_mod", "make_counter", 1, true)
+            .expect("make_counter/1 registered");
+    let bump_slot =
+        CoreBifRegistry::resolve_by_names_checked("dev_probe_mod", "bump_counter", 1, true)
+            .expect("bump_counter/1 registered");
     assert_eq!(call_compute(slot, &mut persistent_owner), 101);
 
     // Mint a live `CoreResource<DevProbeCounter>` handle on `persistent_owner` + `shared_cold` in Gen 1!
@@ -461,7 +463,8 @@ fn compute<'ctx, 'call, 'vm>(
     assert_eq!(rep2.dylib_gen, 2);
     assert!(matches!(
         rep2.resource_actions.as_slice(),
-        [ResourceReloadAction::Preserved { label, new_gen: 2, .. }] if label == "dev_probe_counter"
+        [ResourceReloadAction::QuarantinedStale { label, old_gen: 1, new_gen: 2, .. }]
+            if label == "dev_probe_counter"
     ));
     assert!(matches!(
         rep2.service_actions.as_slice(),
@@ -481,15 +484,17 @@ fn compute<'ctx, 'call, 'vm>(
         Some(Ok(()))
     );
 
-    // CRITICAL P0-1 PROOF: Pass the EXACT Gen 1 handles into Gen 2's BIF & Rustler NIF -> 41 mutates to 42 IN PLACE!
-    let read_sdk_g2 = persistent_owner
+    // Sound cross-`cdylib` quarantine: Gen 2 safely quarantines Gen 1 opaque handles (`TypeId`
+    // differs across distinct `dlopen` images) with structured `StaleDevResource` instead of
+    // performing an unsound raw pointer cast across `#[repr(Rust)]` compilations.
+    let stale_sdk_g2 = persistent_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
             env.resources = &shared_cold;
             let arg = [env.ctx.brand_raw(live_sdk_handle_raw)];
             CoreBifRegistry::call(bump_slot, &mut env, &arg)
                 .into_result()
-                .expect("Gen 2 bump_counter on Gen 1 handle must survive across TypeId change")
+                .expect("bump_counter returns sentinel for StaleDevResource")
                 .raw()
                 .as_small()
                 .unwrap()
@@ -497,29 +502,22 @@ fn compute<'ctx, 'call, 'vm>(
         .unwrap()
         .0;
     assert_eq!(
-        read_sdk_g2, 42,
-        "Gen 1 SDK Resource<DevProbeCounter>(41) must survive into Gen 2 and mutate to 42"
+        stale_sdk_g2, -102,
+        "Gen 2 must quarantine Gen 1 SDK Resource<DevProbeCounter> with StaleDevResource {{ old_gen: 1, new_gen: 2 }} (-102)"
     );
 
-    let read_rl_g2 = persistent_owner
+    let rl_stale_g2 = persistent_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
             env.resources = &shared_cold;
             let arg = [env.ctx.brand_raw(live_rl_handle_raw)];
-            CoreBifRegistry::call(rl_bump_slot, &mut env, &arg)
-                .into_result()
-                .expect(
-                    "Gen 2 rl_bump_counter on Gen 1 ResourceArc must survive across TypeId change",
-                )
-                .raw()
-                .as_small()
-                .unwrap()
+            CoreBifRegistry::call(rl_bump_slot, &mut env, &arg).is_err()
         })
         .unwrap()
         .0;
-    assert_eq!(
-        read_rl_g2, 42,
-        "Gen 1 Rustler ResourceArc<RustlerProbeCounter>(41) must survive into Gen 2 and mutate to 42"
+    assert!(
+        rl_stale_g2,
+        "Gen 2 Rustler NIF must reject stale Gen 1 ResourceArc with {{stale_dev_resource, ...}} exception"
     );
 
     // Generation 3: struct layout CHANGED (+ currency_code: u32)!
@@ -611,52 +609,6 @@ fn compute<'ctx, 'call, 'vm>(
     assert_eq!(concurrent, [4, 5]);
     let info = registry.loaded_crates();
     assert_eq!((info[0].current_gen, info[0].retained_generations), (5, 5));
-}
-
-#[test]
-fn transitive_struct_and_enum_layout_hashes_propagate_nested_field_changes() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let src = tmp.path().join("src");
-    std::fs::create_dir_all(src.join("nested")).unwrap();
-    std::fs::write(
-        src.join("lib.rs"),
-        "mod nested;\npub struct Outer {\n    pub inner: nested::Inner,\n    pub mode: Mode,\n}\npub enum Mode {\n    Fast(Leaf),\n    Slow,\n}\npub struct Leaf(u32);\n",
-    )
-    .unwrap();
-    std::fs::write(
-        src.join("nested/mod.rs"),
-        "pub struct Inner {\n    pub x: u32,\n}\n",
-    )
-    .unwrap();
-
-    let h1 = scan_crate_type_layout_hashes(&src.join("lib.rs")).expect("scannable");
-    let outer_before = *h1.get("Outer").expect("Outer hash");
-
-    // Change nested::Inner { x: u32 } -> { x: f32 } (same size/align on 32-bit, identical Outer tokens!):
-    std::fs::write(
-        src.join("nested/mod.rs"),
-        "pub struct Inner {\n    pub x: f32,\n}\n",
-    )
-    .unwrap();
-    let h2 = scan_crate_type_layout_hashes(&src.join("lib.rs")).expect("scannable");
-    let outer_after_inner = *h2.get("Outer").expect("Outer hash after Inner edit");
-    assert_ne!(
-        outer_before, outer_after_inner,
-        "changing nested::Inner field type must transitively change Outer's DREAMVM_LAYOUT_Outer hash"
-    );
-
-    // Change Leaf(u32) -> Leaf(i32) referenced through enum Mode -> Outer:
-    std::fs::write(
-        src.join("lib.rs"),
-        "mod nested;\npub struct Outer {\n    pub inner: nested::Inner,\n    pub mode: Mode,\n}\npub enum Mode {\n    Fast(Leaf),\n    Slow,\n}\npub struct Leaf(i32);\n",
-    )
-    .unwrap();
-    let h3 = scan_crate_type_layout_hashes(&src.join("lib.rs")).expect("scannable");
-    let outer_after_leaf = *h3.get("Outer").expect("Outer hash after Leaf edit");
-    assert_ne!(
-        outer_after_inner, outer_after_leaf,
-        "changing 2-hop transitive Leaf inside Mode must change Outer's DREAMVM_LAYOUT_Outer hash"
-    );
 }
 
 #[cfg(unix)]

@@ -15,17 +15,29 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use dreamvm_cli::dev_cmd::{
-    BeamBuildTool, ConfigEnvMetadata, ConfigReloadRung, ConfigValue, DevOverlayServer,
-    DevOverlayState, DevTopology, TerminalShortcut, apply_three_rung_config_plan_on_node,
-    compute_three_rung_config_plan, detect_project_topology, discover_live_config_metadata,
-    discover_new_dep_ebins, execute_terminal_shortcut, hot_mount_dep_ebin_on_node,
-    parse_elixir_config_snapshot, parse_erlang_config_snapshot, parse_terminal_shortcut,
-    read_live_config, render_dev_error_overlay_html,
+    BeamBuildTool, ConfigEnvMetadata, ConfigReloadRung, ConfigSnapshot, ConfigValue,
+    DevOverlayServer, DevOverlayState, DevTopology, TerminalShortcut,
+    apply_three_rung_config_plan_on_node, compute_three_rung_config_plan, detect_project_topology,
+    discover_live_config_metadata, discover_new_dep_ebins, execute_terminal_shortcut,
+    hot_mount_dep_ebin_on_node, parse_erlang_config_snapshot, parse_terminal_shortcut,
+    read_live_config_on_node, render_dev_error_overlay_html,
 };
 use dreamvm_host_runtime::dev::OwnedTerm;
 use dreamvm_host_runtime::dev_reload::DevCompileDiagnostic;
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
 use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
+
+/// Helper constructing a `ConfigSnapshot` from `(app, &[(key, elixir_expr)])` pairs.
+fn elixir_snapshot(entries: &[(&str, &[(&str, &str)])]) -> ConfigSnapshot {
+    let mut out = ConfigSnapshot::new();
+    for &(app, kvs) in entries {
+        let map = out.entry(app.to_owned()).or_default();
+        for &(k, v) in kvs {
+            map.insert(k.to_owned(), ConfigValue::elixir(v));
+        }
+    }
+    out
+}
 
 /// Config values are evaluated with `Code.eval_string/1`, so live VMs need Elixir.
 fn elixir_lib_dir() -> std::path::PathBuf {
@@ -102,21 +114,18 @@ fn detect_project_topology_distinguishes_mix_phoenix_gleam_rebar_and_rust_outer(
 
 #[test]
 fn three_rung_config_diff_classifies_live_change_app_bounce_compile_env_and_boot_swap() {
-    let old_src = r#"
-config :logger, level: :info
-config :my_worker, pool_size: 4
-config :my_web, feature_flag: false
-config :kernel, inet_dist_listen_min: 9100
-"#;
-    let new_src = r#"
-config :logger, level: :debug
-config :my_worker, pool_size: 8
-config :my_web, feature_flag: true
-config :kernel, inet_dist_listen_min: 9200
-"#;
-
-    let old_cfg = parse_elixir_config_snapshot(old_src).expect("parse old config");
-    let new_cfg = parse_elixir_config_snapshot(new_src).expect("parse new config");
+    let old_cfg = elixir_snapshot(&[
+        ("logger", &[("level", ":info")]),
+        ("my_worker", &[("pool_size", "4")]),
+        ("my_web", &[("feature_flag", "false")]),
+        ("kernel", &[("inet_dist_listen_min", "9100")]),
+    ]);
+    let new_cfg = elixir_snapshot(&[
+        ("logger", &[("level", ":debug")]),
+        ("my_worker", &[("pool_size", "8")]),
+        ("my_web", &[("feature_flag", "true")]),
+        ("kernel", &[("inet_dist_listen_min", "9200")]),
+    ]);
 
     let mut meta = ConfigEnvMetadata::default();
     meta.apps_with_config_change.insert("my_web".to_owned());
@@ -150,10 +159,6 @@ config :kernel, inet_dist_listen_min: 9200
             },
         ]
     );
-
-    // Bad save with unbalanced brackets returns a clean error without panicking!
-    let broken = parse_elixir_config_snapshot("config :my_app, opts: [1, 2\n");
-    assert!(broken.is_err());
 }
 
 #[test]
@@ -377,40 +382,62 @@ fn sdk_take_or_bind_listener_transfers_socket_across_outer_generations_with_zero
 }
 
 #[test]
-fn multiline_and_module_keyed_elixir_configs_parse_and_deep_merge() {
-    let src = r#"
-import Config
+fn dev_overlay_server_retains_errors_per_subsystem_over_http() {
+    let server = DevOverlayServer::start(0).expect("start overlay server");
+    let addr = server.local_addr();
+    let fetch_status = || -> serde_json::Value {
+        let mut s = TcpStream::connect(addr).expect("connect overlay");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            s,
+            "GET /status.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (_, body) = resp.split_once("\r\n\r\n").expect("header/body");
+        serde_json::from_str(body).expect("json body")
+    };
 
-# Multi-line module-keyed Phoenix endpoint block with '#' inside a string
-config :my_app, MyAppWeb.Endpoint,
-  url: [host: "localhost", path: "/api#v1"],
-  http: [
-    ip: {127, 0, 0, 1},
-    port: 4000
-  ],
-  render_errors: %{
-    formats: [:html, :json]
-  }
-
-# Repeated module-keyed block deep-merges keyword keys just like Config.Reader!
-config :my_app, MyAppWeb.Endpoint,
-  http: [port: 4002],
-  server: true
-"#;
-    let snap = parse_elixir_config_snapshot(src).expect("parse multiline config");
-    let app = snap.get("my_app").expect("my_app present");
-    let ep = app
-        .get("Elixir.MyAppWeb.Endpoint")
-        .expect("module key normalized to Elixir.MyAppWeb.Endpoint");
-    // `Config` merges keyword values recursively (`deep_merge/3` in Elixir's `config.ex`),
-    // so the second block's `port` joins the first block's `ip`.
-    assert!(
-        ep.to_string()
-            .contains("http: [ip: {127, 0, 0, 1}, port: 4002]"),
-        "got: {ep}"
+    server.set_subsystem_errors(
+        "Rust",
+        vec![DevCompileDiagnostic {
+            file: "native/a/src/lib.rs".to_owned(),
+            line: 10,
+            column: 4,
+            message: "rust mismatch".to_owned(),
+            rendered: String::new(),
+        }],
     );
-    assert!(ep.to_string().contains("server: true"), "got: {ep}");
-    assert!(ep.to_string().contains("path: \"/api#v1\""), "got: {ep}");
+    server.set_subsystem_errors(
+        "Config",
+        vec![DevCompileDiagnostic {
+            file: "config/runtime.exs".to_owned(),
+            line: 2,
+            column: 1,
+            message: "config error".to_owned(),
+            rendered: String::new(),
+        }],
+    );
+    let both = fetch_status();
+    assert_eq!(both["status"], "error");
+    let html_both = both["html"].as_str().unwrap();
+    assert!(
+        html_both.contains("rust mismatch") && html_both.contains("config error"),
+        "{html_both}"
+    );
+
+    // Fixing Config clears ONLY Config; Rust remains active.
+    server.clear_subsystem("Config");
+    let rust_only = fetch_status();
+    assert_eq!(rust_only["status"], "error");
+    let html_rust = rust_only["html"].as_str().unwrap();
+    assert!(html_rust.contains("rust mismatch"), "{html_rust}");
+    assert!(!html_rust.contains("config error"), "{html_rust}");
+
+    // Fixing Rust clears the overlay completely.
+    server.clear_subsystem("Rust");
+    assert_eq!(fetch_status()["status"], "clean");
 
     let status = execute_terminal_shortcut(TerminalShortcut::PrintCodeInfoStatus);
     assert!(status.contains("dev_epoch="));
@@ -563,14 +590,14 @@ stop(_State) ->
     );
     assert!(!meta.apps_with_config_change.contains("bounced_app"));
 
-    let old_cfg = parse_elixir_config_snapshot(
-        "config :live_cfg_app, rate: 10\nconfig :bounced_app, pool_size: 2\n",
-    )
-    .unwrap();
-    let new_cfg = parse_elixir_config_snapshot(
-        "config :live_cfg_app, rate: 25, burst: 50\nconfig :bounced_app, pool_size: 16\n",
-    )
-    .unwrap();
+    let old_cfg = elixir_snapshot(&[
+        ("live_cfg_app", &[("rate", "10")]),
+        ("bounced_app", &[("pool_size", "2")]),
+    ]);
+    let new_cfg = elixir_snapshot(&[
+        ("live_cfg_app", &[("rate", "25"), ("burst", "50")]),
+        ("bounced_app", &[("pool_size", "16")]),
+    ]);
     let plan = compute_three_rung_config_plan(&old_cfg, &new_cfg, &meta);
     let applied = apply_three_rung_config_plan_on_node(node, &new_cfg, &plan);
     assert_eq!(
@@ -655,10 +682,13 @@ stop(_State) ->
             .expect("get_env rate");
         rate
     };
-    let raising_cfg = parse_elixir_config_snapshot(
-        "config :live_cfg_app, rate: 99, boom: raise(\"bad value\")\nconfig :bounced_app, pool_size: raise(\"bad value\")\n",
-    )
-    .unwrap();
+    let raising_cfg = elixir_snapshot(&[
+        (
+            "live_cfg_app",
+            &[("rate", "99"), ("boom", "raise(\"bad value\")")],
+        ),
+        ("bounced_app", &[("pool_size", "raise(\"bad value\")")]),
+    ]);
     let raising_plan = compute_three_rung_config_plan(&new_cfg, &raising_cfg, &meta);
     let raising_actions = apply_three_rung_config_plan_on_node(node, &raising_cfg, &raising_plan);
     assert_eq!(raising_actions.len(), 2, "got {raising_actions:?}");
@@ -980,10 +1010,8 @@ stop(_State) -> ok.
     );
 
     // 5. `.app` `compile_env` keys emit a clear restart diagnostic without mutating app env.
-    let old_ce = parse_elixir_config_snapshot("config :target_cfg_app, feature_flag: false\n")
-        .expect("parse old compile_env");
-    let new_ce = parse_elixir_config_snapshot("config :target_cfg_app, feature_flag: true\n")
-        .expect("parse new compile_env");
+    let old_ce = elixir_snapshot(&[("target_cfg_app", &[("feature_flag", "false")])]);
+    let new_ce = elixir_snapshot(&[("target_cfg_app", &[("feature_flag", "true")])]);
     let compile_plan = compute_three_rung_config_plan(&old_ce, &new_ce, &meta);
     assert_eq!(
         compile_plan,
@@ -1594,22 +1622,6 @@ fn dev_gives_a_beam_outer_vm_the_project_context() {
 }
 
 #[test]
-fn config_snapshot_keeps_heredoc_and_quoted_text_with_commas_and_quotes_intact() {
-    // The heredoc body holds a quoted `"a,   b"` and an escaped closing delimiter.
-    let src =
-        "config :my_app, banner: \"\"\"\nit's \"a,   b\" \\\"\"\" still body\n\"\"\", port: 4000\n";
-    let snap = parse_elixir_config_snapshot(src).expect("parse heredoc config");
-    let app = &snap["my_app"];
-    assert_eq!(app["port"], ConfigValue::elixir("4000"));
-    assert!(
-        app["banner"]
-            .to_string()
-            .contains("\"a,   b\" \\\"\"\" still body"),
-        "heredoc text must survive splitting and whitespace normalization: {app:?}"
-    );
-}
-
-#[test]
 fn erlang_config_keeps_typed_terms_and_rejects_malformed_files() {
     let snap = parse_erlang_config_snapshot(
         b"[{my_app, [{mode, prod}, {name, \"web\"}, {raw, <<1,2>>}, {pair, {a, 1}}]}].\n",
@@ -1888,16 +1900,134 @@ fn config_project(files: &[(&str, &str)]) -> tempfile::TempDir {
     project
 }
 
-/// The live reader must produce what Mix loads at boot: Elixir's `Config.Reader.read_imports!/2`
-/// on `config.exs`, then `runtime.exs` read without imports and combined with
-/// `Config.Reader.merge/2` (Mix's `loadconfig` and `app.config` tasks). The pinned Elixir
-/// evaluates both sides and compares the values exactly, keyword order included.
+/// Evaluates `config/config.exs` + `config/runtime.exs` natively on a live DREAM VM via
+/// `Elixir.Config.Reader` (including `if config_env() == ...`, `System.get_env/1`, variables,
+/// `import_config`, heredocs, and deep keyword merges), verifies key-level diffs apply via
+/// `:application.set_env/3` and `:application.unset_env/2`, and rejects `import_config` in
+/// `runtime.exs`.
 #[test]
-fn live_config_matches_elixir_config_reader_for_imports_and_deep_merge() {
+fn live_elixir_config_reader_evaluates_dynamic_if_and_system_get_env_and_applies_diffs() {
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+
     let project = config_project(&[
         (
             "config.exs",
             r##"import Config
+
+config :my_app,
+  pool: [size: 2, overflow: [max: 5, strategy: :fifo]],
+  name: "base",
+  removable: :present
+
+config :my_app, MyAppWeb.Endpoint,
+  url: [host: "localhost"],
+  http: [ip: {127, 0, 0, 1}, port: 4000]
+
+import_config "#{config_env()}.exs"
+import_config "../shared/common.exs"
+"##,
+        ),
+        (
+            "dev.exs",
+            r#"import Config
+config :my_app, pool: [overflow: [max: 10]]
+config :my_app, MyAppWeb.Endpoint, http: [port: 4002], debug_errors: true
+"#,
+        ),
+        (
+            "../shared/common.exs",
+            "import Config\nconfig :shared_app, from_shared: true\n",
+        ),
+        (
+            "runtime.exs",
+            r#"import Config
+
+if config_env() == :dev do
+  port = String.to_integer(System.get_env("DREAM_TEST_CFG_PORT") || "4123")
+  config :my_app, MyAppWeb.Endpoint, http: [port: port]
+  config :my_app, dynamic_flag: true
+end
+
+if config_env() == :prod do
+  config :my_app, prod_only: true
+end
+"#,
+        ),
+    ]);
+    let dir = project.path().join("config");
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(elixir_lib_dir())
+            .start_application("elixir"),
+    )
+    .expect("start Elixir VM");
+    let node = vm.node();
+    // Set env var inside the live VM so `System.get_env("DREAM_TEST_CFG_PORT")` reads it.
+    let _: bool = node
+        .eval_blocking(
+            "os",
+            "putenv",
+            &[
+                OwnedTerm::encode(
+                    &"DREAM_TEST_CFG_PORT"
+                        .as_bytes()
+                        .iter()
+                        .map(|&b| i64::from(b))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                OwnedTerm::encode(
+                    &"4777"
+                        .as_bytes()
+                        .iter()
+                        .map(|&b| i64::from(b))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("os:putenv");
+
+    let live1 = read_live_config_on_node(&dir, "dev", Some(node))
+        .expect("evaluate dynamic config.exs + runtime.exs on live VM");
+    assert!(
+        live1.files.iter().any(|p| p.ends_with("shared/common.exs")),
+        "imported file outside config/ must be watched: {:?}",
+        live1.files
+    );
+    assert_eq!(
+        live1.values["my_app"]["dynamic_flag"],
+        ConfigValue::Term(OwnedTerm::from_atom(Atom::known("true")))
+    );
+    assert!(
+        !live1.values["my_app"].contains_key("prod_only"),
+        "guarded :prod branch must not apply in :dev"
+    );
+    assert_eq!(
+        live1.values["shared_app"]["from_shared"],
+        ConfigValue::Term(OwnedTerm::from_atom(Atom::known("true")))
+    );
+    let ep_str = live1.values["my_app"]["Elixir.MyAppWeb.Endpoint"].to_string();
+    assert!(
+        ep_str.contains("4777"),
+        "System.get_env port must evaluate into Endpoint config: {ep_str}"
+    );
+
+    // Edit runtime.exs + config.exs: change `dynamic_flag` -> `false`, add `extra: 99`, remove `removable`.
+    std::fs::write(
+        dir.join("config.exs"),
+        r##"import Config
 
 config :my_app,
   pool: [size: 2, overflow: [max: 5, strategy: :fifo]],
@@ -1907,153 +2037,345 @@ config :my_app, MyAppWeb.Endpoint,
   url: [host: "localhost"],
   http: [ip: {127, 0, 0, 1}, port: 4000]
 
-config :my_app, MyAppWeb.Endpoint, http: [port: 4002], server: true
-
-config :logger, :console, format: "$message\n", metadata: [:request_id]
-
-config :my_app, opts: [a: 1]
-config :my_app, tuple_kw: [{:x, 1}, {:y, [{:z, 2}]}]
-config :my_app, quoted: [{:"odd key", 1}, plain: 0]
-config Elixir, root_alias: true
-
 import_config "#{config_env()}.exs"
 import_config "../shared/common.exs"
-
-config :my_app, name: "after import"
 "##,
-        ),
-        (
-            "dev.exs",
-            r#"import Config
-config :my_app, pool: [overflow: [max: 10]]
-config :my_app, MyAppWeb.Endpoint, http: [ip: {0, 0, 0, 0}], debug_errors: true
-config :my_app, :tags, [a: 1, b: 2]
-config :my_app, tuple_kw: [y: [w: 3]]
-config :my_app, quoted: ["odd key": 2]
-"#,
-        ),
-        // Imported from outside `config/`.
-        (
-            "../shared/common.exs",
-            "import Config\nconfig :shared_app, from_shared: true\n",
-        ),
-        // Not imported in `dev`, so none of it may reach the live configuration.
-        (
-            "test.exs",
-            "import Config\nconfig :my_app, name: \"test only\", pool: [size: 99]\n",
-        ),
-        (
-            "runtime.exs",
-            r#"import Config
-config :my_app, MyAppWeb.Endpoint, http: [port: 4100]
-config :my_app, :tags, [b: 3, c: 4]
-config :my_app, opts: false
-config :my_app, opts: [b: 2]
-"#,
-        ),
-    ]);
-    let dir = project.path().join("config");
-    let live = read_live_config(&dir, "dev").expect("read live config");
-    assert!(
-        live.files.contains(&dir.join("../shared/common.exs")),
-        "the imported file is watched: {:?}",
-        live.files
-    );
-    assert!(live.unevaluated.is_empty(), "{:?}", live.unevaluated);
-
-    let mut lines = String::new();
-    for (app, keys) in &live.values {
-        for (key, value) in keys {
-            lines.push_str(&format!("{app}\t{key}\t{value}\n"));
-        }
-    }
-    let scratch = tempfile::tempdir().expect("tempdir");
-    let dream_values = scratch.path().join("dream_values.tsv");
-    std::fs::write(&dream_values, lines).expect("write dream values");
-    let script = scratch.path().join("compare.exs");
+    )
+    .unwrap();
     std::fs::write(
-        &script,
-        r#"[dir, dream_file] = System.argv()
-{config, _} = Config.Reader.read_imports!(Path.join(dir, "config.exs"), env: :dev, target: :host)
-runtime = Config.Reader.read!(Path.join(dir, "runtime.exs"), env: :dev, target: :host, imports: :disabled)
-flatten = fn config -> for {app, kw} <- config, {key, value} <- kw, into: %{}, do: {{app, key}, value} end
-real = flatten.(Config.Reader.merge(config, runtime))
-dream =
-  for line <- String.split(File.read!(dream_file), "\n", trim: true), into: %{} do
-    [app, key, expr] = String.split(line, "\t", parts: 3)
-    {value, _} = Code.eval_string(expr)
-    {{String.to_atom(app), String.to_atom(key)}, value}
-  end
-if real == dream, do: IO.puts("EQUAL"), else: IO.inspect({real, dream}, limit: :infinity)
+        dir.join("runtime.exs"),
+        r#"import Config
+if config_env() == :dev do
+  config :my_app, dynamic_flag: false, extra: 99
+end
 "#,
     )
-    .expect("write comparison script");
-    let elixir = ElixirInstallation::discover()
-        .expect("mise-selected Elixir install is required")
-        .executable("elixir")
-        .expect("elixir executable");
-    let mut cmd = std::process::Command::new(elixir);
-    cmd.arg(&script)
-        .arg(&dir)
-        .arg(&dream_values)
-        .stdin(std::process::Stdio::null());
-    let out = output_bounded(&mut cmd, Duration::from_secs(60));
-    assert!(
-        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "EQUAL",
-        "live config differs from Config.Reader (real, dream):\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
+    .unwrap();
 
-#[test]
-fn live_config_keeps_code_it_cannot_evaluate_out_of_the_applied_values() {
-    let project = config_project(&[
-        (
-            "config.exs",
-            "import Config\nconfig :my_app, port: 4000\nimport_config \"#{config_env()}.exs\"\n",
-        ),
-        ("dev.exs", "import Config\nconfig :my_app, debug: true\n"),
-        (
-            "runtime.exs",
-            "import Config\nif config_env() == :prod do\n  config :my_app, port: 80\nend\n",
-        ),
-    ]);
-    let dir = project.path().join("config");
-    let live = read_live_config(&dir, "dev").expect("read live config");
-    assert_eq!(live.values["my_app"]["port"], ConfigValue::elixir("4000"));
-    assert_eq!(live.values["my_app"]["debug"], ConfigValue::elixir("true"));
+    // Seed initial `removable` env key on the live VM so we can observe `:application.unset_env/2`.
+    let _: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "set_env",
+            &[
+                OwnedTerm::from_atom(Atom::known("my_app")),
+                OwnedTerm::from_atom(Atom::known("removable")),
+                OwnedTerm::from_atom(Atom::known("present")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("seed removable");
+
+    let live2 = read_live_config_on_node(&dir, "dev", Some(node))
+        .expect("re-evaluate updated config on live VM");
+    let mut meta = ConfigEnvMetadata::default();
+    meta.apps_with_config_change.insert("my_app".to_owned());
+    let plan = compute_three_rung_config_plan(&live1.values, &live2.values, &meta);
+    let _actions = apply_three_rung_config_plan_on_node(node, &live2.values, &plan);
+
+    let (_, dyn_val): (Atom, Atom) = node
+        .eval_blocking(
+            "application",
+            "get_env",
+            &[
+                OwnedTerm::from_atom(Atom::known("my_app")),
+                OwnedTerm::from_atom(Atom::known("dynamic_flag")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("get_env dynamic_flag");
+    assert_eq!(dyn_val.as_str(), "false");
+
+    let (_, extra_val): (Atom, i64) = node
+        .eval_blocking(
+            "application",
+            "get_env",
+            &[
+                OwnedTerm::from_atom(Atom::known("my_app")),
+                OwnedTerm::from_atom(Atom::known("extra")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("get_env extra");
+    assert_eq!(extra_val, 99);
+
+    let removed_val: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "get_env",
+            &[
+                OwnedTerm::from_atom(Atom::known("my_app")),
+                OwnedTerm::from_atom(Atom::known("removable")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("get_env removable");
     assert_eq!(
-        live.unevaluated.keys().collect::<Vec<_>>(),
-        vec![&dir.join("runtime.exs")],
-        "the guarded `prod` value must not be applied in `dev`"
+        removed_val.as_atom().as_deref(),
+        Some("undefined"),
+        "removed key must be unset via application:unset_env/2"
     );
 
-    // An application name that is an expression is not a literal `config` statement.
-    assert!(parse_elixir_config_snapshot("config app_name(), port: 1\n").is_err());
-    assert!(parse_elixir_config_snapshot("config :my_app, port_for(:web), 1\n").is_err());
-    // Only the plain `import Config` form is recognized; Elixir rejects this one.
-    assert!(
-        parse_elixir_config_snapshot("import Config, only: []\nconfig :my_app, port: 1\n").is_err()
-    );
-    // `import_config` in `runtime.exs` is rejected, as Elixir's `Config` rejects it.
+    // `import_config` inside `runtime.exs` must fail loudly, just like Mix.
     std::fs::write(
         dir.join("runtime.exs"),
         "import Config\nimport_config \"dev.exs\"\n",
     )
     .unwrap();
-    let err = read_live_config(&dir, "dev").expect_err("runtime import is an error");
+    let err = read_live_config_on_node(&dir, "dev", Some(node))
+        .expect_err("runtime import_config must fail");
     assert!(err.contains("runtime.exs"), "{err}");
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+/// Process-global dev BIF registrations (`CoreBifRegistry::upsert_dev_bif`) must only be visible
+/// to VMs with dev-reload enabled, staying strictly isolated from non-dev `Vm`s and
+/// `ScriptSandbox` isolates running in the same OS process.
 #[test]
-fn module_keyed_config_rejects_items_that_are_not_keyword_pairs() {
-    let err = parse_elixir_config_snapshot("config :my_app, MyApp.Repo, pool_size: 10, 42\n")
-        .expect_err("a bare item after keyword arguments is a syntax error");
-    assert!(err.contains("`42`"), "{err}");
-    let err = parse_elixir_config_snapshot("config :foo, Foo.Repo, a: 1, 42: 5\n")
-        .expect_err("`42:` is not a keyword key");
-    assert!(err.contains("`42`"), "{err}");
+fn dev_bif_overlay_is_isolated_from_non_dev_vm_and_script_sandbox() {
+    use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, CoreBifRegistry};
+    use dreamvm_core_bif::{BifRet, BifVal};
+    use dreamvm_core_word::RawWord;
+    use dreamvm_host_runtime::script_sandbox::ScriptSandbox;
+
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+
+    fn dev_only_secret<'ctx, 'call, 'vm>(
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        _args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        BifRet::ok(env.ctx.brand_raw(RawWord::small(1337)))
+    }
+
+    static DEV_SECRET_REG: CoreBifRegistration = CoreBifRegistration {
+        module: "dev_isolation_probe_mod",
+        function: "secret",
+        arity: 0,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: dev_only_secret,
+        native_impl: "dev_isolation_probe",
+        origin: "dream_dev_cmd_test",
+    };
+
+    let slot = CoreBifRegistry::upsert_dev_bif(&DEV_SECRET_REG, "dev_isolation_probe", 1)
+        .expect("register dev-only BIF");
+    assert_eq!(
+        CoreBifRegistry::resolve_by_names("dev_isolation_probe_mod", "secret", 0),
+        None,
+        "non-dev CoreBifRegistry::resolve_by_names must not see dev BIFs"
+    );
+    assert_eq!(
+        CoreBifRegistry::resolve_by_names_checked("dev_isolation_probe_mod", "secret", 0, true),
+        Some(slot)
+    );
+
+    // Compile a real caller module calling `dev_isolation_probe_mod:secret/0`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let erl_src = r#"-module(dev_isolation_caller).
+-export([call_secret/0]).
+call_secret() ->
+    try dev_isolation_probe_mod:secret() of
+        Val -> {ok, Val}
+    catch
+        error:undef -> undef
+    end.
+"#;
+    let erl_path = tmp.path().join("dev_isolation_caller.erl");
+    std::fs::write(&erl_path, erl_src).expect("write caller erl");
+    let erlc = otp.executable("erlc").expect("erlc");
+    let mut cmd = std::process::Command::new(erlc);
+    cmd.args(["+deterministic", "-o"])
+        .arg(tmp.path())
+        .arg(&erl_path)
+        .stdin(std::process::Stdio::null());
+    let out = output_bounded(&mut cmd, Duration::from_secs(30));
+    assert!(out.status.success(), "erlc failed: {out:?}");
+    let caller_beam = std::fs::read(tmp.path().join("dev_isolation_caller.beam")).expect("beam");
+
+    // 1. Dev-reload VM CAN call the dev-registered BIF.
+    let dev_vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(caller_beam.clone()),
+    )
+    .expect("start dev VM");
+    let (ok_tag, val): (Atom, i64) = dev_vm
+        .node()
+        .eval_blocking(
+            "dev_isolation_caller",
+            "call_secret",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("dev VM calls dev BIF");
+    assert_eq!((ok_tag.as_str(), val), ("ok", 1337));
+    assert_eq!(dev_vm.stop_blocking(), ShutdownOutcome::Drained);
+
+    // 2. Non-dev VM in the same process CANNOT resolve or call the dev-registered BIF.
+    let prod_vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(caller_beam.clone()),
+    )
+    .expect("start non-dev VM");
+    let prod_res: Atom = prod_vm
+        .node()
+        .eval_blocking(
+            "dev_isolation_caller",
+            "call_secret",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("non-dev VM catches undef");
+    assert_eq!(
+        prod_res.as_str(),
+        "undef",
+        "non-dev VM must stay isolated from process-global dev BIF registrations"
+    );
+    assert_eq!(prod_vm.stop_blocking(), ShutdownOutcome::Drained);
+
+    // 3. `ScriptSandbox` in the same process CANNOT resolve or call the dev-registered BIF.
+    let mut sandbox = ScriptSandbox::builder()
+        .with_beam_module(caller_beam)
+        .build()
+        .expect("build ScriptSandbox");
+    let sb_direct = sandbox.eval_call::<(), i64>("dev_isolation_probe_mod", "secret", (), 10_000);
+    assert!(
+        sb_direct.is_err(),
+        "ScriptSandbox must refuse direct calls to process-global dev BIFs: {sb_direct:?}"
+    );
+    let sb_indirect: Atom = sandbox
+        .eval_call::<(), Atom>("dev_isolation_caller", "call_secret", (), 10_000)
+        .expect("ScriptSandbox caller catches undef");
+    assert_eq!(
+        sb_indirect.as_str(),
+        "undef",
+        "ScriptSandbox indirect call must observe undef for dev BIFs"
+    );
+}
+
+/// Startup prebuild + first `:erlang.load_nif/2` in `dreamvm dev` must reuse the preloaded
+/// generation rather than calling `load_crate_generation` a second time (`dylib_gen` stays `1`
+/// and `retained_generations` stays `1`).
+#[cfg(unix)]
+#[test]
+fn startup_prebuild_and_first_load_nif_keeps_dylib_gen_at_one() {
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir(root.join(".git")).expect("mark repo root");
+    let dream_crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace crates dir");
+
+    // Minimal `dreamvm.toml` + leaf Rustler crate + Erlang module that calls `erlang:load_nif/2`.
+    std::fs::write(
+        root.join("dreamvm.toml"),
+        "[project]\nname = \"gen1_probe\"\nruntime = \"otp\"\n",
+    )
+    .unwrap();
+    let leaf_dir = root.join("native/gen1_leaf");
+    std::fs::create_dir_all(leaf_dir.join("src")).unwrap();
+    std::fs::write(
+        leaf_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"gen1_leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [dependencies]\nrustler = {{ path = {:?} }}\n",
+            dream_crates_dir.join("dreamvm-rustler-shim"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        leaf_dir.join("src/lib.rs"),
+        r#"#[rustler::nif]
+fn ping() -> i64 {
+    77
+}
+
+rustler::init!("gen1_nif_mod");
+"#,
+    )
+    .unwrap();
+
+    // Compile the Erlang module with `-on_load(init/0)` calling `erlang:load_nif("priv/gen1_leaf", 0)`.
+    let ebin = root.join("ebin");
+    std::fs::create_dir_all(&ebin).unwrap();
+    let erl_path = root.join("gen1_nif_mod.erl");
+    std::fs::write(
+        &erl_path,
+        r#"-module(gen1_nif_mod).
+-on_load(init/0).
+-nifs([ping/0]).
+-export([ping/0, report/0]).
+
+init() ->
+    erlang:load_nif("priv/gen1_leaf", 0).
+
+ping() ->
+    erlang:nif_error(nif_not_loaded).
+
+report() ->
+    Val = ping(),
+    Info = dreamvm:code_info(),
+    Crates = maps:get(native_crates, Info, []),
+    io:format("GEN1_REPORT=~p ~p~n", [Val, Crates]),
+    halt().
+"#,
+    )
+    .unwrap();
+    let erlc = otp.executable("erlc").expect("erlc");
+    let mut erlc_cmd = std::process::Command::new(erlc);
+    erlc_cmd
+        .args(["+deterministic", "-o"])
+        .arg(&ebin)
+        .arg(&erl_path)
+        .stdin(std::process::Stdio::null());
+    let erlc_out = output_bounded(&mut erlc_cmd, Duration::from_secs(30));
+    assert!(erlc_out.status.success(), "erlc failed: {erlc_out:?}");
+
+    let cache_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("dev-gen1-probe-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let mut dev = std::process::Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+    dev.args(["dev", "--no-overlay"])
+        .arg(root)
+        .args(["-noshell", "-eval", "gen1_nif_mod:report()."])
+        .env("DREAMVM_DEV_TARGET_DIR", &cache_dir)
+        .env("DREAMVM_DEV_CRATES_DIR", dream_crates_dir)
+        .env_remove("DREAMVM_CONFIG")
+        .stdin(std::process::Stdio::null());
+    let out = output_bounded(&mut dev, Duration::from_secs(120));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "dreamvm dev failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("GEN1_REPORT=77")
+            && stdout.contains("generation => 1")
+            && stdout.contains("retained_generations => 1"),
+        "expected dylib_gen == 1 and retained_generations == 1 (no duplicate dlopen):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
 }
 
 /// `--open` was removed; clap rejects it by name rather than ignoring it.
