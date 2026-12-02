@@ -355,6 +355,7 @@ pub(super) fn configfd_boot_context(
     };
 
     let cfg_otp_root = super::config::load_unified_for_runtime(
+        args.manifest.as_deref(),
         args.config.as_deref(),
         args.profile.as_deref(),
         dreamvm_host_runtime::config::unified::SubcommandKind::Daemon,

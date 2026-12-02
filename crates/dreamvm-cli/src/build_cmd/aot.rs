@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use dreamvm_build::{
-    AotBuildMode, build_bundle_aot_frozen_atoms, compile_bundle_aot_objects,
-    emit_aot_build_rs_with_frozen_atoms, emit_aot_modules_rs_with_frozen_atoms,
-    parse_aot_target_triple,
+use dreamvm_build::aot::{
+    AotBuildMode, AotCompileOptions, build_bundle_aot_frozen_atoms,
+    compile_bundle_aot_objects_with_options, emit_aot_build_rs_with_frozen_atoms,
+    emit_aot_modules_rs_with_frozen_atoms, parse_aot_target_triple,
 };
 use dreamvm_core_word::FrozenAtomBase;
 use dreamvm_host_runtime::config::unified::BuildCodegen;
@@ -33,17 +33,31 @@ pub(super) fn manifest_emits_aot_module(
             .is_some()
 }
 
+/// Inputs for [`emit_aot_artifacts`].
+pub(super) struct AotEmitInputs<'a> {
+    pub manifest: &'a BuildManifest,
+    pub crate_dir: &'a Path,
+    pub has_beam_std: bool,
+    pub rust_target: &'a str,
+    pub snapshot_frozen_atoms: Option<Arc<FrozenAtomBase>>,
+    pub otp_archive_bytes: Option<&'a [u8]>,
+    pub elixir_archive_bytes: Option<&'a [u8]>,
+    pub extra_exclude_modules: &'a BTreeSet<String>,
+}
+
 /// Compiles eligible `.beam` modules into `<crate_dir>/.dreamvm/aot/<stem>.o`, writes
 /// `<crate_dir>/src/aot_modules.rs`, and returns the `build.rs` source when AOT codegen is active.
-pub(super) fn emit_aot_artifacts(
-    manifest: &BuildManifest,
-    crate_dir: &Path,
-    has_beam_std: bool,
-    rust_target: &str,
-    snapshot_frozen_atoms: Option<Arc<FrozenAtomBase>>,
-    otp_archive_bytes: Option<&[u8]>,
-    elixir_archive_bytes: Option<&[u8]>,
-) -> Result<Option<String>, String> {
+pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<String>, String> {
+    let AotEmitInputs {
+        manifest,
+        crate_dir,
+        has_beam_std,
+        rust_target,
+        snapshot_frozen_atoms,
+        otp_archive_bytes,
+        elixir_archive_bytes,
+        extra_exclude_modules,
+    } = inputs;
     if manifest.build.codegen == BuildCodegen::Jit
         || !has_beam_std
         || manifest.runtime.profile == super::ManifestRuntimeProfile::None
@@ -93,8 +107,23 @@ pub(super) fn emit_aot_artifacts(
         BuildCodegen::Jit => unreachable!(),
     };
 
-    let report = compile_bundle_aot_objects(&runtime_bundle, &frozen_atoms, Some(triple), mode)
-        .map_err(|e| e.to_string())?;
+    let mut exclude_modules: BTreeSet<String> =
+        manifest.rust.companion_modules.iter().cloned().collect();
+    exclude_modules.extend(extra_exclude_modules.iter().cloned());
+    let aot_options = AotCompileOptions {
+        target_features: Some(super::generated_runner_features(manifest)),
+        exclude_modules,
+        exclude_user_nif_modules: !manifest.native.crates.is_empty()
+            || manifest.rust.manifest.is_some(),
+    };
+    let report = compile_bundle_aot_objects_with_options(
+        &runtime_bundle,
+        &frozen_atoms,
+        Some(triple),
+        mode,
+        &aot_options,
+    )
+    .map_err(|e| e.to_string())?;
     for failure in &report.load_failures {
         eprintln!(
             "dreamvm build: warning: module {} is not compiled ahead of time because DREAM cannot load it: {}",

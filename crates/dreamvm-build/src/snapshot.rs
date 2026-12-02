@@ -2,9 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
-
-use dreamvm_core_code::{CodePath, RuntimeBundle, RuntimeProfile};
+use dreamvm_core_code::{CodePath, EmbeddedFileType, RuntimeBundle, RuntimeProfile};
 use dreamvm_core_exec::BEAM_INTERP_STACK_SIZE;
 use dreamvm_host_runtime::{
     IsolateBootError, PrevalidatedBootImage, SnapshotCaptureError, VmIsolate, VmIsolateConfig,
@@ -30,6 +28,9 @@ pub enum SnapshotBuildError {
         /// Diagnostic detail.
         detail: String,
     },
+    /// The Rust module prefix supplied for `.rodata` codegen is not a valid Rust path.
+    #[error("invalid Rust crate_prefix for snapshot codegen: {0:?}")]
+    InvalidCratePrefix(String),
 }
 
 /// Core OTP modules pre-lowered into `.rodata` when `RuntimeProfile::Otp` or `Elixir` is selected.
@@ -138,16 +139,43 @@ pub fn capture_bundle_snapshot_with_support(
     })
 }
 
+fn validate_crate_prefix(crate_prefix: &str) -> Result<(), SnapshotBuildError> {
+    let trimmed = crate_prefix.strip_prefix("::").unwrap_or(crate_prefix);
+    if trimmed.is_empty() {
+        return Err(SnapshotBuildError::InvalidCratePrefix(
+            crate_prefix.to_owned(),
+        ));
+    }
+    for segment in trimmed.split("::") {
+        let mut chars = segment.chars();
+        let Some(first) = chars.next() else {
+            return Err(SnapshotBuildError::InvalidCratePrefix(
+                crate_prefix.to_owned(),
+            ));
+        };
+        let valid_first = first.is_ascii_alphabetic() || first == '_';
+        let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid_first || !valid_rest || segment == "_" {
+            return Err(SnapshotBuildError::InvalidCratePrefix(
+                crate_prefix.to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Captures `bundle` and formats a self-contained `64 B`-aligned safe-Rust `.rodata` module
 /// (`pub static BOOT_SNAPSHOT: LazyLock<PrevalidatedBootImage>`).
 ///
 /// # Errors
 ///
-/// Returns [`SnapshotBuildError`] if warmup or snapshot capture fails.
+/// Returns [`SnapshotBuildError`] if `crate_prefix` is not a valid Rust module
+/// path, or if warmup or snapshot capture fails.
 pub fn capture_bundle_snapshot_rodata(
     bundle: &RuntimeBundle,
     crate_prefix: &str,
 ) -> Result<String, SnapshotBuildError> {
+    validate_crate_prefix(crate_prefix)?;
     let image = capture_bundle_snapshot(bundle)?;
     Ok(image.emit_rust_rodata_module(crate_prefix))
 }
@@ -156,12 +184,14 @@ pub fn capture_bundle_snapshot_rodata(
 ///
 /// # Errors
 ///
-/// Returns [`SnapshotBuildError`] if warmup or snapshot capture fails.
+/// Returns [`SnapshotBuildError`] if `crate_prefix` is not a valid Rust module
+/// path, or if warmup or snapshot capture fails.
 pub fn capture_bundle_snapshot_rodata_with_support(
     bundle: &RuntimeBundle,
     extra_support_modules: &[(&str, &[u8])],
     crate_prefix: &str,
 ) -> Result<String, SnapshotBuildError> {
+    validate_crate_prefix(crate_prefix)?;
     let image = capture_bundle_snapshot_with_support(bundle, extra_support_modules)?;
     Ok(image.emit_rust_rodata_module(crate_prefix))
 }
@@ -194,32 +224,56 @@ fn capture_inner(
         RuntimeProfile::Otp | RuntimeProfile::Elixir
     ) {
         for &mod_name in OTP_SNAPSHOT_CORE_MODULES {
-            if let Ok(atom) = erly_symbols::Atom::from_utf8(mod_name.as_bytes())
-                && vm
-                    .atoms()
-                    .lookup(mod_name)
-                    .and_then(|id| vm.code_server().active_id_of(id))
-                    .is_none()
-                && let Ok(Some(resolved)) = code_path.resolve_module(&atom)
+            let atom = erly_symbols::Atom::from_utf8(mod_name.as_bytes()).map_err(|err| {
+                SnapshotBuildError::BundleRead {
+                    path: mod_name.to_owned(),
+                    detail: err.to_string(),
+                }
+            })?;
+            if vm
+                .atoms()
+                .lookup(mod_name)
+                .and_then(|id| vm.code_server().active_id_of(id))
+                .is_none()
             {
-                vm.load_bytes(&resolved.bytes, &format!("{mod_name}.beam"))?;
-            }
-        }
-        if bundle.profile() == RuntimeProfile::Elixir {
-            for &mod_name in ELIXIR_SNAPSHOT_CORE_MODULES {
-                if let Ok(atom) = erly_symbols::Atom::from_utf8(mod_name.as_bytes())
-                    && vm
-                        .atoms()
-                        .lookup(mod_name)
-                        .and_then(|id| vm.code_server().active_id_of(id))
-                        .is_none()
-                    && let Ok(Some(resolved)) = code_path.resolve_module(&atom)
-                {
+                let resolved = code_path.resolve_module(&atom).map_err(|err| {
+                    SnapshotBuildError::BundleRead {
+                        path: format!("{mod_name}.beam"),
+                        detail: err.to_string(),
+                    }
+                })?;
+                if let Some(resolved) = resolved {
                     vm.load_bytes(&resolved.bytes, &format!("{mod_name}.beam"))?;
                 }
             }
         }
-    } else if code_path_has_otp_kernel_io(&code_path) {
+        if bundle.profile() == RuntimeProfile::Elixir {
+            for &mod_name in ELIXIR_SNAPSHOT_CORE_MODULES {
+                let atom = erly_symbols::Atom::from_utf8(mod_name.as_bytes()).map_err(|err| {
+                    SnapshotBuildError::BundleRead {
+                        path: mod_name.to_owned(),
+                        detail: err.to_string(),
+                    }
+                })?;
+                if vm
+                    .atoms()
+                    .lookup(mod_name)
+                    .and_then(|id| vm.code_server().active_id_of(id))
+                    .is_none()
+                {
+                    let resolved = code_path.resolve_module(&atom).map_err(|err| {
+                        SnapshotBuildError::BundleRead {
+                            path: format!("{mod_name}.beam"),
+                            detail: err.to_string(),
+                        }
+                    })?;
+                    if let Some(resolved) = resolved {
+                        vm.load_bytes(&resolved.bytes, &format!("{mod_name}.beam"))?;
+                    }
+                }
+            }
+        }
+    } else if code_path_has_otp_kernel_io(&code_path)? {
         // When OTP kernel/stdlib archives are mounted onto a minimal bundle's code path,
         // pre-start the minimal kernel I/O stand-ins directly into `.rodata`.
         vm.ensure_kernel_io()?;
@@ -232,19 +286,28 @@ fn capture_inner(
         };
         entries.sort();
         for entry in entries {
-            if !Path::new(&entry)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("beam"))
-            {
+            if !crate::archive::is_module_path(&format!("ebin/{entry}")) {
                 continue;
             }
             let full_path = ebin.join(&entry);
+            if !code_path
+                .embedded_metadata(&full_path)
+                .is_some_and(|meta| meta.file_type == EmbeddedFileType::Regular)
+            {
+                continue;
+            }
             let bytes = code_path.embedded_read_file(&full_path).ok_or_else(|| {
                 SnapshotBuildError::BundleRead {
                     path: full_path.display().to_string(),
                     detail: "missing entry bytes in validated EmbeddedApplication".to_owned(),
                 }
             })?;
+            if let Some(deferred_atoms) = deferred_on_load_nif_atoms(&bytes) {
+                for atom in deferred_atoms {
+                    let _ = vm.atoms().intern(&atom);
+                }
+                continue;
+            }
             vm.load_bytes(&bytes, &entry)?;
         }
     }
@@ -252,13 +315,73 @@ fn capture_inner(
     Ok(vm.capture_snapshot_before_listen()?)
 }
 
-fn code_path_has_otp_kernel_io(code_path: &CodePath) -> bool {
-    ["lists", "erl_prim_loader", "erts_code_purger"]
-        .into_iter()
-        .all(|name| {
-            erly_symbols::Atom::from_utf8(name.as_bytes())
-                .ok()
-                .and_then(|atom| code_path.resolve_module(&atom).ok().flatten())
-                .is_some()
+/// Returns all atoms from `bytes` when the module has an `on_load` hook
+/// (`OnLd` chunk or `on_load` BEAM instruction) AND imports `erlang:load_nif/2`.
+///
+/// Such modules must not be executed on the build host during snapshot capture
+/// so their `on_load` NIF loader does not fail on the build host and runs
+/// `rustler::init!(..., load = ...)` properly on the target VM on first use.
+/// Pre-interning its `AtU8`/`Atom` chunk keeps frozen snapshot atom IDs complete.
+fn deferred_on_load_nif_atoms(bytes: &[u8]) -> Option<Vec<String>> {
+    let parsed = erly_beam::ParsedBeam::parse_executable(bytes).ok()?;
+    let imports = parsed.imports().ok()?;
+    let imports_load_nif = imports.iter().any(|imp| {
+        imp.module.as_str() == "erlang" && imp.name.as_str() == "load_nif" && imp.arity == 2
+    });
+    if !imports_load_nif {
+        return None;
+    }
+    let has_on_load = if parsed.chunk(b"OnLd").is_some() {
+        true
+    } else {
+        let literals = parsed.literals().transpose().ok()?.unwrap_or_default();
+        let lines = parsed.lines().transpose().ok()?;
+        erly_beam::disasm::disassemble_executable(
+            &parsed,
+            erly_beam::disasm::ExecutableTables {
+                imports: &imports,
+                literals: &literals,
+                lines: lines.as_ref(),
+            },
+        )
+        .ok()
+        .is_some_and(|code| {
+            code.functions
+                .iter()
+                .flat_map(|f| &f.instructions)
+                .any(|insn| insn.op.name == "on_load")
         })
+    };
+    if !has_on_load {
+        return None;
+    }
+    Some(
+        parsed
+            .atoms()
+            .iter()
+            .map(|a| a.as_str().to_owned())
+            .collect(),
+    )
+}
+
+fn code_path_has_otp_kernel_io(code_path: &CodePath) -> Result<bool, SnapshotBuildError> {
+    for name in ["lists", "erl_prim_loader", "erts_code_purger"] {
+        let atom = erly_symbols::Atom::from_utf8(name.as_bytes()).map_err(|err| {
+            SnapshotBuildError::BundleRead {
+                path: name.to_owned(),
+                detail: err.to_string(),
+            }
+        })?;
+        let resolved =
+            code_path
+                .resolve_module(&atom)
+                .map_err(|err| SnapshotBuildError::BundleRead {
+                    path: format!("{name}.beam"),
+                    detail: err.to_string(),
+                })?;
+        if resolved.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

@@ -17,11 +17,9 @@ pub use erly_crashdump::cbor::{
     SchedulerInfo, ShadowStackEntry, SnapshotPreface, SnapshotTier, TruncationMarker,
     WaitProfileEntry, read_crashdump, truncate_diagnostic_str, write_crashdump,
 };
-use erly_crashdump::{
-    CrashDumpHeader, DistributionSummary, EtsTableEntry, LoadedModuleEntry, LoadedModulesSummary,
-    MemoryInfo, MfaArgs, MfaArgsKind, PortEntry, PortFlag, PortState, ProcessEntry, ProcessState,
-    SchedulerInfo as ErlySchedulerInfo,
-};
+use erly_crashdump::{MfaArgs, MfaArgsKind};
+#[cfg(test)]
+use erly_crashdump::{PortFlag, ProcessState};
 use erly_symbols::{Atom, NodeName, Pid, Port};
 
 use crate::logging::event::LogEvent;
@@ -109,17 +107,12 @@ pub fn system_info_memory_text(memory: &MemoryStats, runtime_counts: &[(&str, u6
 /// Write a [`CrashDump`] to `w` in the OTP `erl_crash.dump` text format that
 /// `crashdump_viewer` reads.
 ///
-/// [`erly_crashdump::encode::encode_to`] is the OTP text-format encoder. This
-/// function maps DREAM's owned [`CrashDump`] model into the encoder's input
-/// via the producer builder ([`erly_crashdump::CrashDump::builder`]) and
-/// hands it to `encode_to`, so the format lives in exactly one place. The
-/// encoder owns section ordering, the mandatory `=memory` /
-/// `=loaded_modules` / `=atoms` frames, and the `=end` terminator.
-///
-/// The text is written section by section, and the first error from `w`
-/// stops the formatting, so a writer that caps the file size, as
-/// `ERL_CRASH_DUMP_BYTES` does, ends the work near its cap. The mapping into
-/// the encoder's model still covers the whole dump.
+/// The text is streamed section by section directly from `dump` using a small
+/// reusable buffer rather than cloning `dump` into a second in-memory model.
+/// The first error from `w` stops formatting immediately, so a size-capped or
+/// deadline-bounded writer (such as `ERL_CRASH_DUMP_BYTES` or
+/// `ERL_CRASH_DUMP_SECONDS`) halts work right at its budget without extra RAM
+/// overhead.
 ///
 /// Values the model does not know are omitted rather than written as zero.
 /// A process's `Spawned as:` or `Current call:` line is also omitted when its
@@ -129,214 +122,331 @@ pub fn system_info_memory_text(memory: &MemoryStats, runtime_counts: &[(&str, u6
 /// # Errors
 ///
 /// Returns the first error `w` returns.
-///
-/// # Panics
-///
-/// Only if the constant `nonode@nohost` atom fails to build, which a valid
-/// atom literal cannot.
 pub fn write_crashdump_text<W: std::io::Write>(dump: &CrashDump, w: &mut W) -> std::io::Result<()> {
-    let header = CrashDumpHeader {
-        // OTP's current crash-dump format version; `crashdump_viewer`
-        // accepts up to 0.5 (erl_crash_dump.c:566).
-        dump_version: "0.5".to_string(),
-        created: dump.created.clone(),
-        slogan: dump.slogan.clone(),
-        system_version: dump.system_version.clone(),
-        // The header carries a u32 count; DREAM's optional u64 saturates.
-        // An unknown count omits the `Atoms:` line, which `crashdump_viewer`
-        // reads as unknown; captured atom rows are written either way.
-        atom_count: dump
-            .atom_count
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-        // OTP writes the scheduler number when capture begins on a scheduler
-        // and the host thread name otherwise. Preserve the observed value;
-        // `unknown` is honest for older or context-free CBOR dumps.
-        triggering_thread: dump
-            .triggering_thread
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
-        // DREAM has no NIF/driver taint tracking; the line is absent.
-        taints: None,
+    use std::fmt::Write as _;
+
+    const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+
+    let mut buf = String::with_capacity(4096);
+    let flush = |buf: &mut String, w: &mut W| -> std::io::Result<()> {
+        if !buf.is_empty() {
+            w.write_all(buf.as_bytes())?;
+            buf.clear();
+        }
+        Ok(())
     };
 
-    let processes: Vec<ProcessEntry<'static>> =
-        dump.processes.iter().filter_map(map_process).collect();
-
-    let modules: Vec<LoadedModuleEntry> = dump
-        .modules
-        .iter()
-        .filter_map(|m| {
-            Some(LoadedModuleEntry {
-                module: Atom::from_str(&m.name).ok()?,
-                current_code_size: m.current_size_bytes.unwrap_or(0),
-                old_code_size: m.old_size_bytes,
-            })
-        })
-        .collect();
-    // OTP's `Current code:` and `Old code:` totals (break.c:494-495, both
-    // always written). DREAM has no separate aggregate, so sum the per-module
-    // sizes, saturating rather than wrapping on an implausible model.
-    let total = |size: fn(&LoadedModuleEntry) -> u64| {
-        modules.iter().map(size).fold(0u64, u64::saturating_add)
-    };
-    let loaded_modules = LoadedModulesSummary {
-        total_bytes: total(|m| m.current_code_size),
-        old_total_bytes: Some(total(|m| m.old_code_size.unwrap_or(0))),
-        modules,
-    };
-
-    let ets_tables: Vec<EtsTableEntry<'_>> = dump
-        .ets_tables
-        .iter()
-        .map(|t| EtsTableEntry {
-            owner: Pid::from_str(&t.owner).ok(),
-            registered_name: Atom::from_str(&t.name).ok(),
-            table_type: t.table_type.as_str(),
-            // Unknown statistics stay absent; the encoder omits their lines.
-            size: t.object_count,
-            // DREAM stores word count; the reader stores `Words * 8` and the
-            // encoder divides back, so feed words*8 to round-trip the count.
-            memory_bytes: t.words.map(|words| words.saturating_mul(8)),
-            // DREAM does not capture protection; the encoder omits an empty
-            // `Protection:` line.
-            protection: "",
-            table_id: None,
-            buckets: None,
-            chain_length_avg: None,
-            chain_length_max: None,
-            chain_length_min: None,
-            chain_length_std_dev: None,
-            chain_length_expected_std_dev: None,
-            fixed: None,
-            compressed: None,
-            write_concurrency: None,
-            read_concurrency: None,
-        })
-        .collect();
-
-    let schedulers: Vec<ErlySchedulerInfo> = dump
-        .schedulers
-        .iter()
-        .map(|s| ErlySchedulerInfo {
-            scheduler_id: s.id,
-            sleep_info_flags: String::new(),
-            sleep_info_aux_work: String::new(),
-            current_port: None,
-            run_queue_max_length: None,
-            run_queue_high_length: None,
-            run_queue_normal_length: s
-                .run_queue_len
-                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-            run_queue_low_length: None,
-            run_queue_port_length: None,
-            run_queue_flags: String::new(),
-            current_process: s
-                .current_process
-                .as_deref()
-                .and_then(|p| Pid::from_str(p).ok()),
-            current_process_state: None,
-            current_process_program_counter: None,
-        })
-        .collect();
-
-    let distribution = map_distribution(dump.node.as_ref());
-
-    // Omit malformed port headings; valid entries borrow the original name.
-    let ports: Vec<PortEntry<'_>> = dump
-        .ports
-        .iter()
-        .filter_map(|p| {
-            let port = Port::from_str(&p.id).ok()?;
-            let connected_pid = p
-                .connected_pid
-                .as_deref()
-                .and_then(|s| Pid::from_str(s).ok());
-            // OTP sets CONNECTED whenever the port has an owner process; every
-            // live DREAM port does. BINARY_IO mirrors the port's binary mode.
-            let mut flags = std::collections::BTreeSet::new();
-            if connected_pid.is_some() {
-                flags.insert(PortFlag::Connected);
+    // Build peer channel table (visible, hidden, not_connected numbered from 1)
+    // once so both `=port:` connected pids and distribution sections agree.
+    let mut channels: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let mut visible_peers: Vec<&str> = Vec::new();
+    let mut hidden_peers: Vec<&str> = Vec::new();
+    let mut disconnected_peers: Vec<&str> = Vec::new();
+    if let Some(node) = dump.node.as_ref() {
+        for peer in &node.peers {
+            if NodeName::parse(&peer.name).is_err() {
+                continue;
             }
-            if p.binary_mode {
-                flags.insert(PortFlag::BinaryIo);
+            match peer.visibility.as_str() {
+                "visible" => visible_peers.push(peer.name.as_str()),
+                "hidden" => hidden_peers.push(peer.name.as_str()),
+                _ => disconnected_peers.push(peer.name.as_str()),
             }
-            Some(PortEntry {
-                port,
-                state: PortState { flags, raw: None },
-                connected_pid,
-                driver: p.name.as_deref().unwrap_or_default(),
-                // DREAM does not track these per-port in the crash dump; absent,
-                // not fabricated.
-                links: Vec::new(),
-                task_flags: None,
-                slot: p.slot,
-                monitors: Vec::new(),
-                suspended: Vec::new(),
-                registered_name: None,
-                input_bytes: p.input_bytes,
-                output_bytes: p.output_bytes,
-                queue_bytes: p.queue_bytes,
-                port_data: None,
-            })
-        })
-        .collect();
+        }
+        for (idx, name) in visible_peers
+            .iter()
+            .chain(hidden_peers.iter())
+            .chain(disconnected_peers.iter())
+            .enumerate()
+        {
+            channels.insert(*name, (idx as u32) + 1);
+        }
+    }
 
-    // Memory totals. Only the keys DREAM tracks are `Some`; the encoder omits
-    // a `None` key's line (honest absence, not a fabricated zero).
-    let memory = dump
-        .memory
-        .as_ref()
-        .map(|m| MemoryInfo {
-            total: m.total,
-            processes: m.processes,
-            processes_used: m.processes_used,
-            system: m.system,
-            atom: m.atom,
-            atom_used: m.atom_used,
-            binary: m.binary,
-            code: m.code,
-            ets: m.ets,
-            other: Vec::new(),
-        })
-        .unwrap_or_default();
+    // 1. Header (`=erl_crash_dump:0.5`).
+    buf.push_str("=erl_crash_dump:0.5\n");
+    buf.push_str(&dump.created);
+    buf.push('\n');
+    let _ = writeln!(buf, "Slogan: {}", dump.slogan);
+    let _ = writeln!(buf, "System version: {}", dump.system_version);
+    if let Some(atom_count) = dump.atom_count {
+        let count = u32::try_from(atom_count).unwrap_or(u32::MAX);
+        let _ = writeln!(buf, "Atoms: {count}");
+    }
+    let triggering_thread = dump.triggering_thread.as_deref().unwrap_or("unknown");
+    let _ = writeln!(buf, "Calling Thread: {triggering_thread}");
 
-    // The local-node atom is informational for the built value (the encoder
-    // prints the local node as id 0 regardless). Carry the real node name when
-    // the node was distributed, else the `nonode@nohost` default.
-    let local_node = dump
-        .node
-        .as_ref()
-        .and_then(|n| Atom::from_str(&n.name).ok())
-        .unwrap_or_else(|| Atom::from_str("nonode@nohost").expect("nonode@nohost is a valid atom"));
+    // 2. `=memory`.
+    buf.push_str("=memory\n");
+    if let Some(m) = dump.memory.as_ref() {
+        for (key, value) in [
+            ("total", m.total),
+            ("processes", m.processes),
+            ("processes_used", m.processes_used),
+            ("system", m.system),
+            ("atom", m.atom),
+            ("atom_used", m.atom_used),
+            ("binary", m.binary),
+            ("code", m.code),
+            ("ets", m.ets),
+        ] {
+            if let Some(v) = value {
+                let _ = writeln!(buf, "{key}: {v}");
+            }
+        }
+    }
+    flush(&mut buf, w)?;
 
-    // OTP's `dump_atoms` walks the atom table from the last index down, and
-    // `crashdump_viewer` numbers the lines it reads from `Atoms:` down to 1.
-    // The capture stores admission order, so reverse it here. A name that is
-    // not a valid atom cannot have come from the atom table, so it is dropped
-    // rather than fabricated.
-    let atoms: Vec<Atom> = dump
-        .atoms
-        .iter()
-        .rev()
-        .filter_map(|name| Atom::from_str(name).ok())
-        .collect();
+    // 3. `=proc:<Pid>` (streamed per process).
+    for p in &dump.processes {
+        let Ok(pid) = Pid::from_str(&p.pid) else {
+            continue;
+        };
+        let _ = writeln!(buf, "=proc:<0.{}.{}>", pid.id(), pid.serial());
+        let _ = writeln!(buf, "State: {}", p.state);
+        if let Some(name) = p.registered_name.as_deref()
+            && Atom::from_str(name).is_ok()
+        {
+            write_otp_atom_line(&mut buf, "Name: ", name);
+        }
+        if let Some(mfa) = p.spawned_as.as_deref().and_then(parse_mfa) {
+            buf.push_str("Spawned as: ");
+            write_otp_mfa(&mut buf, &mfa);
+            buf.push('\n');
+        }
+        if let Some(mfa) = p.current_function.as_deref().and_then(parse_mfa) {
+            buf.push_str("Current call: ");
+            write_otp_mfa(&mut buf, &mfa);
+            buf.push('\n');
+        }
+        if let Some(qlen) = p.message_queue_len {
+            let clamped = u32::try_from(qlen).unwrap_or(u32::MAX);
+            let _ = writeln!(buf, "Message queue length: {clamped}");
+        }
+        if let Some(reds) = p.reductions {
+            let _ = writeln!(buf, "Reductions: {reds}");
+        }
+        if let Some(words) = p.stack_heap_words {
+            let _ = writeln!(buf, "Stack+heap: {words}");
+        }
+        flush(&mut buf, w)?;
+    }
 
-    let built = erly_crashdump::CrashDump::builder(header)
-        .atoms(atoms)
-        .processes(processes)
-        .loaded_modules(loaded_modules)
-        .ets_tables(ets_tables)
-        .ports(ports)
-        .memory(memory)
-        .schedulers(schedulers)
-        .distribution(distribution)
-        .local_node(local_node)
-        // DREAM's producer builds the whole dump in memory before writing, so
-        // it never emits a truncated dump; `false` keeps the `=end` marker.
-        .truncated(false)
-        .build();
+    // 4. `=port:<Id>` (streamed per port).
+    for p in &dump.ports {
+        let Ok(port) = Port::from_str(&p.id) else {
+            continue;
+        };
+        let connected_pid = p
+            .connected_pid
+            .as_deref()
+            .and_then(|s| Pid::from_str(s).ok());
+        let _ = writeln!(buf, "=port:#Port<0.{}>", port.id());
+        let state_str = match (connected_pid.is_some(), p.binary_mode) {
+            (true, true) => "CONNECTED|BINARY_IO",
+            (true, false) => "CONNECTED",
+            (false, true) => "BINARY_IO",
+            (false, false) => "0x0",
+        };
+        let _ = writeln!(buf, "State: {state_str}");
+        if let Some(pid) = connected_pid {
+            let channel = channels.get(pid.node().as_str()).copied().unwrap_or(0);
+            let _ = writeln!(buf, "Connected: <{channel}.{}.{}>", pid.id(), pid.serial());
+        }
+        if let Some(slot) = p.slot {
+            let _ = writeln!(buf, "Slot: {slot}");
+        }
+        if let Some(v) = p.input_bytes {
+            let _ = writeln!(buf, "Input: {v}");
+        }
+        if let Some(v) = p.output_bytes {
+            let _ = writeln!(buf, "Output: {v}");
+        }
+        if let Some(v) = p.queue_bytes {
+            let _ = writeln!(buf, "Queue: {v}");
+        }
+        if let Some(driver) = p.name.as_deref()
+            && !driver.is_empty()
+        {
+            let _ = writeln!(buf, "Port controls external process: {driver}");
+        }
+        flush(&mut buf, w)?;
+    }
 
-    erly_crashdump::encode::encode_to(&built, w)
+    // 5. `=ets:<Pid>` (streamed per ETS table).
+    for t in &dump.ets_tables {
+        buf.push_str("=ets");
+        if let Ok(owner) = Pid::from_str(&t.owner) {
+            let _ = write!(buf, ":<0.{}.{}>", owner.id(), owner.serial());
+        }
+        buf.push('\n');
+        if Atom::from_str(&t.name).is_ok() {
+            write_otp_atom_line(&mut buf, "Name: ", &t.name);
+        }
+        if let Some(size) = t.object_count {
+            let _ = writeln!(buf, "Objects: {size}");
+        }
+        if let Some(words) = t.words {
+            let _ = writeln!(buf, "Words: {}", words.saturating_mul(8).div_ceil(8));
+        }
+        if !t.table_type.is_empty() {
+            let _ = writeln!(buf, "Type: {}", t.table_type);
+        }
+        flush(&mut buf, w)?;
+    }
+
+    // 6. `=scheduler:<N>`.
+    for s in &dump.schedulers {
+        let _ = writeln!(buf, "=scheduler:{}", s.id);
+        buf.push_str("Scheduler Sleep Info Flags: \n");
+        buf.push_str("Scheduler Sleep Info Aux Work: \n");
+        buf.push_str("Current Port: \n");
+        if let Some(n) = s.run_queue_len {
+            let clamped = u32::try_from(n).unwrap_or(u32::MAX);
+            let _ = writeln!(buf, "Run Queue Normal Length: {clamped}");
+        }
+        buf.push_str("Run Queue Flags: \n");
+        buf.push_str("Current Process: ");
+        if let Some(pid) = s
+            .current_process
+            .as_deref()
+            .and_then(|p| Pid::from_str(p).ok())
+        {
+            let _ = write!(buf, "<0.{}.{}>", pid.id(), pid.serial());
+        }
+        buf.push('\n');
+        flush(&mut buf, w)?;
+    }
+
+    // 7. Distribution (`=no_distribution` or `=node:` + peer channels).
+    match dump.node.as_ref() {
+        None => buf.push_str("=no_distribution\n"),
+        Some(node) => {
+            if NodeName::parse(&node.name).is_ok() {
+                write_otp_atom_line(&mut buf, "=node:", &node.name);
+            }
+            let mut channel = 1u32;
+            for (tag, list) in [
+                ("visible_node", &visible_peers),
+                ("hidden_node", &hidden_peers),
+                ("not_connected", &disconnected_peers),
+            ] {
+                for name in list {
+                    let _ = writeln!(buf, "={tag}:{channel}");
+                    write_otp_atom_line(&mut buf, "Name: ", name);
+                    channel += 1;
+                }
+            }
+        }
+    }
+    flush(&mut buf, w)?;
+
+    // 8. `=loaded_modules` + per-module `=mod:<Name>`.
+    let mut total_current: u64 = 0;
+    let mut total_old: u64 = 0;
+    for m in &dump.modules {
+        if Atom::from_str(&m.name).is_ok() {
+            total_current = total_current.saturating_add(m.current_size_bytes.unwrap_or(0));
+            total_old = total_old.saturating_add(m.old_size_bytes.unwrap_or(0));
+        }
+    }
+    buf.push_str("=loaded_modules\n");
+    let _ = writeln!(buf, "Current code: {total_current}");
+    let _ = writeln!(buf, "Old code: {total_old}");
+    for m in &dump.modules {
+        if Atom::from_str(&m.name).is_err() {
+            continue;
+        }
+        write_otp_atom_line(&mut buf, "=mod:", &m.name);
+        let _ = writeln!(buf, "Current size: {}", m.current_size_bytes.unwrap_or(0));
+        if let Some(old) = m.old_size_bytes {
+            let _ = writeln!(buf, "Old size: {old}");
+        }
+        if buf.len() >= STREAM_CHUNK_BYTES {
+            flush(&mut buf, w)?;
+        }
+    }
+    flush(&mut buf, w)?;
+
+    // 9. `=atoms` (reverse admission order, matching OTP's `dump_atoms`).
+    buf.push_str("=atoms\n");
+    for name in dump.atoms.iter().rev() {
+        if Atom::from_str(name).is_err() {
+            continue;
+        }
+        write_otp_atom_line(&mut buf, "", name);
+        if buf.len() >= STREAM_CHUNK_BYTES {
+            flush(&mut buf, w)?;
+        }
+    }
+
+    // 10. `=end`.
+    buf.push_str("=end\n");
+    flush(&mut buf, w)
+}
+
+fn write_otp_mfa(out: &mut String, mfa: &MfaArgs<'_>) {
+    use std::fmt::Write as _;
+    write_otp_atom(out, mfa.module.as_str());
+    out.push(':');
+    write_otp_atom(out, mfa.function.as_str());
+    match &mfa.args {
+        MfaArgsKind::Arity(n) => {
+            let _ = write!(out, "/{n}");
+        }
+        MfaArgsKind::Source(source) => out.push_str(source),
+    }
+}
+
+fn write_otp_atom_line(out: &mut String, prefix: &str, name: &str) {
+    out.push_str(prefix);
+    write_otp_atom(out, name);
+    out.push('\n');
+}
+
+fn write_otp_atom(out: &mut String, name: &str) {
+    use std::fmt::Write as _;
+    if !otp_atom_needs_quotes(name) {
+        out.push_str(name);
+        return;
+    }
+    out.push('\'');
+    for ch in name.chars() {
+        match ch {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{b}' => out.push_str("\\v"),
+            other if (other as u32) < 32 || (128..=159).contains(&(other as u32)) => {
+                let _ = write!(out, "\\{:03o}", other as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+}
+
+fn otp_atom_needs_quotes(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    !is_otp_latin1_lower(first)
+        || chars.any(|ch| !(ch.is_ascii_digit() || is_otp_latin1_letter(ch) || ch == '_'))
+}
+
+fn is_otp_latin1_letter(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        || is_otp_latin1_lower(ch)
+        || (('\u{c0}'..='\u{de}').contains(&ch) && ch != '\u{d7}')
+}
+
+fn is_otp_latin1_lower(ch: char) -> bool {
+    ch.is_ascii_lowercase() || (('\u{df}'..='\u{ff}').contains(&ch) && ch != '\u{f7}')
 }
 
 /// The OTP text dump as a `String`, for assertions on its content.
@@ -345,62 +455,6 @@ fn crashdump_to_text(dump: &CrashDump) -> String {
     let mut text = Vec::new();
     write_crashdump_text(dump, &mut text).expect("writing to a Vec cannot fail");
     String::from_utf8(text).expect("the encoder writes UTF-8")
-}
-
-/// Map one DREAM [`ProcessInfo`] to an erly [`ProcessEntry`]. Returns `None`
-/// when the pid string does not parse (a malformed identity is dropped rather
-/// than fabricated). Unknown counters stay absent so their text lines are omitted.
-fn map_process(p: &ProcessInfo) -> Option<ProcessEntry<'static>> {
-    Some(ProcessEntry {
-        pid: Pid::from_str(&p.pid).ok()?,
-        registered_name: p
-            .registered_name
-            .as_deref()
-            .and_then(|n| Atom::from_str(n).ok()),
-        state: map_process_state(&p.state),
-        spawned_as: p.spawned_as.as_deref().and_then(parse_mfa),
-        last_scheduled_in_for: None,
-        current_call: p.current_function.as_deref().and_then(parse_mfa),
-        message_queue_length: p
-            .message_queue_len
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-        heap_fragment_count: None,
-        heap_fragment_data: None,
-        last_calls: Vec::new(),
-        heap_total_words: p.stack_heap_words,
-        // DREAM does not distinguish heap generations; no old-heap line.
-        old_heap_words: None,
-        links: Vec::new(),
-        monitors: Vec::new(),
-        reductions: p.reductions,
-        memory_bytes: None,
-        program_counter: None,
-        spawned_by: None,
-        internal_state: None,
-        heap_unused: None,
-        old_heap_unused: None,
-        bin_vheap: None,
-        old_bin_vheap: None,
-        bin_vheap_unused: None,
-        old_bin_vheap_unused: None,
-    })
-}
-
-/// Map DREAM's `State:` string to the erly [`ProcessState`] enum. The names
-/// match OTP's `dump_process_state` dumper output; an unrecognised string is
-/// carried verbatim as [`ProcessState::Other`].
-fn map_process_state(state: &str) -> ProcessState {
-    match state {
-        "Running" => ProcessState::Running,
-        "Scheduled" => ProcessState::Scheduled,
-        "Waiting" => ProcessState::Waiting,
-        "Suspended" => ProcessState::Suspended,
-        "Garbing" => ProcessState::Garbing,
-        "Exiting" => ProcessState::Exiting,
-        "Non Existing" => ProcessState::NonExisting,
-        "Undefined" => ProcessState::Undefined,
-        other => ProcessState::Other(other.to_string()),
-    }
 }
 
 /// Parse a `module:function/arity` string (DREAM's `spawned_as` /
@@ -423,33 +477,6 @@ fn parse_mfa(s: &str) -> Option<MfaArgs<'static>> {
         function: Atom::from_str(function).ok()?,
         args: MfaArgsKind::Arity(arity),
     })
-}
-
-/// Map DREAM's optional [`NodeInfo`] to an erly [`DistributionSummary`].
-/// Absent node -> `no_distribution`. Peers are bucketed by their visibility
-/// string; unparseable node names are dropped.
-fn map_distribution(node: Option<&NodeInfo>) -> DistributionSummary {
-    let Some(node) = node else {
-        return DistributionSummary {
-            no_distribution: true,
-            ..DistributionSummary::default()
-        };
-    };
-    let mut dist = DistributionSummary {
-        local_node: NodeName::parse(&node.name).ok(),
-        ..DistributionSummary::default()
-    };
-    for peer in &node.peers {
-        let Ok(name) = NodeName::parse(&peer.name) else {
-            continue;
-        };
-        match peer.visibility.as_str() {
-            "visible" => dist.visible_nodes.push(name),
-            "hidden" => dist.hidden_nodes.push(name),
-            _ => dist.not_connected_nodes.push(name),
-        }
-    }
-    dist
 }
 
 /// Read a [`CrashDump`] back from CBOR on `r`, validating the magic tag and

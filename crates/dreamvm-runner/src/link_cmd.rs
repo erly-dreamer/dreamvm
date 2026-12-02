@@ -242,6 +242,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn revert_refuses_to_overwrite_non_symlink_user_file() {
+        let (tmp, bin) = release_with_erts(&["erl"]);
+        let _ = super::run(&overlay_args(tmp.path(), false, false));
+        assert!(bin.join("erl").is_symlink());
+        assert!(super::displaced_path(&bin, "erl").is_file());
+
+        // Replace DREAM's symlink with a user-owned regular file.
+        std::fs::remove_file(bin.join("erl")).unwrap();
+        std::fs::write(bin.join("erl"), b"custom-user-binary").unwrap();
+
+        let status = super::run(&overlay_args(tmp.path(), true, false));
+        assert_eq!(status, std::process::ExitCode::FAILURE);
+        assert_eq!(
+            std::fs::read(bin.join("erl")).unwrap(),
+            b"custom-user-binary",
+            "revert must never overwrite a non-symlink user file"
+        );
+        assert!(
+            super::displaced_path(&bin, "erl").is_file(),
+            "displaced ERTS binary must remain intact when revert refuses"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revert_refuses_to_overwrite_foreign_symlink() {
+        let (tmp, bin) = release_with_erts(&["erl"]);
+        let _ = super::run(&overlay_args(tmp.path(), false, false));
+        assert!(bin.join("erl").is_symlink());
+        assert!(super::displaced_path(&bin, "erl").is_file());
+
+        // Replace DREAM's symlink with a foreign symlink pointing to another program.
+        let foreign = tmp.path().join("custom_erl_wrapper");
+        std::fs::write(&foreign, b"foreign-binary").unwrap();
+        std::fs::remove_file(bin.join("erl")).unwrap();
+        std::os::unix::fs::symlink(&foreign, bin.join("erl")).unwrap();
+
+        let status = super::run(&overlay_args(tmp.path(), true, false));
+        assert_eq!(status, std::process::ExitCode::FAILURE);
+        assert_eq!(
+            std::fs::read_link(bin.join("erl")).unwrap(),
+            foreign,
+            "revert must never overwrite a foreign symlink"
+        );
+        assert!(
+            super::displaced_path(&bin, "erl").is_file(),
+            "displaced ERTS binary must remain intact when revert refuses foreign symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unreadable_bundled_erts_reports_the_inspection_error() {
         use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1093,6 +1145,81 @@ fn undo_displacement(bin: &Path, plan: &[Planned], created: &[&str]) {
     }
 }
 
+/// Verify that `entry` (if present) is owned by DREAM before reverting a
+/// displaced ERTS program over it, so `--revert` never clobbers a regular file
+/// or foreign binary placed there by the user.
+fn verify_revert_entry_ownership(bin: &Path, name: &str, entry: &Path) -> Result<bool, String> {
+    let meta = match std::fs::symlink_metadata(entry) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!("cannot inspect {}: {error}", entry.display()));
+        }
+    };
+    #[cfg(unix)]
+    {
+        let _ = (bin, name);
+        if !meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite non-symlink {} (not a DREAM link entry); remove it manually before reverting",
+                entry.display()
+            ));
+        }
+        let link_target = std::fs::read_link(entry)
+            .map_err(|error| format!("cannot read symlink {}: {error}", entry.display()))?;
+        let resolved_target = if link_target.is_absolute() {
+            link_target.clone()
+        } else {
+            entry
+                .parent()
+                .map_or_else(|| link_target.clone(), |p| p.join(&link_target))
+        };
+        let matches_current_exe = std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .ok()
+            .zip(resolved_target.canonicalize().ok())
+            .is_some_and(|(cur, tgt)| cur == tgt);
+        let looks_like_dreamvm = link_target
+            .file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| {
+                f == "dreamvm" || f.starts_with("dreamvm-") || f.starts_with("dreamvm_")
+            });
+        if !matches_current_exe && !looks_like_dreamvm {
+            return Err(format!(
+                "refusing to overwrite foreign symlink {} -> {} (not a DREAM link entry); remove it manually before reverting",
+                entry.display(),
+                link_target.display()
+            ));
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to overwrite non-regular entry {}; remove it manually before reverting",
+                entry.display()
+            ));
+        }
+        let digest = digest_file(entry)
+            .map_err(|error| format!("cannot read {}: {error}", entry.display()))?;
+        let marker = owner_marker_path(bin, name);
+        match owner_marker_state(&marker, &digest) {
+            Ok(MarkerState::Matches) => Ok(true),
+            Ok(MarkerState::Missing) | Ok(MarkerState::Differs) => Err(format!(
+                "refusing to overwrite {} (no matching DREAM ownership record at {}); remove it manually before reverting",
+                entry.display(),
+                marker.display()
+            )),
+            Err(error) => Err(format!(
+                "cannot inspect ownership record {}: {error}",
+                marker.display()
+            )),
+        }
+    }
+}
+
 /// Put the displaced ERTS programs back and remove DREAM's entries.
 fn revert_overlay(bin: &Path, list: bool) -> ExitCode {
     // Judge every sidecar before touching anything.
@@ -1112,32 +1239,32 @@ fn revert_overlay(bin: &Path, list: bool) -> ExitCode {
     for name in saved {
         let displaced = displaced_path(bin, name);
         let entry = entry_path(bin, name);
+        let entry_present = match verify_revert_entry_ownership(bin, name, &entry) {
+            Ok(present) => present,
+            Err(message) => {
+                eprintln!("dreamvm link: {name}: {message}");
+                had_error = true;
+                continue;
+            }
+        };
         if list {
             println!("{name}: would restore <- {}", displaced.display());
             restored += 1;
             continue;
         }
-        match std::fs::symlink_metadata(&entry) {
-            Ok(_) => {
-                if let Err(error) = std::fs::remove_file(&entry) {
-                    eprintln!(
-                        "dreamvm link: {name}: cannot remove the DREAM entry {}: {error}",
-                        entry.display()
-                    );
-                    had_error = true;
-                    continue;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                eprintln!(
-                    "dreamvm link: {name}: cannot inspect {}: {error}",
-                    entry.display()
-                );
-                had_error = true;
-                continue;
-            }
+        #[cfg(not(unix))]
+        if entry_present && let Err(error) = std::fs::remove_file(&entry) {
+            eprintln!(
+                "dreamvm link: {name}: cannot remove the DREAM entry {}: {error}",
+                entry.display()
+            );
+            had_error = true;
+            continue;
         }
+        #[cfg(unix)]
+        let _ = entry_present;
+        // On Unix, `rename` atomically replaces a symlink at `entry` without a
+        // window where the command is missing if the rename fails.
         if let Err(error) = std::fs::rename(&displaced, &entry) {
             eprintln!(
                 "dreamvm link: {name}: cannot restore {} from {}: {error}",
@@ -1147,6 +1274,8 @@ fn revert_overlay(bin: &Path, list: bool) -> ExitCode {
             had_error = true;
             continue;
         }
+        #[cfg(not(unix))]
+        let _ = std::fs::remove_file(owner_marker_path(bin, name));
         println!("{name}: restored <- {}", displaced.display());
         restored += 1;
     }

@@ -2,18 +2,296 @@
 
 //! Build-time toolchain discovery for `erlc`, `elixirc`, `mix`, `gleam`, and `rebar3`.
 //!
-//! Reuses [`dreamvm_host_runtime::toolchain_discovery`] downward (keeping the
-//! workspace layer DAG strict) and always spawns resolved absolute `PathBuf`
-//! executables rather than bare engine literals.
+//! Resolves explicit `DREAMVM_*_ROOT` overrides, pinned `dreamvm` tool cache
+//! entries, and sanctioned `PATH` discovery, always spawning resolved absolute
+//! `PathBuf` executables rather than bare engine literals.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use dreamvm_host_runtime::toolchain_discovery::{
-    DiscoveryError, discover_elixir_root_with, discover_otp_root_with, find_executables_on_path,
-};
 use sha2::{Digest, Sha256};
+
+/// Internal probe sentinel passed to candidate `erl` executables so `dreamvm`
+/// shims on `PATH` reject OTP discovery instead of answering for themselves.
+const OTP_DISCOVERY_SENTINEL_ENV: &str = "DREAMVM_OTP_DISCOVERY";
+
+/// Bounded wait for a single `erl` `code:root_dir()` probe subprocess.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Error returned when an explicitly configured OTP or Elixir root is invalid.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid {runtime} runtime root `{}` ({source_name}): {reason}", path.display())]
+pub struct DiscoveryError {
+    /// `"otp"` or `"elixir"`.
+    pub runtime: &'static str,
+    /// Where the root came from (e.g. `"DREAMVM_OTP_ROOT"`).
+    pub source_name: &'static str,
+    /// The rejected directory path.
+    pub path: PathBuf,
+    /// Human-readable validation failure.
+    pub reason: &'static str,
+}
+
+fn has_app_ebin(lib_dir: &Path, app: &str) -> bool {
+    if lib_dir.join(app).join("ebin").is_dir() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(lib_dir) else {
+        return false;
+    };
+    let prefix = format!("{app}-");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if (name_str == app || name_str.starts_with(&prefix)) && entry.path().join("ebin").is_dir()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_otp_root(root: &Path) -> bool {
+    let lib = root.join("lib");
+    lib.is_dir() && has_app_ebin(&lib, "kernel") && has_app_ebin(&lib, "stdlib")
+}
+
+fn is_valid_elixir_root(root: &Path) -> bool {
+    let lib = root.join("lib");
+    lib.is_dir() && has_app_ebin(&lib, "elixir")
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn find_executables_on_path(name: &str, path_var: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(path_var) = path_var else {
+        return Vec::new();
+    };
+    #[cfg(windows)]
+    let candidates_for = |dir: &Path| -> Vec<PathBuf> {
+        let mut out = vec![dir.join(name)];
+        for ext in [".exe", ".bat", ".cmd"] {
+            out.push(dir.join(format!("{name}{ext}")));
+        }
+        out
+    };
+    #[cfg(not(windows))]
+    let candidates_for = |dir: &Path| -> Vec<PathBuf> { vec![dir.join(name)] };
+
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for candidate in candidates_for(&dir) {
+            if !is_executable_file(&candidate) {
+                continue;
+            }
+            let abs = if candidate.is_absolute() {
+                candidate
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(candidate)
+            } else {
+                candidate
+            };
+            let dedup_key = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+            if seen.insert(dedup_key) {
+                found.push(abs);
+            }
+        }
+    }
+    found
+}
+
+fn otp_root_from_exe_layout(exe: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    for base in [exe, canonical.as_path()] {
+        for ancestor in base.ancestors().skip(1).take(3) {
+            if is_valid_otp_root(ancestor) {
+                return Some(ancestor.to_path_buf());
+            }
+            let lib_erlang = ancestor.join("lib").join("erlang");
+            if is_valid_otp_root(&lib_erlang) {
+                return Some(lib_erlang);
+            }
+        }
+    }
+    None
+}
+
+fn probe_otp_root(abs_erl: &Path) -> Option<PathBuf> {
+    let mut cmd = Command::new(abs_erl);
+    cmd.env(OTP_DISCOVERY_SENTINEL_ENV, "1")
+        .args([
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-eval",
+            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = out_tx.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+    });
+
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = out_rx.recv_timeout(remaining).ok();
+
+    if !status.is_some_and(|s| s.success()) {
+        return None;
+    }
+    let trimmed = String::from_utf8(stdout_bytes?).ok()?;
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let root = PathBuf::from(trimmed);
+    is_valid_otp_root(&root).then_some(root)
+}
+
+fn discover_otp_root_with(
+    explicit_env: Option<&OsStr>,
+    config_root: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> Result<Option<PathBuf>, DiscoveryError> {
+    if let Some(env_root) = explicit_env.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(env_root);
+        if is_valid_otp_root(&path) {
+            return Ok(Some(path));
+        }
+        return Err(DiscoveryError {
+            runtime: "otp",
+            source_name: "DREAMVM_OTP_ROOT",
+            path,
+            reason: "directory does not contain lib/kernel*/ebin and lib/stdlib*/ebin",
+        });
+    }
+    if let Some(cfg_root) = config_root {
+        if is_valid_otp_root(cfg_root) {
+            return Ok(Some(cfg_root.to_path_buf()));
+        }
+        return Err(DiscoveryError {
+            runtime: "otp",
+            source_name: "[toolchain] otp_root",
+            path: cfg_root.to_path_buf(),
+            reason: "directory does not contain lib/kernel*/ebin and lib/stdlib*/ebin",
+        });
+    }
+    for candidate in find_executables_on_path("erl", path_var) {
+        if let Some(root) = otp_root_from_exe_layout(&candidate) {
+            return Ok(Some(root));
+        }
+        if let Some(root) = probe_otp_root(&candidate) {
+            return Ok(Some(root));
+        }
+    }
+    Ok(None)
+}
+
+fn elixir_root_from_exe_layout(exe: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    for base in [canonical.as_path(), exe] {
+        if let Some(root) = base.parent().and_then(Path::parent)
+            && is_valid_elixir_root(root)
+        {
+            return Some(root.to_path_buf());
+        }
+    }
+    None
+}
+
+fn discover_elixir_root_with(
+    explicit_env: Option<&OsStr>,
+    config_root: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> Result<Option<PathBuf>, DiscoveryError> {
+    if let Some(env_root) = explicit_env.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(env_root);
+        if is_valid_elixir_root(&path) {
+            return Ok(Some(path));
+        }
+        return Err(DiscoveryError {
+            runtime: "elixir",
+            source_name: "DREAMVM_ELIXIR_ROOT",
+            path,
+            reason: "directory does not contain lib/elixir/ebin",
+        });
+    }
+    if let Some(cfg_root) = config_root {
+        if is_valid_elixir_root(cfg_root) {
+            return Ok(Some(cfg_root.to_path_buf()));
+        }
+        return Err(DiscoveryError {
+            runtime: "elixir",
+            source_name: "[toolchain] elixir_root",
+            path: cfg_root.to_path_buf(),
+            reason: "directory does not contain lib/elixir/ebin",
+        });
+    }
+    for tool in ["elixir", "mix"] {
+        for candidate in find_executables_on_path(tool, path_var) {
+            if let Some(root) = elixir_root_from_exe_layout(&candidate) {
+                return Ok(Some(root));
+            }
+        }
+    }
+    Ok(None)
+}
 
 /// Environment variable overriding the pinned build-tool cache directory.
 pub const BUILD_TOOL_CACHE_ENV: &str = "DREAMVM_BUILD_TOOL_CACHE";

@@ -943,13 +943,13 @@ pub(super) fn check_compat_flag_support(
         .map(|index| &erl_flags[..=index])
         .unwrap_or(erl_flags);
     validate_emulator_selection(launcher_flags)
-        .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
+        .map_err(|message| DaemonError::usage(format!("dreamvm: {tool}: {message}")))?;
     parse_start_epmd(launcher_flags)
-        .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
+        .map_err(|message| DaemonError::usage(format!("dreamvm: {tool}: {message}")))?;
     parse_epmd_start_command(launcher_flags)
-        .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
+        .map_err(|message| DaemonError::usage(format!("dreamvm: {tool}: {message}")))?;
     validate_no_epmd_mode(launcher_flags)
-        .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
+        .map_err(|message| DaemonError::usage(format!("dreamvm: {tool}: {message}")))?;
 
     let mut i = 0;
     while i < launcher_flags.len() {
@@ -966,13 +966,13 @@ pub(super) fn check_compat_flag_support(
         if tok == "-smp" && launcher_flags.get(i + 1).is_some_and(|v| v == "disable") {
             record_compat_flag_gap(tool, "-smp disable");
             return Err(DaemonError::usage(format!(
-                "dream: {tool}: flag '-smp disable' not yet supported"
+                "dreamvm: {tool}: flag '-smp disable' not yet supported"
             )));
         }
         if compat_flag_support(tok) == Some(CompatFlagSupport::RaiseNotYet) {
             record_compat_flag_gap(tool, tok);
             return Err(DaemonError::usage(format!(
-                "dream: {tool}: flag '{tok}' not yet supported"
+                "dreamvm: {tool}: flag '{tok}' not yet supported"
             )));
         }
         i += 1 + erlexec_value_skip(launcher_flags, i);
@@ -1050,7 +1050,7 @@ pub(super) fn record_compat_flag_gap(tool: &str, flag: &str) {
             })
         {
             eprintln!(
-                "dream: compat report write failed for {}: {e}",
+                "dreamvm: compat report write failed for {}: {e}",
                 std::path::Path::new(&path).display()
             );
         }
@@ -1301,7 +1301,7 @@ pub(super) fn check_elixir_cli_flag_support(
         if class == CompatFlagSupport::RaiseNotYet {
             record_compat_flag_gap(tool, tok);
             return Err(DaemonError::usage(format!(
-                "dream: {tool}: flag '{tok}' not yet supported"
+                "dreamvm: {tool}: flag '{tok}' not yet supported"
             )));
         }
         // Consume the flag's value tokens positionally, the bin/elixir C/S model.

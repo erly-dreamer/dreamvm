@@ -8,11 +8,11 @@ use std::io::Read;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_build::{
-    CompanionBuildError, CompanionExportSpec, CompanionModuleInput, SpecBuildError,
-    discover_beam_artifacts, is_spec_verified, pack_application_with_companions,
-    synthesize_companion_beam, verify_beam_artifacts, write_companion_stubs_to_ebin,
+use dreamvm_build::companion_stubs::{
+    CompanionBuildError, CompanionExportSpec, CompanionModuleInput, is_spec_verified,
+    pack_application_with_companions, synthesize_companion_beam, write_companion_stubs_to_ebin,
 };
+use dreamvm_build::spec_check::{SpecBuildError, discover_beam_artifacts, verify_beam_artifacts};
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 use tempfile::tempdir;
 
@@ -74,7 +74,8 @@ fn companion_stub_synthesizes_writes_app_and_packs_valid_archive() {
         "staged packaging must not mutate the source ebin"
     );
 
-    let written = write_companion_stubs_to_ebin(&ebin, &[companion]).expect("write to ebin");
+    let written = write_companion_stubs_to_ebin(&ebin, Some("demo_app"), &[companion])
+        .expect("write to ebin");
     assert_eq!(written.len(), 1);
     let updated_app = fs::read_to_string(ebin.join("demo_app.app")).expect("read .app");
     assert!(
@@ -104,13 +105,17 @@ fn companion_writes_are_all_or_nothing_and_packaging_refuses_conflicts() {
     let ebin = tmp.path().join("ebin");
     fs::create_dir_all(&ebin).expect("create ebin");
 
-    let repeated = write_companion_stubs_to_ebin(&ebin, &[companion("twice"), companion("twice")]);
+    let repeated =
+        write_companion_stubs_to_ebin(&ebin, None, &[companion("twice"), companion("twice")]);
     assert!(
         matches!(repeated, Err(CompanionBuildError::DuplicateModule(ref m)) if m == "twice"),
         "a repeated module name must be refused, got {repeated:?}"
     );
-    let invalid =
-        write_companion_stubs_to_ebin(&ebin, &[companion("first"), companion(&"x".repeat(300))]);
+    let invalid = write_companion_stubs_to_ebin(
+        &ebin,
+        None,
+        &[companion("first"), companion(&"x".repeat(300))],
+    );
     assert!(
         matches!(invalid, Err(CompanionBuildError::InvalidAtom { .. })),
         "an over-long module name must be refused, got {invalid:?}"
@@ -121,7 +126,8 @@ fn companion_writes_are_all_or_nothing_and_packaging_refuses_conflicts() {
         "a rejected companion set must not publish any stub"
     );
     fs::create_dir(ebin.join("second.beam")).expect("directory in a stub's place");
-    let blocked = write_companion_stubs_to_ebin(&ebin, &[companion("first"), companion("second")]);
+    let blocked =
+        write_companion_stubs_to_ebin(&ebin, None, &[companion("first"), companion("second")]);
     assert!(
         matches!(blocked, Err(CompanionBuildError::Io(_))),
         "a directory in a stub's place must be refused, got {blocked:?}"

@@ -81,6 +81,26 @@ pub enum CompanionBuildError {
         /// The application's existing `.beam` file.
         path: PathBuf,
     },
+    /// `ebin_dir` contained multiple `.app` descriptors without a target application filter.
+    #[error(
+        "ebin directory {dir} contains multiple .app descriptors ({found:?}); specify target_app to select which application owns the companion stubs"
+    )]
+    AmbiguousAppResource {
+        /// The inspected `ebin/` directory.
+        dir: PathBuf,
+        /// Sorted list of `.app` filenames found.
+        found: Vec<String>,
+    },
+    /// The target `.app` descriptor declared a different application name than requested.
+    #[error("application descriptor {path} declares application {actual:?}, expected {expected:?}")]
+    AppNameMismatch {
+        /// Path to the `.app` file.
+        path: PathBuf,
+        /// Expected application name.
+        expected: String,
+        /// Declared application name inside the `.app` file.
+        actual: String,
+    },
     /// Packaging the staged application failed.
     #[error("failed to pack application with companion stubs: {0}")]
     Pack(#[from] PackApplicationError),
@@ -133,10 +153,16 @@ pub fn synthesize_companion_beam(
     Ok(bytes)
 }
 
-/// Materializes companion `.beam` stubs into `ebin_dir`, updating any present
-/// `*.app` resource's `{modules, [...]}` list if the module is not yet listed.
+/// Materializes companion `.beam` stubs into `ebin_dir`, updating the matching
+/// `.app` resource's `{modules, [...]}` list if the module is not yet listed.
 ///
-/// Every stub is synthesized, every `.app` resource parsed, and every stub
+/// When `target_app` is `Some(app_name)`, only `ebin_dir/<app_name>.app` is
+/// inspected and updated (verifying its declared application name matches
+/// `app_name`). When `target_app` is `None`, at most one `*.app` file may
+/// exist in `ebin_dir`; multiple `*.app` files fail closed with
+/// [`CompanionBuildError::AmbiguousAppResource`].
+///
+/// Every stub is synthesized, the target `.app` resource parsed, and every stub
 /// destination checked to be absent or a regular file before the first write,
 /// so an invalid module, descriptor, or destination leaves `ebin_dir`
 /// untouched. A filesystem error during the writes themselves can still leave
@@ -148,10 +174,11 @@ pub fn synthesize_companion_beam(
 /// # Errors
 ///
 /// Returns [`CompanionBuildError`] on a repeated module name, synthesis,
-/// validation, `.app` parse, a stub destination that is not a regular file, or
-/// filesystem write failure.
+/// validation, ambiguous or mismatched `.app` resource, `.app` parse, a stub
+/// destination that is not a regular file, or filesystem read/write failure.
 pub fn write_companion_stubs_to_ebin(
     ebin_dir: &Path,
+    target_app: Option<&str>,
     modules: &[CompanionModuleInput],
 ) -> Result<Vec<PathBuf>, CompanionBuildError> {
     if modules.is_empty() {
@@ -166,13 +193,56 @@ pub fn write_companion_stubs_to_ebin(
     }
 
     std::fs::create_dir_all(ebin_dir)?;
-    let mut app_updates = Vec::new();
-    for entry in std::fs::read_dir(ebin_dir)? {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("app") {
-            continue;
+    let target_app_path: Option<PathBuf> = if let Some(expected_app) = target_app {
+        let candidate = ebin_dir.join(format!("{expected_app}.app"));
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.is_file() => Some(candidate),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} exists and is not a regular file", candidate.display()),
+                )
+                .into());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
         }
+    } else {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(ebin_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("app") {
+                found.push(path);
+            }
+        }
+        found.sort();
+        match found.len() {
+            0 => None,
+            1 => found.into_iter().next(),
+            _ => {
+                return Err(CompanionBuildError::AmbiguousAppResource {
+                    dir: ebin_dir.to_path_buf(),
+                    found: found
+                        .into_iter()
+                        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+                        .collect(),
+                });
+            }
+        }
+    };
+
+    let mut app_updates = Vec::new();
+    if let Some(path) = target_app_path {
         let mut app = parse_app_resource(&std::fs::read(&path)?)?;
+        if let Some(expected) = target_app
+            && app.name.as_str() != expected
+        {
+            return Err(CompanionBuildError::AppNameMismatch {
+                path,
+                expected: expected.to_owned(),
+                actual: app.name.as_str().to_owned(),
+            });
+        }
         let before = app.modules.len();
         for (name, _) in &stubs {
             if !app.modules.iter().any(|m| m.as_str() == *name) {
@@ -205,7 +275,11 @@ pub fn write_companion_stubs_to_ebin(
 
     let mut written = Vec::with_capacity(stubs.len());
     for ((_, bytes), beam_path) in stubs.iter().zip(beam_paths) {
-        let unchanged = std::fs::read(&beam_path).is_ok_and(|existing| existing == *bytes);
+        let unchanged = match std::fs::read(&beam_path) {
+            Ok(existing) => existing == *bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
         if !unchanged {
             std::fs::write(&beam_path, bytes)?;
         }
@@ -319,6 +393,6 @@ pub fn pack_application_with_companions(
     if has_priv {
         copy_dir_recursive(&priv_src, &staging.path().join("priv"))?;
     }
-    write_companion_stubs_to_ebin(&staging.path().join("ebin"), companions)?;
+    write_companion_stubs_to_ebin(&staging.path().join("ebin"), Some(name), companions)?;
     Ok(pack_application(name, version, staging.path())?)
 }

@@ -387,8 +387,22 @@ verify = "server"
         sim_json["settings"]["test.sim"]["value"][0]["chaos"],
         "net,vfs"
     );
+    assert_eq!(
+        sim_json["settings"]["test.sim"]["source"],
+        "base:dreamvm.toml"
+    );
+
+    let sim_cfg_overlay = dreamvm_cli()
+        .current_dir(&empty_cwd)
+        .args(["config", "effective", "--json", "--config"])
+        .arg(&sim_cfg)
+        .output()
+        .unwrap();
+    assert!(sim_cfg_overlay.status.success());
+    let sim_overlay_json: serde_json::Value =
+        serde_json::from_slice(&sim_cfg_overlay.stdout).unwrap();
     assert!(
-        sim_json["settings"]["test.sim"]["source"]
+        sim_overlay_json["settings"]["test.sim"]["source"]
             .as_str()
             .unwrap()
             .starts_with("runtime-file:")
@@ -405,8 +419,9 @@ verify = "server"
     assert!(sim_tbl.contains("test.sim"), "table:\n{sim_tbl}");
     assert!(sim_tbl.contains("module=cluster_sim"), "table:\n{sim_tbl}");
 
-    // Explicit `--manifest FILE` AND `DREAMVM_CONFIG=FILE` behave identically and are
-    // not blocked by an unrelated malformed CWD `dreamvm.toml`:
+    // Explicit `--manifest FILE` and `DREAMVM_MANIFEST=FILE` replace CWD `dreamvm.toml`
+    // discovery (so a broken CWD manifest is not read), while `DREAMVM_CONFIG=FILE` layers
+    // at Rung 3 on top of CWD `dreamvm.toml` and therefore surfaces the malformed CWD file:
     let dirty_cwd = dir.path().join("dirty_cwd");
     std::fs::create_dir_all(&dirty_cwd).unwrap();
     std::fs::create_dir_all(dirty_cwd.join(".git")).unwrap();
@@ -422,15 +437,23 @@ verify = "server"
 
     dreamvm_cli()
         .current_dir(&dirty_cwd)
-        .env("DREAMVM_CONFIG", &standalone)
+        .env("DREAMVM_MANIFEST", &standalone)
         .args(["config", "check"])
         .assert()
         .success()
         .stdout(predicate::str::contains("project=standalone_ok"));
 
-    // Explicit `--manifest /path/settings.toml` and `DREAMVM_CONFIG=/path/settings.toml` invoked
-    // inside a valid project subdirectory (`nested` under `repo` where `repo/dreamvm.toml` sets
-    // `name = "upward_service"` and `[node.tls]`) NEVER walk upward or inherit parent settings:
+    dreamvm_cli()
+        .current_dir(&dirty_cwd)
+        .env("DREAMVM_CONFIG", &standalone)
+        .args(["config", "check"])
+        .assert()
+        .code(2);
+
+    // Explicit `--manifest /path/settings.toml` and `DREAMVM_MANIFEST=/path/settings.toml`
+    // invoked inside a valid project subdirectory (`nested` under `repo` where `repo/dreamvm.toml`
+    // sets `name = "upward_service"` and `[node.tls]`) replace upward discovery, whereas
+    // `DREAMVM_CONFIG=/path/settings.toml` layers Rung 3 overrides on top of `repo/dreamvm.toml`:
     let minimal_settings = dir.path().join("settings.toml");
     std::fs::write(&minimal_settings, "[vm]\nschedulers = 3\n").unwrap();
 
@@ -450,6 +473,26 @@ verify = "server"
     assert!(sub_cli_json["settings"]["node.tls.cert"]["value"].is_null());
     assert_eq!(sub_cli_json["settings"]["vm.schedulers"]["value"], 3);
 
+    let sub_manifest_env_eff = dreamvm_cli()
+        .current_dir(&nested)
+        .env("DREAMVM_MANIFEST", &minimal_settings)
+        .args(["config", "effective", "--json"])
+        .output()
+        .unwrap();
+    assert!(sub_manifest_env_eff.status.success());
+    let sub_manifest_env_json: serde_json::Value =
+        serde_json::from_slice(&sub_manifest_env_eff.stdout).unwrap();
+    assert!(sub_manifest_env_json["settings"]["project.name"]["value"].is_null());
+    assert_eq!(
+        sub_manifest_env_json["settings"]["project.name"]["source"],
+        "default"
+    );
+    assert!(sub_manifest_env_json["settings"]["node.tls.cert"]["value"].is_null());
+    assert_eq!(
+        sub_manifest_env_json["settings"]["vm.schedulers"]["value"],
+        3
+    );
+
     let sub_env_eff = dreamvm_cli()
         .current_dir(&nested)
         .env("DREAMVM_CONFIG", &minimal_settings)
@@ -458,13 +501,26 @@ verify = "server"
         .unwrap();
     assert!(sub_env_eff.status.success());
     let sub_env_json: serde_json::Value = serde_json::from_slice(&sub_env_eff.stdout).unwrap();
-    assert!(sub_env_json["settings"]["project.name"]["value"].is_null());
+    assert_eq!(
+        sub_env_json["settings"]["project.name"]["value"],
+        "upward_service"
+    );
     assert_eq!(
         sub_env_json["settings"]["project.name"]["source"],
-        "default"
+        "base:dreamvm.toml"
     );
-    assert!(sub_env_json["settings"]["node.tls.cert"]["value"].is_null());
+    assert!(
+        sub_env_json["settings"]["node.tls.cert"]["value"]
+            .as_str()
+            .is_some()
+    );
     assert_eq!(sub_env_json["settings"]["vm.schedulers"]["value"], 3);
+    assert!(
+        sub_env_json["settings"]["vm.schedulers"]["source"]
+            .as_str()
+            .unwrap()
+            .starts_with("runtime-file:")
+    );
 
     // `dreamvm build` discovers `dreamvm.toml` upward from a subdirectory and honors
     // `DREAMVM_CONFIG` when CWD has no `dreamvm.toml`:
@@ -835,10 +891,18 @@ fn config_check_and_effective_select_files_like_build() {
         .code(2)
         .stderr(predicate::str::contains("missing.toml"));
 
-    // The flag wins over `DREAMVM_CONFIG`, as for `dreamvm build`:
+    // `--config` overrides `DREAMVM_CONFIG`, and `--manifest` overrides `DREAMVM_MANIFEST`:
     dreamvm_cli()
         .current_dir(&proj)
         .env("DREAMVM_CONFIG", "missing.toml")
+        .args(["config", "effective", "--json", "--config"])
+        .arg(&settings)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"from_settings\""));
+    dreamvm_cli()
+        .current_dir(&proj)
+        .env("DREAMVM_MANIFEST", "missing.toml")
         .args(["config", "effective", "--json", "--manifest"])
         .arg(&settings)
         .assert()

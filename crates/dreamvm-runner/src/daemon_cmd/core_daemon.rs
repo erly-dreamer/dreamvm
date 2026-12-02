@@ -177,7 +177,7 @@ fn run_core_node_inner(
         ),
     ));
 
-    let (code_path, otp_root_str) = build_core_daemon_code_path(
+    let (code_path, otp_root_str, elixir_present) = build_core_daemon_code_path(
         &args,
         &config,
         effective_vm_args,
@@ -355,10 +355,12 @@ fn run_core_node_inner(
 
     let tokio_handle = runtime.handle().clone();
     let break_mode = vm_flags.break_mode;
-    // Set by `SIGTERM` or `SIGINT` to end the serve loop.
+    // Set by `SIGTERM` or `SIGINT` to end the serve loop (or cancel pre-boot cleanly).
     let stop_flag = Arc::new(AtomicBool::new(false));
     set_boot_sigterm(BootSigterm {
         code_server: Arc::downgrade(&vm.code_server()),
+        boot_stop: Arc::clone(&stop_flag),
+        dir: Arc::downgrade(vm.dir()),
         unreceived: if daemon {
             UnreceivedSigterm::Stop {
                 stop_flag: Arc::clone(&stop_flag),
@@ -606,12 +608,14 @@ fn run_core_node_inner(
     };
 
     // An Elixir VM finds the public `DreamVM` modules whichever Elixir it
-    // runs; they load on first use, as `-pz` code does.
-    if init_flag_groups(&boot_args)
-        .0
-        .iter()
-        .any(|(flag, _)| flag == "elixir_root")
-    {
+    // runs (embedded archive, `DREAMVM_ELIXIR_ROOT`, `[toolchain] elixir_root`,
+    // or `-elixir_root`); they load on first use, as `-pz` code does.
+    let has_elixir_support = elixir_present
+        || init_flag_groups(&boot_args)
+            .0
+            .iter()
+            .any(|(flag, _)| flag == "elixir_root");
+    if has_elixir_support {
         let ebin = dreamvm_host_runtime::add_elixir_support_path(
             &mut vm
                 .code_path_handle()
@@ -624,6 +628,14 @@ fn run_core_node_inner(
                 &["-pz".to_owned(), ebin.to_string_lossy().into_owned()],
             );
         }
+    }
+    if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+        abort_and_join_task(runtime, health_listener);
+        #[cfg(feature = "distribution")]
+        {
+            let _ = runtime.block_on(hooks.node.finish_shutdown());
+        }
+        return Ok(EXIT_SUCCESS);
     }
     let (init_flags, plain_args) = init_flag_groups(&boot_args);
     vm.set_init_args(init_flags, plain_args);
@@ -832,7 +844,7 @@ fn build_core_daemon_code_path(
     has_release_layout: bool,
     bundle: &RuntimeBundle,
     env_tuples: &[EnvTuple],
-) -> Result<(CodePath, String), DaemonError> {
+) -> Result<(CodePath, String, bool), DaemonError> {
     let mut pa: Vec<PathBuf> = Vec::new();
     let mut pz: Vec<PathBuf> = Vec::new();
 
@@ -944,7 +956,7 @@ fn build_core_daemon_code_path(
         }
     }
 
-    append_elixir_paths(
+    let elixir_present = append_elixir_paths(
         &mut entries,
         config.toolchain_elixir_root.as_deref(),
         bundle,
@@ -968,7 +980,7 @@ fn build_core_daemon_code_path(
         "dreamvm daemon: code path = {} ebin dir(s) (on-demand loading enabled)",
         path.get_path().len()
     );
-    Ok((path, otp_root_str))
+    Ok((path, otp_root_str, elixir_present))
 }
 
 /// Install the per-VM settings the emulator flags select, as `erl_init.c`
@@ -1469,18 +1481,18 @@ pub(super) fn resolve_otp_source_opt(
         return Ok(OtpSource::OnDisk(abs));
     }
 
-    if let Ok(root) = std::env::var("DREAMVM_OTP_ROOT")
-        && !root.is_empty()
-    {
-        let p = PathBuf::from(&root);
+    if let Some(raw_root) = std::env::var_os("DREAMVM_OTP_ROOT").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(&raw_root);
         if !p.is_dir() {
             return Err(DaemonError::usage(format!(
-                "DREAMVM_OTP_ROOT is set but is not a directory: {root}"
+                "DREAMVM_OTP_ROOT is set but is not a directory: {}",
+                p.display()
             )));
         }
         if !dreamvm_host_runtime::toolchain_discovery::is_valid_otp_root(&p) {
             return Err(DaemonError::usage(format!(
-                "DREAMVM_OTP_ROOT is not a valid OTP installation root (missing lib/kernel-*/ebin and lib/stdlib-*/ebin): {root}"
+                "DREAMVM_OTP_ROOT is not a valid OTP installation root (missing lib/kernel-*/ebin and lib/stdlib-*/ebin): {}",
+                p.display()
             )));
         }
         let abs = std::path::absolute(&p).unwrap_or(p);
@@ -1524,16 +1536,18 @@ pub(super) fn otp_lib_ebins_on_disk(root: &Path) -> Option<Vec<PathBuf>> {
     Some(ebins)
 }
 
-pub(super) fn append_elixir_paths(
+pub(crate) fn append_elixir_paths(
     entries: &mut Vec<PathBuf>,
     config_elixir_root: Option<&Path>,
     bundle: &RuntimeBundle,
-) -> Result<(), DaemonError> {
+) -> Result<bool, DaemonError> {
     if let Some(raw_env) = std::env::var_os("DREAMVM_ELIXIR_ROOT").filter(|v| !v.is_empty()) {
-        let raw_str = raw_env
-            .into_string()
-            .map_err(|_| DaemonError::usage("DREAMVM_ELIXIR_ROOT must be valid UTF-8"))?;
-        let env_root = PathBuf::from(dreamvm_host_runtime::config::substitute_env_vars(&raw_str));
+        let env_root = match raw_env.into_string() {
+            Ok(raw_str) => {
+                PathBuf::from(dreamvm_host_runtime::config::substitute_env_vars(&raw_str))
+            }
+            Err(non_utf8) => PathBuf::from(non_utf8),
+        };
         if !dreamvm_host_runtime::toolchain_discovery::is_valid_elixir_root(&env_root) {
             return Err(DaemonError::load(format!(
                 "DREAMVM_ELIXIR_ROOT is not a valid Elixir installation root (missing lib/elixir/ebin): {}",
@@ -1547,7 +1561,7 @@ pub(super) fn append_elixir_paths(
                 }
             }
         }
-        return Ok(());
+        return Ok(true);
     }
     if let Some(cfg_root) = config_elixir_root {
         if !dreamvm_host_runtime::toolchain_discovery::is_valid_elixir_root(cfg_root) {
@@ -1563,17 +1577,17 @@ pub(super) fn append_elixir_paths(
                 }
             }
         }
-        return Ok(());
+        return Ok(true);
     }
     let Some(elixir) = bundle.elixir_archive() else {
-        return Ok(());
+        return Ok(false);
     };
     for ebin in elixir.lib_ebin_dirs() {
         if !entries.contains(&ebin) {
             entries.push(ebin);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn augment_run_code_path_with_otp_libs(

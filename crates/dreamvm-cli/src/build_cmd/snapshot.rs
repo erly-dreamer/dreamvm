@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use dreamvm_build::capture_bundle_snapshot_with_support;
+use dreamvm_build::snapshot::capture_bundle_snapshot_with_support;
 use dreamvm_core_code::{
     ApplicationBundle, EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedApplication,
     EmbeddedArchive, RuntimeBundle, RuntimeProfile,

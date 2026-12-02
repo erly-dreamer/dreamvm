@@ -8,11 +8,13 @@ use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::process::Command;
 
-use dreamvm_build::{
-    AotBuildMode, AppArchiveInput, ShakeMode, ShakeRoots, build_bundle_aot_frozen_atoms,
-    capture_bundle_snapshot, compile_bundle_aot_objects, emit_aot_build_rs, emit_aot_modules_rs,
-    emit_aot_modules_rs_with_frozen_atoms, pack_application, shake_bundle_archives,
+use dreamvm_build::aot::{
+    AotBuildMode, build_bundle_aot_frozen_atoms, compile_bundle_aot_objects, emit_aot_build_rs,
+    emit_aot_modules_rs, emit_aot_modules_rs_with_frozen_atoms,
 };
+use dreamvm_build::pack_application;
+use dreamvm_build::shake::{AppArchiveInput, ShakeMode, ShakeRoots, shake_bundle_archives};
+use dreamvm_build::snapshot::capture_bundle_snapshot;
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeProfile};
 use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_beam::ParsedBeam;

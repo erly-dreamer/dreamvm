@@ -33,7 +33,7 @@ use core_daemon::{
     resolve_otp_source_opt, resolved_async_threads, validate_preboot_vm_flags,
 };
 pub(crate) use core_daemon::{
-    augment_run_code_path_with_otp_libs, halt_code_for_exit, path_candidates,
+    append_elixir_paths, augment_run_code_path_with_otp_libs, halt_code_for_exit, path_candidates,
     resolve_run_vm_settings, run_boot_args,
 };
 use erlexec::{
@@ -199,8 +199,17 @@ impl ErlCommand {
 /// Options shared by `dreamvm daemon` and `dreamvm erl`.
 #[derive(Args, Debug, Default)]
 pub struct DaemonArgs {
-    /// Path to a `dreamvm.toml` VM-config file. If omitted, DREAM uses
-    /// `DREAMVM_CONFIG` when set, else `dreamvm.toml` in the current directory when present.
+    /// Path to a project `dreamvm.toml` manifest (Rung 7 base file; replaces
+    /// automatic discovery of `dreamvm.toml` in the current directory).
+    #[arg(
+        long = "manifest",
+        visible_alias = "manifest-path",
+        value_name = "FILE"
+    )]
+    pub manifest: Option<PathBuf>,
+
+    /// Path to an operator runtime configuration overlay (Rung 3; overrides
+    /// `DREAMVM_CONFIG` and layers over any discovered or `--manifest` file).
     #[arg(long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
 

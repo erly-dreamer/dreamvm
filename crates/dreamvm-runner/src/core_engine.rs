@@ -977,6 +977,38 @@ fn run_cmd_on_core_vm_inner(
         }
     }
 
+    let mut boot_args = boot_args;
+    let mut elixir_entries: Vec<std::path::PathBuf> = Vec::new();
+    let elixir_from_env_or_bundle = match daemon_cmd::append_elixir_paths(
+        &mut elixir_entries,
+        vm_config.toolchain_elixir_root.as_deref(),
+        bundle,
+    ) {
+        Ok(present) => present,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    if !elixir_entries.is_empty() {
+        code_path.add_paths(elixir_entries);
+    }
+    let elixir_present = elixir_from_env_or_bundle
+        || boot_args
+            .as_ref()
+            .is_some_and(|args| args.iter().any(|a| a == "-elixir_root"))
+        || matches!(
+            code_path.resolve_module_name_cow("Elixir.Enum"),
+            Ok(Some(_))
+        );
+    if elixir_present
+        && let Some(ebin) = dreamvm_host_runtime::add_elixir_support_path(&mut code_path)
+        && let Some(args) = boot_args.as_mut()
+    {
+        args.push("-pz".to_owned());
+        args.push(ebin.to_string_lossy().into_owned());
+    }
+
     let mut vm = match build_core_vm_configured(
         mode,
         vm_settings.scheduler_total,

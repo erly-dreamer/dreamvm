@@ -102,7 +102,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 /// node must say so rather than appear to work.
 #[cfg(not(unix))]
 pub(super) fn run(_args: &[String]) -> ExitCode {
-    eprintln!("dream: heart: the watchdog is only supported on Unix");
+    eprintln!("dreamvm: heart: the watchdog is only supported on Unix");
     ExitCode::FAILURE
 }
 

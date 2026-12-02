@@ -34,7 +34,9 @@ use std::path::Path;
 
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{
-    APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, RuntimeProfile, validate_application_archive,
+    APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, MAX_APPLICATION_FILE_BYTES,
+    MAX_APPLICATION_TOTAL_BYTES, MAX_ARCHIVE_ENTRY_BYTES, RuntimeProfile,
+    validate_application_archive,
 };
 use dreamvm_core_word::AtomTable;
 use erly_beam::disasm::{ExecutableTables, disassemble_executable};
@@ -150,6 +152,17 @@ pub enum ShakeError {
         /// Archive label.
         archive: String,
         /// Archive member path of the `.boot` file.
+        entry: String,
+        /// Underlying decode error.
+        detail: String,
+    },
+    /// An `.app` application descriptor could not be decoded, so its
+    /// `{mod, ...}` callback and dependency roots are unknown.
+    #[error("cannot read the application descriptor {entry} in {archive}: {detail}")]
+    UnreadableApp {
+        /// Archive label.
+        archive: String,
+        /// Archive member path of the `.app` file.
         entry: String,
         /// Underlying decode error.
         detail: String,
@@ -281,40 +294,84 @@ struct ScannedBeam {
     referenced_atoms: Vec<String>,
 }
 
+/// Maximum aggregate uncompressed bytes admitted when reading a runtime ZIP (`otp.zip`/`elixir.zip`).
+const MAX_RUNTIME_ARCHIVE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 struct RawZipEntry {
     name: String,
+    is_dir: bool,
     compression: zip::CompressionMethod,
     mode: u32,
     bytes: Vec<u8>,
+    parsed_module_name: Option<String>,
 }
 
-fn read_zip_entries(label: &str, zip_bytes: &[u8]) -> Result<Vec<RawZipEntry>, ShakeError> {
+fn read_zip_entries(
+    label: &str,
+    zip_bytes: &[u8],
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<RawZipEntry>, ShakeError> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| ShakeError::ArchiveRead {
             archive: label.to_owned(),
             detail: e.to_string(),
         })?;
     let mut out = Vec::with_capacity(archive.len());
+    let mut total_uncompressed = 0_u64;
     for idx in 0..archive.len() {
-        let mut file = archive.by_index(idx).map_err(|e| ShakeError::ArchiveRead {
+        let file = archive.by_index(idx).map_err(|e| ShakeError::ArchiveRead {
             archive: label.to_owned(),
             detail: e.to_string(),
         })?;
         let name = file.name().to_owned();
+        let is_dir = file.is_dir();
         let compression = file.compression();
         let mode = file.unix_mode().unwrap_or(APPLICATION_FILE_MODE);
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| ShakeError::ArchiveRead {
-                archive: label.to_owned(),
-                detail: e.to_string(),
-            })?;
+        if !is_dir {
+            if file.size() > max_entry_bytes {
+                return Err(ShakeError::ArchiveRead {
+                    archive: label.to_owned(),
+                    detail: format!(
+                        "entry {name:?} declares {} uncompressed bytes (limit {max_entry_bytes})",
+                        file.size()
+                    ),
+                });
+            }
+            let mut limited = file.take(max_entry_bytes.saturating_add(1));
+            limited
+                .read_to_end(&mut bytes)
+                .map_err(|e| ShakeError::ArchiveRead {
+                    archive: label.to_owned(),
+                    detail: e.to_string(),
+                })?;
+            if bytes.len() as u64 > max_entry_bytes {
+                return Err(ShakeError::ArchiveRead {
+                    archive: label.to_owned(),
+                    detail: format!(
+                        "entry {name:?} exceeds uncompressed byte limit ({max_entry_bytes} bytes)"
+                    ),
+                });
+            }
+            total_uncompressed = total_uncompressed
+                .checked_add(bytes.len() as u64)
+                .filter(|&sum| sum <= max_total_bytes)
+                .ok_or_else(|| ShakeError::ArchiveRead {
+                    archive: label.to_owned(),
+                    detail: format!(
+                        "archive exceeds total uncompressed byte limit ({max_total_bytes} bytes)"
+                    ),
+                })?;
+        }
         out.push(RawZipEntry {
             name,
+            is_dir,
             compression,
             mode,
             bytes,
+            parsed_module_name: None,
         });
     }
     Ok(out)
@@ -706,6 +763,15 @@ fn repack_runtime_zip(label: &str, entries: &[RawZipEntry]) -> Result<Vec<u8>, S
             .unix_permissions(entry.mode)
             .last_modified_time(timestamp)
             .large_file(entry.bytes.len() as u64 >= u64::from(u32::MAX));
+        if entry.is_dir {
+            writer
+                .add_directory(&entry.name, opts)
+                .map_err(|e| ShakeError::ArchiveWrite {
+                    archive: label.to_owned(),
+                    detail: e.to_string(),
+                })?;
+            continue;
+        }
         writer
             .start_file(&entry.name, opts)
             .map_err(|e| ShakeError::ArchiveWrite {
@@ -755,14 +821,29 @@ pub fn shake_bundle_archives(
 
     let mut app_entries_vec: Vec<Vec<RawZipEntry>> = Vec::with_capacity(apps.len());
     for app in apps {
-        app_entries_vec.push(read_zip_entries(&app.name, &app.zip_bytes)?);
+        app_entries_vec.push(read_zip_entries(
+            &app.name,
+            &app.zip_bytes,
+            MAX_APPLICATION_FILE_BYTES,
+            MAX_APPLICATION_TOTAL_BYTES,
+        )?);
     }
-    let otp_entries = match otp_zip {
-        Some(b) => Some(read_zip_entries("otp.zip", b)?),
+    let mut otp_entries = match otp_zip {
+        Some(b) => Some(read_zip_entries(
+            "otp.zip",
+            b,
+            MAX_ARCHIVE_ENTRY_BYTES,
+            MAX_RUNTIME_ARCHIVE_TOTAL_BYTES,
+        )?),
         None => None,
     };
-    let elixir_entries = match elixir_zip {
-        Some(b) => Some(read_zip_entries("elixir.zip", b)?),
+    let mut elixir_entries = match elixir_zip {
+        Some(b) => Some(read_zip_entries(
+            "elixir.zip",
+            b,
+            MAX_ARCHIVE_ENTRY_BYTES,
+            MAX_RUNTIME_ARCHIVE_TOTAL_BYTES,
+        )?),
         None => None,
     };
 
@@ -782,9 +863,19 @@ pub fn shake_bundle_archives(
     for (app_idx, app) in apps.iter().enumerate() {
         let app_res_path = format!("ebin/{}.app", app.name);
         let mut parsed_app = None;
-        for entry in &app_entries_vec[app_idx] {
+        for entry in &mut app_entries_vec[app_idx] {
+            if entry.is_dir {
+                continue;
+            }
             if entry.name == app_res_path {
-                parsed_app = parse_app_resource(&entry.bytes).ok();
+                let res = parse_app_resource(&entry.bytes).map_err(|error| {
+                    ShakeError::UnreadableApp {
+                        archive: app.name.clone(),
+                        entry: entry.name.clone(),
+                        detail: error.to_string(),
+                    }
+                })?;
+                parsed_app = Some(res);
             } else if crate::archive::is_module_path(&entry.name) {
                 let sc =
                     scan_beam_dependencies(&entry.bytes, Some(&app.name)).map_err(|detail| {
@@ -794,6 +885,7 @@ pub fn shake_bundle_archives(
                             detail,
                         }
                     })?;
+                entry.parsed_module_name = Some(sc.module_name.clone());
                 bundled_modules.push(sc.module_name.clone());
                 scanned_by_mod
                     .entry(sc.module_name.clone())
@@ -805,13 +897,16 @@ pub fn shake_bundle_archives(
     }
 
     for (rt_label, rt_entries) in [
-        ("otp.zip", otp_entries.as_deref()),
-        ("elixir.zip", elixir_entries.as_deref()),
+        ("otp.zip", otp_entries.as_deref_mut()),
+        ("elixir.zip", elixir_entries.as_deref_mut()),
     ] {
         let Some(rt_entries) = rt_entries else {
             continue;
         };
-        for entry in rt_entries {
+        for entry in rt_entries.iter() {
+            if entry.is_dir {
+                continue;
+            }
             let ext = Path::new(&entry.name)
                 .extension()
                 .and_then(|s| s.to_str())
@@ -842,15 +937,24 @@ pub fn shake_bundle_archives(
                 }
             } else if let Some((ebin, file)) = ebin_member
                 && file.ends_with(".app")
-                && let Ok(app_res) = parse_app_resource(&entry.bytes)
             {
+                let app_res = parse_app_resource(&entry.bytes).map_err(|error| {
+                    ShakeError::UnreadableApp {
+                        archive: rt_label.to_owned(),
+                        entry: entry.name.clone(),
+                        detail: error.to_string(),
+                    }
+                })?;
                 ebin_owners.insert(ebin.to_owned(), app_res.name.as_str().to_owned());
                 runtime_apps.insert(app_res.name.as_str().to_owned(), app_res);
             }
         }
         // Modules are scanned once every descriptor is known, since archive
         // order says nothing about where an ebin's `.app` file appears.
-        for entry in rt_entries {
+        for entry in rt_entries.iter_mut() {
+            if entry.is_dir {
+                continue;
+            }
             let Some((ebin, file)) = runtime_ebin_member(&entry.name) else {
                 continue;
             };
@@ -865,6 +969,7 @@ pub fn shake_bundle_archives(
                     detail,
                 }
             })?;
+            entry.parsed_module_name = Some(sc.module_name.clone());
             if entry.compression == zip::CompressionMethod::Stored {
                 stored_runtime_modules.push(sc.module_name.clone());
             }
@@ -992,7 +1097,7 @@ pub fn shake_bundle_archives(
     if let Some(entry) = roots.entry_module {
         seed_module(entry, &scanned_by_mod, &mut reachable, &mut queue);
     }
-    let mut any_explicit_app_root = !keep_modules.is_empty();
+    let mut any_explicit_app_root = roots.entry_module.is_some() || !keep_modules.is_empty();
     for parsed_opt in bundled_apps_parsed.iter().flatten() {
         if let Some(ref mc) = parsed_opt.mod_callback {
             any_explicit_app_root = true;
@@ -1139,17 +1244,19 @@ pub fn shake_bundle_archives(
                 orig_app_entry = Some((entry.compression, entry.bytes.clone()));
                 continue;
             }
-            if crate::archive::is_module_path(&entry.name) {
+            if !entry.is_dir && crate::archive::is_module_path(&entry.name) {
                 app_mods_before += 1;
-                let stem = Path::new(&entry.name)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if !reachable.contains(stem) {
+                let mod_name = entry.parsed_module_name.as_deref().unwrap_or_else(|| {
+                    Path::new(&entry.name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                });
+                if !reachable.contains(mod_name) {
                     continue;
                 }
                 app_mods_after += 1;
-                surviving_mod_names.insert(stem.to_owned());
+                surviving_mod_names.insert(mod_name.to_owned());
                 let payload = if mode == ShakeMode::Deep {
                     let (shaken_bytes, c_strip) =
                         shake_single_beam_deep(&entry.bytes, retain_macro_dbgi);
@@ -1159,7 +1266,7 @@ pub fn shake_bundle_archives(
                     entry.bytes.clone()
                 };
                 new_entries.push((entry.name.clone(), entry.compression, payload));
-            } else {
+            } else if !entry.is_dir {
                 new_entries.push((entry.name.clone(), entry.compression, entry.bytes.clone()));
             }
         }
@@ -1206,25 +1313,30 @@ pub fn shake_bundle_archives(
         let mut pending_app_files: Vec<(usize, String)> = Vec::new();
 
         for mut entry in entries {
+            if entry.is_dir {
+                kept.push(entry);
+                continue;
+            }
             let (ebin, file) = runtime_ebin_member(&entry.name)
                 .map(|(ebin, file)| (ebin.to_owned(), file.to_owned()))
                 .unwrap_or_default();
             if let Some(stem) = module_stem(&file) {
                 total_modules_before += 1;
+                let mod_name = entry.parsed_module_name.as_deref().unwrap_or(stem);
                 // Retain every `Stored` BEAM member (e.g. `no_dot_erlang.boot` `primLoad`
                 // modules): the boot-set contract needs them, and step 3 rooted them so their
                 // references survive too. This retention is necessary but
                 // not sufficient on its own; the embedding build path re-classifies the
                 // configured archive separately (`classify_otp_archive_policy`).
                 let is_stored_boot = entry.compression == zip::CompressionMethod::Stored;
-                if !is_stored_boot && !reachable.contains(stem) {
+                if !is_stored_boot && !reachable.contains(mod_name) {
                     continue;
                 }
                 total_modules_after += 1;
                 surviving_by_ebin
                     .entry(ebin)
                     .or_default()
-                    .insert(stem.to_owned());
+                    .insert(mod_name.to_owned());
                 if mode == ShakeMode::Deep {
                     let (shaken_bytes, c_strip) =
                         shake_single_beam_deep(&entry.bytes, retain_macro_dbgi);

@@ -38,8 +38,11 @@ pub(crate) const LIVEVIEW_ADAPTER_BEAM: &[u8] =
 
 /// A loaded `dreamvm.toml` project.
 pub(crate) struct Project {
-    /// Absolute path of the `dreamvm.toml` (or explicit runtime config) file.
+    /// Absolute path of the `dreamvm.toml` (or standalone runtime config) file.
     pub manifest_path: PathBuf,
+    /// Absolute path of the explicit Rung 3 runtime configuration overlay
+    /// (`--config` / `DREAMVM_CONFIG`), when one was applied.
+    pub runtime_config_path: Option<PathBuf>,
     /// Absolute directory that relative manifest paths resolve against.
     pub dir: PathBuf,
     /// Resolved configuration for the selected subcommand and profile.
@@ -100,14 +103,15 @@ impl Project {
     /// Returns a message when a named manifest is missing or any configuration
     /// layer fails to parse or validate.
     pub(crate) fn discover(
-        explicit: Option<&Path>,
+        manifest: Option<&Path>,
+        config: Option<&Path>,
         profile: Option<&str>,
         locked: bool,
         subcommand: SubcommandKind,
     ) -> Result<Option<Self>, String> {
         let cwd = std::env::current_dir()
             .map_err(|error| format!("cannot read the current directory: {error}"))?;
-        Self::discover_in(&cwd, explicit, profile, locked, subcommand)
+        Self::discover_in(&cwd, manifest, config, profile, locked, subcommand)
     }
 
     /// [`Project::discover`] walking upward from `start_dir` instead of the
@@ -118,7 +122,8 @@ impl Project {
     /// As [`Project::discover`].
     pub(crate) fn discover_in(
         start_dir: &Path,
-        explicit: Option<&Path>,
+        manifest: Option<&Path>,
+        config: Option<&Path>,
         profile: Option<&str>,
         locked: bool,
         subcommand: SubcommandKind,
@@ -126,7 +131,8 @@ impl Project {
         let env = UnifiedEnvOverrides::from_process_env().map_err(|error| error.to_string())?;
         let cli = UnifiedCliOverrides {
             profile: profile.map(str::to_owned),
-            config_path: explicit.map(Path::to_path_buf),
+            manifest_path: manifest.map(Path::to_path_buf),
+            config_path: config.map(Path::to_path_buf),
             locked,
             ..UnifiedCliOverrides::default()
         };
@@ -137,8 +143,10 @@ impl Project {
             return Ok(None);
         };
         let (dir, resolved) = (loaded.dir, loaded.resolved);
+        let runtime_config_path = resolved.runtime_config_path.clone();
         Ok(Some(Self {
             manifest_path,
+            runtime_config_path,
             dir,
             resolved,
             locked,
@@ -394,7 +402,7 @@ impl Project {
             }
             let modules =
                 crate::companion_discovery::discover_companion_modules(companions, &roots)?;
-            dreamvm_build::write_companion_stubs_to_ebin(&ebin, &modules)
+            dreamvm_build::companion_stubs::write_companion_stubs_to_ebin(&ebin, None, &modules)
                 .map_err(|error| format!("cannot write companion modules: {error}"))?;
             wrote = true;
         }
@@ -416,7 +424,8 @@ impl Project {
     }
 
     /// Environment a child process needs to reproduce this project's context:
-    /// `DREAMVM_CONFIG`, `DREAMVM_PROFILE`, `DREAMVM_PROJECT_LOCKED`,
+    /// `DREAMVM_MANIFEST`, optional `DREAMVM_CONFIG` (only when a Rung 3
+    /// runtime overlay is active), `DREAMVM_PROFILE`, `DREAMVM_PROJECT_LOCKED`,
     /// `DREAMVM_BEAM_LIB_DIRS`, configured runtime roots, and preloaded leaf
     /// crates. Mix children also need [`NativePrep::mix_env`].
     pub(crate) fn child_env(
@@ -426,11 +435,17 @@ impl Project {
     ) -> Vec<(String, OsString)> {
         let mut envs = vec![
             (
-                "DREAMVM_CONFIG".to_owned(),
+                "DREAMVM_MANIFEST".to_owned(),
                 self.manifest_path.clone().into_os_string(),
             ),
             ("DREAMVM_PROFILE".to_owned(), OsString::from(self.profile())),
         ];
+        if let Some(ref config_path) = self.runtime_config_path {
+            envs.push((
+                "DREAMVM_CONFIG".to_owned(),
+                config_path.clone().into_os_string(),
+            ));
+        }
         if self.locked {
             envs.push(("DREAMVM_PROJECT_LOCKED".to_owned(), OsString::from("1")));
         }
@@ -643,11 +658,33 @@ pub(crate) fn compile_beam_projects(
 }
 
 fn uses_liveview(leaf: &DiscoveredLeafCrate) -> bool {
-    std::fs::read_to_string(&leaf.manifest_path)
-        .ok()
-        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
-        .and_then(|doc| doc.get("dependencies").cloned())
-        .is_some_and(|deps| deps.get("dreamvm-liveview").is_some())
+    let Ok(raw) = std::fs::read_to_string(&leaf.manifest_path) else {
+        return false;
+    };
+    let Ok(doc) = toml::from_str::<toml::Table>(&raw) else {
+        return false;
+    };
+    let pkg_dir = leaf
+        .manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let (ws_deps, workspace_root) =
+        match dreamvm_host_runtime::dev_reload::cargo_workspace(&leaf.manifest_path) {
+            Ok(ws) => (ws.dependencies, ws.root),
+            Err(_) => (toml::Table::new(), pkg_dir.to_path_buf()),
+        };
+    dreamvm_host_runtime::dev_reload::sdk_dependencies(&doc, pkg_dir, &ws_deps, &workspace_root)
+        .dreamvm_liveview
+}
+
+/// Apply resolved project environment variables to a child command, clearing
+/// any inherited ambient `DREAMVM_CONFIG` when `envs` carries no Rung 3
+/// runtime overlay.
+pub(crate) fn apply_child_env(command: &mut Command, envs: &[(String, OsString)]) {
+    if !envs.iter().any(|(k, _)| k == "DREAMVM_CONFIG") {
+        command.env_remove("DREAMVM_CONFIG");
+    }
+    command.envs(envs.iter().map(|(k, v)| (k, v)));
 }
 
 /// A `dreamvm` command (this executable) running in `dir` with `envs`.
@@ -655,9 +692,8 @@ pub(crate) fn self_command(dir: &Path, envs: &[(String, OsString)]) -> Result<Co
     let exe = std::env::current_exe()
         .map_err(|error| format!("cannot locate this executable: {error}"))?;
     let mut command = Command::new(exe);
-    command
-        .current_dir(dir)
-        .envs(envs.iter().map(|(k, v)| (k, v)));
+    command.current_dir(dir);
+    apply_child_env(&mut command, envs);
     Ok(command)
 }
 
@@ -682,9 +718,8 @@ fn run_mix(
     let mut command = match &project.tool {
         Some(tool) => {
             let mut command = Command::new(tool);
-            command
-                .current_dir(&project.dir)
-                .envs(envs.iter().map(|(k, v)| (k, v)));
+            command.current_dir(&project.dir);
+            apply_child_env(&mut command, envs);
             command
         }
         None => {
@@ -743,10 +778,8 @@ pub(crate) fn run_with_beam_shims(
     )
     .map_err(|error| format!("cannot install BEAM command shims: {error}"))?;
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(dir)
-        .envs(envs.iter().map(|(k, v)| (k, v)));
+    command.args(args).current_dir(dir);
+    apply_child_env(&mut command, envs);
     if let Some(path) = env_store.get("PATH") {
         command.env("PATH", path);
     }
@@ -876,15 +909,24 @@ pub(crate) fn new_leaf_registry(generations_dir: &Path) -> DevReloadRegistry {
 ///
 /// Returns a message naming the library that failed to load.
 pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
-    static REGISTRY: OnceLock<DevReloadRegistry> = OnceLock::new();
+    static REGISTRY: OnceLock<(DevReloadRegistry, tempfile::TempDir)> = OnceLock::new();
     let Some(list) = std::env::var_os(PRELOAD_CDYLIBS_ENV).filter(|list| !list.is_empty()) else {
         return Ok(());
     };
-    let generations = tempfile::Builder::new()
-        .prefix("dreamvm-preload-")
-        .tempdir()
-        .map_err(|error| format!("cannot create a preload directory: {error}"))?;
-    let registry = REGISTRY.get_or_init(|| new_leaf_registry(generations.path()));
+    let (registry, _generations) = match REGISTRY.get() {
+        Some(pair) => pair,
+        None => {
+            let generations = tempfile::Builder::new()
+                .prefix("dreamvm-preload-")
+                .tempdir()
+                .map_err(|error| format!("cannot create a preload directory: {error}"))?;
+            let reg = new_leaf_registry(generations.path());
+            let _ = REGISTRY.set((reg, generations));
+            REGISTRY
+                .get()
+                .expect("REGISTRY was just initialized or populated concurrently")
+        }
+    };
     for cdylib in std::env::split_paths(&list) {
         let name = cdylib
             .file_stem()
@@ -902,8 +944,6 @@ pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
             .load_crate_generation(&name, &cdylib)
             .map_err(|error| format!("cannot load Rust crate {}: {error}", cdylib.display()))?;
     }
-    // Loaded libraries stay mapped after their pinned copies are removed.
-    drop(generations);
     Ok(())
 }
 
@@ -919,6 +959,7 @@ mod tests {
     fn load(dir: &Path) -> Project {
         Project::discover(
             Some(&dir.join("dreamvm.toml")),
+            None,
             None,
             false,
             SubcommandKind::Run,
@@ -1022,6 +1063,7 @@ mod tests {
         let project = Project::discover(
             Some(&tmp.path().join("dreamvm.toml")),
             None,
+            None,
             true,
             SubcommandKind::Test,
         )
@@ -1032,9 +1074,10 @@ mod tests {
         assert_eq!(get("DREAMVM_PROFILE"), Some(OsString::from("test")));
         assert_eq!(get("DREAMVM_PROJECT_LOCKED"), Some(OsString::from("1")));
         assert_eq!(
-            get("DREAMVM_CONFIG"),
+            get("DREAMVM_MANIFEST"),
             Some(tmp.path().join("dreamvm.toml").into_os_string())
         );
+        assert_eq!(get("DREAMVM_CONFIG"), None);
         if std::env::var_os("DREAMVM_BEAM_LIB_DIRS").is_none() {
             assert_eq!(
                 get("DREAMVM_BEAM_LIB_DIRS"),
@@ -1044,10 +1087,102 @@ mod tests {
     }
 
     #[test]
+    fn child_env_preserves_profile_local_precedence_and_explicit_config_overlay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("dreamvm.toml");
+        let local = tmp.path().join("dreamvm.local.toml");
+        let overlay = tmp.path().join("ops_overlay.toml");
+        write(
+            &manifest,
+            "[project]\nname = \"app\"\nruntime = \"otp\"\n\n\
+             [logging]\nlevel = \"info\"\n\n\
+             [vm]\nschedulers = 2\nasync_threads = 2\n\n\
+             [profiles.dev]\nlogging = { level = \"debug\" }\n",
+        );
+        write(&local, "[vm]\nasync_threads = 6\n");
+        write(&overlay, "[vm]\nschedulers = 9\n");
+
+        // Without an explicit `--config` overlay, `child_env` exports `DREAMVM_MANIFEST`
+        // (Rung 7) and omits `DREAMVM_CONFIG`, so child VMs keep `[profiles.dev]` (Rung 6)
+        // and `dreamvm.local.toml` (Rung 4) ahead of base `dreamvm.toml` (Rung 7).
+        let project_plain = Project::discover_in(
+            tmp.path(),
+            Some(&manifest),
+            None,
+            Some("dev"),
+            false,
+            SubcommandKind::Run,
+        )
+        .unwrap()
+        .unwrap();
+        let plain_env = project_plain.child_env("dev", None);
+        let plain_map: std::collections::HashMap<String, OsString> =
+            plain_env.into_iter().collect();
+        assert_eq!(
+            plain_map.get("DREAMVM_MANIFEST"),
+            Some(&manifest.clone().into_os_string())
+        );
+        assert!(!plain_map.contains_key("DREAMVM_CONFIG"));
+
+        let child_env_plain =
+            UnifiedEnvOverrides::from_lookup(|k| plain_map.get(k).cloned()).unwrap();
+        let child_loaded_plain = load_and_resolve_unified(
+            tmp.path(),
+            ManifestSearch::StartDirOnly,
+            SubcommandKind::Run,
+            &UnifiedCliOverrides::default(),
+            &child_env_plain,
+        )
+        .unwrap();
+        assert_eq!(child_loaded_plain.resolved.effective.log_level, "debug");
+        assert_eq!(child_loaded_plain.resolved.effective.async_threads, 6);
+        assert_eq!(child_loaded_plain.resolved.effective.schedulers, Some(2));
+
+        // With an explicit `--config` overlay, `child_env` exports BOTH `DREAMVM_MANIFEST`
+        // and `DREAMVM_CONFIG`, preserving the Rung 3 overlay alongside Rung 4/6/7 layers.
+        let project_with_overlay = Project::discover_in(
+            tmp.path(),
+            Some(&manifest),
+            Some(&overlay),
+            Some("dev"),
+            false,
+            SubcommandKind::Run,
+        )
+        .unwrap()
+        .unwrap();
+        let overlay_env = project_with_overlay.child_env("dev", None);
+        let overlay_map: std::collections::HashMap<String, OsString> =
+            overlay_env.into_iter().collect();
+        assert_eq!(
+            overlay_map.get("DREAMVM_MANIFEST"),
+            Some(&manifest.clone().into_os_string())
+        );
+        assert_eq!(
+            overlay_map.get("DREAMVM_CONFIG"),
+            Some(&overlay.clone().into_os_string())
+        );
+
+        let child_env_overlay =
+            UnifiedEnvOverrides::from_lookup(|k| overlay_map.get(k).cloned()).unwrap();
+        let child_loaded_overlay = load_and_resolve_unified(
+            tmp.path(),
+            ManifestSearch::StartDirOnly,
+            SubcommandKind::Run,
+            &UnifiedCliOverrides::default(),
+            &child_env_overlay,
+        )
+        .unwrap();
+        assert_eq!(child_loaded_overlay.resolved.effective.log_level, "debug");
+        assert_eq!(child_loaded_overlay.resolved.effective.async_threads, 6);
+        assert_eq!(child_loaded_overlay.resolved.effective.schedulers, Some(9));
+    }
+
+    #[test]
     fn a_named_manifest_that_is_missing_fails_loudly() {
         let tmp = tempfile::tempdir().unwrap();
         let error = Project::discover(
             Some(&tmp.path().join("missing.toml")),
+            None,
             None,
             false,
             SubcommandKind::Run,

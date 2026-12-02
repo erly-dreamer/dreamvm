@@ -31,12 +31,15 @@ Examples:
   run factorial.beam factorial:fact/1 20
                                    Load one .beam file and call a function in it")]
 pub struct RunArgs {
-    /// Path to a `dreamvm.toml` manifest or runtime config file (overrides `DREAMVM_CONFIG`).
+    /// Path to a project `dreamvm.toml` manifest (Rung 7 base file).
     #[arg(
         long = "manifest",
         visible_alias = "manifest-path",
         value_name = "FILE"
     )]
+    pub manifest: Option<PathBuf>,
+    /// Path to an operator runtime configuration overlay (Rung 3; overrides `DREAMVM_CONFIG`).
+    #[arg(long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
     /// Active profile in `dreamvm.toml` (`[profiles.<NAME>]`; overrides `DREAMVM_PROFILE`).
     #[arg(long = "profile", value_name = "NAME")]
@@ -269,12 +272,17 @@ fn plain_arguments_expr(module: &str) -> &'static str {
 pub fn entry_erl_flags(
     entry: Option<(&str, &str, u32)>,
     start_apps: &[String],
-    code_dirs: &[PathBuf],
+    pa_dirs: &[PathBuf],
+    pz_dirs: &[PathBuf],
     app_args: &[String],
 ) -> Vec<String> {
     let mut flags = vec!["-noshell".to_owned()];
-    for dir in code_dirs {
+    for dir in pa_dirs {
         flags.push("-pa".to_owned());
+        flags.push(dir.display().to_string());
+    }
+    for dir in pz_dirs {
+        flags.push("-pz".to_owned());
         flags.push(dir.display().to_string());
     }
     let mut body = String::new();
@@ -333,6 +341,7 @@ pub(crate) fn dispatch(args: RunArgs, provider: &mut RuntimeBundleProvider) -> E
                     pz: args.pz.clone(),
                     bundle,
                 },
+                args.manifest.clone(),
                 args.config.clone(),
                 args.effective_profile(),
                 args.log_level.clone(),
@@ -354,10 +363,10 @@ fn run_packaged(args: &RunArgs, provider: &mut RuntimeBundleProvider) -> ExitCod
         eprintln!("error: {error}");
         return ExitCode::from(EXIT_USAGE);
     }
-    // An explicit manifest selects its own entry over the embedded one.
+    // An explicit manifest or runtime config selects its own entry over the embedded one.
     let embedded = EMBEDDED_PROJECT_ENTRY
         .get()
-        .filter(|_| args.config.is_none());
+        .filter(|_| args.manifest.is_none() && args.config.is_none());
     let (entry, start_apps) = match embedded {
         Some(embedded) => (
             embedded.entry.map(str::to_owned),
@@ -370,6 +379,7 @@ fn run_packaged(args: &RunArgs, provider: &mut RuntimeBundleProvider) -> ExitCod
         None => {
             let profile = args.effective_profile();
             match daemon_cmd::config::load_unified_for_runtime(
+                args.manifest.as_deref(),
                 args.config.as_deref(),
                 profile.as_deref(),
                 dreamvm_host_runtime::config::unified::SubcommandKind::Run,
@@ -415,16 +425,16 @@ fn run_packaged(args: &RunArgs, provider: &mut RuntimeBundleProvider) -> ExitCod
         );
         return ExitCode::from(EXIT_USAGE);
     }
-    let mut code_dirs = args.pa.clone();
-    code_dirs.extend(args.pz.iter().cloned());
     let flags = entry_erl_flags(
         call.as_ref()
             .map(|(module, function, arity)| (module.as_str(), function.as_str(), *arity)),
         &start_apps,
-        &code_dirs,
+        &args.pa,
+        &args.pz,
         &args.app_args,
     );
     let daemon_args = daemon_cmd::DaemonArgs {
+        manifest: args.manifest.clone(),
         config: args.config.clone(),
         profile: args.effective_profile(),
         log_level: args.log_level.clone(),
@@ -545,20 +555,24 @@ mod tests {
             Some(("Elixir.App", "run!", 1)),
             &["app".to_owned()],
             &[PathBuf::from("ebin")],
+            &[PathBuf::from("fallback_ebin")],
             &["--port".to_owned(), "4000".to_owned()],
         );
-        assert_eq!(&flags[..3], ["-noshell", "-pa", "ebin"]);
-        let eval = &flags[4];
+        assert_eq!(
+            &flags[..5],
+            ["-noshell", "-pa", "ebin", "-pz", "fallback_ebin"]
+        );
+        let eval = &flags[6];
         assert!(eval.starts_with("try {ok, _} = application:ensure_all_started('app'), "));
         assert!(eval.contains(
             "'Elixir.App':'run!'([unicode:characters_to_binary(A) || A <- init:get_plain_arguments()]) of _ ->"
         ));
-        assert_eq!(&flags[5..], ["-extra", "--port", "4000"]);
+        assert_eq!(&flags[7..], ["-extra", "--port", "4000"]);
 
-        let erlang = entry_erl_flags(Some(("app", "main", 1)), &[], &[], &[]);
+        let erlang = entry_erl_flags(Some(("app", "main", 1)), &[], &[], &[], &[]);
         assert!(erlang[2].contains("'app':'main'(init:get_plain_arguments())"));
 
-        let keep_running = entry_erl_flags(None, &["app".to_owned()], &[], &[]);
+        let keep_running = entry_erl_flags(None, &["app".to_owned()], &[], &[], &[]);
         assert!(keep_running[2].contains("ok of ok -> ok"));
         assert!(!keep_running[2].contains("erlang:halt(0)"));
     }

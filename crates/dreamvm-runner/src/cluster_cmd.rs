@@ -94,7 +94,7 @@ pub struct RpcArgs {
     #[arg(
         long = "name",
         value_name = "NODE",
-        default_value = "dream_probe@127.0.0.1"
+        default_value = "dreamvm_probe@127.0.0.1"
     )]
     pub name: String,
     /// Shared distribution cookie and EPMD address options.
@@ -133,7 +133,7 @@ pub struct GlobalConvergeArgs {
     #[arg(
         long = "name",
         value_name = "NODE",
-        default_value = "dream_gprobe@127.0.0.1"
+        default_value = "dreamvm_gprobe@127.0.0.1"
     )]
     pub name: String,
     /// Shared distribution cookie and EPMD address options.
@@ -156,7 +156,7 @@ pub struct AppStatusArgs {
     #[arg(
         long = "name",
         value_name = "NODE",
-        default_value = "dream_probe@127.0.0.1"
+        default_value = "dreamvm_probe@127.0.0.1"
     )]
     pub name: String,
     /// Shared distribution cookie and EPMD address options.
@@ -170,11 +170,11 @@ pub struct ProbeArgs {
     /// The peer node name to dial (`name@host`).
     pub peer: String,
     /// This prober's own (transient, hidden) node name. Defaults to
-    /// `dream_probe@127.0.0.1`.
+    /// `dreamvm_probe@127.0.0.1`.
     #[arg(
         long = "name",
         value_name = "NODE",
-        default_value = "dream_probe@127.0.0.1"
+        default_value = "dreamvm_probe@127.0.0.1"
     )]
     pub name: String,
     /// Shared distribution cookie and EPMD address options.
@@ -2329,7 +2329,7 @@ mod tests {
             module: "m".repeat(256),
             function: "run".to_owned(),
             args: Vec::new(),
-            name: "dream_probe@127.0.0.1".to_owned(),
+            name: "dreamvm_probe@127.0.0.1".to_owned(),
             dial: DialArgs {
                 cookie: "cookie".to_owned(),
                 epmd_address: None,

@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use dreamvm_build::{CompanionExportSpec, CompanionModuleInput};
+use dreamvm_build::companion_stubs::{CompanionExportSpec, CompanionModuleInput};
 use proc_macro2::TokenStream;
 use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
@@ -23,6 +23,61 @@ pub(crate) struct DiscoveredBifExport {
     pub module: Option<String>,
     pub name: String,
     pub arity: u32,
+}
+
+/// Collects every BEAM module name referenced by `#[bif(module = "...")]` or
+/// `bif_module!("...")` across `crate_roots`. Used by build-host AOT to exclude
+/// modules whose native implementations only link into the assembled target binary.
+pub(crate) fn discover_all_bif_module_names(crate_roots: &[PathBuf]) -> BTreeSet<String> {
+    let mut rs_files = Vec::new();
+    for root in crate_roots {
+        if collect_rs_files(root, &mut rs_files).is_err() {
+            continue;
+        }
+    }
+    rs_files.sort();
+    rs_files.dedup();
+
+    #[derive(Default)]
+    struct CrateScan {
+        default_module: Option<String>,
+        main_default_module: Option<String>,
+        exports: Vec<DiscoveredBifExport>,
+    }
+    let mut crates: BTreeMap<Option<PathBuf>, CrateScan> = BTreeMap::new();
+    for path in &rs_files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(file) = syn::parse_file(&src) else {
+            continue;
+        };
+        let mut collector = BifExportCollector::default();
+        collector.visit_file(&file);
+        let crate_dir = owning_crate_dir(path);
+        let scan = crates.entry(crate_dir.clone()).or_default();
+        if let Some(dir) = crate_dir {
+            if path == &dir.join("src/lib.rs") {
+                scan.default_module = collector.stmt_module;
+            } else if path == &dir.join("src/main.rs") {
+                scan.main_default_module = collector.stmt_module;
+            }
+        }
+        scan.exports.extend(collector.exports);
+    }
+
+    let mut modules = BTreeSet::new();
+    for scan in crates.into_values() {
+        let default_module = scan.default_module.or(scan.main_default_module);
+        for exp in scan.exports {
+            if let Some(mod_name) = exp.module.or_else(|| default_module.clone())
+                && !mod_name.is_empty()
+            {
+                modules.insert(mod_name);
+            }
+        }
+    }
+    modules
 }
 
 /// Discovers companion `.beam` module inputs for every module listed in

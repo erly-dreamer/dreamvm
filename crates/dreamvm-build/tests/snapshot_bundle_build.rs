@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use dreamvm_build::{capture_bundle_snapshot, capture_bundle_snapshot_rodata, pack_application};
+use dreamvm_build::pack_application;
+use dreamvm_build::snapshot::{capture_bundle_snapshot, capture_bundle_snapshot_rodata};
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
 use dreamvm_host_runtime::core_vm::{ExecOutcome, VmIsolate};
 use dreamvm_test::toolchain::OtpOraclePool;
@@ -75,6 +76,69 @@ fn pack_application_and_capture_bundle_snapshot_rodata_end_to_end() {
                 .run_scheduled_etf("bundle_snap_app", "compute", &[Term::SmallInteger(6)])
                 .expect("compute/1");
             assert_eq!(out, ExecOutcome::Value(Term::SmallInteger(43)));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+const ON_LOAD_NIF_ERL: &str = r#"
+-module(bundle_nif_app).
+-on_load(load_nif/0).
+-export([ping/0]).
+
+load_nif() ->
+    erlang:load_nif("nonexistent_target_nif_on_build_host", 0).
+
+ping() ->
+    erlang:nif_error(deferred_nif_sentinel_atom).
+"#;
+
+#[test]
+fn snapshot_defers_on_load_nif_modules_while_pre_interning_their_atoms() {
+    let oracle = OtpOraclePool::global().expect("pinned C-BEAM oracle");
+    let compiled = oracle
+        .compile_erl(ON_LOAD_NIF_ERL, Duration::from_secs(15))
+        .expect("compile bundle_nif_app");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let app_root = tmp.path().join("bundle_nif_app-0.1.0");
+    std::fs::create_dir_all(app_root.join("ebin")).expect("create ebin");
+    std::fs::write(
+        app_root.join("ebin/bundle_nif_app.app"),
+        b"{application, bundle_nif_app, [{vsn, \"0.1.0\"}, {modules, [bundle_nif_app]}]}.\n",
+    )
+    .expect("write .app");
+    std::fs::write(app_root.join("ebin/bundle_nif_app.beam"), &compiled.bytes)
+        .expect("write .beam");
+
+    let archive_bytes =
+        pack_application("bundle_nif_app", "0.1.0", &app_root).expect("pack_application");
+    let embedded =
+        EmbeddedApplication::from_zip_bytes("bundle_nif_app", "0.1.0", archive_bytes).unwrap();
+    let app_bundle = ApplicationBundle::new([embedded]).unwrap();
+    let runtime_bundle = RuntimeBundle::minimal(app_bundle);
+
+    let image = capture_bundle_snapshot(&runtime_bundle).expect(
+        "on_load + load_nif/2 module must be deferred instead of failing build-host snapshot",
+    );
+
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            let vm = VmIsolate::from_snapshot(&image).expect("from_snapshot");
+            let mod_atom = vm
+                .atoms()
+                .lookup("bundle_nif_app")
+                .expect("deferred module name atom must be pre-interned in snapshot");
+            assert!(
+                vm.atoms().lookup("deferred_nif_sentinel_atom").is_some(),
+                "all atoms from deferred on_load NIF module must be pre-interned in snapshot"
+            );
+            assert!(
+                vm.code_server().active_id_of(mod_atom).is_none(),
+                "deferred on_load NIF module must not be preloaded on build host"
+            );
         })
         .unwrap()
         .join()

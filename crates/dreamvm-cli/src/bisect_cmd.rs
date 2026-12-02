@@ -280,23 +280,32 @@ fn run_probe_at_commit(
         resolved_pa.push(wt.worktree_dir.clone());
     }
 
-    // Compile any `.erl` files in `resolved_pa` via DREAM's built-in `erlc` entrypoint:
+    // Compile any `.erl` files in `resolved_pa` recursively via DREAM's built-in
+    // `erlc` entrypoint, passing any `<dir>/include` directories with `-I`.
     let mut temp_ebin: Option<tempfile::TempDir> = None;
     let mut erl_files = Vec::new();
+    let mut include_dirs = Vec::new();
+    let wt_include = wt.worktree_dir.join("include");
+    if wt_include.is_dir() {
+        include_dirs.push(wt_include);
+    }
     for p in &resolved_pa {
-        if p.is_dir()
-            && let Ok(rd) = std::fs::read_dir(p)
-        {
-            for entry in rd.flatten() {
-                let ep = entry.path();
-                if ep.extension().and_then(|s| s.to_str()) == Some("erl") {
-                    erl_files.push(ep);
-                }
-            }
+        if p.is_dir() {
+            collect_erl_files_recursive(p, &mut erl_files, &mut include_dirs);
         } else if p.extension().and_then(|s| s.to_str()) == Some("erl") && p.is_file() {
             erl_files.push(p.clone());
+            if let Some(parent) = p.parent() {
+                let inc = parent.join("include");
+                if inc.is_dir() && !include_dirs.contains(&inc) {
+                    include_dirs.push(inc);
+                }
+            }
         }
     }
+    erl_files.sort();
+    erl_files.dedup();
+    include_dirs.sort();
+    include_dirs.dedup();
     if !erl_files.is_empty() {
         let Ok(tdir) = tempfile::tempdir() else {
             return ProbeVerdict::Skip("tempdir failed".to_owned());
@@ -306,6 +315,9 @@ fn run_probe_at_commit(
         };
         let mut cmd = Command::new(self_exe);
         cmd.arg("erlc").arg("-o").arg(tdir.path());
+        for inc in &include_dirs {
+            cmd.arg("-I").arg(inc);
+        }
         for ef in &erl_files {
             cmd.arg(ef);
         }
@@ -329,14 +341,19 @@ fn run_probe_at_commit(
     // Input that does not exist at this commit is a changed input surface, not
     // a probe failure; unreadable input that does exist is still a skip.
     resolved_pa.retain(|p| p.exists());
-    let blobs = match collect_beam_blobs(&resolved_pa) {
+    let user_blobs = match collect_beam_blobs(&resolved_pa) {
         Ok(b) => b,
         Err(e) => return ProbeVerdict::Skip(e),
     };
     drop(temp_ebin);
-    if blobs.is_empty() {
+    if user_blobs.is_empty() {
         return ProbeVerdict::SurfaceDiverged("no .beam modules found at commit".to_owned());
     }
+    // Preload `dreamvm_sim` before scenario modules so scenarios calling
+    // `dreamvm_sim:*` work inside built-in bisect probes just as in `test --sim`.
+    let mut blobs = Vec::with_capacity(user_blobs.len() + 1);
+    blobs.push(dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM.to_vec());
+    blobs.extend(user_blobs);
 
     let cfg = ReplayScenarioConfig::new(art.clone(), blobs);
     let mut engine = match SimReplayEngine::new(cfg) {
@@ -360,6 +377,41 @@ fn run_probe_at_commit(
     match engine.evaluate_failure_reason() {
         Some(reason) => ProbeVerdict::Bad(reason),
         None => ProbeVerdict::Good,
+    }
+}
+
+fn collect_erl_files_recursive(
+    root: &Path,
+    erl_files: &mut Vec<PathBuf>,
+    include_dirs: &mut Vec<PathBuf>,
+) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let inc = dir.join("include");
+        if inc.is_dir() && !include_dirs.contains(&inc) {
+            include_dirs.push(inc);
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                let name = entry.file_name();
+                if matches!(
+                    name.to_string_lossy().as_ref(),
+                    ".git" | ".dreamvm" | "target" | "_build" | "deps" | "node_modules"
+                ) {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some("erl") {
+                erl_files.push(path);
+            }
+        }
     }
 }
 

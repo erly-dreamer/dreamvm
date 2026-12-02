@@ -168,7 +168,21 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
         match seed.persist_noclobber(&lock_path) {
             Ok(_) => {}
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("cannot write {}: {}", lock_path.display(), e.error)),
+            Err(_) => {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                {
+                    Ok(mut file) => {
+                        file.write_all(&bundled)
+                            .and_then(|()| file.sync_all())
+                            .map_err(|e| format!("cannot write {}: {e}", lock_path.display()))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("cannot write {}: {e}", lock_path.display())),
+                }
+            }
         }
     }
     Ok(())

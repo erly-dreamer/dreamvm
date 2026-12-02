@@ -4,9 +4,9 @@
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::OwnedFd;
 use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
-use rustix::process::{Pid, Signal, kill_process, setsid};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group, setsid};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use signal_hook::consts::signal::{SIGINT, SIGWINCH};
+use signal_hook::consts::signal::{SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -333,14 +333,14 @@ pub(super) fn run_to_erl(args: &[String]) -> ExitCode {
     let base = match resolve_to_erl_pipe(requested) {
         Ok(base) => base,
         Err(error) => {
-            eprintln!("dream: to_erl: {error}");
+            eprintln!("dreamvm: to_erl: {error}");
             return ExitCode::FAILURE;
         }
     };
     match attach_to_erl(&base, force) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("dream: to_erl: {error}");
+            eprintln!("dreamvm: to_erl: {error}");
             ExitCode::FAILURE
         }
     }
@@ -582,13 +582,19 @@ fn launch_error(tool: &str, detail: String) -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
-    eprintln!("dream: {tool}: --pipe-to: {detail}");
+    eprintln!("dreamvm: {tool}: --pipe-to: {detail}");
     ExitCode::from(EXIT_USAGE)
 }
 
-/// Enter the private supervisor mode before normal basename or Clap dispatch.
+const INTERNAL_CTTY_EXEC_MODE: &str = "__dreamvm-internal-pty-exec";
+
+/// Enter the private supervisor or PTY-session exec mode before normal basename
+/// or Clap dispatch.
 pub(super) fn maybe_run_internal_supervisor() -> Option<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(INTERNAL_CTTY_EXEC_MODE) {
+        return Some(run_ctty_exec(&args));
+    }
     if args.first().map(String::as_str) != Some(INTERNAL_MODE) {
         return None;
     }
@@ -601,6 +607,63 @@ pub(super) fn maybe_run_internal_supervisor() -> Option<ExitCode> {
         }
     };
     Some(exit)
+}
+
+/// Safe controlling-terminal trampoline invoked inside the spawned child process
+/// before `exec`ing the target VM or `/bin/sh`: creates a new session, opens the
+/// PTY slave without `O_NOCTTY` (acquiring it as this session's controlling
+/// terminal per POSIX), duplicates it onto stdin/stdout/stderr, and `exec`s the
+/// target command without requiring `unsafe` `pre_exec`.
+fn run_ctty_exec(args: &[String]) -> ExitCode {
+    if args.len() < 4 || args.get(3).map(String::as_str) != Some("--") {
+        eprintln!("dreamvm internal pty exec: malformed invocation");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let slave_path = &args[1];
+    let tool = &args[2];
+    let child_args = &args[4..];
+
+    if let Err(error) = setsid() {
+        eprintln!("dreamvm internal pty exec: setsid failed: {error}");
+        return ExitCode::FAILURE;
+    }
+    let tty = match open(slave_path.as_str(), OFlags::RDWR, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(error) => {
+            eprintln!("dreamvm internal pty exec: cannot open PTY slave {slave_path}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = rustix::process::ioctl_tiocsctty(&tty);
+    if let Err(error) = rustix::stdio::dup2_stdin(&tty)
+        .and_then(|()| rustix::stdio::dup2_stdout(&tty))
+        .and_then(|()| rustix::stdio::dup2_stderr(&tty))
+    {
+        eprintln!("dreamvm internal pty exec: cannot bind stdio to PTY: {error}");
+        return ExitCode::FAILURE;
+    }
+    drop(tty);
+
+    let mut command = if tool == "run_erl" {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").args(child_args);
+        command
+    } else {
+        let executable = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                eprintln!("dreamvm internal pty exec: cannot locate executable: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut command = Command::new(executable);
+        command.arg0(tool).args(child_args);
+        command
+    };
+
+    let err = command.exec();
+    eprintln!("dreamvm internal pty exec: exec failed for {tool}: {err}");
+    ExitCode::FAILURE
 }
 
 struct InternalArgs {
@@ -1118,7 +1181,7 @@ fn next_generation(current: usize, generations: usize) -> usize {
 /// close-on-exec: the VM receives the slave only as its duplicated standard
 /// streams, as run_erl's child closes its master and source slave
 /// (run_erl.c:408-421,458).
-fn open_pty() -> Result<(OwnedFd, OwnedFd), String> {
+fn open_pty() -> Result<(OwnedFd, OwnedFd, std::ffi::CString), String> {
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
         .map_err(|error| format!("cannot allocate PTY: {error}"))?;
     rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)
@@ -1127,14 +1190,20 @@ fn open_pty() -> Result<(OwnedFd, OwnedFd), String> {
     unlockpt(&master).map_err(|error| format!("cannot unlock PTY: {error}"))?;
     let slave_name = ptsname(&master, Vec::new())
         .map_err(|error| format!("cannot resolve PTY slave: {error}"))?;
-    let slave =
-        open(&slave_name, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()).map_err(|error| {
-            format!(
-                "cannot open PTY slave {}: {error}",
-                slave_name.to_string_lossy()
-            )
-        })?;
-    Ok((master, slave))
+    // Open with `O_NOCTTY` in the supervisor so the child process can call
+    // `setsid()` and acquire the slave as its own controlling terminal.
+    let slave = open(
+        &slave_name,
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        format!(
+            "cannot open PTY slave {}: {error}",
+            slave_name.to_string_lossy()
+        )
+    })?;
+    Ok((master, slave, slave_name))
 }
 
 /// Read everything already waiting on `fd` and return it, without blocking.
@@ -1259,7 +1328,7 @@ impl Supervisor {
         )
         .map_err(|error| format!("cannot open {}: {error}", pipe_write_path.display()))?;
 
-        let (master, slave) = open_pty()?;
+        let (master, slave, slave_name) = open_pty()?;
 
         // run_erl.c:1096-1113: RUN_ERL_DISABLE_FLOWCNTRL (set to anything) clears
         // XON/XOFF flow control on the child's terminal, so Ctrl-S / Ctrl-Q reach
@@ -1277,24 +1346,18 @@ impl Supervisor {
         )
         .map_err(|error| format!("cannot initialize {}: {error}", status_path.display()))?;
 
-        let mut command = if args.tool == "run_erl" {
-            // run_erl.c::exec_shell runs the command operand through
-            // `/bin/sh -c` and hands any further operands to that shell as its
-            // positional parameters.
-            let mut command = Command::new("/bin/sh");
-            command.arg("-c").args(&args.child_args);
-            command
-        } else {
-            let executable = std::env::current_exe()
-                .map_err(|error| format!("cannot locate this executable: {error}"))?;
-            let mut command = Command::new(executable);
-            // Re-enter through argv[0] compatibility dispatch. This works for
-            // generated DREAM CLIs and for custom Rust applications that only
-            // mix in `dispatch_compat_tool_with_bundle`.
-            command.arg0(&args.tool).args(&args.child_args);
-            command
-        };
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("cannot locate this executable: {error}"))?;
+        let slave_path_str = slave_name
+            .to_str()
+            .map_err(|_| "PTY slave path is not valid UTF-8".to_string())?;
+        let mut command = Command::new(executable);
         command
+            .arg(INTERNAL_CTTY_EXEC_MODE)
+            .arg(slave_path_str)
+            .arg(&args.tool)
+            .arg("--")
+            .args(&args.child_args)
             .stdin(Stdio::from(slave.try_clone().map_err(|error| {
                 format!("cannot duplicate PTY stdin: {error}")
             })?))
@@ -1333,9 +1396,60 @@ impl Supervisor {
     }
 
     fn drive(&mut self) -> Result<SupervisorOutcome, String> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SignalRegistrationGuard(Vec<signal_hook::SigId>);
+        impl Drop for SignalRegistrationGuard {
+            fn drop(&mut self) {
+                for id in self.0.drain(..) {
+                    signal_hook::low_level::unregister(id);
+                }
+            }
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut sig_guard = SignalRegistrationGuard(Vec::new());
+        if let Ok(id) = signal_hook::flag::register(SIGTERM, Arc::clone(&shutdown)) {
+            sig_guard.0.push(id);
+        }
+        if let Ok(id) = signal_hook::flag::register(SIGINT, Arc::clone(&shutdown)) {
+            sig_guard.0.push(id);
+        }
+
         let mut buffer = [0_u8; 8192];
         let outcome = loop {
             self.flush_output();
+
+            if shutdown.load(Ordering::Acquire) {
+                let _ = writeln!(
+                    self.status_log,
+                    "signal received -- forwarding SIGTERM to child [{}]",
+                    self.child_pid.as_raw_nonzero()
+                );
+                let _ = kill_process_group(self.child_pid, Signal::TERM);
+                let _ = kill_process(self.child_pid, Signal::TERM);
+                let grace_deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < grace_deadline {
+                    let pending = read_pending(&self.master, MAX_CLIENT_BACKLOG)?;
+                    if !pending.is_empty() {
+                        self.forward_output(&pending)?;
+                    }
+                    if self.child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let pending = read_pending(&self.master, MAX_CLIENT_BACKLOG)?;
+                if !pending.is_empty() {
+                    self.forward_output(&pending)?;
+                }
+                if self.child.try_wait().ok().flatten().is_none() {
+                    let _ = kill_process_group(self.child_pid, Signal::KILL);
+                    let _ = self.child.kill();
+                }
+                break SupervisorOutcome::PtyEof;
+            }
 
             let (master_ready, input_ready) = {
                 let mut fds = [
@@ -1585,7 +1699,9 @@ impl Supervisor {
 
     fn forward_input(&mut self, bytes: &[u8]) -> Result<(), String> {
         if is_run_erl_interrupt(bytes) {
-            let _ = kill_process(self.child_pid, Signal::INT);
+            if kill_process_group(self.child_pid, Signal::INT).is_err() {
+                let _ = kill_process(self.child_pid, Signal::INT);
+            }
         } else if !bytes.is_empty() {
             write_fd_all(&self.master, bytes)?;
         }
@@ -2242,7 +2358,7 @@ mod tests {
 
     #[test]
     fn pty_descriptors_are_not_inherited_by_the_vm() {
-        let (master, slave) = open_pty().expect("allocate PTY");
+        let (master, slave, _) = open_pty().expect("allocate PTY");
         for fd in [&master, &slave] {
             let flags = rustix::io::fcntl_getfd(fd).expect("read descriptor flags");
             assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));

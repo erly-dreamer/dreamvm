@@ -8,10 +8,11 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_build::{
+use dreamvm_build::aot::{
     AotBuildError, AotBuildMode, AotObjectArtifact, build_bundle_aot_frozen_atoms,
-    compile_bundle_aot_objects, emit_aot_build_rs, pack_application,
+    compile_bundle_aot_objects, emit_aot_build_rs,
 };
+use dreamvm_build::pack_application;
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
 use dreamvm_core_jit::AotModuleMeta;
 use dreamvm_core_word::FrozenAtomBase;

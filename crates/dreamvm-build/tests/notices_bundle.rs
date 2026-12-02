@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use dreamvm_build::{
-    NOTICE_FILENAME, THIRD_PARTY_NOTICES_FILENAME, third_party_notices_text,
+use dreamvm_build::notices::{
+    NOTICE_FILENAME, ROOT_NOTICE, THIRD_PARTY_NOTICES_FILENAME, third_party_notices_text,
     write_third_party_notices,
 };
 
@@ -43,7 +43,7 @@ fn write_third_party_notices_writes_both_attribution_files() {
     );
     assert_eq!(
         std::fs::read_to_string(&notices.notice_path).expect("read NOTICE"),
-        dreamvm_build::ROOT_NOTICE,
+        ROOT_NOTICE,
         "NOTICE must equal the root notice text"
     );
     assert_eq!(

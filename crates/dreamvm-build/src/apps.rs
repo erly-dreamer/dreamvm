@@ -22,10 +22,10 @@ use erly_release::app_resource::{
 };
 use erly_symbols::Atom;
 
-use crate::archive::{PackApplicationError, pack_application};
+use crate::archive::{ArchiveCompression, PackApplicationError, pack_application_with_options};
 use crate::toolchain::{
     ToolInvocation, ToolchainError, emit_toolchain_rerun_hints, resolve_erlc, resolve_gleam,
-    resolve_mix,
+    resolve_mix, resolve_rebar3,
 };
 
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -98,7 +98,22 @@ impl ScopedStageDir {
             source,
         })?;
         let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!("stage-{app_name}-{}-{seq}", std::process::id()));
+        let safe_name: String = app_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe_name = if safe_name.is_empty() {
+            "app"
+        } else {
+            &safe_name
+        };
+        let dir = parent.join(format!("stage-{safe_name}-{}-{seq}", std::process::id()));
         std::fs::create_dir(&dir).map_err(|source| AppBuildError::Io {
             path: dir.clone(),
             source,
@@ -767,8 +782,10 @@ pub struct ErlangApp {
     version: String,
     sources: Vec<PathBuf>,
     include_dirs: Vec<PathBuf>,
+    priv_dir: Option<PathBuf>,
+    extra_watch_paths: Vec<PathBuf>,
     app_file: Option<PathBuf>,
-    rebar_config: Option<PathBuf>,
+    compression: ArchiveCompression,
     warnings_as_errors: bool,
     emit_cargo_directives: bool,
 }
@@ -782,8 +799,10 @@ impl ErlangApp {
             version: version.into(),
             sources: Vec::new(),
             include_dirs: Vec::new(),
+            priv_dir: None,
+            extra_watch_paths: Vec::new(),
             app_file: None,
-            rebar_config: None,
+            compression: ArchiveCompression::default(),
             warnings_as_errors: true,
             emit_cargo_directives: true,
         }
@@ -827,6 +846,20 @@ impl ErlangApp {
         self
     }
 
+    /// Include a `priv/` asset directory in the packed OTP application archive.
+    #[must_use]
+    pub fn priv_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.priv_dir = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Track an additional file or directory for `cargo:rerun-if-changed`.
+    #[must_use]
+    pub fn extra_watch_path(mut self, path: impl AsRef<Path>) -> Self {
+        self.extra_watch_paths.push(path.as_ref().to_path_buf());
+        self
+    }
+
     /// Provide an explicit `.app` or `.app.src` resource file instead of
     /// generating a minimal default `<name>.app`.
     #[must_use]
@@ -835,10 +868,11 @@ impl ErlangApp {
         self
     }
 
-    /// Track an optional `rebar.config` file for `cargo:rerun-if-changed`.
+    /// Select ZIP compression for the generated application archive
+    /// (defaults to [`ArchiveCompression::Deflated`]).
     #[must_use]
-    pub fn rebar_config(mut self, path: impl AsRef<Path>) -> Self {
-        self.rebar_config = Some(path.as_ref().to_path_buf());
+    pub const fn compression(mut self, compression: ArchiveCompression) -> Self {
+        self.compression = compression;
         self
     }
 
@@ -913,11 +947,29 @@ impl ErlangApp {
             push_unique(p);
         }
 
+        if let Some(ref priv_dir) = self.priv_dir {
+            if priv_dir.exists() {
+                let mut priv_paths = Vec::new();
+                collect_rerun_tree_filtered(
+                    priv_dir,
+                    None,
+                    cargo_manifest_dir,
+                    excluded_roots,
+                    &mut priv_paths,
+                );
+                for p in priv_paths {
+                    push_unique(p);
+                }
+            } else {
+                push_unique(priv_dir.clone());
+            }
+        }
+
         if let Some(ref app) = self.app_file {
             push_unique(app.clone());
         }
-        if let Some(ref rebar) = self.rebar_config {
-            push_unique(rebar.clone());
+        for extra in &self.extra_watch_paths {
+            push_unique(extra.clone());
         }
         out
     }
@@ -933,9 +985,11 @@ impl ErlangApp {
     /// validation fails.
     pub fn pack_to_dir(
         &self,
-        staging_root: &Path,
-        output_zip: &Path,
+        staging_root: impl AsRef<Path>,
+        output_zip: impl AsRef<Path>,
     ) -> Result<PathBuf, AppBuildError> {
+        let staging_root = staging_root.as_ref();
+        let output_zip = output_zip.as_ref();
         validate_identity(&self.name, &self.version)?;
         let abs_staging = absolutize_path(staging_root)?;
         let abs_output = absolutize_path(output_zip)?;
@@ -984,6 +1038,10 @@ impl ErlangApp {
             cmd.args(&self.sources);
         })?;
 
+        if let Some(ref priv_src) = self.priv_dir {
+            copy_regular_tree(priv_src, &app_root.join("priv"))?;
+        }
+
         let modules = compiled_beam_stems(&ebin)?;
         let target_app = ebin.join(format!("{}.app", self.name));
         if let Some(ref src_app) = self.app_file {
@@ -1029,9 +1087,22 @@ impl ErlangApp {
             })?;
         }
 
-        let archive = pack_application(&self.name, &self.version, &app_root)?;
+        let archive =
+            pack_application_with_options(&self.name, &self.version, &app_root, self.compression)?;
         let _ = write_archive(&abs_output, &archive)?;
         Ok(output_zip.to_path_buf())
+    }
+
+    /// Compile all declared `.erl` sources in a temporary staging directory that
+    /// is removed on completion, and write the validated ZIP archive to `output_zip`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppBuildError`] if compilation, staging, or archive validation fails.
+    pub fn pack_to_path(&self, output_zip: impl AsRef<Path>) -> Result<PathBuf, AppBuildError> {
+        validate_identity(&self.name, &self.version)?;
+        let temp_stage = ScopedStageDir::create(&std::env::temp_dir(), &self.name)?;
+        self.pack_to_dir(temp_stage.path(), output_zip)
     }
 
     /// Compile and pack the application into `$OUT_DIR/<filename>`.
@@ -1047,6 +1118,315 @@ impl ErlangApp {
         let target = resolve_contained_out_path(&out, filename.as_ref())?;
         let staging = out.join(".dreamvm-build-stage").join("erlang");
         self.pack_to_dir(&staging, &target)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RebarApp
+// ---------------------------------------------------------------------------
+
+/// Fluent `build.rs` builder that compiles a Rebar3 Erlang project using
+/// `rebar3` (resolved via [`crate::toolchain::resolve_rebar3`]) into an
+/// isolated staging directory and packs its OTP application archive.
+#[derive(Debug, Clone)]
+pub struct RebarApp {
+    project_dir: PathBuf,
+    name: Option<String>,
+    version: Option<String>,
+    profile: String,
+    compression: ArchiveCompression,
+    emit_cargo_directives: bool,
+}
+
+impl RebarApp {
+    /// Start configuring a Rebar3 project rooted at `project_dir` (the directory
+    /// containing `rebar.config`).
+    #[must_use]
+    pub fn new(project_dir: impl AsRef<Path>) -> Self {
+        Self {
+            project_dir: project_dir.as_ref().to_path_buf(),
+            name: None,
+            version: None,
+            profile: "default".to_owned(),
+            compression: ArchiveCompression::default(),
+            emit_cargo_directives: true,
+        }
+    }
+
+    /// Override the OTP application name to select from `_build/<profile>/lib/`
+    /// (required for umbrella projects with multiple applications).
+    #[must_use]
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Override the application version recorded in the packed archive
+    /// (defaults to the literal `vsn` declared in the compiled `.app` resource).
+    #[must_use]
+    pub fn version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    /// Set the rebar3 profile used for compilation (defaults to `"default"`).
+    #[must_use]
+    pub fn profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = profile.into();
+        self
+    }
+
+    /// Select ZIP compression for the generated application archive
+    /// (defaults to [`ArchiveCompression::Deflated`]).
+    #[must_use]
+    pub const fn compression(mut self, compression: ArchiveCompression) -> Self {
+        self.compression = compression;
+        self
+    }
+
+    /// Control whether `cargo:rerun-if-changed` / `cargo:rerun-if-env-changed`
+    /// directives are printed to stdout (enabled by default).
+    #[must_use]
+    pub const fn emit_cargo_directives(mut self, emit: bool) -> Self {
+        self.emit_cargo_directives = emit;
+        self
+    }
+
+    fn rerun_paths(
+        abs_project_dir: &Path,
+        cargo_manifest_dir: Option<&Path>,
+        excluded_roots: &[&Path],
+    ) -> Vec<PathBuf> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if seen.insert(p.clone()) {
+                out.push(p);
+            }
+        };
+
+        let watch_root = can_watch_app_project_root(abs_project_dir, excluded_roots);
+        if watch_root {
+            push_unique(abs_project_dir.to_path_buf());
+        }
+        push_unique(abs_project_dir.join("rebar.config"));
+        let lock = abs_project_dir.join("rebar.lock");
+        if lock.exists() {
+            push_unique(lock);
+        }
+        for subdir in ["src", "include", "priv", "config", "apps"] {
+            let sub = abs_project_dir.join(subdir);
+            if sub.exists() {
+                let mut tree_paths = Vec::new();
+                collect_rerun_tree_filtered(
+                    &sub,
+                    None,
+                    cargo_manifest_dir.or(Some(abs_project_dir)),
+                    excluded_roots,
+                    &mut tree_paths,
+                );
+                for p in tree_paths {
+                    push_unique(p);
+                }
+            } else if !watch_root && subdir == "priv" {
+                push_unique(sub);
+            }
+        }
+        out
+    }
+
+    fn validate_config(&self) -> Result<(), AppBuildError> {
+        if let Some(name) = self.name.as_deref() {
+            validate_identity(name, "0.0.0")?;
+        }
+        if let Some(version) = self.version.as_deref() {
+            validate_identity("rebar_app", version)?;
+        }
+        if self.profile.is_empty()
+            || !self
+                .profile
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(AppBuildError::InvalidOutputPath {
+                path: PathBuf::from(&self.profile),
+                reason: "rebar3 profile must be non-empty ASCII alphanumeric, `_`, or `-`",
+            });
+        }
+        Ok(())
+    }
+
+    /// Compile the Rebar3 project under `staging_root` and write the validated
+    /// ZIP archive to `output_zip`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppBuildError`] if `rebar3` cannot be resolved or fails, no
+    /// unambiguous compiled application directory is produced, or archive
+    /// validation fails.
+    pub fn pack_to_dir(
+        &self,
+        staging_root: impl AsRef<Path>,
+        output_zip: impl AsRef<Path>,
+    ) -> Result<PathBuf, AppBuildError> {
+        let staging_root = staging_root.as_ref();
+        let output_zip = output_zip.as_ref();
+        self.validate_config()?;
+        let abs_project_dir = absolutize_path(&self.project_dir)?;
+        let abs_staging = absolutize_path(staging_root)?;
+        let abs_output = absolutize_path(output_zip)?;
+
+        if self.emit_cargo_directives {
+            let cargo_manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let env_out = std::env::var_os("OUT_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let mut excluded: Vec<&Path> = vec![abs_staging.as_path(), abs_output.as_path()];
+            if let Some(ref o) = env_out {
+                excluded.push(o.as_path());
+            }
+            emit_toolchain_rerun_hints();
+            for path in Self::rerun_paths(&abs_project_dir, cargo_manifest.as_deref(), &excluded) {
+                emit_rerun_path(&path);
+            }
+        }
+
+        let rebar3 = resolve_rebar3()?;
+        let stage_label = self.name.as_deref().unwrap_or("rebar3");
+        let build_stage = ScopedStageDir::create(&abs_staging, stage_label)?;
+        let rebar_base = build_stage.path().join("_build");
+        std::fs::create_dir_all(&rebar_base).map_err(|source| AppBuildError::Io {
+            path: rebar_base.clone(),
+            source,
+        })?;
+
+        run_tool(&rebar3, "rebar3", |cmd| {
+            if self.profile == "default" {
+                cmd.arg("compile");
+            } else {
+                cmd.args(["as", &self.profile, "compile"]);
+            }
+            cmd.current_dir(&abs_project_dir)
+                .env("REBAR_BASE_DIR", &rebar_base);
+        })?;
+
+        let lib_dir = rebar_base.join(&self.profile).join("lib");
+        let (app_name, app_dir) = resolve_rebar_compiled_app(&lib_dir, self.name.as_deref())?;
+        let app_version = match self.version.as_deref() {
+            Some(v) => v.to_owned(),
+            None => read_compiled_app_version(&app_dir, &app_name)?,
+        };
+        validate_identity(&app_name, &app_version)?;
+
+        let stage = ScopedStageDir::create(&abs_staging, &app_name)?;
+        let staged_app = stage.path().join(&app_name);
+        stage_normalized_application(&app_dir, &staged_app, false)?;
+        let archive =
+            pack_application_with_options(&app_name, &app_version, &staged_app, self.compression)?;
+        let _ = write_archive(&abs_output, &archive)?;
+        Ok(output_zip.to_path_buf())
+    }
+
+    /// Compile the Rebar3 project in a temporary staging directory that is
+    /// removed on completion, and write the validated ZIP archive to `output_zip`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppBuildError`] if compilation or archive validation fails.
+    pub fn pack_to_path(&self, output_zip: impl AsRef<Path>) -> Result<PathBuf, AppBuildError> {
+        self.validate_config()?;
+        let stage_label = self.name.as_deref().unwrap_or("rebar3");
+        let temp_stage = ScopedStageDir::create(&std::env::temp_dir(), stage_label)?;
+        self.pack_to_dir(temp_stage.path(), output_zip)
+    }
+
+    /// Compile the Rebar3 project and pack the application into `$OUT_DIR/<filename>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppBuildError`] if the output filename is invalid, `OUT_DIR` is
+    /// unset, `rebar3 compile` fails, or archive validation fails.
+    pub fn pack_to_out_dir(&self, filename: impl AsRef<Path>) -> Result<PathBuf, AppBuildError> {
+        self.validate_config()?;
+        let out = out_dir()?;
+        let target = resolve_contained_out_path(&out, filename.as_ref())?;
+        let staging = out.join(".dreamvm-build-stage").join("rebar");
+        self.pack_to_dir(&staging, &target)
+    }
+}
+
+fn resolve_rebar_compiled_app(
+    lib_dir: &Path,
+    explicit_name: Option<&str>,
+) -> Result<(String, PathBuf), AppBuildError> {
+    if let Some(name) = explicit_name {
+        let app_dir = lib_dir.join(name);
+        if app_dir.join("ebin").is_dir() {
+            return Ok((name.to_owned(), app_dir));
+        }
+        return Err(AppBuildError::MissingApplicationDir {
+            name: name.to_owned(),
+            path: app_dir,
+        });
+    }
+    let entries = std::fs::read_dir(lib_dir).map_err(|source| AppBuildError::Io {
+        path: lib_dir.to_path_buf(),
+        source,
+    })?;
+    let mut apps = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| AppBuildError::Io {
+            path: lib_dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.join("ebin").is_dir()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            apps.push((name.to_owned(), path));
+        }
+    }
+    apps.sort_by(|a, b| a.0.cmp(&b.0));
+    match apps.len() {
+        1 => Ok(apps.remove(0)),
+        0 => Err(AppBuildError::MissingApplicationDir {
+            name: "<rebar3>".to_owned(),
+            path: lib_dir.to_path_buf(),
+        }),
+        _ => {
+            let names: Vec<&str> = apps.iter().map(|(n, _)| n.as_str()).collect();
+            Err(AppBuildError::Pack(PackApplicationError::InvalidInput(
+                format!(
+                    "rebar3 project compiled multiple applications ({}); select one with RebarApp::name(...)",
+                    names.join(", ")
+                ),
+            )))
+        }
+    }
+}
+
+fn read_compiled_app_version(app_dir: &Path, app_name: &str) -> Result<String, AppBuildError> {
+    let app_file = app_dir.join("ebin").join(format!("{app_name}.app"));
+    let raw = std::fs::read(&app_file).map_err(|source| AppBuildError::Io {
+        path: app_file.clone(),
+        source,
+    })?;
+    let parsed = parse_app_resource(&raw).map_err(|err| {
+        AppBuildError::Pack(PackApplicationError::InvalidInput(format!(
+            "invalid application resource {}: {err}",
+            app_file.display()
+        )))
+    })?;
+    match parsed.vsn {
+        Some(Vsn::Literal(vsn)) if !vsn.is_empty() => Ok(vsn),
+        _ => Err(AppBuildError::Pack(PackApplicationError::InvalidInput(
+            format!(
+                "compiled application resource {} does not declare a literal vsn; specify RebarApp::version(...)",
+                app_file.display()
+            ),
+        ))),
     }
 }
 
@@ -1067,6 +1447,7 @@ pub struct GleamApp {
     name: String,
     version: String,
     project_dir: PathBuf,
+    compression: ArchiveCompression,
     emit_cargo_directives: bool,
 }
 
@@ -1078,6 +1459,7 @@ impl GleamApp {
             name: name.into(),
             version: version.into(),
             project_dir: PathBuf::from("."),
+            compression: ArchiveCompression::default(),
             emit_cargo_directives: true,
         }
     }
@@ -1086,6 +1468,14 @@ impl GleamApp {
     #[must_use]
     pub fn project_dir(mut self, dir: impl AsRef<Path>) -> Self {
         self.project_dir = dir.as_ref().to_path_buf();
+        self
+    }
+
+    /// Select ZIP compression for the generated application archive
+    /// (defaults to [`ArchiveCompression::Deflated`]).
+    #[must_use]
+    pub const fn compression(mut self, compression: ArchiveCompression) -> Self {
+        self.compression = compression;
         self
     }
 
@@ -1174,22 +1564,25 @@ impl GleamApp {
         out
     }
 
-    /// Build the Gleam project and write the validated ZIP archive to `output_zip`.
+    /// Build the Gleam project under `staging_root` and write the validated ZIP
+    /// archive to `output_zip`.
     ///
     /// # Errors
     ///
     /// Returns [`AppBuildError`] if the application identity is invalid, `gleam`
     /// cannot be resolved or fails, the compiled application directory is
     /// missing, or archive validation fails.
-    pub fn pack_to_path(&self, output_zip: &Path) -> Result<PathBuf, AppBuildError> {
+    pub fn pack_to_dir(
+        &self,
+        staging_root: impl AsRef<Path>,
+        output_zip: impl AsRef<Path>,
+    ) -> Result<PathBuf, AppBuildError> {
+        let staging_root = staging_root.as_ref();
+        let output_zip = output_zip.as_ref();
         validate_identity(&self.name, &self.version)?;
         let abs_project_dir = absolutize_path(&self.project_dir)?;
+        let abs_staging = absolutize_path(staging_root)?;
         let abs_output = absolutize_path(output_zip)?;
-        let stage_parent = abs_output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&abs_project_dir)
-            .join(".dreamvm-build-stage");
 
         if self.emit_cargo_directives {
             let cargo_manifest = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -1198,7 +1591,7 @@ impl GleamApp {
             let env_out = std::env::var_os("OUT_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
-            let mut excluded: Vec<&Path> = vec![stage_parent.as_path(), abs_output.as_path()];
+            let mut excluded: Vec<&Path> = vec![abs_staging.as_path(), abs_output.as_path()];
             if let Some(ref o) = env_out {
                 excluded.push(o.as_path());
             }
@@ -1208,7 +1601,7 @@ impl GleamApp {
             }
         }
 
-        let work_parent = stage_parent.join("gleam-work");
+        let work_parent = abs_staging.join("gleam-work");
         let work_dir = resolve_contained_out_path(&work_parent, Path::new(&self.name))?;
         sync_gleam_workspace(&abs_project_dir, &work_dir)?;
 
@@ -1229,12 +1622,31 @@ impl GleamApp {
                 path: app_dir,
             });
         }
-        let stage = ScopedStageDir::create(&stage_parent, &self.name)?;
+        let stage = ScopedStageDir::create(&abs_staging, &self.name)?;
         let staged_app = stage.path().join(&self.name);
         stage_normalized_application(&app_dir, &staged_app, false)?;
-        let archive = pack_application(&self.name, &self.version, &staged_app)?;
+        let archive = pack_application_with_options(
+            &self.name,
+            &self.version,
+            &staged_app,
+            self.compression,
+        )?;
         let _ = write_archive(&abs_output, &archive)?;
         Ok(output_zip.to_path_buf())
+    }
+
+    /// Build the Gleam project in a temporary staging directory that is removed
+    /// on completion, and write the validated ZIP archive to `output_zip`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppBuildError`] if the application identity is invalid, `gleam`
+    /// cannot be resolved or fails, the compiled application directory is
+    /// missing, or archive validation fails.
+    pub fn pack_to_path(&self, output_zip: impl AsRef<Path>) -> Result<PathBuf, AppBuildError> {
+        validate_identity(&self.name, &self.version)?;
+        let temp_stage = ScopedStageDir::create(&std::env::temp_dir(), &self.name)?;
+        self.pack_to_dir(temp_stage.path(), output_zip)
     }
 
     /// Build the Gleam project and pack the application into `$OUT_DIR/<filename>`.
@@ -1248,7 +1660,8 @@ impl GleamApp {
         validate_identity(&self.name, &self.version)?;
         let out = out_dir()?;
         let target = resolve_contained_out_path(&out, filename.as_ref())?;
-        self.pack_to_path(&target)
+        let staging = out.join(".dreamvm-build-stage").join("gleam");
+        self.pack_to_dir(&staging, &target)
     }
 }
 
@@ -1271,6 +1684,7 @@ pub struct MixApp {
     version: String,
     project_dir: PathBuf,
     mix_env: String,
+    compression: ArchiveCompression,
     emit_cargo_directives: bool,
 }
 
@@ -1283,6 +1697,7 @@ impl MixApp {
             version: version.into(),
             project_dir: PathBuf::from("."),
             mix_env: "prod".to_owned(),
+            compression: ArchiveCompression::default(),
             emit_cargo_directives: true,
         }
     }
@@ -1298,6 +1713,14 @@ impl MixApp {
     #[must_use]
     pub fn mix_env(mut self, env: impl Into<String>) -> Self {
         self.mix_env = env.into();
+        self
+    }
+
+    /// Select ZIP compression for the generated application archive
+    /// (defaults to [`ArchiveCompression::Deflated`]).
+    #[must_use]
+    pub const fn compression(mut self, compression: ArchiveCompression) -> Self {
+        self.compression = compression;
         self
     }
 
@@ -1351,9 +1774,11 @@ impl MixApp {
     /// missing, or archive validation fails.
     pub fn pack_to_dir(
         &self,
-        staging_root: &Path,
-        output_zip: &Path,
+        staging_root: impl AsRef<Path>,
+        output_zip: impl AsRef<Path>,
     ) -> Result<PathBuf, AppBuildError> {
+        let staging_root = staging_root.as_ref();
+        let output_zip = output_zip.as_ref();
         validate_identity(&self.name, &self.version)?;
         let abs_project_dir = absolutize_path(&self.project_dir)?;
         let abs_staging = absolutize_path(staging_root)?;
@@ -1403,9 +1828,28 @@ impl MixApp {
         let stage = ScopedStageDir::create(&abs_staging, &self.name)?;
         let staged_app = stage.path().join(&self.name);
         stage_normalized_application(&app_dir, &staged_app, true)?;
-        let archive = pack_application(&self.name, &self.version, &staged_app)?;
+        let archive = pack_application_with_options(
+            &self.name,
+            &self.version,
+            &staged_app,
+            self.compression,
+        )?;
         let _ = write_archive(&abs_output, &archive)?;
         Ok(output_zip.to_path_buf())
+    }
+
+    /// Compile the Mix project in a temporary staging directory that is removed
+    /// on completion, and write the validated ZIP archive to `output_zip`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppBuildError`] if the application identity is invalid, `mix`
+    /// cannot be resolved or fails, the compiled application directory is
+    /// missing, or archive validation fails.
+    pub fn pack_to_path(&self, output_zip: impl AsRef<Path>) -> Result<PathBuf, AppBuildError> {
+        validate_identity(&self.name, &self.version)?;
+        let temp_stage = ScopedStageDir::create(&std::env::temp_dir(), &self.name)?;
+        self.pack_to_dir(temp_stage.path(), output_zip)
     }
 
     /// Compile the Mix project and pack the application into `$OUT_DIR/<filename>`.
@@ -1504,7 +1948,7 @@ mod tests {
 
         let zip_path = tmp.path().join("colocated_hrl.zip");
         builder
-            .pack_to_dir(&tmp.path().join("stage"), &zip_path)
+            .pack_to_dir(tmp.path().join("stage"), &zip_path)
             .expect("erlc must resolve co-located rules.hrl and pack cleanly");
     }
 
@@ -1531,7 +1975,7 @@ mod tests {
             .source(&rule_erl)
             .app_file(&app_src)
             .emit_cargo_directives(false)
-            .pack_to_dir(&tmp.path().join("stage"), &zip_path)
+            .pack_to_dir(tmp.path().join("stage"), &zip_path)
             .expect(".app.src with {vsn, git} and {modules, []} must render and pack");
 
         let bytes = std::fs::read(&zip_path).unwrap();
@@ -1569,7 +2013,7 @@ mod tests {
         let err = ErlangApp::new("../victim", "0.1.0")
             .source(&dummy_erl)
             .emit_cargo_directives(false)
-            .pack_to_dir(&staging, &tmp.path().join("out.zip"))
+            .pack_to_dir(&staging, tmp.path().join("out.zip"))
             .unwrap_err();
         assert!(matches!(err, AppBuildError::Pack(_)));
         assert!(
@@ -1592,7 +2036,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let err = ErlangApp::new("empty_app", "0.1.0")
             .emit_cargo_directives(false)
-            .pack_to_dir(&tmp.path().join("staging"), &tmp.path().join("empty.zip"))
+            .pack_to_dir(tmp.path().join("staging"), tmp.path().join("empty.zip"))
             .unwrap_err();
         assert!(matches!(err, AppBuildError::NoSources { .. }));
     }
@@ -1685,7 +2129,7 @@ end
         ErlangApp::new("pkg-with-dash", "0.3.0")
             .source(&dashed_erl)
             .emit_cargo_directives(false)
-            .pack_to_dir(&tmp.path().join("stage"), &zip_path)
+            .pack_to_dir(tmp.path().join("stage"), &zip_path)
             .expect("default .app renderer must quote dashed app and module atoms");
 
         let bytes = std::fs::read(&zip_path).unwrap();
@@ -2356,5 +2800,74 @@ shared_lib = { path = '../shared_lib' }
             b3_stderr.contains("Fresh colocated_gleam"),
             "expected Fresh on build 3 with in-tree target/, got:\n{b3_stderr}"
         );
+    }
+
+    #[test]
+    fn rebar_app_builder_config_and_validation_reject_traversal_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_zip = tmp.path().join("rebar_out.zip");
+
+        let configured = RebarApp::new(tmp.path())
+            .name("my_rebar_app")
+            .version("1.2.3")
+            .profile("prod")
+            .compression(ArchiveCompression::Stored)
+            .emit_cargo_directives(false);
+        assert_eq!(configured.name.as_deref(), Some("my_rebar_app"));
+        assert_eq!(configured.version.as_deref(), Some("1.2.3"));
+        assert_eq!(configured.profile, "prod");
+        assert_eq!(configured.compression, ArchiveCompression::Stored);
+        assert!(!configured.emit_cargo_directives);
+        assert!(configured.validate_config().is_ok());
+
+        // Reject `../bad` name independently (even when `version` is `None`).
+        let bad_name = RebarApp::new(tmp.path())
+            .name("../bad")
+            .emit_cargo_directives(false);
+        assert!(matches!(
+            bad_name.pack_to_path(&out_zip),
+            Err(AppBuildError::Pack(PackApplicationError::Validate(_)))
+        ));
+        assert!(matches!(
+            bad_name.pack_to_dir(tmp.path().join("stage"), &out_zip),
+            Err(AppBuildError::Pack(PackApplicationError::Validate(_)))
+        ));
+
+        // Reject `../bad` version independently (even when `name` is `None`).
+        let bad_version = RebarApp::new(tmp.path())
+            .version("../bad")
+            .emit_cargo_directives(false);
+        assert!(matches!(
+            bad_version.pack_to_path(&out_zip),
+            Err(AppBuildError::Pack(PackApplicationError::Validate(_)))
+        ));
+
+        // Reject `../bad` profile before staging or spawning rebar3.
+        let bad_profile = RebarApp::new(tmp.path())
+            .name("good_app")
+            .profile("../bad")
+            .emit_cargo_directives(false);
+        assert!(matches!(
+            bad_profile.pack_to_path(&out_zip),
+            Err(AppBuildError::InvalidOutputPath { .. })
+        ));
+        assert!(matches!(
+            bad_profile.pack_to_dir(tmp.path().join("stage"), &out_zip),
+            Err(AppBuildError::InvalidOutputPath { .. })
+        ));
+
+        // ErlangApp / GleamApp / MixApp also reject invalid names before creating temp stage dirs.
+        assert!(matches!(
+            ErlangApp::new("../bad", "1.0.0").pack_to_path(&out_zip),
+            Err(AppBuildError::Pack(PackApplicationError::Validate(_)))
+        ));
+        assert!(matches!(
+            GleamApp::new("../bad", "1.0.0").pack_to_path(&out_zip),
+            Err(AppBuildError::Pack(PackApplicationError::Validate(_)))
+        ));
+        assert!(matches!(
+            MixApp::new("../bad", "1.0.0").pack_to_path(&out_zip),
+            Err(AppBuildError::Pack(PackApplicationError::Validate(_)))
+        ));
     }
 }

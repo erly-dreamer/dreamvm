@@ -153,7 +153,7 @@ fn build_cli_compat_report(
             aot: cfg!(feature = "aot") && native_target,
             distribution: cfg!(feature = "distribution"),
             rustler: cfg!(feature = "rustler-compat"),
-            native_processes: cfg!(feature = "native-processes"),
+            native_processes: cfg!(feature = "actors"),
             c_openssl: cfg!(feature = "c-openssl"),
             c_pcre2: cfg!(feature = "c-pcre2"),
             runtime_profile: runtime_profile_label(bundle.profile()).to_owned(),

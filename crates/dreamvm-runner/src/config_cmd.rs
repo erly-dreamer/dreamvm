@@ -22,14 +22,16 @@ pub struct ConfigArgs {
 /// Configuration selection shared by `dreamvm config check` and `dreamvm config effective`.
 #[derive(Args, Debug)]
 pub struct ConfigSelection {
-    /// Configuration file. Defaults to `DREAMVM_CONFIG`, then the nearest
-    /// `dreamvm.toml` in this directory or a parent, up to the repository root.
+    /// Project `dreamvm.toml` manifest path (Rung 7 base file; replaces upward discovery).
     #[arg(
         long = "manifest",
         visible_alias = "manifest-path",
         value_name = "FILE"
     )]
     manifest: Option<PathBuf>,
+    /// Operator runtime configuration overlay (Rung 3; overrides `DREAMVM_CONFIG`).
+    #[arg(long = "config", value_name = "FILE")]
+    config: Option<PathBuf>,
     /// Active profile name (overrides `DREAMVM_PROFILE`).
     #[arg(long = "profile", value_name = "NAME")]
     profile: Option<String>,
@@ -74,7 +76,8 @@ fn resolve(selection: ConfigSelection) -> Result<(String, ResolvedDreamConfig), 
     let cli = UnifiedCliOverrides {
         profile: selection.profile,
         target: selection.target,
-        config_path: selection.manifest,
+        manifest_path: selection.manifest,
+        config_path: selection.config,
         locked: selection.locked,
         ..UnifiedCliOverrides::default()
     };

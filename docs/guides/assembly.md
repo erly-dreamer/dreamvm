@@ -89,6 +89,11 @@ version = "1.0.0"
 path = "path/to/my_app"
 ```
 
+When embedding BEAM code from a custom Rust `build.rs`, `dreamvm-build` provides
+lightweight builders (`ErlangApp`, `RebarApp`, `MixApp`, and `GleamApp`) that
+compile sources and pack `.zip` archives (`Deflated` compression by default)
+without pulling the CLI's AOT or JIT assembler crates into your build script.
+
 Embedded `priv` assets remain readable through ordinary `file:open/2`,
 `file:consult/1`, `file:sendfile/2,5`, and `socket:sendfile/5` calls directly
 from the immutable bundled archive, so web servers and asset pipelines serve
@@ -99,7 +104,8 @@ crates and OTP applications.
 ## Choose codegen, tree-shaking, and feature presets
 
 Configure `[build]` in `dreamvm.toml` (or per-target `[targets.<t>.build]`, or
-CLI flags `--codegen`, `--shake`, and `--snapshot` on `dreamvm build`) to match
+CLI flags `--codegen`, `--shake`, `--snapshot`/`--no-snapshot`, and
+`--strip`/`--no-strip` on `dreamvm build`) to match
 your deployment target:
 
 - **Server (`codegen = "jit"`, `runtime_features = ["server"]`):** Tiered

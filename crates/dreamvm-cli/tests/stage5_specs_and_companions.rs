@@ -9,7 +9,7 @@ use std::fs;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_build::{
+use dreamvm_build::companion_stubs::{
     CompanionExportSpec, CompanionModuleInput, is_spec_verified, write_companion_stubs_to_ebin,
 };
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
@@ -222,7 +222,7 @@ fn companion_modules_stubs_are_discoverable_by_code_which_and_function_exported(
         spec_verified: true,
         rust_crate: Some("rust_math".to_owned()),
     };
-    write_companion_stubs_to_ebin(&ebin, &[companion]).expect("write companion stub");
+    write_companion_stubs_to_ebin(&ebin, None, &[companion]).expect("write companion stub");
 
     // Compile a real caller `.beam` that checks `code:which/1` and `erlang:function_exported/3`.
     let probe_erl = tmp.join("companion_probe.erl");
@@ -403,8 +403,8 @@ fn dev_once_builds_a_virtual_workspace_binary_with_the_project_context() {
     // The build script proves Cargo saw the project context dev exports.
     fs::write(
         tmp.join("app/build.rs"),
-        "fn main() {\n    println!(\"cargo:rerun-if-env-changed=DREAMVM_CONFIG\");\n    \
-         assert!(std::env::var_os(\"DREAMVM_CONFIG\").is_some(), \"DREAMVM_CONFIG not exported\");\n}\n",
+        "fn main() {\n    println!(\"cargo:rerun-if-env-changed=DREAMVM_MANIFEST\");\n    \
+         assert!(std::env::var_os(\"DREAMVM_MANIFEST\").is_some(), \"DREAMVM_MANIFEST not exported\");\n}\n",
     )
     .unwrap();
     fs::write(tmp.join("app/src/lib.rs"), "\n").unwrap();
@@ -418,6 +418,7 @@ fn dev_once_builds_a_virtual_workspace_binary_with_the_project_context() {
     let mut cmd = Command::new(support::dream_bin());
     cmd.args(["dev", "--once", "--no-overlay"])
         .arg(&tmp)
+        .env_remove("DREAMVM_MANIFEST")
         .env_remove("DREAMVM_CONFIG")
         .env("CARGO_TARGET_DIR", tmp.join("target"));
     let out = output_bounded(&mut cmd, Duration::from_secs(120));

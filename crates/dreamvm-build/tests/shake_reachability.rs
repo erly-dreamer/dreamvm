@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_build::{
-    AppArchiveInput, ShakeError, ShakeMode, ShakeRoots, pack_application, shake_bundle_archives,
+use dreamvm_build::pack_application;
+use dreamvm_build::shake::{
+    AppArchiveInput, ShakeError, ShakeMode, ShakeRoots, shake_bundle_archives,
 };
 use dreamvm_core_code::RuntimeProfile;
 use dreamvm_test::toolchain::output_bounded;

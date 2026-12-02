@@ -77,9 +77,9 @@ resolved setting alongside its winning provenance source (`cli`, `env:...`,
 `runtime-file`, `local:dreamvm.local.toml`, `target:...`, `profile:...`,
 `base:dreamvm.toml`, or `default`). Pass `--locked` to omit
 `dreamvm.local.toml`, matching `dreamvm build` and CI evaluation. Both commands
-choose the file the same way as `dreamvm build`: `--manifest FILE` (or its
-alias `--manifest-path FILE`), then `DREAMVM_CONFIG`, then the nearest `dreamvm.toml`
-from the current directory up to the repository root. See the
+resolve the base project manifest via `--manifest FILE` (alias
+`--manifest-path FILE`, or upward `dreamvm.toml` discovery) and layer
+`--config FILE` or `DREAMVM_CONFIG` on top at Rung 3. See the
 [unified configuration reference](configuration.md) for every field and
 precedence rule.
 
@@ -134,8 +134,9 @@ bundle.
 files together and applies changes without losing live sockets or shell state.
 In Rust-outer projects with a managed BEAM subproject (`[project] beam`), it
 also compiles and watches the BEAM subproject and forwards resolved runtime
-context (`DREAMVM_CONFIG`, `DREAMVM_PROFILE`, `DREAMVM_BEAM_LIB_DIRS`,
-`DREAMVM_OTP_ROOT`, `DREAMVM_ELIXIR_ROOT`) automatically.
+context (`DREAMVM_MANIFEST`, optional `DREAMVM_CONFIG`, `DREAMVM_PROFILE`,
+`DREAMVM_BEAM_LIB_DIRS`, `DREAMVM_OTP_ROOT`, `DREAMVM_ELIXIR_ROOT`)
+automatically.
 
 ```console
 $ dreamvm dev
@@ -146,6 +147,9 @@ $ dreamvm dev --once path/to/project
 | Option | Purpose |
 | --- | --- |
 | `PATH` | Project root containing `dreamvm.toml`, `mix.exs`, `gleam.toml`, `rebar.config`, or `Cargo.toml`. Defaults to the current directory. |
+| `--manifest FILE` | Explicit `dreamvm.toml` base manifest (alias `--manifest-path`). |
+| `--config FILE` | External operator runtime override layered over `dreamvm.toml`. |
+| `--profile NAME`, `--locked` | Select active profile (`dev` by default) or ignore `dreamvm.local.toml`. |
 | `--port PORT` | Set `PORT` for the supervised web or application server. |
 | `--no-overlay` | Disable the loopback browser error overlay HTTP endpoint. |
 | `--overlay-port PORT` | Bind the browser error overlay on a specific `127.0.0.1` port (`0` picks an ephemeral port). If the port cannot be bound, `dreamvm dev` says so and runs without the overlay. |
@@ -208,7 +212,8 @@ $ dreamvm run example.beam example:handle/1 '{ok,[1,2,3]}'
 
 | Option | Purpose |
 | --- | --- |
-| `--manifest FILE` | Explicit `dreamvm.toml` manifest or runtime config file (alias `--manifest-path`). |
+| `--manifest FILE` | Explicit `dreamvm.toml` base manifest (alias `--manifest-path`). |
+| `--config FILE` | External operator runtime override layered over `dreamvm.toml` (overrides `DREAMVM_CONFIG`). |
 | `--profile NAME` | Active profile (`dev` by default; overrides `DREAMVM_PROFILE`). A Mix project compiles and runs under `MIX_ENV` when it is set, else the profile's environment: `prod` and `test` map to themselves and other profiles to `dev`. `MIX_BUILD_PATH` is honored, and `VmConfig::from_project()` reads the same build directory. |
 | `--release` | Run in release mode (selects `prod` profile unless `--profile` is set). |
 | `--log-level LEVEL` | Override the primary log level (`emergency`..`debug`, `all`, or `none`). |
@@ -242,7 +247,7 @@ $ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.
 
 | Option | Purpose |
 | --- | --- |
-| `--manifest FILE`, `--profile NAME` | Explicit `dreamvm.toml` manifest and active profile (`test` by default; overrides `DREAMVM_PROFILE`). |
+| `--manifest FILE`, `--config FILE`, `--profile NAME` | Explicit `dreamvm.toml` base manifest, Rung 3 runtime override, and active profile (`test` by default; overrides `DREAMVM_PROFILE`). |
 | `--locked` | Ignore `dreamvm.local.toml`. |
 | `--rust`, `--beam` | Run only Rust (`cargo test`) or only BEAM (`mix test`, `gleam test`, `rebar3 eunit`/`ct`) tests. |
 | `--sim` | Run the single-OS-thread deterministic multi-node simulation engine (`SimDriver`). |
@@ -256,7 +261,7 @@ $ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.
 
 Without `--sim`, `dreamvm test` discovers `dreamvm.toml` (under the `test`
 profile), prebuilds and preloads any `[rust]` leaf crates, runs BEAM tests,
-and runs `cargo test` with resolved `DREAMVM_CONFIG`, `DREAMVM_PROFILE`, and
+and runs `cargo test` with resolved `DREAMVM_MANIFEST`, `DREAMVM_PROFILE`, and
 runtime paths exported. Pass positional `FILTER` tokens or forward extra runner
 arguments after `--`.
 
@@ -281,7 +286,7 @@ project cannot be prepared (whatever status the underlying runner used), and
 and BEAM spec and behaviour verification. What it builds depends on whether you
 name files:
 
-- **Project mode (`dreamvm check`, optionally with `--config`, `--lint`, or
+- **Project mode (`dreamvm check`, optionally with `--only-config`, `--lint`, or
   `--specs` to select phases):** Discovers `dreamvm.toml` and checks the
   project. The lint phase scans the project's Rust sources and then runs
   `cargo check` when `[rust]` is present; the specs phase first compiles the
@@ -301,7 +306,7 @@ paths, so check one of them.
 
 ```console
 $ dreamvm check
-$ dreamvm check --config
+$ dreamvm check --only-config
 $ dreamvm check --lint native/my_app/src
 $ dreamvm check --lint --deny-lints native/my_app/src
 $ dreamvm check --explain-lint DVM-L001
@@ -311,9 +316,10 @@ $ dreamvm check --specs --stamp --json path/to/ebin
 
 | Option | Purpose |
 | --- | --- |
-| `--manifest FILE` | Path to `dreamvm.toml` manifest. |
+| `--manifest FILE` | Path to `dreamvm.toml` base manifest. |
+| `--config FILE` | External operator runtime override layered over `dreamvm.toml`. |
 | `--profile NAME`, `--locked` | Select active profile or ignore `dreamvm.local.toml` (matching CI). |
-| `--config` | Run only `dreamvm.toml` config and environment validation. |
+| `--only-config` | Run only `dreamvm.toml` config and environment validation. |
 | `--lint` | Run only the native Rust lint phase (plus `cargo check` in project mode unless `--no-compile`). |
 | `--specs` | Run only BEAM `-spec`/`@spec` and `-behaviour`/`@behaviour` verification (compiling the BEAM project first in project mode unless `--no-compile`). |
 | `--deny-lints`, `--advisory` | Fail on lint findings (`--deny-lints`) or include allow-by-default advisory checks (`--advisory`). |
@@ -353,18 +359,21 @@ $ ./build/my_app daemon --start my_app
 
 | Option | Purpose |
 | --- | --- |
-| `--manifest FILE` | Path to `dreamvm.toml` (defaults to `DREAMVM_CONFIG` or upward discovery). |
+| `--manifest FILE` | Path to `dreamvm.toml` base manifest (defaults to upward discovery). |
+| `--config FILE` | External operator runtime override layered over `dreamvm.toml` (overrides `DREAMVM_CONFIG`). |
 | `--output FILE` | Destination path (overrides `[build] output`; otherwise `build/<project.name>` beside the manifest). |
 | `--profile NAME` | Active `[profiles.<NAME>]` overlay (`prod` by default). |
 | `--target TRIPLE` | Rust target triple for cross-compilation. Overrides `DREAMVM_TARGET` and `[build] target`; the host triple is the default. |
 | `--codegen MODE` | `jit` (default), `aot`, `aot-only` (omits Cranelift and `memmap2`), or `aot-closed` (direct cross-module calls, disables hot reload). |
 | `--shake MODE` | `none`, `modules`, or `deep` reachability tree-shaking (paired with `[build] keep_modules`). |
-| `--snapshot` | Embed a pre-warmed `64 B`-aligned `.rodata` boot snapshot. Rebuild after upgrading DREAM: a snapshot module generated by another version, such as one kept with `--eject`, is rejected at startup. |
+| `--snapshot`, `--no-snapshot` | Enable or disable embedding a pre-warmed `64 B`-aligned `.rodata` boot snapshot (overrides `[build] snapshot`). Rebuild after upgrading DREAM: a snapshot module generated by another version, such as one kept with `--eject`, is rejected at startup. |
+| `--strip`, `--no-strip` | Strip symbols in the generated release binary (`--strip`) or keep them (`--no-strip`). |
 | `--verify-specs` | Run static cross-module spec and behaviour verification before packing. |
 | `--locked` | Enforce committed `Cargo.lock` and BEAM lockfiles (`mix.lock`, `rebar.lock`, `manifest.toml`). |
 | `--package-cache DIR` | Redirect Hex, rebar3, and Gleam package caches. |
 | `--scratch-dir DIR` | Override `DREAMVM_BUILD_SCRATCH_DIR` for temporary assembly artifacts (conflicts with `--eject`). |
-| `--eject DIR` | Keep the generated Rust binary crate for inspection or offline Cargo builds. |
+| `--eject DIR` | Keep the generated Rust binary crate for inspection or offline Cargo builds (preserves an existing `<DIR>/Cargo.lock` unless `--force` is passed). |
+| `--force` | Overwrite an existing `<DIR>/Cargo.lock` when regenerating with `--eject`. |
 
 `Cargo.toml` and `Cargo.lock` own the Rust dependency graph, while `[rust]` in
 `dreamvm.toml` controls Cargo invocation. Omitted rebar3 and Gleam tools use
@@ -398,7 +407,8 @@ Common options:
 
 | Option | Purpose |
 | --- | --- |
-| `--config FILE` | Read DREAM configuration. If omitted, `./dreamvm.toml` in the current directory is used when present (no upward walk). |
+| `--manifest FILE` | Explicit `dreamvm.toml` base manifest (alias `--manifest-path`). If omitted, `./dreamvm.toml` in the current directory is used when present (no upward walk). |
+| `--config FILE` | External operator runtime override layered over `dreamvm.toml` (overrides `DREAMVM_CONFIG`). |
 | `--name NODE` | Start a distributed node named `name@host` (long names, like `erl -name`). |
 | `--sname NODE` | Start a distributed node with a short name (like `erl -sname`). Cannot be combined with `--name`. |
 | `--cookie COOKIE` | Set the distribution cookie, including an explicitly empty value (`""`). |

@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_exec::sim_cluster_multi::{
     MultiNodeSimCluster, SimFailureKind, SimHierarchyRng, SimProbeFailure, SimStreamTag,
-    erlang_text, shrink_sim_counterexample,
+    erlang_text, shrink_sim_counterexample_with_initial,
 };
 use dreamvm_core_word::ATOM_OK;
 use dreamvm_host_runtime::logging::sim_reproducer::{
@@ -604,6 +604,11 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
 }
 
 pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
+    if args.schedulers == 0 {
+        eprintln!("dreamvm test --sim: --schedulers must be at least 1");
+        return ExitCode::from(crate::EXIT_USAGE);
+    }
+
     let beam_blobs = match collect_beam_blobs(&args.pa) {
         Ok(b) => b,
         Err(e) => {
@@ -663,7 +668,7 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
             }
             Err(SimRunError::Failed(initial_fail)) => {
                 let artifact = if args.shrink {
-                    shrink_sim_counterexample(
+                    shrink_sim_counterexample_with_initial(
                         &scenario_label,
                         seed,
                         &node_refs,
@@ -671,6 +676,7 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
                         1_000,
                         args.max_turns,
                         &faults,
+                        initial_fail.probe.clone(),
                         |cand_faults, cand_max_turns, cand_burst| {
                             execute_single_sim_run(
                                 spec,
@@ -693,33 +699,46 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
                         },
                     )
                 } else {
-                    None
-                }
-                .unwrap_or(SimCounterexampleArtifact {
-                    schema_version: 1,
-                    scenario: scenario_label.clone(),
-                    master_seed: seed,
-                    nodes: owned_names.clone(),
-                    schedulers_per_node: args.schedulers,
-                    reduction_budget: 1_000,
-                    max_turns: args.max_turns,
-                    burst_turns: 1,
-                    original_fault_count: faults.len(),
-                    faults,
-                    failure_reason: initial_fail.probe.failure_reason.clone(),
-                    trace_digest: initial_fail.probe.summary.trace_digest,
-                    schedule_switches: initial_fail.probe.summary.schedule_switches,
-                    virtual_ms: initial_fail.probe.summary.virtual_ms,
-                    causal_steps: initial_fail.probe.summary.causal_steps.clone(),
-                });
+                    SimCounterexampleArtifact {
+                        schema_version: 1,
+                        scenario: scenario_label.clone(),
+                        master_seed: seed,
+                        nodes: owned_names.clone(),
+                        schedulers_per_node: args.schedulers,
+                        reduction_budget: 1_000,
+                        max_turns: args.max_turns,
+                        burst_turns: 1,
+                        original_fault_count: faults.len(),
+                        faults,
+                        failure_reason: initial_fail.probe.failure_reason.clone(),
+                        trace_digest: initial_fail.probe.summary.trace_digest,
+                        schedule_switches: initial_fail.probe.summary.schedule_switches,
+                        virtual_ms: initial_fail.probe.summary.virtual_ms,
+                        causal_steps: initial_fail.probe.summary.causal_steps.clone(),
+                    }
+                };
 
                 let out_path = args
                     .out_reproducer
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(format!("sim-0x{seed:016x}.sim.cbor")));
                 let mut cbor_buf = Vec::new();
-                if write_sim_reproducer(&artifact, &mut cbor_buf).is_ok() {
-                    let _ = std::fs::write(&out_path, &cbor_buf);
+                let write_error: Option<String> =
+                    match write_sim_reproducer(&artifact, &mut cbor_buf) {
+                        Ok(()) => match std::fs::write(&out_path, &cbor_buf) {
+                            Ok(()) => None,
+                            Err(err) => Some(format!(
+                                "failed writing reproducer {}: {err}",
+                                out_path.display()
+                            )),
+                        },
+                        Err(err) => Some(format!(
+                            "failed encoding reproducer {}: {err}",
+                            out_path.display()
+                        )),
+                    };
+                if let Some(ref err) = write_error {
+                    eprintln!("dreamvm test --sim: {err}");
                 }
 
                 if args.json {
@@ -735,11 +754,12 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
                             "schedule_switches": artifact.schedule_switches,
                             "trace_digest": format!("0x{:016x}", artifact.trace_digest),
                             "failure_reason": artifact.failure_reason,
-                            "reproducer_cbor": out_path.display().to_string(),
+                            "reproducer_cbor": write_error.is_none().then(|| out_path.display().to_string()),
+                            "reproducer_write_error": write_error,
                         }))
                         .unwrap_or_default()
                     );
-                } else {
+                } else if write_error.is_none() {
                     eprintln!(
                         "FAIL seed=0x{seed:016x} ({}): shrunk {} -> {} faults, turns={}, switches={}, wrote {}",
                         artifact.failure_reason,
@@ -748,6 +768,15 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
                         artifact.max_turns,
                         artifact.schedule_switches,
                         out_path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "FAIL seed=0x{seed:016x} ({}): shrunk {} -> {} faults, turns={}, switches={} (reproducer not written)",
+                        artifact.failure_reason,
+                        artifact.original_fault_count,
+                        artifact.faults.len(),
+                        artifact.max_turns,
+                        artifact.schedule_switches,
                     );
                 }
                 return ExitCode::FAILURE;

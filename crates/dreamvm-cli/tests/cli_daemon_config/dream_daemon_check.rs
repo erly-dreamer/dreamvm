@@ -525,7 +525,8 @@ fn daemon_check_accepts_all_epmd_modes_and_rejects_partial_tls_env_without_manif
         .assert()
         .success();
 
-    // Explicit `--config FILE` succeeds even when implicit CWD `dreamvm.toml` is malformed:
+    // Explicit `--manifest FILE` (Rung 7) replaces CWD `dreamvm.toml` even when
+    // implicit CWD `dreamvm.toml` is malformed:
     let dirty_dir = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(dirty_dir.path().join("dreamvm.toml"), "invalid = [\n").unwrap();
     let valid_toml = dream_toml_file("[node]\nepmd_mode = \"private\"\n");
@@ -534,8 +535,28 @@ fn daemon_check_accepts_all_epmd_modes_and_rejects_partial_tls_env_without_manif
         .args([
             "daemon",
             "--check",
-            "--config",
+            "--manifest",
             valid_toml.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    // Explicit `--config FILE` (Rung 3) layers over a valid CWD `dreamvm.toml`
+    // without dropping base fields:
+    let layered_dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(
+        layered_dir.path().join("dreamvm.toml"),
+        "[project]\nname = \"base_app\"\n[vm]\nschedulers = 2\n",
+    )
+    .unwrap();
+    let runtime_override = dream_toml_file("[node]\nepmd_mode = \"private\"\n");
+    dreamvm_cli()
+        .current_dir(layered_dir.path())
+        .args([
+            "daemon",
+            "--check",
+            "--config",
+            runtime_override.to_str().unwrap(),
         ])
         .assert()
         .success();

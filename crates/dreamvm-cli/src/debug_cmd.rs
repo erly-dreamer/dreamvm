@@ -500,6 +500,13 @@ impl SourceIndex {
 /// Module, function and arguments of the launched call.
 type LaunchSpec = (String, String, Vec<DetachedTerm>);
 
+struct BeamStepState {
+    depth: usize,
+    mod_atom: u32,
+    loc: Option<(String, u32)>,
+    pc: u32,
+}
+
 /// Live embedded `CoreVm` DAP session state backing `dreamvm debug dap`.
 pub(crate) struct DapSession {
     atoms: Arc<AtomTable>,
@@ -516,6 +523,10 @@ pub(crate) struct DapSession {
     seq: u64,
     dap_turn_cursor: usize,
     dap_checkpoints: Vec<DapSliceCheckpoint>,
+    pid_to_thread_id: HashMap<RawWord, u64>,
+    thread_id_to_pid: HashMap<u64, RawWord>,
+    next_thread_id: u64,
+    user_breakpoints: HashMap<u32, std::collections::HashSet<u32>>,
 }
 
 /// Spawns the launched call on `cluster` with break and shadow-stack recording armed.
@@ -599,6 +610,56 @@ fn thaw_cluster(cluster: &mut SimCluster) {
     }
 }
 
+/// Thaw one specific debugger freeze lease without disturbing other leases.
+fn thaw_single_lease(cluster: &mut SimCluster, lease_id: u64) {
+    if let Some(lease) = cluster.dir.debug_freezes.thaw_lease(lease_id) {
+        let suspender = dreamvm_core_exec::dream_debug::lease_suspender_word(lease.lease_id);
+        for p in lease.frozen_pids {
+            let _ = cluster.dir.send_signal(
+                p,
+                dreamvm_core_actor::SignalEnvelope::Suspend(
+                    dreamvm_core_actor::SuspendSignal::Demonitor { suspender },
+                ),
+            );
+        }
+        for shard in &mut cluster.shards {
+            shard.drain_spawns_and_signals();
+        }
+    }
+}
+
+/// RAII guard that always disarms temporary CoW step-over line breakpoints on
+/// exit or unwind without touching user-set breakpoints.
+struct TempBreakpointGuard {
+    code_server: Arc<CodeServer>,
+    bps: Vec<(u32, u32)>,
+}
+
+impl TempBreakpointGuard {
+    fn new(code_server: Arc<CodeServer>) -> Self {
+        Self {
+            code_server,
+            bps: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, mod_atom: u32, line: u32) {
+        if !self.bps.contains(&(mod_atom, line)) {
+            self.bps.push((mod_atom, line));
+        }
+    }
+}
+
+impl Drop for TempBreakpointGuard {
+    fn drop(&mut self) {
+        for (mod_atom, line) in self.bps.drain(..) {
+            let _ = self
+                .code_server
+                .set_cow_line_breakpoint(mod_atom, line, false);
+        }
+    }
+}
+
 impl DapSession {
     pub(crate) fn new(
         freeze_scope: FreezeScope,
@@ -637,6 +698,10 @@ impl DapSession {
             seq: 1,
             dap_turn_cursor: 0,
             dap_checkpoints: Vec::new(),
+            pid_to_thread_id: HashMap::new(),
+            thread_id_to_pid: HashMap::new(),
+            next_thread_id: 1,
+            user_breakpoints: HashMap::new(),
         }
     }
 
@@ -757,6 +822,10 @@ impl DapSession {
     }
 
     fn reset_cluster(&mut self) {
+        for &mod_atom in self.user_breakpoints.keys() {
+            self.code_server.clear_cow_module_breakpoints(mod_atom);
+        }
+        self.user_breakpoints.clear();
         self.cluster = SimCluster::with_code_and_atoms(
             1,
             1,
@@ -769,6 +838,9 @@ impl DapSession {
         self.active_leases.clear();
         self.dap_turn_cursor = 0;
         self.dap_checkpoints.clear();
+        self.pid_to_thread_id.clear();
+        self.thread_id_to_pid.clear();
+        self.next_thread_id = 1;
     }
 
     fn launch(&mut self, args: &Value) -> Result<(), String> {
@@ -887,6 +959,8 @@ impl DapSession {
                 let mut verified_bps = Vec::with_capacity(requested.len());
                 if let Some(mod_atom) = self.resolve_module_for_source(src_path) {
                     self.code_server.clear_cow_module_breakpoints(mod_atom);
+                    let user_lines = self.user_breakpoints.entry(mod_atom).or_default();
+                    user_lines.clear();
                     for req in requested {
                         let req_line = match req {
                             Ok(line) => line,
@@ -904,6 +978,7 @@ impl DapSession {
                             .set_cow_line_breakpoint(mod_atom, req_line, true)
                         {
                             Ok(vline) => {
+                                user_lines.insert(vline);
                                 verified_bps.push(json!({
                                     "verified": true,
                                     "line": vline,
@@ -949,7 +1024,11 @@ impl DapSession {
                 }));
                 self.step_and_emit_stop(&mut out);
             }
-            "continue" | "next" => {
+            "continue" => {
+                let req_tid = args.get("threadId").and_then(Value::as_u64);
+                if let Some(pid) = self.resolve_pid_for_thread(req_tid) {
+                    self.target_pid = Some(pid);
+                }
                 self.thaw_dap_suspensions();
                 let seq = self.next_seq();
                 out.push(json!({
@@ -961,6 +1040,24 @@ impl DapSession {
                     "body": { "allThreadsContinued": false }
                 }));
                 self.step_and_emit_stop(&mut out);
+            }
+            "next" => {
+                let req_tid = args.get("threadId").and_then(Value::as_u64);
+                let step_pid = self.resolve_pid_for_thread(req_tid).or(self.target_pid);
+                if let Some(pid) = step_pid {
+                    self.target_pid = Some(pid);
+                }
+                let start_state = step_pid.and_then(|pid| self.beam_step_state(pid));
+                self.thaw_dap_suspensions();
+                let seq = self.next_seq();
+                out.push(json!({
+                    "seq": seq,
+                    "type": "response",
+                    "request_seq": req_seq,
+                    "success": true,
+                    "command": cmd
+                }));
+                self.step_over_and_emit_stop(step_pid, start_state, &mut out);
             }
             "pause" => {
                 if self.freeze_scope == FreezeScope::Node
@@ -976,7 +1073,10 @@ impl DapSession {
                         "message": "dev_mode_required: node freeze requires +D; use process or tree scope"
                     }));
                 } else {
-                    if let Some(pid) = self.target_pid {
+                    let req_tid = args.get("threadId").and_then(Value::as_u64);
+                    let pause_pid = self.resolve_pid_for_thread(req_tid).or(self.target_pid);
+                    if let Some(pid) = pause_pid {
+                        self.target_pid = Some(pid);
                         let frozen = match self.freeze_scope {
                             FreezeScope::Process => vec![pid],
                             FreezeScope::Tree => self.cluster.dir.collect_process_subtree(pid),
@@ -1008,7 +1108,8 @@ impl DapSession {
                         "success": true,
                         "command": cmd
                     }));
-                    if self.target_pid.is_some() {
+                    if pause_pid.is_some() {
+                        let tid = self.thread_id_of(pause_pid);
                         let ev_seq = self.next_seq();
                         out.push(json!({
                             "seq": ev_seq,
@@ -1016,7 +1117,7 @@ impl DapSession {
                             "event": "stopped",
                             "body": {
                                 "reason": "pause",
-                                "threadId": self.thread_id_of(self.target_pid),
+                                "threadId": tid,
                                 "allThreadsStopped": self.freeze_scope == FreezeScope::Node
                             }
                         }));
@@ -1025,9 +1126,10 @@ impl DapSession {
             }
             "threads" => {
                 let mut threads = Vec::new();
-                for (idx, p) in self.cluster.dir.all_live_pids().into_iter().enumerate() {
+                for p in self.cluster.dir.all_live_pids() {
+                    let tid = self.assign_thread_id(p);
                     threads.push(json!({
-                        "id": (idx + 1) as u64,
+                        "id": tid,
                         "name": format!("pid:{:#x}", p.0)
                     }));
                 }
@@ -1045,7 +1147,10 @@ impl DapSession {
                 }));
             }
             "stackTrace" => {
-                let frames = self.collect_dap_stack_frames();
+                let req_tid = args.get("threadId").and_then(Value::as_u64);
+                let pid = self.resolve_pid_for_thread(req_tid).or(self.target_pid);
+                let tid = self.thread_id_of(pid);
+                let frames = self.collect_dap_stack_frames(pid, tid);
                 let total = frames.len();
                 let seq = self.next_seq();
                 out.push(json!({
@@ -1061,6 +1166,13 @@ impl DapSession {
                 }));
             }
             "scopes" => {
+                let frame_id = args.get("frameId").and_then(Value::as_u64).unwrap_or(0);
+                let decoded_tid = frame_id >> 16;
+                let vars_ref = if decoded_tid > 0 {
+                    frame_id
+                } else {
+                    (self.thread_id_of(self.target_pid) << 16) | 1
+                };
                 let seq = self.next_seq();
                 out.push(json!({
                     "seq": seq,
@@ -1070,13 +1182,41 @@ impl DapSession {
                     "command": cmd,
                     "body": {
                         "scopes": [
-                            { "name": "Inline X registers & state", "variablesReference": 1, "expensive": false }
+                            { "name": "Registers & state", "variablesReference": vars_ref, "expensive": false }
                         ]
                     }
                 }));
             }
             "variables" => {
-                let vars = self.collect_dap_variables();
+                let vars_ref = args
+                    .get("variablesReference")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0);
+                let (pid, frame_idx) = match vars_ref {
+                    Some(v) if (v >> 16) > 0 => {
+                        let tid = v >> 16;
+                        let low = (v & 0xFFFF) as usize;
+                        let frame_idx = if (low & 0x8000) != 0 {
+                            None
+                        } else {
+                            Some(low.saturating_sub(1))
+                        };
+                        (
+                            self.resolve_pid_for_thread(Some(tid)).or(self.target_pid),
+                            frame_idx,
+                        )
+                    }
+                    Some(raw_tid) => (
+                        self.resolve_pid_for_thread(Some(raw_tid))
+                            .or(self.target_pid),
+                        Some(0),
+                    ),
+                    None => (self.target_pid, Some(0)),
+                };
+                let vars = match frame_idx {
+                    Some(idx) => self.collect_dap_variables(pid, idx),
+                    None => Vec::new(),
+                };
                 let seq = self.next_seq();
                 out.push(json!({
                     "seq": seq,
@@ -1356,21 +1496,311 @@ impl DapSession {
         out.push(ev);
     }
 
-    /// The `threads` id of `pid`, or 1 when it is not a live thread.
-    fn thread_id_of(&self, pid: Option<RawWord>) -> u64 {
-        pid.and_then(|h| {
-            self.cluster
-                .dir
-                .all_live_pids()
-                .iter()
-                .position(|&p| p == h)
-        })
-        .map_or(1, |idx| idx as u64 + 1)
+    /// Assigns a stable positive DAP `threadId` to `pid` that never shifts when
+    /// other processes exit.
+    fn assign_thread_id(&mut self, pid: RawWord) -> u64 {
+        if let Some(&id) = self.pid_to_thread_id.get(&pid) {
+            return id;
+        }
+        let id = self.next_thread_id;
+        self.next_thread_id = self.next_thread_id.saturating_add(1);
+        self.pid_to_thread_id.insert(pid, id);
+        self.thread_id_to_pid.insert(id, pid);
+        id
     }
 
-    fn collect_dap_stack_frames(&self) -> Vec<Value> {
+    /// The stable `threads` id of `pid`, or `1` when absent.
+    fn thread_id_of(&mut self, pid: Option<RawWord>) -> u64 {
+        match pid {
+            Some(p) => self.assign_thread_id(p),
+            None => 1,
+        }
+    }
+
+    fn resolve_pid_for_thread(&self, thread_id: Option<u64>) -> Option<RawWord> {
+        let tid = thread_id?;
+        self.thread_id_to_pid.get(&tid).copied()
+    }
+
+    /// Snapshot of a BEAM actor's call depth, module atom, source location, and
+    /// PC for step-over (`next`) tracking.
+    fn beam_step_state(&self, pid: RawWord) -> Option<BeamStepState> {
+        let shard = &self.cluster.shards[0];
+        let slot_idx = shard.local_index(pid)?;
+        let actor = shard.slots.get(slot_idx as usize)?.as_ref()?;
+        if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) = actor.exec.home {
+            let depth = beam.call_frames.len();
+            let cur_mod = shard
+                .code_server
+                .get_by_id(beam.active_mod_id)
+                .unwrap_or(&beam.module);
+            let loc = cur_mod
+                .function_containing_pc(actor.hot.pc)
+                .and_then(|f| cur_mod.location_at_pc(actor.hot.pc, f.func_info_pc))
+                .map(|(fl, ln)| (fl.to_owned(), ln));
+            Some(BeamStepState {
+                depth,
+                mod_atom: cur_mod.name_atom,
+                loc,
+                pc: actor.hot.pc,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Collect candidate modules (current frame + caller frames) for temporary
+    /// CoW step-over line breakpoints.
+    fn step_candidate_modules(&self, pid: RawWord) -> Vec<u32> {
+        let mut mods = Vec::new();
+        let shard = &self.cluster.shards[0];
+        let Some(slot_idx) = shard.local_index(pid) else {
+            return mods;
+        };
+        let Some(Some(actor)) = shard.slots.get(slot_idx as usize) else {
+            return mods;
+        };
+        if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) = actor.exec.home {
+            let cur_mod = shard
+                .code_server
+                .get_by_id(beam.active_mod_id)
+                .unwrap_or(&beam.module);
+            mods.push(cur_mod.name_atom);
+            for cf in beam.call_frames.iter().rev() {
+                if cf.ret_dst == dreamvm_core_code::CALL_FRAME_BEAM_MARKER
+                    && let Some(cm) = shard.code_server.get_by_id(cf.caller_mod_id)
+                    && !mods.contains(&cm.name_atom)
+                {
+                    mods.push(cm.name_atom);
+                }
+            }
+        }
+        mods
+    }
+
+    /// Executes DAP `next` (step over): temporarily arms CoW line breakpoints on
+    /// executable lines of the current and caller modules, advances until
+    /// `step_pid` reaches a different source line at `depth <= start_depth` (or
+    /// hits a user breakpoint / terminates), and cleans up temporary breakpoints.
+    fn step_over_and_emit_stop(
+        &mut self,
+        step_pid: Option<RawWord>,
+        start_state: Option<BeamStepState>,
+        out: &mut Vec<Value>,
+    ) {
+        const NEXT_STEP_BUDGET: usize = 10_000;
+        let Some((
+            start_pid,
+            BeamStepState {
+                depth: start_depth,
+                mod_atom: start_mod,
+                loc: start_loc,
+                pc: start_pc,
+            },
+        )) = step_pid.zip(start_state)
+        else {
+            self.step_and_emit_stop(out);
+            return;
+        };
+
+        // Arm temporary CoW line breakpoints on other executable lines in the
+        // current module and caller modules so straight-line execution stops at
+        // the next line even without an intervening reduction yield.
+        let mut temp_bp_guard = TempBreakpointGuard::new(Arc::clone(&self.code_server));
+        let start_line = start_loc.as_ref().map(|(_, ln)| *ln);
+        for mod_atom in self.step_candidate_modules(start_pid) {
+            let exec_lines = self
+                .code_server
+                .get_active(mod_atom)
+                .map(|m| m.executable_lines())
+                .unwrap_or_default();
+            for line in exec_lines {
+                if mod_atom == start_mod && Some(line) == start_line {
+                    continue;
+                }
+                if self
+                    .user_breakpoints
+                    .get(&mod_atom)
+                    .is_some_and(|set| set.contains(&line))
+                {
+                    continue;
+                }
+                if let Ok(vline) = self
+                    .code_server
+                    .set_cow_line_breakpoint(mod_atom, line, true)
+                    && !self
+                        .user_breakpoints
+                        .get(&mod_atom)
+                        .is_some_and(|set| set.contains(&vline))
+                {
+                    temp_bp_guard.push(mod_atom, vline);
+                }
+            }
+        }
+
+        let mut quiescent = false;
+        let mut stop_reason: Option<(&'static str, Option<RawWord>)> = None;
+
+        for _ in 0..=NEXT_STEP_BUDGET {
+            if let Some(reason) =
+                self.inspect_step_over_leases(start_pid, start_depth, start_mod, &start_loc)
+            {
+                stop_reason = Some(reason);
+                break;
+            }
+
+            if !self.cluster.step_one_cluster_turn(1_000) {
+                quiescent = true;
+                break;
+            }
+            self.dap_turn_cursor += 1;
+            if self.dap_turn_cursor.is_multiple_of(16) {
+                self.capture_dap_slice_checkpoint(false);
+            }
+
+            if let Some(reason) =
+                self.inspect_step_over_leases(start_pid, start_depth, start_mod, &start_loc)
+            {
+                stop_reason = Some(reason);
+                break;
+            }
+
+            match self.beam_step_state(start_pid) {
+                Some(BeamStepState {
+                    depth,
+                    mod_atom: cur_mod,
+                    loc,
+                    pc,
+                }) if depth <= start_depth => {
+                    let moved = cur_mod != start_mod
+                        || match (&start_loc, &loc) {
+                            (Some(s), Some(c)) => c != s,
+                            (None, Some(_)) | (Some(_), None) => true,
+                            (None, None) => pc != start_pc,
+                        };
+                    if moved {
+                        stop_reason = Some(("step", Some(start_pid)));
+                        break;
+                    }
+                }
+                None => {
+                    if self.cluster.dir.all_live_pids().is_empty() {
+                        quiescent = true;
+                    } else {
+                        stop_reason = Some(("step", Some(start_pid)));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        drop(temp_bp_guard);
+
+        let (event, body) = if let Some((reason, pid)) = stop_reason {
+            self.capture_dap_slice_checkpoint(true);
+            let tid = self.thread_id_of(pid);
+            (
+                "stopped",
+                json!({
+                    "reason": reason,
+                    "threadId": tid,
+                    "allThreadsStopped": reason == "breakpoint" && self.freeze_scope == FreezeScope::Node
+                }),
+            )
+        } else if self.cluster.dir.debug_freezes.has_active_leases() {
+            return;
+        } else if quiescent {
+            ("terminated", Value::Null)
+        } else {
+            let tid = self.thread_id_of(Some(start_pid));
+            (
+                "stopped",
+                json!({
+                    "reason": "pause",
+                    "description": "step budget exhausted",
+                    "threadId": tid,
+                    "allThreadsStopped": false
+                }),
+            )
+        };
+        let seq = self.next_seq();
+        let mut ev = json!({ "seq": seq, "type": "event", "event": event });
+        if !body.is_null() {
+            ev["body"] = body;
+        }
+        out.push(ev);
+    }
+
+    fn is_user_breakpoint_at(&self, mod_atom: u32, loc: &Option<(String, u32)>) -> bool {
+        loc.as_ref().is_some_and(|(_, ln)| {
+            self.user_breakpoints
+                .get(&mod_atom)
+                .is_some_and(|set| set.contains(ln))
+        })
+    }
+
+    /// Inspect newly-active freeze leases during `next` (step-over).
+    ///
+    /// - If another PID `p2 != start_pid` hit a user breakpoint, stop on
+    ///   `"breakpoint"` for `p2` instead of thawing it.
+    /// - If `p2 != start_pid` hit only a temporary step-over breakpoint, thaw
+    ///   that lease so `start_pid` keeps stepping.
+    /// - If `start_pid` froze, stop on `"breakpoint"` for user breakpoints,
+    ///   `"step"` once `depth <= start_depth` at a different source location,
+    ///   or thaw when a temporary breakpoint fired inside a deeper callee.
+    fn inspect_step_over_leases(
+        &mut self,
+        start_pid: RawWord,
+        start_depth: usize,
+        start_mod: u32,
+        start_loc: &Option<(String, u32)>,
+    ) -> Option<(&'static str, Option<RawWord>)> {
+        loop {
+            let lease = self
+                .cluster
+                .dir
+                .debug_freezes
+                .active_leases()
+                .into_iter()
+                .find(|l| !self.active_leases.contains(&l.lease_id))?;
+            let frozen_pid = lease.frozen_pids.first().copied();
+            if let Some(p2) = frozen_pid
+                && p2 != start_pid
+            {
+                if let Some(st) = self.beam_step_state(p2) {
+                    if self.is_user_breakpoint_at(st.mod_atom, &st.loc) {
+                        return Some(("breakpoint", Some(p2)));
+                    }
+                    // `p2` only hit a temporary step-over breakpoint: thaw `p2` and keep stepping.
+                    thaw_single_lease(&mut self.cluster, lease.lease_id);
+                    continue;
+                }
+                return Some(("breakpoint", Some(p2)));
+            }
+            if let Some(BeamStepState {
+                depth,
+                mod_atom: cur_mod,
+                loc,
+                pc: _,
+            }) = self.beam_step_state(start_pid)
+            {
+                if self.is_user_breakpoint_at(cur_mod, &loc) {
+                    return Some(("breakpoint", Some(start_pid)));
+                }
+                if depth <= start_depth && (cur_mod != start_mod || &loc != start_loc) {
+                    return Some(("step", Some(start_pid)));
+                }
+                thaw_single_lease(&mut self.cluster, lease.lease_id);
+                continue;
+            }
+            return Some(("breakpoint", frozen_pid));
+        }
+    }
+
+    fn collect_dap_stack_frames(&self, pid: Option<RawWord>, tid: u64) -> Vec<Value> {
         let mut frames = Vec::new();
-        let Some(pid) = self.target_pid else {
+        let Some(pid) = pid else {
             return frames;
         };
         let shard = &self.cluster.shards[0];
@@ -1380,7 +1810,10 @@ impl DapSession {
         let Some(Some(actor)) = shard.slots.get(slot_idx as usize) else {
             return frames;
         };
-        let mut next_id = 1u64;
+        // Low 16 bits encode `(beam_frame_idx + 1)` for live BEAM frames (`1` = active
+        // frame, `2..=0x7fff` = caller frames matching `beam.call_frames` in reverse), and
+        // `0x8000 | synth_idx` for synthetic shadow/boundary frames without live Y slots.
+        let mut next_synth_id = (tid << 16) | 0x8000;
         if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) = actor.exec.home {
             let cur_mod = shard
                 .code_server
@@ -1389,7 +1822,7 @@ impl DapSession {
             if let Some(f) = cur_mod.function_containing_pc(actor.hot.pc) {
                 let loc = cur_mod.location_at_pc(actor.hot.pc, f.func_info_pc);
                 frames.push(json!({
-                    "id": next_id,
+                    "id": (tid << 16) | 1,
                     "name": format!(
                         "{}:{}/{}",
                         self.atoms.resolve(cur_mod.name_atom).unwrap_or_default(),
@@ -1400,7 +1833,6 @@ impl DapSession {
                     "line": loc.map_or(0, |(_, ln)| ln),
                     "column": 1
                 }));
-                next_id += 1;
             }
             if let Some(ring) = actor
                 .exec
@@ -1410,31 +1842,40 @@ impl DapSession {
             {
                 let (head, dropped, tail) = ring.ordered_frames();
                 for sf in tail.into_iter().rev() {
-                    frames.push(self.format_shadow_dap_frame(&mut next_id, sf));
+                    frames.push(self.format_shadow_dap_frame(&mut next_synth_id, sf));
                 }
                 if dropped > 0 {
                     frames.push(json!({
-                        "id": next_id,
+                        "id": next_synth_id,
                         "name": format!("[elided gap: {dropped} frames]"),
                         "line": 0,
                         "column": 0,
                         "presentationHint": "label"
                     }));
-                    next_id += 1;
+                    next_synth_id += 1;
                 }
                 for sf in head.into_iter().rev() {
-                    frames.push(self.format_shadow_dap_frame(&mut next_id, sf));
+                    frames.push(self.format_shadow_dap_frame(&mut next_synth_id, sf));
                 }
             }
-            for cf in beam.call_frames.iter().rev() {
+            let total_call_frames = beam.call_frames.len();
+            for (idx, cf) in beam.call_frames.iter().enumerate().rev() {
                 if cf.ret_dst == dreamvm_core_code::CALL_FRAME_BEAM_MARKER {
                     let cpc = cf.ret_pc.saturating_sub(1);
                     if let Some(cm) = shard.code_server.get_by_id(cf.caller_mod_id)
                         && let Some(fd) = cm.function_containing_pc(cpc)
                     {
                         let loc = cm.location_at_pc(cpc, fd.func_info_pc);
+                        let beam_frame_idx = total_call_frames - idx;
+                        let frame_id = if beam_frame_idx < 0x7fff {
+                            (tid << 16) | ((beam_frame_idx as u64) + 1)
+                        } else {
+                            let id = next_synth_id;
+                            next_synth_id += 1;
+                            id
+                        };
                         frames.push(json!({
-                            "id": next_id,
+                            "id": frame_id,
                             "name": format!(
                                 "{}:{}/{}",
                                 self.atoms.resolve(cm.name_atom).unwrap_or_default(),
@@ -1445,7 +1886,6 @@ impl DapSession {
                             "line": loc.map_or(0, |(_, ln)| ln),
                             "column": 1
                         }));
-                        next_id += 1;
                     }
                 }
             }
@@ -1453,7 +1893,7 @@ impl DapSession {
         if let Some(cold) = actor.exec.cold_suspended.as_deref() {
             for bm in cold.boundary_stack.iter().rev() {
                 frames.push(json!({
-                    "id": next_id,
+                    "id": next_synth_id,
                     "name": format!(
                         "[boundary:{}] {}:{}/{}",
                         bm.kind.as_str(),
@@ -1465,7 +1905,7 @@ impl DapSession {
                     "column": 0,
                     "presentationHint": "subtle"
                 }));
-                next_id += 1;
+                next_synth_id += 1;
             }
         }
         frames
@@ -1504,9 +1944,39 @@ impl DapSession {
         })
     }
 
-    fn collect_dap_variables(&self) -> Vec<Value> {
+    fn render_dap_word(&self, actor: &dreamvm_core_actor::Actor, w: RawWord) -> String {
+        actor
+            .exec
+            .heap
+            .with_turn_read(w, |read, _| {
+                dreamvm_core_heap::term_printer::render_term(
+                    read,
+                    &self.atoms,
+                    None,
+                    w,
+                    32,
+                    Some(256),
+                )
+                .ok()
+                .map(|bytes| bytes.iter().map(|&b| char::from(b)).collect::<String>())
+            })
+            .flatten()
+            .unwrap_or_else(|| {
+                if let Some(n) = w.as_small() {
+                    n.to_string()
+                } else if let Some(a) = w.as_atom() {
+                    self.atoms.resolve(a).unwrap_or_else(|| format!("atom#{a}"))
+                } else if w.is_nil() {
+                    "[]".to_owned()
+                } else {
+                    "#Term<>".to_owned()
+                }
+            })
+    }
+
+    fn collect_dap_variables(&self, pid: Option<RawWord>, frame_idx: usize) -> Vec<Value> {
         let mut out = Vec::new();
-        let Some(pid) = self.target_pid else {
+        let Some(pid) = pid else {
             return out;
         };
         let shard = &self.cluster.shards[0];
@@ -1516,23 +1986,52 @@ impl DapSession {
         let Some(Some(actor)) = shard.slots.get(slot_idx as usize) else {
             return out;
         };
-        for (i, &w) in actor.hot.x.iter().enumerate() {
-            if !w.is_nil() {
-                let val_s = if let Some(n) = w.as_small() {
-                    n.to_string()
-                } else if let Some(a) = w.as_atom() {
-                    self.atoms.resolve(a).unwrap_or_else(|| format!("atom#{a}"))
-                } else {
-                    format!("{w:?}")
-                };
-                out.push(json!({
-                    "name": format!("X{i}"),
-                    "value": val_s,
-                    "variablesReference": 0
-                }));
+        if frame_idx == 0 {
+            for (i, &w) in actor.hot.x.iter().enumerate() {
+                if !w.is_nil() {
+                    out.push(json!({
+                        "name": format!("X{i}"),
+                        "value": self.render_dap_word(actor, w),
+                        "variablesReference": 0
+                    }));
+                }
+            }
+            for (i, &w) in actor.exec.x_ext.iter().enumerate() {
+                if !w.is_nil() {
+                    out.push(json!({
+                        "name": format!("X{}", actor.hot.x.len() + i),
+                        "value": self.render_dap_word(actor, w),
+                        "variablesReference": 0
+                    }));
+                }
             }
         }
-        if let Some(cold) = actor.exec.cold_suspended.as_deref() {
+        if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) = actor.exec.home {
+            let top = beam.saved_words.len();
+            let mut base = 0usize;
+            let mut frame_ranges: Vec<(usize, usize)> =
+                Vec::with_capacity(beam.call_frames.len() + 1);
+            for cf in &beam.call_frames {
+                let end = (cf.saved_base as usize).clamp(base, top);
+                frame_ranges.push((base, end));
+                base = end;
+            }
+            frame_ranges.push((base, top));
+            if let Some(pos) = frame_ranges.len().checked_sub(1 + frame_idx) {
+                let (frame_base, frame_end) = frame_ranges[pos];
+                for y_idx in 0..frame_end.saturating_sub(frame_base) {
+                    let w = beam.saved_words[frame_end - 1 - y_idx];
+                    out.push(json!({
+                        "name": format!("Y{y_idx}"),
+                        "value": self.render_dap_word(actor, w),
+                        "variablesReference": 0
+                    }));
+                }
+            }
+        }
+        if frame_idx == 0
+            && let Some(cold) = actor.exec.cold_suspended.as_deref()
+        {
             if let Some(ct) = cold.causal_token.as_deref() {
                 out.push(json!({
                     "name": "CausalToken",
@@ -2473,5 +2972,286 @@ waiter() -> receive stop -> ok end.
                 "{first_beam}"
             );
         }
+    }
+
+    #[test]
+    fn dap_next_steps_over_lines_and_variables_render_y_regs_as_erlang() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        erlc(
+            dir.path(),
+            "step_demo",
+            "-module(step_demo).\n\
+             -export([run/0, helper/1]).\n\
+             run() ->\n\
+                 A = {pair, 1, 2},\n\
+                 B = helper(A),\n\
+                 C = helper(B),\n\
+                 {done, A, B, C}.\n\
+             helper(X) ->\n\
+                 {wrapped, X}.\n",
+        );
+        let mut s = DapSession::new(FreezeScope::Process, 0, true, &[dir.path().to_path_buf()]);
+        let _ = one_response(
+            &mut s,
+            json!({
+                "seq": 1,
+                "command": "launch",
+                "arguments": { "module": "step_demo", "function": "run" }
+            }),
+        );
+        let _ = one_response(
+            &mut s,
+            json!({
+                "seq": 2,
+                "command": "setBreakpoints",
+                "arguments": {
+                    "source": { "path": "step_demo.erl" },
+                    "breakpoints": [{ "line": 5 }]
+                }
+            }),
+        );
+        let (done_frames, _) = s.handle_dap_request(&json!({
+            "seq": 3,
+            "command": "configurationDone"
+        }));
+        let stopped_ev = done_frames
+            .iter()
+            .find(|f| f["event"] == "stopped")
+            .expect("should hit breakpoint on line 5");
+        assert_eq!(stopped_ev["body"]["reason"], "breakpoint");
+        let tid = stopped_ev["body"]["threadId"].as_u64().expect("threadId");
+
+        // Inspect stackTrace -> scopes -> variables at breakpoint: Y0 holds `{pair,1,2}`
+        // rendered in Erlang term syntax (never raw `RawWord(...)` Debug output).
+        let st = one_response(
+            &mut s,
+            json!({ "seq": 4, "command": "stackTrace", "arguments": { "threadId": tid } }),
+        );
+        let top_frame = &st["body"]["stackFrames"][0];
+        let frame_id = top_frame["id"].as_u64().expect("frameId");
+        let line_before = top_frame["line"].as_u64().expect("line");
+
+        let scopes = one_response(
+            &mut s,
+            json!({ "seq": 5, "command": "scopes", "arguments": { "frameId": frame_id } }),
+        );
+        let vars_ref = scopes["body"]["scopes"][0]["variablesReference"]
+            .as_u64()
+            .expect("variablesReference");
+        let vars_resp = one_response(
+            &mut s,
+            json!({ "seq": 6, "command": "variables", "arguments": { "variablesReference": vars_ref } }),
+        );
+        let vars = vars_resp["body"]["variables"]
+            .as_array()
+            .expect("variables");
+        assert!(
+            !vars
+                .iter()
+                .any(|v| v["value"].as_str().is_some_and(|s| s.contains("RawWord("))),
+            "variables must render as Erlang terms, not RawWord debug: {vars:?}"
+        );
+        assert!(
+            vars.iter()
+                .any(|v| v["name"].as_str().is_some_and(|n| n.starts_with('Y'))
+                    || v["value"].as_str().is_some_and(|s| s.contains("pair"))),
+            "expected live Y/X register with Erlang term value: {vars:?}"
+        );
+
+        // `next` must step over `helper(A)` onto the next line with reason "step"
+        // instead of aliasing `continue` and running straight to `terminated`.
+        let (next_frames, _) = s.handle_dap_request(&json!({
+            "seq": 7,
+            "command": "next",
+            "arguments": { "threadId": tid }
+        }));
+        let step_ev = next_frames
+            .iter()
+            .find(|f| f["event"] == "stopped")
+            .expect("next should emit a stopped event rather than terminating");
+        assert_eq!(step_ev["body"]["reason"], "step");
+        assert_eq!(step_ev["body"]["threadId"], tid);
+        let st_after = one_response(
+            &mut s,
+            json!({ "seq": 8, "command": "stackTrace", "arguments": { "threadId": tid } }),
+        );
+        let line_after = st_after["body"]["stackFrames"][0]["line"].as_u64().unwrap();
+        assert_ne!(line_before, line_after, "next must advance source line");
+    }
+
+    #[test]
+    fn dap_variables_slice_caller_and_callee_y_registers_in_reversed_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        erlc(
+            dir.path(),
+            "frame_vars",
+            "-module(frame_vars).\n\
+             -export([run/0, helper/1, id/1]).\n\
+             run() ->\n\
+                 A = id({first_var, 111}),\n\
+                 B = id({second_var, 222}),\n\
+                 C = helper(B),\n\
+                 {done, A, B, C}.\n\
+             helper(X) ->\n\
+                 Local = id({callee_local, 333}),\n\
+                 Res = id(X),\n\
+                 {wrapped, Local, Res}.\n\
+             id(V) -> V.\n",
+        );
+        let mut s = DapSession::new(FreezeScope::Process, 0, true, &[dir.path().to_path_buf()]);
+        let _ = one_response(
+            &mut s,
+            json!({
+                "seq": 1,
+                "command": "launch",
+                "arguments": { "module": "frame_vars", "function": "run" }
+            }),
+        );
+        // Line 10 is `Res = id(X),` inside `helper/1`, after `Local` is saved in helper's Y slot
+        // while caller `run/0` has two distinct live Y slots (`A` and `B`).
+        let _ = one_response(
+            &mut s,
+            json!({
+                "seq": 2,
+                "command": "setBreakpoints",
+                "arguments": {
+                    "source": { "path": "frame_vars.erl" },
+                    "breakpoints": [{ "line": 10 }]
+                }
+            }),
+        );
+        let (done_frames, _) = s.handle_dap_request(&json!({
+            "seq": 3,
+            "command": "configurationDone"
+        }));
+        let stopped_ev = done_frames
+            .iter()
+            .find(|f| f["event"] == "stopped")
+            .expect("should hit breakpoint inside helper/1");
+        assert_eq!(stopped_ev["body"]["reason"], "breakpoint");
+        let tid = stopped_ev["body"]["threadId"].as_u64().expect("threadId");
+
+        let st = one_response(
+            &mut s,
+            json!({ "seq": 4, "command": "stackTrace", "arguments": { "threadId": tid } }),
+        );
+        let stack_frames = st["body"]["stackFrames"].as_array().expect("stackFrames");
+        assert!(
+            stack_frames.len() >= 2,
+            "expected active helper/1 frame plus caller run/0 frame: {stack_frames:?}"
+        );
+        assert!(
+            stack_frames[0]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("frame_vars:helper/1")),
+            "top frame: {stack_frames:?}"
+        );
+        assert!(
+            stack_frames[1]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("frame_vars:run/0")),
+            "caller frame: {stack_frames:?}"
+        );
+
+        let fetch_vars = |s: &mut DapSession, frame_id: u64, seq_base: u64| -> Vec<Value> {
+            let scopes = one_response(
+                s,
+                json!({ "seq": seq_base, "command": "scopes", "arguments": { "frameId": frame_id } }),
+            );
+            let vars_ref = scopes["body"]["scopes"][0]["variablesReference"]
+                .as_u64()
+                .expect("variablesReference");
+            let resp = one_response(
+                s,
+                json!({ "seq": seq_base + 1, "command": "variables", "arguments": { "variablesReference": vars_ref } }),
+            );
+            resp["body"]["variables"]
+                .as_array()
+                .expect("variables")
+                .clone()
+        };
+
+        let active_id = stack_frames[0]["id"].as_u64().unwrap();
+        let caller_id = stack_frames[1]["id"].as_u64().unwrap();
+        let active_vars = fetch_vars(&mut s, active_id, 10);
+        let caller_vars = fetch_vars(&mut s, caller_id, 20);
+
+        // Active frame (`helper/1`) sees `X` registers and its own `Local` Y slot, NOT caller's `A`/`B`.
+        let active_y: Vec<(&str, &str)> = active_vars
+            .iter()
+            .filter_map(|v| {
+                let n = v["name"].as_str()?;
+                n.starts_with('Y').then_some((n, v["value"].as_str()?))
+            })
+            .collect();
+        assert!(
+            active_y.iter().any(|(_, val)| val.contains("callee_local")),
+            "active frame Y slots must contain callee_local: {active_vars:?}"
+        );
+        assert!(
+            !active_y
+                .iter()
+                .any(|(_, val)| val.contains("first_var") || val.contains("second_var")),
+            "active frame Y slots must not bleed caller frame slots: {active_vars:?}"
+        );
+
+        // Caller frame (`run/0`) omits `X` registers and exposes BOTH `Y0` and `Y1`
+        // matching `saved_words[frame_end - 1]` and `saved_words[frame_end - 2]`.
+        assert!(
+            !caller_vars
+                .iter()
+                .any(|v| v["name"].as_str().is_some_and(|n| n.starts_with('X'))),
+            "caller frame must not emit active X registers: {caller_vars:?}"
+        );
+        let caller_y: Vec<(&str, &str)> = caller_vars
+            .iter()
+            .filter_map(|v| {
+                let n = v["name"].as_str()?;
+                n.starts_with('Y').then_some((n, v["value"].as_str()?))
+            })
+            .collect();
+        assert!(
+            caller_y.len() >= 2,
+            "caller frame must have at least 2 distinct Y registers: {caller_vars:?}"
+        );
+        assert!(
+            caller_y.iter().any(|(_, val)| val.contains("first_var"))
+                && caller_y.iter().any(|(_, val)| val.contains("second_var")),
+            "caller frame must contain both first_var and second_var: {caller_y:?}"
+        );
+        assert!(
+            !caller_y.iter().any(|(_, val)| val.contains("callee_local")),
+            "caller frame must not contain callee_local: {caller_y:?}"
+        );
+
+        // Directly assert Y0/Y1 order matches `saved_words[frame_end - 1]` / `[frame_end - 2]`.
+        let pid = s.target_pid.expect("target_pid");
+        let shard = &s.cluster.shards[0];
+        let actor = shard.slots[shard.local_index(pid).unwrap() as usize]
+            .as_ref()
+            .unwrap();
+        if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) = actor.exec.home {
+            let caller_end =
+                (beam.call_frames.last().unwrap().saved_base as usize).min(beam.saved_words.len());
+            let expected_y0 = s.render_dap_word(actor, beam.saved_words[caller_end - 1]);
+            let expected_y1 = s.render_dap_word(actor, beam.saved_words[caller_end - 2]);
+            assert_eq!(caller_y[0], ("Y0", expected_y0.as_str()));
+            assert_eq!(caller_y[1], ("Y1", expected_y1.as_str()));
+            assert_ne!(expected_y0, expected_y1);
+        } else {
+            panic!("expected BEAM execution home");
+        }
+
+        // Verify `reset_cluster` clears CoW module breakpoints on `code_server`.
+        let mod_atom = s.atoms.lookup("frame_vars").expect("frame_vars atom");
+        assert!(
+            !s.code_server.cow_breakpoints_of_module(mod_atom).is_empty(),
+            "breakpoint should be armed before reset"
+        );
+        s.reset_cluster();
+        assert!(
+            s.code_server.cow_breakpoints_of_module(mod_atom).is_empty(),
+            "reset_cluster must disarm CoW breakpoints on code_server"
+        );
     }
 }

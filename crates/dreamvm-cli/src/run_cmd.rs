@@ -50,6 +50,7 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
     args.validate_overrides()?;
     let profile = args.effective_profile();
     let Some(project) = Project::discover(
+        args.manifest.as_deref(),
         args.config.as_deref(),
         profile.as_deref(),
         false,
@@ -136,9 +137,8 @@ fn run_cargo_binary(
         cargo.arg("--release");
     }
     cargo.arg("--").args(app_args);
-    cargo
-        .current_dir(&project.dir)
-        .envs(envs.iter().map(|(k, v)| (k, v)));
+    cargo.current_dir(&project.dir);
+    crate::project::apply_child_env(&mut cargo, envs);
     crate::project::run_child(cargo, "`cargo run`").map(exit_code)
 }
 
@@ -299,8 +299,13 @@ fn erl_command(
     let mix_env = MixBuild::for_profile(project.profile()).env;
     let mut code_dirs = project.ebin_dirs(&mix_env);
     code_dirs.extend(native.companion_ebin.iter().cloned());
-    let flags =
-        dreamvm_runner::entry_erl_flags(call, &project.config().start_apps, &code_dirs, app_args);
+    let flags = dreamvm_runner::entry_erl_flags(
+        call,
+        &project.config().start_apps,
+        &code_dirs,
+        &[],
+        app_args,
+    );
     let mut command = crate::project::self_command(&project.dir, envs)?;
     command.arg("erl").args(flags);
     Ok(command)

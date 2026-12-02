@@ -66,7 +66,7 @@ pub struct TopArgs {
     #[arg(
         long = "name",
         value_name = "NODE",
-        default_value = "dream_top@127.0.0.1"
+        default_value = "dreamvm_top@127.0.0.1"
     )]
     pub name: String,
     /// Distribution cookie used with `--node`.
@@ -124,7 +124,7 @@ struct TopHotGrain {
     epoch: u64,
     mailbox_len: u64,
     turns: u64,
-    reductions: u64,
+    executing_us: u64,
     memory_bytes: u64,
 }
 
@@ -272,19 +272,20 @@ fn render_human_table(report: &TopReport) -> String {
         if !g.hot_grains.is_empty() {
             let _ = writeln!(
                 out,
-                "{:<22} {:<12} {:<14} {:>8} {:>6} {:>10} {:>10}",
-                "GRAIN_TYPE", "KIND", "PID", "EPOCH", "MBOX", "TURNS", "MEM_B"
+                "{:<22} {:<12} {:<14} {:>8} {:>6} {:>10} {:>10} {:>10}",
+                "GRAIN_TYPE", "KIND", "PID", "EPOCH", "MBOX", "TURNS", "EXEC_US", "MEM_B"
             );
             for hg in &g.hot_grains {
                 let _ = writeln!(
                     out,
-                    "{:<22} {:<12} {:<14} {:>8} {:>6} {:>10} {:>10}",
+                    "{:<22} {:<12} {:<14} {:>8} {:>6} {:>10} {:>10} {:>10}",
                     truncate(&hg.grain_type, 22),
                     truncate(&hg.kind, 12),
                     truncate(&hg.pid, 14),
                     hg.epoch,
                     hg.mailbox_len,
                     hg.turns,
+                    hg.executing_us,
                     hg.memory_bytes,
                 );
             }
@@ -535,6 +536,12 @@ fn decode_top_owned_term(source: &str, term: &OwnedTerm) -> Result<TopReport, St
                         .get(&Atom::known("pid_str"))
                         .and_then(|t| t.decode::<String>().ok())
                         .unwrap_or_else(|| "none".to_owned());
+                    let executing_us = hm
+                        .get(&Atom::known("executing_us"))
+                        .or_else(|| hm.get(&Atom::known("reductions")))
+                        .and_then(OwnedTerm::as_i64)
+                        .and_then(|n| u64::try_from(n).ok())
+                        .unwrap_or(0);
                     Some(TopHotGrain {
                         grain_type: hatom("grain_type"),
                         kind: hatom("kind"),
@@ -542,7 +549,7 @@ fn decode_top_owned_term(source: &str, term: &OwnedTerm) -> Result<TopReport, St
                         epoch: hu("epoch"),
                         mailbox_len: hu("mailbox_len"),
                         turns: hu("turns"),
-                        reductions: hu("reductions"),
+                        executing_us,
                         memory_bytes: hu("memory_bytes"),
                     })
                 })
@@ -782,7 +789,9 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
         },
         schedulers,
         processes: rows,
-        grains: args.grains.then(TopGrains::default),
+        // Crashdump snapshots do not carry live grain-host telemetry; never
+        // fabricate an all-zero grain summary on `--dump --grains`.
+        grains: None,
     })
 }
 
@@ -829,6 +838,9 @@ fn decode_grains_term(term: &Term) -> Option<TopGrains> {
         .filter_map(|item| {
             let hm = as_map(item)?;
             let hu = |k: &str| map_get_u64(hm, k).unwrap_or(0);
+            let executing_us = map_get_u64(hm, "executing_us")
+                .or_else(|| map_get_u64(hm, "reductions"))
+                .unwrap_or(0);
             Some(TopHotGrain {
                 grain_type: map_get(hm, "grain_type")
                     .and_then(as_atom)
@@ -840,7 +852,7 @@ fn decode_grains_term(term: &Term) -> Option<TopGrains> {
                 epoch: hu("epoch"),
                 mailbox_len: hu("mailbox_len"),
                 turns: hu("turns"),
-                reductions: hu("reductions"),
+                executing_us,
                 memory_bytes: hu("memory_bytes"),
             })
         })

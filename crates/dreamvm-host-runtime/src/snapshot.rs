@@ -26,7 +26,8 @@ use dreamvm_core_code::snapshot_codec::{
     BootSlotEntry, CodeServerRestoreInput, decode_module_meta, encode_module_meta,
 };
 use dreamvm_core_code::{
-    CallFrame, CatchFrame, CodeModule, CodeServer, CodeSlice, ExportRedirect, Insn,
+    BifIC, CallFrame, CatchFrame, CodeModule, CodeServer, CodeSlice, ExportIC, ExportRedirect,
+    ExtCallDesc, ExtCallInlineKind, Insn, NifStubEntry, Opcode,
 };
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_exec::cluster::{ActorColdSnapshotMeta, RestoredActorInput, SnapshotActorError};
@@ -36,7 +37,7 @@ use dreamvm_core_heap::cold_resources::{
 };
 use dreamvm_core_heap::ets_full::{DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec};
 use dreamvm_core_heap::literal_pool::LiteralWordsSource;
-use dreamvm_core_heap::origin_alloc::{Ets, OriginAlloc};
+use dreamvm_core_heap::origin_alloc::{Code, Ets, OriginAlloc};
 use dreamvm_core_heap::persistent_term::PersistentSnapshotEntry;
 use dreamvm_core_heap::region::{OldSpace, TrackedBinBox, validate_no_match_ctx_in_old_slice};
 use dreamvm_core_word::{
@@ -660,7 +661,7 @@ impl PrevalidatedBootImage {
                 }
                 frozen_atoms
             };
-            unpatch_unlinked_nif_stubs(&mut modules_by_id, &frozen_atoms);
+            reconcile_nif_stubs(&mut modules_by_id, &frozen_atoms);
             let static_bins: Vec<Option<Arc<TrackedBinBox>>> = self
                 .boot_bins
                 .iter()
@@ -3253,28 +3254,176 @@ fn write_rust_aligned_insns(out: &mut String, name: &str, insns: &[Insn]) {
     let _ = writeln!(out, "]);\n");
 }
 
-/// Puts back the Erlang entry of each NIF stub whose native function this
-/// executable does not link. The executable that captured the image may link
-/// more of them, as `dreamvm build` does when it captures a smaller runtime's
-/// image; a stub left calling its own export would then loop forever instead of
-/// raising `undef` from `erlang:nif_error/1`.
-fn unpatch_unlinked_nif_stubs(modules: &mut [Option<Arc<CodeModule>>], atoms: &FrozenAtomBase) {
-    for module in modules.iter_mut().flatten() {
-        let Some(module_name) = atoms
-            .get_str(module.name_atom)
-            .filter(|_| !module.nif_stub_entries.is_empty())
-        else {
+fn alloc_code_slice_copy<T: Copy>(items: &[T]) -> Box<[T], OriginAlloc<Code>> {
+    let mut vec = Vec::with_capacity_in(items.len(), OriginAlloc::new());
+    vec.extend_from_slice(items);
+    vec.into_boxed_slice()
+}
+
+/// Symmetrically reconciles NIF/BIF function-entry stubs in one restored
+/// [`CodeModule`] against `is_linked(fun_name, arity)`:
+///
+/// 1. Reverts any previously patched [`NifStubEntry`] whose native function is
+///    no longer linked (or declines to Erlang) in this executable, restoring
+///    its original Erlang entry instruction.
+/// 2. Patches any function entry whose native function IS linked in this
+///    executable (for example, user `[rust]` `#[bif]` / `#[rustler::nif]`
+///    exports that were not linked into the build host during snapshot capture)
+///    so local calls and local funs route through the live native export
+///    instead of running an unpatched `erlang:nif_error/1` stub.
+///
+/// Updating `code.nif_stub_entries` automatically updates `code.aot_key()`.
+fn reconcile_nif_stubs_with(
+    code: &mut CodeModule,
+    module_name: &str,
+    atoms: &FrozenAtomBase,
+    is_linked: impl Fn(&str, u8) -> bool,
+) {
+    if !code.nif_stub_entries.is_empty() {
+        code.unpatch_unlinked_nif_stubs(|fun_atom, arity| {
+            atoms.get_str(fun_atom).is_some_and(|name| {
+                is_linked(name, arity)
+                    && !dreamvm_core_bif::CoreBifRegistry::declines_to_erlang(
+                        module_name,
+                        name,
+                        arity,
+                    )
+            })
+        });
+    }
+
+    if module_name == "erlang" {
+        return;
+    }
+
+    let mut to_patch: Vec<(u32, u8, u32)> = Vec::new();
+    for fd in code.functions.iter() {
+        if code.on_load_entry_pc == Some(fd.entry_pc) {
+            continue;
+        }
+        let Some(fun_name) = atoms.get_str(fd.fun_atom) else {
             continue;
         };
-        let linked = |fun_atom: u32, arity: u8| {
-            atoms.get_str(fun_atom).is_some_and(|name| {
-                dreamvm_core_bif::CoreBifRegistry::resolve_by_names(module_name, name, arity)
-                    .is_some()
-            })
+        if dreamvm_core_bif::CoreBifRegistry::declines_to_erlang(module_name, fun_name, fd.arity) {
+            continue;
+        }
+        if !is_linked(fun_name, fd.arity) {
+            continue;
+        }
+        if code
+            .nif_stub_entries
+            .iter()
+            .any(|e| e.fun_atom == fd.fun_atom && e.arity == fd.arity)
+        {
+            continue;
+        }
+        let ep = fd.entry_pc as usize;
+        let patch_pc = if code
+            .insns
+            .as_ref()
+            .get(ep)
+            .is_some_and(|i| i.op_byte() == Opcode::BCoverageFunc as u8)
+        {
+            ep + 1
+        } else {
+            ep
+        };
+        if let Some(existing) = code.insns.as_ref().get(patch_pc) {
+            // Skip entries already rewritten as kernel BIF stubs at load time.
+            if existing.op_byte() == Opcode::BCallExtOnly as u8 {
+                let ext_idx = existing.imm_i32() as usize;
+                if code.ext_calls.get(ext_idx).is_some_and(|d| {
+                    d.mod_atom == code.name_atom && d.fun_atom == fd.fun_atom && d.arity == fd.arity
+                }) {
+                    continue;
+                }
+            }
+            to_patch.push((fd.fun_atom, fd.arity, patch_pc as u32));
+        }
+    }
+
+    if to_patch.is_empty() {
+        return;
+    }
+
+    let mut insns = code.insns.as_ref().to_vec();
+    let mut ext_calls = code.ext_calls.to_vec();
+    let mut ext_call_inline_kinds = code.ext_call_inline_kinds.to_vec();
+    let mut export_ics_len = code.export_ics.len();
+    let mut bif_ic_keys: Vec<u64> = code.bif_ics.iter().map(|ic| ic.arity_and_name).collect();
+    let mut nif_stub_entries = code.nif_stub_entries.to_vec();
+    let mut added_ext = false;
+
+    for (fun_atom, arity, patch_pc) in to_patch {
+        let Some(slot) = insns.get_mut(patch_pc as usize) else {
+            continue;
+        };
+        let ext_idx = if let Some(pos) = ext_calls.iter().position(|d| {
+            d.mod_atom == code.name_atom && d.fun_atom == fun_atom && d.arity == arity
+        }) {
+            pos as u32
+        } else {
+            let export_ic_idx = export_ics_len as u32;
+            export_ics_len += 1;
+            let bif_ic_idx = bif_ic_keys.len() as u32;
+            let mfa_packed =
+                ((code.name_atom as u64) << 32) | ((fun_atom as u64) << 8) | (arity as u64);
+            bif_ic_keys.push(mfa_packed);
+            let idx = ext_calls.len() as u32;
+            ext_calls.push(ExtCallDesc {
+                mod_atom: code.name_atom,
+                fun_atom,
+                arity,
+                export_ic_idx,
+                bif_ic_idx,
+            });
+            ext_call_inline_kinds.push(ExtCallInlineKind::None);
+            added_ext = true;
+            idx
+        };
+
+        nif_stub_entries.push(NifStubEntry {
+            pc: patch_pc,
+            fun_atom,
+            arity,
+            original: *slot,
+        });
+        *slot = Insn::pack_ri32(Opcode::BCallExtOnly, 0, u16::from(arity), ext_idx);
+    }
+
+    nif_stub_entries.sort_by_key(|entry| entry.pc);
+    code.insns = CodeSlice::from_slice(&insns);
+    code.nif_stub_entries = alloc_code_slice_copy(&nif_stub_entries);
+    if added_ext {
+        code.ext_calls = alloc_code_slice_copy(&ext_calls);
+        code.ext_call_inline_kinds = alloc_code_slice_copy(&ext_call_inline_kinds);
+        let mut export_ics = Vec::with_capacity_in(export_ics_len, OriginAlloc::new());
+        for _ in 0..export_ics_len {
+            export_ics.push(ExportIC::new());
+        }
+        code.export_ics = export_ics.into_boxed_slice();
+        code.ic_count = export_ics_len;
+        let mut bif_ics = Vec::with_capacity_in(bif_ic_keys.len(), OriginAlloc::new());
+        for key in bif_ic_keys {
+            bif_ics.push(BifIC::new(key));
+        }
+        code.bif_ics = bif_ics.into_boxed_slice();
+    }
+}
+
+/// Symmetrically reconciles NIF/BIF function-entry stubs across all restored
+/// snapshot modules against the live [`dreamvm_core_bif::CoreBifRegistry`].
+fn reconcile_nif_stubs(modules: &mut [Option<Arc<CodeModule>>], atoms: &FrozenAtomBase) {
+    for module in modules.iter_mut().flatten() {
+        let Some(module_name) = atoms.get_str(module.name_atom) else {
+            continue;
         };
         // The template decoded these modules and holds their only references.
         if let Some(code) = Arc::get_mut(module) {
-            code.unpatch_unlinked_nif_stubs(linked);
+            reconcile_nif_stubs_with(code, module_name, atoms, |fun_name, arity| {
+                dreamvm_core_bif::CoreBifRegistry::resolve_by_names(module_name, fun_name, arity)
+                    .is_some()
+            });
         }
     }
 }
@@ -3767,5 +3916,54 @@ mod tests {
         // Advancing to an older watermark must never move the clock backward.
         dreamvm_core_heap::clock::advance_monotonic_past_ns(1);
         assert!(dreamvm_core_heap::clock::monotonic_elapsed_watermark_ns() >= after);
+    }
+
+    #[test]
+    fn reconcile_nif_stubs_patches_newly_linked_and_unpatches_absent_bifs() {
+        let atoms = AtomTable::with_bootstrap();
+        let mut module = dreamvm_core_code::beam_loader::load_beam_module_with(
+            crate::support_modules::DREAMVM_SIM_MODULE_BEAM,
+            &atoms,
+            dreamvm_core_code::beam_loader::LoadOptions::default(),
+        )
+        .expect("real support .beam loads");
+        let target_fn = module.functions[0].clone();
+        let fun_name = atoms
+            .resolve(target_fn.fun_atom)
+            .expect("function atom resolves");
+        let mod_name = atoms
+            .resolve(module.name_atom)
+            .expect("module atom resolves");
+        let ordered: Vec<String> = (1..=atoms.len() as u32)
+            .map(|id| atoms.resolve(id).expect("1-based atom id resolves"))
+            .collect();
+        let frozen = FrozenAtomBase::from_ordered_atoms(&ordered).expect("frozen atoms");
+
+        // Start clean with no linked native overrides.
+        reconcile_nif_stubs_with(&mut module, &mod_name, &frozen, |_, _| false);
+        assert!(module.nif_stub_entries.is_empty());
+        let key_unpatched = module.aot_key();
+
+        // Symmetrically patch when a newly linked user `#[bif]` matches this export.
+        reconcile_nif_stubs_with(&mut module, &mod_name, &frozen, |f, a| {
+            f == fun_name && a == target_fn.arity
+        });
+        assert_eq!(module.nif_stub_entries.len(), 1);
+        assert_eq!(module.nif_stub_entries[0].fun_atom, target_fn.fun_atom);
+        assert_eq!(module.nif_stub_entries[0].arity, target_fn.arity);
+        let key_patched = module.aot_key();
+        assert_ne!(
+            key_unpatched, key_patched,
+            "patching a newly linked user BIF must change aot_key"
+        );
+
+        // And symmetrically unpatch when the BIF is no longer linked.
+        reconcile_nif_stubs_with(&mut module, &mod_name, &frozen, |_, _| false);
+        assert!(module.nif_stub_entries.is_empty());
+        assert_eq!(
+            module.aot_key(),
+            key_unpatched,
+            "unpatching must restore the original aot_key"
+        );
     }
 }

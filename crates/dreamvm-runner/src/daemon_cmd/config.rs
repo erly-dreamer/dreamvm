@@ -32,11 +32,9 @@ pub(super) fn resolve_release_layout(
         return layout;
     }
 
-    // Step 2: environment variable.
-    if let Ok(root_str) = std::env::var("DREAMVM_RELEASE_ROOT")
-        && !root_str.is_empty()
-    {
-        let root = std::path::PathBuf::from(&root_str);
+    // Step 2: environment variable (preserve non-UTF-8 OS paths verbatim).
+    if let Some(raw_root) = std::env::var_os("DREAMVM_RELEASE_ROOT").filter(|v| !v.is_empty()) {
+        let root = std::path::PathBuf::from(raw_root);
         let layout = discover_release_layout(&root);
         if layout.is_none() {
             tracing::warn!(
@@ -96,11 +94,9 @@ pub(super) fn apply_release_layout_defaults(
         });
     }
     if args.boot.is_none() {
-        let boot_name = std::env::var("RELEASE_BOOT_SCRIPT")
-            .ok()
+        let raw = std::env::var_os("RELEASE_BOOT_SCRIPT")
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "start".to_owned());
-        let raw = PathBuf::from(boot_name);
+            .map_or_else(|| PathBuf::from("start"), PathBuf::from);
         let raw = if raw.is_absolute() {
             raw
         } else {
@@ -371,6 +367,7 @@ pub(super) fn resolve_config(
 
     let is_erlexec = launch_state.is_some_and(|ls| ls.erlexec_prepared);
     let (manifest_dir, unified) = load_unified_for_runtime(
+        args.manifest.as_deref(),
         args.config.as_deref(),
         args.profile.as_deref(),
         if is_erlexec {
@@ -379,7 +376,7 @@ pub(super) fn resolve_config(
             dreamvm_host_runtime::config::unified::SubcommandKind::Daemon
         },
     )?;
-    let erlexec_tool_defaults = is_erlexec && args.config.is_none();
+    let erlexec_tool_defaults = is_erlexec && args.manifest.is_none() && args.config.is_none();
 
     // Validate an explicit `--epmd-address` up front so a typo'd `host:port` is
     // a loud usage error here, not a silent fall-back to the file/default at
@@ -885,7 +882,8 @@ pub(super) fn collect_vm_args_flags(
 /// directory), with `--profile` / `DREAMVM_PROFILE`, `[profiles.*]`,
 /// `[targets.*]`, and `dreamvm.local.toml` where the command allows it.
 pub(crate) fn load_unified_for_runtime(
-    explicit: Option<&Path>,
+    manifest: Option<&Path>,
+    config: Option<&Path>,
     profile: Option<&str>,
     subcommand: dreamvm_host_runtime::config::unified::SubcommandKind,
 ) -> Result<
@@ -903,7 +901,8 @@ pub(crate) fn load_unified_for_runtime(
         UnifiedEnvOverrides::from_process_env().map_err(|e| DaemonError::usage(e.to_string()))?;
     let cli = UnifiedCliOverrides {
         profile: profile.map(str::to_owned),
-        config_path: explicit.map(Path::to_path_buf),
+        manifest_path: manifest.map(Path::to_path_buf),
+        config_path: config.map(Path::to_path_buf),
         ..UnifiedCliOverrides::default()
     };
     load_and_resolve_unified(

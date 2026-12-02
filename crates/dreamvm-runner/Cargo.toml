@@ -14,12 +14,12 @@ path = "src/lib.rs"
 [features]
 default = ["server", "alloc-jemalloc", "global-allocator"]
 global-allocator = []
-native-processes = [
+actors = [
     "dreamvm-core-actor/native-processes",
-    "dreamvm-host-runtime/native-processes",
+    "dreamvm-host-runtime/actors",
 ]
 beam-core = [
-    "native-processes",
+    "actors",
     "dreamvm-host-runtime/beam-core",
     "dreamvm-core-actor/beam",
     "dep:dreamvm-bif-stdlib",
@@ -49,7 +49,8 @@ net = ["beam-core", "dreamvm-host-runtime/net", "dep:dreamvm-bif-io", "dreamvm-b
 ports = ["beam-core", "dreamvm-host-runtime/ports", "dep:dreamvm-bif-io", "dreamvm-bif-io/ports"]
 crypto = ["beam-core", "dreamvm-host-runtime/crypto"]
 asn1 = ["beam-core", "dreamvm-host-runtime/asn1"]
-tls = ["asn1", "dreamvm-host-runtime/tls"]
+tls = ["asn1", "dreamvm-host-runtime/tls", "dreamvm-cluster?/tls"]
+quic = ["distribution", "tls", "dreamvm-host-runtime/quic", "dreamvm-cluster?/quic"]
 password = ["beam-core", "dreamvm-host-runtime/password"]
 json = ["beam-core", "dreamvm-host-runtime/json"]
 zstd = ["beam-core", "dreamvm-host-runtime/zstd"]
@@ -68,8 +69,6 @@ distribution = [
     "erly-etf/ei",
     "erly-etf/io-lib",
 ]
-dist-tls = ["distribution", "tls", "dreamvm-host-runtime/tls", "dreamvm-cluster?/tls"]
-dist-quic = ["distribution", "tls", "dreamvm-host-runtime/quic", "dreamvm-cluster?/quic"]
 beam-std = [
     "beam-core",
     "dreamvm-host-runtime/beam-std",
@@ -95,7 +94,6 @@ server = [
     "os-mon",
     "rustler-compat",
     "distribution",
-    "dist-tls",
     "grains",
 ]
 embedded-otp = [
@@ -125,7 +123,7 @@ dreamvm-core-jit = { path = "../dreamvm-core-jit", default-features = false, opt
 dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["native-processes", "config"] }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["actors", "config"] }
 dreamvm-cluster = { path = "../dreamvm-cluster", default-features = false, features = ["distribution"], optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-beam = { workspace = true, optional = true }

@@ -635,7 +635,7 @@ fn maybe_launch_pipe_to(tool: &str, user_args: &[String]) -> Option<ExitCode> {
     let request = match extract_pipe_to(user_args) {
         Ok(request) => request?,
         Err(message) => {
-            eprintln!("dream: {tool}: {message}");
+            eprintln!("dreamvm: {tool}: {message}");
             return Some(ExitCode::from(EXIT_USAGE));
         }
     };
@@ -652,7 +652,7 @@ fn maybe_launch_pipe_to(tool: &str, user_args: &[String]) -> Option<ExitCode> {
     #[cfg(not(unix))]
     {
         let _ = request;
-        eprintln!("dream: {tool}: --pipe-to is only supported on Unix");
+        eprintln!("dreamvm: {tool}: --pipe-to is only supported on Unix");
         Some(ExitCode::from(EXIT_USAGE))
     }
 }
@@ -775,6 +775,7 @@ fn configured_manifest_elixir_root() -> Result<Option<PathBuf>, ExitCode> {
     let (dir, res) = daemon_cmd::config::load_unified_for_runtime(
         None,
         None,
+        None,
         dreamvm_host_runtime::config::unified::SubcommandKind::Run,
     )
     .map_err(|err| {
@@ -809,17 +810,10 @@ fn explicit_env_elixir_root() -> Result<Option<PathBuf>, ExitCode> {
     if raw.is_empty() {
         return Ok(None);
     }
-    let root = match raw.into_string() {
-        Ok(s) => s,
-        Err(bad) => {
-            eprintln!(
-                "error: DREAMVM_ELIXIR_ROOT is not valid UTF-8: {:?}",
-                bad.to_string_lossy()
-            );
-            return Err(ExitCode::from(EXIT_USAGE));
-        }
+    let p = match raw.into_string() {
+        Ok(s) => PathBuf::from(dreamvm_host_runtime::config::substitute_env_vars(&s)),
+        Err(non_utf8) => PathBuf::from(non_utf8),
     };
-    let p = PathBuf::from(dreamvm_host_runtime::config::substitute_env_vars(&root));
     if dreamvm_host_runtime::toolchain_discovery::is_valid_elixir_root(&p) {
         return Ok(Some(std::path::absolute(&p).unwrap_or(p)));
     }
@@ -1262,7 +1256,7 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
         "to_erl" => pipe_to::run_to_erl(&user_args),
         #[cfg(not(unix))]
         "run_erl" | "to_erl" => {
-            eprintln!("dream: {tool}: this compatibility command is only supported on Unix");
+            eprintln!("dreamvm: {tool}: this compatibility command is only supported on Unix");
             ExitCode::FAILURE
         }
         "heart" => heart_cmd::run(&user_args),
@@ -1271,7 +1265,7 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
         #[cfg(not(feature = "distribution"))]
         "erl_call" => {
             let _ = argv0;
-            eprintln!("dream: erl_call requires Cargo feature `distribution`");
+            eprintln!("dreamvm: erl_call requires Cargo feature `distribution`");
             ExitCode::FAILURE
         }
         _ => unreachable!("compatibility command set and dispatcher must agree"),
@@ -1813,6 +1807,7 @@ fn build_code_path(
 
 #[cfg(feature = "beam-std")]
 fn resolve_vm_config(
+    manifest: Option<&Path>,
     config: Option<&Path>,
     profile: Option<&str>,
     log_level: Option<String>,
@@ -1829,6 +1824,7 @@ fn resolve_vm_config(
         .map_err(|e| format!("--slice-reductions: {e}"))?;
 
     let (manifest_dir, unified) = daemon_cmd::config::load_unified_for_runtime(
+        manifest,
         config,
         profile,
         dreamvm_host_runtime::config::unified::SubcommandKind::Run,
@@ -1849,18 +1845,18 @@ fn resolve_vm_config(
         &VmFlags::default(),
     )
     .map_err(|e| e.to_string())?;
-    if let Ok(env_otp) = std::env::var("DREAMVM_OTP_ROOT")
-        && !env_otp.is_empty()
-    {
-        let p = PathBuf::from(&env_otp);
+    if let Some(raw_otp) = std::env::var_os("DREAMVM_OTP_ROOT").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(&raw_otp);
         if !p.is_dir() {
             return Err(format!(
-                "DREAMVM_OTP_ROOT is set but is not a directory: {env_otp}"
+                "DREAMVM_OTP_ROOT is set but is not a directory: {}",
+                p.display()
             ));
         }
         if !dreamvm_host_runtime::toolchain_discovery::is_valid_otp_root(&p) {
             return Err(format!(
-                "DREAMVM_OTP_ROOT is not a valid OTP installation root (missing lib/kernel-*/ebin and lib/stdlib-*/ebin): {env_otp}"
+                "DREAMVM_OTP_ROOT is not a valid OTP installation root (missing lib/kernel-*/ebin and lib/stdlib-*/ebin): {}",
+                p.display()
             ));
         }
     }
@@ -1957,12 +1953,14 @@ pub(crate) fn cmd_run(
     mfa: &str,
     raw_args: &[String],
     code_sources: RunCodeSources,
+    manifest: Option<PathBuf>,
     config: Option<PathBuf>,
     profile: Option<String>,
     log_level: Option<String>,
     slice_reductions: Option<String>,
 ) -> ExitCode {
     let vm_config = match resolve_vm_config(
+        manifest.as_deref(),
         config.as_deref(),
         profile.as_deref(),
         log_level,

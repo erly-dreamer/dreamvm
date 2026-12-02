@@ -22,13 +22,16 @@ use crate::test_sim_cmd::SimOptions;
 /// Arguments for `dreamvm test`.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct TestArgs {
-    /// Path to the `dreamvm.toml` manifest (overrides `DREAMVM_CONFIG`).
+    /// Path to the `dreamvm.toml` manifest (Rung 7 base file).
     #[arg(
         long = "manifest",
         visible_alias = "manifest-path",
         value_name = "FILE"
     )]
     manifest: Option<PathBuf>,
+    /// Path to an operator runtime configuration overlay (Rung 3; overrides `DREAMVM_CONFIG`).
+    #[arg(long = "config", value_name = "FILE")]
+    config: Option<PathBuf>,
     /// Active profile (`test` by default; overrides `DREAMVM_PROFILE`).
     #[arg(long = "profile", value_name = "NAME")]
     profile: Option<String>,
@@ -134,6 +137,7 @@ fn exit_code(code: i32) -> ExitCode {
 fn discover(args: &TestArgs) -> Result<Option<Project>, TestError> {
     Project::discover(
         args.manifest.as_deref(),
+        args.config.as_deref(),
         args.profile.as_deref(),
         args.locked,
         SubcommandKind::Test,
@@ -343,9 +347,8 @@ fn run_beam_suite(
             let mut command = match &project.tool {
                 Some(tool) => {
                     let mut command = Command::new(tool);
-                    command
-                        .current_dir(&project.dir)
-                        .envs(envs.iter().map(|(k, v)| (k, v)));
+                    command.current_dir(&project.dir);
+                    crate::project::apply_child_env(&mut command, envs);
                     command
                 }
                 None => {
@@ -444,8 +447,8 @@ fn run_cargo_test(
         .args(["test", "--manifest-path"])
         .arg(&manifest)
         .args(cargo_test_args(filters, runner_args))
-        .current_dir(dir)
-        .envs(envs.iter().map(|(k, v)| (k, v)));
+        .current_dir(dir);
+    crate::project::apply_child_env(&mut cargo, envs);
     crate::project::run_child(cargo, "`cargo test`")
 }
 

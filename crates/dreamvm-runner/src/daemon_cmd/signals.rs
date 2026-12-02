@@ -73,7 +73,7 @@ pub(super) fn trap_daemon_operator_signals(
         owner.trap(OsSignal::Usr2, |_, disposition| {
             if disposition == Disposition::Default {
                 tracing::info!(
-                    "SIGUSR2 received (heart protocol signal) -- heart is not supported, ignoring"
+                    "SIGUSR2 received (heart protocol signal); ignoring in daemon (external supervision runs via `dreamvm heart`)"
                 );
             }
         }),
@@ -164,6 +164,13 @@ pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
 pub(super) struct BootSigterm {
     /// The booting VM's code server.
     pub(super) code_server: std::sync::Weak<dreamvm_core_code::CodeServer>,
+    /// Stop flag shared with the foreground serve loop so pre-boot SIGTERM
+    /// cancels boot cleanly and runs normal RAII teardown instead of calling
+    /// `process::exit(0)` directly from the signal thread.
+    pub(super) boot_stop: Arc<AtomicBool>,
+    /// Weak handle to the VM's scheduler directory so doorbells wake
+    /// immediately on pre-boot SIGTERM.
+    pub(super) dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
     /// What a SIGTERM after boot does when no `erl_signal_server` receives it.
     pub(super) unreceived: UnreceivedSigterm,
 }
@@ -197,6 +204,10 @@ pub(crate) fn route_os_signal(
     signal: dreamvm_resources::os_signal::OsSignal,
     notify: &dyn Fn() -> bool,
 ) {
+    let mut pre_boot_stop: Option<(
+        Arc<AtomicBool>,
+        std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
+    )> = None;
     let unreceived = if signal == dreamvm_resources::os_signal::OsSignal::Term {
         let boot = BOOT_SIGTERM
             .lock()
@@ -208,8 +219,8 @@ pub(crate) fn route_os_signal(
                     .upgrade()
                     .is_some_and(|code_server| !code_server.boot_started()) =>
             {
-                daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
-                dreamvm_resources::process_exit::exit(0);
+                pre_boot_stop = Some((Arc::clone(&boot.boot_stop), boot.dir.clone()));
+                None
             }
             Some(boot) => Some(boot.unreceived.clone()),
             None => None,
@@ -217,6 +228,16 @@ pub(crate) fn route_os_signal(
     } else {
         None
     };
+    if let Some((stop_flag, dir)) = pre_boot_stop {
+        daemon_enote!("dreamvm daemon: SIGTERM during boot -- stopping");
+        stop_flag.store(true, Ordering::Release);
+        if let Some(dir) = dir.upgrade() {
+            for shard in &dir.shards {
+                shard.doorbell.notify();
+            }
+        }
+        return;
+    }
     if !notify()
         && let Some(UnreceivedSigterm::Stop { stop_flag, dir }) = unreceived
     {
@@ -469,17 +490,39 @@ fn parse_crash_dump_bytes(raw: &std::ffi::OsStr) -> Option<u64> {
 /// `crashdump_viewer` reports a dump ending in it as truncated by the size limit.
 const SIZE_LIMIT_ABORT: &[u8] = b"\n=abort:CRASH DUMP SIZE LIMIT REACHED\n";
 
-/// A text dump sink that keeps at most `left` more bytes and then OTP's size-limit line, as
-/// `erl_crash_dump.c`'s `crash_dump_limited_write` does. The write that passes the limit
-/// fails after writing that line, which stops the encoder.
+/// Parses `ERL_CRASH_DUMP_SECONDS` from the environment:
+/// - `Some(0)` -> skip crashdump
+/// - `Some(n)` (`n > 0`) -> enforce wall-clock deadline of `n` seconds
+/// - `None` (absent, negative, or unparseable) -> unlimited
+fn crash_dump_seconds_from_env() -> Option<u64> {
+    let raw = std::env::var_os("ERL_CRASH_DUMP_SECONDS")?;
+    let trimmed = raw.to_str()?.trim();
+    let parsed = trimmed.parse::<i64>().ok()?;
+    u64::try_from(parsed).ok()
+}
+
+/// A text dump sink that keeps at most `left` more bytes (appending OTP's
+/// size-limit line) and stops once `deadline` elapses, as `erl_crash_dump.c`'s
+/// `crash_dump_limited_write` + `ERL_CRASH_DUMP_SECONDS` alarm do.
 struct LimitedDump<W> {
     out: W,
     left: Option<u64>,
+    deadline: Option<std::time::Instant>,
     cut: bool,
+    timed_out: bool,
 }
 
 impl<W: std::io::Write> std::io::Write for LimitedDump<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.deadline
+            && std::time::Instant::now() >= deadline
+        {
+            self.timed_out = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "ERL_CRASH_DUMP_SECONDS limit reached",
+            ));
+        }
         let Some(left) = self.left else {
             return self.out.write(buf);
         };
@@ -503,40 +546,112 @@ impl<W: std::io::Write> std::io::Write for LimitedDump<W> {
     }
 }
 
-/// Whether a text crash dump fit its byte limit.
+/// Whether a text crash dump fit its byte and time limits.
 #[derive(Debug, PartialEq, Eq)]
 enum TextDumpEnd {
     Complete,
     CutAtLimit,
+    TimedOut,
 }
 
-/// Writes the OTP text dump to `file` as OTP does under `ERL_CRASH_DUMP_BYTES`: all of it when
-/// it fits the limit, otherwise the first `limit` bytes followed by [`SIZE_LIMIT_ABORT`].
-/// Formatting stops at the limit; capturing the dump, done before, is bounded by its process
-/// and event caps instead.
+/// Writes the OTP text dump to `file` under `ERL_CRASH_DUMP_BYTES` and an
+/// optional wall-clock `deadline` (`ERL_CRASH_DUMP_SECONDS`). Formatting stops
+/// at the first limit hit without cloning the dump into a second in-memory
+/// model.
 fn write_text_dump(
     file: std::fs::File,
     dump: &dreamvm_host_runtime::logging::CrashDump,
     limit: Option<u64>,
+    deadline: Option<std::time::Instant>,
 ) -> std::io::Result<TextDumpEnd> {
     use std::io::Write as _;
     let mut sink = LimitedDump {
         out: std::io::BufWriter::new(file),
         left: limit,
+        deadline,
         cut: false,
+        timed_out: false,
     };
     let end = match dreamvm_host_runtime::logging::write_crashdump_text(dump, &mut sink) {
         Ok(()) => TextDumpEnd::Complete,
         Err(_) if sink.cut => TextDumpEnd::CutAtLimit,
+        Err(_) if sink.timed_out => TextDumpEnd::TimedOut,
         Err(e) => return Err(e),
     };
     sink.flush()?;
     Ok(end)
 }
 
+/// Resolve the text and CBOR output paths for [`write_crashdump_now`],
+/// honoring `requested_path` verbatim for the primary format instead of
+/// replacing its file name with `erl_crash.dump`.
+fn resolve_crashdump_output_paths(
+    requested_path: std::path::PathBuf,
+    format: dreamvm_host_runtime::config::CrashdumpFormat,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let text_path = requested_path.clone();
+    let cbor_path = if format.write_text() && format.write_cbor() {
+        let mut name = requested_path.as_os_str().to_os_string();
+        name.push(".cbor");
+        std::path::PathBuf::from(name)
+    } else {
+        requested_path
+    };
+    (text_path, cbor_path)
+}
+
+/// Hard-exit watchdog for fatal `erlang:halt(Slogan)` crashdumps when
+/// `ERL_CRASH_DUMP_SECONDS` is a positive integer, so a stalled filesystem
+/// write cannot hang the terminating VM past its budget.
+struct FatalDumpWatchdog {
+    cancel: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FatalDumpWatchdog {
+    fn start(timeout: std::time::Duration) -> Self {
+        let cancel = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let cancel_clone = Arc::clone(&cancel);
+        let handle = std::thread::Builder::new()
+            .name("dreamvm-crashdump-watchdog".into())
+            .spawn(move || {
+                let (lock, cvar) = &*cancel_clone;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (guard, result) = cvar
+                    .wait_timeout_while(guard, timeout, |cancelled| !*cancelled)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !*guard && result.timed_out() {
+                    use std::io::Write as _;
+                    let _ = write!(std::io::stderr(), "timed out\r\n");
+                    dreamvm_resources::process_exit::exit(1);
+                }
+            })
+            .ok();
+        Self { cancel, handle }
+    }
+}
+
+impl Drop for FatalDumpWatchdog {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.cancel;
+        let mut cancelled = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cancelled = true;
+        cvar.notify_all();
+        drop(cancelled);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Finishes an `erlang:halt(Slogan)` as ERTS `erts_exit(ERTS_DUMP_EXIT, ...)` does: the slogan
 /// on stderr, then an OTP text crash dump at `ERL_CRASH_DUMP` (default `erl_crash.dump`).
-/// `ERL_CRASH_DUMP_SECONDS=0` or `ERL_CRASH_DUMP_BYTES=0` skips the dump, and a positive
+/// `ERL_CRASH_DUMP_SECONDS=0` or `ERL_CRASH_DUMP_BYTES=0` skips the dump, a positive
+/// `ERL_CRASH_DUMP_SECONDS` bounds the write in wall-clock time, and a positive
 /// `ERL_CRASH_DUMP_BYTES` cuts it at that size, ending it with OTP's size-limit `=abort:`
 /// line and leaving the stderr progress line without `done`, as `erl_crash_dump.c` does.
 /// A dump that cannot be written ends the line with `failed:` and the error, where OTP
@@ -549,13 +664,18 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
     let mut stderr = std::io::stderr();
     // ERTS writes these lines through `erts_fprintf`, which ends each with CR LF.
     let _ = write!(stderr, "{slogan}\r\n");
-    if std::env::var("ERL_CRASH_DUMP_SECONDS").is_ok_and(|v| v.trim().parse::<i64>() == Ok(0)) {
+    let timeout_secs = crash_dump_seconds_from_env();
+    if timeout_secs == Some(0) {
         return;
     }
     let limit = crash_dump_byte_limit();
     if limit == Some(0) {
         return;
     }
+    let timeout_duration = timeout_secs.map(std::time::Duration::from_secs);
+    let deadline = timeout_duration.and_then(|d| std::time::Instant::now().checked_add(d));
+    let _watchdog = timeout_duration.map(FatalDumpWatchdog::start);
+
     let path = std::env::var_os("ERL_CRASH_DUMP")
         .map_or_else(|| "erl_crash.dump".into(), std::path::PathBuf::from);
     let _ = write!(
@@ -567,11 +687,19 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
     let Ok(file) = std::fs::File::create(&path) else {
         return;
     };
-    match write_text_dump(file, &build_crashdump(&crashdump_options(slogan)), limit) {
+    match write_text_dump(
+        file,
+        &build_crashdump(&crashdump_options(slogan)),
+        limit,
+        deadline,
+    ) {
         Ok(TextDumpEnd::Complete) => {
             let _ = write!(stderr, "done\r\n");
         }
         Ok(TextDumpEnd::CutAtLimit) => {}
+        Ok(TextDumpEnd::TimedOut) => {
+            let _ = write!(stderr, "timed out\r\n");
+        }
         Err(e) => {
             let _ = write!(stderr, "failed: {e}\r\n");
         }
@@ -581,7 +709,8 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
 /// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dreamvm.toml
 /// [crashdump] path` / the default `erl_crash.dump`. A zero dump budget
 /// (`ERL_CRASH_DUMP_SECONDS=0`, `timeout = 0`, or `ERL_CRASH_DUMP_BYTES=0`) writes nothing,
-/// as in OTP. A positive `ERL_CRASH_DUMP_BYTES` cuts the OTP text dump at that size as
+/// as in OTP. A positive `ERL_CRASH_DUMP_SECONDS` / `timeout` bounds formatting wall-clock
+/// time, and a positive `ERL_CRASH_DUMP_BYTES` cuts the OTP text dump at that size as
 /// [`write_halt_crashdump`] does. The CBOR dump has its own budget: a dump over
 /// [`CRASHDUMP_CBOR_MAX_BYTES`] is replaced by a summary carrying a `max_bytes` truncation
 /// marker.
@@ -591,34 +720,27 @@ pub(crate) fn write_crashdump_now(
     erl_crash_dump_seconds: Option<u64>,
     format: dreamvm_host_runtime::config::CrashdumpFormat,
 ) {
+    let timeout_secs = crash_dump_seconds_from_env().or(erl_crash_dump_seconds);
     let byte_limit = crash_dump_byte_limit();
-    if erl_crash_dump_seconds == Some(0) || byte_limit == Some(0) {
+    if timeout_secs == Some(0) || byte_limit == Some(0) {
         return;
     }
+    let deadline = timeout_secs
+        .and_then(|s| std::time::Instant::now().checked_add(std::time::Duration::from_secs(s)));
 
     let requested_path: std::path::PathBuf = std::env::var_os("ERL_CRASH_DUMP")
         .map(std::path::PathBuf::from)
         .or_else(|| crashdump_path.map(|p| p.to_path_buf()))
         .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
 
-    let text_path: std::path::PathBuf = requested_path
-        .parent()
-        .map(|dir| dir.join("erl_crash.dump"))
-        .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
-    let cbor_path = if format.write_text() && format.write_cbor() && requested_path == text_path {
-        let mut name = requested_path.as_os_str().to_os_string();
-        name.push(".cbor");
-        std::path::PathBuf::from(name)
-    } else {
-        requested_path
-    };
+    let (text_path, cbor_path) = resolve_crashdump_output_paths(requested_path, format);
 
     let opts = crashdump_options(slogan);
     let dump = build_crashdump(&opts);
 
     if format.write_text() {
         match std::fs::File::create(&text_path) {
-            Ok(file) => match write_text_dump(file, &dump, byte_limit) {
+            Ok(file) => match write_text_dump(file, &dump, byte_limit, deadline) {
                 Ok(TextDumpEnd::Complete) => eprintln!(
                     "dreamvm: OTP text crashdump written to {}",
                     text_path.display()
@@ -628,6 +750,12 @@ pub(crate) fn write_crashdump_now(
                      ERL_CRASH_DUMP_BYTES limit of {} bytes",
                     text_path.display(),
                     byte_limit.unwrap_or_default()
+                ),
+                Ok(TextDumpEnd::TimedOut) => eprintln!(
+                    "dreamvm: OTP text crashdump written to {}, stopped at the \
+                     ERL_CRASH_DUMP_SECONDS limit of {}s",
+                    text_path.display(),
+                    timeout_secs.unwrap_or_default()
                 ),
                 Err(e) => eprintln!(
                     "dreamvm: OTP text crashdump {} is incomplete: {e}",
@@ -642,6 +770,14 @@ pub(crate) fn write_crashdump_now(
     }
 
     if format.write_cbor() {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            eprintln!(
+                "dreamvm: CBOR crashdump {} skipped after ERL_CRASH_DUMP_SECONDS limit of {}s",
+                cbor_path.display(),
+                timeout_secs.unwrap_or_default()
+            );
+            return;
+        }
         let encoded =
             dreamvm_core_exec::snapshot_cbor::encode_snapshot_cbor(dump, &opts, build_crashdump);
         match encoded {
@@ -752,7 +888,9 @@ mod tests {
             let mut sink = LimitedDump {
                 out: Vec::new(),
                 left: limit,
+                deadline: None,
                 cut: false,
+                timed_out: false,
             };
             for section in sections {
                 sink.write_all(section).unwrap();
@@ -763,7 +901,9 @@ mod tests {
         let mut sink = LimitedDump {
             out: Vec::new(),
             left: Some(25),
+            deadline: None,
             cut: false,
+            timed_out: false,
         };
         sink.write_all(sections[0]).unwrap();
         assert!(
@@ -774,6 +914,46 @@ mod tests {
         assert_eq!(
             String::from_utf8(sink.out).unwrap(),
             "=erl_crash_dump:0.5\nSloga\n=abort:CRASH DUMP SIZE LIMIT REACHED\n"
+        );
+    }
+
+    #[test]
+    fn limited_dump_stops_at_elapsed_deadline() {
+        let mut sink = LimitedDump {
+            out: Vec::new(),
+            left: None,
+            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+            cut: false,
+            timed_out: false,
+        };
+        let err = sink
+            .write_all(b"=erl_crash_dump:0.5\n")
+            .expect_err("expired deadline must stop the writer");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(sink.timed_out);
+        assert!(sink.out.is_empty());
+    }
+
+    #[test]
+    fn resolve_crashdump_output_paths_honors_custom_filename() {
+        use dreamvm_host_runtime::config::CrashdumpFormat;
+        use std::path::PathBuf;
+
+        let custom = PathBuf::from("/var/log/dreamvm/custom_crash.dump");
+        let (text_only, _) =
+            super::resolve_crashdump_output_paths(custom.clone(), CrashdumpFormat::Text);
+        assert_eq!(text_only, custom);
+
+        let (_, cbor_only) =
+            super::resolve_crashdump_output_paths(custom.clone(), CrashdumpFormat::Cbor);
+        assert_eq!(cbor_only, custom);
+
+        let (both_text, both_cbor) =
+            super::resolve_crashdump_output_paths(custom.clone(), CrashdumpFormat::Both);
+        assert_eq!(both_text, custom);
+        assert_eq!(
+            both_cbor,
+            PathBuf::from("/var/log/dreamvm/custom_crash.dump.cbor")
         );
     }
 

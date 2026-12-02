@@ -17,7 +17,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use dreamvm_core_code::beam_loader::load_beam_module;
-use dreamvm_core_code::{CodeModule, CodePath, RuntimeBundle, RuntimeProfile};
+use dreamvm_core_code::{CodeModule, CodePath, EmbeddedFileType, RuntimeBundle, RuntimeProfile};
 use dreamvm_core_jit::{
     AotArchitecture, AotModuleMeta, AotTargetTriple, ClosedWorldAotContext, JitCompileError,
     compile_module_aot_object, compile_module_aot_object_with_world,
@@ -163,11 +163,11 @@ pub fn parse_aot_target_triple(
 
 fn collect_bundle_aot_candidates(
     bundle: &RuntimeBundle,
-) -> Result<Vec<(String, Vec<u8>)>, AotBuildError> {
+) -> Result<Vec<(String, Vec<u8>, bool)>, AotBuildError> {
     let mut code_path = CodePath::new();
     bundle.install(&mut code_path);
 
-    let mut raw_candidates: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut raw_candidates: Vec<(String, Vec<u8>, bool)> = Vec::new();
     let mut seen_stems: HashSet<String> = HashSet::new();
 
     for app in bundle.applications().applications() {
@@ -177,17 +177,19 @@ fn collect_bundle_aot_candidates(
         };
         entries.sort();
         for entry in entries {
-            let entry_path = Path::new(&entry);
-            if !entry_path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("beam"))
-            {
+            if !crate::archive::is_module_path(&format!("ebin/{entry}")) {
                 continue;
             }
-            let Some(mod_stem) = entry_path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(mod_stem) = Path::new(&entry).file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
             let full_path = ebin.join(&entry);
+            if !code_path
+                .embedded_metadata(&full_path)
+                .is_some_and(|meta| meta.file_type == EmbeddedFileType::Regular)
+            {
+                continue;
+            }
             let bytes = code_path.embedded_read_file(&full_path).ok_or_else(|| {
                 AotBuildError::BundleRead {
                     path: full_path.display().to_string(),
@@ -195,7 +197,7 @@ fn collect_bundle_aot_candidates(
                 }
             })?;
             if seen_stems.insert(mod_stem.to_owned()) {
-                raw_candidates.push((mod_stem.to_owned(), bytes));
+                raw_candidates.push((mod_stem.to_owned(), bytes, true));
             }
         }
     }
@@ -220,7 +222,7 @@ fn collect_bundle_aot_candidates(
                 })?;
             if let Some((_, bytes)) = resolved {
                 seen_stems.insert(mod_name.to_owned());
-                raw_candidates.push((mod_name.to_owned(), bytes.into_owned()));
+                raw_candidates.push((mod_name.to_owned(), bytes.into_owned(), false));
             }
         }
     }
@@ -242,7 +244,7 @@ pub fn build_bundle_aot_frozen_atoms(
 ) -> Result<Arc<FrozenAtomBase>, AotBuildError> {
     let raw_candidates = collect_bundle_aot_candidates(bundle)?;
     let mut extra_atoms = BTreeSet::<String>::new();
-    for (_, bytes) in &raw_candidates {
+    for (_, bytes, _) in &raw_candidates {
         // Unwrap compiler-gzipped modules as the loader does. A module whose atoms
         // cannot be read contributes none; the loader then rejects it at compilation.
         let Ok(iff) = erly_beam::decompress_beam(bytes) else {
@@ -263,6 +265,107 @@ pub fn build_bundle_aot_frozen_atoms(
     Ok(Arc::new(frozen))
 }
 
+/// Options controlling target-feature BIF alignment and user-NIF exclusion during
+/// build-host `.text` AOT compilation.
+#[derive(Clone, Debug, Default)]
+pub struct AotCompileOptions {
+    /// Target `dreamvm-runner` Cargo feature set (e.g. `["mobile-aot"]` or `["server"]`).
+    /// When set, NIF stubs patched by the build host for features absent from the target
+    /// are reverted before AOT compilation so emitted `aot_key`s and machine code match
+    /// the target executable.
+    pub target_features: Option<Vec<String>>,
+    /// Explicit module names excluded from build-host AOT (for example, pure-Rust
+    /// companion modules or modules whose `#[bif]`/`#[rustler::nif]` implementations
+    /// are only linked in the assembled target binary).
+    pub exclude_modules: BTreeSet<String>,
+    /// When `true`, bundled application modules that reference `erlang:load_nif/2` or
+    /// `erlang:nif_error/1,2` are excluded from build-host AOT so user native crates
+    /// never execute build-host `nif_error` stubs or ship dead `.o` `.text`.
+    pub exclude_user_nif_modules: bool,
+}
+
+fn expand_runner_features(features: &[String]) -> HashSet<String> {
+    let mut expanded: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = features.to_vec();
+    while let Some(feat) = queue.pop() {
+        if !expanded.insert(feat.clone()) {
+            continue;
+        }
+        let implied: &[&str] = match feat.as_str() {
+            "server" => &[
+                "beam-std",
+                "jit",
+                "aot",
+                "fiber",
+                "ports",
+                "tls",
+                "password",
+                "zstd",
+                "os-mon",
+                "rustler-compat",
+                "distribution",
+                "grains",
+            ],
+            "mobile-aot" => &["beam-std", "aot", "tls"],
+            "beam-std" => &[
+                "beam-core",
+                "ets",
+                "fs",
+                "net",
+                "crypto",
+                "asn1",
+                "json",
+                "logging",
+            ],
+            "quic" | "dist-quic" => &["distribution", "tls"],
+            "dist-tls" => &["distribution", "tls"],
+            "tls" => &["asn1"],
+            "jit" => &["aot"],
+            "aot" | "ets" | "fs" | "net" | "ports" | "crypto" | "asn1" | "password" | "json"
+            | "zstd" | "os-mon" | "rustler-compat" | "logging" | "grains" | "distribution" => {
+                &["beam-core"]
+            }
+            "beam-core" => &["actors"],
+            _ => &[],
+        };
+        for &dep in implied {
+            queue.push(dep.to_owned());
+        }
+    }
+    expanded
+}
+
+fn target_feature_required_for_bif_module(module_name: &str) -> Option<&'static str> {
+    match module_name {
+        "zstd" => Some("zstd"),
+        "Elixir.Bcrypt.Base" | "Elixir.Argon2.Base" | "bcrypt_elixir" | "argon2_elixir" => {
+            Some("password")
+        }
+        "os_mon" | "memsup" | "cpu_sup" => Some("os-mon"),
+        "crypto" => Some("crypto"),
+        "asn1rt_nif" => Some("asn1"),
+        "jiffy" | "json" => Some("json"),
+        "prim_file" => Some("fs"),
+        "prim_net" | "prim_socket" => Some("net"),
+        "ets" => Some("ets"),
+        "dreamvm_grain" | "__dreamvm_grain_host" => Some("grains"),
+        _ => None,
+    }
+}
+
+fn module_calls_nif_stub_hooks(code_mod: &CodeModule, atoms: &AtomTable) -> bool {
+    code_mod.imports_table.iter().any(|imp| {
+        atoms
+            .resolve(imp.mod_atom)
+            .zip(atoms.resolve(imp.fun_atom))
+            .is_some_and(|(m, f)| {
+                m == "erlang"
+                    && ((f == "load_nif" && imp.arity == 2)
+                        || (f == "nif_error" && matches!(imp.arity, 1 | 2)))
+            })
+    })
+}
+
 /// Compiles all AOT-eligible bundled application `.beam` modules (plus hot OTP/Elixir core runtime
 /// modules when `Otp` or `Elixir` profile is active) against `frozen_atoms`.
 ///
@@ -279,15 +382,60 @@ pub fn compile_bundle_aot_objects(
     target_triple: Option<AotTargetTriple>,
     mode: AotBuildMode,
 ) -> Result<AotBundleReport, AotBuildError> {
+    compile_bundle_aot_objects_with_options(
+        bundle,
+        frozen_atoms,
+        target_triple,
+        mode,
+        &AotCompileOptions::default(),
+    )
+}
+
+/// Compiles AOT-eligible `.beam` modules with explicit target-feature and user-NIF options.
+///
+/// # Errors
+///
+/// Returns [`AotBuildError`] if an application archive cannot be read or Cranelift object emission
+/// fails with an internal codegen/loader invariant error.
+pub fn compile_bundle_aot_objects_with_options(
+    bundle: &RuntimeBundle,
+    frozen_atoms: &Arc<FrozenAtomBase>,
+    target_triple: Option<AotTargetTriple>,
+    mode: AotBuildMode,
+    options: &AotCompileOptions,
+) -> Result<AotBundleReport, AotBuildError> {
     let raw_candidates = collect_bundle_aot_candidates(bundle)?;
+    let expanded_features = options
+        .target_features
+        .as_deref()
+        .map(expand_runner_features);
 
     let atoms = AtomTable::with_frozen_base(Arc::clone(frozen_atoms));
     let mut loaded_modules: Vec<(String, CodeModule)> = Vec::with_capacity(raw_candidates.len());
     let mut report = AotBundleReport::default();
 
-    for (label, bytes) in raw_candidates {
+    for (label, bytes, is_app_module) in raw_candidates {
+        if options.exclude_modules.contains(&label) {
+            report.skipped_not_admitted += 1;
+            continue;
+        }
         match load_beam_module(&bytes, &atoms) {
-            Ok(code_mod) => {
+            Ok(mut code_mod) => {
+                if is_app_module
+                    && options.exclude_user_nif_modules
+                    && module_calls_nif_stub_hooks(&code_mod, &atoms)
+                {
+                    report.skipped_not_admitted += 1;
+                    continue;
+                }
+                if let Some(ref target_feats) = expanded_features
+                    && !code_mod.nif_stub_entries.is_empty()
+                    && let Some(mod_name) = atoms.resolve(code_mod.name_atom)
+                    && let Some(req_feat) = target_feature_required_for_bif_module(&mod_name)
+                    && !target_feats.contains(req_feat)
+                {
+                    code_mod.unpatch_unlinked_nif_stubs(|_, _| false);
+                }
                 if !dreamvm_core_jit::admits(&code_mod) {
                     report.skipped_not_admitted += 1;
                     continue;
@@ -296,7 +444,7 @@ pub fn compile_bundle_aot_objects(
             }
             Err(error) => report.load_failures.push(AotLoadFailure {
                 module: label,
-                reason: format!("{error:?}"),
+                reason: crate::archive::format_beam_load_error(&error),
             }),
         }
     }

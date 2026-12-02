@@ -148,7 +148,9 @@ pub(crate) fn register_dirty_typed_park(
     cs: &mut dreamvm_core_code::CodeServer,
     atoms: &dreamvm_core_word::AtomTable,
 ) -> Result<(), dreamvm_core_code::beam_loader::BeamLoadError> {
-    let mod_atom = atoms.intern(dreamvm_nif::typed_bif::DIRTY_TYPED_PARK_MOD);
+    let mod_atom = atoms
+        .try_intern(dreamvm_nif::typed_bif::DIRTY_TYPED_PARK_MOD)
+        .map_err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull)?;
     if cs.active_id_of(mod_atom).is_none() {
         let module = dreamvm_core_code::beam_loader::load_beam_module_with(
             DIRTY_TYPED_PARK_BEAM,

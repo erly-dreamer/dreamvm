@@ -48,6 +48,26 @@ pub struct DevArgs {
     #[arg(value_name = "PATH")]
     pub path: Option<PathBuf>,
 
+    /// Path to a project `dreamvm.toml` manifest (Rung 7 base file).
+    #[arg(
+        long = "manifest",
+        visible_alias = "manifest-path",
+        value_name = "FILE"
+    )]
+    pub manifest: Option<PathBuf>,
+
+    /// Path to an operator runtime configuration overlay (Rung 3; overrides `DREAMVM_CONFIG`).
+    #[arg(long = "config", value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Active profile in `dreamvm.toml` (`dev` by default; overrides `DREAMVM_PROFILE`).
+    #[arg(long = "profile", value_name = "NAME")]
+    pub profile: Option<String>,
+
+    /// Ignore `dreamvm.local.toml` for reproducible runs.
+    #[arg(long = "locked")]
+    pub locked: bool,
+
     /// Override `PORT` environment variable for the running web/application server.
     #[arg(long, value_name = "PORT")]
     pub port: Option<u16>,
@@ -567,6 +587,9 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
             .project_env
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if !project_env.iter().any(|(k, _)| k == "DREAMVM_CONFIG") {
+            vm_env.unset("DREAMVM_CONFIG");
+        }
         for (name, value) in project_env.iter() {
             vm_env.put(name, value);
         }
@@ -2685,9 +2708,10 @@ fn project_topology(project_dir: &Path, args: &mut DevArgs) -> Result<DevTopolog
     use crate::project::{Project, ProjectShape};
     let Some(project) = Project::discover_in(
         project_dir,
-        None,
-        None,
-        false,
+        args.manifest.as_deref(),
+        args.config.as_deref(),
+        args.profile.as_deref(),
+        args.locked,
         dreamvm_host_runtime::config::unified::SubcommandKind::Dev,
     )?
     else {
@@ -2888,7 +2912,13 @@ fn run_beam_outer(
         }
     }
 
-    let companion_ebin = match sync_companion_modules_to_dev_ebin(root, &leaves) {
+    let dev_config = DevConfigSelection {
+        manifest: args.manifest.clone(),
+        config: args.config.clone(),
+        profile: args.profile.clone(),
+        locked: args.locked,
+    };
+    let companion_ebin = match sync_companion_modules_to_dev_ebin(root, &dev_config, &leaves) {
         Ok(ebin) => ebin,
         Err(err) => {
             eprintln!("dreamvm dev: {err}");
@@ -2944,6 +2974,7 @@ fn run_beam_outer(
     let session_bg = Arc::clone(&session);
     let overlay_arc = overlay.map(Arc::new);
     let overlay_bg = overlay_arc.clone();
+    let dev_config_bg = dev_config.clone();
 
     let watcher = match std::thread::Builder::new()
         .name("dreamvm-dev-watcher".into())
@@ -2952,6 +2983,7 @@ fn run_beam_outer(
                 &root_bg,
                 tool,
                 &mix_env,
+                &dev_config_bg,
                 &session_bg,
                 overlay_bg.as_deref(),
                 &stop_bg,
@@ -3087,17 +3119,27 @@ fn ensure_started_eval(app: &str) -> String {
     )
 }
 
+#[derive(Debug, Clone, Default)]
+struct DevConfigSelection {
+    manifest: Option<PathBuf>,
+    config: Option<PathBuf>,
+    profile: Option<String>,
+    locked: bool,
+}
+
 /// Regenerates the project's companion stubs and returns their directory, or `None` when the
 /// project has none.
 fn sync_companion_modules_to_dev_ebin(
     root: &Path,
+    selection: &DevConfigSelection,
     leaves: &[DiscoveredLeafCrate],
 ) -> Result<Option<PathBuf>, String> {
     let project = crate::project::Project::discover_in(
         root,
-        None,
-        None,
-        false,
+        selection.manifest.as_deref(),
+        selection.config.as_deref(),
+        selection.profile.as_deref(),
+        selection.locked,
         dreamvm_host_runtime::config::unified::SubcommandKind::Dev,
     )?;
     match project {
@@ -3342,6 +3384,7 @@ fn beam_outer_watch_loop(
     root: &Path,
     tool: BeamBuildTool,
     mix_env: &str,
+    dev_config: &DevConfigSelection,
     session: &Arc<GlobalDevSession>,
     overlay: Option<&DevOverlayServer>,
     stop: &AtomicBool,
@@ -3443,12 +3486,13 @@ fn beam_outer_watch_loop(
                                             leaf_stamps
                                                 .insert(leaf.manifest_path.clone(), stamps.clone());
                                         }
-                                        let companion_ebin =
-                                            sync_companion_modules_to_dev_ebin(root, &leaves)
-                                                .unwrap_or_else(|err| {
-                                                    eprintln!("dreamvm dev: {err}");
-                                                    None
-                                                });
+                                        let companion_ebin = sync_companion_modules_to_dev_ebin(
+                                            root, dev_config, &leaves,
+                                        )
+                                        .unwrap_or_else(|err| {
+                                            eprintln!("dreamvm dev: {err}");
+                                            None
+                                        });
                                         if let Some(companion_ebin) = companion_ebin
                                             && let Some(live) = session.live_vm_handle()
                                             && let Ok(entries) = std::fs::read_dir(companion_ebin)
@@ -4083,12 +4127,12 @@ fn run_rust_outer(
     }
     #[cfg(not(unix))]
     {
-        let status = Command::new(&bin_path)
-            .args(&args.runner_args)
+        let mut cmd = Command::new(&bin_path);
+        cmd.args(&args.runner_args)
             .current_dir(root)
-            .envs(args.project_env.iter().map(|(k, v)| (k, v)))
-            .env("DREAMVM_DEV", "1")
-            .status();
+            .env("DREAMVM_DEV", "1");
+        crate::project::apply_child_env(&mut cmd, &args.project_env);
+        let status = cmd.status();
         match status {
             Ok(s) if s.success() => ExitCode::from(EXIT_SUCCESS),
             _ => ExitCode::FAILURE,
@@ -5203,9 +5247,9 @@ fn spawn_outer_generation(
     let mut cmd = Command::new(bin_path);
     cmd.args(&args.runner_args)
         .current_dir(root)
-        .stdin(Stdio::null())
-        .envs(args.project_env.iter().map(|(k, v)| (k, v)))
-        .env("DREAMVM_DEV", "1")
+        .stdin(Stdio::null());
+    crate::project::apply_child_env(&mut cmd, &args.project_env);
+    cmd.env("DREAMVM_DEV", "1")
         .env("DREAMVM_DEV_GENERATION", generation.to_string())
         .env(
             dreamvm_host_runtime::dev_reload::ENV_REGISTER_SOCK,
@@ -5233,7 +5277,8 @@ fn cargo_build_outer_bin(
     envs: &[(String, std::ffi::OsString)],
 ) -> Result<PathBuf, Vec<DevCompileDiagnostic>> {
     let mut cargo = Command::new("cargo");
-    cargo.arg("build").envs(envs.iter().map(|(k, v)| (k, v)));
+    cargo.arg("build");
+    crate::project::apply_child_env(&mut cargo, envs);
     if let Some(package) = package_name {
         cargo.args(["--package", package]);
     }
@@ -5443,6 +5488,10 @@ mod rust_outer_supervisor_tests {
     fn test_dev_args() -> DevArgs {
         DevArgs {
             path: None,
+            manifest: None,
+            config: None,
+            profile: None,
+            locked: false,
             port: None,
             no_overlay: true,
             overlay_port: 0,

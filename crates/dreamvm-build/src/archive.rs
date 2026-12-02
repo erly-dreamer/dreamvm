@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::beam_loader::{BeamLoadError, load_beam_module};
 use dreamvm_core_code::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundleError,
     validate_application_archive, validate_application_identity,
@@ -91,9 +91,9 @@ pub(crate) fn core_build_beam_header_probe(bytes: &[u8]) -> CoreBuildProbePair {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArchiveCompression {
     /// Uncompressed deterministic ZIP (`Stored`), optimal for boot latency.
-    #[default]
     Stored,
-    /// Deterministic `Deflate` compression.
+    /// Deterministic `Deflate` compression (default).
+    #[default]
     Deflated,
 }
 
@@ -245,6 +245,44 @@ pub enum ArchiveValidationError {
     Write(#[source] std::io::Error),
 }
 
+/// Format a [`BeamLoadError`] as a concise human-readable diagnostic instead of Debug syntax.
+pub(crate) fn format_beam_load_error(err: &BeamLoadError) -> String {
+    match err {
+        BeamLoadError::Format(e) => format!("BEAM container error: {e}"),
+        BeamLoadError::Disasm(e) => format!("BEAM bytecode disassembly error: {e}"),
+        BeamLoadError::ObsoleteAtomTable => {
+            "obsolete Latin-1 atom table (Atom) is not supported".to_owned()
+        }
+        BeamLoadError::RegOutOfRange { kind, index } => {
+            format!("{kind} register index {index} out of range")
+        }
+        BeamLoadError::ArityOutOfRange { op, arity } => {
+            format!("instruction {op} arity {arity} exceeds OTP maximum (255)")
+        }
+        BeamLoadError::LabelNotFound(label) => format!("undefined BEAM label {label}"),
+        BeamLoadError::DuplicateLabel(label) => format!("duplicate BEAM label {label}"),
+        BeamLoadError::LabelOutOfRange { label, count } => {
+            format!("BEAM label {label} out of range (header declares {count})")
+        }
+        BeamLoadError::LiteralPoolOverflow => "literal pool capacity exceeded".to_owned(),
+        BeamLoadError::PcOverflow => {
+            "bytecode instruction stream exceeds PC address limit".to_owned()
+        }
+        BeamLoadError::MalformedOperand { op, detail } => {
+            format!("malformed operand in {op}: {detail}")
+        }
+        BeamLoadError::ImplementationLimit { op, what } => {
+            format!("implementation limit exceeded in {op}: {what}")
+        }
+        BeamLoadError::RecordChunk(detail) => format!("invalid Recs chunk: {detail}"),
+        BeamLoadError::MissingLocalRecordDefinition(name) => {
+            format!("missing local record definition `{name}`")
+        }
+        BeamLoadError::DebugInfoChunk(e) => format!("invalid DbgB debug info chunk: {e}"),
+        BeamLoadError::AtomTableFull(_) => "atom table capacity exceeded".to_owned(),
+    }
+}
+
 /// Validates a raw (or gzip-compressed) `.beam` payload using
 /// [`dreamvm_core_code::beam_loader::load_beam_module`].
 ///
@@ -279,7 +317,7 @@ pub fn validate_beam_bytes(bytes: &[u8]) -> Result<BeamValidation, ArchiveValida
     let module =
         load_beam_module(bytes, &atoms).map_err(|err| ArchiveValidationError::InvalidBeam {
             path: "<beam>".to_owned(),
-            reason: format!("{err:?}"),
+            reason: format_beam_load_error(&err),
         })?;
     let module_name =
         atoms

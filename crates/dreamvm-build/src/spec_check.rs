@@ -288,12 +288,30 @@ pub fn verify_beam_artifacts(
     stamp: bool,
     library_ebins: &[PathBuf],
 ) -> Result<ProjectSpecReport, SpecBuildError> {
-    let library = |module: &Atom| {
+    verify_beam_artifacts_with_resolver(inputs, stamp, |module| {
         let file = format!("{}.beam", module.as_str());
         library_ebins
             .iter()
             .find_map(|ebin| std::fs::read(ebin.join(&file)).ok())
-    };
+    })
+}
+
+/// Runs cross-module static spec and behaviour verification over `inputs`
+/// using a caller-supplied library module resolver (e.g. on-disk `ebin` dirs
+/// with fallback to embedded OTP/Elixir runtime archives).
+///
+/// # Errors
+///
+/// Returns [`SpecBuildError`] on invalid module atoms, fatal `Dbgi`/AST decode
+/// errors, or disk write failures when stamping.
+pub fn verify_beam_artifacts_with_resolver<F>(
+    inputs: &[BeamArtifactInput],
+    stamp: bool,
+    library: F,
+) -> Result<ProjectSpecReport, SpecBuildError>
+where
+    F: Fn(&Atom) -> Option<Vec<u8>>,
+{
     let mut module_atoms = Vec::with_capacity(inputs.len());
     for item in inputs {
         let atom =

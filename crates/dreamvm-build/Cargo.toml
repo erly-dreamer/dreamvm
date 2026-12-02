@@ -7,10 +7,23 @@ publish = true
 license.workspace = true
 description = "Build-time helpers for packaging BEAM applications for DREAM"
 
+[features]
+default = []
+# Internal assembly pipeline used by `dreamvm-cli` (`dreamvm build`, `dreamvm check`).
+cli-assembly = [
+    "dep:dreamvm-core-exec",
+    "dep:dreamvm-core-jit",
+    "dep:dreamvm-host-runtime",
+    "dep:erly-beam",
+    "dep:erly-etf",
+    "dep:erly-syntax",
+    "dep:erly-types-stdlib",
+]
+
 [dependencies]
 dreamvm-core-code = { workspace = true }
-dreamvm-core-exec = { workspace = true }
-dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0-dev", default-features = false, features = ["aot-emit"] }
+dreamvm-core-exec = { workspace = true, optional = true }
+dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0-dev", default-features = false, features = ["aot-emit"], optional = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev", default-features = false, features = [
     "beam-std",
@@ -19,13 +32,13 @@ dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev"
     "zstd",
     "os-mon",
     "rustler-compat",
-] }
-erly-beam = { workspace = true, features = ["disasm"] }
-erly-etf = { workspace = true }
+], optional = true }
+erly-beam = { workspace = true, features = ["disasm"], optional = true }
+erly-etf = { workspace = true, optional = true }
 erly-release = { workspace = true }
 erly-symbols = { workspace = true }
-erly-syntax = { workspace = true, default-features = false, features = ["elixir"] }
-erly-types-stdlib = { path = "../erly-types-stdlib", version = "0.1.0-dev", features = ["beam-check"] }
+erly-syntax = { workspace = true, default-features = false, features = ["elixir"], optional = true }
+erly-types-stdlib = { path = "../erly-types-stdlib", version = "0.1.0-dev", features = ["beam-check"], optional = true }
 flate2 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
@@ -37,6 +50,30 @@ dreamvm-test-support = { path = "../dreamvm-test-support" }
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
 erly-etf = { workspace = true }
 tempfile = { workspace = true }
+
+[[test]]
+name = "aot_and_shake_pipeline"
+required-features = ["cli-assembly"]
+
+[[test]]
+name = "aot_bundle_intake"
+required-features = ["cli-assembly"]
+
+[[test]]
+name = "companion_and_specs"
+required-features = ["cli-assembly"]
+
+[[test]]
+name = "notices_bundle"
+required-features = ["cli-assembly"]
+
+[[test]]
+name = "shake_reachability"
+required-features = ["cli-assembly"]
+
+[[test]]
+name = "snapshot_bundle_build"
+required-features = ["cli-assembly"]
 
 [lints]
 workspace = true

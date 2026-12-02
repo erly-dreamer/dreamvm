@@ -3151,13 +3151,33 @@ pub fn erlang_text(term: &DetachedTerm, atoms: &AtomTable) -> String {
 
 impl SimFailureKind {
     /// The failure an entry point's `{error, Reason}` return value describes.
+    ///
+    /// Uses the atom tag (or leading tuple atom) when present; for non-atom
+    /// reasons such as `{error, 42}` or `{error, <<"bad">>}`, falls back to the
+    /// rendered Erlang term text so distinct failures never collapse onto an
+    /// empty tag during shrinking.
     #[must_use]
     pub fn invariant(ret: &DetachedTerm, atoms: &AtomTable) -> Self {
         Self::InvariantFailed {
             tag: ret
                 .with_read(|read, root| {
-                    read.tuple_element_1based(root, 2)
-                        .map(|reason| term_tag(read, reason, atoms))
+                    read.tuple_element_1based(root, 2).map(|reason| {
+                        let tag = term_tag(read, reason, atoms);
+                        if !tag.is_empty() {
+                            return tag;
+                        }
+                        dreamvm_core_heap::term_printer::render_term(
+                            read,
+                            atoms,
+                            None,
+                            reason.raw(),
+                            256,
+                            None,
+                        )
+                        .ok()
+                        .map(|bytes| bytes.iter().map(|&b| char::from(b)).collect())
+                        .unwrap_or_else(|| format!("{:?}", reason.raw()))
+                    })
                 })
                 .unwrap_or_default(),
         }
@@ -3244,7 +3264,38 @@ pub fn shrink_sim_counterexample<F>(
 where
     F: FnMut(&[SimFaultEntry], usize, usize) -> Option<SimProbeFailure>,
 {
-    let mut best_failure = run_probe(initial_faults, initial_max_turns, 1)?;
+    let initial_failure = run_probe(initial_faults, initial_max_turns, 1)?;
+    Some(shrink_sim_counterexample_with_initial(
+        scenario,
+        master_seed,
+        node_names,
+        schedulers_per_node,
+        reduction_budget,
+        initial_max_turns,
+        initial_faults,
+        initial_failure,
+        run_probe,
+    ))
+}
+
+/// Same shrinking pipeline as [`shrink_sim_counterexample`], reusing an already
+/// observed `initial_failure` instead of redundantly re-running the unshrunk
+/// failing schedule first.
+#[allow(clippy::too_many_arguments)]
+pub fn shrink_sim_counterexample_with_initial<F>(
+    scenario: &str,
+    master_seed: u64,
+    node_names: &[&str],
+    schedulers_per_node: usize,
+    reduction_budget: u32,
+    initial_max_turns: usize,
+    initial_faults: &[SimFaultEntry],
+    mut best_failure: SimProbeFailure,
+    mut run_probe: F,
+) -> SimCounterexampleArtifact
+where
+    F: FnMut(&[SimFaultEntry], usize, usize) -> Option<SimProbeFailure>,
+{
     let kind = best_failure.kind.clone();
     let mut run_probe = |faults: &[SimFaultEntry], max_turns, burst| {
         run_probe(faults, max_turns, burst).filter(|failure| failure.kind == kind)
@@ -3352,7 +3403,7 @@ where
         })
         .collect();
 
-    Some(SimCounterexampleArtifact {
+    SimCounterexampleArtifact {
         schema_version: SIM_REPRODUCER_SCHEMA_VERSION,
         scenario: scenario.to_owned(),
         master_seed,
@@ -3368,7 +3419,7 @@ where
         schedule_switches: best_failure.summary.schedule_switches,
         virtual_ms: best_failure.summary.virtual_ms,
         causal_steps: best_failure.summary.causal_steps,
-    })
+    }
 }
 
 // ============================================================================
@@ -3772,6 +3823,37 @@ mod tests {
         assert!(
             sim.fabric.reset_link("a@one", "n1"),
             "exact `a@one` and short `n1` (`n1@sim`) must reset their active link"
+        );
+    }
+
+    #[test]
+    fn non_atom_invariant_failures_keep_distinct_tags() {
+        let atoms = AtomTable::with_bootstrap();
+        let err_atom = dreamvm_core_word::RawWord::atom(atoms.intern("error"));
+        let make_err = |reason: dreamvm_core_word::RawWord| -> DetachedTerm {
+            let mut heap = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 0);
+            let tup = heap
+                .try_alloc_tuple(&[err_atom, reason])
+                .expect("alloc tuple");
+            DetachedTerm::from_owner(&mut heap, tup)
+        };
+        let f1 = SimFailureKind::invariant(&make_err(dreamvm_core_word::RawWord::small(1)), &atoms);
+        let f2 = SimFailureKind::invariant(&make_err(dreamvm_core_word::RawWord::small(2)), &atoms);
+        assert_ne!(
+            f1, f2,
+            "distinct non-atom {{error, Reason}} failures must not collapse to empty tags"
+        );
+        assert_eq!(
+            f1,
+            SimFailureKind::InvariantFailed {
+                tag: "1".to_owned()
+            }
+        );
+        assert_eq!(
+            f2,
+            SimFailureKind::InvariantFailed {
+                tag: "2".to_owned()
+            }
         );
     }
 }

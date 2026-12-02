@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 cargo_metadata = { workspace = true }
 clap = { workspace = true }
-dreamvm-build = { path = "../dreamvm-build" }
+dreamvm-build = { path = "../dreamvm-build", features = ["cli-assembly"] }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
 dreamvm-core-bif = { path = "../dreamvm-core-bif" }
 dreamvm-core-code = { path = "../dreamvm-core-code" }

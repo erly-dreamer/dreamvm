@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::Args;
-use dreamvm_build::{SpecDiagnosticKind, discover_beam_artifacts, verify_beam_artifacts};
+use dreamvm_build::spec_check::{
+    SpecDiagnosticKind, discover_beam_artifacts, verify_beam_artifacts_with_resolver,
+};
 use dreamvm_host_runtime::config::unified::SubcommandKind;
 use serde::Serialize;
 
@@ -24,21 +26,24 @@ const EXIT_CHECK_FAILED: u8 = 1;
 /// Arguments for `dreamvm check`.
 #[derive(Args, Debug)]
 pub struct CheckArgs {
-    /// Path to the `dreamvm.toml` manifest (overrides `DREAMVM_CONFIG`).
+    /// Path to the `dreamvm.toml` manifest (Rung 7 base file).
     #[arg(
         long = "manifest",
         visible_alias = "manifest-path",
         value_name = "FILE"
     )]
     pub manifest_path: Option<PathBuf>,
+    /// Path to an operator runtime configuration overlay (Rung 3; overrides `DREAMVM_CONFIG`).
+    #[arg(long = "config", value_name = "FILE")]
+    pub config_path: Option<PathBuf>,
     /// Active profile (overrides `DREAMVM_PROFILE`).
     #[arg(long = "profile", value_name = "NAME")]
     pub profile: Option<String>,
     /// Ignore `dreamvm.local.toml` (matches CI and release builds).
     #[arg(long = "locked")]
     pub locked: bool,
-    /// Run only the `dreamvm.toml` configuration phase (a phase selector, not a file path).
-    #[arg(long = "config")]
+    /// Run only the `dreamvm.toml` configuration phase.
+    #[arg(long = "only-config")]
     pub only_config: bool,
     /// Run only the native Rust lint phase (`DVM-L0xx`).
     #[arg(long = "lint")]
@@ -139,6 +144,7 @@ fn check(args: &CheckArgs) -> Result<u8, String> {
     } else {
         let found = Project::discover(
             args.manifest_path.as_deref(),
+            args.config_path.as_deref(),
             args.profile.as_deref(),
             args.locked,
             SubcommandKind::Dev,
@@ -212,7 +218,12 @@ fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String>
             let mut dirs: Vec<PathBuf> = project
                 .leaf_crates()?
                 .into_iter()
-                .map(|leaf| leaf.crate_dir.join("src"))
+                .map(|leaf| {
+                    leaf.lib_root
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| leaf.crate_dir.join("src"))
+                })
                 .collect();
             let manifest = project.rust_manifest();
             if let Some(src) = manifest
@@ -259,7 +270,28 @@ pub(crate) fn runtime_library_ebins(
     let otp = discover_otp_root(otp_root).ok().flatten();
     let elixir = discover_elixir_root(elixir_root).ok().flatten();
     let roots: Vec<&Path> = otp.iter().chain(&elixir).map(PathBuf::as_path).collect();
-    dreamvm_build::runtime_library_ebins(&roots)
+    dreamvm_build::spec_check::runtime_library_ebins(&roots)
+}
+
+/// Code path combining discovered host OTP/Elixir `ebin` directories with any
+/// embedded OTP/Elixir runtime archives so remote standard-library types such
+/// as `String.t()` resolve in standalone installs without host `elixir` on `PATH`.
+pub(crate) fn runtime_library_code_path(
+    otp_root: Option<&Path>,
+    elixir_root: Option<&Path>,
+) -> dreamvm_core_code::CodePath {
+    let mut code_path = dreamvm_core_code::CodePath::new();
+    code_path.add_paths(runtime_library_ebins(otp_root, elixir_root));
+    let bundle = dreamvm_runner::default_runtime_bundle();
+    if let Some(otp) = bundle.otp_archive() {
+        code_path.add_paths(otp.lib_ebin_dirs());
+        code_path.add_embedded_archive(otp.clone());
+    }
+    if let Some(elixir) = bundle.elixir_archive() {
+        code_path.add_paths(elixir.lib_ebin_dirs());
+        code_path.add_embedded_archive(elixir.clone());
+    }
+    code_path
 }
 
 fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String> {
@@ -288,8 +320,14 @@ fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String
     };
     let artifacts = discover_beam_artifacts(&roots).map_err(|err| err.to_string())?;
     let (otp_root, elixir_root) = project.map_or((None, None), Project::toolchain_roots);
-    let library = runtime_library_ebins(otp_root.as_deref(), elixir_root.as_deref());
-    let report = match verify_beam_artifacts(&artifacts, args.stamp, &library) {
+    let library = runtime_library_code_path(otp_root.as_deref(), elixir_root.as_deref());
+    let report = match verify_beam_artifacts_with_resolver(&artifacts, args.stamp, |module| {
+        library
+            .resolve_module(module)
+            .ok()
+            .flatten()
+            .map(|resolved| resolved.bytes)
+    }) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("dreamvm check: {err}");

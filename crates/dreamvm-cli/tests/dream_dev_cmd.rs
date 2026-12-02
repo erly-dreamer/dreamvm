@@ -1607,9 +1607,10 @@ fn dev_gives_a_beam_outer_vm_the_project_context() {
             "-noshell",
             "-eval",
             "io:format(\"CONTEXT=~s ~s~n\", [os:getenv(\"DREAMVM_PROFILE\", \"unset\"), \
-             filename:basename(os:getenv(\"DREAMVM_CONFIG\", \"unset\"))]), halt().",
+             filename:basename(os:getenv(\"DREAMVM_MANIFEST\", \"unset\"))]), halt().",
         ])
         .env_remove("DREAMVM_PROFILE")
+        .env_remove("DREAMVM_MANIFEST")
         .env_remove("DREAMVM_CONFIG")
         .stdin(std::process::Stdio::null());
     let output = output_bounded(&mut dev, Duration::from_secs(60));

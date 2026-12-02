@@ -385,7 +385,9 @@ pub enum TreeShakeMode {
     None,
     /// Prune unreachable modules.
     Modules,
-    /// Prune unreachable `(M, F, A)` functions and `LitT` literals.
+    /// Prune unreachable modules and strip non-runtime debug and documentation
+    /// chunks (`Abst`, `Docs`, `ExDc`, and non-macro `Dbgi`), keeping `Code`
+    /// and `LitT` whole.
     Deep,
 }
 
@@ -509,12 +511,14 @@ impl DistTransport {
 
 /// Cluster mesh topology under `[node] topology`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum ClusterTopology {
     /// Standard full-mesh Erlang distribution.
     #[default]
+    #[serde(alias = "full_mesh")]
     FullMesh,
     /// Hub-and-worker tiered topology (`O(N)` worker sockets).
+    #[serde(alias = "hub_tier")]
     HubTier,
 }
 
@@ -523,9 +527,41 @@ impl ClusterTopology {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::FullMesh => "full_mesh",
-            Self::HubTier => "hub_tier",
+            Self::FullMesh => "full-mesh",
+            Self::HubTier => "hub-tier",
         }
+    }
+}
+
+/// Parses `[node] cookie_mode` / `DREAMVM_COOKIE_MODE`, accepting canonical
+/// kebab-case (`auto-mint`, `warn-if-missing`, `fail-if-missing`) and
+/// snake_case aliases (`auto_mint`, `warn_if_missing`, `fail_if_missing`).
+fn parse_cookie_mode(raw: &str) -> Option<CookieMode> {
+    match raw {
+        "auto-mint" | "auto_mint" => Some(CookieMode::AutoMint),
+        "warn-if-missing" | "warn_if_missing" => Some(CookieMode::WarnIfMissing),
+        "fail-if-missing" | "fail_if_missing" => Some(CookieMode::FailIfMissing),
+        _ => CookieMode::parse_mode(raw),
+    }
+}
+
+/// Deserializes `[[test.sim]] chaos` from either a TOML array of fault family
+/// names (`["net", "vfs"]`) or a comma-separated string (`"net,vfs"`).
+fn deserialize_chaos_opt<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ChaosRaw {
+        List(Vec<String>),
+        Str(String),
+    }
+
+    match Option::<ChaosRaw>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(ChaosRaw::Str(s)) => Ok(Some(s)),
+        Some(ChaosRaw::List(items)) => Ok(Some(items.join(","))),
     }
 }
 
@@ -714,8 +750,8 @@ pub struct TestSimScenarioSpec {
     /// Optional maximum simulation turns (`>= 1`).
     #[serde(default)]
     pub max_turns: Option<u64>,
-    /// Optional comma-separated chaos fault classes (e.g. `"net,vfs"`).
-    #[serde(default)]
+    /// Optional chaos fault classes (`["net", "vfs"]` or comma-separated `"net,vfs"`).
+    #[serde(default, deserialize_with = "deserialize_chaos_opt")]
     pub chaos: Option<String>,
 }
 
@@ -1366,12 +1402,12 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
         });
     }
     if let Some(cm) = &ov.node.cookie_mode
-        && CookieMode::parse_mode(cm).is_none()
+        && parse_cookie_mode(cm).is_none()
     {
         return Err(UnifiedConfigError::InvalidSetting {
             field: "node.cookie_mode".to_owned(),
             value: cm.clone(),
-            expected: "\"auto_mint\", \"warn_if_missing\", or \"fail_if_missing\"",
+            expected: "\"auto-mint\", \"warn-if-missing\", or \"fail-if-missing\"",
         });
     }
     if let Some(epmd) = &ov.node.epmd
@@ -1621,7 +1657,11 @@ pub struct UnifiedCliOverrides {
     pub profile: Option<String>,
     /// `--target <triple>`.
     pub target: Option<String>,
-    /// `--config <path>` external operator config path.
+    /// `--manifest <path>` explicit project manifest path (Rung 7 `base_file`,
+    /// replacing automatic `dreamvm.toml` discovery).
+    pub manifest_path: Option<PathBuf>,
+    /// `--config <path>` external operator runtime overlay (Rung 3 `runtime_file`,
+    /// layered over `base_file` when present or standalone when no manifest exists).
     pub config_path: Option<PathBuf>,
     /// `--locked` reproducible mode (ignores `dreamvm.local.toml`).
     pub locked: bool,
@@ -1674,6 +1714,8 @@ pub struct UnifiedEnvOverrides {
     pub profile: Option<String>,
     /// `DREAMVM_TARGET`.
     pub target: Option<String>,
+    /// `DREAMVM_MANIFEST`.
+    pub manifest_path: Option<PathBuf>,
     /// `DREAMVM_CONFIG`.
     pub config_path: Option<PathBuf>,
     /// `DREAMVM_SCHEDULERS`.
@@ -1791,9 +1833,20 @@ impl UnifiedEnvOverrides {
                 Ok(Some((n, var)))
             };
 
+        let path_var = |var: &'static str| -> Option<(PathBuf, &'static str)> {
+            get(var)
+                .filter(|v| !v.is_empty())
+                .map(|v| (PathBuf::from(v), var))
+        };
+
         let profile = text("DREAMVM_PROFILE")?;
         let target = text("DREAMVM_TARGET")?;
-        let config_path = text("DREAMVM_CONFIG")?.map(PathBuf::from);
+        let manifest_path = get("DREAMVM_MANIFEST")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let config_path = get("DREAMVM_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
 
         let schedulers =
             parse_bounded_usize("DREAMVM_SCHEDULERS", 1, MAX_SCHEDULER_THREADS, "1..=1024")?;
@@ -1879,10 +1932,10 @@ impl UnifiedEnvOverrides {
         };
 
         let cookie_mode = if let Some(raw) = text("DREAMVM_COOKIE_MODE")? {
-            let mode = CookieMode::parse_mode(&raw).ok_or(UnifiedConfigError::InvalidSetting {
+            let mode = parse_cookie_mode(&raw).ok_or(UnifiedConfigError::InvalidSetting {
                 field: "DREAMVM_COOKIE_MODE".to_owned(),
                 value: raw,
-                expected: "auto_mint, warn_if_missing, or fail_if_missing",
+                expected: "auto-mint, warn-if-missing, or fail-if-missing",
             })?;
             Some((mode, "DREAMVM_COOKIE_MODE"))
         } else {
@@ -1974,7 +2027,7 @@ impl UnifiedEnvOverrides {
             None
         };
 
-        let log_file = text("DREAMVM_LOG_FILE")?.map(|p| (PathBuf::from(p), "DREAMVM_LOG_FILE"));
+        let log_file = path_var("DREAMVM_LOG_FILE");
 
         let health_bind = if let Some(raw) = text("DREAMVM_HEALTH_BIND")? {
             let addr =
@@ -1989,10 +2042,8 @@ impl UnifiedEnvOverrides {
             None
         };
 
-        // A path is an OS string, so a non-UTF-8 dump path is kept as given.
-        let crashdump_path = get("ERL_CRASH_DUMP")
-            .filter(|p| !p.is_empty())
-            .map(|p| (PathBuf::from(p), "ERL_CRASH_DUMP"));
+        // Filesystem paths are OS strings, so non-UTF-8 paths are preserved verbatim.
+        let crashdump_path = path_var("ERL_CRASH_DUMP");
         let crashdump_timeout = if let Some(raw) = text("ERL_CRASH_DUMP_SECONDS")? {
             let secs: u64 = raw
                 .parse()
@@ -2020,16 +2071,16 @@ impl UnifiedEnvOverrides {
             None
         };
 
-        let tls_cert = text("DREAMVM_TLS_CERT")?.map(|p| (PathBuf::from(p), "DREAMVM_TLS_CERT"));
-        let tls_key = text("DREAMVM_TLS_KEY")?.map(|p| (PathBuf::from(p), "DREAMVM_TLS_KEY"));
-        let tls_ca = text("DREAMVM_TLS_CA")?.map(|p| (PathBuf::from(p), "DREAMVM_TLS_CA"));
-        let otp_root = text("DREAMVM_OTP_ROOT")?.map(|p| (PathBuf::from(p), "DREAMVM_OTP_ROOT"));
-        let elixir_root =
-            text("DREAMVM_ELIXIR_ROOT")?.map(|p| (PathBuf::from(p), "DREAMVM_ELIXIR_ROOT"));
+        let tls_cert = path_var("DREAMVM_TLS_CERT");
+        let tls_key = path_var("DREAMVM_TLS_KEY");
+        let tls_ca = path_var("DREAMVM_TLS_CA");
+        let otp_root = path_var("DREAMVM_OTP_ROOT");
+        let elixir_root = path_var("DREAMVM_ELIXIR_ROOT");
 
         Ok(Self {
             profile,
             target,
+            manifest_path,
             config_path,
             schedulers,
             dirty_cpu_schedulers,
@@ -2604,6 +2655,9 @@ pub struct ResolvedDreamConfig {
     pub effective: EffectiveDreamConfig,
     /// Ordered per-field provenance ledger.
     pub entries: Vec<EffectiveSettingEntry>,
+    /// Absolute path of the explicit Rung 3 runtime configuration overlay
+    /// (`--config` / `DREAMVM_CONFIG`), when one was applied.
+    pub runtime_config_path: Option<PathBuf>,
 }
 
 impl ResolvedDreamConfig {
@@ -3374,12 +3428,7 @@ pub fn resolve_unified(
         None,
         env.cookie_mode,
         &layers,
-        |o| {
-            o.node
-                .cookie_mode
-                .as_deref()
-                .and_then(CookieMode::parse_mode)
-        },
+        |o| o.node.cookie_mode.as_deref().and_then(parse_cookie_mode),
         CookieMode::AutoMint,
     );
     let (epmd_mode, r_epmd_mode) = pick_layered(
@@ -4018,6 +4067,7 @@ pub fn resolve_unified(
         active_target,
         effective,
         entries,
+        runtime_config_path: inputs.runtime_file.as_ref().map(|(p, _)| p.clone()),
     })
 }
 
@@ -4174,12 +4224,20 @@ pub struct LoadedConfig {
 
 /// Load the configuration files for one command and resolve every setting.
 ///
-/// An explicit file (`cli.config_path`, else `env.config_path`) is used directly,
-/// must exist, and replaces any `dreamvm.toml` in `start_dir`. An explicit file
-/// named `dreamvm.toml` is a project manifest and may have a `dreamvm.local.toml`
-/// beside it; any other name is an operator runtime file. Without an explicit
-/// file, `search` decides where to look for `dreamvm.toml`; when none is found,
-/// defaults are resolved for `start_dir`.
+/// Two distinct explicit file roles are supported and never inferred from the
+/// filename:
+///
+/// - `--manifest <PATH>` / `DREAMVM_MANIFEST` (`cli.manifest_path`, else
+///   `env.manifest_path`) loads `<PATH>` directly as the Rung 7 project
+///   manifest (`base_file`), replacing `search` discovery. It must exist, and
+///   may have a `dreamvm.local.toml` beside it when allowed.
+/// - `--config <PATH>` / `DREAMVM_CONFIG` (`cli.config_path`, else
+///   `env.config_path`) loads `<PATH>` as the Rung 3 runtime operator overlay
+///   (`runtime_file`). It must exist and layers **on top of** any discovered or
+///   `--manifest`-specified `base_file` (or runs standalone when no project
+///   manifest exists). When it resolves to the exact same path as `base_file`,
+///   Rung 3 is skipped so `dreamvm.toml` never shadows `dreamvm.local.toml`,
+///   `[targets.*]`, or `[profiles.*]`.
 ///
 /// # Errors
 ///
@@ -4192,8 +4250,8 @@ pub fn load_and_resolve_unified(
     cli: &UnifiedCliOverrides,
     env: &UnifiedEnvOverrides,
 ) -> Result<LoadedConfig, UnifiedConfigError> {
-    let explicit = cli.config_path.as_ref().or(env.config_path.as_ref());
-    let (file, manifest_dir, base_file, runtime_file) = if let Some(path) = explicit {
+    let explicit_manifest = cli.manifest_path.as_ref().or(env.manifest_path.as_ref());
+    let (base_path, base_dir, base_file) = if let Some(path) = explicit_manifest {
         let missing = |source| UnifiedConfigError::MissingExplicitConfig {
             path: path.clone(),
             source,
@@ -4202,11 +4260,7 @@ pub fn load_and_resolve_unified(
         let raw = std::fs::read_to_string(&abs_path).map_err(missing)?;
         let parsed = parse_config_file(&abs_path, &raw)?;
         let dir = parent_or_fallback(&abs_path, start_dir);
-        if abs_path.file_name().is_some_and(|n| n == "dreamvm.toml") {
-            (Some(abs_path), dir, Some(parsed), None)
-        } else {
-            (Some(abs_path.clone()), dir, None, Some((abs_path, parsed)))
-        }
+        (Some(abs_path), dir, Some(parsed))
     } else {
         let manifest = match search {
             ManifestSearch::StartDirOnly => {
@@ -4222,12 +4276,40 @@ pub fn load_and_resolve_unified(
             Some(root) => {
                 let base = read_config_file(&root.manifest_path)?;
                 let file = std::path::absolute(&root.manifest_path).unwrap_or(root.manifest_path);
-                (Some(file), root.root_dir, Some(base), None)
+                (Some(file), root.root_dir, Some(base))
             }
-            None => (None, start_dir.to_path_buf(), None, None),
+            None => (None, start_dir.to_path_buf(), None),
         }
     };
-    let local_file = if runtime_file.is_none() {
+
+    let explicit_runtime = cli.config_path.as_ref().or(env.config_path.as_ref());
+    let runtime_file = if let Some(path) = explicit_runtime {
+        let missing = |source| UnifiedConfigError::MissingExplicitConfig {
+            path: path.clone(),
+            source,
+        };
+        let abs_path = std::path::absolute(path).map_err(missing)?;
+        if base_path.as_deref() == Some(abs_path.as_path()) {
+            None
+        } else {
+            let raw = std::fs::read_to_string(&abs_path).map_err(missing)?;
+            let parsed = parse_config_file(&abs_path, &raw)?;
+            Some((abs_path, parsed))
+        }
+    } else {
+        None
+    };
+
+    let (file, manifest_dir) = match (&base_path, &runtime_file) {
+        (Some(manifest), _) => (Some(manifest.clone()), base_dir),
+        (None, Some((rt_path, _))) => (
+            Some(rt_path.clone()),
+            parent_or_fallback(rt_path, start_dir),
+        ),
+        (None, None) => (None, base_dir),
+    };
+
+    let local_file = if base_file.is_some() {
         load_local_override_if_allowed(&manifest_dir, subcommand, cli.locked)?
     } else {
         None
@@ -4427,7 +4509,7 @@ pub fn render_starter_dream_toml(layout: &DetectedProjectLayout) -> String {
     let _ = writeln!(out, "crashdump = {{ enabled = true, format = \"both\" }}");
 
     let _ = writeln!(out, "\n[profiles.prod]");
-    let _ = writeln!(out, "node = {{ cookie_mode = \"fail_if_missing\" }}");
+    let _ = writeln!(out, "node = {{ cookie_mode = \"fail-if-missing\" }}");
     let _ = writeln!(out, "logging = {{ format = \"json\" }}");
     out
 }
@@ -4492,26 +4574,76 @@ pub fn init_dreamvm_toml_in_dir(
         })?;
     }
     // The starter goes last: it is what makes a rerun refuse, so no earlier
-    // failure may leave it behind. It is staged whole beside its destination
-    // and then published: renamed over it with `force`, otherwise hard-linked,
-    // which never replaces an entry that appeared since the check above.
-    let staged = project_root.join(format!(".dreamvm.toml.{}.tmp", std::process::id()));
-    // A leftover from an earlier run with this process id is ours to replace.
-    let _ = std::fs::remove_file(&staged);
-    let published = std::fs::File::create_new(&staged)
-        .and_then(|mut file| {
-            io::Write::write_all(&mut file, starter.as_bytes())?;
-            file.sync_all()
-        })
+    // failure may leave it behind. Stage into a uniquely named temp file beside
+    // its destination (`create_new(true)` loop) and publish atomically: rename
+    // over it with `force`, otherwise hard-link with a `create_new(true)` copy
+    // fallback for filesystems without hard links (FAT32, exFAT, FUSE/SMB).
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    struct TempPathGuard(Option<PathBuf>);
+    impl Drop for TempPathGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let (staged_path, mut staged_file) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate =
+                project_root.join(format!(".dreamvm.toml.{}.{seq}.tmp", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(UnifiedConfigError::Io {
+                        path: target_path,
+                        source,
+                    });
+                }
+            }
+        }
+        created.ok_or_else(|| UnifiedConfigError::Io {
+            path: target_path.clone(),
+            source: io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate unique staging file for dreamvm.toml",
+            ),
+        })?
+    };
+    let mut stage_guard = TempPathGuard(Some(staged_path.clone()));
+    let published = io::Write::write_all(&mut staged_file, starter.as_bytes())
+        .and_then(|()| staged_file.sync_all())
         .and_then(|()| {
+            drop(staged_file);
             if force {
-                std::fs::rename(&staged, &target_path)
+                std::fs::rename(&staged_path, &target_path)?;
+                stage_guard.0 = None;
+                Ok(())
             } else {
-                std::fs::hard_link(&staged, &target_path)
+                match std::fs::hard_link(&staged_path, &target_path) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+                    Err(_) => {
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&target_path)?;
+                        io::Write::write_all(&mut file, starter.as_bytes())?;
+                        file.sync_all()
+                    }
+                }
             }
         });
-    // Gone after a rename; otherwise the starter's spare name or a failed stage.
-    let _ = std::fs::remove_file(&staged);
+    drop(stage_guard);
     match published {
         Ok(()) => Ok(target_path),
         Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
@@ -4615,7 +4747,7 @@ mod tests {
             format = "text"
 
             [profiles.prod]
-            node = { cookie_mode = "fail_if_missing" }
+            node = { cookie_mode = "fail-if-missing" }
             logging = { format = "json", level = "warning" }
 
             [targets.ios.build]
@@ -4825,15 +4957,19 @@ mod tests {
     }
 
     #[test]
-    fn explicit_config_replaces_the_directory_manifest_in_both_search_modes() {
+    fn explicit_manifest_replaces_directory_manifest_and_config_layers_over_it() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("proj");
         std::fs::create_dir_all(proj.join(".git")).unwrap();
         std::fs::write(proj.join("dreamvm.toml"), "broken = [unclosed\n").unwrap();
         let external = tmp.path().join("external.toml");
-        std::fs::write(&external, "[vm]\nschedulers = 3\n").unwrap();
-        let cli = UnifiedCliOverrides {
-            config_path: Some(external.clone()),
+        std::fs::write(
+            &external,
+            "[vm]\nschedulers = 3\n\n[profiles.prod.vm]\nasync_threads = 9\n",
+        )
+        .unwrap();
+        let cli_manifest = UnifiedCliOverrides {
+            manifest_path: Some(external.clone()),
             ..Default::default()
         };
 
@@ -4842,16 +4978,25 @@ mod tests {
                 &proj,
                 search,
                 SubcommandKind::Daemon,
-                &cli,
+                &cli_manifest,
                 &UnifiedEnvOverrides::default(),
             )
-            .expect("an explicit config file replaces the malformed directory manifest");
+            .expect("an explicit --manifest replaces the malformed directory manifest");
             assert_eq!(loaded.file.as_deref(), Some(external.as_path()));
             assert_eq!(loaded.dir, tmp.path());
             assert_eq!(loaded.resolved.effective.schedulers, Some(3));
+            assert_eq!(loaded.resolved.effective.async_threads, 9);
+            assert_eq!(
+                loaded.resolved.provenance_of("vm.schedulers"),
+                Some(&ConfigRung::BaseFile)
+            );
+            assert_eq!(
+                loaded.resolved.provenance_of("vm.async_threads"),
+                Some(&ConfigRung::Profile("prod".to_owned()))
+            );
         }
 
-        // Without the explicit file, both modes report the malformed manifest by path.
+        // Without the explicit manifest, both modes report the malformed manifest by path.
         for search in [ManifestSearch::StartDirOnly, ManifestSearch::Upward] {
             let err = load_and_resolve_unified(
                 &proj,
@@ -4869,7 +5014,11 @@ mod tests {
         }
 
         // Only `Upward` finds the manifest from a subdirectory.
-        std::fs::write(proj.join("dreamvm.toml"), "[vm]\nschedulers = 5\n").unwrap();
+        std::fs::write(
+            proj.join("dreamvm.toml"),
+            "[project]\nname = \"base_app\"\n[vm]\nschedulers = 5\nasync_threads = 6\n",
+        )
+        .unwrap();
         let sub = proj.join("nested");
         std::fs::create_dir_all(&sub).unwrap();
         let resolve_from_sub = |search| {
@@ -4890,10 +5039,41 @@ mod tests {
         assert_eq!(local.file, None);
         assert_eq!(local.dir, sub);
         assert_eq!(local.resolved.effective.schedulers, None);
+
+        // `--config <PATH>` (even if named `dreamvm.toml`) layers at Rung 3 over the
+        // discovered project manifest without dropping `[project]` or base `[vm]` settings.
+        let overlay_dir = tmp.path().join("etc_overlay");
+        std::fs::create_dir_all(&overlay_dir).unwrap();
+        let overlay = overlay_dir.join("dreamvm.toml");
+        std::fs::write(&overlay, "[vm]\nschedulers = 12\n").unwrap();
+        let cli_overlay = UnifiedCliOverrides {
+            config_path: Some(overlay.clone()),
+            ..Default::default()
+        };
+        let layered = load_and_resolve_unified(
+            &sub,
+            ManifestSearch::Upward,
+            SubcommandKind::Daemon,
+            &cli_overlay,
+            &UnifiedEnvOverrides::default(),
+        )
+        .expect("Rung 3 --config layers over discovered base dreamvm.toml");
+        assert_eq!(layered.file, Some(proj.join("dreamvm.toml")));
+        assert_eq!(layered.dir, proj);
+        assert_eq!(
+            layered.resolved.effective.project_name.as_deref(),
+            Some("base_app")
+        );
+        assert_eq!(layered.resolved.effective.async_threads, 6);
+        assert_eq!(layered.resolved.effective.schedulers, Some(12));
+        assert_eq!(
+            layered.resolved.provenance_of("vm.schedulers"),
+            Some(&ConfigRung::RuntimeFile(overlay))
+        );
     }
 
     #[test]
-    fn anchor_path_and_explicit_config_never_walk_upward_into_parent_manifest() {
+    fn anchor_path_and_explicit_manifest_never_walk_upward_into_parent_manifest() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("proj");
         let sub = proj.join("nested/sub");
@@ -4914,7 +5094,57 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Explicit `DREAMVM_CONFIG` or `--config` never walks upward to `proj/dreamvm.toml`:
+        // 1. Explicit `--manifest` never walks upward to `proj/dreamvm.toml`:
+        let cli_manifest = UnifiedCliOverrides {
+            manifest_path: Some(custom_cfg.clone()),
+            ..Default::default()
+        };
+        let env = UnifiedEnvOverrides {
+            crashdump_path: Some((PathBuf::from("cwd_crash.dump"), "ERL_CRASH_DUMP")),
+            ..Default::default()
+        };
+        let LoadedConfig {
+            dir: manifest_dir,
+            resolved,
+            ..
+        } = load_and_resolve_unified(
+            &sub,
+            ManifestSearch::Upward,
+            SubcommandKind::Run,
+            &cli_manifest,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(manifest_dir, ext_dir);
+        assert_eq!(resolved.effective.project_name, None);
+        assert_eq!(resolved.effective.log_file, None);
+        assert_eq!(
+            resolved.anchor_path(
+                "project.code_paths",
+                &resolved.effective.code_paths[0],
+                &manifest_dir
+            ),
+            ext_dir.join("ebin")
+        );
+        assert_eq!(
+            resolved.anchor_path(
+                "toolchain.otp_root",
+                resolved.effective.toolchain_otp_root.as_deref().unwrap(),
+                &manifest_dir
+            ),
+            ext_dir.join("rel_otp")
+        );
+        assert_eq!(
+            resolved.anchor_path(
+                "observability.crashdump.path",
+                resolved.effective.crashdump.path.as_deref().unwrap(),
+                &manifest_dir
+            ),
+            PathBuf::from("cwd_crash.dump")
+        );
+
+        // 2. Explicit `--config` or `DREAMVM_CONFIG` layers over `proj/dreamvm.toml`,
+        // anchoring base paths to `proj` and runtime-overlay paths to `ext_dir`:
         for (cli_cfg, env_cfg) in [
             (Some(custom_cfg.clone()), None),
             (None, Some(custom_cfg.clone())),
@@ -4940,9 +5170,19 @@ mod tests {
                 &env,
             )
             .unwrap();
-            assert_eq!(manifest_dir, ext_dir);
-            assert_eq!(resolved.effective.project_name, None);
-            assert_eq!(resolved.effective.log_file, None);
+            assert_eq!(manifest_dir, proj);
+            assert_eq!(
+                resolved.effective.project_name.as_deref(),
+                Some("host_proj")
+            );
+            assert_eq!(
+                resolved.anchor_path(
+                    "logging.file",
+                    resolved.effective.log_file.as_deref().unwrap(),
+                    &manifest_dir
+                ),
+                proj.join("logs/app.log")
+            );
             assert_eq!(
                 resolved.anchor_path(
                     "project.code_paths",
