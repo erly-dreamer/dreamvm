@@ -5616,18 +5616,18 @@ pub(crate) fn resume_parked_bif(
 }
 
 #[inline]
-fn finish_bif_call_return(
+pub(crate) fn finish_bif_call_return(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: &mut u32,
     mut val: RawWord,
     is_tail: bool,
-    kctx: Option<&mut KernelTurnCtx<'_>>,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     if is_tail {
         let cur_depth = env.call_frames.len() as u32;
         let bif_depth = cur_depth + 1;
-        if let Some(kc) = kctx {
+        if let Some(kc) = kctx.as_deref_mut() {
             if crate::trace_ops::has_pending_return_trace(env, bif_depth) {
                 // A traced BIF reports `return_to` as the function that called it,
                 // tail call or not, as OTP's BIF trace wrapper does.
@@ -5646,10 +5646,20 @@ fn finish_bif_call_return(
             env.clamp_young_stack_watermark();
             if frame.caller_mod_id != *env.active_mod_id
                 && let Some(cs) = env.code_server
-                && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
             {
-                env.enter_module(caller_mod);
-                *env.active_mod_id = frame.caller_mod_id;
+                let debug_break = kctx.as_deref().is_some_and(|kc| {
+                    (*kc.gates & dreamvm_core_actor::gate_bits::DEBUG_BREAK) != 0
+                });
+                let caller_mod_opt = if debug_break {
+                    cs.instrumented_ref_for_mod_id(frame.caller_mod_id)
+                        .or_else(|| cs.get_by_id(frame.caller_mod_id))
+                } else {
+                    cs.get_by_id(frame.caller_mod_id)
+                };
+                if let Some(caller_mod) = caller_mod_opt {
+                    env.enter_module(caller_mod);
+                    *env.active_mod_id = frame.caller_mod_id;
+                }
             }
             Ok(Some(frame.ret_pc as usize))
         } else {
@@ -14003,6 +14013,26 @@ pub(crate) fn alloc_i64_gc(env: &mut InterpTurnEnv<'_, '_>, val: i64) -> RawWord
     let Some((mut w, ov)) = env
         .heap
         .with_heap_mut(|h| dreamvm_core_heap::bigint::from_i64(h, val))
+    else {
+        return RawWord::small(0);
+    };
+    if let Some(ov_ref) = ov {
+        env.saved_words.push(w);
+        gc_turn_roots(env, Some(&ov_ref), 0);
+        w = env.saved_words.pop().unwrap_or(w);
+    }
+    w
+}
+
+pub(crate) fn alloc_u64_gc(env: &mut InterpTurnEnv<'_, '_>, val: u64) -> RawWord {
+    if let Ok(signed) = i64::try_from(val)
+        && let Some(sm) = RawWord::try_from_i64(signed)
+    {
+        return sm;
+    }
+    let Some((mut w, ov)) = env
+        .heap
+        .with_heap_mut(|h| dreamvm_core_heap::bigint::from_u64(h, val))
     else {
         return RawWord::small(0);
     };

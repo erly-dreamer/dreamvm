@@ -45,7 +45,9 @@ use dreamvm_core_word::{
     current_ref_id_watermark,
 };
 #[cfg(feature = "ets")]
-use dreamvm_ets::registry::{AccessMode, EtsTableSnapshot, TableType, WriteConcurrency};
+use dreamvm_ets::registry::{
+    AccessMode, EtsFixationSnapshot, EtsTableSnapshot, TableType, WriteConcurrency,
+};
 use sha2::{Digest as _, Sha256};
 
 use crate::core_vm::{VmIsolate, VmIsolateConfig};
@@ -53,7 +55,7 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 9;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -293,6 +295,13 @@ struct DetachedRowRecord {
     root: RawWord,
 }
 
+#[derive(Clone, Default)]
+struct EtsFixationRecord {
+    processes: Vec<(RawWord, u32)>,
+    first_fix_unix_micros: Option<u64>,
+    first_fix_monotonic_nanos: Option<i64>,
+}
+
 #[derive(Clone)]
 struct EtsTableRecord {
     id_num: u64,
@@ -302,12 +311,14 @@ struct EtsTableRecord {
     name_atom: u32,
     owner_pid: RawWord,
     access_code: u8,
+    initial_private: bool,
     keypos_1based: usize,
     read_concurrency: bool,
     write_concurrency_code: (u8, u32),
     compressed: bool,
     decentralized_counters: bool,
     heir: Option<(RawWord, Option<DetachedRowRecord>)>,
+    fixation: EtsFixationRecord,
     rows: Vec<DetachedRowRecord>,
 }
 
@@ -1440,8 +1451,17 @@ impl PrevalidatedBootImage {
 
         let ac_len = cur.read_len(64)?;
         let mut actors = Vec::with_capacity(ac_len);
+        let mut seen_actor_slots: std::collections::HashSet<(u16, u32)> =
+            std::collections::HashSet::with_capacity(ac_len);
         for actor_index in 0..ac_len {
-            actors.push(decode_actor_meta(cur, actor_index)?);
+            let actor = decode_actor_meta(cur, actor_index)?;
+            if !seen_actor_slots.insert((actor.sched_id, actor.slot_idx)) {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "duplicate actor slot (sched_id={}, slot_idx={})",
+                    actor.sched_id, actor.slot_idx
+                )));
+            }
+            actors.push(actor);
         }
 
         Ok(Self {
@@ -1634,6 +1654,16 @@ impl VmIsolate {
                     WriteConcurrency::Auto => (2, 0),
                     WriteConcurrency::ExplicitLocks(n) => (3, n),
                 };
+                let fixation = EtsFixationRecord {
+                    processes: t
+                        .fixation
+                        .processes
+                        .into_iter()
+                        .map(|(pid, cnt)| (pid, u32::try_from(cnt).unwrap_or(u32::MAX)))
+                        .collect(),
+                    first_fix_unix_micros: t.fixation.first_fix_unix_micros,
+                    first_fix_monotonic_nanos: t.fixation.first_fix_monotonic_nanos,
+                };
                 tables.push(EtsTableRecord {
                     id_num: t.id_num,
                     tid_ref_id: t.tid_ref_id,
@@ -1642,12 +1672,14 @@ impl VmIsolate {
                     name_atom: t.name_atom,
                     owner_pid: t.owner_pid,
                     access_code,
+                    initial_private: t.initial_private,
                     keypos_1based: t.keypos_1based,
                     read_concurrency: t.read_concurrency,
                     write_concurrency_code,
                     compressed: t.compressed,
                     decentralized_counters: t.decentralized_counters,
                     heir,
+                    fixation,
                     rows,
                 });
             }
@@ -2143,6 +2175,7 @@ impl VmIsolate {
                                 2 => AccessMode::Private,
                                 _ => AccessMode::Protected,
                             },
+                            initial_private: t.initial_private,
                             keypos_1based: t.keypos_1based,
                             read_concurrency: t.read_concurrency,
                             write_concurrency: match t.write_concurrency_code {
@@ -2158,6 +2191,16 @@ impl VmIsolate {
                                     Some((*hp, row.as_ref().map(&resolve_row).transpose()?))
                                 }
                                 None => None,
+                            },
+                            fixation: EtsFixationSnapshot {
+                                processes: t
+                                    .fixation
+                                    .processes
+                                    .iter()
+                                    .map(|&(pid, cnt)| (pid, cnt as usize))
+                                    .collect(),
+                                first_fix_unix_micros: t.fixation.first_fix_unix_micros,
+                                first_fix_monotonic_nanos: t.fixation.first_fix_monotonic_nanos,
                             },
                             rows: t.rows.iter().map(&resolve_row).collect::<Result<
                                 _,
@@ -2270,17 +2313,23 @@ impl VmIsolate {
                     cold_meta: a.cold_meta.clone(),
                 });
             }
-            // The image checked out. References, unique integers, and monotonic timestamps
-            // minted from here on must advance past the image's watermarks so restored
-            // timers do not expire prematurely and `erlang:monotonic_time` never moves backward.
-            advance_ref_id_past(image.min_next_ref_id);
-            dreamvm_core_heap::clock::advance_unique_past(image.min_next_unique as i64);
-            dreamvm_core_heap::clock::advance_monotonic_past_ns(image.min_elapsed_monotonic_ns);
-            let now_ms =
-                u64::try_from(dreamvm_core_heap::clock::monotonic_elapsed_duration().as_millis())
+            // Seed the cluster's initial virtual clock against the max of current monotonic
+            // elapsed time and the image's watermark without mutating process-wide watermarks
+            // yet, so restored timers do not expire prematurely and a failed restore leaves
+            // process-wide watermarks untouched.
+            let current_elapsed_ns =
+                u64::try_from(dreamvm_core_heap::clock::monotonic_elapsed_duration().as_nanos())
                     .unwrap_or(u64::MAX);
+            let now_ms = current_elapsed_ns.max(image.min_elapsed_monotonic_ns) / 1_000_000;
             sim.seed_initial_clock_ms(now_ms);
-            sim.restore_snapshot_actors(restored_actors, &image.registered_names);
+            sim.restore_snapshot_actors(restored_actors, &image.registered_names)
+                .map_err(|e| {
+                    crate::core_vm::IsolateBootError::SnapshotDecode(
+                        SnapshotDecodeError::RehydrateFailed(format!(
+                            "actor coordinate restore failed: {e:?}"
+                        )),
+                    )
+                })?;
 
             if let Some(ref q) = vm_quota {
                 let proc_table = sim.dir.process_table_bytes().0;
@@ -2313,6 +2362,12 @@ impl VmIsolate {
             if apply_realm && let Some(ref st) = isolate_state {
                 st.apply_realm_policies(&mut vm)?;
             }
+            // All fallible restore steps succeeded. Advance process-wide watermarks so
+            // references, unique integers, and monotonic timestamps minted from here on
+            // never collide with or move backward relative to the restored image.
+            advance_ref_id_past(image.min_next_ref_id);
+            dreamvm_core_heap::clock::advance_unique_past(image.min_next_unique as i64);
+            dreamvm_core_heap::clock::advance_monotonic_past_ns(image.min_elapsed_monotonic_ns);
             Ok(vm)
         })
     }
@@ -2587,6 +2642,7 @@ fn encode_ets_table_rec(out: &mut Vec<u8>, t: &EtsTableRecord) {
     write_u32(out, t.name_atom);
     write_u64(out, t.owner_pid.0);
     out.push(t.access_code);
+    write_bool(out, t.initial_private);
     write_u64(out, t.keypos_1based as u64);
     write_bool(out, t.read_concurrency);
     let (wc_tag, wc_locks) = t.write_concurrency_code;
@@ -2608,6 +2664,25 @@ fn encode_ets_table_rec(out: &mut Vec<u8>, t: &EtsTableRecord) {
                     write_detached_row_rec(out, r);
                 }
             }
+        }
+    }
+    write_u32(out, t.fixation.processes.len() as u32);
+    for &(pid, cnt) in &t.fixation.processes {
+        write_u64(out, pid.0);
+        write_u32(out, cnt);
+    }
+    match t.fixation.first_fix_unix_micros {
+        None => write_bool(out, false),
+        Some(v) => {
+            write_bool(out, true);
+            write_u64(out, v);
+        }
+    }
+    match t.fixation.first_fix_monotonic_nanos {
+        None => write_bool(out, false),
+        Some(v) => {
+            write_bool(out, true);
+            write_u64(out, v as u64);
         }
     }
     write_u32(out, t.rows.len() as u32);
@@ -2638,6 +2713,7 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
             )));
         }
     };
+    let initial_private = cur.read_bool()?;
     let keypos_1based = usize::try_from(cur.read_u64()?).map_err(|_| {
         SnapshotDecodeError::CorruptPayload("ETS key position exceeds usize".to_owned())
     })?;
@@ -2664,6 +2740,34 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
     } else {
         None
     };
+    let fix_len = cur.read_len(12)?;
+    let mut fix_procs = Vec::with_capacity(fix_len);
+    for _ in 0..fix_len {
+        let pid = RawWord(cur.read_u64()?);
+        if pid.as_pid().is_none() {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "ETS fixation entry is not a valid local PID: {:#x}",
+                pid.0
+            )));
+        }
+        let cnt = cur.read_u32()?;
+        fix_procs.push((pid, cnt));
+    }
+    let first_fix_unix_micros = if cur.read_bool()? {
+        Some(cur.read_u64()?)
+    } else {
+        None
+    };
+    let first_fix_monotonic_nanos = if cur.read_bool()? {
+        Some(cur.read_u64()? as i64)
+    } else {
+        None
+    };
+    let fixation = EtsFixationRecord {
+        processes: fix_procs,
+        first_fix_unix_micros,
+        first_fix_monotonic_nanos,
+    };
     let r_len = cur.read_len(20)?;
     let mut rows = Vec::with_capacity(r_len);
     for _ in 0..r_len {
@@ -2677,12 +2781,14 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
         name_atom,
         owner_pid,
         access_code,
+        initial_private,
         keypos_1based,
         read_concurrency,
         write_concurrency_code,
         compressed,
         decentralized_counters,
         heir,
+        fixation,
         rows,
     })
 }
@@ -3875,12 +3981,14 @@ mod tests {
             name_atom: 0,
             owner_pid: RawWord::local_pid(0, 0, 1),
             access_code: 0,
+            initial_private: false,
             keypos_1based,
             read_concurrency: false,
             write_concurrency_code: (0, 0),
             compressed: false,
             decentralized_counters: false,
             heir: None,
+            fixation: EtsFixationRecord::default(),
             rows: vec![row.clone(); rows],
         };
         for keypos in [1, 1 << 31, 1 << 32, (1 << 40) + 3] {
@@ -3900,6 +4008,89 @@ mod tests {
         assert!(
             corrupt_reason(decode_ets_table_rec(&mut SnapReader::new(&bytes)).map(|_| ()))
                 .contains("collection length 5")
+        );
+    }
+
+    #[cfg(feature = "ets")]
+    #[test]
+    fn snapshot_round_trips_ets_initial_private_and_active_fixation() {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            ..VmIsolateConfig::default()
+        });
+        let owner = RawWord::local_pid(0, 0, 1);
+        let fixer = RawWord::local_pid(0, 0, 2);
+        let atoms = Arc::clone(vm.atoms());
+        let reg = Arc::clone(vm.ets_registry());
+        let mut scratch = dreamvm_core_heap::RegionOwner::with_capacity(1024, 256);
+        let (tbl, handle) = scratch
+            .with_heap_mut(|h| {
+                reg.create_table(
+                    h,
+                    &atoms,
+                    owner,
+                    atoms.intern("snap_priv_fixed"),
+                    dreamvm_ets::CoreEtsCreateOptions {
+                        named_table: true,
+                        access: AccessMode::Private,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap()
+            })
+            .unwrap()
+            .0;
+        scratch
+            .with_heap_mut(|h| {
+                let opt = h.alloc_tuple2(
+                    RawWord::atom(atoms.intern("protection")),
+                    RawWord::atom(atoms.intern("public")),
+                );
+                reg.setopts_in_heap(h, &atoms, owner, handle, opt, None)
+                    .unwrap();
+            })
+            .unwrap();
+        tbl.safe_fixtable(owner, true);
+        tbl.safe_fixtable(fixer, true);
+
+        let image = vm.capture_snapshot_before_listen().unwrap();
+        let bytes = image.to_bytes();
+        let decoded = PrevalidatedBootImage::from_bytes(&bytes).unwrap();
+        let restored = VmIsolate::from_snapshot_with_config(
+            &decoded,
+            VmIsolateConfig {
+                schedulers: 1,
+                multi_threaded: false,
+                ..VmIsolateConfig::default()
+            },
+        )
+        .unwrap();
+        let r_atoms = restored.atoms();
+        let tab_atom = RawWord::atom(r_atoms.lookup("snap_priv_fixed").unwrap());
+        let r_tbl = scratch
+            .with_heap_mut(|h| restored.ets_registry().resolve_table(h, tab_atom))
+            .unwrap()
+            .0
+            .expect("restored ETS table");
+        assert_eq!(r_tbl.access(), AccessMode::Public);
+        assert!(r_tbl.is_backend_private());
+        assert!(r_tbl.is_fixed());
+        r_tbl.safe_fixtable(owner, false);
+        assert!(r_tbl.is_fixed());
+        r_tbl.safe_fixtable(fixer, false);
+        assert!(!r_tbl.is_fixed());
+
+        // Corrupt the fixation PID to a forged heap pointer and verify decode rejects it.
+        let mut forged = image;
+        forged.ets_tables[0].fixation.processes[0].0 =
+            RawWord::direct(dreamvm_core_word::TAG_TUPLE, 0, 0);
+        let forged_bytes = forged.to_bytes();
+        let err = PrevalidatedBootImage::from_bytes(&forged_bytes).unwrap_err();
+        assert!(
+            matches!(err, SnapshotDecodeError::CorruptPayload(ref msg) if msg.contains("ETS fixation")),
+            "expected CorruptPayload for non-PID ETS fixation, got {err:?}"
         );
     }
 
@@ -3964,6 +4155,96 @@ mod tests {
             module.aot_key(),
             key_unpatched,
             "unpatching must restore the original aot_key"
+        );
+    }
+
+    #[test]
+    fn duplicate_actor_slot_rejected_at_decode_and_failed_restore_preserves_watermarks() {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            ..VmIsolateConfig::default()
+        });
+        vm.load_bytes(
+            crate::support_modules::DREAMVM_SIM_MODULE_BEAM,
+            "dreamvm_sim.beam",
+        )
+        .expect("load real support module");
+        let mut image = vm.capture_snapshot_before_listen().unwrap();
+        let active_mod_id = image
+            .modules
+            .first()
+            .expect("captured snapshot has at least one module")
+            .mod_id;
+
+        let actor_a = ActorBootRecord {
+            sched_id: 0,
+            slot_idx: 1,
+            generation: 0,
+            pid: RawWord::local_pid(0, 0, 1),
+            active_mod_id,
+            ..idle_actor()
+        };
+        let actor_b = ActorBootRecord {
+            sched_id: 0,
+            slot_idx: 1,
+            generation: 1,
+            pid: RawWord::local_pid(0, 1, 1),
+            active_mod_id,
+            ..idle_actor()
+        };
+        image.actors = vec![actor_a, actor_b];
+
+        // 1. Decoding a serialized snapshot with duplicate `(sched_id, slot_idx)` fails.
+        let bytes = image.to_bytes();
+        let decode_err = PrevalidatedBootImage::from_bytes(&bytes).unwrap_err();
+        assert!(
+            matches!(decode_err, SnapshotDecodeError::CorruptPayload(ref msg) if msg.contains("duplicate actor slot")),
+            "expected CorruptPayload for duplicate actor slot, got {decode_err:?}"
+        );
+
+        // 2. A failed `from_snapshot_with_config` restore must not advance process-wide
+        //    ref, unique-integer, or monotonic-clock watermarks.
+        let before_ref = dreamvm_core_word::current_ref_id_watermark();
+        let before_unique = dreamvm_core_heap::clock::unique_watermark();
+        let before_mono = dreamvm_core_heap::clock::monotonic_elapsed_watermark_ns();
+
+        let sentinel_ref = before_ref.saturating_add(10_000_000);
+        let sentinel_unique = (before_unique.max(0) as u64).saturating_add(10_000_000);
+        let sentinel_mono = before_mono.saturating_add(10_000_000_000_000);
+        image.min_next_ref_id = sentinel_ref;
+        image.min_next_unique = sentinel_unique;
+        image.min_elapsed_monotonic_ns = sentinel_mono;
+
+        let restore_err = VmIsolate::from_snapshot_with_config(
+            &image,
+            VmIsolateConfig {
+                schedulers: 1,
+                multi_threaded: false,
+                ..VmIsolateConfig::default()
+            },
+        )
+        .err()
+        .expect("duplicate actor slot restore must fail");
+        assert!(
+            matches!(
+                restore_err,
+                SnapshotDecodeError::RehydrateFailed(ref msg)
+                    if msg.contains("DuplicateActorSlot")
+            ),
+            "expected DuplicateActorSlot RehydrateFailed, got {restore_err:?}"
+        );
+        assert!(
+            dreamvm_core_word::current_ref_id_watermark() < sentinel_ref,
+            "failed restore must not advance ref_id watermark"
+        );
+        assert!(
+            dreamvm_core_heap::clock::unique_watermark() < sentinel_unique as i64,
+            "failed restore must not advance unique watermark"
+        );
+        assert!(
+            dreamvm_core_heap::clock::monotonic_elapsed_watermark_ns() < sentinel_mono,
+            "failed restore must not advance monotonic watermark"
         );
     }
 }

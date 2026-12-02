@@ -906,13 +906,22 @@ pub fn take_gc_traces(
             .zip(ev.info)
             .skip(skip)
             .collect();
-        scratch.reserve_young(pairs.len() * 5);
+        scratch.reserve_young(pairs.len() * 7);
         let mut list = RawWord::nil();
         for &(key, value) in pairs.iter().rev() {
+            let val_w = if let Ok(signed) = i64::try_from(value)
+                && let Some(sm) = RawWord::try_from_i64(signed)
+            {
+                sm
+            } else {
+                scratch
+                    .with_heap_mut(|h| dreamvm_core_heap::bigint::from_u64(h, value))
+                    .map_or(RawWord::small(0), |(w, _)| w)
+            };
             let top = scratch.young_top;
             scratch.young[top] = RawWord::tuple_header(2);
             scratch.young[top + 1] = RawWord::atom(key);
-            scratch.young[top + 2] = RawWord::small(i64::try_from(value).unwrap_or(i64::MAX));
+            scratch.young[top + 2] = val_w;
             scratch.young[top + 3] = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top);
             scratch.young[top + 4] = list;
             scratch.young_top = top + 5;
@@ -4783,25 +4792,26 @@ fn profile_term(
 ) -> RawWord {
     let mut list = RawWord::nil();
     for e in profile.entries().into_iter().rev() {
-        let calls = RawWord::small(e.calls as i64);
+        let base = env.saved_words.len();
         env.saved_words.push(list);
+        env.saved_words.push(e.pid);
+        let calls = crate::beam_ops::alloc_u64_gc(env, e.calls);
+        env.saved_words.push(calls);
         let row = if memory {
-            let words = RawWord::small(i64::try_from(e.total).unwrap_or(i64::MAX));
-            alloc_tuple_gc(env, &[e.pid, calls, words])
+            let words = crate::beam_ops::alloc_u64_gc(env, e.total);
+            let pid = env.saved_words[base + 1];
+            let calls = env.saved_words[base + 2];
+            alloc_tuple_gc(env, &[pid, calls, words])
         } else {
             let us = e.total / 1_000;
             let (secs, micros) = (us / 1_000_000, us % 1_000_000);
-            alloc_tuple_gc(
-                env,
-                &[
-                    e.pid,
-                    calls,
-                    RawWord::small(secs as i64),
-                    RawWord::small(micros as i64),
-                ],
-            )
+            let secs_w = crate::beam_ops::alloc_u64_gc(env, secs);
+            let pid = env.saved_words[base + 1];
+            let calls = env.saved_words[base + 2];
+            alloc_tuple_gc(env, &[pid, calls, secs_w, RawWord::small(micros as i64)])
         };
-        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        let tail = env.saved_words[base];
+        env.saved_words.truncate(base);
         list = alloc_cons_gc(env, row, tail);
     }
     list
@@ -4939,7 +4949,7 @@ fn function_trace_info(
             None => false_w,
         },
         "meta_match_spec" => meta.map_or(false_w, |m| match_spec_term(env, &m.spec)),
-        "call_count" => count.map_or(false_w, |c| RawWord::small(c.count() as i64)),
+        "call_count" => count.map_or(false_w, |c| crate::beam_ops::alloc_u64_gc(env, c.count())),
         "call_time" => time.map_or(false_w, |p| profile_term(env, p, false)),
         "call_memory" => memory.map_or(false_w, |p| profile_term(env, p, true)),
         _ => {
@@ -4965,11 +4975,15 @@ fn function_trace_info(
                 Some(tracer) => tracer_term(env, dir, tracer),
                 None => false_w,
             };
-            let call_time = env.saved_words.pop().unwrap_or(call_time);
-            let [match_spec, meta_ms, call_memory] = [
+            env.saved_words.push(meta_term);
+            let call_count =
+                count.map_or(false_w, |c| crate::beam_ops::alloc_u64_gc(env, c.count()));
+            let [match_spec, meta_ms, call_memory, call_time, meta_term] = [
                 env.saved_words[base],
                 env.saved_words[base + 1],
                 env.saved_words[base + 2],
+                env.saved_words[base + 3],
+                env.saved_words[base + 4],
             ];
             env.saved_words.truncate(base);
             alloc_keyed_list(
@@ -4982,10 +4996,7 @@ fn function_trace_info(
                     ("meta_match_spec", meta_ms),
                     ("call_memory", call_memory),
                     ("call_time", call_time),
-                    (
-                        "call_count",
-                        count.map_or(false_w, |c| RawWord::small(c.count() as i64)),
-                    ),
+                    ("call_count", call_count),
                 ],
             )
         }
@@ -6598,4 +6609,165 @@ pub mod flags {
     /// OTP's complete process tracee mask (`PROCESS_TRACEE_FLAGS`).
     pub const PROCESS_TRACEE_FLAGS: u32 =
         (TRACEE_FLAGS & !PORT_TRACEE_FLAGS) | TRACEE_MODIFIER_FLAGS;
+}
+
+#[cfg(test)]
+mod wide_counter_tests {
+    use super::*;
+    use dreamvm_core_actor::{LocalTimerWheel, MailboxQueue, XRegFile};
+    use dreamvm_core_code::breakpoints::{BreakClasses, BreakOp, BreakpointChange, TraceMatch};
+    use dreamvm_core_code::{CodeModule, CodeServer, FunctionDesc, NUM_F_REGS};
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_word::SMALL_MAX;
+
+    fn read_word_u64(heap: &RegionOwner, w: RawWord) -> u64 {
+        if let Some(s) = w.as_small() {
+            return u64::try_from(s).expect("non-negative small integer");
+        }
+        heap.with_turn_read(w, |read, bw| {
+            let (is_neg, limbs) = dreamvm_core_heap::bigint::read_bigint_limbs(read, bw)?;
+            assert!(!is_neg, "wide counter must be a positive bigint");
+            assert_eq!(limbs.len(), 1, "u64 bigint fits in one limb");
+            Some(limbs[0])
+        })
+        .flatten()
+        .expect("expected positive integer word")
+    }
+
+    #[test]
+    fn profile_term_and_alloc_u64_gc_box_wide_counters_without_truncation() {
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let mut cs = CodeServer::new();
+        let mut funcs = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        funcs.push(FunctionDesc {
+            fun_atom: 2,
+            arity: 0,
+            is_exported: true,
+            func_info_pc: 0,
+            entry_pc: 0,
+        });
+        let mut m = CodeModule::new(1, &[], [], &[], 0);
+        m.functions = funcs.into_boxed_slice();
+        let _ = cs.register_module(m);
+        let mod_id = cs.active_id_of(1).expect("registered module id");
+        let module = cs.get_by_id(mod_id).expect("registered module");
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut call_frames = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut saved_words = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut active_mod_id = mod_id;
+        let mut young_stack_watermark = 0usize;
+        let mut gc_reductions = 0u32;
+        let mut ic_table = [];
+        let self_pid = RawWord::local_pid(0, 0, 1);
+
+        let mut env = InterpTurnEnv {
+            self_pid,
+            raising_bif: None,
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reductions,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module,
+            active_mod_id: &mut active_mod_id,
+            code_server: Some(&cs),
+            atoms: None,
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut young_stack_watermark,
+            ic_table: &mut ic_table,
+        };
+
+        let above_small = (SMALL_MAX as u64) + 123;
+        let above_i64_max = (i64::MAX as u64) + 777;
+        for &v in &[0u64, SMALL_MAX as u64, above_small, above_i64_max, u64::MAX] {
+            let w = crate::beam_ops::alloc_u64_gc(&mut env, v);
+            assert_eq!(read_word_u64(env.heap, w), v);
+        }
+
+        let classes = BreakClasses {
+            call_memory: true,
+            call_time: true,
+            ..BreakClasses::default()
+        };
+        let matched = cs.set_breakpoints(
+            &BreakpointChange {
+                session: None,
+                classes,
+                op: BreakOp::Set,
+                spec: TraceMatch::always(),
+                meta_tracer: RawWord::nil(),
+            },
+            Some(1),
+            Some(2),
+            Some(0),
+        );
+        assert_eq!(matched, 1);
+        let bp = cs
+            .session_breakpoint(None, 1, 2, 0)
+            .flatten()
+            .expect("session breakpoint");
+        let mem_prof = bp.call_memory.as_ref().expect("call_memory profile");
+        mem_prof.accumulate(self_pid, above_small, above_i64_max);
+        let mem_list = profile_term(&mut env, mem_prof, true);
+        let rows = crate::beam_ops::unpack_proper_list(env.heap, mem_list).expect("memory list");
+        assert_eq!(rows.len(), 1);
+        let elems = env
+            .heap
+            .with_turn_read(rows[0], |r, bw| {
+                Some([
+                    r.tuple_element_1based(bw, 1)?.raw(),
+                    r.tuple_element_1based(bw, 2)?.raw(),
+                    r.tuple_element_1based(bw, 3)?.raw(),
+                ])
+            })
+            .flatten()
+            .expect("memory profile tuple");
+        assert_eq!(elems[0], self_pid);
+        assert_eq!(read_word_u64(env.heap, elems[1]), above_small);
+        assert_eq!(read_word_u64(env.heap, elems[2]), above_i64_max);
+
+        let time_prof = bp.call_time.as_ref().expect("call_time profile");
+        let total_ns = above_i64_max;
+        time_prof.accumulate(self_pid, above_i64_max, total_ns);
+        let time_list = profile_term(&mut env, time_prof, false);
+        let trows = crate::beam_ops::unpack_proper_list(env.heap, time_list).expect("time list");
+        assert_eq!(trows.len(), 1);
+        let telems = env
+            .heap
+            .with_turn_read(trows[0], |r, bw| {
+                Some([
+                    r.tuple_element_1based(bw, 1)?.raw(),
+                    r.tuple_element_1based(bw, 2)?.raw(),
+                    r.tuple_element_1based(bw, 3)?.raw(),
+                    r.tuple_element_1based(bw, 4)?.raw(),
+                ])
+            })
+            .flatten()
+            .expect("time profile tuple");
+        let expected_us = total_ns / 1_000;
+        assert_eq!(telems[0], self_pid);
+        assert_eq!(read_word_u64(env.heap, telems[1]), above_i64_max);
+        assert_eq!(read_word_u64(env.heap, telems[2]), expected_us / 1_000_000);
+        assert_eq!(read_word_u64(env.heap, telems[3]), expected_us % 1_000_000);
+    }
 }

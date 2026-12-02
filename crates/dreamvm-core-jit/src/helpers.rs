@@ -2952,25 +2952,50 @@ pub extern "C" fn rt_remove_message(
     _a: u64,
     _b: u64,
 ) -> u64 {
-    let seq_active = ctx
+    let slow_path = ctx
         .rust_env
         .kernel
         .as_ref()
         .is_some_and(|k| k.dir.seq_tokens_used())
-        || (actor.gates & dreamvm_core_actor::gate_bits::SEQ_CAUSAL) != 0
+        || (actor.gates
+            & (dreamvm_core_actor::gate_bits::SEQ_CAUSAL
+                | dreamvm_core_actor::gate_bits::STATE_LINEAGE))
+            != 0
         || ctx.rust_env.exec.mailbox.has_seq_tokens()
+        || ctx.rust_env.exec.mailbox.has_causal_tokens()
         || ctx
             .rust_env
             .exec
             .cold_suspended
             .as_ref()
-            .is_some_and(|c| c.seq_token.is_some());
-    if !seq_active {
+            .is_some_and(|c| c.seq_token.is_some() || c.causal_token.is_some());
+    if !slow_path {
+        let flight_active = (actor.gates & dreamvm_core_actor::gate_bits::FLIGHT_RING) != 0;
+        let msg_word = if flight_active {
+            let abs = (actor.msg_head as usize) + (actor.save_cursor as usize);
+            ctx.rust_env
+                .exec
+                .mailbox
+                .entries
+                .get(abs)
+                .copied()
+                .unwrap_or(RawWord::nil())
+        } else {
+            RawWord::nil()
+        };
         let _ = ctx
             .rust_env
             .exec
             .mailbox
             .remove_at_cursor_with_seq(&mut actor.msg_head, &mut actor.save_cursor);
+        if flight_active && let Some(kc) = ctx.rust_env.kernel.as_mut() {
+            let msg_fp32 = dreamvm_core_exec::provenance::fingerprint_word_32(
+                &ctx.rust_env.exec.heap,
+                msg_word,
+            );
+            kc.events
+                .push(dreamvm_core_exec::KernelTurnEvent::MessageReceived { msg_fp32 });
+        }
         if let Some(cold) = ctx.rust_env.exec.cold_suspended.as_mut()
             && cold.save_calls > 0
         {
@@ -3160,4 +3185,144 @@ pub extern "C" fn rt_fast_ext_bif(
 
     let packed_ext = (ext_idx & 0xFFFF_FFFF) | (u64::from(is_tail) << 32);
     rt_call_ext(actor, ctx, packed_ext, pc as u64)
+}
+
+#[cfg(test)]
+mod remove_message_flight_tests {
+    use super::*;
+    use dreamvm_core_actor::{Actor, LocalTimerWheel, PidSlotDirectory, XRegFile, gate_bits};
+    use dreamvm_core_code::{CodeModule, CodeServer};
+    use dreamvm_core_exec::KernelTurnEvent;
+    use dreamvm_core_word::{AtomTable, RawWord};
+    use std::sync::Arc;
+
+    #[test]
+    fn rt_remove_message_fast_path_emits_flight_event_when_flight_ring_gate_is_set() {
+        let atoms = AtomTable::with_bootstrap();
+        let cs = CodeServer::new();
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let module = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let pid = RawWord::local_pid(0, 0, 1);
+        let mut actor = Actor::new_beam(pid, Arc::clone(&module), 0, 256);
+        actor.hot.gates = gate_bits::FLIGHT_RING;
+        let msg = RawWord::small(12_345);
+        actor.exec.mailbox.push_back(msg);
+        let expected_fp32 =
+            dreamvm_core_exec::provenance::fingerprint_word_32(&actor.exec.heap, msg);
+
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; dreamvm_core_code::NUM_F_REGS];
+        let mut events = Vec::new();
+        let mut terminate_self = None;
+        let mut ctx = JitTurnCtx::new(JitRustEnv {
+            exec: &mut actor.exec,
+            module: &module,
+            active_mod_id: 0,
+            code_server: Some(&cs),
+            atoms: Some(&atoms),
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            xregs: &mut xregs,
+            fregs: &mut fregs,
+            kernel: Some(JitKernelHooks {
+                dir: &dir,
+                events: &mut events,
+                terminate_self: &mut terminate_self,
+                default_young_cap: 256,
+                default_old_cap: 0,
+                turn_budget: 4000,
+            }),
+            callout_count: 0,
+        });
+
+        let rc = rt_remove_message(&mut actor.hot, &mut ctx, 0, 0);
+        drop(ctx);
+        assert_eq!(rc, 0);
+        assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 0);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [KernelTurnEvent::MessageReceived { msg_fp32 }] if *msg_fp32 == expected_fp32
+            ),
+            "expected MessageReceived flight event with matching fingerprint (count={})",
+            events.len()
+        );
+    }
+
+    #[test]
+    fn rt_remove_message_adopts_first_causal_token_on_ungated_actor() {
+        let atoms = AtomTable::with_bootstrap();
+        let cs = CodeServer::new();
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let module = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let pid = RawWord::local_pid(0, 0, 1);
+        let mut actor = Actor::new_beam(pid, Arc::clone(&module), 0, 256);
+        assert_eq!(actor.hot.gates, 0);
+
+        let token = dreamvm_core_actor::CausalToken::new_ingress(1, 7, 1, pid, 99);
+        actor.exec.mailbox.push_back_with_seq_and_causal(
+            RawWord::small(77),
+            None,
+            Some(Box::new(token)),
+        );
+        assert!(actor.exec.mailbox.has_causal_tokens());
+
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; dreamvm_core_code::NUM_F_REGS];
+        let mut events = Vec::new();
+        let mut terminate_self = None;
+        let mut ctx = JitTurnCtx::new(JitRustEnv {
+            exec: &mut actor.exec,
+            module: &module,
+            active_mod_id: 0,
+            code_server: Some(&cs),
+            atoms: Some(&atoms),
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            xregs: &mut xregs,
+            fregs: &mut fregs,
+            kernel: Some(JitKernelHooks {
+                dir: &dir,
+                events: &mut events,
+                terminate_self: &mut terminate_self,
+                default_young_cap: 256,
+                default_old_cap: 0,
+                turn_budget: 4000,
+            }),
+            callout_count: 0,
+        });
+
+        let rc = rt_remove_message(&mut actor.hot, &mut ctx, 0, 0);
+        drop(ctx);
+        assert_eq!(rc, 0);
+        assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 0);
+        assert_ne!(
+            actor.hot.gates & gate_bits::SEQ_CAUSAL,
+            0,
+            "dequeuing a causal message must arm SEQ_CAUSAL on an ungated actor"
+        );
+        assert_eq!(
+            actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .and_then(|c| c.causal_token.as_deref()),
+            Some(&token),
+            "dequeued causal token must be adopted into actor cold state"
+        );
+    }
 }

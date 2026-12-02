@@ -4068,6 +4068,9 @@ pub struct PidSlotDirectory {
     pub debug_freezes: crate::DebugFreezeTable,
     /// Bounded registry of armed 64-bit `CausalToken` contexts and ingress MFA rules.
     pub causal_contexts: crate::CausalContextRegistry,
+    /// Undelivered `copy_literals` collector notifications retained when signal routing
+    /// refused delivery (for example, under a full collector mailbox).
+    pending_literal_collector_notices: AtomicUsize,
 }
 
 impl PidSlotDirectory {
@@ -4135,7 +4138,40 @@ impl PidSlotDirectory {
             recently_crashed: crate::observability::RecentlyCrashedSet::new(),
             debug_freezes: crate::DebugFreezeTable::new(),
             causal_contexts: crate::CausalContextRegistry::new(),
+            pending_literal_collector_notices: AtomicUsize::new(0),
         })
+    }
+
+    /// Takes any previously undelivered `copy_literals` collector notices.
+    #[inline]
+    pub fn take_pending_literal_collector_notices(&self) -> usize {
+        if self
+            .pending_literal_collector_notices
+            .load(Ordering::Acquire)
+            == 0
+        {
+            return 0;
+        }
+        self.pending_literal_collector_notices
+            .swap(0, Ordering::AcqRel)
+    }
+
+    /// Restores `count` undelivered `copy_literals` collector notices so a later
+    /// scheduler pass retries them without losing literal-area collection debt.
+    #[inline]
+    pub fn restore_pending_literal_collector_notices(&self, count: usize) {
+        if count > 0 {
+            self.pending_literal_collector_notices
+                .fetch_add(count, Ordering::AcqRel);
+        }
+    }
+
+    /// Current count of retained undelivered `copy_literals` collector notices.
+    #[inline]
+    #[must_use]
+    pub fn pending_literal_collector_notices(&self) -> usize {
+        self.pending_literal_collector_notices
+            .load(Ordering::Acquire)
     }
 
     /// Records an abnormal worker crash key for automatic post-crash `SHADOW_STACK` arming

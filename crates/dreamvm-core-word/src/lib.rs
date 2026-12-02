@@ -994,8 +994,11 @@ static NEXT_ATOM_TABLE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 /// Byte-quota gate invoked before admitting a private delta atom into a [`SplitAtomTable`].
 /// Returning `false` refuses interning with [`AtomTableFull`] (`BifErr::SystemLimit`).
 ///
-/// Runs under the atom table's write lock. The callback and anything it invokes
-/// must return without panicking or calling back into the same atom table.
+/// Runs outside the atom table's `inner` read/write lock, so callbacks (and any
+/// audit hooks they trigger) may safely query `lookup`, `resolve`, `count`, `len`,
+/// `memory`, `delta_atoms`, or `try_intern` of existing atoms on the same table,
+/// and unwinding does not poison the atom table. Callbacks must not recursively
+/// insert a new dynamic atom into the same table while writer admission is in flight.
 pub type AtomQuotaChargeFn = std::sync::Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 /// Optional audit hook invoked outside internal locks when a [`SplitAtomTable`] refuses a new
@@ -1030,6 +1033,28 @@ impl core::fmt::Debug for IsolateAtomDeltaPolicy {
 /// isolating runtime-created atoms in a bounded per-isolate delta (`N_frozen + 1 ..= N_cap`).
 pub type SplitAtomTable = AtomTable;
 
+static NEXT_INSERT_GATE_THREAD_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+
+fn current_insert_gate_thread_id() -> u64 {
+    std::thread_local! {
+        static THREAD_ID: u64 = NEXT_INSERT_GATE_THREAD_ID
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    THREAD_ID.with(|id| *id)
+}
+
+struct InsertGateGuard<'a> {
+    owner: &'a core::sync::atomic::AtomicU64,
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for InsertGateGuard<'_> {
+    fn drop(&mut self) {
+        self.owner.store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Append-only VM-global atom interner seeded in `O(1)` from a shared [`FrozenAtomBase`].
 ///
 /// [`Self::try_intern`] checks the [`AtomLimit`] when admitting a new name from
@@ -1039,6 +1064,8 @@ pub struct AtomTable {
     table_id: u64,
     base: std::sync::Arc<FrozenAtomBase>,
     dynamic_count: core::sync::atomic::AtomicUsize,
+    insert_gate: std::sync::Mutex<()>,
+    insert_gate_owner: core::sync::atomic::AtomicU64,
     inner: RwLock<AtomTableInner>,
     limit: AtomLimit,
     isolate_policy: Option<IsolateAtomDeltaPolicy>,
@@ -1127,6 +1154,8 @@ impl AtomTable {
             table_id: NEXT_ATOM_TABLE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             base,
             dynamic_count: core::sync::atomic::AtomicUsize::new(0),
+            insert_gate: std::sync::Mutex::new(()),
+            insert_gate_owner: core::sync::atomic::AtomicU64::new(0),
             inner: RwLock::new(AtomTableInner::default()),
             limit,
             isolate_policy: None,
@@ -1153,6 +1182,8 @@ impl AtomTable {
             table_id: NEXT_ATOM_TABLE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             base,
             dynamic_count: core::sync::atomic::AtomicUsize::new(0),
+            insert_gate: std::sync::Mutex::new(()),
+            insert_gate_owner: core::sync::atomic::AtomicU64::new(0),
             inner: RwLock::new(AtomTableInner::default()),
             limit: AtomLimit::from_exact_cap(cap),
             isolate_policy: Some(policy),
@@ -1209,7 +1240,10 @@ impl AtomTable {
             return Vec::new();
         }
         let base_len = self.base.len();
-        let guard = self.inner.read().unwrap();
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .dynamic_by_id
             .iter()
@@ -1224,7 +1258,10 @@ impl AtomTable {
     /// Shared [`FrozenAtomBase`] storage is excluded.
     #[must_use]
     pub fn delta_memory(&self) -> AtomMemory {
-        let inner = self.inner.read().unwrap();
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (tables, reserved, used) = inner.memory_parts();
         AtomMemory {
             allocated: tables + reserved,
@@ -1238,7 +1275,10 @@ impl AtomTable {
         if self.delta_len() == 0 {
             return Ok(std::sync::Arc::clone(&self.base));
         }
-        let guard = self.inner.read().unwrap();
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut all = Vec::with_capacity(self.base.len() + guard.dynamic_by_id.len());
         for (_, s) in self.base.iter() {
             all.push(s.to_owned());
@@ -1285,6 +1325,19 @@ impl AtomTable {
         self.funs.get().map(std::sync::Arc::as_ref)
     }
 
+    fn lock_insert_gate(&self, tid: u64) -> InsertGateGuard<'_> {
+        let guard = self
+            .insert_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.insert_gate_owner
+            .store(tid, core::sync::atomic::Ordering::Release);
+        InsertGateGuard {
+            owner: &self.insert_gate_owner,
+            _guard: guard,
+        }
+    }
+
     /// Interns a VM-defined name without consulting the [`AtomLimit`].
     #[inline]
     pub fn intern(&self, name: &str) -> u32 {
@@ -1295,7 +1348,12 @@ impl AtomTable {
             .dynamic_count
             .load(core::sync::atomic::Ordering::Acquire)
             != 0
-            && let Some(&id) = self.inner.read().unwrap().dynamic_by_str.get(name)
+            && let Some(&id) = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dynamic_by_str
+                .get(name)
         {
             return id;
         }
@@ -1304,7 +1362,20 @@ impl AtomTable {
 
     #[cold]
     fn intern_dynamic_slow(&self, name: &str) -> u32 {
-        let mut guard = self.inner.write().unwrap();
+        let tid = current_insert_gate_thread_id();
+        let _gate = if self
+            .insert_gate_owner
+            .load(core::sync::atomic::Ordering::Acquire)
+            == tid
+        {
+            None
+        } else {
+            Some(self.lock_insert_gate(tid))
+        };
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(&id) = guard.dynamic_by_str.get(name) {
             return id;
         }
@@ -1329,7 +1400,12 @@ impl AtomTable {
         {
             return None;
         }
-        self.inner.read().unwrap().dynamic_by_str.get(name).copied()
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dynamic_by_str
+            .get(name)
+            .copied()
     }
 
     /// Interns a name chosen by BEAM code or external input, failing when a new atom
@@ -1343,7 +1419,12 @@ impl AtomTable {
             .dynamic_count
             .load(core::sync::atomic::Ordering::Acquire)
             != 0
-            && let Some(&id) = self.inner.read().unwrap().dynamic_by_str.get(name)
+            && let Some(&id) = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dynamic_by_str
+                .get(name)
         {
             return Ok(id);
         }
@@ -1352,38 +1433,65 @@ impl AtomTable {
 
     #[cold]
     fn try_insert(&self, name: &str) -> Result<u32, AtomTableFull> {
-        let mut guard = self.inner.write().unwrap();
-        if let Some(&id) = guard.dynamic_by_str.get(name) {
-            return Ok(id);
-        }
-        let policy = self.isolate_policy.as_ref();
-        let cur_total = self.base.len() + guard.dynamic_by_id.len();
-        let full = cur_total as u64 >= self.limit.capacity();
-        if full
-            || policy
-                .and_then(|p| p.charge_bytes.as_ref())
-                .is_some_and(|charge| {
-                    let entry_bytes = core::mem::size_of::<String>()
-                        + core::mem::size_of::<(String, u32)>()
-                        + name.len().saturating_mul(2);
-                    !charge(entry_bytes)
-                })
+        let tid = current_insert_gate_thread_id();
+        if self
+            .insert_gate_owner
+            .load(core::sync::atomic::Ordering::Acquire)
+            == tid
         {
-            drop(guard);
-            // A refused byte charge reports through its own quota account; this
-            // callback reports only the count cap.
-            if full && let Some(on_exhausted) = policy.and_then(|p| p.on_exhausted.as_ref()) {
+            return Err(AtomTableFull {
+                limit: self.limit.reported(),
+            });
+        }
+        let gate = self.lock_insert_gate(tid);
+        let full = {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&id) = guard.dynamic_by_str.get(name) {
+                return Ok(id);
+            }
+            let cur_total = self.base.len() + guard.dynamic_by_id.len();
+            cur_total as u64 >= self.limit.capacity()
+        };
+        let policy = self.isolate_policy.as_ref();
+        if full {
+            drop(gate);
+            if let Some(on_exhausted) = policy.and_then(|p| p.on_exhausted.as_ref()) {
                 on_exhausted(self.limit.reported() - self.base.len() as u32, name);
             }
             return Err(AtomTableFull {
                 limit: self.limit.reported(),
             });
         }
+        // Charge outside `self.inner` so host quota/audit callbacks may inspect
+        // this table (`lookup`, `resolve`, `count`, `memory`) without deadlocking
+        // and unwinding cannot poison `self.inner`.
+        if let Some(charge) = policy.and_then(|p| p.charge_bytes.as_ref()) {
+            let entry_bytes = core::mem::size_of::<String>()
+                + core::mem::size_of::<(String, u32)>()
+                + name.len().saturating_mul(2);
+            if !charge(entry_bytes) {
+                return Err(AtomTableFull {
+                    limit: self.limit.reported(),
+                });
+            }
+        }
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&id) = guard.dynamic_by_str.get(name) {
+            return Ok(id);
+        }
         let id = guard.insert(self.base.len(), name);
         self.dynamic_count.store(
             guard.dynamic_by_id.len(),
             core::sync::atomic::Ordering::Release,
         );
+        drop(guard);
+        drop(gate);
         Ok(id)
     }
 
@@ -1428,7 +1536,10 @@ impl AtomTable {
         let base_alloc = self.base.as_bytes().len();
         let base_used =
             (self.base.len() + 1) * 4 + self.base.len() * 8 + self.base.utf8_byte_len() + 24;
-        let inner = self.inner.read().unwrap();
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (tables, reserved, used) = inner.memory_parts();
         AtomMemory {
             allocated: base_alloc + tables + reserved,
@@ -1466,7 +1577,10 @@ impl AtomTable {
         {
             return None;
         }
-        let guard = self.inner.read().unwrap();
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.dynamic_by_id.get(dyn_idx).map(|s| f(s.as_str()))
     }
 
@@ -1486,7 +1600,10 @@ impl AtomTable {
             return Some(f(s1, s2));
         }
         let base_len = self.base.len();
-        let guard = self.inner.read().unwrap();
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let s1 = match self.base.get_str(id1) {
             Some(s) => s,
             None => guard
@@ -1523,7 +1640,10 @@ impl AtomTable {
             }
             return out;
         }
-        let guard = self.inner.read().unwrap();
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::with_capacity(self.base.len() + 1 + guard.dynamic_by_id.len());
         out.push(String::new());
         for (_, s) in self.base.iter() {
@@ -1548,13 +1668,19 @@ impl AtomTable {
         }
         loop {
             {
-                let guard = self.inner.read().unwrap();
+                let guard = self
+                    .inner
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let expected = self.base.len() + 1 + guard.dynamic_by_id.len();
                 if guard.materialized_slice.len() == expected {
                     return f(&guard.materialized_slice);
                 }
             }
-            let mut guard = self.inner.write().unwrap();
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let base_slice = self.base.as_string_slice();
             let dyn_len = guard.dynamic_by_id.len();
             if guard.materialized_slice.is_empty() {
@@ -1646,6 +1772,139 @@ mod tests {
         assert!(table.try_intern("refused_by_bytes").is_err());
         assert_eq!(table.delta_len(), 0);
         assert_eq!(full_reports.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn charge_bytes_callback_can_reenter_atom_table_reads_and_unwind_without_poison() {
+        use std::sync::{Arc, OnceLock};
+
+        let table_ref: Arc<OnceLock<Arc<AtomTable>>> = Arc::new(OnceLock::new());
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let panic_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let table = Arc::new(AtomTable::with_split_isolate(
+            Arc::clone(FrozenAtomBase::bootstrap()),
+            IsolateAtomDeltaPolicy {
+                max_delta_atoms: 16,
+                charge_bytes: Some(Arc::new({
+                    let table_ref = Arc::clone(&table_ref);
+                    let observed = Arc::clone(&observed);
+                    let panic_once = Arc::clone(&panic_once);
+                    move |_| {
+                        if let Some(t) = table_ref.get() {
+                            let ok_id = t.lookup("ok").expect("frozen ok atom");
+                            assert_eq!(t.resolve(ok_id).as_deref(), Some("ok"));
+                            assert!(t.count() >= t.frozen_len());
+                            let _ = t.memory();
+                            // An existing dynamic atom must also be readable while charging.
+                            if let Some(seed_id) = t.lookup("seeded_dynamic") {
+                                assert_eq!(t.resolve(seed_id).as_deref(), Some("seeded_dynamic"));
+                                assert_eq!(t.try_intern("seeded_dynamic"), Ok(seed_id));
+                                observed.store(true, core::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        if panic_once.swap(false, core::sync::atomic::Ordering::SeqCst) {
+                            panic!("simulated host quota callback unwind");
+                        }
+                        true
+                    }
+                })),
+                on_exhausted: None,
+            },
+        ));
+        let _ = table_ref.set(Arc::clone(&table));
+
+        let seeded = table.try_intern("seeded_dynamic").expect("seed atom");
+        let second = table
+            .try_intern("reentrant_check_atom")
+            .expect("reentrant lookup/resolve/count must not deadlock");
+        assert_ne!(seeded, second);
+        assert!(observed.load(core::sync::atomic::Ordering::SeqCst));
+
+        // Unwinding inside `charge_bytes` must neither insert the atom nor poison the table.
+        panic_once.store(true, core::sync::atomic::Ordering::SeqCst);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = table.try_intern("panicking_atom");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(table.lookup("panicking_atom"), None);
+        assert_eq!(table.lookup("seeded_dynamic"), Some(seeded));
+        let recovered = table
+            .try_intern("after_unwind_atom")
+            .expect("table must remain usable after callback unwind");
+        assert_eq!(
+            table.resolve(recovered).as_deref(),
+            Some("after_unwind_atom")
+        );
+    }
+
+    #[test]
+    fn atom_table_charge_callback_reentrant_intern_and_try_intern_do_not_deadlock() {
+        use std::sync::{Arc, OnceLock};
+
+        let table_ref: Arc<OnceLock<Arc<AtomTable>>> = Arc::new(OnceLock::new());
+        let vm_atom_id = Arc::new(core::sync::atomic::AtomicU32::new(0));
+        let same_name_id = Arc::new(core::sync::atomic::AtomicU32::new(0));
+        let guest_rejected = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let trigger_same = Arc::new(core::sync::atomic::AtomicBool::new(false));
+
+        let table_ref_cb = Arc::clone(&table_ref);
+        let vm_atom_id_cb = Arc::clone(&vm_atom_id);
+        let same_name_id_cb = Arc::clone(&same_name_id);
+        let guest_rejected_cb = Arc::clone(&guest_rejected);
+        let trigger_same_cb = Arc::clone(&trigger_same);
+
+        let table = Arc::new(AtomTable::with_split_isolate(
+            Arc::clone(FrozenAtomBase::bootstrap()),
+            IsolateAtomDeltaPolicy {
+                max_delta_atoms: 64,
+                charge_bytes: Some(Arc::new(move |_| {
+                    if let Some(t) = table_ref_cb.get() {
+                        let id = t.intern("fresh_uninterned_vm_atom");
+                        vm_atom_id_cb.store(id, core::sync::atomic::Ordering::SeqCst);
+                        let res = t.try_intern("fresh_uninterned_guest_atom");
+                        guest_rejected_cb.store(res.is_err(), core::sync::atomic::Ordering::SeqCst);
+                        if trigger_same_cb.load(core::sync::atomic::Ordering::SeqCst) {
+                            let same = t.intern("reentrant_same_name_atom");
+                            same_name_id_cb.store(same, core::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    true
+                })),
+                on_exhausted: None,
+            },
+        ));
+        let _ = table_ref.set(Arc::clone(&table));
+
+        let outer = table
+            .try_intern("outer_guest_atom")
+            .expect("outer try_intern succeeds without deadlocking");
+        let vm_id = vm_atom_id.load(core::sync::atomic::Ordering::SeqCst);
+        assert_ne!(vm_id, 0);
+        assert_ne!(vm_id, outer);
+        assert_eq!(
+            table.resolve(vm_id).as_deref(),
+            Some("fresh_uninterned_vm_atom")
+        );
+        assert!(
+            guest_rejected.load(core::sync::atomic::Ordering::SeqCst),
+            "re-entrant try_intern of a fresh guest atom must return Err(AtomTableFull)"
+        );
+        assert_eq!(table.lookup("fresh_uninterned_guest_atom"), None);
+
+        // When the re-entrant `intern` inserts the exact same name outer `try_intern` is
+        // charging for, outer `try_intern` returns that existing ID without duplicating it.
+        trigger_same.store(true, core::sync::atomic::Ordering::SeqCst);
+        let count_before = table.count();
+        let outer_same = table
+            .try_intern("reentrant_same_name_atom")
+            .expect("outer try_intern must reuse re-entrantly interned same name");
+        let inner_same = same_name_id.load(core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(outer_same, inner_same);
+        assert_eq!(
+            table.count(),
+            count_before + 1,
+            "same-name re-entrant intern must not create a duplicate entry"
+        );
     }
 
     #[test]

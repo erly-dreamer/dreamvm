@@ -381,6 +381,17 @@ fn resolve_table_with_cause(
     None
 }
 
+/// Resolves the VM's live local node atom from `atoms.node_table()`, falling back
+/// to `'nonode@nohost'` when distribution has not assigned a local node name.
+#[inline]
+fn resolve_local_node_atom(atoms: &AtomTable) -> u32 {
+    if let Some((name, _)) = atoms.node_table().and_then(|n| n.local()) {
+        atoms.intern(&name)
+    } else {
+        atoms.intern("nonode@nohost")
+    }
+}
+
 /// ETS table wrapping `dreamvm_core_heap::ets_full::EtsTable` with
 /// access control, owner/heir metadata, fixation tracking, and per-table `OriginAlloc<Ets>` memory reporting.
 pub struct CoreEtsTable {
@@ -389,11 +400,11 @@ pub struct CoreEtsTable {
     table_type: TableType,
     named_table: bool,
     keypos_1based: usize,
+    initial_private: bool,
     read_concurrency: bool,
     write_concurrency: WriteConcurrency,
     compressed: bool,
     decentralized_counters: bool,
-    node_atom: u32,
     atoms_ptr: usize,
     base_ets_words: u64,
     alive_in_registry: AtomicBool,
@@ -412,11 +423,20 @@ pub struct CoreEtsTable {
 impl CoreEtsTable {
     /// The calling process, for the `{self}` and `node()` of a match spec.
     #[inline(always)]
-    fn process(&self, caller: RawWord) -> LocalProcess {
+    fn process(&self, caller: RawWord, atoms: &AtomTable) -> LocalProcess {
         LocalProcess {
             self_pid: caller,
-            node: self.node_atom,
+            node: resolve_local_node_atom(atoms),
         }
+    }
+
+    /// Whether the underlying storage backend was created in private-table mode
+    /// (`ets:new/2` with `private` access), which stays frozen across later
+    /// `ets:setopts/2` protection changes.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_backend_private(&self) -> bool {
+        self.initial_private
     }
 
     #[inline]
@@ -1389,7 +1409,7 @@ impl CoreEtsTable {
                 &owned_heads
             }
         };
-        let host = self.process(caller);
+        let host = self.process(caller, atoms);
         let mut got = 0;
         if self.ordered_select_by_key(heap, atoms, &host, &ms, heads, false, None, &mut got)? {
             return Ok(got);
@@ -1414,7 +1434,7 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let (ms, _) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
-        Ok(self.table.select_delete(&ms, &self.process(caller)))
+        Ok(self.table.select_delete(&ms, &self.process(caller, atoms)))
     }
 
     /// `ets:select_replace/2` — atomic match-and-replace preserving the key at `keypos_1based`.
@@ -1438,6 +1458,9 @@ impl CoreEtsTable {
             set_ets_cause("table_type");
             return Err(HeapErr::BadArg);
         }
+        if ms_word.is_nil() {
+            return Ok(0);
+        }
         validate_select_replace_keeps_key(heap, atoms, self.keypos_1based, ms_word)?;
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
 
@@ -1450,7 +1473,9 @@ impl CoreEtsTable {
         }
 
         if self.table_type != TableType::DuplicateBag {
-            let new_list = self.table.select_in_heap(heap, &ms, &self.process(caller));
+            let new_list = self
+                .table
+                .select_in_heap(heap, &ms, &self.process(caller, atoms));
             let new_rows = collect_validated_tuple_list(heap, new_list, self.keypos_1based)?;
             let count = new_rows.len();
             for row in new_rows {
@@ -1461,9 +1486,9 @@ impl CoreEtsTable {
 
         let pair_ms_word = build_select_replace_pair_ms(heap, atoms, ms_word)?;
         let pair_ms = CompiledMatchSpec::compile_from_heap(heap, atoms, pair_ms_word)?;
-        let matched_pairs_list = self
-            .table
-            .select_in_heap(heap, &pair_ms, &self.process(caller));
+        let matched_pairs_list =
+            self.table
+                .select_in_heap(heap, &pair_ms, &self.process(caller, atoms));
         let pairs = collect_proper_list(heap, matched_pairs_list)?;
         if pairs.is_empty() {
             return Ok(0);
@@ -1562,7 +1587,7 @@ impl CoreEtsTable {
         heads: &[RawWord],
         reverse: bool,
     ) -> Result<RawWord, HeapErr> {
-        let host = self.process(caller);
+        let host = self.process(caller, atoms);
         let mut found = Vec::new();
         let mut got = 0;
         if self.ordered_select_by_key(
@@ -1651,7 +1676,7 @@ impl CoreEtsTable {
             heap.alloc_cons(clause, RawWord::nil())
         };
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        let _ = self.table.select_delete(&ms, &self.process(caller));
+        let _ = self.table.select_delete(&ms, &self.process(caller, atoms));
         Ok(())
     }
 
@@ -1948,7 +1973,7 @@ impl CoreEtsTable {
                 Some(pid) => pid,
                 None => RawWord::atom(atoms.intern("none")),
             }),
-            "node" => Some(RawWord::atom(self.node_atom)),
+            "node" => Some(RawWord::atom(resolve_local_node_atom(atoms))),
             "size" => Some(from_u64(heap, self.table.len() as u64)),
             "memory" => Some(from_u64(heap, self.memory_words())),
             "compressed" => Some(bool_atom(self.compressed)),
@@ -2120,6 +2145,17 @@ impl Default for CoreEtsRegistry {
     }
 }
 
+/// Snapshot of an ETS table's active `ets:safe_fixtable/2` fixation state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EtsFixationSnapshot {
+    /// Per-process `(pid, count)` fixation counts (`count >= 1`).
+    pub processes: Vec<(RawWord, usize)>,
+    /// Unix timestamp in microseconds when the first active fixation started.
+    pub first_fix_unix_micros: Option<u64>,
+    /// Monotonic timestamp in nanoseconds when the first active fixation started.
+    pub first_fix_monotonic_nanos: Option<i64>,
+}
+
 /// Portable boot-time snapshot of one ETS table inside [`CoreEtsRegistry`].
 #[derive(Clone)]
 pub struct EtsTableSnapshot {
@@ -2135,8 +2171,10 @@ pub struct EtsTableSnapshot {
     pub name_atom: u32,
     /// Owner process PID word.
     pub owner_pid: RawWord,
-    /// Access policy.
+    /// Current access policy (may change via `ets:setopts/2`).
     pub access: AccessMode,
+    /// Creation-time backend privacy (`ets:new/2` with `private` access), frozen across `ets:setopts/2`.
+    pub initial_private: bool,
     /// One-based tuple key position.
     pub keypos_1based: usize,
     /// `read_concurrency` flag.
@@ -2149,6 +2187,8 @@ pub struct EtsTableSnapshot {
     pub decentralized_counters: bool,
     /// Optional heir `(heir_pid, optional_heir_data)`.
     pub heir: Option<(RawWord, Option<DetachedRow>)>,
+    /// Active `ets:safe_fixtable/2` fixation state at snapshot freeze.
+    pub fixation: EtsFixationSnapshot,
     /// Detached rows stored in this table at snapshot freeze.
     pub rows: Vec<DetachedRow>,
 }
@@ -2386,7 +2426,6 @@ impl CoreEtsRegistry {
         )?);
         let base_ets_bytes = Ets::live_bytes().saturating_sub(b_before).max(256);
         let base_ets_words = (base_ets_bytes / core::mem::size_of::<RawWord>()) as u64;
-        let node_atom = atoms.intern("nonode@nohost");
         let atoms_ptr = Arc::as_ptr(&self.atoms) as usize;
 
         let mut guard = self
@@ -2414,11 +2453,11 @@ impl CoreEtsRegistry {
             table_type: opts.table_type,
             named_table: opts.named_table,
             keypos_1based: opts.keypos_1based,
+            initial_private: opts.access == AccessMode::Private,
             read_concurrency: effective_rc,
             write_concurrency: effective_wc,
             compressed: opts.compressed,
             decentralized_counters: effective_dc,
-            node_atom,
             atoms_ptr,
             base_ets_words,
             alive_in_registry: AtomicBool::new(true),
@@ -3174,7 +3213,7 @@ impl CoreEtsRegistry {
         let items = collect_proper_list(heap, list_word)?;
         let host = LocalProcess {
             self_pid: caller,
-            node: atoms.intern("nonode@nohost"),
+            node: resolve_local_node_atom(atoms),
         };
         let mut scan = dreamvm_core_heap::match_spec::ScanState::new();
         for item in items {
@@ -3222,7 +3261,7 @@ impl CoreEtsRegistry {
             return Err(HeapErr::BadArg);
         }
         self.sync_atoms(atoms);
-        let host = table.process(caller);
+        let host = table.process(caller, atoms);
         let eot = end_of_table_word(atoms);
         let keypos = table.keypos_1based;
         if table.table_type != TableType::OrderedSet {
@@ -3505,7 +3544,7 @@ impl CoreEtsRegistry {
             return Err(HeapErr::BadArg);
         }
         self.sync_atoms(atoms);
-        let host = table.process(caller);
+        let host = table.process(caller, atoms);
         let small = |w: RawWord| w.as_small().ok_or(HeapErr::BadArg);
         if table.table_type == TableType::OrderedSet {
             let [
@@ -3608,6 +3647,17 @@ impl CoreEtsRegistry {
                 .metadata
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let fixation = {
+                let f = tbl
+                    .fixation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                EtsFixationSnapshot {
+                    processes: f.processes.clone(),
+                    first_fix_unix_micros: f.first_fix_unix_micros,
+                    first_fix_monotonic_nanos: f.first_fix_monotonic_nanos,
+                }
+            };
             out.push(EtsTableSnapshot {
                 id_num,
                 tid_ref_id: tbl.tid_ref_id,
@@ -3616,12 +3666,14 @@ impl CoreEtsRegistry {
                 name_atom: meta.name_atom,
                 owner_pid: meta.owner_pid,
                 access: meta.access,
+                initial_private: tbl.initial_private,
                 keypos_1based: tbl.keypos_1based,
                 read_concurrency: tbl.read_concurrency,
                 write_concurrency: tbl.write_concurrency,
                 compressed: tbl.compressed,
                 decentralized_counters: tbl.decentralized_counters,
                 heir: meta.heir.clone(),
+                fixation,
                 rows: tbl.table.export_rows(),
             });
         }
@@ -3645,6 +3697,8 @@ impl CoreEtsRegistry {
         next_id: u64,
         snapshots: Vec<EtsTableSnapshot>,
     ) -> Result<(), HeapErr> {
+        const MAX_SNAPSHOT_FIXATION_COUNT: usize = 65_536;
+
         let effective_next_id = if snapshots.is_empty() {
             next_id.max(1)
         } else {
@@ -3674,9 +3728,25 @@ impl CoreEtsRegistry {
             if snap.named_table && !seen_names.insert(snap.name_atom) {
                 return Err(HeapErr::BadArg);
             }
+            let mut seen_fix_pids = HashSet::with_capacity(snap.fixation.processes.len());
+            let mut total_fixes = 0usize;
+            for &(pid, count) in &snap.fixation.processes {
+                if pid.as_pid().is_none() || count == 0 || !seen_fix_pids.insert(pid.0) {
+                    return Err(HeapErr::BadArg);
+                }
+                total_fixes = total_fixes
+                    .checked_add(count)
+                    .filter(|&n| n <= MAX_SNAPSHOT_FIXATION_COUNT)
+                    .ok_or(HeapErr::BadArg)?;
+            }
+            let est_access = if snap.initial_private {
+                AccessMode::Private
+            } else {
+                AccessMode::Public
+            };
             est_bytes = est_bytes.saturating_add(estimate_new_table_bytes(
                 snap.table_type,
-                snap.access,
+                est_access,
                 snap.read_concurrency,
                 snap.write_concurrency,
                 snap.decentralized_counters,
@@ -3702,7 +3772,6 @@ impl CoreEtsRegistry {
             reservations.push(EtsTableQuotaReservation::try_acquire()?);
         }
 
-        let node_atom = self.atoms.intern("nonode@nohost");
         let atoms_ptr = Arc::as_ptr(&self.atoms) as usize;
         let mut built = Vec::with_capacity(snapshots.len());
         for (snap, quota_reservation) in snapshots.into_iter().zip(reservations) {
@@ -3713,7 +3782,7 @@ impl CoreEtsRegistry {
                 WriteConcurrency::ExplicitLocks(n) => EtsWriteConcurrency::ExplicitLocks(n),
             };
             let heap_opts = EtsTableOptions {
-                private: snap.access == AccessMode::Private,
+                private: snap.initial_private,
                 read_concurrency: snap.read_concurrency,
                 write_concurrency: heap_wc,
                 decentralized_counters: snap.decentralized_counters,
@@ -3731,17 +3800,31 @@ impl CoreEtsRegistry {
             for row in snap.rows {
                 inner_table.insert_detached_row(row)?;
             }
+            let total_fixes: usize = snap.fixation.processes.iter().map(|&(_, c)| c).sum();
+            for _ in 0..total_fixes {
+                inner_table.set_fixed(true);
+            }
+            let fixation_state = if total_fixes > 0 {
+                CoreEtsFixationState {
+                    processes: snap.fixation.processes,
+                    total: total_fixes,
+                    first_fix_unix_micros: snap.fixation.first_fix_unix_micros,
+                    first_fix_monotonic_nanos: snap.fixation.first_fix_monotonic_nanos,
+                }
+            } else {
+                CoreEtsFixationState::default()
+            };
             let table = Arc::new(CoreEtsTable {
                 id: TableId(snap.id_num),
                 tid_ref_id: snap.tid_ref_id,
                 table_type: snap.table_type,
                 named_table: snap.named_table,
                 keypos_1based: snap.keypos_1based,
+                initial_private: snap.initial_private,
                 read_concurrency: snap.read_concurrency,
                 write_concurrency: snap.write_concurrency,
                 compressed: snap.compressed,
                 decentralized_counters: snap.decentralized_counters,
-                node_atom,
                 atoms_ptr,
                 base_ets_words,
                 alive_in_registry: AtomicBool::new(true),
@@ -3758,7 +3841,7 @@ impl CoreEtsRegistry {
                     access: snap.access,
                     heir: snap.heir,
                 }),
-                fixation: Mutex::new(CoreEtsFixationState::default()),
+                fixation: Mutex::new(fixation_state),
                 mutation_lock: Mutex::new(()),
                 literal_ms_cache: RwLock::new(LiteralMsCache::default()),
                 table: inner_table,
@@ -4902,7 +4985,7 @@ fn validate_select_replace_keeps_key(
 ) -> Result<(), HeapErr> {
     let clauses = collect_proper_list(heap, ms_word)?;
     if clauses.is_empty() {
-        return Err(HeapErr::BadArg);
+        return Ok(());
     }
     for clause_w in clauses {
         let tail = heap

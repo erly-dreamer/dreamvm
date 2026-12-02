@@ -43,6 +43,23 @@ impl Scratch {
         })
     }
 
+    pub(crate) fn u64(&mut self, val: u64) -> RawWord {
+        if let Ok(signed) = i64::try_from(val)
+            && let Some(sm) = RawWord::try_from_i64(signed)
+        {
+            return sm;
+        }
+        // A positive single-limb bigint fits in 2 young words (header + limb).
+        self.heap.reserve_young(2);
+        match self
+            .heap
+            .with_heap_mut(|h| dreamvm_core_heap::bigint::from_u64(h, val))
+        {
+            Some((w, None)) => w,
+            _ => RawWord::small(0),
+        }
+    }
+
     fn charlist(&mut self, text: &str) -> RawWord {
         text.chars().rev().fold(RawWord::nil(), |tail, c| {
             let head = RawWord::small(i64::from(u32::from(c)));

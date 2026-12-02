@@ -5729,8 +5729,14 @@ fn eval_start_or_send_timer_bif<'code>(
 
     kctx.dir
         .schedule_bif_timer(ref_id, delay_ms, abs, dest_final, payload_det);
-    if delay_ms == 0 {
-        let _ = kctx.dir.advance_bif_timers_to(kctx.dir.current_clock_ms());
+    let now_ms = kctx.dir.current_clock_ms();
+    let due_ms = if abs {
+        delay_ms
+    } else {
+        now_ms.saturating_add(delay_ms)
+    };
+    if due_ms <= now_ms {
+        let _ = kctx.dir.advance_bif_timers_to(now_ms);
     }
     Ok(tref_final)
 }
@@ -7132,6 +7138,15 @@ fn eval_process_info(
             RawWord::atom(ATOM_BADARG),
         ));
     }
+    if arity == 2 && !process_info_items_valid(env, env.regs[1]) {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    }
     if target != env.self_pid {
         // A re-run call takes the reply its request produced.
         if let Some(reply) = env
@@ -7156,16 +7171,6 @@ fn eval_process_info(
                 }
             }
         } else if !kctx.dir.is_alive(target) {
-            // The items are checked before the process is looked up.
-            if arity == 2 && !process_info_items_valid(env, env.regs[1]) {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            }
             return Ok(RawWord::atom(ATOM_UNDEFINED));
         } else if kctx.dir.slot_for_pid(target).is_some() {
             // `process_info_aux` on another process is a signal-ordered request
@@ -8518,6 +8523,12 @@ pub struct CompletedActorRecord {
     pub total_reds: u64,
 }
 
+#[derive(Debug)]
+struct StoredCompletion {
+    record: CompletedActorRecord,
+    waiter_ready: bool,
+}
+
 /// Exit records of the processes a host asked to observe.
 ///
 /// Only pids registered with [`Self::watch`] before they exit are recorded: the host
@@ -8526,7 +8537,7 @@ pub struct CompletedActorRecord {
 #[derive(Debug, Default)]
 pub struct CompletedRecords {
     watched: HashSet<u64>,
-    done: HashMap<u64, CompletedActorRecord>,
+    done: HashMap<u64, StoredCompletion>,
 }
 
 impl CompletedRecords {
@@ -8549,23 +8560,47 @@ impl CompletedRecords {
         &mut self,
         pid: RawWord,
         record: CompletedActorRecord,
+        waiter_ready: bool,
     ) -> Option<CompletedActorRecord> {
         if self.watched.remove(&pid.0) {
-            self.done.insert(pid.0, record);
+            self.done.insert(
+                pid.0,
+                StoredCompletion {
+                    record,
+                    waiter_ready,
+                },
+            );
             None
         } else {
             Some(record)
         }
     }
 
+    /// Marks `pid`'s stored completion record ready for external waiters once
+    /// post-exit subsystem hooks have finished.
+    fn mark_waiter_ready(&mut self, pid: RawWord) -> bool {
+        if let Some(entry) = self.done.get_mut(&pid.0) {
+            entry.waiter_ready = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether `pid` has a completion record whose exit hooks have finished.
+    #[must_use]
+    pub fn is_waiter_ready(&self, pid: RawWord) -> bool {
+        self.done.get(&pid.0).is_some_and(|e| e.waiter_ready)
+    }
+
     #[must_use]
     pub fn get(&self, pid: RawWord) -> Option<&CompletedActorRecord> {
-        self.done.get(&pid.0)
+        self.done.get(&pid.0).map(|e| &e.record)
     }
 
     /// Removes and returns `pid`'s record once exited.
     pub fn take(&mut self, pid: RawWord) -> Option<CompletedActorRecord> {
-        self.done.remove(&pid.0)
+        self.done.remove(&pid.0).map(|e| e.record)
     }
 
     /// Stops watching `pid` and hands back any completed record it already
@@ -8573,7 +8608,7 @@ impl CompletedRecords {
     #[must_use]
     pub fn discard(&mut self, pid: RawWord) -> Option<CompletedActorRecord> {
         self.watched.remove(&pid.0);
-        self.done.remove(&pid.0)
+        self.done.remove(&pid.0).map(|e| e.record)
     }
 
     /// Removes every completed record, for the caller to drop after releasing
@@ -8581,6 +8616,9 @@ impl CompletedRecords {
     #[must_use]
     pub fn clear(&mut self) -> HashMap<u64, CompletedActorRecord> {
         core::mem::take(&mut self.done)
+            .into_iter()
+            .map(|(k, v)| (k, v.record))
+            .collect()
     }
 }
 
@@ -8682,6 +8720,7 @@ pub struct SchedulerShard {
     drain_spawns: Vec<PendingSpawn, OriginAlloc<Processes>>,
     drain_dirty: Vec<u32, OriginAlloc<Processes>>,
     results: Option<SharedCompletedRecords>,
+    done_pair: Option<Arc<(Mutex<()>, Condvar)>>,
 }
 
 impl SchedulerShard {
@@ -8776,6 +8815,7 @@ impl SchedulerShard {
             drain_spawns: Vec::new_in(OriginAlloc::new()),
             drain_dirty: Vec::new_in(OriginAlloc::new()),
             results,
+            done_pair: None,
         }
     }
 
@@ -9505,18 +9545,7 @@ impl SchedulerShard {
             }
             Err(undef_reason) => {
                 self.terminated_count = self.terminated_count.wrapping_add(1);
-                if let Some(rec) = &self.results {
-                    let rejected = rec.lock().unwrap().record(
-                        req.pid,
-                        CompletedActorRecord {
-                            normal_return: None,
-                            uncaught_exception: Some((ATOM_ERROR, undef_reason.clone())),
-                            exit_reason: undef_reason.clone(),
-                            total_reds: 0,
-                        },
-                    );
-                    drop(rejected);
-                }
+                let queued = self.dir.begin_exit(req.pid);
                 if let Some(lp) = req.initial_link {
                     self.route_signal(
                         lp,
@@ -9536,11 +9565,24 @@ impl SchedulerShard {
                             monitor_ref: mon.monitor_ref,
                             dead_pid: req.pid,
                             named_target_atom: mon.named_target_atom,
-                            reason: undef_reason,
+                            reason: undef_reason.clone(),
                         },
                     );
                 }
+                if let Some(queued) = queued {
+                    self.dir.answer_signals_after_exit(req.pid, queued);
+                }
                 self.dir.release_pid(req.pid);
+                if self.publish_completed_record(
+                    req.pid,
+                    None,
+                    Some((ATOM_ERROR, undef_reason.clone())),
+                    undef_reason,
+                    0,
+                    true,
+                ) {
+                    self.notify_done_waiters();
+                }
             }
         }
     }
@@ -12451,24 +12493,37 @@ impl SchedulerShard {
 
     /// Sends the literal-area collector one `copy_literals` message for each literal
     /// area retired since the last call (`erts_queue_release_literals`). Retirements
-    /// wait until the collector has started.
+    /// wait until the collector has started, and any notices refused by signal routing
+    /// are retained on the directory so a subsequent pass retries them.
     fn notify_literal_area_collector(&mut self, from: RawWord) {
         let Some(&collector) = self.code_server.literal_area_collector.get() else {
             return;
         };
-        let owed = self.code_server.literal_pool().take_notifications();
+        let owed = self
+            .code_server
+            .literal_pool()
+            .take_notifications()
+            .saturating_add(self.dir.take_pending_literal_collector_notices());
         if owed == 0 {
             return;
         }
         let msg = RawWord::atom(self.atoms.intern("copy_literals"));
-        for _ in 0..owed {
-            self.route_signal(
+        let mut undelivered = 0usize;
+        for i in 0..owed {
+            if !self.route_signal(
                 collector,
                 SignalEnvelope::Message {
                     from,
                     payload: DetachedTerm::immediate(msg),
                 },
-            );
+            ) {
+                undelivered = owed - i;
+                break;
+            }
+        }
+        if undelivered > 0 {
+            self.dir
+                .restore_pending_literal_collector_notices(undelivered);
         }
     }
 
@@ -12936,28 +12991,6 @@ impl SchedulerShard {
             core::mem::replace(&mut cold.outbound_monitors, Vec::new_in(OriginAlloc::new()))
         });
 
-        // The record is published before anyone hears of the exit, so an exit
-        // hook or a woken waiter finds it. Only a watched process keeps one,
-        // and only it pays for the copy of the reason the record holds.
-        if let Some(results) = &self.results {
-            let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
-            let rejected = if results.is_watched(pid) {
-                results.record(
-                    pid,
-                    CompletedActorRecord {
-                        normal_return,
-                        uncaught_exception,
-                        exit_reason: reason.clone(),
-                        total_reds,
-                    },
-                )
-            } else {
-                None
-            };
-            drop(results);
-            drop(rejected);
-        }
-
         if (actor.hot.gates & gate_bits::TRACE_PROCS) != 0
             && let Some(cold) = actor.exec.cold_suspended.as_ref()
         {
@@ -13110,9 +13143,72 @@ impl SchedulerShard {
         if let Some(generation) = self.guests.remove(&slot_idx) {
             self.dir.shards[self.sched_id as usize].release_guest_slot(slot_idx, generation);
         }
+        // Store the watched exit record after ports, directory liveness, ETS tables,
+        // owner resources, and pid slot teardown have finished so `on_actor_exit` hooks
+        // observe `has_completed_record(pid) == true`, while keeping external waiters
+        // blocked until `on_actor_exit` completes.
+        let recorded = self.publish_completed_record(
+            pid,
+            normal_return,
+            uncaught_exception,
+            reason.clone(),
+            total_reds,
+            self.done_pair.is_none(),
+        );
         if let Some(subs) = self.dir.subsystems() {
             let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
             subs.on_actor_exit(pid, reason_atom, &reason, seq_token.as_ref());
+        }
+        if recorded && self.done_pair.is_some() {
+            self.mark_completed_waiter_ready(pid);
+        }
+    }
+
+    fn publish_completed_record(
+        &mut self,
+        pid: RawWord,
+        normal_return: Option<DetachedTerm>,
+        uncaught_exception: Option<(u32, DetachedTerm)>,
+        exit_reason: DetachedTerm,
+        total_reds: u64,
+        waiter_ready: bool,
+    ) -> bool {
+        let Some(results) = &self.results else {
+            return false;
+        };
+        let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
+        if results.is_watched(pid) {
+            let rejected = results.record(
+                pid,
+                CompletedActorRecord {
+                    normal_return,
+                    uncaught_exception,
+                    exit_reason,
+                    total_reds,
+                },
+                waiter_ready,
+            );
+            drop(results);
+            drop(rejected);
+            true
+        } else {
+            drop(results);
+            false
+        }
+    }
+
+    fn mark_completed_waiter_ready(&self, pid: RawWord) {
+        if let Some(results) = &self.results {
+            let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = results.mark_waiter_ready(pid);
+        }
+        self.notify_done_waiters();
+    }
+
+    fn notify_done_waiters(&self) {
+        if let Some(done_pair) = &self.done_pair {
+            let _g = done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            done_pair.1.notify_all();
         }
     }
 
@@ -13334,6 +13430,31 @@ pub enum SnapshotActorError {
     TransientSuspensionActive { pid: RawWord },
     /// A resident actor migrated off its home scheduler shard prior to snapshot capture.
     MigratedSlotUnsupported { pid: RawWord },
+}
+
+/// Errors returned by [`SimCluster::restore_snapshot_actors`] when restored actor
+/// coordinates do not agree with the cluster's scheduler topology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotRestoreError {
+    /// Actor `sched_id` is outside the cluster's `0..num_schedulers` shard range.
+    SchedulerOutOfRange {
+        pid: RawWord,
+        sched_id: u16,
+        num_schedulers: usize,
+    },
+    /// Actor `pid` does not match its `(sched_id, generation, slot_idx)` coordinate.
+    PidCoordinateMismatch {
+        pid: RawWord,
+        sched_id: u16,
+        generation: u16,
+        slot_idx: u32,
+    },
+    /// Two restored actors claimed the same `(sched_id, slot_idx)` coordinate.
+    DuplicateActorSlot {
+        pid: RawWord,
+        sched_id: u16,
+        slot_idx: u32,
+    },
 }
 
 /// Serializable subset of [`dreamvm_core_actor::ColdSuspendedState`] preserved across boot snapshots.
@@ -14003,7 +14124,33 @@ impl SimCluster {
         &mut self,
         actors: Vec<RestoredActorInput>,
         reg_names: &[(u32, RawWord)],
-    ) {
+    ) -> Result<(), SnapshotRestoreError> {
+        let num_schedulers = self.shards.len().min(self.dir.shards.len());
+        let mut seen_slots: HashSet<(u16, u32)> = HashSet::with_capacity(actors.len());
+        for item in &actors {
+            if usize::from(item.sched_id) >= num_schedulers {
+                return Err(SnapshotRestoreError::SchedulerOutOfRange {
+                    pid: item.pid,
+                    sched_id: item.sched_id,
+                    num_schedulers,
+                });
+            }
+            if item.pid.as_pid() != Some((item.sched_id, item.generation, item.slot_idx)) {
+                return Err(SnapshotRestoreError::PidCoordinateMismatch {
+                    pid: item.pid,
+                    sched_id: item.sched_id,
+                    generation: item.generation,
+                    slot_idx: item.slot_idx,
+                });
+            }
+            if !seen_slots.insert((item.sched_id, item.slot_idx)) {
+                return Err(SnapshotRestoreError::DuplicateActorSlot {
+                    pid: item.pid,
+                    sched_id: item.sched_id,
+                    slot_idx: item.slot_idx,
+                });
+            }
+        }
         type SnapshotSlotCoord = (u16, u32, u16, Option<(u32, u32, u8)>);
         let live_slots: Vec<SnapshotSlotCoord> = actors
             .iter()
@@ -14013,7 +14160,7 @@ impl SimCluster {
         let lit_snap = self.code_server.literal_pool().snapshot();
 
         for item in actors {
-            let sched_idx = (item.sched_id as usize) % self.shards.len();
+            let sched_idx = usize::from(item.sched_id);
             let shard = &mut self.shards[sched_idx];
             shard.register_active_slot(item.slot_idx);
 
@@ -14138,6 +14285,7 @@ impl SimCluster {
                 *slot_mut = Some(actor);
             }
         }
+        Ok(())
     }
 
     #[inline]
@@ -14403,7 +14551,21 @@ impl SimCluster {
     /// Whether a host-spawned process has exited and left its record.
     #[must_use]
     pub fn has_completed_record(&self, pid: RawWord) -> bool {
-        self.results.lock().unwrap().get(pid).is_some()
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pid)
+            .is_some()
+    }
+
+    /// Whether a host-spawned process has exited, left its record, and finished its
+    /// post-exit subsystem hooks so external waiters may wake safely.
+    #[must_use]
+    pub fn is_completed_waiter_ready(&self, pid: RawWord) -> bool {
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_waiter_ready(pid)
     }
 
     /// Removes and returns the exit record of a host-spawned process.
@@ -15396,7 +15558,6 @@ struct PoolWorkerSpawner {
     beam_factory: Arc<RwLock<Option<CustomBeamFactory>>>,
     factory_version: Arc<AtomicU64>,
     halt_status: Arc<AtomicI64>,
-    target_actor: Arc<AtomicU64>,
     done_pair: Arc<(Mutex<()>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     results: SharedCompletedRecords,
@@ -15425,7 +15586,6 @@ impl PoolWorkerSpawner {
         let factory_c = Arc::clone(&self.beam_factory);
         let factory_ver_c = Arc::clone(&self.factory_version);
         let halt_c = Arc::clone(&self.halt_status);
-        let target_c = Arc::clone(&self.target_actor);
         let done_c = Arc::clone(&self.done_pair);
         let atoms_c = Arc::clone(&self.atoms);
         let ring_c = Arc::clone(&self.flight_ring);
@@ -15448,6 +15608,7 @@ impl PoolWorkerSpawner {
                         Some(Arc::clone(&results_c)),
                     )
                 });
+                shard.done_pair = Some(Arc::clone(&done_c));
                 shard.code_publication = Some(CodePublication {
                     latest: Arc::clone(&latest_cs_c),
                     version: Arc::clone(&cs_ver_c),
@@ -15513,7 +15674,6 @@ impl PoolWorkerSpawner {
                         }
                     }
 
-                    let prev_terminated = shard.terminated_count;
                     let stepped = shard.step_one_turn_with(
                         reduction_budget,
                         local_runner
@@ -15536,20 +15696,6 @@ impl PoolWorkerSpawner {
                         let _g = done_c.0.lock().unwrap_or_else(|e| e.into_inner());
                         done_c.1.notify_all();
                         continue;
-                    }
-
-                    if shard.terminated_count != prev_terminated {
-                        let tgt = target_c.load(Ordering::Acquire);
-                        if tgt != 0
-                            && results_c
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(RawWord(tgt))
-                                .is_some()
-                        {
-                            let _g = done_c.0.lock().unwrap_or_else(|e| e.into_inner());
-                            done_c.1.notify_all();
-                        }
                     }
 
                     let needs_code_service = !shard.autoload_waiters.is_empty()
@@ -15682,7 +15828,6 @@ pub struct MultiSchedulerPool {
     beam_factory: Arc<RwLock<Option<CustomBeamFactory>>>,
     factory_version: Arc<AtomicU64>,
     halt_status: Arc<AtomicI64>,
-    target_actor: Arc<AtomicU64>,
     done_pair: Arc<(Mutex<()>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     results: SharedCompletedRecords,
@@ -15715,7 +15860,6 @@ impl MultiSchedulerPool {
         let beam_factory: Arc<RwLock<Option<CustomBeamFactory>>> = Arc::new(RwLock::new(None));
         let factory_version = Arc::new(AtomicU64::new(0));
         let halt_status = Arc::new(AtomicI64::new(NO_HALT_STATUS));
-        let target_actor = Arc::new(AtomicU64::new(0));
         let done_pair = Arc::new((Mutex::new(()), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let results: SharedCompletedRecords = Arc::default();
@@ -15734,7 +15878,6 @@ impl MultiSchedulerPool {
             beam_factory: Arc::clone(&beam_factory),
             factory_version: Arc::clone(&factory_version),
             halt_status: Arc::clone(&halt_status),
-            target_actor: Arc::clone(&target_actor),
             done_pair: Arc::clone(&done_pair),
             shutdown: Arc::clone(&shutdown),
             results: Arc::clone(&results),
@@ -15772,7 +15915,6 @@ impl MultiSchedulerPool {
             beam_factory,
             factory_version,
             halt_status,
-            target_actor,
             done_pair,
             shutdown,
             results,
@@ -15806,7 +15948,6 @@ impl MultiSchedulerPool {
         let beam_factory: Arc<RwLock<Option<CustomBeamFactory>>> = Arc::new(RwLock::new(None));
         let factory_version = Arc::new(AtomicU64::new(0));
         let halt_status = Arc::new(AtomicI64::new(NO_HALT_STATUS));
-        let target_actor = Arc::new(AtomicU64::new(0));
         let done_pair = Arc::new((Mutex::new(()), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -15817,6 +15958,7 @@ impl MultiSchedulerPool {
                 eager_workers.push(idx);
             }
             shard.results = Some(Arc::clone(&results));
+            shard.done_pair = Some(Arc::clone(&done_pair));
             initial_shards.push(Mutex::new(Some(shard)));
         }
 
@@ -15834,7 +15976,6 @@ impl MultiSchedulerPool {
             beam_factory: Arc::clone(&beam_factory),
             factory_version: Arc::clone(&factory_version),
             halt_status: Arc::clone(&halt_status),
-            target_actor: Arc::clone(&target_actor),
             done_pair: Arc::clone(&done_pair),
             shutdown: Arc::clone(&shutdown),
             results: Arc::clone(&results),
@@ -15874,7 +16015,6 @@ impl MultiSchedulerPool {
             beam_factory,
             factory_version,
             halt_status,
-            target_actor,
             done_pair,
             shutdown,
             results,
@@ -15929,28 +16069,28 @@ impl MultiSchedulerPool {
     /// Blocks the caller (without busy-spinning) until `pid` finishes, `erlang:halt` fires, or
     /// `timeout` elapses. Returns `true` if `pid` finished or `halt_status` became `Some`.
     pub fn wait_for_target_or_halt(&self, pid: RawWord, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        self.target_actor.store(pid.0, Ordering::Release);
+        let deadline = Instant::now().checked_add(timeout);
         let mut guard = self.done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
-        let done = loop {
-            if self.halt_status().is_some() || self.has_completed_record(pid) {
-                break true;
+        loop {
+            if self.halt_status().is_some() || self.is_completed_waiter_ready(pid) {
+                return true;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                break false;
-            }
-            let wait = (deadline - now).min(Duration::from_millis(20));
+            let wait = if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                (deadline - now).min(Duration::from_millis(20))
+            } else {
+                Duration::from_millis(20)
+            };
             let (g, _) = self
                 .done_pair
                 .1
                 .wait_timeout(guard, wait)
                 .unwrap_or_else(|e| e.into_inner());
             guard = g;
-        };
-        drop(guard);
-        self.target_actor.store(0, Ordering::Release);
-        done
+        }
     }
 
     /// Parks the caller in daemon mode until `erlang:halt` (`Some(code)`) or `stop_flag` (`None`).
@@ -16394,7 +16534,21 @@ impl MultiSchedulerPool {
     /// Whether a host-spawned process has exited and left its record.
     #[must_use]
     pub fn has_completed_record(&self, pid: RawWord) -> bool {
-        self.results.lock().unwrap().get(pid).is_some()
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pid)
+            .is_some()
+    }
+
+    /// Whether a host-spawned process has exited, left its record, and finished its
+    /// post-exit subsystem hooks so external waiters may wake safely.
+    #[must_use]
+    pub fn is_completed_waiter_ready(&self, pid: RawWord) -> bool {
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_waiter_ready(pid)
     }
 
     /// Removes and returns the exit record of a host-spawned process.
@@ -17852,6 +18006,7 @@ mod completed_record_tests {
                 exit_reason: reason,
                 total_reds: 0,
             },
+            true,
         );
         assert!(kept.is_none(), "a watched pid keeps its record");
 
@@ -17859,6 +18014,699 @@ mod completed_record_tests {
         assert!(
             unlocked.load(Ordering::SeqCst),
             "the resource destructor ran while the results lock was held"
+        );
+    }
+}
+
+#[cfg(test)]
+mod core_vm_hardening_tests {
+    use super::*;
+    use dreamvm_core_actor::io_port_driver::PortNotice;
+    use dreamvm_core_actor::{
+        AsyncActorBody, AsyncPoll, AsyncTurnCtx, CoreSubsystemHooks, MailboxQueue, TurnKind,
+    };
+    use dreamvm_core_code::{CallFrame, CodeModule, NUM_F_REGS};
+    use dreamvm_core_heap::RegionOwner;
+    use std::sync::atomic::AtomicBool;
+
+    struct WaitMsgBody {
+        ret: i64,
+    }
+
+    impl AsyncActorBody for WaitMsgBody {
+        fn poll_turn(&mut self, ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
+            if ctx.mailbox.unread_len(0) > 0 {
+                AsyncPoll::Ready(RawWord::small(self.ret))
+            } else {
+                AsyncPoll::WaitRecv
+            }
+        }
+    }
+
+    struct ReadyBody {
+        ret: i64,
+    }
+
+    impl AsyncActorBody for ReadyBody {
+        fn poll_turn(&mut self, _ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
+            AsyncPoll::Ready(RawWord::small(self.ret))
+        }
+    }
+
+    /// Two concurrent callers waiting on distinct watched PIDs must not clobber
+    /// each other's wake target, and `Duration::MAX` must not overflow `Instant`.
+    #[test]
+    fn wait_for_target_or_halt_supports_concurrent_waiters_and_max_duration() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let pool = Arc::new(MultiSchedulerPool::new(
+            2,
+            Arc::new(CodeServer::new()),
+            Arc::clone(&atoms),
+            4000,
+        ));
+        let pid_a = pool.spawn_rust_async(Box::new(WaitMsgBody { ret: 11 }));
+        let pid_b = pool.spawn_rust_async(Box::new(WaitMsgBody { ret: 22 }));
+        let ready = Arc::new(std::sync::Barrier::new(3));
+
+        let t_a = {
+            let pool = Arc::clone(&pool);
+            let ready = Arc::clone(&ready);
+            std::thread::spawn(move || {
+                ready.wait();
+                pool.wait_for_target_or_halt(pid_a, Duration::from_secs(5))
+            })
+        };
+        let t_b = {
+            let pool = Arc::clone(&pool);
+            let ready = Arc::clone(&ready);
+            std::thread::spawn(move || {
+                ready.wait();
+                pool.wait_for_target_or_halt(pid_b, Duration::MAX)
+            })
+        };
+
+        ready.wait();
+        // Let both threads enter `wait_for_target_or_halt`, then finish `pid_a` before `pid_b`.
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(pool.dir.send_signal(
+            pid_a,
+            SignalEnvelope::Message {
+                from: RawWord::NIL,
+                payload: DetachedTerm::immediate(RawWord::small(1)),
+            },
+        ));
+        assert!(t_a.join().unwrap(), "waiter A must wake when pid_a exits");
+        let rec_a = pool.take_completed_record(pid_a).expect("pid_a record");
+        assert!(matches!(
+            rec_a.normal_return,
+            Some(DetachedTerm::Immediate(w)) if w == RawWord::small(11)
+        ));
+
+        assert!(pool.dir.send_signal(
+            pid_b,
+            SignalEnvelope::Message {
+                from: RawWord::NIL,
+                payload: DetachedTerm::immediate(RawWord::small(2)),
+            },
+        ));
+        assert!(
+            t_b.join().unwrap(),
+            "waiter B must wake promptly without clobbering or Duration::MAX panic"
+        );
+        let rec_b = pool.take_completed_record(pid_b).expect("pid_b record");
+        assert!(matches!(
+            rec_b.normal_return,
+            Some(DetachedTerm::Immediate(w)) if w == RawWord::small(22)
+        ));
+    }
+
+    /// Watched completion records and waiter wakeups must only become observable
+    /// after directory liveness ends and port/table/owner-resource teardown finishes.
+    #[test]
+    fn terminate_actor_and_undef_spawn_complete_teardown_before_waking_waiter() {
+        struct ExitOrderHooks {
+            target: AtomicU64,
+            ports_closed: AtomicBool,
+            tables_released: AtomicBool,
+            resources_released: AtomicBool,
+        }
+
+        impl CoreSubsystemHooks for ExitOrderHooks {
+            fn on_exit_close_ports(
+                &self,
+                dead_pid: RawWord,
+                _reason: &DetachedTerm,
+            ) -> Vec<PortNotice> {
+                if dead_pid.0 == self.target.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                    self.ports_closed.store(true, Ordering::Release);
+                }
+                Vec::new()
+            }
+
+            fn on_exit_release_tables(&self, dead_pid: RawWord) {
+                if dead_pid.0 == self.target.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                    self.tables_released.store(true, Ordering::Release);
+                }
+            }
+
+            fn on_exit_owner_resources(&self, dead_pid: RawWord, _reason: &DetachedTerm) {
+                if dead_pid.0 == self.target.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                    self.resources_released.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let pool =
+            MultiSchedulerPool::new(1, Arc::new(CodeServer::new()), Arc::clone(&atoms), 4000);
+        let hooks = Arc::new(ExitOrderHooks {
+            target: AtomicU64::new(0),
+            ports_closed: AtomicBool::new(false),
+            tables_released: AtomicBool::new(false),
+            resources_released: AtomicBool::new(false),
+        });
+        pool.dir
+            .set_subsystems(Some(Arc::clone(&hooks) as Arc<dyn CoreSubsystemHooks>));
+
+        // Spawn a waiting actor so we can record its exact pid into `hooks.target` before exit.
+        let pid = pool.spawn_rust_async(Box::new(WaitMsgBody { ret: 99 }));
+        hooks.target.store(pid.0, Ordering::Release);
+        assert!(pool.dir.send_signal(
+            pid,
+            SignalEnvelope::Message {
+                from: RawWord::NIL,
+                payload: DetachedTerm::immediate(RawWord::small(0)),
+            },
+        ));
+
+        assert!(pool.wait_for_target_or_halt(pid, Duration::from_secs(5)));
+        assert!(
+            !pool.dir.is_alive(pid),
+            "process must not still appear alive once wait_for_target_or_halt returns"
+        );
+        assert!(hooks.ports_closed.load(Ordering::Acquire));
+        assert!(hooks.tables_released.load(Ordering::Acquire));
+        assert!(hooks.resources_released.load(Ordering::Acquire));
+
+        // Early spawn-failure (`undef`) path must also end directory liveness before publication.
+        let undef_pid = pool.spawn_beam_mfa("nonexistent_mod_xyz", "missing_fun", &[]);
+        assert!(pool.wait_for_target_or_halt(undef_pid, Duration::from_secs(5)));
+        assert!(
+            !pool.dir.is_alive(undef_pid),
+            "failed undef spawn must not appear alive once wait_for_target_or_halt returns"
+        );
+
+        // Quick ready actor smoke check.
+        let quick = pool.spawn_rust_async(Box::new(ReadyBody { ret: 7 }));
+        assert!(pool.wait_for_target_or_halt(quick, Duration::from_secs(5)));
+        assert!(!pool.dir.is_alive(quick));
+    }
+
+    /// `wait_for_target_or_halt` must not return before `on_actor_exit` finishes (neither via
+    /// Condvar wakeup nor via the 20 ms timeout poll), while `on_actor_exit` itself still
+    /// observes `has_completed_record(pid) == true`.
+    #[test]
+    fn wait_for_target_or_halt_blocks_until_on_actor_exit_finishes_while_hook_sees_record() {
+        struct SlowExitHook {
+            pool: std::sync::OnceLock<Arc<MultiSchedulerPool>>,
+            target: AtomicU64,
+            saw_record: AtomicBool,
+            hook_finished: AtomicBool,
+        }
+
+        impl CoreSubsystemHooks for SlowExitHook {
+            fn on_actor_exit(
+                &self,
+                dead_pid: RawWord,
+                _reason_atom: u32,
+                _reason: &DetachedTerm,
+                _seq_token: Option<&dreamvm_core_actor::DetachedSeqTraceToken>,
+            ) {
+                if dead_pid.0 == self.target.load(Ordering::Acquire) {
+                    if let Some(pool) = self.pool.get() {
+                        self.saw_record
+                            .store(pool.has_completed_record(dead_pid), Ordering::Release);
+                    }
+                    // Exceed the 20ms `wait_timeout` poll interval so both the Condvar
+                    // wake path and the periodic poll path are exercised.
+                    std::thread::sleep(Duration::from_millis(60));
+                    self.hook_finished.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let pool = Arc::new(MultiSchedulerPool::new(
+            1,
+            Arc::new(CodeServer::new()),
+            Arc::clone(&atoms),
+            4000,
+        ));
+        let hooks = Arc::new(SlowExitHook {
+            pool: std::sync::OnceLock::new(),
+            target: AtomicU64::new(0),
+            saw_record: AtomicBool::new(false),
+            hook_finished: AtomicBool::new(false),
+        });
+        let _ = hooks.pool.set(Arc::clone(&pool));
+        pool.dir
+            .set_subsystems(Some(Arc::clone(&hooks) as Arc<dyn CoreSubsystemHooks>));
+
+        let pid = pool.spawn_rust_async(Box::new(WaitMsgBody { ret: 123 }));
+        hooks.target.store(pid.0, Ordering::Release);
+        assert!(pool.dir.send_signal(
+            pid,
+            SignalEnvelope::Message {
+                from: RawWord::NIL,
+                payload: DetachedTerm::immediate(RawWord::small(1)),
+            },
+        ));
+
+        assert!(pool.wait_for_target_or_halt(pid, Duration::from_secs(5)));
+        assert!(
+            hooks.hook_finished.load(Ordering::Acquire),
+            "wait_for_target_or_halt returned before on_actor_exit finished"
+        );
+        assert!(
+            hooks.saw_record.load(Ordering::Acquire),
+            "on_actor_exit must still observe has_completed_record(pid) == true"
+        );
+        pool.dir.set_subsystems(None);
+    }
+
+    /// `SimCluster::restore_snapshot_actors` rejects out-of-range `sched_id`,
+    /// mismatched PID coordinates, and duplicate `(sched_id, slot_idx)` entries instead of
+    /// silently wrapping shards or double-counting live slots.
+    #[test]
+    fn restore_snapshot_actors_rejects_out_of_range_scheduler_and_pid_mismatch() {
+        let mut sim = SimCluster::new(1, 0);
+        let module = Arc::new(CodeModule::new(1, &[], vec![], &[], 0));
+        let make_actor = |sched_id: u16, slot_idx: u32, pid: RawWord| RestoredActorInput {
+            sched_id,
+            slot_idx,
+            generation: 0,
+            initial_call: None,
+            pid,
+            status: ActorStatus::WaitingRecv,
+            trap_exit: false,
+            gates: 0,
+            pc: 0,
+            reds: 4000,
+            total_reds: 0,
+            timer_remaining_ms: None,
+            reply_alias_token: 0,
+            msg_head: 0,
+            save_cursor: 0,
+            x: [RawWord::NIL; 6],
+            y_top: 0,
+            x_live: 0,
+            x_ext: Vec::new(),
+            old_space: dreamvm_core_heap::region::OldSpace::Owned(Vec::new_in(OriginAlloc::new())),
+            bins: Vec::new(),
+            cold_carriers: Vec::new(),
+            group_leader: RawWord::NIL,
+            process_dict: Vec::new(),
+            mailbox_entries: Vec::new(),
+            mailbox_markers: [dreamvm_core_actor::RecvMarkerSlot::default();
+                dreamvm_core_actor::RECV_MARKER_SLOTS],
+            mailbox_unread_count: 0,
+            mailbox_prio_count: 0,
+            monitors: Vec::new(),
+            links: Vec::new(),
+            module: Arc::clone(&module),
+            active_mod_id: 0,
+            call_frames: Vec::new(),
+            catch_frames: Vec::new(),
+            saved_words: Vec::new(),
+            cold_meta: None,
+        };
+
+        // 1. Out-of-range scheduler ID (`sched_id == 2` on a 1-shard cluster).
+        let bad_sched_pid = RawWord::local_pid(2, 0, 1);
+        let err = sim
+            .restore_snapshot_actors(vec![make_actor(2, 1, bad_sched_pid)], &[])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SnapshotRestoreError::SchedulerOutOfRange {
+                pid: bad_sched_pid,
+                sched_id: 2,
+                num_schedulers: 1,
+            }
+        );
+        assert_eq!(sim.dir.live_actors.load(Ordering::Acquire), 0);
+
+        // 2. PID coordinate disagrees with `(sched_id, generation, slot_idx)`.
+        let wrong_pid = RawWord::local_pid(0, 0, 99);
+        let err = sim
+            .restore_snapshot_actors(vec![make_actor(0, 1, wrong_pid)], &[])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SnapshotRestoreError::PidCoordinateMismatch {
+                pid: wrong_pid,
+                sched_id: 0,
+                generation: 0,
+                slot_idx: 1,
+            }
+        );
+        assert_eq!(sim.dir.live_actors.load(Ordering::Acquire), 0);
+
+        // 3. Duplicate `(sched_id, slot_idx)` with distinct generations must be rejected.
+        let pid_gen0 = RawWord::local_pid(0, 0, 1);
+        let pid_gen1 = RawWord::local_pid(0, 1, 1);
+        let mut second = make_actor(0, 1, pid_gen1);
+        second.generation = 1;
+        let err = sim
+            .restore_snapshot_actors(vec![make_actor(0, 1, pid_gen0), second], &[])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SnapshotRestoreError::DuplicateActorSlot {
+                pid: pid_gen1,
+                sched_id: 0,
+                slot_idx: 1,
+            }
+        );
+        assert_eq!(sim.dir.live_actors.load(Ordering::Acquire), 0);
+    }
+
+    /// `{abs, true}` BIF timers due at or before `now_ms` fire inline even
+    /// when `clock_ms > 0`, and `process_info/2` validates items before cross-process routing.
+    #[test]
+    fn abs_bif_timer_inline_expiry_and_process_info_upfront_validation() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            2,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        dir.seed_virtual_clock_ms(500);
+        let (_, self_pid, _) = dir.reserve_pid_local_or_round_robin(0);
+        let (_, other_pid, _) = dir.reserve_pid_local_or_round_robin(1);
+
+        let mut heap = RegionOwner::with_capacity(256, 0);
+        let module = CodeModule::new(1, &[], vec![], &[], 0);
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(500);
+        let mut outbox = Vec::new();
+        let mut call_frames = Vec::new_in(OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(OriginAlloc::new());
+        let mut saved_words = Vec::new_in(OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut active_mod_id = 0u32;
+        let mut young_stack_watermark = 0usize;
+        let mut gc_reductions = 0u32;
+        let mut ic_table = [];
+        let mut gates = 0u32;
+        let mut trap_exit = false;
+        let mut links = Vec::new_in(OriginAlloc::new());
+        let mut events = Vec::new();
+
+        let mut env = InterpTurnEnv {
+            self_pid,
+            raising_bif: None,
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reductions,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: &module,
+            active_mod_id: &mut active_mod_id,
+            code_server: None,
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut young_stack_watermark,
+            ic_table: &mut ic_table,
+        };
+        let mut kctx = KernelTurnCtx {
+            dir: &dir,
+            events: &mut events,
+            terminate_self: None,
+            trap_exit: &mut trap_exit,
+            links: &mut links,
+            monitored_by: &[],
+            gates: &mut gates,
+            default_young_cap: 256,
+            default_old_cap: 0,
+            total_reds_base: 0,
+            turn_budget: 4000,
+            answering_for_rust_home: false,
+        };
+
+        // Build `[{abs, true}]`.
+        let abs_opt = alloc_tuple_gc(
+            &mut env,
+            &[RawWord::atom(atoms.intern("abs")), RawWord::atom(ATOM_TRUE)],
+        );
+        let opts_list = alloc_cons_gc(&mut env, abs_opt, RawWord::nil());
+        let start_ms = dreamvm_core_heap::clock::MONOTONIC_START_NS / 1_000_000;
+
+        // 1. Absolute deadline at `start_ms + 400` (`clock_ms = 400 <= now_ms = 500`):
+        //    must fire inline immediately despite `clock_ms != 0`.
+        env.regs[0] = RawWord::small(start_ms + 400);
+        env.regs[1] = other_pid;
+        env.regs[2] = RawWord::small(42);
+        env.regs[3] = opts_list;
+        let _tref_due = eval_start_or_send_timer_bif(&mut env, &mut kctx, 0, 4000, false, 4)
+            .expect("due abs timer must succeed");
+        let other_slot = dir.slot_for_pid(other_pid).expect("other slot");
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        other_slot.drain_into(&mut drained);
+        assert_eq!(
+            drained.len(),
+            1,
+            "already-due positive {{abs, true}} timer must expire inline"
+        );
+
+        // 2. Future absolute deadline at `start_ms + 600` (`clock_ms = 600 > now_ms = 500`):
+        //    must NOT expire inline.
+        env.regs[0] = RawWord::small(start_ms + 600);
+        env.regs[1] = other_pid;
+        env.regs[2] = RawWord::small(43);
+        env.regs[3] = opts_list;
+        let _tref_future = eval_start_or_send_timer_bif(&mut env, &mut kctx, 0, 4000, false, 4)
+            .expect("future abs timer must succeed");
+        drained.clear();
+        other_slot.drain_into(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "future {{abs, true}} timer must not expire inline"
+        );
+
+        // 3. `process_info/2` targeting live `other_pid` with an unknown item atom must
+        //    raise `badarg` immediately without parking or routing a signal to `other_pid`.
+        env.regs[0] = other_pid;
+        env.regs[1] = RawWord::atom(atoms.intern("definitely_not_a_process_info_item"));
+        let mut r = 4000u32;
+        let pi_res = eval_process_info(&mut env, &mut kctx, 0, &mut r, 2);
+        assert!(
+            matches!(pi_res, Err(Err(out)) if out.kind == TurnKind::Fault),
+            "invalid process_info/2 item on live target must raise badarg upfront, got {pi_res:?}"
+        );
+        assert!(
+            kctx.events.is_empty(),
+            "invalid process_info/2 must not enqueue a cross-process request signal"
+        );
+    }
+
+    /// `notify_literal_area_collector` retains undelivered notice debt when
+    /// `route_signal` refuses delivery and delivers the owed `copy_literals` notice later.
+    #[test]
+    fn notify_literal_area_collector_retains_debt_when_routing_fails() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut cs = CodeServer::new();
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let (_, from_pid, _) = dir.reserve_pid_local_or_round_robin(0);
+
+        // Load a real `.beam` module twice and purge the old version so `literal_pool`
+        // retires its literal area and owes a `copy_literals` notification.
+        let m1 =
+            dreamvm_core_code::beam_loader::load_beam_module(crate::DREAMVM_USER_IO_BEAM, &atoms)
+                .expect("load user_io v1");
+        let mod_atom = m1.name_atom;
+        let _ = cs.register_module(m1);
+        let m2 =
+            dreamvm_core_code::beam_loader::load_beam_module(crate::DREAMVM_USER_IO_BEAM, &atoms)
+                .expect("load user_io v2");
+        let _ = cs.register_module(m2);
+        let _ = cs.purge(mod_atom, |_| 0);
+
+        // Point `literal_area_collector` at an unallocated/dead pid so `route_signal` returns false.
+        let dead_collector = RawWord::local_pid(0, 77, 999);
+        let _ = cs.literal_area_collector.set(dead_collector);
+        let mut shard = SchedulerShard::new(
+            0,
+            0,
+            Arc::clone(&dir),
+            Arc::new(cs),
+            Arc::clone(&atoms),
+            None,
+        );
+        shard.notify_literal_area_collector(from_pid);
+        assert_eq!(
+            dir.pending_literal_collector_notices(),
+            1,
+            "refused collector notice must be retained on PidSlotDirectory"
+        );
+
+        // Now point a fresh shard sharing `dir` at a live collector pid and retry.
+        let (_, live_collector, _) = dir.reserve_pid_local_or_round_robin(0);
+        let cs_live = CodeServer::new();
+        let _ = cs_live.literal_area_collector.set(live_collector);
+        let mut shard_live = SchedulerShard::new(
+            0,
+            0,
+            Arc::clone(&dir),
+            Arc::new(cs_live),
+            Arc::clone(&atoms),
+            None,
+        );
+        shard_live.notify_literal_area_collector(from_pid);
+        assert_eq!(
+            dir.pending_literal_collector_notices(),
+            0,
+            "retained notice debt must clear once delivered"
+        );
+        let slot = dir.slot_for_pid(live_collector).expect("collector slot");
+        let mut inbox = Vec::new_in(OriginAlloc::new());
+        slot.drain_into(&mut inbox);
+        assert_eq!(inbox.len(), 1);
+        let expected_atom = RawWord::atom(atoms.intern("copy_literals"));
+        assert!(matches!(
+            &inbox[0],
+            SignalEnvelope::Message {
+                payload: DetachedTerm::Immediate(w),
+                ..
+            } if *w == expected_atom
+        ));
+    }
+
+    /// Tail BIF returns restoring a cross-module caller must select the CoW
+    /// debug-instrumented caller module when `DEBUG_BREAK` is active.
+    #[test]
+    fn tail_bif_return_restores_cow_debug_caller_image_when_debug_break_is_active() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut cs = CodeServer::new();
+        let caller_loaded =
+            dreamvm_core_code::beam_loader::load_beam_module(crate::DREAMVM_USER_IO_BEAM, &atoms)
+                .expect("load user_io fixture");
+        let caller_mod_atom = caller_loaded.name_atom;
+        let first_line = *caller_loaded
+            .executable_lines()
+            .first()
+            .expect("fixture has line table");
+        let _ = cs.register_module(caller_loaded);
+        let caller_mod_id = cs.active_id_of(caller_mod_atom).expect("caller mod id");
+        cs.set_cow_line_breakpoint(caller_mod_atom, first_line, true)
+            .expect("arm CoW line breakpoint");
+
+        let callee_atom = atoms.intern("tail_callee");
+        let callee_mod = CodeModule::new(callee_atom, &[], vec![], &[], 0);
+        let _ = cs.register_module(callee_mod);
+        let callee_mod_id = cs.active_id_of(callee_atom).expect("callee mod id");
+        let plain_caller_ptr = cs.get_by_id(caller_mod_id).unwrap() as *const CodeModule;
+        let inst_caller_ptr =
+            cs.instrumented_ref_for_mod_id(caller_mod_id)
+                .expect("CoW instrumented caller image") as *const CodeModule;
+        assert_ne!(plain_caller_ptr, inst_caller_ptr);
+
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut call_frames = Vec::new_in(OriginAlloc::new());
+        call_frames.push(CallFrame {
+            ret_pc: 0,
+            caller_mod_id,
+            ret_dst: dreamvm_core_code::CALL_FRAME_BEAM_MARKER,
+            saved_base: 0,
+            saved_count: 0,
+        });
+        let mut catch_frames = Vec::new_in(OriginAlloc::new());
+        let mut saved_words = Vec::new_in(OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut active_mod_id = callee_mod_id;
+        let mut young_stack_watermark = 0usize;
+        let mut gc_reductions = 0u32;
+        let mut ic_table = [];
+        let mut gates = gate_bits::DEBUG_BREAK;
+        let mut trap_exit = false;
+        let mut links = Vec::new_in(OriginAlloc::new());
+        let mut events = Vec::new();
+
+        let mut env = InterpTurnEnv {
+            self_pid: RawWord::local_pid(0, 0, 1),
+            raising_bif: None,
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reductions,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: cs.get_by_id(callee_mod_id).unwrap(),
+            active_mod_id: &mut active_mod_id,
+            code_server: Some(&cs),
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut young_stack_watermark,
+            ic_table: &mut ic_table,
+        };
+        let mut kctx = KernelTurnCtx {
+            dir: &dir,
+            events: &mut events,
+            terminate_self: None,
+            trap_exit: &mut trap_exit,
+            links: &mut links,
+            monitored_by: &[],
+            gates: &mut gates,
+            default_young_cap: 64,
+            default_old_cap: 0,
+            total_reds_base: 0,
+            turn_budget: 4000,
+            answering_for_rust_home: false,
+        };
+        let mut r = 4000u32;
+        let next_pc = crate::beam_ops::finish_bif_call_return(
+            &mut env,
+            0,
+            &mut r,
+            RawWord::atom(ATOM_OK),
+            true,
+            Some(&mut kctx),
+        )
+        .expect("tail BIF return should jump to caller ret_pc");
+        assert_eq!(next_pc, Some(0));
+        assert_eq!(*env.active_mod_id, caller_mod_id);
+        assert_eq!(
+            env.module as *const CodeModule, inst_caller_ptr,
+            "tail BIF return with DEBUG_BREAK must restore the CoW debug caller image"
         );
     }
 }

@@ -1524,6 +1524,49 @@ mod tests {
     }
 
     #[test]
+    fn audit_sink_can_query_atom_table_during_try_intern_refusal_without_deadlock() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReentrantAtomSink {
+            atoms: OnceLock<Arc<AtomTable>>,
+            observed_count: AtomicUsize,
+        }
+
+        impl AuditSink for ReentrantAtomSink {
+            fn record(&self, _record: AuditRecord) {
+                if let Some(atoms) = self.atoms.get() {
+                    let ok_id = atoms.lookup("ok").expect("ok atom exists");
+                    assert_eq!(atoms.resolve(ok_id).as_deref(), Some("ok"));
+                    let c = atoms.count();
+                    assert!(c >= atoms.frozen_len());
+                    self.observed_count.store(c, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let sink = Arc::new(ReentrantAtomSink {
+            atoms: OnceLock::new(),
+            observed_count: AtomicUsize::new(0),
+        });
+        let mut config =
+            IsolateConfig::default().with_audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>);
+        config.memory_quota.max_total_bytes = 64;
+        let vm = VmIsolate::new_sandboxed_isolate(config).unwrap();
+        let atoms = Arc::clone(vm.atoms());
+        let _ = sink.atoms.set(Arc::clone(&atoms));
+
+        // Exceed `max_total_bytes` via `try_intern` so `try_charge_atom_bytes` emits
+        // `MemoryHardRefusal` synchronously into `ReentrantAtomSink::record`.
+        let long_name = "a".repeat(200);
+        assert!(atoms.try_intern(&long_name).is_err());
+        assert!(
+            sink.observed_count.load(Ordering::SeqCst) >= atoms.frozen_len(),
+            "audit sink must observe AtomTable reads without deadlocking"
+        );
+    }
+
+    #[test]
     fn a_cbor_audit_frame_holds_only_the_isolate_and_the_event() {
         let sink = CborVecAuditSink::new();
         let record = AuditRecord {

@@ -441,7 +441,11 @@ fn monitor_term(
         env.saved_words[base] = alloc_cons_gc(env, item, tail);
     };
     if let Some((off, on)) = spec.long_message_queue {
-        let inner = alloc_tuple_gc(env, &[small(off), small(on)]);
+        let off_w = crate::beam_ops::alloc_u64_gc(env, off);
+        env.saved_words.push(off_w);
+        let on_w = crate::beam_ops::alloc_u64_gc(env, on);
+        let off_w = env.saved_words.pop().unwrap_or(off_w);
+        let inner = alloc_tuple_gc(env, &[off_w, on_w]);
         let t = alloc_tuple_gc(
             env,
             &[RawWord::atom(atoms.intern("long_message_queue")), inner],
@@ -454,7 +458,8 @@ fn monitor_term(
         ("large_heap", spec.large_heap),
     ] {
         if value != 0 {
-            let t = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern(name)), small(value)]);
+            let value_w = crate::beam_ops::alloc_u64_gc(env, value);
+            let t = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern(name)), value_w]);
             push(env, t);
         }
     }
@@ -546,14 +551,16 @@ pub(crate) fn report_gc_event(dir: &PidSlotDirectory, atoms: &AtomTable, event: 
         "old_heap_size",
         "heap_size",
     ];
-    let sizes = SIZE_KEYS.into_iter().zip(event.sizes.map(small));
     if let Some(ms) = event.long_gc {
         let receivers = monitor_receivers(dir, |_, m| m.long_gc != 0 && ms > m.long_gc);
         if !receivers.is_empty() {
             let mut scratch = Scratch::new();
-            let pairs: Vec<_> = core::iter::once(("timeout", small(ms)))
-                .chain(sizes.clone())
-                .collect();
+            let timeout_w = scratch.u64(ms);
+            let mut pairs = Vec::with_capacity(SIZE_KEYS.len() + 1);
+            pairs.push(("timeout", timeout_w));
+            for (k, v) in SIZE_KEYS.into_iter().zip(event.sizes) {
+                pairs.push((k, scratch.u64(v)));
+            }
             let info = property_list(&mut scratch, atoms, &pairs);
             let message = monitor_message(scratch, atoms, event.pid, "long_gc", info);
             send_monitor_event(dir, event.pid, receivers, message);
@@ -563,7 +570,11 @@ pub(crate) fn report_gc_event(dir: &PidSlotDirectory, atoms: &AtomTable, event: 
         let receivers = monitor_receivers(dir, |_, m| m.large_heap != 0 && words > m.large_heap);
         if !receivers.is_empty() {
             let mut scratch = Scratch::new();
-            let pairs: Vec<_> = sizes.collect();
+            let pairs: Vec<_> = SIZE_KEYS
+                .into_iter()
+                .zip(event.sizes)
+                .map(|(k, v)| (k, scratch.u64(v)))
+                .collect();
             let info = property_list(&mut scratch, atoms, &pairs);
             let message = monitor_message(scratch, atoms, event.pid, "large_heap", info);
             send_monitor_event(dir, event.pid, receivers, message);
@@ -599,10 +610,11 @@ pub(crate) fn report_long_schedule(
         ]),
         None => RawWord::atom(ATOM_UNDEFINED),
     });
+    let timeout_w = scratch.u64(ms);
     let info = property_list(
         &mut scratch,
         atoms,
-        &[("timeout", small(ms)), ("in", in_mfa), ("out", out_mfa)],
+        &[("timeout", timeout_w), ("in", in_mfa), ("out", out_mfa)],
     );
     let message = monitor_message(scratch, atoms, pid, "long_schedule", info);
     send_monitor_event(dir, pid, receivers, message);
@@ -1107,8 +1119,216 @@ fn clear_session_on_all_processes(
     }
 }
 
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod wide_metric_tests {
+    use super::*;
+    use dreamvm_core_actor::{LocalTimerWheel, MailboxQueue, XRegFile};
+    use dreamvm_core_code::{CodeModule, NUM_F_REGS};
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_word::SMALL_MAX;
 
-fn small(n: u64) -> RawWord {
-    RawWord::small(i64::try_from(n).unwrap_or(i64::MAX))
+    fn read_word_u64(heap: &RegionOwner, w: RawWord) -> u64 {
+        if let Some(s) = w.as_small() {
+            return u64::try_from(s).expect("non-negative small integer");
+        }
+        heap.with_turn_read(w, |read, bw| {
+            let (is_neg, limbs) = dreamvm_core_heap::bigint::read_bigint_limbs(read, bw)?;
+            assert!(!is_neg, "wide metric must be a positive bigint");
+            assert_eq!(limbs.len(), 1);
+            Some(limbs[0])
+        })
+        .flatten()
+        .expect("expected positive integer")
+    }
+
+    #[test]
+    fn monitor_spec_term_and_reports_preserve_wide_u64_values() {
+        let atoms = AtomTable::with_bootstrap();
+        let above_small = (SMALL_MAX as u64) + 99;
+        let above_i64_max = (i64::MAX as u64) + 55;
+        let receiver = RawWord::local_pid(0, 0, 2);
+        let subject = RawWord::local_pid(0, 0, 1);
+
+        // 1. `monitor_spec_term` on a process heap.
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let module = CodeModule::new(1, &[], vec![], &[], 0);
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut call_frames = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut saved_words = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut active_mod_id = 0u32;
+        let mut young_stack_watermark = 0usize;
+        let mut gc_reductions = 0u32;
+        let mut ic_table = [];
+
+        let mut env = InterpTurnEnv {
+            self_pid: subject,
+            raising_bif: None,
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reductions,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: &module,
+            active_mod_id: &mut active_mod_id,
+            code_server: None,
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut young_stack_watermark,
+            ic_table: &mut ic_table,
+        };
+        let spec = SystemMonitorSpec {
+            receiver: Some(receiver),
+            long_gc: above_small,
+            long_schedule: above_i64_max,
+            large_heap: u64::MAX,
+            long_message_queue: Some((above_small, above_i64_max)),
+            busy_port: false,
+            busy_dist_port: false,
+        };
+        let term = monitor_term(&mut env, &atoms, &spec);
+        let opts_list = env
+            .heap
+            .with_turn_read(term, |r, bw| Some(r.tuple_element_1based(bw, 2)?.raw()))
+            .flatten()
+            .expect("monitor_spec_term tuple");
+        let items = crate::beam_ops::unpack_proper_list(env.heap, opts_list).expect("opts list");
+        let mut seen = std::collections::HashMap::new();
+        for item in items {
+            let [k, v] = env
+                .heap
+                .with_turn_read(item, |r, bw| {
+                    Some([
+                        r.tuple_element_1based(bw, 1)?.raw(),
+                        r.tuple_element_1based(bw, 2)?.raw(),
+                    ])
+                })
+                .flatten()
+                .expect("pair");
+            let name = atoms.resolve(k.as_atom().unwrap()).unwrap();
+            seen.insert(name, v);
+        }
+        assert_eq!(read_word_u64(env.heap, seen["long_gc"]), above_small);
+        assert_eq!(
+            read_word_u64(env.heap, seen["long_schedule"]),
+            above_i64_max
+        );
+        assert_eq!(read_word_u64(env.heap, seen["large_heap"]), u64::MAX);
+        let [off_w, on_w] = env
+            .heap
+            .with_turn_read(seen["long_message_queue"], |r, bw| {
+                Some([
+                    r.tuple_element_1based(bw, 1)?.raw(),
+                    r.tuple_element_1based(bw, 2)?.raw(),
+                ])
+            })
+            .flatten()
+            .expect("long_message_queue pair");
+        assert_eq!(read_word_u64(env.heap, off_w), above_small);
+        assert_eq!(read_word_u64(env.heap, on_w), above_i64_max);
+
+        // 2. `report_gc_event` and `report_long_schedule` on `Scratch` heap.
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let (_, recv_pid, _) = dir.reserve_pid_local_or_round_robin(0);
+        {
+            let mut reg = dir.trace_registry.lock().unwrap();
+            reg.legacy_monitor = SystemMonitorSpec {
+                receiver: Some(recv_pid),
+                long_gc: 1,
+                long_schedule: 1,
+                large_heap: 1,
+                ..SystemMonitorSpec::default()
+            };
+        }
+        report_gc_event(
+            &dir,
+            &atoms,
+            &GcEvent {
+                pid: subject,
+                long_gc: Some(above_i64_max),
+                large_heap: None,
+                sizes: [above_small, above_i64_max, 0, 1, 2, u64::MAX],
+            },
+        );
+        report_long_schedule(&dir, &atoms, subject, u64::MAX, [None, None]);
+
+        let slot = dir.slot_for_pid(recv_pid).expect("receiver slot");
+        let mut inbox = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        slot.drain_into(&mut inbox);
+        assert_eq!(inbox.len(), 2);
+
+        let mut decode_heap = RegionOwner::with_capacity(256, 0);
+        // Check `long_gc` payload values.
+        let SignalEnvelope::Message { payload: gc_pl, .. } = &inbox[0] else {
+            panic!("expected long_gc message");
+        };
+        let gc_w = gc_pl.materialize_into(&mut decode_heap);
+        let gc_info = decode_heap
+            .with_turn_read(gc_w, |r, bw| Some(r.tuple_element_1based(bw, 4)?.raw()))
+            .flatten()
+            .expect("gc info list");
+        let gc_pairs = crate::beam_ops::unpack_proper_list(&decode_heap, gc_info).unwrap();
+        let mut gc_map = std::collections::HashMap::new();
+        for p in gc_pairs {
+            let [k, v] = decode_heap
+                .with_turn_read(p, |r, bw| {
+                    Some([
+                        r.tuple_element_1based(bw, 1)?.raw(),
+                        r.tuple_element_1based(bw, 2)?.raw(),
+                    ])
+                })
+                .flatten()
+                .unwrap();
+            gc_map.insert(
+                atoms.resolve(k.as_atom().unwrap()).unwrap(),
+                read_word_u64(&decode_heap, v),
+            );
+        }
+        assert_eq!(gc_map["timeout"], above_i64_max);
+        assert_eq!(gc_map["old_heap_block_size"], above_small);
+        assert_eq!(gc_map["heap_block_size"], above_i64_max);
+        assert_eq!(gc_map["heap_size"], u64::MAX);
+
+        // Check `long_schedule` timeout value.
+        let SignalEnvelope::Message { payload: ls_pl, .. } = &inbox[1] else {
+            panic!("expected long_schedule message");
+        };
+        let ls_w = ls_pl.materialize_into(&mut decode_heap);
+        let ls_info = decode_heap
+            .with_turn_read(ls_w, |r, bw| Some(r.tuple_element_1based(bw, 4)?.raw()))
+            .flatten()
+            .expect("long_schedule info");
+        let ls_pairs = crate::beam_ops::unpack_proper_list(&decode_heap, ls_info).unwrap();
+        let timeout_v = decode_heap
+            .with_turn_read(ls_pairs[0], |r, bw| {
+                Some(r.tuple_element_1based(bw, 2)?.raw())
+            })
+            .flatten()
+            .unwrap();
+        assert_eq!(read_word_u64(&decode_heap, timeout_v), u64::MAX);
+    }
 }

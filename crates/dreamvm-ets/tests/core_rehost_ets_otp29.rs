@@ -3405,12 +3405,14 @@ fn restore_boot_snapshot_validates_inventory_limit_and_rolls_back_quota() {
         name_atom: atoms.intern(name),
         owner_pid: p1,
         access: AccessMode::Public,
+        initial_private: false,
         keypos_1based: 1,
         read_concurrency: false,
         write_concurrency: dreamvm_ets::WriteConcurrency::Off,
         compressed: false,
         decentralized_counters: false,
         heir: None,
+        fixation: Default::default(),
         rows: Vec::new(),
     };
 
@@ -4544,4 +4546,224 @@ fn update_counter_4_default_tuple_is_atomic_and_quota_checked() {
         .call(owner, "lookup", 2, |_, a| vec![tab, atom(a, "k_quota")])
         .unwrap();
     assert_eq!(rows_quota, RawWord::nil());
+}
+
+#[test]
+fn select_replace_empty_match_spec_matches_otp_and_match_spec_run_r_resolves_live_node() {
+    use dreamvm_core_word::NodeIdentityTable;
+
+    let mut vm = TestVm::new();
+    let owner = pid(41);
+    let other = pid(42);
+
+    // 1. Empty match spec `[]` is a valid no-op returning 0 for set, ordered_set, and
+    //    duplicate_bag, while bag and unauthorized callers or non-list specs raise badarg.
+    for (name, ty_name) in [
+        ("sr_empty_set", "set"),
+        ("sr_empty_ord", "ordered_set"),
+        ("sr_empty_dup", "duplicate_bag"),
+    ] {
+        let tab = vm
+            .call(owner, "new", 2, |h, a| {
+                let opts = list(h, &[atom(a, ty_name), atom(a, "protected")]);
+                vec![atom(a, name), opts]
+            })
+            .unwrap();
+        let _ = vm
+            .call(owner, "insert", 2, |h, a| {
+                let row = h.alloc_tuple2(atom(a, "k1"), RawWord::small(10));
+                vec![tab, row]
+            })
+            .unwrap();
+        let replaced = vm
+            .call(owner, "select_replace", 2, |_, _| vec![tab, RawWord::nil()])
+            .unwrap();
+        assert_eq!(replaced, RawWord::small(0), "{ty_name} empty ms returns 0");
+        let lookup_res = vm
+            .call(owner, "lookup", 2, |_, a| vec![tab, atom(a, "k1")])
+            .unwrap();
+        assert_eq!(vm.decode(lookup_res), "[{k1,10}]");
+        // Unauthorized write access still raises badarg even for `[]`.
+        assert_eq!(
+            vm.call(other, "select_replace", 2, |_, _| vec![tab, RawWord::nil()]),
+            Err(BifErr::BadArg)
+        );
+        // Non-list match spec still raises badarg.
+        assert_eq!(
+            vm.call(owner, "select_replace", 2, |_, _| vec![
+                tab,
+                RawWord::small(7)
+            ]),
+            Err(BifErr::BadArg)
+        );
+    }
+
+    let bag_tab = vm
+        .call(owner, "new", 2, |h, a| {
+            let opts = list(h, &[atom(a, "bag"), atom(a, "public")]);
+            vec![atom(a, "sr_empty_bag"), opts]
+        })
+        .unwrap();
+    assert_eq!(
+        vm.call(owner, "select_replace", 2, |_, _| vec![
+            bag_tab,
+            RawWord::nil()
+        ]),
+        Err(BifErr::BadArg),
+        "bag tables must reject select_replace/2 even with []"
+    );
+
+    // 2. Dynamic local node resolution in `ets:info(Tab, node)` and `ets:match_spec_run_r/3`.
+    let nodes = Arc::new(NodeIdentityTable::new());
+    vm.atoms.attach_node_table(Arc::clone(&nodes));
+    let pre_dist_tab = vm
+        .call(owner, "new", 2, |h, a| {
+            let opts = list(h, &[atom(a, "set"), atom(a, "public")]);
+            vec![atom(a, "node_tab"), opts]
+        })
+        .unwrap();
+    let _ = vm
+        .call(owner, "insert", 2, |h, a| {
+            let row = h.alloc_tuple2(atom(a, "k"), RawWord::small(1));
+            vec![pre_dist_tab, row]
+        })
+        .unwrap();
+
+    // Before distribution starts, both info/2 and match_spec_run_r/3 report nonode@nohost.
+    let before_node = vm
+        .call(owner, "info", 2, |_, a| vec![pre_dist_tab, atom(a, "node")])
+        .unwrap();
+    assert_eq!(vm.decode(before_node), "nonode@nohost");
+
+    let cms = vm
+        .call(owner, "match_spec_compile", 1, |h, a| {
+            let body_expr = h.alloc_tuple(&[atom(a, "node")]);
+            let body = list(h, &[body_expr]);
+            let clause = h.alloc_tuple(&[atom(a, "a"), RawWord::nil(), body]);
+            vec![list(h, &[clause])]
+        })
+        .unwrap();
+    let run_before = vm
+        .call(owner, "match_spec_run_r", 3, |h, a| {
+            vec![list(h, &[atom(a, "a")]), cms, RawWord::nil()]
+        })
+        .unwrap();
+    assert_eq!(vm.decode(run_before), "[nonode@nohost]");
+
+    // After adopting a distributed node name, both existing tables and standalone
+    // `match_spec_run_r/3` evaluate `{node}` and `info(Tab, node)` to the live node name.
+    nodes.set_local("ets_live@node", 1);
+    let after_node = vm
+        .call(owner, "info", 2, |_, a| vec![pre_dist_tab, atom(a, "node")])
+        .unwrap();
+    assert_eq!(vm.decode(after_node), "ets_live@node");
+
+    let run_after = vm
+        .call(owner, "match_spec_run_r", 3, |h, a| {
+            vec![list(h, &[atom(a, "a")]), cms, RawWord::nil()]
+        })
+        .unwrap();
+    assert_eq!(vm.decode(run_after), "[ets_live@node]");
+
+    let sel_after = vm
+        .call(owner, "select", 2, |h, a| {
+            let head = h.alloc_tuple2(atom(a, "k"), RawWord::small(1));
+            let body_expr = h.alloc_tuple(&[atom(a, "node")]);
+            let body = list(h, &[body_expr]);
+            let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
+            vec![pre_dist_tab, list(h, &[clause])]
+        })
+        .unwrap();
+    assert_eq!(vm.decode(sel_after), "[ets_live@node]");
+}
+
+#[test]
+fn boot_snapshot_preserves_initial_private_backend_and_active_fixations() {
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let owner = pid(50);
+    let fixer = pid(51);
+
+    let (tbl, handle) = region
+        .with_heap_mut(|h| {
+            reg.create_table(
+                h,
+                &atoms,
+                owner,
+                atoms.intern("priv_then_pub"),
+                dreamvm_ets::CoreEtsCreateOptions {
+                    named_table: true,
+                    access: AccessMode::Private,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+        })
+        .unwrap()
+        .0;
+    assert!(tbl.is_backend_private());
+
+    // Change protection from `private` to `public` after creation; backend privacy remains true.
+    region
+        .with_heap_mut(|h| {
+            let opt = h.alloc_tuple2(
+                RawWord::atom(atoms.intern("protection")),
+                RawWord::atom(atoms.intern("public")),
+            );
+            reg.setopts_in_heap(h, &atoms, owner, handle, opt, None)
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(tbl.access(), AccessMode::Public);
+    assert!(tbl.is_backend_private());
+
+    // Fix the table from two processes (including nested fixation counts).
+    tbl.safe_fixtable(owner, true);
+    tbl.safe_fixtable(owner, true);
+    tbl.safe_fixtable(fixer, true);
+    assert!(tbl.is_fixed());
+
+    let (next_id, snaps) = reg.export_boot_snapshot();
+    assert_eq!(snaps.len(), 1);
+    assert!(snaps[0].initial_private);
+    assert_eq!(snaps[0].access, AccessMode::Public);
+    assert_eq!(snaps[0].fixation.processes.len(), 2);
+
+    let restored = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    restored.restore_boot_snapshot(next_id, snaps).unwrap();
+    let rtbl = region
+        .with_heap_mut(|h| restored.resolve_table(h, RawWord::atom(atoms.intern("priv_then_pub"))))
+        .unwrap()
+        .0
+        .expect("restored table");
+    assert_eq!(rtbl.access(), AccessMode::Public);
+    assert!(
+        rtbl.is_backend_private(),
+        "creation-time private backend mode must survive snapshot restore"
+    );
+    assert!(
+        rtbl.is_fixed(),
+        "active fixation state must survive snapshot restore"
+    );
+
+    // Unfixing all restored counts cleanly clears fixation.
+    rtbl.safe_fixtable(owner, false);
+    assert!(rtbl.is_fixed());
+    rtbl.safe_fixtable(owner, false);
+    assert!(rtbl.is_fixed());
+    rtbl.safe_fixtable(fixer, false);
+    assert!(!rtbl.is_fixed());
+
+    // Forged non-PID fixing entries (e.g. heap tuple/boxed pointers or small ints) must be rejected.
+    let (next_id2, mut bad_snaps) = reg.export_boot_snapshot();
+    bad_snaps[0].fixation.processes[0].0 = RawWord::direct(TAG_TUPLE, 0, 0);
+    let forged_reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    assert_eq!(
+        forged_reg.restore_boot_snapshot(next_id2, bad_snaps),
+        Err(dreamvm_core_heap::HeapErr::BadArg),
+        "restore_boot_snapshot must reject non-PID fixation words"
+    );
 }
