@@ -80,13 +80,13 @@ implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
 
 | Field | Type | Default |
 | --- | --- | --- |
-| `activation` | `ActivationMode` | `ActivationMode::Single { max_concurrent_activations: 256 }` (`DEFAULT_MAX_CONCURRENT_ACTIVATIONS`) |
+| `activation` | `ActivationMode` | `ActivationMode::Single { max_concurrent_activations: 256 }` |
 | `durability` | `DurabilityMode` | `DurabilityMode::None` |
 | `journal_filter` | `JournalFilter` | `JournalFilter::All` |
-| `partition` | `PartitionPolicy` | `PartitionPolicy::Consistency { lease_ttl: Duration::from_secs(5) }` (`DEFAULT_LEASE_TTL`) |
+| `partition` | `PartitionPolicy` | `PartitionPolicy::Consistency { lease_ttl: Duration::from_secs(5) }` |
 | `reentrancy` | `ReentrancyPolicy` | `ReentrancyPolicy::None` |
 | `idle_timeout` | `Option<Duration>` | `None` (stays resident until explicit `deactivate_on_idle` or `passivate_grain_blocking`) |
-| `drain_window` | `Duration` | `Duration::from_secs(2)` (`DEFAULT_DRAIN_WINDOW`) |
+| `drain_window` | `Duration` | `Duration::from_secs(2)` |
 | `schema` | `u32` | `1` |
 | `dedup_capacity` | `usize` | `256` |
 | `max_journal_entries_before_snapshot` | `usize` | `512` (auto-compacts `DurabilityMode::Journal` logs after this many turns since the last snapshot; `0` disables auto-compaction) |

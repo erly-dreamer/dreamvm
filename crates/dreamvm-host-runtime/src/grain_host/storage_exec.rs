@@ -42,7 +42,7 @@ impl FallbackIoPool {
                                 guard.pop_front()
                             };
                             if let Some(run) = job {
-                                run();
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
                             }
                         }
                     });

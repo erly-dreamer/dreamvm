@@ -36,6 +36,8 @@ pub use dreamvm_host_runtime::grain_host::{GrainCall, GrainCtx, GrainRef, GrainS
 pub use dreamvm_cluster::grain_dist::{ClusterGrainCoordinator, ClusterGrainResidence};
 
 /// Custom storage adapter SPI, wire records, codec helpers, and deterministic fault injection.
+///
+/// Stability: experimental; may change before 1.0.
 pub mod storage {
     pub use dreamvm_host_runtime::grain_host::{
         BranchId, BranchMeta, BranchRecord, ChainId, DedupEntry, DedupKey, FaultAction, FaultOp,

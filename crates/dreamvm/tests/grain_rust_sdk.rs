@@ -193,6 +193,83 @@ fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+#[test]
+fn sync_primary_turn_rolls_back_state_on_handler_error() {
+    // Request tag: 0 = Read, 1 = AddOk(a), 2 = AddThenFail(a), 3 = PersistThenAddAndFail(a, b)
+    struct SyncRollbackGrain;
+
+    impl SyncGrainSpec for SyncRollbackGrain {
+        const GRAIN_TYPE: &'static str = "sync_primary_rollback";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+        type Key = String;
+        type State = i64;
+        type Call = (u8, i64, i64);
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            10
+        }
+
+        fn handle_call(
+            (op, a, b): (u8, i64, i64),
+            ctx: &SyncGrainCtx<Self>,
+        ) -> Result<i64, GrainError> {
+            match op {
+                0 => Ok(ctx.state(|s| *s)),
+                1 => Ok(ctx.update(|s| {
+                    *s += a;
+                    *s
+                })),
+                2 => {
+                    ctx.update(|s| *s += a);
+                    Err(GrainError::HandoffFailed("handler rejected turn".into()))
+                }
+                3 => {
+                    ctx.update(|s| *s += a);
+                    ctx.persist()?;
+                    ctx.update(|s| *s += b);
+                    Err(GrainError::HandoffFailed("post-persist failure".into()))
+                }
+                _ => Err(GrainError::HandoffFailed("unknown op".into())),
+            }
+        }
+    }
+
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start Vm");
+    let node = vm.node();
+    let store = Arc::new(InMemoryGrainStore::new());
+    node.register_sync_grain::<SyncRollbackGrain>(store)
+        .expect("register sync rollback grain");
+
+    let g = node
+        .sync_grain::<SyncRollbackGrain>("k-sync-rb")
+        .expect("sync grain ref");
+    assert_eq!(
+        g.call_blocking((1, 5, 0), Duration::from_secs(2)).unwrap(),
+        15
+    );
+    assert!(g.call_blocking((2, 99, 0), Duration::from_secs(2)).is_err());
+    assert_eq!(
+        g.call_blocking((0, 0, 0), Duration::from_secs(2)).unwrap(),
+        15,
+        "failed primary turn must restore pre-turn state"
+    );
+
+    assert!(
+        g.call_blocking((3, 7, 500), Duration::from_secs(2))
+            .is_err()
+    );
+    assert_eq!(
+        g.call_blocking((0, 0, 0), Duration::from_secs(2)).unwrap(),
+        22,
+        "post-persist writes must roll back while preserving mid-turn persisted state"
+    );
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
 #[cfg(feature = "tokio")]
 mod async_sdk_tests {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1924,6 +2001,86 @@ mod async_sdk_tests {
 
         assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_primary_turn_rolls_back_state_on_handler_error() {
+        #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+        enum RollbackReq {
+            Read,
+            AddOk(i64),
+            AddThenFail(i64),
+            PersistThenAddAndFail(i64, i64),
+        }
+
+        struct AsyncRollbackGrain;
+
+        impl GrainSpec for AsyncRollbackGrain {
+            const GRAIN_TYPE: &'static str = "async_primary_rollback";
+            const OPTIONS: GrainOptions =
+                GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+            type Key = String;
+            type State = i64;
+            type Call = RollbackReq;
+            type Reply = i64;
+            type Cast = ();
+
+            fn initial_state(_key: &String) -> i64 {
+                10
+            }
+
+            async fn handle_call(
+                req: RollbackReq,
+                ctx: &GrainCtx<Self>,
+            ) -> Result<i64, GrainError> {
+                match req {
+                    RollbackReq::Read => Ok(ctx.state(|s| *s)),
+                    RollbackReq::AddOk(delta) => Ok(ctx.update(|s| {
+                        *s += delta;
+                        *s
+                    })),
+                    RollbackReq::AddThenFail(delta) => {
+                        ctx.update(|s| *s += delta);
+                        Err(GrainError::HandoffFailed("handler rejected turn".into()))
+                    }
+                    RollbackReq::PersistThenAddAndFail(persisted_delta, rolled_back_delta) => {
+                        ctx.update(|s| *s += persisted_delta);
+                        ctx.persist()?;
+                        ctx.update(|s| *s += rolled_back_delta);
+                        Err(GrainError::HandoffFailed("post-persist failure".into()))
+                    }
+                }
+            }
+        }
+
+        let vm = Vm::start(VmConfig::new()).await.expect("start Vm");
+        let node = vm.node();
+        let store = Arc::new(InMemoryGrainStore::new());
+        node.register_grain::<AsyncRollbackGrain>(store)
+            .expect("register async rollback grain");
+
+        let g = node.grain::<AsyncRollbackGrain>("k-async-rb");
+        assert_eq!(g.call(RollbackReq::AddOk(5)).await.unwrap(), 15);
+        assert!(g.call(RollbackReq::AddThenFail(99)).await.is_err());
+        assert_eq!(
+            g.call(RollbackReq::Read).await.unwrap(),
+            15,
+            "failed primary async turn must restore pre-turn state"
+        );
+
+        assert!(
+            g.call(RollbackReq::PersistThenAddAndFail(7, 500))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            g.call(RollbackReq::Read).await.unwrap(),
+            22,
+            "post-persist writes must roll back while preserving mid-turn persisted state"
+        );
+
+        assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
+    }
 } // mod async_sdk_tests
 
 #[cfg(all(feature = "tokio", feature = "cluster"))]
@@ -3426,5 +3583,86 @@ mod cluster_sdk_tests {
         for (_member, outcome) in cluster.stop().await {
             assert_eq!(outcome.unwrap(), ShutdownOutcome::Drained);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clustered_migrated_grain_reminder_survives_membership_refresh_without_fencing_target()
+    {
+        let a = NodeName::parse("rem_refresh_a@127.0.0.1").unwrap();
+        let b = NodeName::parse("rem_refresh_b@127.0.0.1").unwrap();
+        let voters = vec![a.clone(), b.clone()];
+        let cluster = VmCluster::start(
+            VmClusterConfig::new("rem-refresh-cookie")
+                .node(a.clone(), VmConfig::new())
+                .node(b.clone(), VmConfig::new()),
+        )
+        .await
+        .expect("start cluster");
+        let store = Arc::new(InMemoryGrainStore::new());
+
+        for member in cluster.members() {
+            member
+                .node()
+                .register_grain::<ClusterReminderGrain>(store.clone())
+                .expect("register");
+            enable_cluster_grains(member, voters.clone())
+                .await
+                .expect("enable_cluster_grains");
+        }
+        refresh_all(&cluster).await;
+
+        let on_a = cluster.member(&a).unwrap();
+        let on_b = cluster.member(&b).unwrap();
+        let ring = on_a
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let id = (0..200)
+            .map(|i| format!("rem-refresh-key-{i}"))
+            .find(|id| {
+                let k = on_a.node().grain::<ClusterReminderGrain>(id).key().clone();
+                ring.owner_for(&k).unwrap().node == a
+            })
+            .expect("key owned by node A");
+
+        let far_future_ms = 4_000_000_000_000_u64;
+        let g_a = on_a.node().grain::<ClusterReminderGrain>(&id);
+        assert_eq!(g_a.call(Some(far_future_ms)).await, Ok(Vec::new()));
+        assert_eq!(on_a.node().grain_info().active_reminders, 1);
+
+        let moved = g_a.migrate_to(&b).await.expect("migrate to B");
+        assert_eq!(moved.node, b);
+
+        // Refresh cluster membership and reconcile reminders on BOTH nodes: ring-primary
+        // Node A must NOT re-arm the migrated grain's reminder or fence-kill Node B.
+        refresh_all(&cluster).await;
+        assert_eq!(
+            on_a.node().grain_info().active_reminders,
+            0,
+            "ring-primary source must not re-arm migrated grain reminder after refresh"
+        );
+        assert_eq!(
+            on_b.node().grain_info().active_reminders,
+            1,
+            "destination must keep armed reminder after refresh"
+        );
+        assert_eq!(
+            on_a.node().grain_host().tick_due_reminders(far_future_ms),
+            0
+        );
+        assert_eq!(
+            on_b.node().grain_host().tick_due_reminders(far_future_ms),
+            1
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let g_b = on_b.node().grain::<ClusterReminderGrain>(&id);
+        assert_eq!(g_b.call(None).await, Ok(vec![far_future_ms]));
+        assert_eq!(on_a.node().grain_info().stale_epoch_kills, 0);
+        assert_eq!(on_b.node().grain_info().stale_epoch_kills, 0);
+
+        stop_all(cluster).await;
     }
 }

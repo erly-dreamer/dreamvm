@@ -89,7 +89,7 @@ struct FsRecordMeta {
     purged_epoch: u64,
     snapshot: Option<SnapshotIndex>,
     journal_frames: Vec<JournalFrameIndex>,
-    pruned_through: u64,
+    pruned_through: Option<u64>,
     journal_last_pos: Option<(u64, u32)>,
     reminders: BTreeMap<ReminderId, ReminderRecord>,
     branches: BTreeMap<BranchId, BranchRecord>,
@@ -235,16 +235,17 @@ impl FsRecordMeta {
         &mut self,
         key_len: usize,
         snap_idx: SnapshotIndex,
-        prune_through: u64,
+        prune_through: Option<u64>,
     ) -> u64 {
         let mut superseded = self.snapshot.map_or(0, |prev| prev.approx_frame_bytes);
         self.snapshot = Some(snap_idx);
-        if prune_through > 0 {
-            self.pruned_through = self.pruned_through.max(prune_through);
+        if let Some(pt) = prune_through {
+            let next_pruned = self.pruned_through.map_or(pt, |prev| prev.max(pt));
+            self.pruned_through = Some(next_pruned);
             let before_len = self.journal_frames.len();
             let mut kept = Vec::with_capacity(before_len);
             for frame in self.journal_frames.drain(..) {
-                if frame.last_seq <= self.pruned_through {
+                if frame.last_seq <= next_pruned {
                     superseded += frame.approx_record_bytes;
                 } else {
                     kept.push(frame);
@@ -278,7 +279,7 @@ impl FsRecordMeta {
             self.snapshot = Some(new_snap);
         }
         self.journal_frames.clear();
-        self.pruned_through = 0;
+        self.pruned_through = None;
         if let Some((frame, last_pos)) = journal_idx {
             self.journal_frames.push(frame);
             self.journal_last_pos = Some(last_pos);
@@ -305,7 +306,7 @@ impl FsRecordMeta {
         self.purged_epoch = next_epoch;
         self.snapshot = None;
         self.journal_frames.clear();
-        self.pruned_through = 0;
+        self.pruned_through = None;
         self.journal_last_pos = None;
         self.reminders.clear();
         self.sealed_branches.extend(self.branches.keys().copied());
@@ -639,7 +640,7 @@ impl FsWalGrainStore {
                 if let Some(snapshot) = &live_snapshot {
                     // The rewritten journal is already pruned.
                     let (payload, inner_offset, inner_len) =
-                        encode_wal_snapshot(key, meta.max_epoch, snapshot, 0);
+                        encode_wal_snapshot(key, meta.max_epoch, snapshot, None);
                     let frame_payload_offset = write_frame(&mut file, &mut write_offset, &payload)?;
                     new_snap_idx = Some(SnapshotIndex {
                         last_turn_seq: snapshot.last_turn_seq,
@@ -672,6 +673,14 @@ impl FsWalGrainStore {
         }
         drop(reader);
         fs::rename(&tmp_path, &shard.wal_path).map_err(io_err)?;
+        for (key, snap_idx, journal_frames, last_pos) in updated_indices {
+            if let Some(meta) = shard.records.get_mut(&key) {
+                meta.snapshot = snap_idx;
+                meta.journal_frames = journal_frames;
+                meta.pruned_through = None;
+                meta.journal_last_pos = last_pos;
+            }
+        }
         if self.config.fsync_on_write
             && let Err(err) = sync_dir(&shard.shard_dir)
         {
@@ -679,15 +688,6 @@ impl FsWalGrainStore {
             // whose directory entry is not durable yet.
             shard.recovery_required = true;
             return Err(err);
-        }
-
-        for (key, snap_idx, journal_frames, last_pos) in updated_indices {
-            if let Some(meta) = shard.records.get_mut(&key) {
-                meta.snapshot = snap_idx;
-                meta.journal_frames = journal_frames;
-                meta.pruned_through = 0;
-                meta.journal_last_pos = last_pos;
-            }
         }
         Ok(())
     }
@@ -770,7 +770,7 @@ impl GrainStorageAdapter for FsWalGrainStore {
         let rec = FsRecordMeta::fenced(&mut shard.records, key, epoch)?;
         rec.check_snapshot_write(epoch, snapshot)?;
         let (payload, inner_offset, inner_len) =
-            encode_wal_snapshot(key, epoch, snapshot, prune_journal_through);
+            encode_wal_snapshot(key, epoch, snapshot, Some(prune_journal_through));
         let (frame_payload_offset, wal_len) = self.append_wal_frame(&mut shard, &payload)?;
 
         let key_len = key.grain_type.as_str().len() + key.grain_id.len();
@@ -782,7 +782,7 @@ impl GrainStorageAdapter for FsWalGrainStore {
         };
         let rec = shard.records.get_mut(key).expect("fenced record");
         shard.superseded_bytes +=
-            rec.apply_snapshot_index(key_len, snap_idx, prune_journal_through);
+            rec.apply_snapshot_index(key_len, snap_idx, Some(prune_journal_through));
         if shard.superseded_bytes > wal_len.saturating_sub(shard.superseded_bytes) {
             // The snapshot and prune already committed in the WAL.
             match self.compact_shard_wal(&mut shard) {
@@ -1018,7 +1018,7 @@ impl GrainStorageAdapter for FsWalGrainStore {
                     payload_len: len as u32,
                     approx_frame_bytes: snapshot_frame_len(key_len, Some(snap)),
                 };
-                rec.apply_snapshot_index(key_len, snap_idx, prune_journal_through)
+                rec.apply_snapshot_index(key_len, snap_idx, Some(prune_journal_through))
             }
             _ => 0,
         };
@@ -1114,7 +1114,7 @@ fn read_snapshot_opt(
 fn read_journal_live(
     reader: &mut Option<File>,
     frames: &[JournalFrameIndex],
-    pruned_through: u64,
+    pruned_through: Option<u64>,
 ) -> Result<Vec<JournalRecord>, StorageError> {
     if frames.is_empty() {
         return Ok(Vec::new());
@@ -1129,7 +1129,7 @@ fn read_journal_live(
         let entries = dec.read_journal_records()?;
         dec.finish()?;
         for entry in entries {
-            if entry.turn_seq() > pruned_through {
+            if pruned_through.is_none_or(|p| entry.turn_seq() > p) {
                 out.push(entry);
             }
         }
@@ -1312,7 +1312,7 @@ fn apply_wal_payload(
         }
         WalTag::SnapshotPut => {
             let epoch = dec.read_u64()?;
-            let prune_through = dec.read_u64()?;
+            let prune_through = dec.read_opt_u64()?;
             let snap_start = dec.pos;
             let snapshot = dec.read_snapshot()?;
             let snap_len = dec.pos - snap_start;
@@ -1320,7 +1320,7 @@ fn apply_wal_payload(
             // Compaction republishes a snapshot written under an earlier fence.
             if snapshot.epoch == 0
                 || snapshot.epoch > epoch
-                || (prune_through != 0 && snapshot.epoch != epoch)
+                || (prune_through.is_some() && snapshot.epoch != epoch)
             {
                 return Err(StorageError::CorruptData(
                     "WAL snapshot epoch differs from its writer fence".into(),
@@ -1411,7 +1411,7 @@ fn apply_wal_payload(
                     payload_len: s_len as u32,
                     approx_frame_bytes: snapshot_frame_len(key_len, Some(&snapshot)),
                 };
-                superseded_bytes = rec.apply_snapshot_index(key_len, snap_idx, prune_through);
+                superseded_bytes = rec.apply_snapshot_index(key_len, snap_idx, Some(prune_through));
             }
             let count = dec.read_u64()?;
             let mut ids = Vec::new();
@@ -1849,8 +1849,8 @@ fn journal_record_len(record: &JournalRecord) -> u64 {
 
 fn snapshot_frame_len(key_len: usize, snapshot: Option<&SnapshotRecord>) -> u64 {
     snapshot.map_or(0, |s| {
-        // Frame header, tag, key lengths, fence and prune, then snapshot fields.
-        let fixed_len = WAL_HEADER_LEN + 1 + 2 * 4 + 2 * 8 + 2 * 8 + 4 + 1 + 2 * 4;
+        // Frame header, tag, key lengths, fence and optional prune, then snapshot fields.
+        let fixed_len = WAL_HEADER_LEN + 1 + 2 * 4 + 8 + 1 + 8 + 2 * 8 + 4 + 1 + 2 * 4;
         let dedup_len: usize = s
             .dedup_entries
             .iter()
@@ -1864,13 +1864,19 @@ fn encode_wal_snapshot(
     key: &GrainKey,
     epoch: u64,
     snapshot: &SnapshotRecord,
-    prune_through: u64,
+    prune_through: Option<u64>,
 ) -> (Vec<u8>, usize, usize) {
     let mut enc = Encoder::new();
     enc.push_u8(WalTag::SnapshotPut as u8);
     enc.push_key(key);
     enc.push_u64(epoch);
-    enc.push_u64(prune_through);
+    match prune_through {
+        Some(v) => {
+            enc.push_u8(1);
+            enc.push_u64(v);
+        }
+        None => enc.push_u8(0),
+    }
     let start = enc.0.len();
     enc.push_snapshot(snapshot);
     let len = enc.0.len() - start;

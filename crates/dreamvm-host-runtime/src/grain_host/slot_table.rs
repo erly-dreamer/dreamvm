@@ -707,6 +707,19 @@ impl GrainSlotTable {
         None
     }
 
+    /// Returns `true` when `key` is currently `MigratingOut` or `Moved` to another cluster node.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn is_migrating_out_or_moved(&self, key: &GrainKey) -> bool {
+        let shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        matches!(
+            shard.entries.get(key).map(|e| &e.state),
+            Some(GrainSlotState::MigratingOut { .. } | GrainSlotState::Moved)
+        )
+    }
+
     /// Transition `MigratingOut` to `Moved` ONLY if `forward_buf` is empty; returns `true`
     /// when transitioned, or `false` if more envelopes arrived and must be drained first.
     #[cfg(all(feature = "cluster", feature = "tokio"))]

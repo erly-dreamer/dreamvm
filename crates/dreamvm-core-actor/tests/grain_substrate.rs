@@ -2672,3 +2672,68 @@ fn reminder_occurrence_id_distinguishes_repeating_firings_and_is_deterministic()
     assert_ne!(occ1, occ2);
     assert_ne!(occ1, other_id);
 }
+
+#[test]
+fn fs_wal_preserves_turn_seq_zero_journal_entry_before_prune() {
+    let dir = TempDirGuard::new("turn_seq_zero");
+    let key = GrainKey::from_static("seq_zero", b"k0");
+    let config = FsWalConfig {
+        fsync_on_write: false,
+    };
+    let store = FsWalGrainStore::open_with_config(&dir.0, config.clone()).expect("open");
+    let ep1 = store.fence_bump_and_load(&key, 0).expect("fence 1").epoch;
+    let entries = vec![
+        JournalRecord::TurnStart {
+            turn_seq: 0,
+            schema: 1,
+            request_id: None,
+            kind: JournalTurnKind::Call,
+            payload: b"req0".to_vec(),
+        },
+        JournalRecord::TurnCommit {
+            turn_seq: 0,
+            reply_bytes: b"rep0".to_vec(),
+        },
+    ];
+    store
+        .append_journal(&key, ep1, &entries)
+        .expect("append turn_seq 0");
+
+    // In-process reload before any snapshot prune must retain turn_seq == 0.
+    let loaded1 = store.fence_bump_and_load(&key, ep1 + 1).expect("reload 1");
+    assert_eq!(loaded1.journal, entries);
+    drop(store);
+
+    // Reopening from disk must also retain turn_seq == 0.
+    let reopened = FsWalGrainStore::open_with_config(&dir.0, config.clone()).expect("reopen");
+    let loaded2 = reopened
+        .fence_bump_and_load(&key, loaded1.epoch + 1)
+        .expect("reload 2");
+    assert_eq!(loaded2.journal, entries);
+
+    // Explicitly pruning through turn_seq == 0 removes turn_seq == 0 cleanly.
+    let snap = build_snapshot_record(
+        GrainEpoch(loaded2.epoch),
+        0,
+        1,
+        SnapshotPayloadKind::OpaqueBytes,
+        b"state0".to_vec(),
+        &RequestDedupRing::new(8),
+    );
+    reopened
+        .put_snapshot(&key, loaded2.epoch, &snap, 0)
+        .expect("put_snapshot prune 0");
+    let loaded3 = reopened
+        .fence_bump_and_load(&key, loaded2.epoch + 1)
+        .expect("reload 3");
+    assert!(loaded3.journal.is_empty());
+    assert_eq!(loaded3.snapshot.expect("snap").bytes, b"state0");
+    drop(reopened);
+
+    let after_prune = FsWalGrainStore::open_with_config(&dir.0, config).expect("reopen pruned");
+    let loaded4 = after_prune
+        .fence_bump_and_load(&key, loaded3.epoch + 1)
+        .expect("reload 4");
+    assert!(loaded4.journal.is_empty());
+    assert_eq!(loaded4.snapshot.expect("snap").bytes, b"state0");
+}

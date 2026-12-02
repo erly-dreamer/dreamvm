@@ -145,18 +145,12 @@ register_type(_GrainType, _Opts) ->
     erlang:error(badarg).
 
 ensure_grain_host_loaded() ->
-    case erlang:module_loaded('__dreamvm_grain_host') of
-        true ->
+    case '__dreamvm_host':'__bif_ensure_grain_host_loaded__'() of
+        ok ->
             ok;
-        false ->
-            Bin = '__dreamvm_host':'__bif_grain_host_beam__'(),
-            case erlang:prepare_loading('__dreamvm_grain_host', Bin) of
-                {error, _} ->
-                    ok;
-                Prepared ->
-                    _ = erlang:finish_loading([Prepared]),
-                    ok
-            end
+        pending ->
+            erlang:yield(),
+            ensure_grain_host_loaded()
     end.
 
 ensure_module_available(Module) ->

@@ -71,8 +71,7 @@ defmodule DreamVM.Grain do
   module's defaults returned by `__grain_options__/0` and merged by `register_type/0,1`.
   """
   defmacro __using__(opts) do
-    quote location: :keep,
-          bind_quoted: [opts: opts] do
+    quote bind_quoted: [opts: opts] do
       @behaviour DreamVM.Grain
 
       @__dreamvm_grain_opts__ Map.new(opts)

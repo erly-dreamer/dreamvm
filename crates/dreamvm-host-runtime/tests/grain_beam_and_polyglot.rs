@@ -5927,3 +5927,145 @@ run() ->
     assert_eval_ok(&mut vm, "single_sched_offload_probe", "run");
     unblocker.join().expect("unblocker joined");
 }
+
+#[test]
+fn beam_journal_grain_auto_compacts_at_max_journal_entries_before_snapshot() {
+    let source = r#"
+-module(beam_auto_compact_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, setup/0, run_two/0, run_third/0, read/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call({add, N}, _From, S) ->
+    S1 = S + N,
+    {reply, S1, S1};
+handle_call(get, _From, S) ->
+    {reply, S}.
+
+setup() ->
+    ok = dreamvm_grain:register_type(beam_auto_compact_grain, #{
+        durability => journal,
+        max_journal_entries_before_snapshot => 3
+    }),
+    ok.
+
+run_two() ->
+    10 = dreamvm_grain:call({beam_auto_compact_grain, <<"k1">>}, {add, 10}),
+    30 = dreamvm_grain:call({beam_auto_compact_grain, <<"k1">>}, {add, 20}),
+    ok.
+
+run_third() ->
+    35 = dreamvm_grain:call({beam_auto_compact_grain, <<"k1">>}, {add, 5}),
+    ok.
+
+read() ->
+    35 = dreamvm_grain:call({beam_auto_compact_grain, <<"k1">>}, get),
+    ok.
+"#;
+    use dreamvm_core_actor::grain::{FsWalGrainStore, GrainStorageAdapter};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wal_dir = tmp.path().join("wal");
+    let store = Arc::new(FsWalGrainStore::open(&wal_dir).expect("open FsWalGrainStore"));
+    let ebin = compile_erl_batch(tmp.path(), &[("beam_auto_compact_grain", source)]);
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let mut dirs = otp.ebin_dirs().expect("OTP ebin dirs");
+    dirs.push(ebin.clone());
+    let mut vm = VmIsolate::with_config(VmIsolateConfig {
+        schedulers: 2,
+        multi_threaded: true,
+        ..VmIsolateConfig::default()
+    });
+    vm.enable_real_time_clock();
+    vm.configure_code_path(CodePath::from_dirs(dirs));
+    vm.preload_boot_support_modules()
+        .expect("preload boot support modules");
+    vm.load_file(ebin.join("beam_auto_compact_grain.beam"))
+        .expect("load grain");
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    host.set_default_store(Arc::clone(&store) as Arc<dyn GrainStorageAdapter>);
+
+    assert_eval_ok(&mut vm, "beam_auto_compact_grain", "setup");
+    assert_eval_ok(&mut vm, "beam_auto_compact_grain", "run_two");
+
+    // Third journaled turn reaches max_journal_entries_before_snapshot = 3 and auto-compacts.
+    assert_eval_ok(&mut vm, "beam_auto_compact_grain", "run_third");
+
+    // Evict without passivate so the next read wakes purely from the auto-compacted snapshot.
+    let key = GrainKey::from_static("beam_auto_compact_grain", b"k1");
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(5))
+        .expect("evict");
+
+    let loaded = store.fence_bump_and_load(&key, 1).expect("inspect store");
+    assert!(
+        loaded.snapshot.is_some(),
+        "auto-compaction must persist a fenced snapshot at threshold"
+    );
+    assert!(
+        loaded.journal.is_empty(),
+        "auto-compaction must prune journal entries through committed snapshot turn"
+    );
+
+    assert_eval_ok(&mut vm, "beam_auto_compact_grain", "read");
+}
+
+#[test]
+fn beam_concurrent_grain_registration_and_calls_load_host_module_once() {
+    let source = r#"
+-module(concurrent_host_load_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call({inc, N}, _From, S) ->
+    S1 = S + N,
+    {reply, S1, S1}.
+
+run() ->
+    Parent = self(),
+    Workers = [
+        spawn(fun() ->
+            ok = dreamvm_grain:register_type(concurrent_host_load_grain, #{}),
+            Id = integer_to_binary(I),
+            V = dreamvm_grain:call({concurrent_host_load_grain, Id}, {inc, I}, 5000),
+            Parent ! {done, I, V}
+        end)
+        || I <- lists:seq(1, 16)
+    ],
+    Results = [
+        receive
+            {done, I, I} -> ok;
+            {done, I, Other} -> {bad_reply, I, Other}
+        after 5000 ->
+            {timeout, I}
+        end
+        || I <- lists:seq(1, length(Workers))
+    ],
+    true = lists:all(fun(R) -> R =:= ok end, Results),
+    true = erlang:module_loaded('__dreamvm_grain_host'),
+    false = erlang:check_old_code('__dreamvm_grain_host'),
+    ok.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("concurrent_host_load_grain", source)]);
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let mut dirs = otp.ebin_dirs().expect("OTP ebin dirs");
+    dirs.push(ebin.clone());
+    let mut vm = VmIsolate::with_config(VmIsolateConfig {
+        schedulers: 4,
+        multi_threaded: true,
+        ..VmIsolateConfig::default()
+    });
+    vm.enable_real_time_clock();
+    vm.configure_code_path(CodePath::from_dirs(dirs));
+    vm.preload_boot_support_modules()
+        .expect("preload boot support modules");
+    vm.load_file(ebin.join("concurrent_host_load_grain.beam"))
+        .expect("load grain");
+    let _host = GrainHost::get_or_init_for_atoms(vm.atoms());
+
+    assert_eval_ok(&mut vm, "concurrent_host_load_grain", "run");
+}
