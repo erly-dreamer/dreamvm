@@ -3085,6 +3085,7 @@ fn raise_or_unwind_inner(
     reason: RawWord,
     existing_trace: Option<RawWord>,
 ) -> Result<usize, TurnOutcome> {
+    let reason = crate::trace_ops::unwind_exception_traces(env, None, class_atom, reason);
     // Root `reason` (and `existing_trace`) in `saved_words` across stacktrace heap allocation!
     let saved_mark = env.saved_words.len();
     env.saved_words.push(reason);
@@ -8322,15 +8323,30 @@ pub fn exec_beam_bs_general(
                 let dst_reg = *dst;
                 let is_signed = *signed;
                 let is_little = *little;
-                let Some(val_w) = extract_wide_int_word(
+                let val_w = match extract_wide_int_word(
                     env,
                     orig,
                     bit_off as usize,
                     nbits as usize,
                     is_signed,
                     is_little,
-                ) else {
-                    return Ok(fail_pc as usize);
+                ) {
+                    Ok(v) => v,
+                    Err(WideIntErr::SystemLimit) => {
+                        return if fail_pc != NO_FAIL_PC {
+                            Ok(fail_pc as usize)
+                        } else {
+                            let reason = RawWord::atom(system_limit_atom(env));
+                            raise_beam_error(env, pc, reds, ATOM_ERROR, reason)
+                        };
+                    }
+                    Err(WideIntErr::NoMatch) => {
+                        return if fail_pc != NO_FAIL_PC {
+                            Ok(fail_pc as usize)
+                        } else {
+                            raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG))
+                        };
+                    }
                 };
                 let mctx_post = read_op16(env.regs, env.saved_words, env.module, ctx_op);
                 let _ = write_mctx_bit_offset(env.heap, mctx_post, bit_off + nbits);
@@ -8691,6 +8707,42 @@ fn read_n_bits(heap: &RegionOwner, orig: RawWord, bit_pos: usize, bit_count: usi
     .flatten()
 }
 
+// Matches `dreamvm_core_heap::bigint`'s `MAX_BIGINT_BITS` / `MAX_BIGINT_LIMBS`
+// (OTP's `BIG_ARITY_MAX` in `erl_term.h`).
+const BS_MAX_BIGINT_BITS: usize = if cfg!(target_pointer_width = "64") {
+    65_535 * 64
+} else {
+    131_071 * 32
+};
+const BS_MAX_BIGINT_LIMBS: usize = BS_MAX_BIGINT_BITS.div_ceil(64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideIntErr {
+    NoMatch,
+    SystemLimit,
+}
+
+fn check_bs_bigint_magnitude(limbs: &[u64]) -> Result<&[u64], HeapErr> {
+    let mut len = limbs.len();
+    while len > 0 && limbs[len - 1] == 0 {
+        len -= 1;
+    }
+    let trimmed = &limbs[..len];
+    if len > BS_MAX_BIGINT_LIMBS
+        || (len == BS_MAX_BIGINT_LIMBS
+            && (trimmed[len - 1].leading_zeros() as usize)
+                < BS_MAX_BIGINT_LIMBS * 64 - BS_MAX_BIGINT_BITS)
+    {
+        return Err(HeapErr::SystemLimit);
+    }
+    Ok(trimmed)
+}
+
+enum WideIntScan {
+    Immediate(RawWord),
+    Big { is_neg: bool, limbs: Vec<u64> },
+}
+
 fn extract_wide_int_word(
     env: &mut InterpTurnEnv<'_, '_>,
     orig: RawWord,
@@ -8698,81 +8750,237 @@ fn extract_wide_int_word(
     nbits: usize,
     signed: bool,
     little: bool,
-) -> Option<RawWord> {
-    let mut raw_bytes = vec![0u8; nbits.div_ceil(8)];
-    let total_bytes = raw_bytes.len();
-    let rem_bits = nbits & 7;
-    if little && rem_bits == 0 {
-        for (i, slot) in raw_bytes.iter_mut().enumerate() {
-            *slot = read_n_bits(env.heap, orig, bit_pos + i * 8, 8)? as u8;
-        }
-    } else if !little {
-        let mut cursor = bit_pos;
-        if rem_bits != 0 {
-            raw_bytes[total_bytes - 1] = read_n_bits(env.heap, orig, cursor, rem_bits)? as u8;
-            cursor += rem_bits;
-            for b_idx in (0..total_bytes - 1).rev() {
-                raw_bytes[b_idx] = read_n_bits(env.heap, orig, cursor, 8)? as u8;
-                cursor += 8;
-            }
-        } else {
-            for b_idx in (0..total_bytes).rev() {
-                raw_bytes[b_idx] = read_n_bits(env.heap, orig, cursor, 8)? as u8;
-                cursor += 8;
-            }
-        }
-    } else {
-        for (i, slot) in raw_bytes.iter_mut().enumerate().take(total_bytes - 1) {
-            *slot = read_n_bits(env.heap, orig, bit_pos + i * 8, 8)? as u8;
-        }
-        raw_bytes[total_bytes - 1] =
-            read_n_bits(env.heap, orig, bit_pos + (total_bytes - 1) * 8, rem_bits)? as u8;
+) -> Result<RawWord, WideIntErr> {
+    if nbits == 0 {
+        return Ok(RawWord::small(0));
     }
-
-    let sign_bit_mask = if rem_bits == 0 {
-        0x80u8
-    } else {
-        1u8 << (rem_bits - 1)
-    };
-    let is_neg = signed && (raw_bytes[total_bytes - 1] & sign_bit_mask) != 0;
-    if is_neg {
-        let top_mask = if rem_bits == 0 {
-            0xFFu8
-        } else {
-            (1u8 << rem_bits) - 1
-        };
-        let mut carry = 1u16;
-        for (i, b) in raw_bytes.iter_mut().enumerate() {
-            let inv = if i + 1 == total_bytes {
-                (!*b) & top_mask
-            } else {
-                !*b
+    let scanned = env
+        .heap
+        .with_turn_read(orig, |read, _| {
+            let s = read.space_slice(orig.0);
+            let idx = orig.ptr_index();
+            let hdr = s.get(idx)?.0;
+            enum BinSource<'a> {
+                Refc(&'a [u8]),
+                Heap {
+                    words: &'a [RawWord],
+                    total_bytes: usize,
+                },
+            }
+            impl BinSource<'_> {
+                #[inline(always)]
+                fn total_bits(&self) -> usize {
+                    match *self {
+                        Self::Refc(slice) => slice.len().saturating_mul(8),
+                        Self::Heap { total_bytes, .. } => total_bytes.saturating_mul(8),
+                    }
+                }
+                #[inline(always)]
+                fn byte_at(&self, byte_idx: usize) -> Option<u8> {
+                    match *self {
+                        Self::Refc(slice) => slice.get(byte_idx).copied(),
+                        Self::Heap { words, total_bytes } => {
+                            if byte_idx >= total_bytes {
+                                return None;
+                            }
+                            let w = words.get(byte_idx >> 3)?.0;
+                            Some(((w >> ((byte_idx & 7) * 8)) & 0xFF) as u8)
+                        }
+                    }
+                }
+                #[inline(always)]
+                fn bit_at(&self, abs_bit: usize) -> Option<u8> {
+                    let byte = self.byte_at(abs_bit >> 3)?;
+                    Some((byte >> (7 - (abs_bit & 7))) & 1)
+                }
+            }
+            let src = match hdr & HDR_SUBTAG_MASK {
+                HDR_REFC_BIN => {
+                    let total_len = RawWord::header_payload(hdr);
+                    let bin_id = s.get(idx + 1)?.0 as u32;
+                    BinSource::Refc(read.bins().get_slice(bin_id, total_len)?)
+                }
+                HDR_HEAP_BIN => {
+                    let total_len = RawWord::header_payload(hdr);
+                    let data_words = total_len.div_ceil(8);
+                    let words = s.get(idx + 1..idx + 1 + data_words)?;
+                    BinSource::Heap {
+                        words,
+                        total_bytes: total_len,
+                    }
+                }
+                _ => return None,
             };
-            let sum = (inv as u16) + carry;
-            *b = sum as u8;
-            carry = sum >> 8;
-        }
-        if carry != 0 {
-            raw_bytes.push(carry as u8);
-        }
-    }
+            if bit_pos.checked_add(nbits)? > src.total_bits() {
+                return None;
+            }
+            let total_bytes = nbits.div_ceil(8);
+            let rem_bits = nbits & 7;
+            let logical_abs_bit = |sig_idx: usize| -> usize {
+                if !little {
+                    bit_pos + (nbits - 1 - sig_idx)
+                } else {
+                    let byte_i = sig_idx >> 3;
+                    let bit_in_byte = sig_idx & 7;
+                    let width = if byte_i + 1 == total_bytes && rem_bits != 0 {
+                        rem_bits
+                    } else {
+                        8
+                    };
+                    bit_pos + byte_i * 8 + (width - 1 - bit_in_byte)
+                }
+            };
+            let logical_bit =
+                |sig_idx: usize| -> Option<u8> { src.bit_at(logical_abs_bit(sig_idx)) };
 
-    let (chunks, rem) = raw_bytes.as_chunks::<8>();
-    let mut limbs = Vec::with_capacity(chunks.len() + usize::from(!rem.is_empty()));
-    for c in chunks {
-        limbs.push(u64::from_le_bytes(*c));
+            let is_neg = signed && logical_bit(nbits - 1)? != 0;
+            let sign_fill = u8::from(is_neg);
+            let fill_byte = if is_neg { 0xFFu8 } else { 0x00u8 };
+
+            // Find the most-significant bit differing from `sign_fill`, fast-skipping
+            // byte-aligned fill bytes so large leading-zero/sign-extended fields do not
+            // allocate or walk bit-by-bit across full bytes.
+            let mut first_diff: Option<usize> = None;
+            let mut sig = nbits;
+            while sig > 0 {
+                if !little && (bit_pos + (nbits - sig)).is_multiple_of(8) && sig >= 8 {
+                    let byte_idx = (bit_pos + (nbits - sig)) >> 3;
+                    if src.byte_at(byte_idx)? == fill_byte {
+                        sig -= 8;
+                        continue;
+                    }
+                } else if little && bit_pos.is_multiple_of(8) && sig.is_multiple_of(8) && sig >= 8 {
+                    let byte_idx = (bit_pos >> 3) + ((sig - 1) >> 3);
+                    if src.byte_at(byte_idx)? == fill_byte {
+                        sig -= 8;
+                        continue;
+                    }
+                }
+                sig -= 1;
+                if logical_bit(sig)? != sign_fill {
+                    first_diff = Some(sig);
+                    break;
+                }
+            }
+
+            let Some(p) = first_diff else {
+                return Some(Ok(WideIntScan::Immediate(RawWord::small(if is_neg {
+                    -1
+                } else {
+                    0
+                }))));
+            };
+
+            if !is_neg {
+                let mag_bits = p + 1;
+                if mag_bits > BS_MAX_BIGINT_BITS {
+                    return Some(Err(WideIntErr::SystemLimit));
+                }
+                let mut limbs = vec![0u64; mag_bits.div_ceil(64)];
+                for s_idx in 0..mag_bits {
+                    if logical_bit(s_idx)? != 0 {
+                        limbs[s_idx >> 6] |= 1u64 << (s_idx & 63);
+                    }
+                }
+                return Some(Ok(WideIntScan::Big {
+                    is_neg: false,
+                    limbs,
+                }));
+            }
+
+            // Negative two's complement: `~bits` has its highest `1` bit at `p`.
+            // Adding `1` carries past `p` iff every bit in `0..p` is `0`.
+            if p + 1 > BS_MAX_BIGINT_BITS {
+                return Some(Err(WideIntErr::SystemLimit));
+            }
+            if p + 1 == BS_MAX_BIGINT_BITS {
+                let mut any_lower_one = false;
+                let mut k = 0usize;
+                while k < p {
+                    if !little && k + 8 <= p {
+                        // In big-endian, bits `k..k+8` occupy one full byte when `k` sits at
+                        // bit index 7 of its byte (`end_abs & 7 == 7`).
+                        let end_abs = bit_pos + (nbits - 1 - k);
+                        if (end_abs & 7) == 7 {
+                            if src.byte_at(end_abs >> 3)? != 0 {
+                                any_lower_one = true;
+                                break;
+                            }
+                            k += 8;
+                            continue;
+                        }
+                    } else if little
+                        && bit_pos.is_multiple_of(8)
+                        && k.is_multiple_of(8)
+                        && k + 8 <= p
+                    {
+                        let byte_idx = (bit_pos >> 3) + (k >> 3);
+                        if src.byte_at(byte_idx)? != 0 {
+                            any_lower_one = true;
+                            break;
+                        }
+                        k += 8;
+                        continue;
+                    }
+                    if logical_bit(k)? != 0 {
+                        any_lower_one = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !any_lower_one {
+                    return Some(Err(WideIntErr::SystemLimit));
+                }
+            }
+
+            let inv_bits = p + 1;
+            let mut limbs = vec![0u64; inv_bits.div_ceil(64)];
+            for s_idx in 0..inv_bits {
+                if logical_bit(s_idx)? == 0 {
+                    limbs[s_idx >> 6] |= 1u64 << (s_idx & 63);
+                }
+            }
+            let mut carry = 1u64;
+            for limb in &mut limbs {
+                let (next, c) = limb.overflowing_add(carry);
+                *limb = next;
+                carry = u64::from(c);
+                if carry == 0 {
+                    break;
+                }
+            }
+            if carry != 0 {
+                limbs.push(carry);
+            }
+            Some(Ok(WideIntScan::Big {
+                is_neg: true,
+                limbs,
+            }))
+        })
+        .flatten()
+        .ok_or(WideIntErr::NoMatch)??;
+
+    match scanned {
+        WideIntScan::Immediate(w) => Ok(w),
+        WideIntScan::Big { is_neg, limbs } => {
+            let sys_lim = system_limit_atom(env);
+            eval_heap_bigint_op(
+                env,
+                |h| {
+                    let trimmed = check_bs_bigint_magnitude(&limbs)?;
+                    Ok(from_sign_and_limbs(h, is_neg, trimmed))
+                },
+                ATOM_BADARG,
+            )
+            .map_err(|err_atom| {
+                if err_atom == sys_lim {
+                    WideIntErr::SystemLimit
+                } else {
+                    WideIntErr::NoMatch
+                }
+            })
+        }
     }
-    if !rem.is_empty() {
-        let mut buf = [0u8; 8];
-        buf[..rem.len()].copy_from_slice(rem);
-        limbs.push(u64::from_le_bytes(buf));
-    }
-    eval_heap_bigint_op(
-        env,
-        |h| Ok(from_sign_and_limbs(h, is_neg, &limbs)),
-        ATOM_BADARG,
-    )
-    .ok()
 }
 
 pub fn exec_beam_bs_init_writable(
@@ -9176,7 +9384,8 @@ pub fn execute_beam_mfa(
 ) -> Option<BeamExecResult> {
     let mod_atom = atoms.intern(mod_name);
     let fun_atom = atoms.intern(fun_name);
-    let (mod_id, entry_pc) = code_server.resolve_export(mod_atom, fun_atom, args.len() as u8)?;
+    let arity = u8::try_from(args.len()).ok()?;
+    let (mod_id, entry_pc) = code_server.resolve_export(mod_atom, fun_atom, arity)?;
     let module_arc = code_server.get_arc_by_id(mod_id)?.clone();
 
     let mut actor = Actor::new_beam(RawWord::pid(1, 1), module_arc, young_cap, old_cap);
@@ -15284,4 +15493,225 @@ pub(crate) fn erts_print_atom(name: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_actor::{LocalTimerWheel, MailboxQueue, XRegFile};
+    use dreamvm_core_code::{BsGeneralDesc, BsGeneralOp, CodeModule, Insn, NO_FAIL_PC, Op16};
+    use dreamvm_core_heap::binary::alloc_binary_raw;
+    use dreamvm_core_heap::bs_match::bs_start_match_raw;
+    use dreamvm_core_heap::{Code, OriginAlloc, RegionOwner};
+    use dreamvm_core_word::AtomTable;
+
+    fn make_env_and_run_bs_int(
+        bytes: &[u8],
+        bit_off: u64,
+        nbits: usize,
+        signed: bool,
+        little: bool,
+        fail_pc: u32,
+    ) -> Result<RawWord, (u32, RawWord)> {
+        let atoms = AtomTable::with_bootstrap();
+        let mut module = CodeModule::new(1, &[Insn::ret(0), Insn::ret(0)], [], &[], 0);
+        let mut bs_gens: Vec<BsGeneralDesc, OriginAlloc<Code>> = Vec::new_in(OriginAlloc::new());
+        bs_gens.push(BsGeneralDesc {
+            fail_pc,
+            op: BsGeneralOp::Int {
+                ctx: Op16::x_reg(0),
+                size_units: Op16::x_reg(1),
+                unit: 1,
+                signed,
+                little,
+                dst: Reg16::x(2),
+            },
+        });
+        module.bs_generals = bs_gens.into_boxed_slice();
+        let mut heap = RegionOwner::with_capacity(256, 0);
+        let bin_w = heap
+            .with_heap_mut(|h| alloc_binary_raw(h, bytes))
+            .expect("alloc binary")
+            .0;
+        let mctx = heap
+            .with_heap_mut(|h| bs_start_match_raw(h, bin_w))
+            .expect("alloc mctx")
+            .0
+            .expect("start match");
+        if bit_off != 0 {
+            let _ = write_mctx_bit_offset(&mut heap, mctx, bit_off);
+        }
+        let mut xregs = XRegFile::new();
+        xregs.regs()[0] = mctx;
+        xregs.regs()[1] = RawWord::small(nbits as i64);
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut gc_reds = 0u32;
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut active_mod_id = 0u32;
+        let mut call_frames = Vec::new_in(OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(OriginAlloc::new());
+        let mut saved_words = Vec::new_in(OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut y_mark = 0usize;
+        let mut ic_table = [];
+        let mut env = InterpTurnEnv {
+            raising_bif: None,
+            self_pid: RawWord::pid(1, 1),
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reds,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: &module,
+            active_mod_id: &mut active_mod_id,
+            code_server: None,
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut y_mark,
+            ic_table: &mut ic_table,
+        };
+        match exec_beam_bs_general(&mut env, 0, 4000, 0) {
+            Ok(1) => Ok(env.regs[2]),
+            Ok(other_pc) => Err((0, RawWord::small(other_pc as i64))),
+            Err(outcome) => {
+                assert_eq!(outcome.kind, dreamvm_core_actor::TurnKind::Fault);
+                assert_eq!(outcome.payload as u32, FAULT_UNCAUGHT_EXCEPTION);
+                Err((env.regs[0].as_atom().unwrap_or(0), env.regs[1]))
+            }
+        }
+    }
+
+    #[test]
+    fn bs_get_integer_enforces_bigint_arity_limit_and_handles_leading_fill() {
+        let atoms = AtomTable::with_bootstrap();
+        let sys_lim = atoms.intern("system_limit");
+        let over_bytes = BS_MAX_BIGINT_BITS / 8 + 1;
+
+        // 1. Oversized non-zero unsigned big-endian with NO_FAIL_PC raises `system_limit`.
+        let mut big_msb = vec![0u8; over_bytes];
+        big_msb[0] = 0x80;
+        let err = make_env_and_run_bs_int(
+            &big_msb,
+            0,
+            BS_MAX_BIGINT_BITS + 1,
+            false,
+            false,
+            NO_FAIL_PC,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, ATOM_ERROR);
+        assert_eq!(err.1, RawWord::atom(sys_lim));
+
+        // 2. Oversized non-zero unsigned with explicit fail_pc jumps to fail_pc (OTP match semantics).
+        let jumped = make_env_and_run_bs_int(&big_msb, 0, BS_MAX_BIGINT_BITS + 1, false, false, 77)
+            .unwrap_err();
+        assert_eq!(jumped, (0, RawWord::small(77)));
+
+        // 3. Oversized non-zero little-endian unsigned raises `system_limit`.
+        let mut little_msb = vec![0u8; over_bytes];
+        little_msb[over_bytes - 1] = 0x80;
+        let err_le = make_env_and_run_bs_int(
+            &little_msb,
+            0,
+            BS_MAX_BIGINT_BITS + 1,
+            false,
+            true,
+            NO_FAIL_PC,
+        )
+        .unwrap_err();
+        assert_eq!(err_le.1, RawWord::atom(sys_lim));
+
+        // 4. Signed `-2^BS_MAX_BIGINT_BITS` (`1` followed by `BS_MAX_BIGINT_BITS` zeros) overflows;
+        //    `-(2^BS_MAX_BIGINT_BITS - 1)` (`1`, zeros, trailing `1`) fits.
+        let err_neg =
+            make_env_and_run_bs_int(&big_msb, 0, BS_MAX_BIGINT_BITS + 1, true, false, NO_FAIL_PC)
+                .unwrap_err();
+        assert_eq!(err_neg.1, RawWord::atom(sys_lim));
+
+        let mut neg_fits = vec![0u8; over_bytes];
+        neg_fits[0] = 0x80;
+        neg_fits[over_bytes - 1] = 0x80; // bit at `BS_MAX_BIGINT_BITS` (LSB of the `BS_MAX_BIGINT_BITS + 1`-bit field)
+        let ok_neg = make_env_and_run_bs_int(
+            &neg_fits,
+            0,
+            BS_MAX_BIGINT_BITS + 1,
+            true,
+            false,
+            NO_FAIL_PC,
+        );
+        assert!(ok_neg.is_ok(), "-(2^MAX_BIGINT_BITS - 1) must fit");
+
+        // 5. Exact max unsigned (`BS_MAX_BIGINT_BITS`) fits.
+        let mut exact_max = vec![0u8; BS_MAX_BIGINT_BITS / 8];
+        exact_max[0] = 0x80;
+        assert!(
+            make_env_and_run_bs_int(&exact_max, 0, BS_MAX_BIGINT_BITS, false, false, NO_FAIL_PC)
+                .is_ok()
+        );
+
+        // 6. Oversized all-zero unsigned and all-one signed succeed as `0` and `-1`.
+        let many_zeros = vec![0u8; over_bytes + 64];
+        assert_eq!(
+            make_env_and_run_bs_int(
+                &many_zeros,
+                0,
+                (over_bytes + 64) * 8,
+                false,
+                false,
+                NO_FAIL_PC
+            ),
+            Ok(RawWord::small(0))
+        );
+        let many_ones = vec![0xFFu8; over_bytes + 64];
+        assert_eq!(
+            make_env_and_run_bs_int(
+                &many_ones,
+                0,
+                (over_bytes + 64) * 8,
+                true,
+                false,
+                NO_FAIL_PC
+            ),
+            Ok(RawWord::small(-1))
+        );
+    }
+
+    #[test]
+    fn execute_beam_mfa_rejects_arity_above_u8_max() {
+        let atoms = AtomTable::with_bootstrap();
+        let mod_a = atoms.intern("mfa_arity_guard_mod");
+        let fun_a = atoms.intern("zero");
+        let mut module =
+            CodeModule::new(mod_a, &[Insn::load_small(0, 42), Insn::ret(0)], [], &[], 0);
+        module.exports.insert((fun_a, 0), 0);
+        let mut cs = CodeServer::new();
+        let _ = cs.register_module(module);
+
+        assert!(matches!(
+            execute_beam_mfa(&cs, &atoms, "mfa_arity_guard_mod", "zero", &[], 64, 0),
+            Some(BeamExecResult::Ok { value, .. }) if value == RawWord::small(42)
+        ));
+        let args_256 = vec![RawWord::small(1); 256];
+        assert!(
+            execute_beam_mfa(&cs, &atoms, "mfa_arity_guard_mod", "zero", &args_256, 64, 0)
+                .is_none(),
+            "256 args must not wrap to arity 0"
+        );
+    }
 }

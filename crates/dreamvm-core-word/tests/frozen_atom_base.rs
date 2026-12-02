@@ -173,6 +173,28 @@ fn frozen_base_enforces_the_atom_limit_when_full() {
 }
 
 #[test]
+fn frozen_base_clamps_smaller_atom_limit_so_count_never_exceeds_limit() {
+    let extra: Vec<String> = (0..200).map(|i| format!("clamp_mod_{i:04}")).collect();
+    let base = Arc::new(FrozenAtomBase::from_atoms(&extra).unwrap());
+    assert_eq!(base.len(), 248);
+
+    let tiny_limit = AtomLimit::from_exact_cap(16);
+    let table = AtomTable::with_frozen_base_and_limit(Arc::clone(&base), tiny_limit);
+    assert_eq!(table.count(), 248);
+    assert_eq!(table.limit().capacity(), 248);
+    assert!(table.count() as u64 <= table.limit().capacity());
+    // Frozen atoms remain resolvable, while any new dynamic atom is refused cleanly.
+    assert_eq!(
+        table.try_intern("clamp_mod_0007"),
+        Ok(base.lookup("clamp_mod_0007").unwrap())
+    );
+    assert_eq!(
+        table.try_intern("brand_new_atom"),
+        Err(AtomTableFull { limit: 248 })
+    );
+}
+
+#[test]
 fn frozen_base_rejects_corrupt_blobs_with_typed_errors() {
     let base = FrozenAtomBase::bootstrap();
     let utf8_len = u32::from_le_bytes(base.as_bytes()[16..20].try_into().unwrap()) as usize;

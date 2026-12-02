@@ -13,7 +13,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -71,27 +71,89 @@ pub fn monitor_node_when_not_alive(node_atom: u32, atoms: &AtomTable) -> Result<
 /// reference id authority.
 pub use dreamvm_core_word::alloc_ref_id as alloc_kernel_ref_id;
 
-// Alias id layout below the flag bits: scheduler (10 bits), slot index (27 bits, the
-// largest `+P` table), and the low 22 bits of a fresh reference id.
+// Alias id layout below the flag bits:
+// - scheduler (10 bits, 49..59)
+// - slot index (27 bits, 22..49, the largest `+P` table)
+// - slot generation tag (6 bits, 16..22; `1..=63` for generation-stamped aliases, `0` for unstamped)
+// - sequence (16 bits, 0..16, from the VM reference counter)
 const ALIAS_SCHED_SHIFT: u32 = 49;
 const ALIAS_SLOT_SHIFT: u32 = 22;
 const ALIAS_SLOT_MASK: u64 = (1 << 27) - 1;
-const ALIAS_SEQ_MASK: u64 = (1 << ALIAS_SLOT_SHIFT) - 1;
+const ALIAS_GEN_SHIFT: u32 = 16;
+const ALIAS_GEN_MASK: u64 = (1 << 6) - 1;
+const ALIAS_SEQ_MASK: u64 = (1 << ALIAS_GEN_SHIFT) - 1;
+
+/// Maps a live `PidSlot` generation (`1..=16383`) to its non-zero 6-bit alias generation tag (`1..=63`).
+/// Returns `0` when `generation == 0` (unstamped legacy alias).
+#[inline]
+#[must_use]
+pub const fn alias_gen_tag(generation: u16) -> u8 {
+    if generation == 0 {
+        0
+    } else {
+        (((generation - 1) % 63) + 1) as u8
+    }
+}
+
+/// Extracts the 6-bit generation tag stamped on an alias reference, or `None` when
+/// `ref_id` is not an alias or carries the unstamped tag `0`.
+#[inline]
+#[must_use]
+pub const fn unpack_alias_ref_gen(ref_id: u64) -> Option<u8> {
+    if (ref_id & ALIAS_REF_FLAG) == 0 {
+        return None;
+    }
+    let tag = ((ref_id >> ALIAS_GEN_SHIFT) & ALIAS_GEN_MASK) as u8;
+    if tag == 0 { None } else { Some(tag) }
+}
+
+/// Returns whether `alias_ref` matches a live slot's `generation`.
+/// Unstamped aliases (`tag == 0`, created by legacy 3-argument [`pack_alias_ref_id`])
+/// still validate by full 64-bit `u64` equality against the target actor's active alias table.
+#[inline]
+#[must_use]
+pub const fn alias_matches_generation(ref_id: u64, live_generation: u16) -> bool {
+    match unpack_alias_ref_gen(ref_id) {
+        None => (ref_id & ALIAS_REF_FLAG) != 0,
+        Some(tag) => live_generation != 0 && tag == alias_gen_tag(live_generation),
+    }
+}
+
+/// Returns whether `alias_ref` addresses `pid`'s `(sched_id, generation, slot_idx)`.
+#[inline]
+#[must_use]
+pub const fn alias_matches_pid(ref_id: u64, pid: RawWord) -> bool {
+    let Some((a_sched, a_slot, _)) = unpack_alias_ref_id(ref_id) else {
+        return false;
+    };
+    let Some((p_sched, p_gen, p_slot)) = pid.as_pid() else {
+        return false;
+    };
+    a_sched == p_sched && a_slot == p_slot && alias_matches_generation(ref_id, p_gen)
+}
 
 #[inline]
 pub fn pack_alias_ref_id(sched_id: u16, slot_idx: u32, reply_only: bool) -> u64 {
-    pack_alias_ref_id_ext(sched_id, slot_idx, reply_only, false)
+    pack_alias_ref_id_ext(sched_id, 0, slot_idx, reply_only, false)
+}
+
+#[inline]
+pub fn pack_alias_ref_id_for_pid(pid: RawWord, reply_only: bool, priority: bool) -> u64 {
+    let (sched_id, generation, slot_idx) = pid.as_pid().unwrap_or((0, 1, 0));
+    pack_alias_ref_id_ext(sched_id, generation, slot_idx, reply_only, priority)
 }
 
 #[inline]
 pub fn pack_alias_ref_id_ext(
     sched_id: u16,
+    generation: u16,
     slot_idx: u32,
     reply_only: bool,
     priority: bool,
 ) -> u64 {
     debug_assert!(u64::from(slot_idx) <= ALIAS_SLOT_MASK);
     let seq = dreamvm_core_word::alloc_ref_id() & ALIAS_SEQ_MASK;
+    let gen_tag = u64::from(alias_gen_tag(generation));
     let oneshot = if reply_only {
         ALIAS_ONESHOT_REPLY_FLAG
     } else {
@@ -103,6 +165,7 @@ pub fn pack_alias_ref_id_ext(
         | prio
         | (((sched_id as u64) & 0x3FF) << ALIAS_SCHED_SHIFT)
         | (((slot_idx as u64) & ALIAS_SLOT_MASK) << ALIAS_SLOT_SHIFT)
+        | (gen_tag << ALIAS_GEN_SHIFT)
         | seq
 }
 
@@ -1793,6 +1856,13 @@ pub struct PidSlot {
     inbox: Mutex<SlotInbox>,
     bif_timers: Mutex<SlotBifTimers>,
     pub cur_mfa_packed: AtomicU64,
+    /// Seqlock counter protecting full-width `(cur_mfa_mf, cur_mfa_arity)` telemetry
+    /// (even = quiescent, odd = update in progress).
+    cur_mfa_seq: AtomicU32,
+    /// Full 32-bit `(module_atom << 32) | fun_atom` for `current_function` telemetry.
+    cur_mfa_mf: AtomicU64,
+    /// Arity for `current_function` telemetry (`0..=255` BEAM, `-1` native, `-2` unset).
+    cur_mfa_arity: AtomicI32,
     /// Cached `(active_mod_id << 32) | pc` matching `cur_mfa_packed` so repeated
     /// turns parking at the same PC skip `CodeServer` lookup and binary search.
     pub cur_mod_pc: AtomicU64,
@@ -1866,6 +1936,9 @@ impl PidSlot {
             }),
             bif_timers: Mutex::new(SlotBifTimers::default()),
             cur_mfa_packed: AtomicU64::new(0),
+            cur_mfa_seq: AtomicU32::new(0),
+            cur_mfa_mf: AtomicU64::new(0),
+            cur_mfa_arity: AtomicI32::new(-2),
             cur_mod_pc: AtomicU64::new(u64::MAX),
             total_heap_words: AtomicU64::new(0),
             minor_gc_count: AtomicU64::new(0),
@@ -2094,7 +2167,7 @@ impl PidSlot {
             (u64::from(sched_id) << 32) | u64::from(slot_idx),
             Ordering::Relaxed,
         );
-        self.cur_mfa_packed.store(0, Ordering::Relaxed);
+        self.set_current_mfa(None);
         self.cur_mod_pc.store(u64::MAX, Ordering::Relaxed);
         self.initial_call_mf.store(0, Ordering::Relaxed);
         self.initial_call_arity.store(0, Ordering::Relaxed);
@@ -2254,9 +2327,82 @@ impl PidSlot {
         true
     }
 
+    /// Publishes full-width `(module_atom, fun_atom, arity)` (`arity = -1` for native homes)
+    /// into tear-free telemetry alongside the legacy packed word.
+    pub fn set_current_mfa(&self, mfa: Option<(u32, u32, i16)>) {
+        let (packed, mf, arity_i32) = match mfa {
+            Some((m_atom, f_atom, arity)) => {
+                let packed = if arity < 0 {
+                    (1u64 << 63)
+                        | (1u64 << 62)
+                        | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
+                        | (u64::from(f_atom) & 0xFF_FFFF)
+                } else {
+                    (1u64 << 63)
+                        | (u64::from(arity as u8) << 48)
+                        | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
+                        | (u64::from(f_atom) & 0xFF_FFFF)
+                };
+                (
+                    packed,
+                    (u64::from(m_atom) << 32) | u64::from(f_atom),
+                    i32::from(arity),
+                )
+            }
+            None => (0, 0, -2),
+        };
+        let seq = self.cur_mfa_seq.load(Ordering::Relaxed);
+        self.cur_mfa_seq
+            .store(seq.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        self.cur_mfa_mf.store(mf, Ordering::Relaxed);
+        self.cur_mfa_arity.store(arity_i32, Ordering::Relaxed);
+        self.cur_mfa_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
+        if self.cur_mfa_packed.load(Ordering::Relaxed) != packed {
+            self.cur_mfa_packed.store(packed, Ordering::Release);
+        }
+    }
+
+    /// Reads the full 32-bit `(module_atom, fun_atom, arity)` (`arity = -1` for native homes)
+    /// without tearing or 24-bit atom truncation.
+    #[must_use]
+    pub fn current_mfa(&self) -> Option<(u32, u32, i16)> {
+        loop {
+            let seq1 = self.cur_mfa_seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let mf = self.cur_mfa_mf.load(Ordering::Relaxed);
+            let arity = self.cur_mfa_arity.load(Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = self.cur_mfa_seq.load(Ordering::Acquire);
+            if seq1 == seq2 {
+                return if arity < -1 {
+                    None
+                } else {
+                    Some(((mf >> 32) as u32, mf as u32, arity as i16))
+                };
+            }
+        }
+    }
+
     pub fn push_alias_signal(&self, sig: SignalEnvelope) -> bool {
+        let alias_ref = match &sig {
+            SignalEnvelope::AliasReply { alias_ref, .. }
+            | SignalEnvelope::CausalAliasReply { alias_ref, .. }
+            | SignalEnvelope::AliasExit { alias_ref, .. } => Some(*alias_ref),
+            _ => None,
+        };
         let mut guard = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-        if (self.state.load(Ordering::Acquire) & SLOT_ALIVE_BIT) == 0 {
+        let state = self.state.load(Ordering::Acquire);
+        if (state & SLOT_ALIVE_BIT) == 0 {
+            return false;
+        }
+        if let Some(aref) = alias_ref
+            && !alias_matches_generation(aref, (state & SLOT_GEN_MASK) as u16)
+        {
             return false;
         }
         guard.signals.push(sig);
@@ -2599,6 +2745,12 @@ impl ShardStatistics {
     }
 }
 
+#[derive(Debug)]
+struct WallTimeState {
+    since: Instant,
+    holders: HashMap<RawWord, u64>,
+}
+
 /// VM-wide state behind `erlang:statistics/1`: the boot instant, the
 /// previous readings the `SinceLastCall` elements subtract, and the
 /// `scheduler_wall_time` system flag.
@@ -2610,7 +2762,7 @@ pub struct VmStatistics {
     last_reductions: AtomicU64,
     /// [`SAMPLE_WALL_TIME`] | [`SAMPLE_MSACC`]: what schedulers time.
     sampling: AtomicU8,
-    wall_time_since: Mutex<Instant>,
+    wall_time: Mutex<WallTimeState>,
     io_input_bytes: AtomicU64,
     io_output_bytes: AtomicU64,
 }
@@ -2624,7 +2776,10 @@ impl VmStatistics {
             last_runtime_ms: AtomicU64::new(0),
             last_reductions: AtomicU64::new(0),
             sampling: AtomicU8::new(0),
-            wall_time_since: Mutex::new(now),
+            wall_time: Mutex::new(WallTimeState {
+                since: now,
+                holders: HashMap::new(),
+            }),
             io_input_bytes: AtomicU64::new(0),
             io_output_bytes: AtomicU64::new(0),
         }
@@ -2694,10 +2849,11 @@ impl VmStatistics {
 
     /// Wall time since `scheduler_wall_time` was last turned on.
     pub fn scheduler_wall_time_total_ns(&self) -> u64 {
-        let since = *self
-            .wall_time_since
+        let since = self
+            .wall_time
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .since;
         u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 }
@@ -4248,23 +4404,56 @@ impl PidSlotDirectory {
         self.per_shard_threads.store(enabled, Ordering::Release);
     }
 
-    /// `system_flag(scheduler_wall_time, Enabled)`: returns the previous
-    /// value. Turning sampling on restarts every scheduler's measurement.
-    pub fn set_scheduler_wall_time(&self, enabled: bool) -> bool {
-        let mut since = self
+    /// `system_flag(scheduler_wall_time, Enabled)` called by `pid`: returns the
+    /// previous global boolean state. Each process maintains its own enable
+    /// refcount so one process disabling it cannot turn off sampling while
+    /// another process still holds it, and exiting releases all of `pid`'s
+    /// holds via [`Self::release_scheduler_wall_time`]. Turning sampling on
+    /// from off restarts every scheduler's measurement.
+    pub fn set_scheduler_wall_time(&self, pid: RawWord, enabled: bool) -> bool {
+        let mut wt = self
             .statistics
-            .wall_time_since
+            .wall_time
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = self.statistics.scheduler_wall_time_enabled();
-        if enabled && !previous {
-            *since = Instant::now();
-            for shard in &self.shards {
-                shard.stats.reset_busy();
+        let previous = !wt.holders.is_empty();
+        if enabled {
+            let entry = wt.holders.entry(pid).or_insert(0);
+            *entry = entry.saturating_add(1);
+            if !previous {
+                wt.since = Instant::now();
+                for shard in &self.shards {
+                    shard.stats.reset_busy();
+                }
+                self.set_sampling(SAMPLE_WALL_TIME, true);
+            }
+        } else if let Some(count) = wt.holders.get_mut(&pid) {
+            if *count <= 1 {
+                wt.holders.remove(&pid);
+            } else {
+                *count -= 1;
+            }
+            if wt.holders.is_empty() {
+                self.set_sampling(SAMPLE_WALL_TIME, false);
             }
         }
-        self.set_sampling(SAMPLE_WALL_TIME, enabled);
         previous
+    }
+
+    /// Releases every `scheduler_wall_time` hold owned by an exiting `pid`,
+    /// disabling global sampling when no holders remain.
+    pub fn release_scheduler_wall_time(&self, pid: RawWord) {
+        if !self.statistics.scheduler_wall_time_enabled() {
+            return;
+        }
+        let mut wt = self
+            .statistics
+            .wall_time
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if wt.holders.remove(&pid).is_some() && wt.holders.is_empty() {
+            self.set_sampling(SAMPLE_WALL_TIME, false);
+        }
     }
 
     fn set_sampling(&self, bit: u8, enabled: bool) -> bool {
@@ -5119,6 +5308,7 @@ impl PidSlotDirectory {
         let timers = self.cancel_bif_timers_of(&slot, generation);
         let residual = slot.close_inbox(generation, false);
         drop(timers);
+        self.release_scheduler_wall_time(pid);
         residual
     }
 
@@ -5138,6 +5328,7 @@ impl PidSlotDirectory {
             .map(|slot| self.cancel_bif_timers_of(slot, generation));
         let residual = shard.release_slot(pid);
         drop(timers);
+        self.release_scheduler_wall_time(pid);
         if let Some(residual) = residual {
             self.unregister_pid(pid);
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
@@ -5660,7 +5851,10 @@ impl PidSlotDirectory {
     pub fn alias_owner_alive(&self, alias_ref: u64) -> bool {
         unpack_alias_ref_id(alias_ref)
             .and_then(|(sched, slot_idx, _)| self.shards.get(sched as usize)?.slot_arc(slot_idx))
-            .is_some_and(|slot| slot.live_generation().is_some())
+            .is_some_and(|slot| {
+                slot.live_generation()
+                    .is_some_and(|generation| alias_matches_generation(alias_ref, generation))
+            })
     }
 
     /// Resolves the live owner `RawWord` PID of `alias_ref`, if still alive.
@@ -5669,6 +5863,9 @@ impl PidSlotDirectory {
         let (sched, slot_idx, _) = unpack_alias_ref_id(alias_ref)?;
         let slot = self.shards.get(sched as usize)?.slot_arc(slot_idx)?;
         let generation = slot.live_generation()?;
+        if !alias_matches_generation(alias_ref, generation) {
+            return None;
+        }
         Some(RawWord::local_pid(sched, generation, slot_idx))
     }
 
@@ -6660,6 +6857,11 @@ pub fn fold_signal_into_actor(
             reason,
             priority,
         } => {
+            if let Some((_, live_gen, _)) = actor.hot.pid.as_pid()
+                && !alias_matches_generation(alias_ref, live_gen)
+            {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
             let active = actor
                 .exec
                 .cold_suspended
@@ -7225,10 +7427,11 @@ mod kernel_tests {
         let dir = PidSlotDirectory::new(1, 1, 2, 3);
         let stats = &dir.shards[0].stats;
         let interval = Duration::from_nanos(9);
-        assert!(!dir.set_scheduler_wall_time(true));
+        let pid = RawWord::local_pid(0, 1, 0);
+        assert!(!dir.set_scheduler_wall_time(pid, true));
         stats.end_turn(1, 0, Some(interval));
-        assert!(dir.set_scheduler_wall_time(false));
-        assert!(!dir.set_scheduler_wall_time(true));
+        assert!(dir.set_scheduler_wall_time(pid, false));
+        assert!(!dir.set_scheduler_wall_time(pid, true));
         assert_eq!(stats.busy_ns(), 0);
         stats.end_turn(1, 0, Some(interval));
         assert_eq!(stats.busy_ns(), 9);
@@ -7960,5 +8163,157 @@ mod message_copy_tests {
         slot.activate(2, 0, 0, None);
         assert_eq!(slot.parent_pid(), None);
         assert!(!slot.is_off_heap_message_queue());
+    }
+
+    #[test]
+    fn scheduler_wall_time_is_per_process_refcounted_and_released_on_exit() {
+        let dir = PidSlotDirectory::new(2, 1, 2, 3);
+        let (_, p1, _) = dir.reserve_pid_on(0);
+        let (_, p2, _) = dir.reserve_pid_on(0);
+        let (_, p3, _) = dir.reserve_pid_on(0);
+
+        assert!(!dir.statistics.scheduler_wall_time_enabled());
+        // First enable returns global previous `false`.
+        assert!(!dir.set_scheduler_wall_time(p1, true));
+        assert!(dir.statistics.scheduler_wall_time_enabled());
+        // Second process enabling returns global previous `true`.
+        assert!(dir.set_scheduler_wall_time(p2, true));
+        // Repeated enable by p1 increments p1's hold count.
+        assert!(dir.set_scheduler_wall_time(p1, true));
+
+        // Non-holder p3 calling false returns global previous `true` without turning off sampling.
+        assert!(dir.set_scheduler_wall_time(p3, false));
+        assert!(dir.statistics.scheduler_wall_time_enabled());
+
+        // p1 disabling once still leaves p1 (count 1) and p2 (count 1) active.
+        assert!(dir.set_scheduler_wall_time(p1, false));
+        assert!(dir.statistics.scheduler_wall_time_enabled());
+        // p1 disabling twice drops p1 to 0, then a third false does not steal p2's hold.
+        assert!(dir.set_scheduler_wall_time(p1, false));
+        assert!(dir.set_scheduler_wall_time(p1, false));
+        assert!(dir.statistics.scheduler_wall_time_enabled());
+
+        // Exiting p2 releases its hold and turns global sampling off.
+        dir.release_scheduler_wall_time(p2);
+        assert!(!dir.statistics.scheduler_wall_time_enabled());
+        assert!(!dir.set_scheduler_wall_time(p1, false));
+
+        // Multiple holds by one process are all released at once on exit.
+        assert!(!dir.set_scheduler_wall_time(p3, true));
+        assert!(dir.set_scheduler_wall_time(p3, true));
+        dir.release_scheduler_wall_time(p3);
+        assert!(!dir.statistics.scheduler_wall_time_enabled());
+    }
+
+    #[test]
+    fn begin_exit_and_release_pid_release_scheduler_wall_time_holds() {
+        let dir = PidSlotDirectory::new(2, 1, 2, 3);
+        let (_, p_begin, _) = dir.reserve_pid_on(0);
+        let (_, p_release, _) = dir.reserve_pid_on(0);
+
+        assert!(!dir.set_scheduler_wall_time(p_begin, true));
+        assert!(dir.set_scheduler_wall_time(p_begin, true));
+        assert!(dir.set_scheduler_wall_time(p_release, true));
+        assert!(dir.statistics.scheduler_wall_time_enabled());
+
+        // `begin_exit` alone drops `p_begin`'s refcounted holds while `p_release` keeps sampling on.
+        let residual = dir.begin_exit(p_begin).expect("begin_exit on live pid");
+        dir.answer_signals_after_exit(p_begin, residual);
+        assert!(dir.statistics.scheduler_wall_time_enabled());
+        dir.release_pid(p_begin);
+        assert!(dir.statistics.scheduler_wall_time_enabled());
+
+        // Direct `release_pid` (native process exit / aborted spawn without `terminate_actor` or
+        // `begin_exit`) drops `p_release`'s hold and disables global wall-time sampling.
+        dir.release_pid(p_release);
+        assert!(!dir.statistics.scheduler_wall_time_enabled());
+    }
+
+    #[test]
+    fn alias_ref_generation_prevents_cross_delivery_across_slot_reuse() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (sched, pid_a, slot_idx) = dir.reserve_pid_on(0);
+        let (_, sender_pid, _) = dir.reserve_pid_on(0);
+        let alias_a1 = pack_alias_ref_id_for_pid(pid_a, false, false);
+        let alias_a2 = pack_alias_ref_id_for_pid(pid_a, false, false);
+        assert_ne!(alias_a1, alias_a2, "distinct alias refs must differ");
+        assert!(dir.alias_owner_alive(alias_a1));
+        assert_eq!(dir.alias_owner_pid(alias_a1), Some(pid_a));
+
+        // Terminate pid_a and release its slot so the next spawn reuses `slot_idx` with gen + 1.
+        dir.release_pid(pid_a);
+        assert!(!dir.alias_owner_alive(alias_a1));
+        assert_eq!(dir.alias_owner_pid(alias_a1), None);
+
+        let (sched_b, pid_b, slot_b) = dir.reserve_pid_on(0);
+        assert_eq!((sched_b, slot_b), (sched, slot_idx));
+        assert_ne!(pid_b, pid_a);
+
+        // Stale alias from pid_a must never resolve to or deliver into pid_b.
+        assert!(!dir.alias_owner_alive(alias_a1));
+        assert_eq!(dir.alias_owner_pid(alias_a1), None);
+        assert!(!dir.send_alias_reply(
+            sender_pid,
+            alias_a1,
+            DetachedTerm::immediate(RawWord::small(99)),
+        ));
+        let slot_arc = dir.slot_for_pid(pid_b).expect("pid_b slot");
+        assert_eq!(slot_arc.pending_signal_len(), 0);
+
+        // Even if directly checked on a new actor at pid_b, generation tag rejects alias_a1.
+        let code = Arc::new(dreamvm_core_code::CodeModule::new(1, &[], [], &[], 0));
+        let mut actor_b = Actor::new_beam(pid_b, code, 16, 0);
+        let alias_b = pack_alias_ref_id_for_pid(pid_b, true, false);
+        actor_b.register_alias(alias_b);
+        assert_eq!(actor_b.consume_or_check_alias(alias_a1), (false, None));
+
+        // Even if a stale-generation `AliasExit` signal reaches `fold_signal_into_actor` with its
+        // ref id present in `active_aliases`, the generation check rejects it before termination.
+        actor_b.register_alias(alias_a1);
+        let mut wheel = LocalTimerWheel::new(0);
+        let fold_res = fold_signal_into_actor(
+            &mut actor_b,
+            SignalEnvelope::AliasExit {
+                from: sender_pid,
+                sender: None,
+                alias_ref: alias_a1,
+                reason: DetachedTerm::immediate(RawWord::atom(dir.atom_kill)),
+                priority: false,
+            },
+            &dir,
+            &mut wheel,
+        );
+        assert!(matches!(
+            fold_res,
+            SignalFoldResult::KeepRunning { woke: false }
+        ));
+        actor_b.deactivate_alias(alias_a1);
+
+        // pid_b's own fresh alias resolves and delivers cleanly.
+        assert!(dir.alias_owner_alive(alias_b));
+        assert_eq!(dir.alias_owner_pid(alias_b), Some(pid_b));
+        assert!(dir.send_alias_reply(
+            sender_pid,
+            alias_b,
+            DetachedTerm::immediate(RawWord::small(123)),
+        ));
+        assert_eq!(slot_arc.pending_signal_len(), 1);
+    }
+
+    #[test]
+    fn pid_slot_current_mfa_preserves_full_32bit_atom_ids() {
+        let slot = PidSlot::new_empty();
+        assert_eq!(slot.current_mfa(), None);
+
+        let high_mod = 0x1234_5678u32;
+        let high_fun = 0x2345_6789u32;
+        slot.set_current_mfa(Some((high_mod, high_fun, 17)));
+        assert_eq!(slot.current_mfa(), Some((high_mod, high_fun, 17)));
+
+        slot.set_current_mfa(Some((high_mod, high_fun, -1)));
+        assert_eq!(slot.current_mfa(), Some((high_mod, high_fun, -1)));
+
+        slot.activate(2, 0, 0, None);
+        assert_eq!(slot.current_mfa(), None);
     }
 }

@@ -833,9 +833,7 @@ pub fn emit_beam_send_with_opts(
         }
         let (seq_token, _, msg) = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
         let prio = priority && (ref_id & ALIAS_PRIORITY_FLAG) != 0;
-        let self_slot = env.self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
-        let to_self = dreamvm_core_actor::unpack_alias_ref_id(ref_id)
-            .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot);
+        let to_self = dreamvm_core_actor::alias_matches_pid(ref_id, env.self_pid);
         // An alias whose owner is gone copies nothing and charges 0 copy reductions.
         if !to_self && !kctx.dir.alias_owner_alive(ref_id) {
             return Ok(SentMessage::uncharged("ok"));
@@ -1032,7 +1030,6 @@ pub fn has_self_turn_events(self_pid: RawWord, events: &[KernelTurnEvent]) -> bo
     if events.is_empty() {
         return false;
     }
-    let self_slot = self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
     events.iter().any(|ev| match ev {
         KernelTurnEvent::HeldSelfSend { .. } => true,
         KernelTurnEvent::Exit { target, .. }
@@ -1043,8 +1040,7 @@ pub fn has_self_turn_events(self_pid: RawWord, events: &[KernelTurnEvent]) -> bo
         | KernelTurnEvent::AliasSend { alias_ref, .. }
         | KernelTurnEvent::TracedAliasSend { alias_ref, .. }
         | KernelTurnEvent::CausalAliasSend { alias_ref, .. } => {
-            dreamvm_core_actor::unpack_alias_ref_id(*alias_ref)
-                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot)
+            dreamvm_core_actor::alias_matches_pid(*alias_ref, self_pid)
         }
         _ => false,
     })
@@ -1059,7 +1055,6 @@ pub fn flush_self_turn_signals(
         return None;
     }
     let self_pid = env.self_pid;
-    let self_slot = self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
     let old_events = core::mem::take(kctx.events);
     let mut kept = Vec::with_capacity(old_events.len());
     let mut terminate: Option<DetachedTerm> = None;
@@ -1085,17 +1080,9 @@ pub fn flush_self_turn_signals(
                 alias_ref,
                 reason,
                 priority,
-            } if dreamvm_core_actor::unpack_alias_ref_id(*alias_ref)
-                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
-            {
-                Some(fold_self_exit_verdict(
-                    env,
-                    kctx,
-                    reason,
-                    false,
-                    Some((*alias_ref, *priority)),
-                ))
-            }
+            } if dreamvm_core_actor::alias_matches_pid(*alias_ref, self_pid) => Some(
+                fold_self_exit_verdict(env, kctx, reason, false, Some((*alias_ref, *priority))),
+            ),
             _ => None,
         };
         if let Some(verdict) = self_exit {
@@ -1123,6 +1110,9 @@ pub fn flush_self_turn_signals(
         }
         match ev {
             KernelTurnEvent::Send { target, payload } if target == self_pid => {
+                if !admit_self_mailbox_enqueue(env) {
+                    continue;
+                }
                 let msg_w = env.materialize_message(payload);
                 if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                     let msg_fp32 = crate::provenance::fingerprint_word_32(env.heap, msg_w);
@@ -1152,6 +1142,9 @@ pub fn flush_self_turn_signals(
                 payload,
                 seq_token,
             } if target == self_pid => {
+                if !admit_self_mailbox_enqueue(env) {
+                    continue;
+                }
                 let msg_w = env.materialize_message(payload);
                 if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                     let msg_fp32 = crate::provenance::fingerprint_word_32(env.heap, msg_w);
@@ -1169,6 +1162,9 @@ pub fn flush_self_turn_signals(
                 seq_token,
                 causal_token,
             } if target == self_pid => {
+                if !admit_self_mailbox_enqueue(env) {
+                    continue;
+                }
                 let msg_w = env.materialize_message(payload);
                 if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                     let msg_fp32 = crate::provenance::fingerprint_word_32(env.heap, msg_w);
@@ -1185,9 +1181,7 @@ pub fn flush_self_turn_signals(
                 alias_ref,
                 payload,
                 priority,
-            } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
-                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
-            {
+            } if dreamvm_core_actor::alias_matches_pid(alias_ref, self_pid) => {
                 if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                     let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
                     kept.push(KernelTurnEvent::FlightSend {
@@ -1202,9 +1196,7 @@ pub fn flush_self_turn_signals(
                 payload,
                 priority,
                 seq_token,
-            } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
-                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
-            {
+            } if dreamvm_core_actor::alias_matches_pid(alias_ref, self_pid) => {
                 if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                     let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
                     kept.push(KernelTurnEvent::FlightSend {
@@ -1228,9 +1220,7 @@ pub fn flush_self_turn_signals(
                 priority,
                 seq_token,
                 causal_token,
-            } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
-                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
-            {
+            } if dreamvm_core_actor::alias_matches_pid(alias_ref, self_pid) => {
                 if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                     let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
                     kept.push(KernelTurnEvent::FlightSend {
@@ -1845,6 +1835,18 @@ pub(crate) fn try_eval_kernel_bif_by_atom(
     try_eval_kernel_bif(env, kctx, pc, reds, fname, arity)
 }
 
+#[inline]
+fn admit_self_mailbox_enqueue(env: &InterpTurnEnv<'_, '_>) -> bool {
+    if !dreamvm_core_heap::quota::has_active_isolate_quota() {
+        return true;
+    }
+    let unread = env.mailbox.unread_len(*env.msg_head);
+    dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+        acct.check_mailbox_enqueue(env.self_pid.0, unread)
+    })
+    .unwrap_or(true)
+}
+
 fn fold_self_alias_signal(
     env: &mut InterpTurnEnv<'_, '_>,
     kept: &mut Vec<KernelTurnEvent>,
@@ -1854,6 +1856,15 @@ fn fold_self_alias_signal(
     seq_token: Option<dreamvm_core_actor::DetachedSeqTraceToken>,
     causal_token: Option<Box<dreamvm_core_actor::CausalToken>>,
 ) {
+    if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        let is_active = env
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|cold| cold.active_aliases.contains(&alias_ref));
+        if !is_active || !admit_self_mailbox_enqueue(env) {
+            return;
+        }
+    }
     let accepted = if let Some(cold) = env.cold_suspended.as_mut()
         && let Some(pos) = cold.active_aliases.iter().position(|&r| r == alias_ref)
     {
@@ -2419,10 +2430,27 @@ pub fn try_eval_kernel_bif<'code>(
                                              reply_demonitor_target: Option<RawWord>|
              -> u64 {
                 if alias_mode != 0 {
-                    let (sched_id, _, slot_idx) = self_pid.as_pid().unwrap_or((0, 1, 0));
-                    let ref_id =
-                        pack_alias_ref_id_ext(sched_id, slot_idx, alias_mode == 3, alias_prio);
+                    let (sched_id, generation, slot_idx) = self_pid.as_pid().unwrap_or((0, 1, 0));
                     let cold = ensure_cold_state(cold_suspended);
+                    let mut ref_id = pack_alias_ref_id_ext(
+                        sched_id,
+                        generation,
+                        slot_idx,
+                        alias_mode == 3,
+                        alias_prio,
+                    );
+                    for _ in 0..65_536 {
+                        if !cold.active_aliases.contains(&ref_id) {
+                            break;
+                        }
+                        ref_id = pack_alias_ref_id_ext(
+                            sched_id,
+                            generation,
+                            slot_idx,
+                            alias_mode == 3,
+                            alias_prio,
+                        );
+                    }
                     cold.active_aliases.push(ref_id);
                     if alias_mode == 1 {
                         cold.explicit_unalias_aliases.push(ref_id);
@@ -2855,11 +2883,18 @@ pub fn try_eval_kernel_bif<'code>(
                     }
                 }
             }
-            let (sched_id, _, slot_idx) = env.self_pid.as_pid().unwrap_or((0, 1, 0));
-            let alias_id = pack_alias_ref_id_ext(sched_id, slot_idx, reply_only, priority);
-            ensure_cold_state(env.cold_suspended)
-                .active_aliases
-                .push(alias_id);
+            let (sched_id, generation, slot_idx) = env.self_pid.as_pid().unwrap_or((0, 1, 0));
+            let cold = ensure_cold_state(env.cold_suspended);
+            let mut alias_id =
+                pack_alias_ref_id_ext(sched_id, generation, slot_idx, reply_only, priority);
+            for _ in 0..65_536 {
+                if !cold.active_aliases.contains(&alias_id) {
+                    break;
+                }
+                alias_id =
+                    pack_alias_ref_id_ext(sched_id, generation, slot_idx, reply_only, priority);
+            }
+            cold.active_aliases.push(alias_id);
             let ref_w = alloc_local_ref_gc(env, alias_id);
             Some(Ok(ref_w))
         }
@@ -4589,7 +4624,9 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
-            Some(Ok(bool_word(kctx.dir.set_scheduler_wall_time(enabled))))
+            Some(Ok(bool_word(
+                kctx.dir.set_scheduler_wall_time(env.self_pid, enabled),
+            )))
         }
         ("get_dflags", 0) => {
             let tag = RawWord::atom(atoms.intern("erts_dflags"));
@@ -6892,11 +6929,12 @@ pub(crate) const SET_SAVE_CALLS_ASK: u8 = u8::MAX - 3;
 /// `dreamvm:context_info(Pid)` on a foreign live process.
 pub(crate) const CAUSAL_CONTEXT_INSPECT_ASK: u8 = u8::MAX - 4;
 
-fn update_jit_exclude_gate(gates: &mut u32, cold: Option<&dreamvm_core_actor::ColdSuspendedState>) {
-    let needs_exclude = (*gates
-        & (gate_bits::SHADOW_STACK | gate_bits::DEBUG_BREAK | gate_bits::STATE_LINEAGE))
-        != 0
-        || cold.is_some_and(|c| c.save_calls > 0);
+pub(crate) fn update_jit_exclude_gate(
+    gates: &mut u32,
+    cold: Option<&dreamvm_core_actor::ColdSuspendedState>,
+) {
+    let needs_exclude =
+        (*gates & gate_bits::INTERP_REQUIRED_MASK) != 0 || cold.is_some_and(|c| c.save_calls > 0);
     if needs_exclude {
         *gates |= gate_bits::JIT_EXCLUDE;
     } else {
@@ -7212,17 +7250,13 @@ fn handle_own_signals_for_info(
     kctx: &mut KernelTurnCtx<'_>,
 ) -> u32 {
     let self_pid = env.self_pid;
-    let self_slot = self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
-    let own_alias = |alias_ref: u64| {
-        dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
-            .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot)
-    };
     let mut pending = false;
     let mut cnt = 0u32;
     for ev in kctx.events.iter() {
         match ev {
             KernelTurnEvent::Send { target, .. }
             | KernelTurnEvent::TracedSend { target, .. }
+            | KernelTurnEvent::CausalSend { target, .. }
             | KernelTurnEvent::HeldSelfSend { target }
                 if *target == self_pid =>
             {
@@ -7234,8 +7268,9 @@ fn handle_own_signals_for_info(
             }
             KernelTurnEvent::AliasSend { alias_ref, .. }
             | KernelTurnEvent::TracedAliasSend { alias_ref, .. }
+            | KernelTurnEvent::CausalAliasSend { alias_ref, .. }
             | KernelTurnEvent::AliasExit { alias_ref, .. }
-                if own_alias(*alias_ref) =>
+                if dreamvm_core_actor::alias_matches_pid(*alias_ref, self_pid) =>
             {
                 pending = true;
                 cnt += 2;
@@ -7861,24 +7896,17 @@ fn eval_one_process_info_item(
         match key_str {
             "parent" => slot.parent_pid().unwrap_or(RawWord::atom(ATOM_UNDEFINED)),
             "initial_call" => initial_call_word(env, kctx.dir, target, atoms),
-            "current_function" => {
-                let packed = slot.cur_mfa_packed.load(Ordering::Acquire);
-                if packed == 0 {
-                    RawWord::atom(ATOM_UNDEFINED)
-                } else {
-                    let ar = if (packed & (1u64 << 62)) != 0 {
-                        -1
-                    } else {
-                        ((packed >> 48) & 0xFF) as i64
-                    };
-                    let m = ((packed >> 24) & 0xFF_FFFF) as u32;
-                    let f = (packed & 0xFF_FFFF) as u32;
-                    alloc_tuple_gc(
-                        env,
-                        &[RawWord::atom(m), RawWord::atom(f), RawWord::small(ar)],
-                    )
-                }
-            }
+            "current_function" => match slot.current_mfa() {
+                None => RawWord::atom(ATOM_UNDEFINED),
+                Some((m, f, ar)) => alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::atom(m),
+                        RawWord::atom(f),
+                        RawWord::small(i64::from(ar)),
+                    ],
+                ),
+            },
             "total_heap_size" | "heap_size" => {
                 RawWord::small(slot.total_heap_words.load(Ordering::Acquire) as i64)
             }
@@ -8983,7 +9011,13 @@ impl SchedulerShard {
             return Some(idx);
         }
         let (owner, idx) = self.dir.slot_for_pid(pid)?.route();
-        (owner == self.sched_id).then_some(idx)
+        (owner == self.sched_id
+            && self
+                .slots
+                .get(idx as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|actor| actor.hot.pid == pid))
+        .then_some(idx)
     }
 
     #[inline]
@@ -9824,29 +9858,17 @@ impl SchedulerShard {
             let cur_mfa = if is_hib {
                 let erl_a = self.atoms.intern("erlang");
                 let hib_a = self.atoms.intern("hibernate");
-                (1u64 << 63)
-                    | (3u64 << 48)
-                    | (((erl_a as u64) & 0xFF_FFFF) << 24)
-                    | ((hib_a as u64) & 0xFF_FFFF)
+                Some((erl_a, hib_a, 3i16))
             } else if let Some(parked) = parked_bif {
                 let (m_atom, f_atom, arity) = parked.trap_mfa;
-                (1u64 << 63)
-                    | (u64::from(arity) << 48)
-                    | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
-                    | (u64::from(f_atom) & 0xFF_FFFF)
+                Some((m_atom, f_atom, i16::from(arity)))
             } else if let ExecutionHome::Beam(beam) = &actor.exec.home {
                 let m = self
                     .code_server
                     .get_by_id(beam.active_mod_id)
                     .unwrap_or(&beam.module);
-                if let Some((m_atom, f_atom, arity)) = m.current_mfa(actor.hot.pc) {
-                    (1u64 << 63)
-                        | (u64::from(arity) << 48)
-                        | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
-                        | (u64::from(f_atom) & 0xFF_FFFF)
-                } else {
-                    0
-                }
+                m.current_mfa(actor.hot.pc)
+                    .map(|(m_atom, f_atom, arity)| (m_atom, f_atom, i16::from(arity)))
             } else {
                 let mod_a = self.atoms.intern("dreamvm_native");
                 let fn_a = self.dir.native_type_name(actor.hot.pid).unwrap_or_else(|| {
@@ -9858,14 +9880,9 @@ impl SchedulerShard {
                     };
                     self.atoms.intern(kind)
                 });
-                (1u64 << 63)
-                    | (1u64 << 62)
-                    | ((u64::from(mod_a) & 0xFF_FFFF) << 24)
-                    | (u64::from(fn_a) & 0xFF_FFFF)
+                Some((mod_a, fn_a, -1i16))
             };
-            if ps.cur_mfa_packed.load(Ordering::Relaxed) != cur_mfa {
-                ps.cur_mfa_packed.store(cur_mfa, Ordering::Release);
-            }
+            ps.set_current_mfa(cur_mfa);
             ps.cur_mod_pc.store(mod_pc_key, Ordering::Relaxed);
         }
         if let ExecutionHome::Beam(beam) = &actor.exec.home {
@@ -12187,7 +12204,9 @@ impl SchedulerShard {
             .is_none_or(|ps| {
                 ps.has_pending_signals()
                     || ps.is_killed()
-                    || ps.live_generation().is_none()
+                    || ps
+                        .live_generation()
+                        .is_none_or(|g| !dreamvm_core_actor::alias_matches_generation(alias_ref, g))
                     || ps.route() != (self.sched_id, slot_idx)
             });
         if unavailable {
@@ -12658,6 +12677,7 @@ impl SchedulerShard {
         self.terminated_count = self.terminated_count.wrapping_add(1);
         self.unregister_active_slot(slot_idx);
         self.dir.release_multi_scheduling_blocks(actor.hot.pid);
+        self.dir.release_scheduler_wall_time(actor.hot.pid);
         self.on_load_waiters.retain(|&(_, s)| s != slot_idx);
         self.autoload_waiters.retain(|&(_, s)| s != slot_idx);
         self.load_binary_waiters.retain(|&(_, s)| s != slot_idx);
@@ -18708,5 +18728,374 @@ mod core_vm_hardening_tests {
             env.module as *const CodeModule, inst_caller_ptr,
             "tail BIF return with DEBUG_BREAK must restore the CoW debug caller image"
         );
+    }
+
+    #[test]
+    fn update_jit_exclude_gate_preserves_interp_required_bits_when_save_calls_clears() {
+        let mut cold = dreamvm_core_actor::ColdSuspendedState::new_empty();
+        cold.save_calls = 4;
+        let mut gates = gate_bits::TRACE_CALLS | gate_bits::JIT_EXCLUDE;
+        update_jit_exclude_gate(&mut gates, Some(&cold));
+        assert_ne!(gates & gate_bits::JIT_EXCLUDE, 0);
+
+        // Clearing `save_calls` to 0 must keep `JIT_EXCLUDE` set while `TRACE_CALLS` is active.
+        cold.save_calls = 0;
+        update_jit_exclude_gate(&mut gates, Some(&cold));
+        assert_ne!(
+            gates & gate_bits::JIT_EXCLUDE,
+            0,
+            "JIT_EXCLUDE must stay set while TRACE_CALLS (INTERP_REQUIRED_MASK) is active"
+        );
+
+        // Once all INTERP_REQUIRED_MASK bits are cleared and save_calls == 0, JIT_EXCLUDE clears.
+        gates &= !gate_bits::TRACE_CALLS;
+        update_jit_exclude_gate(&mut gates, Some(&cold));
+        assert_eq!(gates & gate_bits::JIT_EXCLUDE, 0);
+
+        // Also test via real `process_flag(save_calls, 0)` on a call-traced actor with active tracing.
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = Arc::new(PidSlotDirectory::new(1, 1, 2, 3));
+        let (_, self_pid, _) = dir.reserve_pid_on(0);
+        let (_, tracer_pid, _) = dir.reserve_pid_on(0);
+        let cs = CodeServer::new();
+        let module = CodeModule::new(atoms.intern("jit_gate_probe"), &[], [], &[], 0);
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let mut gc_reds = 0u32;
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut active_mod_id = 0u32;
+        let mut call_frames = Vec::new_in(OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(OriginAlloc::new());
+        let mut saved_words = Vec::new_in(OriginAlloc::new());
+        let mut cold_box = Some(dreamvm_core_actor::ColdSuspendedState::new_empty());
+        let mut gates = 0u32;
+        dreamvm_core_actor::apply_trace_flags(
+            &mut gates,
+            cold_box.as_deref_mut().unwrap(),
+            None,
+            true,
+            dreamvm_core_actor::actor_trace_flags::TF_CALL,
+            Some(tracer_pid),
+            tracer_pid,
+        );
+        assert_ne!(gates & gate_bits::TRACE_CALLS, 0);
+        assert_ne!(gates & gate_bits::JIT_EXCLUDE, 0);
+
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut y_mark = 0usize;
+        let mut ic_table = [];
+        let mut events = Vec::new();
+        let mut trap_exit = false;
+        let mut links = Vec::new_in(OriginAlloc::new());
+
+        let save_calls_a = RawWord::atom(atoms.intern("save_calls"));
+        for &(depth, expect_prev) in &[(8i64, 0i64), (0i64, 8i64)] {
+            xregs.regs()[0] = save_calls_a;
+            xregs.regs()[1] = RawWord::small(depth);
+            let mut env = InterpTurnEnv {
+                raising_bif: None,
+                self_pid,
+                regs: xregs.regs(),
+                x_window: 16,
+                fregs: &mut fregs,
+                heap: &mut heap,
+                gc_reductions: &mut gc_reds,
+                mailbox: &mut mailbox,
+                timer_wheel: &mut wheel,
+                outbox: &mut outbox,
+                module: &module,
+                active_mod_id: &mut active_mod_id,
+                code_server: Some(&cs),
+                atoms: Some(&atoms),
+                call_frames: &mut call_frames,
+                catch_frames: &mut catch_frames,
+                saved_words: &mut saved_words,
+                cold_suspended: &mut cold_box,
+                pc: &mut pc,
+                reductions_left: &mut reds,
+                msg_head: &mut msg_head,
+                save_cursor: &mut save_cursor,
+                young_stack_watermark: &mut y_mark,
+                ic_table: &mut ic_table,
+            };
+            let mut kctx = KernelTurnCtx {
+                dir: &dir,
+                events: &mut events,
+                terminate_self: None,
+                trap_exit: &mut trap_exit,
+                links: &mut links,
+                monitored_by: &[],
+                gates: &mut gates,
+                default_young_cap: 64,
+                default_old_cap: 0,
+                total_reds_base: 0,
+                turn_budget: 4000,
+                answering_for_rust_home: false,
+            };
+            let prev = eval_process_flag(&mut env, &mut kctx, 0, 4000)
+                .expect("process_flag(save_calls, N)");
+            assert_eq!(prev, RawWord::small(expect_prev));
+            assert_ne!(
+                gates & gate_bits::JIT_EXCLUDE,
+                0,
+                "JIT_EXCLUDE must stay armed after process_flag(save_calls, {depth})"
+            );
+            assert_ne!(
+                gates & gate_bits::TRACE_CALLS,
+                0,
+                "TRACE_CALLS must remain armed"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_shard_local_index_verifies_resident_slot_occupancy() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let sim = SimCluster::with_code_and_atoms(2, 0x10CA1, Arc::new(CodeServer::new()), atoms);
+
+        // 1. A PID reserved on shard 0 whose actor slot has not been populated yet must return None.
+        let (_, unpop_pid, _) = sim.dir.reserve_pid_on(0);
+        assert_eq!(
+            sim.shards[0].local_index(unpop_pid),
+            None,
+            "unpopulated local slot must not report a resident index"
+        );
+
+        // 2. A PID reserved on shard 1 whose directory route points to shard 0 (mid-flight migration)
+        //    must return None while shard 0's slot is empty or occupied by a different actor.
+        let (_, migrated_pid, _) = sim.dir.reserve_pid_on(1);
+        let slot_arc = sim.dir.slot_for_pid(migrated_pid).expect("migrated slot");
+        slot_arc.set_route(0, 0);
+        assert_eq!(
+            sim.shards[0].local_index(migrated_pid),
+            None,
+            "mid-flight migrated PID with empty destination slot must return None"
+        );
+
+        // Populate shard 0 slot 0 with a different actor -> still None for migrated_pid, Some(0) for occupant.
+        let mut sim = sim;
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let (_, occupant_pid, _) = sim.dir.reserve_pid_on(0);
+        sim.shards[0].ensure_slot_len(0);
+        sim.shards[0].slots[0] = Some(Actor::new_beam(occupant_pid, Arc::clone(&code), 16, 0));
+        assert_eq!(
+            sim.shards[0].local_index(migrated_pid),
+            None,
+            "destination slot occupied by another PID must return None"
+        );
+
+        // Once the migrated actor actually resides in shard 0 slot 0, local_index returns Some(0).
+        sim.shards[0].slots[0] = Some(Actor::new_beam(migrated_pid, code, 16, 0));
+        assert_eq!(sim.shards[0].local_index(migrated_pid), Some(0));
+    }
+
+    #[test]
+    fn scheduler_wall_time_releases_when_enabling_actor_exits() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut sim =
+            SimCluster::with_code_and_atoms(1, 0x57A11, Arc::new(CodeServer::new()), atoms);
+        let dir1 = Arc::clone(&sim.dir);
+        let dir2 = Arc::clone(&sim.dir);
+        let p1 = sim.spawn_async_future(move |handle| async move {
+            let pid = handle.self_pid();
+            assert!(!dir1.set_scheduler_wall_time(pid, true));
+            handle.sleep_ms(10).await;
+            assert!(dir1.set_scheduler_wall_time(pid, false));
+            RawWord::atom(ATOM_OK)
+        });
+        let p2 = sim.spawn_async_future(move |handle| async move {
+            let pid = handle.self_pid();
+            handle.sleep_ms(5).await;
+            assert!(dir2.set_scheduler_wall_time(pid, true));
+            // Exit without calling false: terminate_actor must release p2's hold.
+            handle.sleep_ms(20).await;
+            RawWord::atom(ATOM_OK)
+        });
+        sim.run_until_quiescent(64, 5_000);
+        assert!(sim.has_completed_record(p1));
+        assert!(sim.has_completed_record(p2));
+        assert!(
+            !sim.dir.statistics.scheduler_wall_time_enabled(),
+            "wall-time sampling must disable automatically once the last holder exits"
+        );
+    }
+
+    #[test]
+    fn handle_own_signals_for_info_checks_alias_generation_and_causal_self_events() {
+        let atoms = AtomTable::with_bootstrap();
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid_gen1, _) = dir.reserve_pid_on(0);
+        let stale_alias = dreamvm_core_actor::pack_alias_ref_id_for_pid(pid_gen1, false, false);
+        dir.release_pid(pid_gen1);
+        let (_, self_pid, _) = dir.reserve_pid_on(0);
+        assert_ne!(self_pid, pid_gen1);
+
+        let own_alias = dreamvm_core_actor::pack_alias_ref_id_for_pid(self_pid, false, false);
+        let module = CodeModule::new(1, &[], [], &[], 0);
+        let cs = CodeServer::new();
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let mut gc_reds = 0u32;
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut active_mod_id = 0u32;
+        let mut call_frames = Vec::new_in(OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(OriginAlloc::new());
+        let mut saved_words = Vec::new_in(OriginAlloc::new());
+        let mut cold_box = Some(dreamvm_core_actor::ColdSuspendedState::new_empty());
+        cold_box
+            .as_mut()
+            .expect("cold state")
+            .active_aliases
+            .push(own_alias);
+        let mut gates = 0u32;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut y_mark = 0usize;
+        let mut ic_table = [];
+        let mut trap_exit = false;
+        let mut links = Vec::new_in(OriginAlloc::new());
+
+        let causal_token = || {
+            Box::new(dreamvm_core_actor::CausalToken {
+                context_id: 1,
+                serial: 1,
+                ingress_tag: 0,
+                flags: 0,
+                origin_ts_ns: 0,
+                origin_pid: self_pid,
+                parent_pid: self_pid,
+            })
+        };
+
+        // 1. Stale-generation alias events on the same `(sched, slot)` must be ignored (`0` reds).
+        let mut events = vec![
+            KernelTurnEvent::AliasSend {
+                alias_ref: stale_alias,
+                payload: DetachedTerm::immediate(RawWord::small(7)),
+                priority: false,
+            },
+            KernelTurnEvent::AliasExit {
+                alias_ref: stale_alias,
+                reason: DetachedTerm::immediate(RawWord::atom(ATOM_OK)),
+                priority: false,
+            },
+        ];
+        {
+            let mut env = InterpTurnEnv {
+                raising_bif: None,
+                self_pid,
+                regs: xregs.regs(),
+                x_window: 16,
+                fregs: &mut fregs,
+                heap: &mut heap,
+                gc_reductions: &mut gc_reds,
+                mailbox: &mut mailbox,
+                timer_wheel: &mut wheel,
+                outbox: &mut outbox,
+                module: &module,
+                active_mod_id: &mut active_mod_id,
+                code_server: Some(&cs),
+                atoms: Some(&atoms),
+                call_frames: &mut call_frames,
+                catch_frames: &mut catch_frames,
+                saved_words: &mut saved_words,
+                cold_suspended: &mut cold_box,
+                pc: &mut pc,
+                reductions_left: &mut reds,
+                msg_head: &mut msg_head,
+                save_cursor: &mut save_cursor,
+                young_stack_watermark: &mut y_mark,
+                ic_table: &mut ic_table,
+            };
+            let mut kctx = KernelTurnCtx {
+                dir: &dir,
+                events: &mut events,
+                terminate_self: None,
+                trap_exit: &mut trap_exit,
+                links: &mut links,
+                monitored_by: &[],
+                gates: &mut gates,
+                default_young_cap: 64,
+                default_old_cap: 0,
+                total_reds_base: 0,
+                turn_budget: 4000,
+                answering_for_rust_home: false,
+            };
+            assert_eq!(handle_own_signals_for_info(&mut env, &mut kctx), 0);
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(mailbox.unread_len(0), 0);
+
+        // 2. Self-targeted `CausalSend` and `CausalAliasSend` trigger flush and enqueue cleanly.
+        events.clear();
+        events.push(KernelTurnEvent::CausalSend {
+            target: self_pid,
+            payload: DetachedTerm::immediate(RawWord::small(11)),
+            seq_token: None,
+            causal_token: causal_token(),
+        });
+        events.push(KernelTurnEvent::CausalAliasSend {
+            alias_ref: own_alias,
+            payload: DetachedTerm::immediate(RawWord::small(22)),
+            priority: false,
+            seq_token: None,
+            causal_token: causal_token(),
+        });
+        {
+            let mut env = InterpTurnEnv {
+                raising_bif: None,
+                self_pid,
+                regs: xregs.regs(),
+                x_window: 16,
+                fregs: &mut fregs,
+                heap: &mut heap,
+                gc_reductions: &mut gc_reds,
+                mailbox: &mut mailbox,
+                timer_wheel: &mut wheel,
+                outbox: &mut outbox,
+                module: &module,
+                active_mod_id: &mut active_mod_id,
+                code_server: Some(&cs),
+                atoms: Some(&atoms),
+                call_frames: &mut call_frames,
+                catch_frames: &mut catch_frames,
+                saved_words: &mut saved_words,
+                cold_suspended: &mut cold_box,
+                pc: &mut pc,
+                reductions_left: &mut reds,
+                msg_head: &mut msg_head,
+                save_cursor: &mut save_cursor,
+                young_stack_watermark: &mut y_mark,
+                ic_table: &mut ic_table,
+            };
+            let mut kctx = KernelTurnCtx {
+                dir: &dir,
+                events: &mut events,
+                terminate_self: None,
+                trap_exit: &mut trap_exit,
+                links: &mut links,
+                monitored_by: &[],
+                gates: &mut gates,
+                default_young_cap: 64,
+                default_old_cap: 0,
+                total_reds_base: 0,
+                turn_budget: 4000,
+                answering_for_rust_home: false,
+            };
+            assert_eq!(handle_own_signals_for_info(&mut env, &mut kctx), 1);
+        }
+        assert!(events.is_empty());
+        assert_eq!(mailbox.unread_len(0), 2);
     }
 }

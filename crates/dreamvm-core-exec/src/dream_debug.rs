@@ -420,9 +420,7 @@ fn shadow_stack_set(
             }
             DebugControlOp::DisarmShadow => {
                 *kctx.gates &= !gate_bits::SHADOW_STACK;
-                if (*kctx.gates & gate_bits::INTERP_REQUIRED_MASK) == 0 {
-                    *kctx.gates &= !gate_bits::JIT_EXCLUDE;
-                }
+                crate::cluster::update_jit_exclude_gate(kctx.gates, Some(cold));
                 cold.shadow_ring = None;
                 cold.shadow_backtrace_depth = None;
             }
@@ -471,9 +469,7 @@ fn arm_break(
             *kctx.gates |= gate_bits::DEBUG_BREAK | gate_bits::JIT_EXCLUDE;
         } else {
             *kctx.gates &= !gate_bits::DEBUG_BREAK;
-            if (*kctx.gates & gate_bits::INTERP_REQUIRED_MASK) == 0 {
-                *kctx.gates &= !gate_bits::JIT_EXCLUDE;
-            }
+            crate::cluster::update_jit_exclude_gate(kctx.gates, Some(cold));
             cold.cow_step_skip = None;
         }
         return Ok(RawWord::atom(ATOM_OK));
@@ -855,9 +851,7 @@ fn arm_lineage(
             }
         } else {
             *kctx.gates &= !gate_bits::STATE_LINEAGE;
-            if (*kctx.gates & gate_bits::INTERP_REQUIRED_MASK) == 0 {
-                *kctx.gates &= !gate_bits::JIT_EXCLUDE;
-            }
+            crate::cluster::update_jit_exclude_gate(kctx.gates, Some(cold));
             cold.state_lineage = None;
         }
         return Ok(RawWord::atom(ATOM_OK));

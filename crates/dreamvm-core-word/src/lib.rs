@@ -1142,14 +1142,21 @@ impl AtomTable {
 
     /// [`Self::with_frozen_base`] with an explicit `+t` [`AtomLimit`].
     ///
-    /// Every frozen ID remains available. The limit applies when
-    /// [`Self::try_intern`] admits a new name. Callers requiring the initial
-    /// atom count to fit the configured limit must check the base length.
+    /// Every frozen ID remains available and the effective limit is clamped up to
+    /// at least `base.len()` (bounded by [`AtomLimit::MAX_REQUEST`]) so
+    /// `count() <= limit().capacity()` always holds. Callers that want to reject
+    /// a smaller configured limit up front should check `base.len()` before calling.
     #[must_use]
     pub fn with_frozen_base_and_limit(
         base: std::sync::Arc<FrozenAtomBase>,
         limit: AtomLimit,
     ) -> Self {
+        let min_cap = (base.len() as u64).min(AtomLimit::MAX_REQUEST);
+        let effective_limit = if limit.capacity() < min_cap {
+            AtomLimit::from_exact_cap(min_cap as u32)
+        } else {
+            limit
+        };
         Self {
             table_id: NEXT_ATOM_TABLE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             base,
@@ -1157,7 +1164,7 @@ impl AtomTable {
             insert_gate: std::sync::Mutex::new(()),
             insert_gate_owner: core::sync::atomic::AtomicU64::new(0),
             inner: RwLock::new(AtomTableInner::default()),
-            limit,
+            limit: effective_limit,
             isolate_policy: None,
             nodes: std::sync::OnceLock::new(),
             funs: std::sync::OnceLock::new(),

@@ -565,6 +565,15 @@ pub struct JitCompiler {
 
 #[cfg(feature = "jit")]
 impl JitCompiler {
+    fn ensure_supported_jit_arch(arch: Architecture) -> Result<(), JitCompileError> {
+        if !matches!(arch, Architecture::X86_64 | Architecture::Aarch64(_)) {
+            return Err(JitCompileError::CodegenError(format!(
+                "unsupported JIT target architecture `{arch}`: only x86_64 and aarch64 are supported"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn new_host(want_disasm: bool) -> Result<Self, JitCompileError> {
         Self::new_host_with_preemption(want_disasm, true)
     }
@@ -587,6 +596,7 @@ impl JitCompiler {
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
+        Self::ensure_supported_jit_arch(isa.triple().architecture)?;
         Ok(Self {
             isa,
             want_disasm,
@@ -615,6 +625,7 @@ impl JitCompiler {
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
+        Self::ensure_supported_jit_arch(isa.triple().architecture)?;
         Ok(Self {
             isa,
             want_disasm,
@@ -631,6 +642,7 @@ impl JitCompiler {
         want_disasm: bool,
         preemption_enabled: bool,
     ) -> Result<Self, JitCompileError> {
+        Self::ensure_supported_jit_arch(triple.architecture)?;
         #[cfg(feature = "jit")]
         crate::match_spec_jit::install_match_spec_jit_hook();
         let mut flag_builder = settings::builder();
@@ -19174,5 +19186,25 @@ mod spec_verified_tier2_tests {
             plan_vi.param_guards[0],
             Some((EntryParamGuard::SmallI61 { .. }, KnownRegType::SmallI61))
         ));
+    }
+
+    #[test]
+    fn jit_compiler_new_for_triple_rejects_unsupported_architectures() {
+        use core::str::FromStr as _;
+
+        for unsupported in [
+            "riscv64gc-unknown-linux-gnu",
+            "s390x-unknown-linux-gnu",
+            "i686-unknown-linux-gnu",
+        ] {
+            let triple = Triple::from_str(unsupported).expect("valid target-lexicon triple");
+            let err = JitCompiler::new_for_triple(triple, false, true)
+                .err()
+                .unwrap_or_else(|| panic!("expected Err for unsupported triple `{unsupported}`"));
+            assert!(
+                matches!(err, JitCompileError::CodegenError(ref msg) if msg.contains("unsupported JIT target architecture")),
+                "unexpected error for `{unsupported}`: {err:?}"
+            );
+        }
     }
 }

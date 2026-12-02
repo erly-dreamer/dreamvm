@@ -115,7 +115,10 @@ pub fn reconstruct_sim_scenario_from_incident(
                 .ok_or_else(|| format!("incident #{target_id} not found in snapshot"))?;
             Some(found)
         }
-        None => dump.incidents.last(),
+        None => dump
+            .incidents
+            .iter()
+            .max_by_key(|i| (i.timestamp_ns, i.incident_id)),
     };
 
     let (mod_name, fun_name) = match override_mfa {
@@ -364,4 +367,103 @@ pub fn reconstruct_sim_scenario_from_incident(
     Err(format!(
         "{scenario} did not reproduce {target} within {max_turns} turns"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_crashdump::cbor::{IncidentEntry, ProcessInfo};
+
+    fn sample_incident(
+        incident_id: u64,
+        timestamp_ns: u64,
+        crashed_pid: &str,
+        exit_reason: &str,
+    ) -> IncidentEntry {
+        IncidentEntry {
+            incident_id,
+            timestamp_ns,
+            crashed_pid: crashed_pid.to_owned(),
+            sched_id: 0,
+            exit_reason: exit_reason.to_owned(),
+            recent_senders: Vec::new(),
+            events: Vec::new(),
+            wait_profile: None,
+            native_backtrace: None,
+            inspected_state: None,
+            fingerprint: 0,
+            occurrence: 1,
+            stitched_stack: Vec::new(),
+            shadow_frames: Vec::new(),
+            shadow_dropped: 0,
+            annotations: Vec::new(),
+        }
+    }
+
+    fn sample_proc(pid: &str, mfa: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid: pid.to_owned(),
+            registered_name: None,
+            state: "Running".to_owned(),
+            spawned_as: Some(mfa.to_owned()),
+            current_function: Some(mfa.to_owned()),
+            reductions: None,
+            stack_heap_words: None,
+            message_queue_len: None,
+        }
+    }
+
+    #[test]
+    fn default_incident_selection_picks_chronologically_latest_entry() {
+        let mut dump = CrashDump::new("test", "2026-01-01T00:00:00Z", "DREAM test");
+        dump.processes = vec![
+            sample_proc("<0.5.0>", "mod_older:entry/0"),
+            sample_proc("<0.2.0>", "mod_latest_ts:entry/0"),
+            sample_proc("<0.9.0>", "mod_earliest_ts:entry/0"),
+        ];
+        // Out-of-order multi-scheduler timestamps: middle entry is chronologically latest.
+        dump.incidents = vec![
+            sample_incident(5, 200, "<0.5.0>", "older"),
+            sample_incident(2, 500, "<0.2.0>", "latest_ts"),
+            sample_incident(9, 100, "<0.9.0>", "earliest_ts"),
+        ];
+        let err =
+            reconstruct_sim_scenario_from_incident(&dump, None, &[], None, false).unwrap_err();
+        assert!(
+            err.contains("mod_latest_ts:entry/0"),
+            "expected chronologically latest incident #2 (mod_latest_ts:entry/0), got: {err}"
+        );
+
+        // Equal timestamps break ties by higher incident_id.
+        dump.processes = vec![
+            sample_proc("<0.11.0>", "mod_tie_high:entry/0"),
+            sample_proc("<0.7.0>", "mod_tie_low:entry/0"),
+        ];
+        dump.incidents = vec![
+            sample_incident(11, 500, "<0.11.0>", "tie_high"),
+            sample_incident(7, 500, "<0.7.0>", "tie_low"),
+        ];
+        let err_tie =
+            reconstruct_sim_scenario_from_incident(&dump, None, &[], None, false).unwrap_err();
+        assert!(
+            err_tie.contains("mod_tie_high:entry/0"),
+            "expected higher incident_id #11 on equal timestamp, got: {err_tie}"
+        );
+
+        // Equal (timestamp_ns, incident_id) preserves last-entry tie-break.
+        dump.processes = vec![
+            sample_proc("<0.1.0>", "mod_first:entry/0"),
+            sample_proc("<0.2.0>", "mod_last:entry/0"),
+        ];
+        dump.incidents = vec![
+            sample_incident(42, 900, "<0.1.0>", "first"),
+            sample_incident(42, 900, "<0.2.0>", "last"),
+        ];
+        let err_eq =
+            reconstruct_sim_scenario_from_incident(&dump, None, &[], None, false).unwrap_err();
+        assert!(
+            err_eq.contains("mod_last:entry/0"),
+            "expected last-entry tie-break on equal (timestamp_ns, incident_id), got: {err_eq}"
+        );
+    }
 }

@@ -33,7 +33,7 @@ use dreamvm_core_word::{
     RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
-use crate::kernel::{DetachedTerm, alloc_kernel_ref_id, pack_alias_ref_id};
+use crate::kernel::{DetachedTerm, alloc_kernel_ref_id, pack_alias_ref_id_for_pid};
 use crate::{ExecutionHome, HomeTag};
 
 // ============================================================================
@@ -884,10 +884,9 @@ impl AsyncHandle {
                 g.external.as_ref().map(|side| side.poke.clone()),
             )
         };
-        let (sched_id, _, slot_idx) = self_pid.as_pid().unwrap_or((0, 1, 0));
         let cell = Arc::new(RequestCancelCell {
             state: AtomicU8::new(REQ_STATE_QUEUED),
-            alias_ref: pack_alias_ref_id(sched_id, slot_idx, true),
+            alias_ref: pack_alias_ref_id_for_pid(self_pid, true, false),
             mon_ref: alloc_kernel_ref_id(),
             target_pid: target,
             reply_slot: Mutex::new(None),

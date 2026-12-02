@@ -94,6 +94,18 @@ pub struct AotCompiledObject {
     pub helper_callouts_emitted: usize,
 }
 
+fn ensure_supported_aot_arch(arch: target_lexicon::Architecture) -> Result<(), JitCompileError> {
+    if !matches!(
+        arch,
+        target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::Aarch64(_)
+    ) {
+        return Err(JitCompileError::CodegenError(format!(
+            "unsupported AOT target architecture `{arch}`: only x86_64 and aarch64 are supported"
+        )));
+    }
+    Ok(())
+}
+
 fn build_aot_isa(target_triple: Option<Triple>) -> Result<OwnedTargetIsa, JitCompileError> {
     let mut flag_builder = settings::builder();
     let _ = flag_builder.set("opt_level", "speed");
@@ -108,19 +120,26 @@ fn build_aot_isa(target_triple: Option<Triple>) -> Result<OwnedTargetIsa, JitCom
         None => {
             let isa_builder =
                 cranelift_native::builder().map_err(JitCompileError::HostIsaUnavailable)?;
-            isa_builder
+            let isa = isa_builder
                 .finish(flags)
-                .map_err(|e| JitCompileError::CodegenError(e.to_string()))
+                .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
+            ensure_supported_aot_arch(isa.triple().architecture)?;
+            Ok(isa)
         }
         #[cfg(not(feature = "jit"))]
         None => {
-            let isa_builder = cranelift_codegen::isa::lookup(Triple::host())
+            let host = Triple::host();
+            ensure_supported_aot_arch(host.architecture)?;
+            let isa_builder = cranelift_codegen::isa::lookup(host)
                 .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-            isa_builder
+            let isa = isa_builder
                 .finish(flags)
-                .map_err(|e| JitCompileError::CodegenError(e.to_string()))
+                .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
+            ensure_supported_aot_arch(isa.triple().architecture)?;
+            Ok(isa)
         }
         Some(triple) => {
+            ensure_supported_aot_arch(triple.architecture)?;
             let isa_builder = cranelift_codegen::isa::lookup(triple)
                 .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
             isa_builder

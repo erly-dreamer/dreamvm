@@ -77,21 +77,15 @@ fn format_flight_event(ev: FlightEvent) -> FlightEventEntry {
     }
 }
 
-fn unpack_cur_mfa_string(packed: u64, atoms: &AtomTable) -> Option<String> {
-    if packed == 0 {
-        return None;
-    }
-    let is_neg_one = (packed & (1u64 << 62)) != 0;
-    let m = ((packed >> 24) & 0xFF_FFFF) as u32;
-    let f = (packed & 0xFF_FFFF) as u32;
+fn format_cur_mfa_string(mfa: Option<(u32, u32, i16)>, atoms: &AtomTable) -> Option<String> {
+    let (m, f, arity) = mfa?;
     let m_str = atoms.resolve(m)?;
     let f_str = atoms.resolve(f)?;
-    if is_neg_one {
+    if arity < 0 {
         // OTP text parser requires non-negative u8 arity in `M:F/A`; represent native `-1`
         // as `/0` in the OTP-compatible `ProcessInfo` string while `native_actors` carries full detail.
         Some(format!("{m_str}:{f_str}/0"))
     } else {
-        let arity = ((packed >> 48) & 0xFF) as u8;
         Some(format!("{m_str}:{f_str}/{arity}"))
     }
 }
@@ -201,11 +195,7 @@ pub fn capture_live_crashdump(
                 let spawned_as = slot.initial_call().and_then(|(m, f, a)| {
                     Some(format!("{}:{}/{a}", atoms.resolve(m)?, atoms.resolve(f)?))
                 });
-                let current_function = unpack_cur_mfa_string(
-                    slot.cur_mfa_packed
-                        .load(std::sync::atomic::Ordering::Acquire),
-                    atoms,
-                );
+                let current_function = format_cur_mfa_string(slot.current_mfa(), atoms);
                 let qlen = u64::from(
                     slot.msg_queue_len
                         .load(std::sync::atomic::Ordering::Acquire)

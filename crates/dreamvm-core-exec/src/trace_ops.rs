@@ -1673,7 +1673,7 @@ pub fn has_pending_return_trace(env: &InterpTurnEnv<'_, '_>, min_depth: u32) -> 
 /// armed with `{exception_trace}`.
 pub fn unwind_exception_traces(
     env: &mut InterpTurnEnv<'_, '_>,
-    kctx: Option<&mut KernelTurnCtx<'_>>,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
     class_atom: u32,
     mut reason: RawWord,
 ) -> RawWord {
@@ -1686,18 +1686,6 @@ pub fn unwind_exception_traces(
     if !has_any {
         return reason;
     }
-    let (Some(kc), Some(atoms)) = (kctx, env.atoms) else {
-        if let Some(cold) = env.cold_suspended.as_mut() {
-            while cold
-                .return_trace_frames
-                .last()
-                .is_some_and(|h| target_depth.is_none_or(|d| h.call_depth > d))
-            {
-                let _ = cold.return_trace_frames.pop();
-            }
-        }
-        return reason;
-    };
 
     loop {
         let popped = env.cold_suspended.as_mut().and_then(|c| {
@@ -1713,9 +1701,19 @@ pub fn unwind_exception_traces(
         let Some((hook, entry)) = popped else {
             break;
         };
-        // An exception passes a profile's accounting frame by (`next_catch`).
         let hook_session = hook.session;
-        let ReturnHookAction::Trace(hook) = hook.action else {
+        let hook = match hook.action {
+            ReturnHookAction::Profile {
+                time,
+                memory,
+                resume,
+            } => {
+                profile_return(env, hook_session, (time, memory), resume);
+                continue;
+            }
+            ReturnHookAction::Trace(hook) => hook,
+        };
+        let (Some(kc), Some(atoms)) = (kctx.as_deref_mut(), env.atoms) else {
             continue;
         };
         if !hook.exception_trace {
@@ -5917,7 +5915,7 @@ fn eval_system_flag(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            let previous = kctx.dir.set_scheduler_wall_time(enabled);
+            let previous = kctx.dir.set_scheduler_wall_time(env.self_pid, enabled);
             Some(Ok(RawWord::atom(if previous {
                 ATOM_TRUE
             } else {
@@ -6769,5 +6767,334 @@ mod wide_counter_tests {
         assert_eq!(read_word_u64(env.heap, telems[1]), above_i64_max);
         assert_eq!(read_word_u64(env.heap, telems[2]), expected_us / 1_000_000);
         assert_eq!(read_word_u64(env.heap, telems[3]), expected_us % 1_000_000);
+    }
+
+    #[test]
+    fn unwind_exception_traces_restores_profiler_cursors_and_charges_work() {
+        use dreamvm_core_actor::{
+            ColdSuspendedState, LocalTimerWheel, MailboxQueue, ProfileCursor, ReturnHookAction,
+            ReturnTraceHook, XRegFile, actor_trace_flags,
+        };
+        use dreamvm_core_code::{
+            CatchFrame, CatchKind, CodeModule, CodeServer, FunctionDesc, Insn, NUM_F_REGS,
+            breakpoints::{BreakClasses, BreakOp, BreakpointChange, TraceMatch},
+        };
+        use dreamvm_core_heap::{Code, OriginAlloc, RegionOwner};
+        use dreamvm_core_word::{ATOM_ERROR, AtomTable, RawWord};
+
+        let atoms = AtomTable::with_bootstrap();
+        let mod_a = atoms.intern("prof_unwind_mod");
+        let outer_a = atoms.intern("outer");
+        let inner_a = atoms.intern("inner");
+        let mut m = CodeModule::new(mod_a, &[Insn::ret(0)], [], &[], 0);
+        let mut funcs: Vec<FunctionDesc, OriginAlloc<Code>> = Vec::new_in(OriginAlloc::new());
+        funcs.push(FunctionDesc {
+            fun_atom: outer_a,
+            arity: 0,
+            is_exported: true,
+            func_info_pc: 0,
+            entry_pc: 0,
+        });
+        funcs.push(FunctionDesc {
+            fun_atom: inner_a,
+            arity: 0,
+            is_exported: true,
+            func_info_pc: 0,
+            entry_pc: 0,
+        });
+        m.functions = funcs.into_boxed_slice();
+        let mut cs = CodeServer::new();
+        let _ = cs.register_module(m);
+        let mod_id = cs.active_id_of(mod_a).expect("registered module id");
+        let classes = BreakClasses {
+            call_memory: true,
+            call_time: true,
+            ..BreakClasses::default()
+        };
+        assert_eq!(
+            cs.set_breakpoints(
+                &BreakpointChange {
+                    session: None,
+                    classes,
+                    op: BreakOp::Set,
+                    spec: TraceMatch::always(),
+                    meta_tracer: RawWord::nil(),
+                },
+                Some(mod_a),
+                None,
+                None,
+            ),
+            2
+        );
+
+        let self_pid = RawWord::local_pid(0, 1, 9);
+        let outer_mfa = (mod_a, outer_a, 0u8);
+        let inner_mfa = (mod_a, inner_a, 0u8);
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut heap = RegionOwner::with_capacity(256, 0);
+        let mut gc_reds = 0u32;
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut active_mod_id = mod_id;
+        let mut call_frames = Vec::new_in(OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(OriginAlloc::new());
+        catch_frames.push(CatchFrame {
+            handler_pc: 0,
+            y_stack_depth: 0,
+            call_depth: 1,
+            mod_id,
+            kind: CatchKind::StructuredTry,
+        });
+        let mut saved_words = Vec::new_in(OriginAlloc::new());
+        let mut cold_box = ColdSuspendedState::new_empty();
+        let mut gates = 0u32;
+        let tracer_pid = RawWord::local_pid(0, 1, 2);
+        dreamvm_core_actor::apply_trace_flags(
+            &mut gates,
+            &mut cold_box,
+            None,
+            true,
+            actor_trace_flags::TF_CALL,
+            Some(tracer_pid),
+            tracer_pid,
+        );
+        let mem_mark_before = heap.allocated_words();
+        cold_box.call_memory_cursors.push(ProfileCursor {
+            session: None,
+            current: Some(inner_mfa),
+            mark: mem_mark_before,
+        });
+        cold_box.call_time_cursors.push(ProfileCursor {
+            session: None,
+            current: Some(inner_mfa),
+            mark: profile_clock_ns().saturating_sub(50_000),
+        });
+        cold_box.return_trace_frames.push(ReturnTraceHook {
+            session: None,
+            call_depth: 2,
+            action: ReturnHookAction::Profile {
+                time: true,
+                memory: true,
+                resume: Some(outer_mfa),
+            },
+        });
+        // Allocate some words inside `inner` before raising.
+        let _ = heap.alloc_young(32);
+        let mut cold_suspended = Some(cold_box);
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut y_mark = 0usize;
+        let mut ic_table = [];
+        let mut env = InterpTurnEnv {
+            raising_bif: None,
+            self_pid,
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reds,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: cs.get_by_id(mod_id).unwrap(),
+            active_mod_id: &mut active_mod_id,
+            code_server: Some(&cs),
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut y_mark,
+            ic_table: &mut ic_table,
+        };
+
+        let reason = RawWord::atom(atoms.intern("kaboom"));
+        let unwound = unwind_exception_traces(&mut env, None, ATOM_ERROR, reason);
+        assert_eq!(unwound, reason);
+
+        let cold = env.cold_suspended.as_ref().expect("cold state");
+        assert!(cold.return_trace_frames.is_empty());
+        assert_eq!(cold.call_memory_cursors[0].current, Some(outer_mfa));
+        assert_eq!(cold.call_time_cursors[0].current, Some(outer_mfa));
+
+        let inner_bp = cs
+            .session_breakpoint(None, mod_a, inner_a, 0)
+            .flatten()
+            .expect("inner bp");
+        let mem_rows = inner_bp.call_memory.as_ref().unwrap().entries();
+        assert_eq!(mem_rows.len(), 1);
+        assert!(
+            mem_rows[0].total >= 32,
+            "inner must be charged its pre-exception allocated words, got {}",
+            mem_rows[0].total
+        );
+        let time_rows = inner_bp.call_time.as_ref().unwrap().entries();
+        assert_eq!(time_rows.len(), 1);
+        assert!(
+            time_rows[0].total > 0,
+            "inner must be charged its pre-exception elapsed time"
+        );
+    }
+
+    #[test]
+    fn implicit_badarith_unwinds_call_time_and_call_memory_across_same_depth_calls() {
+        use dreamvm_core_code::beam_loader::load_beam_module;
+        use dreamvm_core_word::ATOM_OK;
+        use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+        use std::process::Command;
+        use std::time::Duration;
+
+        let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
+        let dir = std::env::temp_dir().join(format!(
+            "dreamvm_implicit_badarith_prof_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp erl dir");
+
+        let mod_name = "implicit_div_profile_probe";
+        let erl_path = dir.join(format!("{mod_name}.erl"));
+        let src = r#"-module(implicit_div_profile_probe).
+-export([run/0, outer/0, div_callee/1, ok_callee/1, zero/1]).
+
+run() ->
+    erlang:trace_pattern({?MODULE, outer, 0}, true, [call_time, call_memory]),
+    erlang:trace_pattern({?MODULE, div_callee, 1}, true, [call_time, call_memory]),
+    erlang:trace_pattern({?MODULE, ok_callee, 1}, true, [call_time, call_memory]),
+    erlang:trace(self(), true, [call]),
+    {caught_badarith, {ok, 513}, 50} = outer(),
+    erlang:trace(self(), false, [call]),
+    receive stop -> ok end.
+
+outer() ->
+    Caught = try div_callee(zero(0)) of
+        V -> {unexpected, V}
+    catch
+        error:badarith -> caught_badarith
+    end,
+    Pad = erlang:make_tuple(512, Caught),
+    Second = ok_callee(tuple_size(Pad)),
+    Third = div_callee(2),
+    {Caught, Second, Third}.
+
+zero(X) -> X.
+
+div_callee(D) ->
+    _ = {D, a},
+    100 div D.
+
+ok_callee(N) ->
+    {ok, N + 1}.
+"#;
+        std::fs::write(&erl_path, src).expect("write probe .erl");
+        let otp = OtpInstallation::discover().expect("pinned OTP installation required");
+        otp.require_canonical_beam()
+            .expect("canonical C BEAM required");
+        let erlc = otp.executable("erlc").expect("erlc");
+        let out = output_bounded(
+            Command::new(erlc)
+                .args([
+                    "+deterministic",
+                    "+no_inline",
+                    "-o",
+                    dir.to_str().unwrap(),
+                    erl_path.to_str().unwrap(),
+                ])
+                .env("ERL_CRASH_DUMP", "/dev/null"),
+            Duration::from_secs(15),
+        );
+        assert!(out.status.success(), "erlc failed: {out:?}");
+        let beam_bytes =
+            std::fs::read(dir.join(format!("{mod_name}.beam"))).expect("read compiled .beam");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut sim = crate::SimCluster::new(1, 0xBAD0_D170);
+        let module = load_beam_module(&beam_bytes, &sim.atoms).expect("load .beam");
+        sim.load_beam_module(module, 1_000, 64)
+            .expect("register probe module");
+        let pid = sim.spawn_beam_mfa(mod_name, "run", &[]);
+        sim.run_until_quiescent(64, 5_000);
+
+        let (sched, _, slot_idx) = pid.as_pid().expect("worker pid");
+        {
+            let actor = sim.shards[sched as usize].slots[slot_idx as usize]
+                .as_ref()
+                .expect("parked worker actor");
+            let cold = actor.exec.cold_suspended.as_ref().expect("cold state");
+            assert!(
+                cold.return_trace_frames.is_empty(),
+                "implicit badarith and subsequent same-depth calls must leave 0 stale frames"
+            );
+            assert_eq!(cold.call_time_cursors[0].current, None);
+            assert_eq!(cold.call_memory_cursors[0].current, None);
+        }
+
+        let mod_a = sim.atoms.lookup(mod_name).expect("mod atom");
+        let outer_a = sim.atoms.lookup("outer").expect("outer atom");
+        let div_a = sim.atoms.lookup("div_callee").expect("div_callee atom");
+        let ok_a = sim.atoms.lookup("ok_callee").expect("ok_callee atom");
+
+        let outer_bp = sim
+            .code_server
+            .session_breakpoint(None, mod_a, outer_a, 0)
+            .flatten()
+            .expect("outer bp");
+        let div_bp = sim
+            .code_server
+            .session_breakpoint(None, mod_a, div_a, 1)
+            .flatten()
+            .expect("div_callee bp");
+        let ok_bp = sim
+            .code_server
+            .session_breakpoint(None, mod_a, ok_a, 1)
+            .flatten()
+            .expect("ok_callee bp");
+
+        let outer_mem = outer_bp.call_memory.as_ref().unwrap().entries();
+        assert_eq!(outer_mem.len(), 1);
+        assert_eq!(outer_mem[0].calls, 1);
+        assert!(
+            outer_mem[0].total >= 513,
+            "outer/0 must own its post-catch 512-element tuple allocation, got {}",
+            outer_mem[0].total
+        );
+        assert_eq!(outer_bp.call_time.as_ref().unwrap().entries()[0].calls, 1);
+
+        let div_mem = div_bp.call_memory.as_ref().unwrap().entries();
+        assert_eq!(div_mem.len(), 1);
+        assert_eq!(div_mem[0].calls, 2);
+        assert!(
+            div_mem[0].total < 400,
+            "div_callee/1 must not be charged outer/0's 513-word post-catch allocation, got {}",
+            div_mem[0].total
+        );
+        assert_eq!(div_bp.call_time.as_ref().unwrap().entries()[0].calls, 2);
+
+        let ok_mem = ok_bp.call_memory.as_ref().unwrap().entries();
+        assert_eq!(ok_mem.len(), 1);
+        assert_eq!(ok_mem[0].calls, 1);
+        assert!(ok_mem[0].total >= 3);
+        assert_eq!(ok_bp.call_time.as_ref().unwrap().entries()[0].calls, 1);
+
+        let stop_atom = sim.atoms.intern("stop");
+        assert!(sim.send_external(
+            pid,
+            dreamvm_core_actor::DetachedTerm::immediate(RawWord::atom(stop_atom))
+        ));
+        sim.run_until_quiescent(64, 5_000);
+        assert_eq!(
+            sim.completed_record(pid)
+                .and_then(|r| r.normal_return)
+                .and_then(|d| d.as_atom()),
+            Some(ATOM_OK)
+        );
     }
 }

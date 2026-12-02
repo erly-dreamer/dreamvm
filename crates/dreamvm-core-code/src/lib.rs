@@ -4634,6 +4634,55 @@ impl CodeServer {
         for (mod_id, fi) in input.fun_identities {
             fun_identities.record(*mod_id, fi.clone());
         }
+        for (idx, opt) in input.modules_by_id.iter().enumerate() {
+            let Some(m) = opt else {
+                continue;
+            };
+            let mod_id = idx as u32;
+            for (pass, target_id) in [mod_id, m.fun_entry_id].into_iter().enumerate() {
+                if (pass == 1 && target_id == mod_id) || target_id == u32::MAX {
+                    continue;
+                }
+                if fun_identities.get(target_id).is_none() {
+                    fun_identities.record(
+                        target_id,
+                        dreamvm_core_word::FunIdentity {
+                            module_atom: m.name_atom,
+                            uniq: m.md5,
+                            lambdas: m
+                                .lambdas
+                                .iter()
+                                .map(|lambda| dreamvm_core_word::FunLambda {
+                                    index: lambda.index as i32,
+                                    old_uniq: lambda.old_uniq as i32,
+                                    arity: lambda.arity,
+                                })
+                                .collect(),
+                        },
+                    );
+                }
+            }
+        }
+        for (mod_id, rl) in input.retired_lambdas {
+            if fun_identities.get(*mod_id).is_none() {
+                fun_identities.record(
+                    *mod_id,
+                    dreamvm_core_word::FunIdentity {
+                        module_atom: rl.module,
+                        uniq: rl.md5,
+                        lambdas: rl
+                            .lambdas
+                            .iter()
+                            .map(|lambda| dreamvm_core_word::FunLambda {
+                                index: lambda.index as i32,
+                                old_uniq: lambda.old_uniq as i32,
+                                arity: lambda.arity,
+                            })
+                            .collect(),
+                    },
+                );
+            }
+        }
 
         let gen_epoch_cap = (input.modules_by_id.len() + 512).min(MAX_MODULE_GENERATIONS);
         let mod_gen_epochs: Box<[AtomicU64]> = (0..gen_epoch_cap)
@@ -8022,5 +8071,94 @@ mod tests {
                 assert_eq!(h1, h2);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn boot_snapshot_backfills_purged_fun_entry_id_when_fun_identities_input_empty() {
+        let atoms = Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
+        let mod_name = atoms.intern("fun_snap_backfill_mod");
+        let fun_name = atoms.intern("f");
+        let md5_a = [0x33u8; 16];
+        let md5_b = [0x44u8; 16];
+
+        let mut cs = CodeServer::new();
+        atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
+
+        let make_mod = |md5: [u8; 16], old_uniq: u32| {
+            let mut m = CodeModule::new(mod_name, &[Insn::ret(0)], [], &[], 0);
+            m.md5 = md5;
+            let mut lambdas = Vec::new_in(OriginAlloc::new());
+            lambdas.push(LambdaDesc {
+                fun_atom: fun_name,
+                arity: 2,
+                entry_pc: 0,
+                index: 0,
+                old_index: 0,
+                num_free: 0,
+                old_uniq,
+            });
+            m.lambdas = lambdas.into_boxed_slice();
+            m
+        };
+
+        // Load g0 (md5_a) -> reload g1 (md5_b) -> purge g0 -> reload g2 (md5_a) so g2.fun_entry_id == g0.
+        cs.register_module(make_mod(md5_a, 333));
+        let g0 = cs.active_id_of(mod_name).unwrap();
+        cs.register_module(make_mod(md5_b, 444));
+        assert!(!cs.purge(mod_name, |_| 0));
+        assert!(cs.get_by_id(g0).is_none());
+        cs.register_module(make_mod(md5_a, 333));
+        let g2 = cs.active_id_of(mod_name).unwrap();
+        assert_ne!(g2, g0);
+        assert_eq!(cs.get_by_id(g2).unwrap().fun_entry_id, g0);
+
+        let snapshot = cs.export_boot_snapshot();
+        let restored = CodeServer::from_boot_snapshot(
+            snapshot_codec::CodeServerRestoreInput {
+                epoch: snapshot.epoch,
+                modules_by_id: &snapshot.modules_by_id,
+                module_atoms_by_id: &snapshot.module_atoms_by_id,
+                slots: &snapshot.slots,
+                active_export_stubs: &snapshot.active_export_stubs,
+                fun_entries: &snapshot.fun_entries,
+                fun_identities: &[],
+                retired_lambdas: &[],
+                literal_source: dreamvm_core_heap::literal_pool::LiteralWordsSource::Owned(
+                    snapshot.literal_words,
+                ),
+                literal_blocks: vec![],
+                persistent_terms: &snapshot.persistent_terms,
+                app_env: snapshot.app_env,
+                started_apps: &snapshot.started_apps,
+                autoload_paths: &snapshot.autoload_paths,
+                autoload_handed_off: snapshot.autoload_handed_off,
+                autoload_kept: snapshot.autoload_kept,
+                code_server_started: snapshot.code_server_started,
+                boot_started: snapshot.boot_started,
+                export_redirect: snapshot.export_redirect,
+                boot_init: snapshot.boot_init,
+                literal_area_collector: snapshot.literal_area_collector,
+                system_logger: snapshot.system_logger,
+                init_args: snapshot.init_args,
+                plain_args: snapshot.plain_args,
+                isolate_fresh_ics: false,
+            },
+            dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
+            |_| None,
+        );
+
+        let fi_g0 = restored
+            .fun_identities
+            .get(g0)
+            .expect("m.fun_entry_id (g0) must be backfilled when input.fun_identities is empty");
+        assert_eq!(fi_g0.module_atom, mod_name);
+        assert_eq!(fi_g0.uniq, md5_a);
+        assert_eq!(fi_g0.lambdas.len(), 1);
+        assert_eq!(fi_g0.lambdas[0].arity, 2);
+
+        let (resolved_gen, _) = restored
+            .fun_generation(g0)
+            .expect("fun_entries must retain purged g0 -> reloaded g2");
+        assert_eq!(resolved_gen, g2);
     }
 }

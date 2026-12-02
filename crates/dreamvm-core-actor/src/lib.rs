@@ -319,12 +319,13 @@ pub use kernel::{
     PROC_FLAG_SUSPENDED, PROC_FLAG_SYSTEM, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn,
     PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
     SignalEnvelope, SignalFoldResult, SlabCustody, SpawnMemOpts, SpawnTarget, SuspendSignal,
-    TermTooLarge, alloc_kernel_ref_id, alloc_local_ref_on_owner, alloc_local_ref_parts_on_owner,
-    enqueue_down_object_tuple, enqueue_down_object_tuple_ext, enqueue_down_ref_tuple,
-    enqueue_down_typed_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
-    flush_monitor_down_from_mailbox, fold_signal_into_actor, mod_id_bloom_mask,
-    monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags,
-    read_local_ref_id, read_local_ref_parts, release_suspend_on_exit, send_tagged_reply,
+    TermTooLarge, alias_gen_tag, alias_matches_generation, alias_matches_pid, alloc_kernel_ref_id,
+    alloc_local_ref_on_owner, alloc_local_ref_parts_on_owner, enqueue_down_object_tuple,
+    enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
+    enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
+    fold_signal_into_actor, mod_id_bloom_mask, monitor_node_when_not_alive, pack_alias_ref_id,
+    pack_alias_ref_id_ext, pack_alias_ref_id_for_pid, pack_proc_flags, read_local_ref_id,
+    read_local_ref_parts, release_suspend_on_exit, send_tagged_reply, unpack_alias_ref_gen,
     unpack_alias_ref_id,
 };
 pub use observability::{
@@ -4236,6 +4237,11 @@ impl Actor {
         &mut self,
         alias_ref: u64,
     ) -> (bool, Option<RawWord>) {
+        if let Some((_, live_gen, _)) = self.hot.pid.as_pid()
+            && !alias_matches_generation(alias_ref, live_gen)
+        {
+            return (false, None);
+        }
         let Some(cold) = self.exec.cold_suspended.as_mut() else {
             return (false, None);
         };

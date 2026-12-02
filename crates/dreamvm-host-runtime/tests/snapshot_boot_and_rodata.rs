@@ -1261,3 +1261,90 @@ fn snapshot_restore_advances_monotonic_watermark_and_enforces_max_memory() {
         .join()
         .expect("test thread");
 }
+
+#[test]
+fn boot_snapshot_preserves_local_fun_arity_for_ets_select_is_function_2() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let oracle = OtpOraclePool::global().expect("pinned C-BEAM oracle");
+            let erl_src = r#"
+-module(snap_fun_arity_probe).
+-export([setup/0, check_select/0]).
+
+setup() ->
+    Parent = self(),
+    Owner = spawn(fun() ->
+        ets:new(snap_fun_arity_tab, [set, public, named_table]),
+        Bias = 10,
+        F2 = fun(A, B) -> A + B + Bias end,
+        F1 = fun(X) -> X + Bias end,
+        ets:insert(snap_fun_arity_tab, {k2, F2}),
+        ets:insert(snap_fun_arity_tab, {k1, F1}),
+        Parent ! {tab_ready, self()},
+        receive stop -> ok end
+    end),
+    receive {tab_ready, Owner} -> ok after 2000 -> error(tab_timeout) end,
+    erlang:yield(),
+    ok.
+
+check_select() ->
+    Ms2 = [{{'$1', '$2'}, [{is_function, '$2', 2}], ['$1']}],
+    Ms1 = [{{'$1', '$2'}, [{is_function, '$2', 1}], ['$1']}],
+    Ms3 = [{{'$1', '$2'}, [{is_function, '$2', 3}], ['$1']}],
+    {
+        ets:select(snap_fun_arity_tab, Ms2),
+        ets:select(snap_fun_arity_tab, Ms1),
+        ets:select(snap_fun_arity_tab, Ms3)
+    }.
+"#;
+            let compiled = oracle
+                .compile_erl(erl_src, Duration::from_secs(15))
+                .expect("compile snap_fun_arity_probe");
+
+            let mut boot_vm =
+                VmIsolate::with_config(dreamvm_host_runtime::core_vm::VmIsolateConfig {
+                    schedulers: 1,
+                    multi_threaded: false,
+                    ..dreamvm_host_runtime::core_vm::VmIsolateConfig::default()
+                });
+            boot_vm
+                .load_bytes(&compiled.bytes, "snap_fun_arity_probe.beam")
+                .expect("load snap_fun_arity_probe");
+            assert_eq!(
+                boot_vm
+                    .run_scheduled_etf("snap_fun_arity_probe", "setup", &[])
+                    .expect("setup"),
+                ExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("ok")))
+            );
+
+            let bytes = boot_vm
+                .capture_snapshot_before_listen()
+                .expect("capture snapshot")
+                .to_bytes();
+            let image = PrevalidatedBootImage::from_bytes(&bytes).expect("decode snapshot");
+            let mut restored = VmIsolate::from_snapshot(&image).expect("restore snapshot");
+
+            let outcome = restored
+                .run_scheduled_etf("snap_fun_arity_probe", "check_select", &[])
+                .expect("check_select");
+            assert_eq!(
+                outcome,
+                ExecOutcome::Value(Term::Tuple(vec![
+                    Term::List {
+                        elements: vec![Term::Atom(erly_symbols::Atom::known("k2"))],
+                        tail: Box::new(Term::Nil),
+                    },
+                    Term::List {
+                        elements: vec![Term::Atom(erly_symbols::Atom::known("k1"))],
+                        tail: Box::new(Term::Nil),
+                    },
+                    Term::Nil,
+                ])),
+                "restored boot snapshot must preserve FunEntry/FunLambda arity for is_function/2 match specs"
+            );
+        })
+        .expect("spawn test thread")
+        .join()
+        .expect("test thread");
+}
