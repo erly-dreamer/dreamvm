@@ -1,7 +1,7 @@
 //! Bounded deduplication ring and in-flight retry coalescing.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 use super::storage::JournalTurnKind;
 use super::types::{DEFAULT_DEDUP_CAPACITY, GrainError, RequestId};
@@ -242,49 +242,5 @@ impl<W> InFlightDedup<W> {
     /// Drain all active requests on zombie kill or shutdown abort without caching outcomes.
     pub fn drain_all(&mut self) -> Vec<(RequestId, Vec<W>)> {
         self.active.drain().collect()
-    }
-}
-
-type WaiterSlot = (Mutex<Option<Result<Arc<[u8]>, GrainError>>>, Condvar);
-
-/// Synchronous blocking waiter slot for callers awaiting coalesced `RequestId` completion
-/// without requiring Tokio.
-#[derive(Clone, Debug)]
-pub struct SyncDedupWaiter {
-    inner: Arc<WaiterSlot>,
-}
-
-impl Default for SyncDedupWaiter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SyncDedupWaiter {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new((Mutex::new(None), Condvar::new())),
-        }
-    }
-
-    /// Resolve this waiter once with the turn outcome.
-    pub fn resolve(&self, outcome: Result<Arc<[u8]>, GrainError>) {
-        let (lock, cvar) = &*self.inner;
-        let mut slot = lock.lock().expect("dedup waiter mutex poisoned");
-        if slot.is_none() {
-            *slot = Some(outcome);
-            cvar.notify_all();
-        }
-    }
-
-    /// Block until resolved. The owner must resolve the waiter on completion or shutdown.
-    pub fn wait(&self) -> Result<Arc<[u8]>, GrainError> {
-        let (lock, cvar) = &*self.inner;
-        let mut slot = lock.lock().expect("dedup waiter mutex poisoned");
-        while slot.is_none() {
-            slot = cvar.wait(slot).expect("dedup waiter condvar poisoned");
-        }
-        slot.clone().expect("checked is_some")
     }
 }

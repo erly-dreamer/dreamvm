@@ -295,29 +295,6 @@ impl ConsistentHashRing {
         self.members.get(member_idx)
     }
 
-    /// Return up to `count` distinct clockwise ring owners for `key`.
-    #[must_use]
-    pub fn replica_owners(&self, key: &GrainKey, count: usize) -> Vec<&RingMember> {
-        let cap = count.min(self.members.len());
-        if cap == 0 || self.points.is_empty() {
-            return Vec::new();
-        }
-        let token = splitmix64(key.stable_hash());
-        let start = self.points.partition_point(|(pt, _)| *pt < token);
-        let mut out: Vec<&RingMember> = Vec::with_capacity(cap);
-        for offset in 0..self.points.len() {
-            let (_, idx) = self.points[(start + offset) % self.points.len()];
-            let candidate = &self.members[idx];
-            if !out.iter().any(|existing| existing.node == candidate.node) {
-                out.push(candidate);
-                if out.len() == cap {
-                    break;
-                }
-            }
-        }
-        out
-    }
-
     /// Evict cached directory entries for departed, restarted, or reassigned slots.
     pub fn invalidate_departed_in_directory(
         &self,

@@ -1,7 +1,7 @@
 //! Lock-striped local `GrainDirectory` residence cache (`{GrainType, GrainId} -> Residence`).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use dreamvm_core_word::RawWord;
 
@@ -54,7 +54,10 @@ impl GrainDirectory {
     /// Look up the cached residence of `key`.
     #[must_use]
     pub fn lookup(&self, key: &GrainKey) -> Option<GrainResidence> {
-        let guard = self.shard_for(key).lock().expect("directory lock poisoned");
+        let guard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         guard.get(key).copied()
     }
 
@@ -63,7 +66,10 @@ impl GrainDirectory {
         key: &GrainKey,
         provision: impl FnOnce() -> Result<(GrainResidence, T), E>,
     ) -> Result<(GrainResidence, Option<T>), E> {
-        let mut guard = self.shard_for(key).lock().expect("directory lock poisoned");
+        let mut guard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(residence) = guard.get(key).copied() {
             return Ok((residence, None));
         }
@@ -78,7 +84,7 @@ impl GrainDirectory {
         let mut guard = self
             .shard_for(&key)
             .lock()
-            .expect("directory lock poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = guard.get(&key).copied()
             && existing.epoch >= residence.epoch
         {
@@ -90,13 +96,19 @@ impl GrainDirectory {
 
     /// Remove `key` unconditionally from the local cache.
     pub fn invalidate(&self, key: &GrainKey) -> Option<GrainResidence> {
-        let mut guard = self.shard_for(key).lock().expect("directory lock poisoned");
+        let mut guard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         guard.remove(key)
     }
 
     /// Remove `key` only if cached epoch is `<= max_epoch`.
     pub fn invalidate_if_epoch_at_most(&self, key: &GrainKey, max_epoch: GrainEpoch) -> bool {
-        let mut guard = self.shard_for(key).lock().expect("directory lock poisoned");
+        let mut guard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = guard.get(key)
             && existing.epoch <= max_epoch
         {
@@ -110,7 +122,7 @@ impl GrainDirectory {
     pub fn invalidate_node(&self, node_slot: u32, creation: Option<u32>) -> usize {
         let mut removed = 0usize;
         for shard in &self.shards {
-            let mut guard = shard.0.lock().expect("directory lock poisoned");
+            let mut guard = shard.0.lock().unwrap_or_else(PoisonError::into_inner);
             let before = guard.len();
             guard.retain(|_, res| {
                 if res.node_slot != node_slot {
@@ -131,7 +143,7 @@ impl GrainDirectory {
     pub fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.0.lock().expect("directory lock poisoned").len())
+            .map(|s| s.0.lock().unwrap_or_else(PoisonError::into_inner).len())
             .sum()
     }
 

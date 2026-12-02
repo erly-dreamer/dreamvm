@@ -15,8 +15,8 @@ use dreamvm_core_actor::grain::{
     JournalFilter, JournalRecord, JournalReplayCursor, JournalTurnKind, PartitionPolicy,
     PassivationOutcome, QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord,
     ReminderSchedule, ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind,
-    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, StoreId, SyncDedupWaiter,
-    build_snapshot_record, filter_should_journal, wake_with_schema_upcast,
+    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, StoreId, build_snapshot_record,
+    filter_should_journal, reminder_occurrence_id, wake_with_schema_upcast,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::Atom;
@@ -259,7 +259,7 @@ fn fs_wal_torn_tail_recovery_and_compaction_on_prune() {
             .append(true)
             .open(&wal_path)
             .expect("open wal");
-        f.write_all(b"GWAL\x02\x00\x00\x00\x10\x00\x00\x00\xde\xad\xbe\xeftruncated")
+        f.write_all(b"GWAL\x03\x00\x00\x00\x10\x00\x00\x00\xde\xad\xbe\xeftruncated")
             .expect("append torn tail");
     }
 
@@ -445,7 +445,9 @@ fn request_id_in_flight_coalescing_and_post_prune_snapshot_dedup() {
     let req_id = RequestId(4242);
 
     let ring = Arc::new(Mutex::new(RequestDedupRing::new(256)));
-    let inflight = Arc::new(Mutex::new(InFlightDedup::<SyncDedupWaiter>::new()));
+    let inflight = Arc::new(Mutex::new(InFlightDedup::<
+        std::sync::mpsc::Sender<Result<Arc<[u8]>, GrainError>>,
+    >::new()));
     let exec_count = Arc::new(AtomicUsize::new(0));
     let start_barrier = Arc::new(Barrier::new(4));
 
@@ -456,11 +458,11 @@ fn request_id_in_flight_coalescing_and_post_prune_snapshot_dedup() {
             let exec_count = Arc::clone(&exec_count);
             let start_barrier = Arc::clone(&start_barrier);
             s.spawn(move || {
-                let waiter = SyncDedupWaiter::new();
+                let (tx, rx) = std::sync::mpsc::channel();
                 let admission = {
                     let mut r = ring.lock().expect("ring");
                     let mut inf = inflight.lock().expect("inflight");
-                    inf.admit_or_coalesce(&mut r, req_id, waiter.clone())
+                    inf.admit_or_coalesce(&mut r, req_id, tx)
                 };
                 start_barrier.wait();
                 match admission {
@@ -473,12 +475,18 @@ fn request_id_in_flight_coalescing_and_post_prune_snapshot_dedup() {
                             inf.complete(&mut r, req_id, &outcome)
                         };
                         for w in waiters {
-                            w.resolve(outcome.clone());
+                            let _ = w.send(outcome.clone());
                         }
-                        assert_eq!(waiter.wait().expect("primary").as_ref(), b"tx_ok");
+                        assert_eq!(
+                            rx.recv().expect("recv").expect("primary").as_ref(),
+                            b"tx_ok"
+                        );
                     }
                     DedupAdmission::CoalescedInFlight => {
-                        assert_eq!(waiter.wait().expect("coalesced").as_ref(), b"tx_ok");
+                        assert_eq!(
+                            rx.recv().expect("recv").expect("coalesced").as_ref(),
+                            b"tx_ok"
+                        );
                     }
                     DedupAdmission::CachedHit(hit) => {
                         assert_eq!(hit.as_ref(), b"tx_ok");
@@ -513,9 +521,9 @@ fn request_id_in_flight_coalescing_and_post_prune_snapshot_dedup() {
     let reopened = FsWalGrainStore::open(&dir.0).expect("reopen");
     let reloaded = reopened.fence_bump_and_load(&key, 0).expect("reload");
     let (_, mut post_ring) = JournalReplayCursor::from_loaded(&reloaded, 256).expect("replay");
-    let mut inf = InFlightDedup::<SyncDedupWaiter>::new();
+    let mut inf = InFlightDedup::<()>::new();
     assert_eq!(
-        inf.admit_or_coalesce(&mut post_ring, req_id, SyncDedupWaiter::new()),
+        inf.admit_or_coalesce(&mut post_ring, req_id, ()),
         DedupAdmission::CachedHit(Arc::from(&b"tx_ok"[..]))
     );
 }
@@ -742,6 +750,7 @@ fn schema_upcast_newer_schema_refusal_pagination_and_availability_branches() {
     let b_id = BranchId(555);
     let branch = BranchRecord {
         branch_id: b_id,
+        origin_epoch: 0,
         schema: 3,
         snapshot: Some(snap),
         journal_entries: Vec::new(),
@@ -797,6 +806,7 @@ fn wal_branch_merge_is_atomic_and_its_seal_survives_compaction() {
     let branch_id = BranchId(77);
     let branch = BranchRecord {
         branch_id,
+        origin_epoch: epoch,
         schema: 1,
         snapshot: None,
         journal_entries: Vec::new(),
@@ -923,17 +933,12 @@ fn handoff_freeze_buffer_barrier_arbiter_quorum_and_stateless_pool() {
     );
 
     let mut target = HandoffTargetBuffer::new();
-    // Direct Epoch 3 messages arrive early while pre_1..pre_2 are still streaming!
-    assert_eq!(target.receive_direct_epoch_next("post_1"), None);
-    assert_eq!(target.receive_direct_epoch_next("post_2"), None);
     for m in pre_batch {
         target.receive_pre_handoff(m);
     }
-    assert_eq!(
-        target.mark_handoff_flushed(),
-        vec!["pre_1", "pre_2", "post_1", "post_2"]
-    );
-    assert_eq!(target.receive_direct_epoch_next("post_3"), Some("post_3"));
+    assert!(!target.is_flushed());
+    assert_eq!(target.mark_handoff_flushed(), vec!["pre_1", "pre_2"]);
+    assert!(target.is_flushed());
 
     // 4. ArbiterShard + QuorumLease + ActivationSemaphore + StatelessWorkerPool.
     let dir = Arc::new(GrainDirectory::new());
@@ -1486,12 +1491,12 @@ fn fs_wal_rejects_another_format_version() {
     let wal = store.wal_path_for_key(&key);
     drop(store);
     let mut bytes = fs::read(&wal).expect("read WAL");
-    assert_eq!(&bytes[..8], b"GWAL\x02\x00\x00\x00");
-    bytes[4] = 1;
+    assert_eq!(&bytes[..8], b"GWAL\x03\x00\x00\x00");
+    bytes[4] = 2;
     fs::write(&wal, bytes).expect("rewrite WAL");
     let err = FsWalGrainStore::open(&dir.0).expect_err("older format version");
     assert!(
-        matches!(&err, StorageError::CorruptData(msg) if msg.contains("format version 1")),
+        matches!(&err, StorageError::CorruptData(msg) if msg.contains("format version 2")),
         "{err:?}"
     );
 }
@@ -1512,7 +1517,7 @@ fn fs_wal_rejects_journal_count_beyond_frame_before_reserving() {
     payload.extend_from_slice(&1_u64.to_le_bytes());
     payload.extend_from_slice(&4096_u32.to_le_bytes()); // No records follow.
     let mut frame = b"GWAL".to_vec();
-    frame.extend_from_slice(&2_u32.to_le_bytes()); // Format version.
+    frame.extend_from_slice(&3_u32.to_le_bytes()); // Format version.
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
     frame.extend_from_slice(&payload);
@@ -2287,6 +2292,7 @@ fn wal_torn_branch_merge_frame_replays_as_no_merge() {
     let branch_id = BranchId(91);
     let branch = BranchRecord {
         branch_id,
+        origin_epoch: epoch,
         schema: 1,
         snapshot: None,
         journal_entries: Vec::new(),
@@ -2483,4 +2489,186 @@ fn store_ids_follow_the_stored_records() {
     let fs = FsWalGrainStore::open(&dir.0).expect("open");
     assert_eq!(fs.store_id(), fs.store_id());
     assert_ne!(fs.store_id(), a.store_id());
+}
+
+#[test]
+fn purge_grain_fences_minority_branches_by_origin_epoch_across_reopen_and_compaction() {
+    let key = GrainKey::from_static("cart", b"purge-fence-1");
+
+    let run_check = |store: &dyn GrainStorageAdapter| {
+        let ep1 = store.fence_bump_and_load(&key, 1).expect("ep1").epoch;
+        assert_eq!(store.current_epoch(&key).expect("cur"), ep1);
+
+        // Pre-purge branch written before purge.
+        let b_before = BranchId(1001);
+        let rec_before = BranchRecord {
+            branch_id: b_before,
+            origin_epoch: ep1,
+            schema: 1,
+            snapshot: None,
+            journal_entries: Vec::new(),
+            meta: BranchMeta {
+                branch_id: b_before,
+                created_epoch_ms: 10,
+                node_name: "n2@localhost".into(),
+                creation: 1,
+            },
+        };
+        store
+            .put_branch(&key, &rec_before)
+            .expect("pre-purge write");
+
+        // Purge advances epoch and establishes purged_epoch.
+        assert!(store.purge_grain(&key).expect("purge"));
+        let purge_ep = store.current_epoch(&key).expect("post-purge epoch");
+        assert!(purge_ep > ep1);
+
+        // Existing pre-purge branch is sealed.
+        assert_eq!(
+            store.put_branch(&key, &rec_before),
+            Err(StorageError::BranchSealed)
+        );
+
+        // Unseen minority branch created before purge (origin_epoch == ep1 < purge_ep) is ALSO
+        // rejected with BranchSealed so pre-purge state can never be resurrected!
+        let b_unseen = BranchId(1002);
+        let rec_unseen = BranchRecord {
+            branch_id: b_unseen,
+            origin_epoch: ep1,
+            schema: 1,
+            snapshot: None,
+            journal_entries: Vec::new(),
+            meta: BranchMeta {
+                branch_id: b_unseen,
+                created_epoch_ms: 11,
+                node_name: "n3@localhost".into(),
+                creation: 1,
+            },
+        };
+        assert_eq!(
+            store.put_branch(&key, &rec_unseen),
+            Err(StorageError::BranchSealed)
+        );
+
+        // A fresh branch created AFTER the purge (origin_epoch >= purge_ep) succeeds.
+        let b_after = BranchId(1003);
+        let rec_after = BranchRecord {
+            branch_id: b_after,
+            origin_epoch: purge_ep,
+            schema: 1,
+            snapshot: None,
+            journal_entries: Vec::new(),
+            meta: BranchMeta {
+                branch_id: b_after,
+                created_epoch_ms: 12,
+                node_name: "n3@localhost".into(),
+                creation: 1,
+            },
+        };
+        store
+            .put_branch(&key, &rec_after)
+            .expect("post-purge branch");
+        (ep1, purge_ep, rec_unseen)
+    };
+
+    // 1. InMemoryGrainStore
+    let mem = InMemoryGrainStore::new();
+    assert!(!mem.is_blocking_io());
+    let _ = run_check(&mem);
+
+    // 2. FsWalGrainStore across reopen and WAL compaction
+    let dir = TempDirGuard::new("purge-fence-wal");
+    let (ep1, _purge_ep, rec_unseen) = {
+        let fs = FsWalGrainStore::open(&dir.0).expect("open");
+        assert!(fs.is_blocking_io());
+        run_check(&fs)
+    };
+    let reopened = FsWalGrainStore::open(&dir.0).expect("reopen");
+    assert_eq!(
+        reopened.put_branch(&key, &rec_unseen),
+        Err(StorageError::BranchSealed),
+        "purged_epoch must survive WAL reopen"
+    );
+
+    // Trigger WAL compaction by superseding snapshots, then reopen again.
+    let ep_live = reopened.fence_bump_and_load(&key, 1).expect("live").epoch;
+    let bulky = vec![0x5Au8; 4096];
+    for seq in 1..=8 {
+        let snap = SnapshotRecord {
+            epoch: ep_live,
+            last_turn_seq: seq,
+            schema: 1,
+            payload_kind: SnapshotPayloadKind::OpaqueBytes,
+            bytes: bulky.clone(),
+            dedup_entries: Vec::new(),
+        };
+        reopened
+            .put_snapshot(&key, ep_live, &snap, seq)
+            .expect("put_snapshot");
+    }
+    drop(reopened);
+
+    let after_compact = FsWalGrainStore::open(&dir.0).expect("reopen after compact");
+    assert_eq!(
+        after_compact.put_branch(&key, &rec_unseen),
+        Err(StorageError::BranchSealed),
+        "purged_epoch must survive WAL compaction and reopen (origin_epoch={ep1})"
+    );
+    let loaded = after_compact.fence_bump_and_load(&key, 1).expect("reload");
+    assert_eq!(loaded.snapshot.expect("snap").bytes, bulky);
+}
+
+#[test]
+fn kway_list_keys_by_type_paginates_sorted_across_all_64_shards() {
+    let dir = TempDirGuard::new("kway-list");
+    let mem = InMemoryGrainStore::new();
+    let fs = FsWalGrainStore::open_with_config(
+        &dir.0,
+        FsWalConfig {
+            fsync_on_write: false,
+        },
+    )
+    .expect("open");
+
+    let target = Atom::from_static("orders");
+    let other = Atom::from_static("users");
+    let mut expected = Vec::new();
+    for i in 0..150u32 {
+        let k = GrainKey::new(target.clone(), format!("ord-{i:04}").into_bytes());
+        mem.fence_bump_and_load(&k, 1).expect("mem");
+        fs.fence_bump_and_load(&k, 1).expect("fs");
+        expected.push(k);
+        let o = GrainKey::new(other.clone(), format!("usr-{i:04}").into_bytes());
+        mem.fence_bump_and_load(&o, 1).expect("mem other");
+        fs.fence_bump_and_load(&o, 1).expect("fs other");
+    }
+    expected.sort();
+
+    for store in [&mem as &dyn GrainStorageAdapter, &fs] {
+        let mut collected = Vec::new();
+        let mut cursor = 0u64;
+        loop {
+            let page = store
+                .list_keys_by_type(&target, cursor, 17)
+                .expect("list page");
+            collected.extend(page.keys);
+            match page.next_cursor {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        assert_eq!(collected, expected);
+    }
+}
+
+#[test]
+fn reminder_occurrence_id_distinguishes_repeating_firings_and_is_deterministic() {
+    let id = ReminderId(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+    let occ1 = reminder_occurrence_id(id, 10_000);
+    let occ1_again = reminder_occurrence_id(id, 10_000);
+    let occ2 = reminder_occurrence_id(id, 20_000);
+    let other_id = reminder_occurrence_id(ReminderId(id.0 + 1), 10_000);
+    assert_eq!(occ1, occ1_again);
+    assert_ne!(occ1, occ2);
+    assert_ne!(occ1, other_id);
 }

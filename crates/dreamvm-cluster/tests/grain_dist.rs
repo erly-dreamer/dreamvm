@@ -407,22 +407,23 @@ fn availability_minority_branch_writes_leave_the_majority_snapshot_alone() {
     );
     c3.update_membership([n3.clone()], 1_100);
 
-    let TurnExecutionMode::MinorityBranch(branch_id) = c3
-        .check_turn_admission(&key, PartitionPolicy::Availability, 1_200)
-        .unwrap()
-    else {
-        panic!("an isolated Availability node runs its turns on a minority branch");
-    };
+    assert_eq!(
+        c3.check_turn_admission(&key, PartitionPolicy::Availability, 1_200),
+        Ok(TurnExecutionMode::MinorityBranch),
+        "an isolated Availability node runs its turns on a minority branch"
+    );
     assert_eq!(
         c3.check_turn_admission(&key, PartitionPolicy::Availability, 1_250),
-        Ok(TurnExecutionMode::MinorityBranch(branch_id)),
-        "the key keeps one branch for the whole partition"
+        Ok(TurnExecutionMode::MinorityBranch),
+        "the key stays on a minority branch for the whole partition"
     );
+    let branch_id = dreamvm_core_actor::grain::BranchId::mint(n3.node.as_str(), n3.creation, 1);
     store
         .put_branch(
             &key,
             &BranchRecord {
                 branch_id,
+                origin_epoch: 1,
                 schema: 1,
                 snapshot: Some(SnapshotRecord {
                     epoch: 0,
@@ -599,19 +600,6 @@ fn cache_hints_and_chunked_live_handoff_preserve_causal_fifo_across_64kib_frames
     };
     let mut target_session = TargetHandoffSession::begin(&first_frame).unwrap();
 
-    // Direct `Epoch 5` traffic arrives at n2 BEFORE pre-handoff FIFO finishes draining:
-    assert!(
-        target_session
-            .submit_direct_epoch_next(b"post-1".to_vec())
-            .is_none(),
-        "direct Epoch N+1 traffic must be held behind HandoffFlushed barrier"
-    );
-    assert!(
-        target_session
-            .submit_direct_epoch_next(b"post-2".to_vec())
-            .is_none()
-    );
-
     let mut final_output = None;
     for raw_frame in &wire_frames[1..] {
         let GrainWireMessage::Handoff(decoded) = GrainWireMessage::decode_etf(raw_frame).unwrap()
@@ -639,19 +627,8 @@ fn cache_hints_and_chunked_live_handoff_preserve_causal_fifo_across_64kib_frames
     assert_eq!(reassembled.state_bytes, large_state);
     assert_eq!(
         ordered_envelopes,
-        vec![
-            b"pre-1".to_vec(),
-            b"pre-2".to_vec(),
-            b"post-1".to_vec(),
-            b"post-2".to_vec(),
-        ],
-        "pre-handoff FIFO envelopes must release strictly before held Epoch N+1 envelopes"
-    );
-
-    // Subsequent direct envelopes after HandoffFlushed pass straight through immediately!
-    assert_eq!(
-        target_session.submit_direct_epoch_next(b"post-3".to_vec()),
-        Some(b"post-3".to_vec())
+        vec![b"pre-1".to_vec(), b"pre-2".to_vec()],
+        "pre-handoff FIFO envelopes must release in exact causal order"
     );
 }
 
@@ -683,12 +660,14 @@ fn availability_respects_configured_lease_ttl_on_silent_partition() {
     let mode = c1
         .check_turn_admission(&key, PartitionPolicy::Availability, 1_150)
         .expect("availability admission");
-    assert!(
-        matches!(mode, TurnExecutionMode::MinorityBranch(_)),
+    assert_eq!(
+        mode,
+        TurnExecutionMode::MinorityBranch,
         "expected MinorityBranch after configured lease_ttl elapsed, got {mode:?}"
     );
+    let gen_before_heal = c1.partition_generation();
 
-    // Renewing majority quorum via heartbeat restores Primary admission.
+    // Renewing majority quorum via heartbeat restores Primary admission and advances partition_generation.
     let hb = c1.build_lease_heartbeat(1_200, Vec::new());
     let c2 = ClusterGrainCoordinator::new(
         n2.clone(),
@@ -700,6 +679,7 @@ fn availability_respects_configured_lease_ttl_on_silent_partition() {
         .handle_lease_heartbeat(&hb, Vec::new())
         .expect("voter ack");
     assert!(c1.record_lease_acks(&[ack], 1_200));
+    assert_eq!(c1.partition_generation(), gen_before_heal + 1);
     assert_eq!(
         c1.check_turn_admission(&key, PartitionPolicy::Availability, 1_250),
         Ok(TurnExecutionMode::Primary)

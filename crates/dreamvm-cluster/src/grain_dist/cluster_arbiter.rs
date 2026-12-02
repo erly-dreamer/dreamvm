@@ -5,12 +5,12 @@
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
-    ActivationSemaphore, ArbiterActivationResult, ArbiterShard, BranchId, DEFAULT_LEASE_TTL,
+    ActivationSemaphore, ArbiterActivationResult, ArbiterShard, DEFAULT_LEASE_TTL,
     DEFAULT_MAX_CONCURRENT_ACTIVATIONS, ForwarderReply, GrainDirectory, GrainEpoch, GrainError,
     GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
     PartitionPolicy, QuorumLease,
@@ -32,8 +32,9 @@ pub type CompletedHandoffOutput = (ReassembledTeleportState, Vec<Vec<u8>>);
 pub enum TurnExecutionMode {
     /// Primary timeline execution (majority quorum holds, or single-node cluster).
     Primary,
-    /// Minority-partition execution under `PartitionPolicy::Availability` writing to `branch_id`.
-    MinorityBranch(BranchId),
+    /// Minority-partition execution under `PartitionPolicy::Availability`; the host's
+    /// sharded slot table owns the active `BranchState` and per-key branch write lock.
+    MinorityBranch,
 }
 
 /// Result of resolving a grain across a 1-RTT Arbiter failover probe.
@@ -93,12 +94,6 @@ impl TargetHandoffSession {
                 streamed_count: 0,
             })
         }
-    }
-
-    /// Submit a direct external `Epoch N+1` envelope: held behind the barrier until
-    /// `HandoffFlushed` arrives, or returned immediately afterwards.
-    pub fn submit_direct_epoch_next(&mut self, envelope_bytes: Vec<u8>) -> Option<Vec<u8>> {
-        self.barrier.receive_direct_epoch_next(envelope_bytes)
     }
 
     /// Apply the next [`HandoffFrame`]. When [`HandoffFrame::HandoffFlushed`] completes,
@@ -202,8 +197,9 @@ pub struct ClusterGrainCoordinator {
     semaphore: Arc<ActivationSemaphore>,
     arbiter: ArbiterShard,
     next_id: AtomicU64,
-    /// This node's current minority branch of each key it serves while out of the majority.
-    active_branches: Mutex<HashMap<GrainKey, BranchId>>,
+    /// Incremented whenever this node regains majority quorum after a partition lapse, so the
+    /// host's slot table starts fresh minority branches on the next partition.
+    partition_generation: AtomicU64,
     evicted_zombies: AtomicU64,
 }
 
@@ -267,7 +263,7 @@ impl ClusterGrainCoordinator {
             semaphore,
             arbiter,
             next_id: AtomicU64::new(1),
-            active_branches: Mutex::new(HashMap::new()),
+            partition_generation: AtomicU64::new(0),
             evicted_zombies: AtomicU64::new(0),
         }
     }
@@ -325,6 +321,14 @@ impl ClusterGrainCoordinator {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .ring_view_epoch()
+    }
+
+    /// Monotonic counter incremented each time this node regains majority quorum after a
+    /// partition lapse. Used by the host slot table to rotate minority branches across
+    /// distinct partitions.
+    #[must_use]
+    pub fn partition_generation(&self) -> u64 {
+        self.partition_generation.load(Ordering::Acquire)
     }
 
     /// Number of local zombie grains evicted due to lease expiry or stale epochs.
@@ -492,18 +496,7 @@ impl ClusterGrainCoordinator {
                 if self.quorum.is_lease_valid(self.lease_ttl(), now_ms) {
                     return Ok(TurnExecutionMode::Primary);
                 }
-                let mut branches = self
-                    .active_branches
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let branch_id = *branches.entry(key.clone()).or_insert_with(|| {
-                    BranchId::mint(
-                        self.local_member.node.as_str(),
-                        self.local_member.creation,
-                        self.next_id.fetch_add(1, Ordering::Relaxed),
-                    )
-                });
-                Ok(TurnExecutionMode::MinorityBranch(branch_id))
+                Ok(TurnExecutionMode::MinorityBranch)
             }
         }
     }
@@ -524,36 +517,12 @@ impl ClusterGrainCoordinator {
     }
 
     /// Renews the majority lease. Regaining it after it lapsed ends this node's partition,
-    /// so its branches are done: the next partition starts new ones, even for keys that saw
-    /// no turn in between.
+    /// advancing [`Self::partition_generation`] so the next partition starts fresh branches.
     fn renew_majority(&self, live_voters: u32, now_ms: u64) {
         if !self.quorum.is_lease_valid(self.lease_ttl(), now_ms) {
-            self.active_branches
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+            self.partition_generation.fetch_add(1, Ordering::AcqRel);
         }
         self.quorum.renew(live_voters, now_ms);
-    }
-
-    /// Stop using `branch_id` as `key`'s branch on this node, after it was merged or its
-    /// activation retired. A later branch of the same key is left alone.
-    pub fn clear_active_branch(&self, key: &GrainKey, branch_id: BranchId) {
-        let mut branches = self
-            .active_branches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if branches.get(key) == Some(&branch_id) {
-            branches.remove(key);
-        }
-    }
-
-    /// Forget every branch of `key` on this node, after the grain was purged.
-    pub fn forget_active_branch(&self, key: &GrainKey) {
-        self.active_branches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
     }
 
     /// Build a 1-RTT [`GrainProbeReq`] for `key`.

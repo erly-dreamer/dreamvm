@@ -205,7 +205,7 @@ impl StatelessWorkerPool {
     pub fn len(&self) -> usize {
         self.workers
             .lock()
-            .expect("worker pool lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
 
@@ -223,7 +223,7 @@ impl StatelessWorkerPool {
         F: FnMut(usize) -> RawWord,
     {
         let cap = self.max_local_workers.min(desired.max(1)) as usize;
-        let mut workers = self.workers.lock().expect("worker pool lock poisoned");
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         while workers.len() < cap {
             let idx = workers.len();
             workers.push(spawn_worker(idx));
@@ -237,7 +237,7 @@ impl StatelessWorkerPool {
     pub fn snapshot_workers(&self) -> Vec<RawWord> {
         self.workers
             .lock()
-            .expect("worker pool lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 }

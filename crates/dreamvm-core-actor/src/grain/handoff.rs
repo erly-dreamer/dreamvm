@@ -268,13 +268,12 @@ impl<E> ForwardingBuffer<E> {
     }
 }
 
-/// Destination-node `Epoch N+1` mailbox barrier holding direct external deliveries until
-/// `HandoffFlushed` confirms all pre-handoff FIFO envelopes from `Epoch N` have arrived.
+/// Destination-node `Epoch N+1` mailbox buffer collecting streamed pre-handoff FIFO envelopes
+/// from `Epoch N` until `HandoffFlushed` completes the handoff stream.
 #[derive(Clone, Debug)]
 pub struct HandoffTargetBuffer<E> {
     flushed: bool,
     pre_handoff: VecDeque<E>,
-    post_handoff_held: VecDeque<E>,
 }
 
 impl<E> Default for HandoffTargetBuffer<E> {
@@ -284,13 +283,12 @@ impl<E> Default for HandoffTargetBuffer<E> {
 }
 
 impl<E> HandoffTargetBuffer<E> {
-    /// Construct a new barrier awaiting `HandoffFlushed`.
+    /// Construct a new buffer awaiting `HandoffFlushed`.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             flushed: false,
             pre_handoff: VecDeque::new(),
-            post_handoff_held: VecDeque::new(),
         }
     }
 
@@ -300,37 +298,16 @@ impl<E> HandoffTargetBuffer<E> {
         self.flushed
     }
 
-    /// Number of held `Epoch N+1` direct envelopes waiting behind the barrier.
-    #[must_use]
-    pub fn held_count(&self) -> usize {
-        self.post_handoff_held.len()
-    }
-
     /// Accept a streamed pre-handoff envelope from the source stub (`Epoch N`).
     /// The session owner must finish this stream before calling [`Self::mark_handoff_flushed`].
     pub fn receive_pre_handoff(&mut self, envelope: E) {
         self.pre_handoff.push_back(envelope);
     }
 
-    /// Accept a direct external `Epoch N+1` envelope: returns `Some(envelope)` immediately
-    /// after `HandoffFlushed`, or holds it behind the barrier returning `None`.
-    pub fn receive_direct_epoch_next(&mut self, envelope: E) -> Option<E> {
-        if self.flushed {
-            Some(envelope)
-        } else {
-            self.post_handoff_held.push_back(envelope);
-            None
-        }
-    }
-
-    /// Process `HandoffFlushed`: opens the barrier and returns all queued envelopes in exact
-    /// causal FIFO order (`pre_handoff` first, followed by `post_handoff_held`).
-    /// The session owner must validate stream completion and call this once.
+    /// Process `HandoffFlushed`: marks the stream complete and returns all pre-handoff
+    /// envelopes in exact causal FIFO order.
     pub fn mark_handoff_flushed(&mut self) -> Vec<E> {
         self.flushed = true;
-        let mut ordered = Vec::with_capacity(self.pre_handoff.len() + self.post_handoff_held.len());
-        ordered.extend(self.pre_handoff.drain(..));
-        ordered.extend(self.post_handoff_held.drain(..));
-        ordered
+        self.pre_handoff.drain(..).collect()
     }
 }

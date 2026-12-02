@@ -3,7 +3,27 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::storage::{GrainStorageAdapter, ReminderRecord, ReminderSchedule};
-use super::types::{GrainEpoch, GrainError, GrainKey, ReminderId};
+use super::types::{GrainEpoch, GrainError, GrainKey, ReminderId, RequestId};
+
+/// Derive the unique 128-bit deduplication key for one firing occurrence of a durable reminder.
+///
+/// Repeating reminders reuse the same [`ReminderId`] across firings, so combining
+/// `(reminder_id, due_epoch_ms)` ensures redelivering a committed occurrence short-circuits
+/// while the next scheduled firing still executes.
+#[must_use]
+pub fn reminder_occurrence_id(reminder_id: ReminderId, due_epoch_ms: u64) -> RequestId {
+    let id = reminder_id.as_u128();
+    let seed_a = (id >> 64) as u64;
+    let seed_b = id as u64;
+    let mut h1 = seed_a ^ 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(due_epoch_ms.wrapping_add(1));
+    h1 = (h1 ^ (h1 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h1 ^= h1 >> 31;
+    let mut h2 =
+        seed_b ^ 0x94d0_49bb_1331_11eb_u64.wrapping_mul(due_epoch_ms.wrapping_add(0x517c_c1b7));
+    h2 = (h2 ^ (h2 >> 27)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h2 ^= h2 >> 31;
+    RequestId(((u128::from(h1) << 64) | u128::from(h2)).max(1))
+}
 
 /// Due reminder event produced by [`ReminderScheduler::poll_due`].
 #[derive(Clone, Debug, PartialEq, Eq)]

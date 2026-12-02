@@ -17,6 +17,9 @@ pub const DEFAULT_DRAIN_WINDOW: Duration = Duration::from_secs(2);
 /// Default bounded `RequestId` deduplication ring capacity.
 pub const DEFAULT_DEDUP_CAPACITY: usize = 256;
 
+/// Default journal record count before `DurabilityMode::Journal` automatically compacts a snapshot.
+pub const DEFAULT_MAX_JOURNAL_ENTRIES_BEFORE_SNAPSHOT: usize = 512;
+
 /// Identity key for a virtual actor (`{GrainType, GrainId}`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GrainKey {
@@ -305,6 +308,9 @@ pub struct GrainOptions {
     pub drain_window: Duration,
     pub schema: u32,
     pub dedup_capacity: usize,
+    /// Maximum journal records retained before `DurabilityMode::Journal` automatically compacts
+    /// a fenced snapshot and prunes the journal (zero disables auto-compaction).
+    pub max_journal_entries_before_snapshot: usize,
 }
 
 impl Default for GrainOptions {
@@ -331,6 +337,7 @@ impl GrainOptions {
             drain_window: DEFAULT_DRAIN_WINDOW,
             schema: 1,
             dedup_capacity: DEFAULT_DEDUP_CAPACITY,
+            max_journal_entries_before_snapshot: DEFAULT_MAX_JOURNAL_ENTRIES_BEFORE_SNAPSHOT,
         }
     }
 
@@ -349,6 +356,7 @@ impl GrainOptions {
             drain_window: DEFAULT_DRAIN_WINDOW,
             schema: 1,
             dedup_capacity: DEFAULT_DEDUP_CAPACITY,
+            max_journal_entries_before_snapshot: DEFAULT_MAX_JOURNAL_ENTRIES_BEFORE_SNAPSHOT,
         }
     }
 
@@ -397,6 +405,14 @@ impl GrainOptions {
     #[must_use]
     pub const fn dedup_capacity(mut self, capacity: usize) -> Self {
         self.dedup_capacity = capacity;
+        self
+    }
+
+    /// Set the journal record threshold that triggers automatic snapshot compaction in
+    /// `DurabilityMode::Journal` (`0` disables automatic compaction).
+    #[must_use]
+    pub const fn max_journal_entries_before_snapshot(mut self, threshold: usize) -> Self {
+        self.max_journal_entries_before_snapshot = threshold;
         self
     }
 

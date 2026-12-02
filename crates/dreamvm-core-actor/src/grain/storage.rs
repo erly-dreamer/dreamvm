@@ -1,6 +1,8 @@
 //! Epoch-fenced storage contract (`GrainStorageAdapter`) and record schemas.
 
-use std::collections::{BTreeMap, BTreeSet};
+use core::cmp::Reverse;
+use core::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use erly_symbols::Atom;
 
@@ -166,6 +168,10 @@ pub struct BranchMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchRecord {
     pub branch_id: BranchId,
+    /// Observed main-copy epoch when this branch was created. Storage rejects any
+    /// `put_branch` whose `origin_epoch` is strictly older than the grain's `purged_epoch`,
+    /// preventing pre-purge branches from resurrecting deleted state.
+    pub origin_epoch: u64,
     pub schema: u32,
     pub snapshot: Option<SnapshotRecord>,
     pub journal_entries: Vec<JournalRecord>,
@@ -223,6 +229,19 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// example as a row in its database). An adapter whose records only this process can
     /// reach returns a [`StoreId::process_local`] it took when it was created.
     fn store_id(&self) -> StoreId;
+
+    /// Returns `true` when this adapter performs blocking disk or network I/O and must be
+    /// offloaded off BEAM scheduler threads and Tokio async worker threads. Defaults to `true`
+    /// for safety; purely in-memory adapters such as `InMemoryGrainStore` return `false`.
+    fn is_blocking_io(&self) -> bool {
+        true
+    }
+
+    /// Inspect the latest persisted `max_epoch` for `key` (`0` if never stored), without
+    /// advancing the fence. Used to seed [`BranchRecord::origin_epoch`] for purge fencing.
+    fn current_epoch(&self, _key: &GrainKey) -> Result<u64, StorageError> {
+        Ok(0)
+    }
 
     /// Atomically bump `max_epoch = max(max_epoch + 1, min_next_epoch)` and load the
     /// latest snapshot, trailing journal entries, and active reminders.
@@ -356,17 +375,22 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
 #[derive(Debug, Default)]
 pub(crate) struct GrainRecordState {
     pub max_epoch: u64,
+    /// Highest epoch established by `purge_grain`; any branch with `origin_epoch < purged_epoch`
+    /// is rejected with [`StorageError::BranchSealed`].
+    pub purged_epoch: u64,
     pub snapshot: Option<SnapshotRecord>,
     pub journal: Vec<JournalRecord>,
     pub reminders: BTreeMap<ReminderId, ReminderRecord>,
     pub branches: BTreeMap<BranchId, BranchRecord>,
-    /// IDs of branches already merged into the main copy; they are never written again.
+    /// IDs of branches already merged into the main copy or wiped by purge; never written again.
     pub sealed_branches: BTreeSet<BranchId>,
 }
 
 impl GrainRecordState {
     pub(super) fn check_branch_put(&self, branch: &BranchRecord) -> Result<(), StorageError> {
-        if self.sealed_branches.contains(&branch.branch_id) {
+        if self.sealed_branches.contains(&branch.branch_id)
+            || branch.origin_epoch < self.purged_epoch
+        {
             return Err(StorageError::BranchSealed);
         }
         Ok(())
@@ -506,7 +530,7 @@ impl GrainRecordState {
         Self::check_journal_after(cursor, records)
     }
 
-    fn check_journal_after(
+    pub(super) fn check_journal_after(
         mut cursor: Option<(u64, u32)>,
         records: &[JournalRecord],
     ) -> Result<(), StorageError> {
@@ -576,9 +600,76 @@ impl GrainRecordState {
 
     pub(super) fn apply_purge(&mut self, next_epoch: u64) {
         self.max_epoch = next_epoch;
+        self.purged_epoch = next_epoch;
         self.snapshot = None;
         self.journal = Vec::new();
         self.reminders.clear();
+        self.sealed_branches.extend(self.branches.keys().copied());
         self.branches.clear();
     }
+}
+
+/// K-way merge pagination across sorted per-shard `BTreeMap<GrainKey, V>` maps.
+///
+/// Uses `BTreeMap::range` on each shard to jump directly to `grain_type` in `O(log N_shard)`
+/// and merges via a min-heap over the shard iterators, cloning only the `<= limit` keys on
+/// the returned page instead of cloning and sorting every key in the store.
+pub(crate) fn list_keys_by_type_kway<'a, V>(
+    maps: &[&'a BTreeMap<GrainKey, V>],
+    grain_type: &Atom,
+    cursor: u64,
+    limit: usize,
+) -> ListKeysPage {
+    if limit == 0 {
+        return ListKeysPage {
+            keys: Vec::new(),
+            next_cursor: None,
+        };
+    }
+
+    let lower = GrainKey::new(grain_type.clone(), Vec::new());
+    let mut iters: Vec<_> = maps
+        .iter()
+        .map(|map| {
+            map.range((Bound::Included(&lower), Bound::Unbounded))
+                .map(|(k, _)| k)
+                .take_while(|k| &k.grain_type == grain_type)
+        })
+        .collect();
+
+    let mut heap: BinaryHeap<Reverse<(&'a GrainKey, usize)>> =
+        BinaryHeap::with_capacity(iters.len());
+    for (idx, it) in iters.iter_mut().enumerate() {
+        if let Some(key) = it.next() {
+            heap.push(Reverse((key, idx)));
+        }
+    }
+
+    let mut skipped = 0u64;
+    while skipped < cursor {
+        let Some(Reverse((_, idx))) = heap.pop() else {
+            return ListKeysPage {
+                keys: Vec::new(),
+                next_cursor: None,
+            };
+        };
+        if let Some(next_key) = iters[idx].next() {
+            heap.push(Reverse((next_key, idx)));
+        }
+        skipped += 1;
+    }
+
+    let mut keys = Vec::with_capacity(limit.min(256));
+    while keys.len() < limit {
+        let Some(Reverse((key, idx))) = heap.pop() else {
+            break;
+        };
+        keys.push(key.clone());
+        if let Some(next_key) = iters[idx].next() {
+            heap.push(Reverse((next_key, idx)));
+        }
+    }
+
+    let next_cursor = (!heap.is_empty()).then(|| cursor.saturating_add(keys.len() as u64));
+    ListKeysPage { keys, next_cursor }
 }
