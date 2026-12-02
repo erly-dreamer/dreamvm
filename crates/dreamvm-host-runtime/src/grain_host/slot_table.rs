@@ -12,9 +12,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
-use dreamvm_core_actor::grain::{
-    BranchId, BranchMeta, BranchRecord, GrainEpoch, GrainKey,
-};
+use dreamvm_core_actor::grain::{BranchId, BranchMeta, BranchRecord, GrainEpoch, GrainKey};
 use erly_symbols::Atom;
 
 #[cfg(feature = "tokio")]
@@ -525,10 +523,8 @@ impl GrainSlotTable {
                     state: GrainSlotState::Cold,
                     branch: None,
                 });
-            let prev = core::mem::replace(
-                &mut entry.state,
-                GrainSlotState::Resident { epoch, handle },
-            );
+            let prev =
+                core::mem::replace(&mut entry.state, GrainSlotState::Resident { epoch, handle });
             let (old_resident, waiters) = match prev {
                 GrainSlotState::Resident { handle: old, .. } => {
                     self.dec_active(&key.grain_type);
@@ -594,7 +590,10 @@ impl GrainSlotTable {
                 state: GrainSlotState::Cold,
                 branch: None,
             });
-        if matches!(entry.state, GrainSlotState::Cold | GrainSlotState::Passivating { .. }) {
+        if matches!(
+            entry.state,
+            GrainSlotState::Cold | GrainSlotState::Passivating { .. }
+        ) {
             entry.state = GrainSlotState::Passivating { expires_at_ms };
         }
     }

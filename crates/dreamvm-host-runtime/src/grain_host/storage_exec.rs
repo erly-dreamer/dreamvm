@@ -23,8 +23,10 @@ impl FallbackIoPool {
     fn global() -> &'static Self {
         static POOL: OnceLock<FallbackIoPool> = OnceLock::new();
         POOL.get_or_init(|| {
-            let queue: Arc<(Mutex<std::collections::VecDeque<BlockingJob>>, Condvar)> =
-                Arc::new((Mutex::new(std::collections::VecDeque::new()), Condvar::new()));
+            let queue: Arc<(Mutex<std::collections::VecDeque<BlockingJob>>, Condvar)> = Arc::new((
+                Mutex::new(std::collections::VecDeque::new()),
+                Condvar::new(),
+            ));
             for idx in 0..FALLBACK_IO_WORKERS {
                 let q = Arc::clone(&queue);
                 let _ = std::thread::Builder::new()
@@ -32,11 +34,9 @@ impl FallbackIoPool {
                     .spawn(move || {
                         loop {
                             let job = {
-                                let mut guard =
-                                    q.0.lock().unwrap_or_else(PoisonError::into_inner);
+                                let mut guard = q.0.lock().unwrap_or_else(PoisonError::into_inner);
                                 while guard.is_empty() {
-                                    guard =
-                                        q.1.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                                    guard = q.1.wait(guard).unwrap_or_else(PoisonError::into_inner);
                                 }
                                 guard.pop_front()
                             };
@@ -51,11 +51,7 @@ impl FallbackIoPool {
     }
 
     fn spawn(&self, job: BlockingJob) {
-        let mut guard = self
-            .queue
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.queue.0.lock().unwrap_or_else(PoisonError::into_inner);
         guard.push_back(job);
         self.queue.1.notify_one();
     }

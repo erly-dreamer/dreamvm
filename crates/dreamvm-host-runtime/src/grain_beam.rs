@@ -52,7 +52,9 @@ use erly_symbols::Atom;
 use erly_symbols::NodeName;
 use sha2::{Digest as _, Sha256};
 
-use crate::grain_host::slot_table::{CachePadded, ResidentHandle, SLOT_SHARDS, SlotProbe, SlotWaiter};
+use crate::grain_host::slot_table::{
+    CachePadded, ResidentHandle, SLOT_SHARDS, SlotProbe, SlotWaiter,
+};
 use crate::grain_host::{
     GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ReminderDelivery,
     ReplyResponder, activation_turn_mode, current_epoch_ms, current_monotonic_ms,
@@ -612,11 +614,12 @@ impl BeamGrainState {
         let shards: Vec<_> = (0..SLOT_SHARDS)
             .map(|_| CachePadded(Mutex::new(HashMap::new())))
             .collect();
-        let actors_by_pid: Box<[CachePadded<Mutex<HashMap<u64, Arc<BeamGrainActor>>>>; SLOT_SHARDS]> =
-            shards
-                .into_boxed_slice()
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("SLOT_SHARDS matches exact length"));
+        let actors_by_pid: Box<
+            [CachePadded<Mutex<HashMap<u64, Arc<BeamGrainActor>>>>; SLOT_SHARDS],
+        > = shards
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("SLOT_SHARDS matches exact length"));
         Self {
             atoms_weak: Mutex::new(None),
             exit_watch: Mutex::new(None),
@@ -680,11 +683,11 @@ impl BeamGrainState {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&pid.0);
         if removed.is_some() {
-            let _ = self.live_beam_grain_pids.try_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |c| Some(c.saturating_sub(1)),
-            );
+            let _ =
+                self.live_beam_grain_pids
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                        Some(c.saturating_sub(1))
+                    });
             if let Some(watch) = self
                 .exit_watch
                 .lock()
@@ -706,11 +709,11 @@ impl BeamGrainState {
         }
         let count = pids.len();
         if count > 0 {
-            let _ = self.live_beam_grain_pids.try_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |c| Some(c.saturating_sub(count)),
-            );
+            let _ =
+                self.live_beam_grain_pids
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                        Some(c.saturating_sub(count))
+                    });
             if let Some(watch) = self
                 .exit_watch
                 .lock()
@@ -2254,7 +2257,8 @@ impl GrainHost {
                     }
                     let _ = handoff_ended;
                     self.retire_exited_beam_actor(actor);
-                    let _ = deliver_beam_cast_with_retry(self, &atoms, &dir, &actor.key, cid, payload);
+                    let _ =
+                        deliver_beam_cast_with_retry(self, &atoms, &dir, &actor.key, cid, payload);
                     return;
                 }
                 if cell.forwarding.stub_reply().is_some() {
@@ -2696,9 +2700,7 @@ fn abort_beam_actor_as_zombie(
     if !actor.zombie_killed.swap(true, Ordering::AcqRel)
         && matches!(
             err,
-            GrainError::StaleEpoch(_)
-                | GrainError::MinorityPartition
-                | GrainError::LeaseExpired
+            GrainError::StaleEpoch(_) | GrainError::MinorityPartition | GrainError::LeaseExpired
         )
     {
         host.record_stale_epoch_kill_pub(&actor.key, actor.epoch);
@@ -3480,7 +3482,14 @@ fn impl_bif_dispatch_call<'call>(
         });
         let wait_res = (|| -> Result<RawWord, BifErr> {
             let wait_a = env.intern_atom("wait")?;
-            env.alloc_tuple(&[wait_a, ref_raw, cancel_tok_w, timeout_w, rec_atom, wait_ctx_w])
+            env.alloc_tuple(&[
+                wait_a,
+                ref_raw,
+                cancel_tok_w,
+                timeout_w,
+                rec_atom,
+                wait_ctx_w,
+            ])
         })();
         return match wait_res {
             Ok(w) => env.ret_raw(w),
@@ -3504,12 +3513,8 @@ fn impl_bif_dispatch_call<'call>(
                 host: Arc::clone(&host_spawn),
                 token: cancel_token,
             };
-            let fut = host_spawn.dispatch_polyglot_async_call(
-                &key_spawn,
-                Some(cid),
-                request_id,
-                req_etf,
-            );
+            let fut =
+                host_spawn.dispatch_polyglot_async_call(&key_spawn, Some(cid), request_id, req_etf);
             let res = match timeout_opt {
                 Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
                     Ok(r) => r,
@@ -3541,7 +3546,14 @@ fn impl_bif_dispatch_call<'call>(
         );
         let wait_res = (|| -> Result<RawWord, BifErr> {
             let wait_a = env.intern_atom("wait")?;
-            env.alloc_tuple(&[wait_a, ref_raw, cancel_tok_w, timeout_w, rec_atom, wait_ctx_w])
+            env.alloc_tuple(&[
+                wait_a,
+                ref_raw,
+                cancel_tok_w,
+                timeout_w,
+                rec_atom,
+                wait_ctx_w,
+            ])
         })();
         return match wait_res {
             Ok(w) => env.ret_raw(w),
@@ -3604,7 +3616,14 @@ fn impl_bif_dispatch_call<'call>(
         });
         let wait_res = (|| -> Result<RawWord, BifErr> {
             let wait_a = env.intern_atom("wait")?;
-            env.alloc_tuple(&[wait_a, ref_raw, cancel_tok_w, timeout_w, rec_atom, wait_ctx_w])
+            env.alloc_tuple(&[
+                wait_a,
+                ref_raw,
+                cancel_tok_w,
+                timeout_w,
+                rec_atom,
+                wait_ctx_w,
+            ])
         })();
         return match wait_res {
             Ok(w) => env.ret_raw(w),
@@ -3649,7 +3668,14 @@ fn impl_bif_dispatch_call<'call>(
 
     let wait_res = (|| -> Result<RawWord, BifErr> {
         let wait_a = env.intern_atom("wait")?;
-        env.alloc_tuple(&[wait_a, ref_raw, cancel_tok_w, timeout_w, rec_atom, wait_ctx_w])
+        env.alloc_tuple(&[
+            wait_a,
+            ref_raw,
+            cancel_tok_w,
+            timeout_w,
+            rec_atom,
+            wait_ctx_w,
+        ])
     })();
     match wait_res {
         Ok(w) => env.ret_raw(w),
@@ -3780,14 +3806,7 @@ fn impl_bif_dispatch_cast<'call>(
             let Some((at, d, _, _)) = host_spawn.beam.vm_handles() else {
                 return;
             };
-            let res = send_grain_cast(
-                &host_spawn,
-                &at,
-                &d,
-                &key_spawn,
-                inherited_chain,
-                msg_etf,
-            );
+            let res = send_grain_cast(&host_spawn, &at, &d, &key_spawn, inherited_chain, msg_etf);
             deliver_io_result_to_beam(&d, &at, caller_pid, op_id, |heap| {
                 let outcome_w = match &res {
                     Ok(()) => RawWord::atom(at.intern("ok")),
@@ -9067,5 +9086,169 @@ run() ->
             vec![branch]
         );
         assert!(actor.cell.lock().expect("cell").merging.is_empty());
+    }
+
+    #[test]
+    fn grain_exit_watch_zero_live_fast_path_and_reattachment() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let watch = super::GrainExitWatch::default();
+        assert_eq!(watch.live_grains.load(Ordering::Relaxed), 0);
+        // Zero-live fast path returns immediately without touching `host`.
+        watch.on_process_exit(RawWord::pid(1, 0));
+
+        let atoms1 = Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
+        let atoms2 = Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
+        let host1 = GrainHost::get_or_init_for_atoms(&atoms1);
+        let host2 = GrainHost::get_or_init_for_atoms(&atoms2);
+        watch.attach_host(&host1);
+        assert!(Arc::ptr_eq(
+            &watch.host.read().expect("read").upgrade().expect("host1"),
+            &host1
+        ));
+        watch.attach_host(&host2);
+        assert!(Arc::ptr_eq(
+            &watch.host.read().expect("read").upgrade().expect("host2"),
+            &host2
+        ));
+        watch.inc_live();
+        assert_eq!(watch.live_grains.load(Ordering::Relaxed), 1);
+        watch.dec_live();
+        assert_eq!(watch.live_grains.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn beam_call_chain_128_bit_ids_never_collide_on_low_59_bits() {
+        use crate::grain_host::{GrainEnvelope, ReplyResponder};
+        use dreamvm_core_actor::grain::ChainId;
+        use erly_symbols::Atom;
+        use std::time::Duration;
+
+        // Two distinct 128-bit ChainIds with IDENTICAL low 64 bits (and therefore identical low
+        // 59 bits) must NOT collide under `ReentrancyPolicy::CallChain`.
+        let chain_a = ChainId((1_u128 << 64) | 7);
+        let chain_b = ChainId((2_u128 << 64) | 7);
+        assert_ne!(
+            chain_a.as_u128().to_le_bytes(),
+            chain_b.as_u128().to_le_bytes()
+        );
+
+        let source = r#"
+-module(chain128_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call({hold_then_done, DelayMs}, _From, S) ->
+    ok = dreamvm_grain:call({chain128_partner, <<"p">>}, {sleep, DelayMs}),
+    {reply, {first_done, S}, S + 1};
+handle_call(ping, _From, S) ->
+    {reply, {ping_seen, S}, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(chain128_probe, #{
+        durability => none,
+        reentrancy => call_chain
+    }),
+    ok.
+"#;
+        let partner = r#"
+-module(chain128_partner).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+handle_call({sleep, Ms}, _From, S) ->
+    receive after Ms -> ok end,
+    {reply, ok, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(chain128_partner, #{durability => none}),
+    ok.
+"#;
+        let mut vm = super::test_vm::boot_probe("chain128_probe", source);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p_erl = tmp.path().join("chain128_partner.erl");
+        std::fs::write(&p_erl, partner).expect("write partner");
+        let status = std::process::Command::new("erlc")
+            .arg("-o")
+            .arg(tmp.path())
+            .arg(&p_erl)
+            .status()
+            .expect("erlc partner");
+        assert!(status.success());
+        let p_beam = tmp.path().join("chain128_partner.beam");
+        vm.load_file(&p_beam).expect("load partner");
+        let _ = vm.run_scheduled_etf("chain128_partner", "run", &[]);
+
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        let key = GrainKey::from_static("chain128_probe", "k");
+        let actor = host.resolve_or_activate_beam(&key).expect("activate");
+
+        let hold_etf = erly_etf::encode_with_prefix(&erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(Atom::known("hold_then_done")),
+            erly_etf::Term::SmallInteger(80),
+        ]));
+        let ping_etf = erly_etf::encode_with_prefix(&erly_etf::Term::Atom(Atom::known("ping")));
+
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let r1 = ReplyResponder::from_callback(move |res| {
+            let _ = tx1.send(res);
+        });
+        host.enqueue_envelope_to_beam_actor(
+            &actor,
+            GrainEnvelope::Call {
+                chain_id: chain_a,
+                request_id: None,
+                payload: hold_etf,
+                reply: r1,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Send `ping` under `chain_b` (distinct top 64 bits, IDENTICAL low 64 bits).
+        // Because 128-bit binary equality does not collide, `ping` MUST wait until `chain_a`
+        // finishes (observing state `1`, NOT reentering at state `0`!).
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let r2 = ReplyResponder::from_callback(move |res| {
+            let _ = tx2.send(res);
+        });
+        host.enqueue_envelope_to_beam_actor(
+            &actor,
+            GrainEnvelope::Call {
+                chain_id: chain_b,
+                request_id: None,
+                payload: ping_etf,
+                reply: r2,
+            },
+        );
+
+        let out1 = rx1
+            .recv_timeout(Duration::from_secs(3))
+            .expect("first reply")
+            .expect("first ok");
+        let out2 = rx2
+            .recv_timeout(Duration::from_secs(3))
+            .expect("second reply")
+            .expect("second ok");
+        let t1 = erly_etf::decode_with_prefix(&out1).expect("decode t1");
+        let t2 = erly_etf::decode_with_prefix(&out2).expect("decode t2");
+        assert_eq!(
+            t1,
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(Atom::known("first_done")),
+                erly_etf::Term::SmallInteger(0),
+            ])
+        );
+        assert_eq!(
+            t2,
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(Atom::known("ping_seen")),
+                erly_etf::Term::SmallInteger(1),
+            ]),
+            "chain_b must NOT collide with chain_a and reenter while state is still 0"
+        );
     }
 }

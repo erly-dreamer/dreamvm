@@ -4427,4 +4427,306 @@ mod async_deferred_snapshot {
             Some(6)
         );
     }
+
+    /// `evict_and_purge_grain` on a `current_thread` Tokio runtime under concurrent calls
+    /// and reminder ticks completes cleanly without deadlocking the single async worker.
+    #[tokio::test(flavor = "current_thread")]
+    async fn evict_and_purge_on_current_thread_tokio_never_deadlocks() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncSnapshotCounter>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncSnapshotCounter>("ct-purge").expect("ref");
+
+        assert_eq!(grain.call(10).await, Ok(10));
+
+        let g_call = grain.clone();
+        let call_task = tokio::spawn(async move { g_call.call(5).await });
+        let purge_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            host.evict_and_purge_grain(grain.key(), Duration::from_secs(3)),
+        )
+        .await
+        .expect("evict_and_purge_grain must not deadlock on current_thread runtime");
+        assert!(purge_res.is_ok(), "purge failed: {purge_res:?}");
+        let _ = call_task.await;
+        assert_eq!(grain.call(1).await, Ok(1));
+    }
+
+    /// Cold wake on `FsWalGrainStore` offloads blocking disk I/O via `StorageExecutor` so a
+    /// sibling task on a `current_thread` Tokio runtime continues making progress.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fs_wal_cold_wake_never_blocks_current_thread_tokio_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(
+            dreamvm_core_actor::grain::FsWalGrainStore::open(dir.path()).expect("open wal"),
+        );
+        let (_atoms, host) = standalone_host();
+        host.register_grain::<AsyncSnapshotCounter>(store)
+            .expect("register");
+        let grain = host.grain::<AsyncSnapshotCounter>("fs-ct").expect("ref");
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_bg = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            for _ in 0..5 {
+                ticks_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+        let val = tokio::time::timeout(Duration::from_secs(3), grain.call(7))
+            .await
+            .expect("cold FsWal wake completes")
+            .expect("call ok");
+        assert_eq!(val, 7);
+        ticker.await.expect("ticker finished");
+        assert_eq!(ticks.load(std::sync::atomic::Ordering::Relaxed), 5);
+    }
+
+    struct RollbackBranchGrain;
+
+    impl GrainSpec for RollbackBranchGrain {
+        const GRAIN_TYPE: &'static str = "rollback_branch_grain";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(super::PartitionPolicy::Availability);
+        const MERGE: Option<super::MergeFn<i64>> = Some(|main, branch, _meta| {
+            *main += branch;
+            Ok(())
+        });
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            let next = ctx.update(|s| {
+                *s += delta;
+                *s
+            });
+            if delta < 0 {
+                return Err(GrainError::HandoffFailed("negative rejected".into()));
+            }
+            Ok(next)
+        }
+    }
+
+    /// A minority branch turn that returns `Err` or fails `put_branch` rolls back its
+    /// in-memory state so subsequent turns on the branch never observe dirty mutations.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn minority_branch_rolls_back_state_on_handler_error_and_put_branch_failure() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<RollbackBranchGrain>(store.clone())
+            .expect("register");
+        host.quorum().set_voters(3, 1);
+        let grain = host.grain::<RollbackBranchGrain>("rb-1").expect("ref");
+
+        assert_eq!(grain.call(10).await, Ok(10));
+        assert!(grain.call(-5).await.is_err());
+        assert_eq!(
+            grain.call(0).await,
+            Ok(10),
+            "handler error must roll back branch state"
+        );
+
+        store.faults().inject(
+            Some(FaultOp::PutBranch),
+            Some(grain.key().clone()),
+            1,
+            FaultAction::FailIo("branch write fail".into()),
+        );
+        assert!(grain.call(20).await.is_err());
+        assert_eq!(
+            grain.call(0).await,
+            Ok(10),
+            "put_branch error must roll back branch state"
+        );
+    }
+
+    struct DedupReminderAsyncGrain;
+
+    impl GrainSpec for DedupReminderAsyncGrain {
+        const GRAIN_TYPE: &'static str = "dedup_reminder_async_grain";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+        type Key = String;
+        type State = Vec<u64>;
+        type Call = ();
+        type Reply = Vec<u64>;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> Vec<u64> {
+            Vec::new()
+        }
+
+        async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<Vec<u64>, GrainError> {
+            Ok(ctx.state(Clone::clone))
+        }
+
+        async fn on_reminder(
+            reminder: super::ReminderDelivery,
+            ctx: &GrainCtx<Self>,
+        ) -> Result<(), GrainError> {
+            ctx.update(|log| log.push(reminder.due_epoch_ms));
+            Ok(())
+        }
+    }
+
+    /// Re-delivering the same `(reminder_id, due_epoch_ms)` occurrence across host restarts
+    /// is suppressed via `RequestDedupRing`, while a later `due_epoch_ms` executes normally.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rust_reminder_redelivery_deduplicates_same_occurrence_only() {
+        let store = Arc::new(InMemoryGrainStore::new());
+        let rem_id = dreamvm_core_actor::grain::ReminderId(777);
+        let key = dreamvm_core_actor::grain::GrainKey::from_static(
+            DedupReminderAsyncGrain::GRAIN_TYPE,
+            "rem-1",
+        );
+        let rec1 = dreamvm_core_actor::grain::ReminderRecord {
+            reminder_id: rem_id,
+            name: "bill".into(),
+            schedule: super::ReminderSchedule::OneShot { due_epoch_ms: 100 },
+            payload: vec![1],
+        };
+        let loaded0 = store.fence_bump_and_load(&key, 1).expect("init epoch");
+        store
+            .put_reminder(&key, loaded0.epoch, &rec1)
+            .expect("put rem1");
+
+        // Host 1 registers type -> arms `rec1` -> ticks at 100 -> passivates (persisting dedup ring).
+        let (_a1, host1) = standalone_host();
+        host1
+            .register_grain::<DedupReminderAsyncGrain>(store.clone())
+            .expect("register host1");
+        let g1 = host1
+            .grain::<DedupReminderAsyncGrain>("rem-1")
+            .expect("ref1");
+        host1.tick_due_reminders(100);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(g1.call(()).await, Ok(vec![100]));
+        host1
+            .passivate_grain_blocking(&key, Duration::from_secs(2))
+            .expect("passivate host1");
+
+        // Simulate crash before ack: re-insert exact same `(rem_id, 100)` into store and boot host 2.
+        let cur_ep = store.current_epoch(&key);
+        store.put_reminder(&key, cur_ep, &rec1).expect("reput rem1");
+        let (_a2, host2) = standalone_host();
+        host2
+            .register_grain::<DedupReminderAsyncGrain>(store.clone())
+            .expect("register host2");
+        let g2 = host2
+            .grain::<DedupReminderAsyncGrain>("rem-1")
+            .expect("ref2");
+        host2.tick_due_reminders(100);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            g2.call(()).await,
+            Ok(vec![100]),
+            "duplicate (reminder_id, due_epoch_ms) must be suppressed via dedup ring"
+        );
+        host2
+            .passivate_grain_blocking(&key, Duration::from_secs(2))
+            .expect("passivate host2");
+
+        // A later `due_epoch_ms` (200) for the same `reminder_id` IS a new occurrence and runs.
+        let rec2 = dreamvm_core_actor::grain::ReminderRecord {
+            reminder_id: rem_id,
+            name: "bill".into(),
+            schedule: super::ReminderSchedule::OneShot { due_epoch_ms: 200 },
+            payload: vec![1],
+        };
+        let cur_ep2 = store.current_epoch(&key);
+        store.put_reminder(&key, cur_ep2, &rec2).expect("put rem2");
+        let (_a3, host3) = standalone_host();
+        host3
+            .register_grain::<DedupReminderAsyncGrain>(store.clone())
+            .expect("register host3");
+        let g3 = host3
+            .grain::<DedupReminderAsyncGrain>("rem-1")
+            .expect("ref3");
+        host3.tick_due_reminders(200);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(g3.call(()).await, Ok(vec![100, 200]));
+    }
+
+    struct AutoCompactJournalGrain;
+
+    impl GrainSpec for AutoCompactJournalGrain {
+        const GRAIN_TYPE: &'static str = "auto_compact_journal_grain";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Journal)
+            .max_journal_entries_before_snapshot(4);
+
+        type Key = String;
+        type State = u64;
+        type Call = u64;
+        type Reply = u64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> u64 {
+            0
+        }
+
+        async fn handle_call(delta: u64, ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
+            Ok(ctx.update(|s| {
+                *s += delta;
+                *s
+            }))
+        }
+    }
+
+    /// `DurabilityMode::Journal` automatically compacts into a fresh snapshot and prunes the
+    /// journal once `max_journal_entries_before_snapshot` turns have committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn journal_auto_compacts_at_max_journal_entries_before_snapshot() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AutoCompactJournalGrain>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AutoCompactJournalGrain>("ac-1").expect("ref");
+
+        for i in 1..=4 {
+            assert_eq!(grain.call(1).await, Ok(i));
+        }
+        let loaded = store.fence_bump_and_load(grain.key(), 1).expect("load");
+        assert!(
+            loaded.snapshot.is_some(),
+            "auto-compaction must write a snapshot after 4 journal turns"
+        );
+        assert!(
+            loaded.journal.is_empty(),
+            "auto-compaction must prune journal entries through the compacted turn"
+        );
+    }
+
+    /// Non-epoch eviction (`evict_without_passivate_blocking`) does not fabricate a
+    /// `StaleEpoch` or increment `stale_epoch_kills`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_epoch_eviction_never_increments_stale_epoch_kills() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncSnapshotCounter>(store)
+            .expect("register");
+        let grain = host
+            .grain::<AsyncSnapshotCounter>("no-fake-stale")
+            .expect("ref");
+        assert_eq!(grain.call(3).await, Ok(3));
+        assert_eq!(host.info().stale_epoch_kills, 0);
+
+        host.evict_without_passivate_blocking(grain.key(), Duration::from_secs(2))
+            .expect("evict");
+        assert_eq!(
+            host.info().stale_epoch_kills,
+            0,
+            "normal non-epoch eviction must not fabricate StaleEpoch kills"
+        );
+    }
 }

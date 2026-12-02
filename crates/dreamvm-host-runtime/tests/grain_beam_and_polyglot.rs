@@ -5728,3 +5728,202 @@ fn registering_a_type_lets_its_store_register_another() {
         "{registered:?}"
     );
 }
+
+#[test]
+fn dreamvm_grain_exports_only_seventeen_public_functions() {
+    let source = r#"
+-module(grain_exports_probe).
+-export([run/0]).
+
+run() ->
+    Exports = lists:sort(dreamvm_grain:module_info(exports)),
+    Expected = lists:sort([
+        {register_type, 1},
+        {register_type, 2},
+        {call, 2},
+        {call, 3},
+        {cast, 2},
+        {state, 0},
+        {put_state, 1},
+        {persist, 0},
+        {persist, 1},
+        {effect, 2},
+        {schedule_reminder, 3},
+        {cancel_reminder, 1},
+        {passivate, 0},
+        {drain, 1},
+        {rewrite, 1},
+        {info, 0},
+        {info, 1},
+        {behaviour_info, 1},
+        {module_info, 0},
+        {module_info, 1}
+    ]),
+    case Exports =:= Expected of
+        true -> ok;
+        false -> {unexpected_exports, Exports}
+    end.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("grain_exports_probe", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "grain_exports_probe", "run");
+}
+
+#[test]
+fn beam_call_timeout_cancels_and_leaves_caller_mailbox_clean() {
+    let source = r#"
+-module(timeout_mailbox_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call(slow, _From, S) ->
+    receive after 80 -> ok end,
+    {reply, {late, S + 1}, S + 1};
+handle_call(get, _From, S) ->
+    {reply, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(timeout_mailbox_probe, #{durability => none}),
+    0 = dreamvm_grain:call({timeout_mailbox_probe, <<"k">>}, get),
+    {error, timeout} = dreamvm_grain:call({timeout_mailbox_probe, <<"k">>}, slow, 15),
+    %% Wait past the slow grain's completion so any uncancelled late reply would arrive.
+    receive after 150 -> ok end,
+    {message_queue_len, 0} = erlang:process_info(self(), message_queue_len),
+    ok.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("timeout_mailbox_probe", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "timeout_mailbox_probe", "run");
+}
+
+#[test]
+fn beam_cast_after_actor_exit_retries_and_delivers_to_new_activation() {
+    let source = r#"
+-module(cast_retry_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_cast/2, run/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(get, _From, S) -> {reply, S}.
+
+handle_cast({add, N}, S) -> {noreply, S + N}.
+
+run() ->
+    ok = dreamvm_grain:register_type(cast_retry_probe, #{durability => none}),
+    0 = dreamvm_grain:call({cast_retry_probe, <<"k">>}, get),
+    Pid = maps:get(pid, dreamvm_grain:info({cast_retry_probe, <<"k">>})),
+    Ref = erlang:monitor(process, Pid),
+    erlang:exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, _} -> ok after 1000 -> error(no_down) end,
+    ok = dreamvm_grain:cast({cast_retry_probe, <<"k">>}, {add, 42}),
+    42 = dreamvm_grain:call({cast_retry_probe, <<"k">>}, get),
+    ok.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("cast_retry_probe", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "cast_retry_probe", "run");
+}
+
+#[test]
+fn beam_sync_grain_call_offloads_off_single_scheduler_thread() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static GATE_OPEN: AtomicBool = AtomicBool::new(false);
+    static CALL_ENTERED: AtomicBool = AtomicBool::new(false);
+    GATE_OPEN.store(false, Ordering::SeqCst);
+    CALL_ENTERED.store(false, Ordering::SeqCst);
+
+    struct GatedSyncGrain;
+
+    impl SyncGrainSpec for GatedSyncGrain {
+        const GRAIN_TYPE: &'static str = "gated_sync_offload";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+            CALL_ENTERED.store(true, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !GATE_OPEN.load(Ordering::Acquire) {
+                if std::time::Instant::now() >= deadline {
+                    return Err(GrainError::HandoffFailed("gate timed out".into()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(ctx.update(|s| {
+                *s += delta;
+                *s
+            }))
+        }
+    }
+
+    let source = r#"
+-module(single_sched_offload_probe).
+-export([run/0]).
+
+run() ->
+    Parent = self(),
+    Caller = spawn(fun() ->
+        Res = dreamvm_grain:call({gated_sync_offload, <<"k">>}, 11, 4000),
+        Parent ! {sync_res, Res}
+    end),
+    %% Sibling BEAM processes MUST continue executing on the single scheduler thread
+    %% while `Caller` awaits the off-scheduler `SyncGrainSpec` call!
+    Sibling = spawn(fun() ->
+        Parent ! sibling_ran
+    end),
+    receive sibling_ran -> ok after 1000 -> error({scheduler_blocked, Sibling, Caller}) end,
+    receive
+        {sync_res, 11} -> ok;
+        {sync_res, Other} -> {unexpected, Other}
+    after 4000 ->
+        error(sync_call_timeout)
+    end.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("single_sched_offload_probe", source)]);
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let mut dirs = otp.ebin_dirs().expect("OTP ebin dirs");
+    dirs.push(ebin.clone());
+    let mut vm = VmIsolate::with_config(VmIsolateConfig {
+        schedulers: 1,
+        multi_threaded: true,
+        ..VmIsolateConfig::default()
+    });
+    vm.enable_real_time_clock();
+    vm.configure_code_path(CodePath::from_dirs(dirs));
+    vm.preload_boot_support_modules()
+        .expect("preload boot support modules");
+    vm.load_file(&ebin.join("single_sched_offload_probe.beam"))
+        .expect("load probe");
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    host.register_sync_grain::<GatedSyncGrain>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+
+    let unblocker = std::thread::spawn(|| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !CALL_ENTERED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        GATE_OPEN.store(true, Ordering::Release);
+    });
+
+    assert_eval_ok(&mut vm, "single_sched_offload_probe", "run");
+    unblocker.join().expect("unblocker joined");
+}

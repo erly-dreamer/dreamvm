@@ -51,7 +51,10 @@ impl LocalReply {
 /// Shared reminder occurrence key helper ensuring Sync Rust, Async Rust, and BEAM grains use
 /// the exact same `(reminder_id, due_epoch_ms)` deduplication key space.
 #[inline]
-pub(crate) fn reminder_dedup_key(reminder_id: ReminderId, due_epoch_ms: u64) -> (RequestId, DedupKey) {
+pub(crate) fn reminder_dedup_key(
+    reminder_id: ReminderId,
+    due_epoch_ms: u64,
+) -> (RequestId, DedupKey) {
     let occ_id = reminder_occurrence_id(reminder_id, due_epoch_ms);
     (occ_id, DedupKey::Reminder(occ_id))
 }

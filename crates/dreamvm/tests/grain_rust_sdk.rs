@@ -3213,4 +3213,205 @@ mod cluster_sdk_tests {
             assert_eq!(outcome.unwrap(), ShutdownOutcome::Drained);
         }
     }
+
+    /// Live handoff preflights the target BEFORE freezing the source or bumping the storage
+    /// epoch: when the target does not host the grain type, the move fails cleanly and the
+    /// durable source activation stays alive at its original epoch with zero `StaleEpoch` kills.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn preflight_handoff_failure_leaves_durable_source_alive_and_unfenced() {
+        let a = NodeName::parse("preflight_src@127.0.0.1").unwrap();
+        let b = NodeName::parse("preflight_dst@127.0.0.1").unwrap();
+        let voters = vec![a.clone(), b.clone()];
+        let cluster = VmCluster::start(
+            VmClusterConfig::new("preflight-cookie")
+                .node(a.clone(), VmConfig::new())
+                .node(b.clone(), VmConfig::new()),
+        )
+        .await
+        .expect("start cluster");
+        let store = Arc::new(InMemoryGrainStore::new());
+
+        // Register `SnapshotHitCounter` ONLY on node A, NOT on node B!
+        cluster
+            .member(&a)
+            .unwrap()
+            .node()
+            .register_grain::<SnapshotHitCounter>(store.clone())
+            .expect("register on A");
+
+        for member in cluster.members() {
+            enable_cluster_grains(member, voters.clone())
+                .await
+                .expect("enable_cluster_grains");
+        }
+        for member in cluster.members() {
+            let _ = member
+                .node()
+                .grain_host()
+                .refresh_connected_ring_members()
+                .await;
+        }
+
+        let on_a = cluster.member(&a).unwrap();
+        let grain = on_a.node().grain::<SnapshotHitCounter>("pf-1");
+        assert_eq!(grain.call(10).await, Ok(10));
+        let epoch_before = store.current_epoch(grain.key());
+        let kills_before = on_a.node().grain_info().stale_epoch_kills;
+
+        let moved = grain.migrate_to(&b).await;
+        assert!(
+            moved.is_err(),
+            "move to unregistered target must fail: {moved:?}"
+        );
+
+        assert_eq!(
+            store.current_epoch(grain.key()),
+            epoch_before,
+            "failed preflight must NOT bump storage epoch"
+        );
+        assert_eq!(
+            on_a.node().grain_info().stale_epoch_kills,
+            kills_before,
+            "failed preflight must NOT cause stale_epoch_kills"
+        );
+        assert_eq!(
+            grain.call(5).await,
+            Ok(15),
+            "durable source grain stays alive and serves subsequent calls"
+        );
+
+        for (_member, outcome) in cluster.stop().await {
+            assert_eq!(outcome.unwrap(), ShutdownOutcome::Drained);
+        }
+    }
+
+    struct ClusterReminderGrain;
+
+    impl GrainSpec for ClusterReminderGrain {
+        const GRAIN_TYPE: &'static str = "sdk_cluster_reminder_grain";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+        type Key = String;
+        type State = Vec<u64>;
+        type Call = Option<u64>;
+        type Reply = Vec<u64>;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> Vec<u64> {
+            Vec::new()
+        }
+
+        async fn handle_call(
+            schedule_due: Option<u64>,
+            ctx: &GrainCtx<Self>,
+        ) -> Result<Vec<u64>, GrainError> {
+            if let Some(due_ms) = schedule_due {
+                ctx.schedule_reminder(
+                    "move_rem",
+                    dreamvm::grain::ReminderSchedule::OneShot {
+                        due_epoch_ms: due_ms,
+                    },
+                    vec![7],
+                )?;
+            }
+            Ok(ctx.state(Clone::clone))
+        }
+
+        async fn on_reminder(
+            reminder: dreamvm::grain::ReminderDelivery,
+            ctx: &GrainCtx<Self>,
+        ) -> Result<(), GrainError> {
+            ctx.update(|log| log.push(reminder.due_epoch_ms));
+            Ok(())
+        }
+    }
+
+    /// Live handoff cancels the source node's reminder timer and arms it on the destination,
+    /// so advancing reminders after the move fires once on the destination without waking the
+    /// source node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clustered_reminder_transfers_across_live_handoff_without_source_firing() {
+        let a = NodeName::parse("rem_src@127.0.0.1").unwrap();
+        let b = NodeName::parse("rem_dst@127.0.0.1").unwrap();
+        let voters = vec![a.clone(), b.clone()];
+        let cluster = VmCluster::start(
+            VmClusterConfig::new("rem-move-cookie")
+                .node(a.clone(), VmConfig::new())
+                .node(b.clone(), VmConfig::new()),
+        )
+        .await
+        .expect("start cluster");
+        let store = Arc::new(InMemoryGrainStore::new());
+
+        for member in cluster.members() {
+            member
+                .node()
+                .register_grain::<ClusterReminderGrain>(store.clone())
+                .expect("register");
+            enable_cluster_grains(member, voters.clone())
+                .await
+                .expect("enable_cluster_grains");
+        }
+        for member in cluster.members() {
+            let _ = member
+                .node()
+                .grain_host()
+                .refresh_connected_ring_members()
+                .await;
+        }
+
+        let on_a = cluster.member(&a).unwrap();
+        let on_b = cluster.member(&b).unwrap();
+        let ring = on_a
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let id = (0..200)
+            .map(|i| format!("rem-key-{i}"))
+            .find(|id| {
+                let k = on_a.node().grain::<ClusterReminderGrain>(id).key().clone();
+                ring.owner_for(&k).unwrap().node == a
+            })
+            .expect("key owned by node A");
+
+        let far_future_ms = 4_000_000_000_000_u64;
+        let g_a = on_a.node().grain::<ClusterReminderGrain>(&id);
+        assert_eq!(g_a.call(Some(far_future_ms)).await, Ok(Vec::new()));
+        assert_eq!(on_a.node().grain_info().active_reminders, 1);
+
+        let moved = g_a.migrate_to(&b).await.expect("migrate to B");
+        assert_eq!(moved.node, b);
+        assert_eq!(
+            on_a.node().grain_info().active_reminders,
+            0,
+            "source reminder timer must be cancelled after live handoff"
+        );
+        assert_eq!(
+            on_b.node().grain_info().active_reminders,
+            1,
+            "destination reminder timer must be armed after live handoff"
+        );
+
+        assert_eq!(
+            on_a.node().grain_host().tick_due_reminders(far_future_ms),
+            0,
+            "source must NOT fire transferred reminder"
+        );
+        assert_eq!(
+            on_b.node().grain_host().tick_due_reminders(far_future_ms),
+            1,
+            "destination must fire transferred reminder once"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let g_b = on_b.node().grain::<ClusterReminderGrain>(&id);
+        assert_eq!(g_b.call(None).await, Ok(vec![far_future_ms]));
+        assert_eq!(on_a.node().grain_info().stale_epoch_kills, 0);
+        assert_eq!(on_b.node().grain_info().stale_epoch_kills, 0);
+
+        for (_member, outcome) in cluster.stop().await {
+            assert_eq!(outcome.unwrap(), ShutdownOutcome::Drained);
+        }
+    }
 }
