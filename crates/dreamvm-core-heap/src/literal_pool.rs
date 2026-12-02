@@ -435,6 +435,13 @@ impl LiteralSnapshot {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Number of [`LiteralSnapshot`] handles sharing this underlying published slice.
+    #[inline]
+    #[must_use]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     /// Carriers for the generation of the block visible in this snapshot at `idx`:
     /// the snapshot's own, or the pool's for the area being released.
     pub(crate) fn cold_carriers_at(&self, idx: usize) -> Option<Arc<[ColdRef]>> {
@@ -828,6 +835,13 @@ impl LiteralPool {
                 *lit = latest;
             }
         }
+    }
+
+    /// Version of the latest published snapshot (`Acquire`).
+    #[inline]
+    #[must_use]
+    pub fn published_version(&self) -> u64 {
+        self.published_version.load(Ordering::Acquire)
     }
 
     /// The version a snapshot needs to resolve every block inserted so far.

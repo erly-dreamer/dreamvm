@@ -8936,6 +8936,7 @@ pub struct SchedulerShard {
     load_binary_waiters: Vec<(u32, u32)>,
     deferred_spawns: Vec<(u32, PendingSpawn)>,
     in_progress_slot: Option<u32>,
+    last_swept_lit_version: u64,
     pub halt_status: Option<i32>,
     pub terminated_count: u64,
     drain_signals: Vec<SignalEnvelope, OriginAlloc<Processes>>,
@@ -9031,6 +9032,7 @@ impl SchedulerShard {
             load_binary_waiters: Vec::new(),
             deferred_spawns: Vec::new(),
             in_progress_slot: None,
+            last_swept_lit_version: 0,
             halt_status: None,
             terminated_count: 0,
             drain_signals: Vec::new_in(OriginAlloc::new()),
@@ -9064,6 +9066,50 @@ impl SchedulerShard {
             self.evacuate_offline_run_queue();
         } else if !self.offline_bound.is_empty() {
             self.run_queue.extend(self.offline_bound.drain(..));
+        }
+        self.sweep_idle_literal_snapshots();
+    }
+
+    /// Moves parked `WaitingRecv` / `WaitingTimer` processes on this shard to the
+    /// pool's latest published literal snapshot when neither the latest snapshot nor
+    /// the actor's held snapshot requires a release-hazard check, so long-lived idle
+    /// processes do not retain superseded pool copies across lazy module loads.
+    pub fn sweep_idle_literal_snapshots(&mut self) {
+        if self.in_progress_slot.is_some() {
+            return;
+        }
+        let pool = self.code_server.literal_pool();
+        let pub_ver = pool.published_version();
+        if pub_ver <= self.last_swept_lit_version {
+            return;
+        }
+        let latest = pool.snapshot();
+        self.last_swept_lit_version = latest.version();
+        if latest.needs_release_check() || self.active_slot_indices.is_empty() {
+            return;
+        }
+        for &slot_idx in &self.active_slot_indices {
+            let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) else {
+                continue;
+            };
+            if !matches!(
+                actor.hot.status,
+                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
+            ) {
+                continue;
+            }
+            if actor
+                .exec
+                .cold_suspended
+                .as_deref()
+                .is_some_and(|c| c.parked_on_internal_wait || c.parked_on_dirty_nif)
+            {
+                continue;
+            }
+            let lit = &actor.exec.heap.lit;
+            if lit.is_of(pool) && !lit.needs_release_check() {
+                actor.exec.heap.adopt_literals(&latest);
+            }
         }
     }
 
@@ -11887,6 +11933,7 @@ impl SchedulerShard {
         let shard_dir = &self.dir.shards[self.sched_id as usize];
         shard_dir.set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
         shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
+        self.sweep_idle_literal_snapshots();
         true
     }
 
@@ -19640,5 +19687,173 @@ mod core_vm_hardening_tests {
         }
         assert!(events.is_empty());
         assert_eq!(mailbox.unread_len(0), 2);
+    }
+}
+
+#[cfg(test)]
+mod idle_literal_refresh_tests {
+    use super::*;
+
+    fn literal_module(
+        atoms: &AtomTable,
+        mod_name: &str,
+        fun_name: &str,
+        insns: &[dreamvm_core_code::Insn],
+        tag_val: i64,
+    ) -> CodeModule {
+        let mod_atom = atoms.intern(mod_name);
+        let fun_atom = atoms.intern(fun_name);
+        let lits = [
+            RawWord::nil(),
+            RawWord::tuple_header(1),
+            RawWord::small(tag_val),
+        ];
+        let roots = [RawWord::direct(
+            TAG_TUPLE,
+            dreamvm_core_word::SPACE_LITERAL,
+            1,
+        )];
+        let mut m = CodeModule::new(mod_atom, insns, Arc::from(lits), &roots, 0);
+        m.exports.insert((fun_atom, 0), 0);
+        let mut funcs = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        funcs.push(dreamvm_core_code::FunctionDesc {
+            fun_atom,
+            arity: 0,
+            is_exported: true,
+            func_info_pc: 0,
+            entry_pc: 0,
+        });
+        m.functions = funcs.into_boxed_slice();
+        m
+    }
+
+    #[test]
+    fn idle_waiting_recv_process_releases_superseded_literal_snapshots() {
+        use dreamvm_core_code::{Insn, Opcode};
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut cs = CodeServer::new();
+        cs.register_module(literal_module(
+            &atoms,
+            "idle_waiter_mod",
+            "wait",
+            &[
+                Insn::load_literal(0, 0),
+                Insn::pack_ri32(Opcode::BWait, 0, 0, 1),
+            ],
+            100,
+        ));
+        let mut sim =
+            SimCluster::with_code_and_atoms(2, 0x1d1e_2026, Arc::new(cs), Arc::clone(&atoms));
+
+        let waiter_pid = sim.spawn_beam_mfa("idle_waiter_mod", "wait", &[]);
+        let _ = sim.run_until_quiescent(64, 64);
+
+        let (waiter_sched, waiter_slot) = sim
+            .dir
+            .slot_for_pid(waiter_pid)
+            .expect("waiter slot")
+            .route();
+        assert_eq!(
+            sim.shards[waiter_sched as usize].slots[waiter_slot as usize]
+                .as_ref()
+                .expect("waiter actor")
+                .hot
+                .status,
+            ActorStatus::WaitingRecv
+        );
+
+        let snap_v1 = sim.code_server.global_literals();
+        assert!(
+            sim.shards[waiter_sched as usize].slots[waiter_slot as usize]
+                .as_ref()
+                .unwrap()
+                .exec
+                .heap
+                .lit
+                .ptr_eq(&snap_v1)
+        );
+
+        let mut superseded = vec![snap_v1];
+        for step in 1..=3 {
+            let mod_name = format!("lazy_loaded_mod_{step}");
+            let m = literal_module(
+                &atoms,
+                &mod_name,
+                "run",
+                &[Insn::load_literal(0, 0), Insn::ret(0)],
+                100 + step,
+            );
+            sim.mutate_code_server(|cs| {
+                cs.register_module(m);
+            });
+            let worker = sim.spawn_beam_mfa(&mod_name, "run", &[]);
+            let _ = sim.run_until_quiescent(64, 64);
+            assert!(sim.completed_record(worker).is_some());
+            superseded.push(sim.code_server.global_literals());
+        }
+
+        let latest = superseded.pop().expect("latest snapshot");
+        assert!(
+            sim.shards[waiter_sched as usize].slots[waiter_slot as usize]
+                .as_ref()
+                .unwrap()
+                .exec
+                .heap
+                .lit
+                .ptr_eq(&latest),
+            "parked WaitingRecv actor must adopt the latest literal snapshot during maintenance"
+        );
+        for (idx, old_snap) in superseded.iter().enumerate() {
+            assert_eq!(
+                old_snap.strong_count(),
+                1,
+                "superseded snapshot #{idx} must have no remaining VM or actor references"
+            );
+        }
+
+        // While a retired literal area is actively being released (`needs_release_check()`),
+        // maintenance must NOT bypass `CopyLiterals` by swapping `heap.lit` prematurely.
+        sim.mutate_code_server(|cs| {
+            let m = literal_module(
+                &atoms,
+                "retire_target_mod",
+                "noop",
+                &[Insn::load_literal(0, 0), Insn::ret(0)],
+                999,
+            );
+            cs.register_module(m);
+            let _ = cs.global_literals();
+        });
+        for shard in &mut sim.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let pre_active = sim.code_server.global_literals();
+        assert!(
+            sim.shards[waiter_sched as usize].slots[waiter_slot as usize]
+                .as_ref()
+                .unwrap()
+                .exec
+                .heap
+                .lit
+                .ptr_eq(&pre_active)
+        );
+        sim.delete_module("retire_target_mod").unwrap();
+        assert!(sim.soft_purge("retire_target_mod"));
+        assert!(sim.code_server.literal_pool().switch_area());
+        assert!(pre_active.needs_release_check());
+        for shard in &mut sim.shards {
+            shard.drain_spawns_and_signals();
+        }
+        assert!(
+            sim.shards[waiter_sched as usize].slots[waiter_slot as usize]
+                .as_ref()
+                .unwrap()
+                .exec
+                .heap
+                .lit
+                .ptr_eq(&pre_active),
+            "idle sweep must leave heap.lit untouched while an active literal release hazard is pending"
+        );
     }
 }
