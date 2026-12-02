@@ -10,7 +10,7 @@ note: if you're trying to build a new `dreamvm_host_runtime::Child` consider usi
       dreamvm_host_runtime::Child::supervisor
  --> src/sdk.rs
   |
-  | /     pub fn process<H, F>(id: Atom, mut factory: F) -> Self
+  | /     pub fn process<H, F>(id: Atom, factory: F) -> Self
   | |     where
   | |         H: ProcessHome,
   | |         F: FnMut() -> ProcessSpec<H> + Send + 'static,
