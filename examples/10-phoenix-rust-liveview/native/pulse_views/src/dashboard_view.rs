@@ -31,13 +31,13 @@ pub enum DashboardEvent {
 
 /// Messages other BEAM processes send to this LiveView's process, such as
 /// `{:sample, %{service: "search", latency_ms: 420}}`.
-#[derive(LiveEvent)]
+#[derive(Field)]
 pub enum DashboardInfo {
     Sample { service: String, latency_ms: i64 },
 }
 
 /// What to do once the collector answers.
-#[derive(LiveEvent)]
+#[derive(Field)]
 pub enum AfterReport {
     Mounted,
     Refreshed,
@@ -133,9 +133,9 @@ impl LiveView for PulseDashboard {
         };
         *row = row.with_sample(latency_ms)?;
         let update = [
-            ("service", service.into()),
-            ("status", row.status.clone().into()),
-            ("p99_ms", row.p99_ms.into()),
+            ("service", Value::from(service)),
+            ("status", Value::from(row.status.clone())),
+            ("p99_ms", Value::from(row.p99_ms)),
         ];
         page.fleet = KeyedRows::new(fleet)?;
         page.rows = filter_by_status(&page.fleet, &page.status_filter)?;
@@ -163,19 +163,17 @@ impl LiveView for PulseDashboard {
             }
             // A failed refresh keeps the current page and says why.
             (Err(error), Some(mut page)) => {
-                page.notice = format!("Telemetry collector unavailable ({error:?})");
+                page.notice = format!("Telemetry collector unavailable ({error})");
                 page
             }
             // With no page to keep, the mount fails and Phoenix shows its error page.
             (Err(_), None) => return Err(ViewError::HostUnavailable),
         };
         let round = page.round;
-        Ok(match next {
-            AfterReport::Mounted => ViewReady::new(page),
+        match next {
+            AfterReport::Mounted => Ok(ViewReady::new(page)),
             // Answer the browser's submit with the round it now shows.
-            AfterReport::Refreshed => {
-                ViewReady::new(page).reply(vec![("round".into(), round.into())])
-            }
-        })
+            AfterReport::Refreshed => ViewReady::new(page).reply([("round", round)]),
+        }
     }
 }

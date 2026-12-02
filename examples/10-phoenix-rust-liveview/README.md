@@ -21,19 +21,21 @@ service running in the same VM.
 - **A LiveView written in Rust (`LiveView`, `#[derive(Assigns)]`, `heex!`):**
   In Phoenix, a LiveView is a module with `mount`, `handle_event`, and
   `render`; its state lives in the socket as "assigns". Here a Rust type
-  implements the same callbacks, and the router mounts the shipped
-  `DreamVM.LiveView.Adapter` module, which hands each callback to Rust.
+  implements the same callbacks, and `PulseWeb.DashboardLive` binds it with
+  `use DreamVM.LiveView, view: "pulse_dashboard"` so multiple Rust and Elixir
+  LiveViews can share one `live_session` in the router.
   `#[derive(Assigns)]` describes the page state, and `heex!` compiles the
   HTML template: a misspelled `{@field}` or a `<script>` tag is a Rust compile
   error, and every value is HTML-escaped. Phoenix still keeps the assigns, so
   a Rust developer can think of each callback as a pure function from the old
   state to the new one.
-- **Typed browser events and server messages (`#[derive(LiveEvent)]`):** A
-  form with `phx-change="filter"` or `phx-submit="refresh"` sends an event
-  named after an enum variant, and its form fields become the variant's
-  fields. Browser form values are always strings. Messages that other BEAM
-  processes send to the page, such as `{:sample, %{service: "search",
-  latency_ms: 420}}`, decode into a second enum in the same way.
+- **Typed browser events and server messages (`#[derive(LiveEvent)]`,
+  `#[derive(Field)]`):** A form with `phx-change="filter"` or
+  `phx-submit="refresh"` sends an event named after an enum variant, and its
+  form fields become the variant's fields. Browser form values are always
+  strings. Server messages that other BEAM processes send to the page, such as
+  `{:sample, %{service: "search", latency_ms: 420}}`, and host continuations
+  derive `#[derive(Field)]`.
 - **Keyed rows and SVG charts (`KeyedRows`, `heex_svg!`, `ViewBox`,
   `SvgNumber`):** `KeyedRows` is a list where each row has a stable key, so
   Phoenix updates, adds, or removes single rows. `heex_svg!` checks a
@@ -81,7 +83,8 @@ Read the files in this order:
 | `native/pulse_views/src/components.rs` | **DREAM LiveView** | `ServiceRow` (a keyed table row) and `LatencyBar` (a `heex_svg!` bar), plus the p99 and status rules |
 | `native/pulse_views/src/telemetry_service.rs` | **DREAM (Rust)** | `TelemetryCollector`, a typed service that answers the dashboard's `HostEnvelope` calls |
 | `native/pulse_views/src/lib.rs` | **DREAM LiveView** | Registers the dashboard under the name `pulse_dashboard` |
-| `lib/pulse_web/router.ex` | **Host Support (Phoenix)** | Mounts `DreamVM.LiveView.Adapter` at `/` and names the Rust view in the session |
+| `lib/pulse_web/dashboard_live.ex` | **Host Support (Phoenix)** | Defines `PulseWeb.DashboardLive` with `use DreamVM.LiveView, view: "pulse_dashboard"` |
+| `lib/pulse_web/router.ex` | **Host Support (Phoenix)** | Mounts `PulseWeb.DashboardLive` at `/` inside a standard `live_session :default` |
 | `lib/pulse_web/application.ex` | **Host Support (Phoenix)** | Supervision tree: PubSub, the Rust collector, then the endpoint |
 | `lib/pulse_web/endpoint.ex`, `lib/pulse_web/layouts.ex` | **Host Support (Phoenix)** | Standard endpoint, the HTML page around the dashboard, and plain error pages |
 | `test/walkthrough_test.exs` | **Entrypoint** | The `dreamvm run` walkthrough for Steps 1-4 |

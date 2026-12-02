@@ -13,11 +13,10 @@ defmodule PulseWeb.Router do
   scope "/" do
     pipe_through :browser
 
-    # `DreamVM.LiveView.Adapter` is an ordinary LiveView module that hands
-    # every callback to the Rust view named in the session. "pulse_dashboard"
-    # matches `PulseDashboard::NAME` in native/pulse_views.
-    live_session :pulse, session: %{"dreamvm_view" => "pulse_dashboard"} do
-      live "/", DreamVM.LiveView.Adapter
+    # `PulseWeb.DashboardLive` uses `DreamVM.LiveView, view: "pulse_dashboard"`,
+    # so Rust and Elixir LiveViews share one standard `live_session`.
+    live_session :default do
+      live "/", PulseWeb.DashboardLive, :index
     end
   end
 end

@@ -14,9 +14,13 @@ runnable [Phoenix and Rust LiveView example](../../../examples/10-phoenix-rust-l
 The [Phoenix and Rust LiveView example](../../../examples/10-phoenix-rust-liveview/)
 runs **Phoenix 1.8.17** and **Phoenix LiveView 1.1.34**; start new applications
 from those patched releases. The shipped companion adapter
-(`dreamvm_liveview::ADAPTER_EX` / `ADAPTER_BEAM`, module
-`Elixir.DreamVM.LiveView.Adapter`) targets the LiveView 1.1 protocol for
-`Rendered` and `Comprehension` closures, change tracking, and navigation.
+(`dreamvm_liveview::adapter::{ADAPTER_EX, LIVEVIEW_BEAM, ADAPTER_BEAM}`,
+modules `Elixir.DreamVM.LiveView` and `Elixir.DreamVM.LiveView.Adapter`)
+targets the LiveView 1.1 protocol for `Rendered` and `Comprehension` closures,
+change tracking, and navigation. Define view modules with
+`use DreamVM.LiveView, view: "my_view"` so multiple Rust and Elixir LiveViews
+share a single `live_session`; mounting `DreamVM.LiveView.Adapter` directly
+with `session: %{"dreamvm_view" => "my_view"}` remains supported.
 
 The [LiveView parity suite](../../../acceptance/liveview_parity/README.md)
 compares the adapter's wire output and browser behavior with stock Phoenix on a
@@ -91,18 +95,19 @@ time, reject unsupported constructs during macro expansion, and produce a
   `Component<A>` or `KeyedRows<A>` whose compiled outer context does not match
   its parent slot returns `ViewError::InvalidContext` before publication.
 - SVG `<title>` and `<desc>` elements have `TextOnly` content context: they
-  accept escaped scalars (`String`, `i64`, `bool`) and reject all structural
-  children (including empty `KeyedRows`) with `ViewError::InvalidContext`.
+  accept escaped scalars (`String`, signed/unsigned integers, finite `f64`,
+  `bool`) and reject all structural children (including empty `KeyedRows`) with
+  `ViewError::InvalidContext`.
 
 ### Dynamic attribute and content allowlists
 
 | Position / attribute context | Allowed Rust type and encoding |
 | --- | --- |
-| Text content (HTML text, SVG `<text>`, `<tspan>`, `<title>`, `<desc>`) | Escaped `String`, `i64`, or `bool` (plus matching `Component<A>`, `Option<Component<A>>`, or `KeyedRows<A>` in HTML/SVG slots, excluding `TextOnly` `<title>`/`<desc>`). |
-| Escaped double-quoted text attributes: `id`, `class`, `title`, `name`, `value`, `aria-*`, `data-*`, `phx-value-*` | Any `AttributeText` (`String`, `i64`, `bool`, or custom closed enum). Emits escaped double-quoted values (`aria-*` booleans emit textual `"true"`/`"false"`, not presence attributes). |
+| Text content (HTML text, SVG `<text>`, `<tspan>`, `<title>`, `<desc>`) | Escaped `String`, `i8`..`i64`, `isize`, `u8`..`u64`, `usize`, finite `f64`, or `bool` (plus matching `Component<A>`, `Option<Component<A>>`, or `KeyedRows<A>` in HTML/SVG slots, excluding `TextOnly` `<title>`/`<desc>`). |
+| Escaped double-quoted text attributes: `id`, `class`, `title`, `name`, `value`, `aria-*`, `data-*`, `phx-value-*` | Any `AttributeText` (`String`, signed/unsigned integers, finite `f64`, `bool`, or custom closed enum). Emits escaped double-quoted values (`aria-*` booleans emit textual `"true"`/`"false"`, not presence attributes). |
 | HTML presence boolean attributes (HTML context only; 25 attributes) | `bool`. `true` emits the presence attribute (` disabled`); `false` emits an empty binary. |
 | Checked local routes: `href`, `action` | `InternalRoute`, HTML-escaped in double quotes. |
-| SVG numeric geometry attributes (SVG context only): `x`, `y`, `x1`, `y1`, `x2`, `y2`, `width`, `height`, `cx`, `cy`, `r`, `rx`, `ry` | `SvgNumber` (rejects `NaN` and infinities; canonical finite numeric text). |
+| SVG numeric geometry attributes (SVG context only): `x`, `y`, `x1`, `y1`, `x2`, `y2`, `width`, `height`, `cx`, `cy`, `r`, `rx`, `ry` | Any `AttributeNumber` (`SvgNumber`, signed/unsigned integers, or finite `f64`; rejects `NaN` and infinities). |
 | SVG `viewBox` (SVG context only) | `ViewBox { x, y, width, height }` (four finite `SvgNumber` values). |
 | SVG `transform` (SVG context only) | `Translate { x, y }` (emits `translate(x y)` only; no arbitrary transform strings). |
 
@@ -221,10 +226,18 @@ service implement `HostProtocol` (otherwise use `NoHost`):
   `push_event` calls and at most one navigation (`push_patch` or
   `push_navigate` to an `InternalRoute` with `replace: bool`). Attempting to
   queue a second navigation returns `ViewError::MultipleNavigation`.
-- **`EventOutcome::NoReply` rules:** `EventOutcome::Reply(Vec<(String, Value)>)`
-  is permitted only from `handle_event` (or its `resume_host` continuation).
-  `mount`, `handle_params`, and `handle_info` must return
+- **Error types:** `ViewError`, `HostError`, and `ListVisitError<E>` implement
+  human-readable `Display` and `std::error::Error` (with `source()` on
+  `ListVisitError::Visitor`).
+- **`EventOutcome::NoReply` rules:** `ViewReady::reply(payload)` accepts any
+  `IntoIterator<Item = (impl AsRef<str>, impl Into<Value>)>` with eager budget
+  admission and is permitted only from `handle_event` (or its `resume_host`
+  continuation). `mount`, `handle_params`, and `handle_info` must return
   `EventOutcome::NoReply`.
+- **Disconnected SSR fast path for `KeyedRows<A>`:** `Template::render_html`
+  and disconnected HTTP renders (`__dreamvm_connected__: false` with
+  `track: false`) still enforce `KeyedRows` bounds and `ViewError::DuplicateKey`
+  validation, while skipping per-row key/snapshot diff baseline cloning.
 
 ## Related reading
 

@@ -196,7 +196,7 @@ fn duplicate_keys_and_escaped_output_bounds_fail_before_publication() {
     };
     let template = heex!(Row, "<p>{@label}</p>");
     assert!(matches!(
-        (template.slots[0].render)(&huge, &ProjectionBudget::default()),
+        (template.slots()[0].render)(&huge, &ProjectionBudget::default()),
         Err(ViewError::LimitExceeded)
     ));
     let b = ProjectionBudget::new(Limits {
@@ -208,15 +208,15 @@ fn duplicate_keys_and_escaped_output_bounds_fail_before_publication() {
         ..row(1)
     };
     assert!(matches!(
-        (template.slots[0].render)(&small, &b),
+        (template.slots()[0].render)(&small, &b),
         Ok(value) if value.as_text().is_some()
     ));
     assert!(matches!(
-        (template.slots[0].render)(&small, &b),
+        (template.slots()[0].render)(&small, &b),
         Ok(value) if value.as_text().is_some()
     ));
     assert!(matches!(
-        (template.slots[0].render)(&small, &b),
+        (template.slots()[0].render)(&small, &b),
         Err(ViewError::LimitExceeded)
     ));
 }

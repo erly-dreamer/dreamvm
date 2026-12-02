@@ -86,6 +86,7 @@ pub struct ProjectionBudget {
     nodes: Cell<usize>,
     bytes: Cell<usize>,
     pub(crate) lookups: MapLookupBudget,
+    ssr_static: Cell<bool>,
 }
 
 impl Default for ProjectionBudget {
@@ -104,7 +105,29 @@ impl ProjectionBudget {
             nodes: Cell::new(0),
             bytes: Cell::new(0),
             lookups: MapLookupBudget::new(limits.lookup_pairs, limits.candidate_pairs),
+            ssr_static: Cell::new(false),
         }
+    }
+
+    /// Whether the current render phase is a disconnected static SSR render
+    /// that does not retain per-row diff baselines.
+    #[inline]
+    pub(crate) fn is_ssr_static(&self) -> bool {
+        self.ssr_static.get()
+    }
+
+    /// Run `f` with the static SSR fast-path flag set, restoring the previous
+    /// setting on return or unwind.
+    pub(crate) fn with_ssr_static<R>(&self, enabled: bool, f: impl FnOnce() -> R) -> R {
+        let previous = self.ssr_static.replace(enabled);
+        struct Restore<'a>(&'a Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(&self.ssr_static, previous);
+        f()
     }
 
     /// Charge roles before allocating or visiting them.

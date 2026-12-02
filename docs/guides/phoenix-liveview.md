@@ -3,7 +3,7 @@
 DREAM runs standard Phoenix applications (LiveView, Channels, PubSub, Presence,
 HTTP/2, TLS, and distribution) as BEAM code, and also ships `dreamvm-liveview`
 so you can write typed LiveViews in Rust that execute directly on Phoenix's
-LiveView channel process through `DreamVM.LiveView.Adapter`.
+LiveView channel process through `use DreamVM.LiveView`.
 
 See [the Phoenix and Rust LiveView example](../../examples/10-phoenix-rust-liveview/README.md)
 for a runnable live service-health dashboard combining Phoenix with Rust views,
@@ -35,7 +35,7 @@ impl LiveView for Counter {
     const NAME: &'static str = "counter";
     type Assigns = CounterAssigns;
     type Event = Event;
-    type Info = Event;
+    type Info = NoInfo;
     type Host = NoHost;
 
     fn template() -> &'static Template<CounterAssigns> {
@@ -68,12 +68,17 @@ register_live_view!(Counter);
 ```
 
 Browser form values arrive as strings (parse numeric values explicitly), while
-socket `i64` assigns stay strict integers. `mount` receives route params,
-session, and connect params as separate `Payload` values (`ctx.connected()`
-distinguishes dead renders from live WebSocket mounts). Return
-`ViewAction::Ready(ViewReady::new(assigns).push_event(...)?)` to push client
-events, `.reply(pairs)` to acknowledge an event, or `.push_patch` /
-`.push_navigate` with a checked `InternalRoute`.
+socket assigns support standard Rust integers (`i8` through `i64`, `isize`,
+`u8` through `u64`, `usize`), finite `f64`, `bool`, `String`, `Option<T>`, and
+bounded `Vec<T>`. Use `NoInfo` / `NoEvent` when a view handles no server
+messages or browser events, and derive `#[derive(Field)]` on server `Info`
+messages or `HostProtocol` continuations. `mount` and `handle_params` receive
+`Payload` values that carry the active phase budget, so `params.get::<T>("key")?`
+and `params.get_str("key")?` work directly (`ctx.connected()` distinguishes
+dead renders from live WebSocket mounts). Return
+`ViewAction::Ready(ViewReady::new(assigns).push_event("name", [("k", v)])?)`
+to push client events, `.reply([("ok", true)])?` to acknowledge an event, or
+`.push_patch` / `.push_navigate` with a checked `InternalRoute`.
 
 ## Handle nested forms and call a Rust service (`HostProtocol`)
 
@@ -131,7 +136,7 @@ impl LiveView for DashboardView {
     const NAME: &'static str = "dashboard";
     type Assigns = DashboardAssigns;
     type Event = DashboardEvent;
-    type Info = DashboardEvent;
+    type Info = NoInfo;
     type Host = AlertHost;
 
     fn template() -> &'static Template<DashboardAssigns> {
@@ -211,23 +216,32 @@ async fn start_alert_registry(
 # fn main() {}
 ```
 
-Mount `DashboardView` in your Phoenix router by passing its `NAME` under the
-`"dreamvm_view"` session key to `DreamVM.LiveView.Adapter`:
+Bind `DashboardView` to an ordinary Phoenix LiveView module with
+`use DreamVM.LiveView, view: "dashboard"` so multiple Rust and Elixir LiveViews
+share a single `live_session` in your router:
 
 ```elixir
-live_session :dashboard, session: %{"dreamvm_view" => "dashboard"} do
-  live("/dashboard", DreamVM.LiveView.Adapter, :index)
+defmodule MyAppWeb.DashboardLive do
+  use DreamVM.LiveView, view: "dashboard"
+end
+
+# In router.ex
+live_session :default do
+  live("/dashboard", MyAppWeb.DashboardLive, :index)
 end
 ```
+
+Mounting `DreamVM.LiveView.Adapter` directly with
+`session: %{"dreamvm_view" => "dashboard"}` remains available as a fallback.
 
 When a callback returns `ViewAction::host(SaveAlert { draft }, continuation)`,
 `DreamVM.LiveView.Adapter` calls the registered Rust service with
 `{self(), request}` (decoded on the service side as `HostEnvelope<SaveAlert>`),
 and invokes `resume_host(continuation, reply, original_assigns, ctx)` with
 either the typed reply or `HostError` (`Timeout`, `ServerDown`, or
-`InvalidReply`). Validate authorization claims inside the service and monitor
-`envelope.subscriber` for `DOWN` cleanup rather than subscribing on a
-disconnected mount.
+`InvalidReply`, each implementing `Display` and `std::error::Error`). Validate
+authorization claims inside the service and monitor `envelope.subscriber` for
+`DOWN` cleanup rather than subscribing on a disconnected mount.
 
 ## Compose typed HTML and SVG components
 

@@ -60,7 +60,7 @@ impl LiveView for FormView {
         _: Payload<'_>,
         ctx: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
-        let mode = params.get::<String>("mode", ctx.budget())?;
+        let mode = params.get_str("mode")?;
         let mut limits = Limits::default();
         match mode.as_str() {
             "pairs-deny" => limits.candidate_pairs = 5,
@@ -77,10 +77,10 @@ impl LiveView for FormView {
         let budget = ProjectionBudget::new(limits);
         let result = if mode.starts_with("depth") {
             params
-                .get::<Envelope>("envelope", &budget)
+                .get_with_budget::<Envelope>("envelope", &budget)
                 .map(|envelope| envelope.draft)
         } else {
-            params.get::<Draft>("draft", &budget)
+            params.get_with_budget::<Draft>("draft", &budget)
         };
         let label = match result {
             Ok(_) => "admitted".to_owned(),
@@ -349,9 +349,9 @@ fn alias_lookups_and_nested_records_share_candidate_byte_node_and_depth_limits()
         assert_eq!(
             state.label,
             if mode.ends_with("allow") {
-                "admitted"
+                "admitted".to_owned()
             } else {
-                "LimitExceeded"
+                ViewError::LimitExceeded.to_string()
             },
             "{mode}"
         );

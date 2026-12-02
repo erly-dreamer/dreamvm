@@ -48,7 +48,7 @@ defmodule PulseWeb.PulseLiveTest do
     assert_reply(view, %{"round" => 1})
 
     assert view |> element("#notice") |> render() =~
-             "Telemetry collector unavailable (ServerDown)"
+             "Telemetry collector unavailable (host service is unavailable or exited)"
 
     assert row_ids(view) == ["checkout", "search", "edge"]
 

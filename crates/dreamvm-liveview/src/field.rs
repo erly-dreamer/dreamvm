@@ -1,13 +1,17 @@
 //! Bounded typed values projected from the original socket terms.
 
-use crate::{MapValueRef, ProjectionBudget, ViewError};
+use crate::{ListVisitError, MapValueRef, ProjectionBudget, ViewError};
 use dreamvm::prelude::atom;
 
 /// Owned, bounded callback output. Raw HTML is never a value variant.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     /// Exact signed integer.
     Integer(i64),
+    /// Exact unsigned 64-bit integer above `i64::MAX`.
+    Unsigned(u64),
+    /// Finite IEEE-754 floating-point value.
+    Float(f64),
     /// UTF-8 bytes.
     Text(String),
     /// Canonical true/false atom.
@@ -24,9 +28,62 @@ pub enum Value {
     List(Vec<Value>),
 }
 
+impl From<i8> for Value {
+    fn from(v: i8) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
+impl From<i16> for Value {
+    fn from(v: i16) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
+impl From<i32> for Value {
+    fn from(v: i32) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
 impl From<i64> for Value {
     fn from(v: i64) -> Self {
         Self::Integer(v)
+    }
+}
+impl From<isize> for Value {
+    fn from(v: isize) -> Self {
+        Self::Integer(v as i64)
+    }
+}
+impl From<u8> for Value {
+    fn from(v: u8) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
+impl From<u16> for Value {
+    fn from(v: u16) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
+impl From<u32> for Value {
+    fn from(v: u32) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
+impl From<u64> for Value {
+    fn from(v: u64) -> Self {
+        match i64::try_from(v) {
+            Ok(n) => Self::Integer(n),
+            Err(_) => Self::Unsigned(v),
+        }
+    }
+}
+impl From<usize> for Value {
+    fn from(v: usize) -> Self {
+        Self::from(v as u64)
+    }
+}
+impl From<f64> for Value {
+    fn from(v: f64) -> Self {
+        Self::Float(v)
     }
 }
 impl From<String> for Value {
@@ -69,14 +126,104 @@ pub trait Field: Sized {
     }
 }
 
-impl Field for i64 {
+macro_rules! impl_signed_field {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl Field for $ty {
+                fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+                    b.nodes(1)?;
+                    let n = v.as_i64()?.ok_or(ViewError::InvalidField)?;
+                    Self::try_from(n).map_err(|_| ViewError::InvalidField)
+                }
+                fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+                    b.nodes(1)?;
+                    let n = i64::try_from(*self).map_err(|_| ViewError::InvalidField)?;
+                    Ok(Value::Integer(n))
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_unsigned_field {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl Field for $ty {
+                fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+                    b.nodes(1)?;
+                    let n = v.as_u64()?.ok_or(ViewError::InvalidField)?;
+                    Self::try_from(n).map_err(|_| ViewError::InvalidField)
+                }
+                fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+                    b.nodes(1)?;
+                    let n = u64::try_from(*self).map_err(|_| ViewError::InvalidField)?;
+                    Ok(Value::from(n))
+                }
+            }
+        )*
+    };
+}
+
+impl_signed_field!(i8, i16, i32, i64, isize);
+impl_unsigned_field!(u8, u16, u32, u64, usize);
+
+impl Field for f64 {
     fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
         b.nodes(1)?;
-        v.as_i64()?.ok_or(ViewError::InvalidField)
+        let n = v.as_f64()?.ok_or(ViewError::InvalidField)?;
+        if !n.is_finite() {
+            return Err(ViewError::InvalidField);
+        }
+        Ok(n)
     }
     fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
         b.nodes(1)?;
-        Ok(Value::Integer(*self))
+        if !self.is_finite() {
+            return Err(ViewError::InvalidField);
+        }
+        Ok(Value::Float(*self))
+    }
+}
+
+impl<T: Field> Field for Vec<T> {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        b.nested(|| {
+            let max_items = b.row_limit();
+            let mut items = Vec::new();
+            v.try_for_each_list(max_items, |_, item| {
+                b.nodes(1)?;
+                let decoded = T::read(item, b)?;
+                items
+                    .try_reserve(1)
+                    .map_err(|_| ViewError::AllocationRefused)?;
+                items.push(decoded);
+                Ok(())
+            })
+            .map_err(|error| match error {
+                ListVisitError::Visitor(e) => e,
+                ListVisitError::Limit => ViewError::LimitExceeded,
+                ListVisitError::Projection => ViewError::ProjectionRefused,
+                ListVisitError::NotProperList => ViewError::InvalidField,
+            })?;
+            Ok(items)
+        })
+    }
+
+    fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+        b.nested(|| {
+            if self.len() > b.row_limit() {
+                return Err(ViewError::LimitExceeded);
+            }
+            let mut values = Vec::new();
+            values
+                .try_reserve(self.len())
+                .map_err(|_| ViewError::AllocationRefused)?;
+            for item in self {
+                b.nodes(1)?;
+                values.push(item.write(b)?);
+            }
+            Ok(Value::List(values))
+        })
     }
 }
 
@@ -221,6 +368,19 @@ pub fn enum_tag(v: &MapValueRef<'_>, b: &ProjectionBudget) -> Result<String, Vie
         Ok(tag.as_str().into())
     })?
     .ok_or(ViewError::InvalidField)?
+}
+
+/// Reject tuple-shaped encodings for an enum's unit variant.
+///
+/// # Errors
+/// Returns [`ViewError::InvalidField`] if a recognized unit variant was encoded as a tuple, or a source failure.
+pub fn enum_unit(v: &MapValueRef<'_>, b: &ProjectionBudget) -> Result<(), ViewError> {
+    let _ = b;
+    if v.as_atom()?.is_some() {
+        Ok(())
+    } else {
+        Err(ViewError::InvalidField)
+    }
 }
 
 /// Validate a recognized named variant, including an empty record variant.

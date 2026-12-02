@@ -27,7 +27,7 @@ enum CounterEvent {
     Rename { label: String },
     Push,
 }
-#[derive(LiveEvent)]
+#[derive(Field)]
 enum CounterInfo {
     Tick,
 }
@@ -79,7 +79,7 @@ impl LiveView for Counter {
         let count = assigns.count;
         let mut ready = ViewReady::new(assigns);
         if push {
-            ready = ready.push_event("counter-push", [("count", count.into())])?;
+            ready = ready.push_event("counter-push", [("count", count)])?;
         }
         Ok(ViewAction::Ready(ready))
     }
@@ -94,7 +94,7 @@ impl LiveView for Counter {
         assigns.count += 1;
         let count = assigns.count;
         Ok(ViewAction::Ready(
-            ViewReady::new(assigns).push_event("server-push", [("count", count.into())])?,
+            ViewReady::new(assigns).push_event("server-push", [("count", count)])?,
         ))
     }
 }

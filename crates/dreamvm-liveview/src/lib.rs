@@ -10,8 +10,10 @@
 //! #[derive(Assigns)]
 //! struct Counter { count: i64 }
 //! let template = heex!(Counter, "<p>{@count}</p>");
-//! let dynamic = (template.slots[0].render)(&Counter { count: 42 }, &ProjectionBudget::default()).unwrap();
-//! assert_eq!(dynamic.as_text(), Some("42"));
+//! let html = template
+//!     .render_html(&Counter { count: 42 }, &ProjectionBudget::default())
+//!     .unwrap();
+//! assert_eq!(html, "<p>42</p>");
 //! ```
 //!
 //! Unknown template fields fail at Rust compile time:
@@ -50,24 +52,12 @@ mod view;
 pub use budget::{Limits, MapLookupBudget, ProjectionBudget};
 #[doc(hidden)]
 pub use dispatch::{core_liveview_handle_event_probe, lookup_core_liveview_bif};
-pub use dreamvm_liveview_macro::{Assigns, LiveEvent, heex, heex_svg};
+pub use dreamvm_liveview_macro::{Assigns, Field, LiveEvent, heex, heex_svg};
 pub use field::{Field, Value};
-#[doc(hidden)]
-pub use field::{
-    enum_field, enum_record, enum_tag, read_atom_field, read_named_field, write_named_field,
-};
-pub use html::{
-    InternalRoute, SvgNumber, Translate, ViewBox, attribute_boolean, attribute_number,
-    attribute_route, attribute_text, attribute_translate, attribute_view_box,
-};
+pub use html::{AttributeNumber, AttributeText, InternalRoute, SvgNumber, Translate, ViewBox};
 #[doc(hidden)]
 pub use inventory;
-#[doc(hidden)]
-pub use render::project_slot;
-pub use render::{
-    Component, ComponentAssigns, ContentContext, Dynamic, KeyedRows, RenderField, RowKey, Slot,
-    Template, render_content, render_text,
-};
+pub use render::{Component, ComponentAssigns, Dynamic, KeyedRows, RenderField, RowKey, Template};
 pub use view::*;
 
 use dreamvm::__private::core_bif::CoreBifEnv;
@@ -76,7 +66,7 @@ use dreamvm::__private::core_heap::flatmap::{MAX_FLATMAP_ARITY, find_atom_key_fa
 use dreamvm::__private::core_heap::hamt::{binary_key_hash, immediate_key_hash};
 use dreamvm::__private::core_heap::region::{OffHeapBinTable, TurnRead};
 use dreamvm::__private::core_word::{
-    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLATMAP, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
     HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK,
     TAG_TUPLE,
 };
@@ -115,7 +105,25 @@ pub enum ViewError {
 
 impl std::fmt::Display for ViewError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        f.write_str(match self {
+            Self::UnknownView => "no registered Rust LiveView matches route key",
+            Self::UnknownEvent => "unrecognized client event or server info message tag",
+            Self::ProjectionRefused => "scoped BEAM term projection refused",
+            Self::InvalidField => "missing or ill-typed LiveView field",
+            Self::InvalidContext => {
+                "template fragment rendered in incompatible HTML/SVG/text context"
+            }
+            Self::LimitExceeded => "LiveView turn exceeded configured projection or render budget",
+            Self::AllocationRefused => "fallible container allocation refused",
+            Self::DuplicateKey => "duplicate keyed-row ID in LiveView collection",
+            Self::InvalidRoute => {
+                "navigation target must be a relative internal path starting with '/'"
+            }
+            Self::MultipleNavigation => {
+                "at most one push_patch or push_navigate is allowed per turn"
+            }
+            Self::HostUnavailable => "ViewAction::Host requested on a LiveView with NoHost",
+        })
     }
 }
 impl std::error::Error for ViewError {}
@@ -131,6 +139,26 @@ pub enum ListVisitError<E> {
     NotProperList,
     /// Backing heap words were invalid.
     Projection,
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for ListVisitError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Visitor(err) => write!(f, "list visitor failed: {err}"),
+            Self::Limit => f.write_str("list length exceeded configured item limit"),
+            Self::NotProperList => f.write_str("expected a proper BEAM list"),
+            Self::Projection => f.write_str("scoped BEAM list projection refused"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for ListVisitError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Visitor(err) => Some(err),
+            Self::Limit | Self::NotProperList | Self::Projection => None,
+        }
+    }
 }
 
 /// Borrowed child value view directly over `TurnRead` and `OverflowScratch`.
@@ -206,6 +234,57 @@ impl<'a> MapValueRef<'a> {
         } else {
             Ok(i64::try_from(limb).ok().map(|v| -v))
         }
+    }
+
+    /// Read an unsigned integer within Rust's full `u64` range (`TAG_SMALL` or 1-limb non-negative `HDR_BIG_INT`).
+    ///
+    /// # Errors
+    /// Returns [`ViewError::ProjectionRefused`] if a boxed pointer is invalid.
+    pub fn as_u64(&self) -> Result<Option<u64>, ViewError> {
+        if let Some(small) = self.raw.as_small() {
+            return Ok(u64::try_from(small).ok());
+        }
+        let read = self.turn_read();
+        let Some(tail) = object_tail_checked(&read, self.overflow, self.raw, TAG_BOXED)? else {
+            return Ok(None);
+        };
+        let hdr = tail.first().ok_or(ViewError::ProjectionRefused)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+            return Ok(None);
+        }
+        if RawWord::big_int_is_negative(hdr) {
+            return Ok(None);
+        }
+        let n = RawWord::header_payload(hdr);
+        if n == 0 {
+            return Ok(Some(0));
+        }
+        if n > 1 {
+            return Ok(None);
+        }
+        let limb = tail.get(1).ok_or(ViewError::ProjectionRefused)?.0;
+        Ok(Some(limb))
+    }
+
+    /// Read a finite IEEE-754 floating-point value (`HDR_FLOAT`).
+    ///
+    /// # Errors
+    /// Returns [`ViewError::ProjectionRefused`] if a boxed pointer is invalid or a boxed float is non-finite.
+    pub fn as_f64(&self) -> Result<Option<f64>, ViewError> {
+        let read = self.turn_read();
+        let Some(tail) = object_tail_checked(&read, self.overflow, self.raw, TAG_BOXED)? else {
+            return Ok(None);
+        };
+        let hdr = tail.first().ok_or(ViewError::ProjectionRefused)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_FLOAT {
+            return Ok(None);
+        }
+        let bits = tail.get(1).ok_or(ViewError::ProjectionRefused)?.0;
+        let value = f64::from_bits(bits);
+        if !value.is_finite() {
+            return Err(ViewError::ProjectionRefused);
+        }
+        Ok(Some(value))
     }
 
     /// Resolve an immediate atom without interning new atoms.
@@ -517,14 +596,20 @@ impl<'a> MapValueRef<'a> {
     }
 }
 
-/// Scoped map argument. Extra socket fields are not decoded.
+/// Scoped map argument carrying the active phase [`ProjectionBudget`].
+/// Extra socket fields are not decoded.
 #[derive(Clone, Copy)]
 pub struct Payload<'call> {
     value: MapValueRef<'call>,
+    budget: &'call ProjectionBudget,
 }
 
 impl<'call> Payload<'call> {
-    pub(crate) fn from_env(env: &'call CoreBifEnv<'_, '_, '_>, root: RawWord) -> Self {
+    pub(crate) fn from_env(
+        env: &'call CoreBifEnv<'_, '_, '_>,
+        root: RawWord,
+        budget: &'call ProjectionBudget,
+    ) -> Self {
         let young_limit = env.ctx.heap.young_top.min(env.ctx.heap.young.len());
         let young_ro = env.ctx.heap.young.get(..young_limit).unwrap_or(&[]);
         let old_ro = env.ctx.heap.old;
@@ -543,12 +628,19 @@ impl<'call> Payload<'call> {
                 atoms: env.atoms,
                 raw: root,
             },
+            budget,
         }
     }
 
     #[inline(always)]
     pub(crate) const fn value_ref(self) -> MapValueRef<'call> {
         self.value
+    }
+
+    /// Borrow the active phase budget carried by this payload.
+    #[must_use]
+    pub const fn budget(self) -> &'call ProjectionBudget {
+        self.budget
     }
 
     /// Reject non-map payloads, including records with only optional fields.
@@ -563,12 +655,32 @@ impl<'call> Payload<'call> {
         }
     }
 
-    /// Decode one string-keyed browser parameter. Browser numbers are Strings;
-    /// parsing into native integers is an explicit handler decision.
+    /// Decode one string-keyed browser parameter using this payload's phase budget.
+    /// Browser numbers arrive as strings; parsing into native integers is an explicit handler decision.
     ///
     /// # Errors
     /// Returns the selected [`Field`] error or a typed aggregate/candidate projection refusal.
-    pub fn get<T: Field>(self, key: &str, b: &ProjectionBudget) -> Result<T, ViewError> {
+    pub fn get<T: Field>(self, key: &str) -> Result<T, ViewError> {
+        self.get_with_budget(key, self.budget)
+    }
+
+    /// Decode one required string-keyed browser parameter as UTF-8 text.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] if missing or non-string, or a typed projection refusal.
+    pub fn get_str(self, key: &str) -> Result<String, ViewError> {
+        self.get::<String>(key)
+    }
+
+    /// Decode one string-keyed browser parameter under an explicit [`ProjectionBudget`].
+    ///
+    /// # Errors
+    /// Returns the selected [`Field`] error or a typed aggregate/candidate projection refusal.
+    pub fn get_with_budget<T: Field>(
+        self,
+        key: &str,
+        b: &ProjectionBudget,
+    ) -> Result<T, ViewError> {
         b.nodes(1)?;
         b.bytes(key.len())?;
         self.value
@@ -576,22 +688,31 @@ impl<'call> Payload<'call> {
             .unwrap_or_else(T::missing)
     }
 
-    /// Decode one compile-time atom-keyed assign using the shared phase budget.
+    /// Decode one compile-time atom-keyed assign using this payload's phase budget.
     ///
     /// # Errors
     /// Returns the selected [`Field`] error or a typed aggregate/candidate projection refusal.
-    pub fn assign<T: Field>(self, key: &'static str, b: &ProjectionBudget) -> Result<T, ViewError> {
+    pub fn assign<T: Field>(self, key: &'static str) -> Result<T, ViewError> {
+        self.assign_with_budget(key, self.budget)
+    }
+
+    /// Decode one compile-time atom-keyed assign under an explicit [`ProjectionBudget`].
+    ///
+    /// # Errors
+    /// Returns the selected [`Field`] error or a typed aggregate/candidate projection refusal.
+    pub fn assign_with_budget<T: Field>(
+        self,
+        key: &'static str,
+        b: &ProjectionBudget,
+    ) -> Result<T, ViewError> {
         b.nodes(1)?;
         self.value
             .with_atom_map_value_budgeted(&atom(key), &b.lookups, |v| T::read(v, b))?
             .unwrap_or_else(T::missing)
     }
 
-    pub(crate) fn changed(
-        self,
-        key: &'static str,
-        b: &ProjectionBudget,
-    ) -> Result<bool, ViewError> {
+    pub(crate) fn changed(self, key: &'static str) -> Result<bool, ViewError> {
+        let b = self.budget;
         b.nodes(1)?;
         self.value
             .with_atom_map_value_budgeted(&atom("__changed__"), &b.lookups, |changes| {
@@ -607,6 +728,20 @@ impl<'call> Payload<'call> {
                     .map(|v| v.unwrap_or(false))
             })?
             .unwrap_or(Ok(true))
+    }
+
+    pub(crate) fn connected_flag(self) -> Result<Option<bool>, ViewError> {
+        self.value
+            .with_atom_map_value_budgeted(
+                &atom("__dreamvm_connected__"),
+                &self.budget.lookups,
+                |v| match v.as_atom()?.as_ref().map(|a| a.as_str()) {
+                    Some("true") => Ok(Some(true)),
+                    Some("false") => Ok(Some(false)),
+                    _ => Ok(None),
+                },
+            )?
+            .unwrap_or(Ok(None))
     }
 }
 
@@ -643,28 +778,14 @@ pub trait LiveEvent: Field {
     ) -> Result<Self, ViewError>;
 }
 
-/// Reject tuple-shaped encodings for an enum's unit variant.
-///
-/// # Errors
-/// Returns [`ViewError::InvalidField`] if a recognized unit variant was encoded as a tuple, or a source failure.
-#[doc(hidden)]
-pub fn enum_unit(v: &MapValueRef<'_>, b: &ProjectionBudget) -> Result<(), ViewError> {
-    let _ = b;
-    if v.as_atom()?.is_some() {
-        Ok(())
-    } else {
-        Err(ViewError::InvalidField)
-    }
-}
-
 /// Common authoring imports.
 pub mod prelude {
     pub use crate::{
-        Assigns, Component, ComponentAssigns, Dynamic, EventOutcome, Field, HostEnvelope,
-        HostError, HostProtocol, HostService, InternalRoute, KeyedRows, Limits, LiveEvent,
-        LiveView, MapValueRef, NoHost, Payload, ProjectionBudget, RowKey, SvgNumber, Template,
-        Translate, Value, ViewAction, ViewBox, ViewCtx, ViewEffects, ViewError, ViewReady, heex,
-        heex_svg, register_live_view,
+        Assigns, AttributeNumber, AttributeText, Component, ComponentAssigns, Dynamic,
+        EventOutcome, Field, HostEnvelope, HostError, HostProtocol, HostService, InternalRoute,
+        KeyedRows, Limits, LiveEvent, LiveView, Never, NoEvent, NoHost, NoInfo, Payload,
+        ProjectionBudget, RowKey, SvgNumber, Template, Translate, Value, ViewAction, ViewBox,
+        ViewCtx, ViewEffects, ViewError, ViewReady, heex, heex_svg, register_live_view,
     };
 }
 
@@ -679,14 +800,32 @@ macro_rules! register_live_view {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::dispatch::{Registration, upsert_dev_liveview};
+    pub use crate::field::{
+        enum_field, enum_record, enum_tag, enum_unit, read_atom_field, read_named_field,
+        write_named_field,
+    };
+    pub use crate::html::{
+        attribute_boolean, attribute_number, attribute_route, attribute_text, attribute_translate,
+        attribute_view_box,
+    };
+    pub use crate::render::{ContentContext, Slot, project_slot, render_content, render_text};
 }
 
-/// Generic companion source for production application compilation.
-pub const ADAPTER_EX: &str = include_str!("../sources/dreamvm_liveview_adapter.ex");
-/// Normalized companion bytecode compiled with the pinned toolchain.
-pub const ADAPTER_BEAM: &[u8] = include_bytes!("../fixtures/Elixir.DreamVM.LiveView.Adapter.beam");
-/// Generic companion module name.
-pub const ADAPTER_MODULE: &str = "Elixir.DreamVM.LiveView.Adapter";
+/// Shipped Elixir companion source and precompiled `.beam` modules for
+/// `DreamVM.LiveView` and `DreamVM.LiveView.Adapter`.
+pub mod adapter {
+    /// Generic companion source defining `DreamVM.LiveView` and `DreamVM.LiveView.Adapter`.
+    pub const ADAPTER_EX: &str = include_str!("../sources/dreamvm_liveview_adapter.ex");
+    /// Normalized `DreamVM.LiveView` macro module bytecode compiled with the pinned toolchain.
+    pub const LIVEVIEW_BEAM: &[u8] = include_bytes!("../fixtures/Elixir.DreamVM.LiveView.beam");
+    /// Canonical module name for the `use DreamVM.LiveView` macro module.
+    pub const LIVEVIEW_MODULE: &str = "Elixir.DreamVM.LiveView";
+    /// Normalized companion adapter bytecode compiled with the pinned toolchain.
+    pub const ADAPTER_BEAM: &[u8] =
+        include_bytes!("../fixtures/Elixir.DreamVM.LiveView.Adapter.beam");
+    /// Generic companion adapter module name.
+    pub const ADAPTER_MODULE: &str = "Elixir.DreamVM.LiveView.Adapter";
+}
 
 // ============================================================================
 // Internal Zero-Unsafe `TurnRead` / `HAMT` Projection Helpers
@@ -962,7 +1101,7 @@ fn hamt_lookup_atom_budgeted<'a>(
                     .ok_or(ViewError::ProjectionRefused)?;
                 shift += 5;
                 if shift > 65 {
-                    return Ok(None);
+                    return Err(ViewError::ProjectionRefused);
                 }
             }
         }
@@ -1028,7 +1167,7 @@ fn hamt_lookup_binary_budgeted<'a>(
                     .ok_or(ViewError::ProjectionRefused)?;
                 shift += 5;
                 if shift > 65 {
-                    return Ok(None);
+                    return Err(ViewError::ProjectionRefused);
                 }
             }
         }
@@ -1044,4 +1183,83 @@ fn hamt_lookup_binary_budgeted<'a>(
 mod doc_pages {
     #[doc = include_str!("../../../docs/guides/phoenix-liveview.md")]
     pub struct GuidePhoenixLiveView;
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use dreamvm::__private::core_heap::hamt::{
+        HamtNodeView, champ_header, champ_meta_word, decode_hamt_node,
+    };
+    use dreamvm::__private::core_word::{SPACE_YOUNG, TAG_BOXED};
+
+    #[test]
+    fn hamt_lookup_rejects_excessive_depth_instead_of_returning_none() {
+        let atoms = AtomTable::with_bootstrap();
+        let target_atom = RawWord::atom(atoms.intern("loop_key"));
+        let atom_hash = immediate_key_hash(target_atom).expect("atom hash");
+        let bin_hash = binary_key_hash(b"loop_key");
+
+        // Build a 15-level Champ chain (shift reaches 75 > 65) matching `decode_hamt_node`.
+        let build_deep_hamt = |hash: u64| -> (Vec<RawWord>, RawWord) {
+            let mut heap = Vec::new();
+            let depth = 15usize;
+            for level in 0..depth {
+                let shift = (level as u32) * 5;
+                let bit = 1u32 << (hash.unbounded_shr(shift) & 31);
+                let next_idx = if level + 1 < depth {
+                    (level + 1) * 3
+                } else {
+                    level * 3
+                };
+                let next_ptr =
+                    RawWord(((next_idx as u64) << 5) | ((SPACE_YOUNG as u64) << 3) | TAG_BOXED);
+                heap.push(champ_header(false, 0, bit));
+                heap.push(champ_meta_word(bit));
+                heap.push(next_ptr);
+            }
+            let root = RawWord(((SPACE_YOUNG as u64) << 3) | TAG_BOXED);
+            (heap, root)
+        };
+
+        let bins = OffHeapBinTable::new();
+        let work = MapLookupBudget::new(4096, 262_144);
+
+        let (atom_heap, atom_root) = build_deep_hamt(atom_hash);
+        assert!(matches!(
+            decode_hamt_node(&atom_heap[0..3]),
+            Some(HamtNodeView::Champ { datamap: 0, .. })
+        ));
+        let read_atom = TurnRead::new([&atom_heap, &[], &[], &[]], &bins);
+        assert_eq!(
+            hamt_lookup_atom_budgeted(&read_atom, &[], atom_root, target_atom, &work),
+            Err(ViewError::ProjectionRefused)
+        );
+
+        let (bin_heap, bin_root) = build_deep_hamt(bin_hash);
+        let read_bin = TurnRead::new([&bin_heap, &[], &[], &[]], &bins);
+        assert_eq!(
+            hamt_lookup_binary_budgeted(&read_bin, &[], &bins, bin_root, b"loop_key", &work),
+            Err(ViewError::ProjectionRefused)
+        );
+    }
+
+    #[test]
+    fn template_render_rejects_mismatched_statics_and_slots() {
+        #[derive(crate::Assigns)]
+        struct Empty {
+            x: i64,
+        }
+        let malformed = Template::<Empty> {
+            context: crate::render::ContentContext::Html,
+            statics: &["<a>", "</a>"],
+            fingerprint: 1,
+            root: false,
+            slots: &[],
+        };
+        assert_eq!(
+            malformed.render_html(&Empty { x: 1 }, &ProjectionBudget::default()),
+            Err(ViewError::InvalidContext)
+        );
+    }
 }

@@ -364,6 +364,15 @@ fn attribute(value: &str, name: &'static str, b: &ProjectionBudget) -> Result<Dy
 pub trait AttributeText: Field {
     /// Borrow textual data where possible; scalar formatting is bounded.
     fn attribute_text(&self) -> std::borrow::Cow<'_, str>;
+
+    /// Validate that `self` is representable as a quoted HTML attribute before formatting.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] when a scalar value (such as non-finite `f64`)
+    /// is outside the permitted HTML attribute domain.
+    fn validate_attribute_text(&self) -> Result<(), ViewError> {
+        Ok(())
+    }
 }
 
 impl AttributeText for String {
@@ -378,17 +387,41 @@ impl AttributeText for bool {
     }
 }
 
-impl AttributeText for i64 {
+macro_rules! impl_numeric_attribute_text {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl AttributeText for $ty {
+                fn attribute_text(&self) -> std::borrow::Cow<'_, str> {
+                    std::borrow::Cow::Owned(self.to_string())
+                }
+            }
+        )*
+    };
+}
+
+impl_numeric_attribute_text!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+impl AttributeText for f64 {
     fn attribute_text(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned(self.to_string())
+    }
+
+    fn validate_attribute_text(&self) -> Result<(), ViewError> {
+        if self.is_finite() {
+            Ok(())
+        } else {
+            Err(ViewError::InvalidField)
+        }
     }
 }
 
 /// Plain quoted attributes are encoded into one admitted allocation.
 ///
 /// # Errors
-/// Returns [`ViewError::InvalidField`] for an unsupported attribute name, [`ViewError::LimitExceeded`] before
-/// final encoded bytes exceed a phase/binary cap, or [`ViewError::AllocationRefused`].
+/// Returns [`ViewError::InvalidField`] for an unsupported attribute name or non-finite float,
+/// [`ViewError::LimitExceeded`] before final encoded bytes exceed a phase/binary cap, or
+/// [`ViewError::AllocationRefused`].
+#[doc(hidden)]
 pub fn attribute_text<T: AttributeText>(
     v: &T,
     name: &'static str,
@@ -397,6 +430,7 @@ pub fn attribute_text<T: AttributeText>(
     if !text_attribute_name(name) {
         return Err(ViewError::InvalidField);
     }
+    v.validate_attribute_text()?;
     let text = v.attribute_text();
     if let std::borrow::Cow::Owned(ref text) = text {
         b.bytes(text.len())?;
@@ -437,6 +471,7 @@ const BOOLEAN_ATTRIBUTES: &[&str] = &[
 /// # Errors
 /// Returns [`ViewError::InvalidField`] for an unsupported name, or [`ViewError::LimitExceeded`] if the complete
 /// presence attribute cannot fit the phase.
+#[doc(hidden)]
 pub fn attribute_boolean(
     v: &bool,
     name: &'static str,
@@ -477,6 +512,7 @@ pub fn attribute_boolean(
 /// # Errors
 /// Returns [`ViewError::InvalidField`] outside href/action, or [`ViewError::LimitExceeded`]/[`ViewError::AllocationRefused`]
 /// before constructing an oversized contextual binary.
+#[doc(hidden)]
 pub fn attribute_route(
     v: &InternalRoute,
     name: &'static str,
@@ -488,13 +524,53 @@ pub fn attribute_route(
     attribute(v.as_str(), name, b)
 }
 
+/// Finite numeric SVG geometry attribute vocabulary (`x`, `y`, `width`, `height`, `r`, etc.).
+pub trait AttributeNumber: Field {
+    /// Validate and format as a finite SVG numeric literal.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] for non-finite values (`NaN` or infinities).
+    fn attribute_number(&self) -> Result<std::borrow::Cow<'_, str>, ViewError>;
+}
+
+impl AttributeNumber for SvgNumber {
+    fn attribute_number(&self) -> Result<std::borrow::Cow<'_, str>, ViewError> {
+        Ok(std::borrow::Cow::Owned(self.to_string()))
+    }
+}
+
+impl AttributeNumber for f64 {
+    fn attribute_number(&self) -> Result<std::borrow::Cow<'_, str>, ViewError> {
+        if self.is_finite() {
+            Ok(std::borrow::Cow::Owned(self.to_string()))
+        } else {
+            Err(ViewError::InvalidField)
+        }
+    }
+}
+
+macro_rules! impl_int_attribute_number {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl AttributeNumber for $ty {
+                fn attribute_number(&self) -> Result<std::borrow::Cow<'_, str>, ViewError> {
+                    Ok(std::borrow::Cow::Owned(self.to_string()))
+                }
+            }
+        )*
+    };
+}
+
+impl_int_attribute_number!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
 /// Canonical finite SVG geometry.
 ///
 /// # Errors
-/// Returns [`ViewError::InvalidField`] for an unsupported geometry attribute, or
+/// Returns [`ViewError::InvalidField`] for an unsupported geometry attribute or non-finite value, or
 /// [`ViewError::LimitExceeded`]/[`ViewError::AllocationRefused`] before constructing the encoded attribute.
-pub fn attribute_number(
-    v: &SvgNumber,
+#[doc(hidden)]
+pub fn attribute_number<T: AttributeNumber>(
+    v: &T,
     name: &'static str,
     b: &ProjectionBudget,
 ) -> Result<Dynamic, ViewError> {
@@ -515,7 +591,11 @@ pub fn attribute_number(
     ) {
         return Err(ViewError::InvalidField);
     }
-    attribute(&v.to_string(), name, b)
+    let text = v.attribute_number()?;
+    if let std::borrow::Cow::Owned(ref text) = text {
+        b.bytes(text.len())?;
+    }
+    attribute(&text, name, b)
 }
 
 /// Canonical SVG viewBox.
@@ -523,6 +603,7 @@ pub fn attribute_number(
 /// # Errors
 /// Returns [`ViewError::InvalidField`] for a name other than viewBox, or
 /// [`ViewError::LimitExceeded`]/[`ViewError::AllocationRefused`] before constructing the encoded attribute.
+#[doc(hidden)]
 pub fn attribute_view_box(
     v: &ViewBox,
     name: &'static str,
@@ -539,6 +620,7 @@ pub fn attribute_view_box(
 /// # Errors
 /// Returns [`ViewError::InvalidField`] for a name other than transform, or
 /// [`ViewError::LimitExceeded`]/[`ViewError::AllocationRefused`] before constructing the encoded attribute.
+#[doc(hidden)]
 pub fn attribute_translate(
     v: &Translate,
     name: &'static str,

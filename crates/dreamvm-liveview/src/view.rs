@@ -32,6 +32,27 @@ pub(crate) enum Navigation {
     Navigate(InternalRoute, bool),
 }
 
+fn collect_pairs(
+    payload: impl IntoIterator<Item = (impl AsRef<str>, impl Into<Value>)>,
+    budget: &ProjectionBudget,
+) -> Result<Vec<(String, Value)>, ViewError> {
+    budget.nested(|| {
+        let mut pairs = Vec::new();
+        for (key, value) in payload {
+            let key = key.as_ref();
+            let value = value.into();
+            budget.nodes(3)?;
+            crate::dispatch::admit_text(key, budget)?;
+            crate::dispatch::admit_value(&value, budget)?;
+            pairs
+                .try_reserve(1)
+                .map_err(|_| ViewError::AllocationRefused)?;
+            pairs.push((key.to_owned(), value));
+        }
+        Ok(pairs)
+    })
+}
+
 impl ViewEffects {
     /// Queue an event with admission before allocating its collected payload.
     ///
@@ -44,25 +65,12 @@ impl ViewEffects {
     pub fn push_event(
         &mut self,
         name: impl AsRef<str>,
-        payload: impl IntoIterator<Item = (impl AsRef<str>, Value)>,
+        payload: impl IntoIterator<Item = (impl AsRef<str>, impl Into<Value>)>,
     ) -> Result<(), ViewError> {
         let name = name.as_ref();
         self.budget.nodes(2)?;
         crate::dispatch::admit_text(name, &self.budget)?;
-        let pairs = self.budget.nested(|| {
-            let mut pairs = Vec::new();
-            for (key, value) in payload {
-                let key = key.as_ref();
-                self.budget.nodes(3)?;
-                crate::dispatch::admit_text(key, &self.budget)?;
-                crate::dispatch::admit_value(&value, &self.budget)?;
-                pairs
-                    .try_reserve(1)
-                    .map_err(|_| ViewError::AllocationRefused)?;
-                pairs.push((key.to_owned(), value));
-            }
-            Ok(pairs)
-        })?;
+        let pairs = collect_pairs(payload, &self.budget)?;
         self.pushes
             .try_reserve(1)
             .map_err(|_| ViewError::AllocationRefused)?;
@@ -116,21 +124,29 @@ impl<A> ViewReady<A> {
         }
     }
 
-    /// Add an explicit event acknowledgement.
-    #[must_use]
-    pub fn reply(mut self, payload: Vec<(String, Value)>) -> Self {
-        self.event_reply = EventOutcome::Reply(payload);
-        self
+    /// Add an explicit event acknowledgement with eager budget admission.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit, [`ViewError::InvalidField`], or [`ViewError::AllocationRefused`]
+    /// before collecting excess payload data.
+    pub fn reply(
+        mut self,
+        payload: impl IntoIterator<Item = (impl AsRef<str>, impl Into<Value>)>,
+    ) -> Result<Self, ViewError> {
+        let pairs = collect_pairs(payload, &self.effects.budget)?;
+        self.event_reply = EventOutcome::Reply(pairs);
+        Ok(self)
     }
 
     /// Queue an outgoing event; limits fail before collecting an oversized iterator.
     ///
     /// # Errors
-    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before collecting excess payload data.
+    /// Returns a typed size/work limit, [`ViewError::InvalidField`], or [`ViewError::AllocationRefused`]
+    /// before collecting excess payload data.
     pub fn push_event(
         mut self,
         name: impl AsRef<str>,
-        payload: impl IntoIterator<Item = (impl AsRef<str>, Value)>,
+        payload: impl IntoIterator<Item = (impl AsRef<str>, impl Into<Value>)>,
     ) -> Result<Self, ViewError> {
         self.effects.push_event(name, payload)?;
         Ok(self)
@@ -219,9 +235,15 @@ pub trait HostProtocol: Send + Sync + 'static {
     }
 }
 
-/// Uninhabited protocol value used by views with no host service.
+/// Uninhabited protocol value used by views with no host service, server info, or client events.
 #[derive(crate::LiveEvent)]
 pub enum Never {}
+
+/// Type alias for [`Never`] for views that receive no server `handle_info` messages.
+pub type NoInfo = Never;
+
+/// Type alias for [`Never`] for views that handle no client `handle_event` events.
+pub type NoEvent = Never;
 
 impl Encode for Never {
     fn encode_beam<S: TermSink>(&self, _: &mut S) -> Result<RawWord, EncodeError> {
@@ -252,7 +274,7 @@ impl HostProtocol for NoHost {
 }
 
 /// Finite host failure. A timeout does not establish that admission failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::LiveEvent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Field)]
 pub enum HostError {
     /// No acknowledged reply by the declared deadline.
     Timeout,
@@ -261,6 +283,18 @@ pub enum HostError {
     /// Recognized reply failed bounded shape validation.
     InvalidReply,
 }
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "host service call timed out",
+            Self::ServerDown => "host service is unavailable or exited",
+            Self::InvalidReply => "host service reply failed Field validation",
+        })
+    }
+}
+
+impl std::error::Error for HostError {}
 
 /// Service request envelope manufactured by the BEAM companion, not browser data.
 pub struct HostEnvelope<Q> {
@@ -334,7 +368,7 @@ pub trait LiveView: Send + Sync + Sized + 'static {
     /// Client event protocol (browser numbers remain string fields).
     type Event: LiveEvent;
     /// Ordinary atom or `{tag, record}` server messages.
-    type Info: LiveEvent;
+    type Info: Field;
     /// VM-local service protocol or NoHost.
     type Host: HostProtocol;
     /// Compiled checked template.

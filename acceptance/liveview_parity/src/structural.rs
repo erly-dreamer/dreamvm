@@ -117,11 +117,11 @@ enum Event {
     OpaquePatch { destination: String },
     OpaqueNavigate { destination: String },
 }
-#[derive(LiveEvent)]
+#[derive(Field)]
 enum Info {
     Tick,
 }
-#[derive(LiveEvent, Encode, Decode, Request)]
+#[derive(Field, Encode, Decode, Request)]
 #[reply(HostReply)]
 enum RequestMessage {
     Echo { label: String, owner: String },
@@ -130,7 +130,7 @@ enum RequestMessage {
 struct HostReply {
     label: String,
 }
-#[derive(LiveEvent)]
+#[derive(Field)]
 enum Continue {
     Echoed,
 }
@@ -213,7 +213,7 @@ impl LiveView for Structural {
         connect: Payload<'_>,
         ctx: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
-        let _replay = connect.get::<Option<String>>("replay", ctx.budget())?;
+        let _replay = connect.get::<Option<String>>("replay")?;
         if ctx.connected()
             && let Some(observer) = super::CONNECTED.get()
         {
@@ -352,9 +352,9 @@ impl LiveView for Structural {
         params: Payload<'_>,
         uri: InternalRoute,
         mut state: State,
-        ctx: &ViewCtx<'_>,
+        _ctx: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
-        let identity = params.get::<Option<String>>("opaque\\key", ctx.budget())?;
+        let identity = params.get::<Option<String>>("opaque\\key")?;
         state.opaque_destination = if identity.is_some() {
             uri.clone()
         } else {
@@ -367,7 +367,7 @@ impl LiveView for Structural {
             .map(|(_, fragment)| fragment.to_owned())
             .unwrap_or_default();
         state.route = params
-            .get::<Option<String>>("tab", ctx.budget())?
+            .get::<Option<String>>("tab")?
             .unwrap_or_else(|| "default".into());
         Ok(ViewAction::ready(state))
     }
@@ -394,7 +394,7 @@ impl LiveView for Structural {
         }
         state.label = reply.map_err(|_| ViewError::HostUnavailable)?.label;
         state.svg_rows = svg_rows(&state.rows, &state.label)?;
-        Ok(ViewReady::new(state).reply(vec![("accepted".into(), true.into())]))
+        ViewReady::new(state).reply([("accepted", true)])
     }
 }
 register_live_view!(Structural);

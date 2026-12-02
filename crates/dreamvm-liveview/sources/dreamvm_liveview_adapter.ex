@@ -1,12 +1,78 @@
+defmodule DreamVM.LiveView do
+  @moduledoc """
+  Define a Phoenix LiveView module backed by a registered Rust `LiveView`.
+
+  ```elixir
+  defmodule MyAppWeb.DashboardLive do
+    use DreamVM.LiveView, view: "pulse_dashboard"
+  end
+  ```
+
+  Each module binds its registered Rust view name at compile time, so multiple
+  Rust and Elixir LiveViews can share a single Phoenix `live_session` without
+  per-view session maps.
+  """
+
+  @doc false
+  defmacro __using__(opts) do
+    quote bind_quoted: [opts: opts] do
+      view = Keyword.fetch!(opts, :view)
+
+      if not is_binary(view) or byte_size(view) == 0 do
+        raise ArgumentError,
+              "expected :view to be a non-empty binary string, got: #{inspect(view)}"
+      end
+
+      @dreamvm_view view
+      @dreamvm_live_opts Keyword.drop(opts, [:view])
+
+      def __live__, do: DreamVM.LiveView.Adapter.__live__(@dreamvm_live_opts)
+
+      def mount(params, session, socket) do
+        DreamVM.LiveView.Adapter.__mount__(@dreamvm_view, params, session, socket)
+      end
+
+      def render(assigns) do
+        DreamVM.LiveView.Adapter.render(assigns)
+      end
+
+      def handle_event(event, payload, socket) do
+        DreamVM.LiveView.Adapter.handle_event(event, payload, socket)
+      end
+
+      def handle_info(message, socket) do
+        DreamVM.LiveView.Adapter.handle_info(message, socket)
+      end
+
+      def handle_params(params, uri, socket) do
+        DreamVM.LiveView.Adapter.handle_params(params, uri, socket)
+      end
+    end
+  end
+end
+
 defmodule DreamVM.LiveView.Adapter do
-  @moduledoc false
+  @moduledoc """
+  Backing Phoenix LiveView adapter for Rust `LiveView` modules.
+
+  Prefer `use DreamVM.LiveView, view: "my_view"` in a dedicated Phoenix LiveView
+  module so multiple views can share one `live_session`. Mounting
+  `DreamVM.LiveView.Adapter` directly in the router with
+  `session: %{"dreamvm_view" => "my_view"}` remains supported as a fallback.
+  """
   @compile {:no_warn_undefined, [:dreamvm_liveview, Phoenix.LiveView, Phoenix.Component]}
 
   # Phoenix remains the sole socket, callback-process and diff owner.
-  def __live__, do: Phoenix.LiveView.__live__([])
+  @doc false
+  def __live__(opts \\ []), do: Phoenix.LiveView.__live__(opts)
 
   def mount(params, session, socket) do
     key = Map.fetch!(session, "dreamvm_view")
+    __mount__(key, params, session, socket)
+  end
+
+  @doc false
+  def __mount__(key, params, session, socket) do
     connected = Phoenix.LiveView.connected?(socket)
     connect_params = Phoenix.LiveView.get_connect_params(socket) || %{}
     action = :dreamvm_liveview.mount(key, params, session, connect_params, connected)
@@ -109,6 +175,14 @@ defmodule DreamVM.LiveView.Adapter do
     end)
     %{__struct__: Phoenix.LiveView.Comprehension, static: statics, fingerprint: fingerprint,
       has_key?: true, entries: entries, stream: nil}
+  end
+  defp prepare_dynamic({:static_rows, statics, fingerprint, rows}) do
+    entries = Enum.map(rows, fn dynamics ->
+      prepared = Enum.map(dynamics, &prepare_dynamic/1)
+      {nil, %{}, fn _vars_changed, _track -> prepared end}
+    end)
+    %{__struct__: Phoenix.LiveView.Comprehension, static: statics, fingerprint: fingerprint,
+      has_key?: false, entries: entries, stream: nil}
   end
   defp prepare_dynamic(value) when is_binary(value) or is_nil(value), do: value
 end

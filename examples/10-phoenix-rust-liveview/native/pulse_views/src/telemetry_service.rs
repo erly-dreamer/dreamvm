@@ -12,7 +12,7 @@ use dreamvm_liveview::prelude::*;
 use crate::components::{RECENT_REQUESTS, ServiceRow};
 
 /// The questions a dashboard can ask the collector.
-#[derive(LiveEvent, Encode, Decode, Request, Clone, Copy)]
+#[derive(Field, Encode, Decode, Request, Clone, Copy)]
 #[reply(FleetReport)]
 pub enum CollectorRequest {
     /// The latest measurements, without changing anything.

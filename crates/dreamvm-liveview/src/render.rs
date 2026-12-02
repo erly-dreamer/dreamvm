@@ -20,18 +20,79 @@ pub enum ContentContext {
 /// Compiled structural shape and typed slot projection.
 pub struct Template<A: 'static> {
     /// Required outer insertion context, selected by the template macro.
-    pub context: ContentContext,
+    pub(crate) context: ContentContext,
     /// One more static segment than dynamic slots.
-    pub statics: &'static [&'static str],
+    pub(crate) statics: &'static [&'static str],
     /// Deterministic identity of the static shape and slot contexts.
-    pub fingerprint: u64,
+    pub(crate) fingerprint: u64,
     /// True only for a checked single static element root.
-    pub root: bool,
+    pub(crate) root: bool,
     /// Slots with both owned-assign and scoped socket projection.
-    pub slots: &'static [Slot<A>],
+    pub(crate) slots: &'static [Slot<A>],
 }
 
 impl<A: 'static> Template<A> {
+    /// Construct a compiled template, enforcing `statics.len() == slots.len() + 1` at compile time.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn __new(
+        context: ContentContext,
+        statics: &'static [&'static str],
+        fingerprint: u64,
+        root: bool,
+        slots: &'static [Slot<A>],
+    ) -> Self {
+        assert!(
+            statics.len() == slots.len() + 1,
+            "Template invariant violated: statics.len() must equal slots.len() + 1"
+        );
+        Self {
+            context,
+            statics,
+            fingerprint,
+            root,
+            slots,
+        }
+    }
+
+    /// Compiled static HTML/SVG segments (`statics().len() == slot_count() + 1`).
+    #[must_use]
+    pub const fn statics(&self) -> &'static [&'static str] {
+        self.statics
+    }
+
+    /// Deterministic identity of the static shape and slot contexts.
+    #[must_use]
+    pub const fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// True only for a checked single static element root.
+    #[must_use]
+    pub const fn root(&self) -> bool {
+        self.root
+    }
+
+    /// Number of compiled dynamic slots.
+    #[must_use]
+    pub const fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Compiled dynamic slots (internal macro/test inspection).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn slots(&self) -> &'static [Slot<A>] {
+        self.slots
+    }
+
+    /// Required outer insertion context.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn context(&self) -> ContentContext {
+        self.context
+    }
+
     /// Eagerly prepare and serialize this compiled template (including nested [`Component`]s,
     /// `heex_svg!` subtrees, and [`KeyedRows`] comprehensions) into a complete escaped HTML/SVG
     /// string under `budget`.
@@ -40,7 +101,7 @@ impl<A: 'static> Template<A> {
     /// Returns [`ViewError::InvalidContext`], [`ViewError::LimitExceeded`], or [`ViewError::AllocationRefused`]
     /// if any slot or nested component exceeds `budget` or violates insertion context.
     pub fn render_html(&self, assigns: &A, budget: &ProjectionBudget) -> Result<String, ViewError> {
-        let prepared = prepare(self, assigns, budget)?;
+        let prepared = budget.with_ssr_static(true, || prepare(self, assigns, budget))?;
         let mut out = String::new();
         write_prepared_html(&prepared, &mut out, budget)?;
         Ok(out)
@@ -61,10 +122,11 @@ fn write_interleaved_html(
     out: &mut String,
     budget: &ProjectionBudget,
 ) -> Result<(), ViewError> {
+    if statics.len() != dynamics.len() + 1 {
+        return Err(ViewError::InvalidContext);
+    }
     for (idx, dyn_val) in dynamics.iter().enumerate() {
-        if let Some(s) = statics.get(idx) {
-            append_checked_str(out, s)?;
-        }
+        append_checked_str(out, statics[idx])?;
         match &dyn_val.0 {
             DynamicValue::Unchanged | DynamicValue::Empty => {}
             DynamicValue::InlineAscii { buf, len } => {
@@ -88,11 +150,19 @@ fn write_interleaved_html(
                     Ok(())
                 })?;
             }
+            DynamicValue::StaticRows(rows) => {
+                budget.nested(|| {
+                    let row_static_bytes: usize = rows.statics.iter().map(|s| s.len()).sum();
+                    for row_dyns in &rows.rows {
+                        budget.bytes(row_static_bytes)?;
+                        write_interleaved_html(rows.statics, row_dyns, out, budget)?;
+                    }
+                    Ok(())
+                })?;
+            }
         }
     }
-    if let Some(tail) = statics.get(dynamics.len()) {
-        append_checked_str(out, tail)?;
-    }
+    append_checked_str(out, statics[dynamics.len()])?;
     Ok(())
 }
 
@@ -182,6 +252,9 @@ impl Dynamic {
     fn rows(value: PreparedRows) -> Self {
         Self(DynamicValue::Rows(value))
     }
+    fn static_rows(value: PreparedStaticRows) -> Self {
+        Self(DynamicValue::StaticRows(value))
+    }
 }
 
 #[inline]
@@ -211,6 +284,25 @@ pub(crate) fn format_i64_ascii(n: i64) -> ([u8; 23], usize) {
     (buf, len)
 }
 
+#[inline]
+pub(crate) fn format_u64_ascii(mut mag: u64) -> ([u8; 23], usize) {
+    let mut buf = [0u8; 23];
+    if mag == 0 {
+        buf[0] = b'0';
+        return (buf, 1);
+    }
+    let mut tmp = [0u8; 20];
+    let mut idx = 20usize;
+    while mag != 0 {
+        idx -= 1;
+        tmp[idx] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    let digits = &tmp[idx..];
+    buf[..digits.len()].copy_from_slice(digits);
+    (buf, digits.len())
+}
+
 /// Bounded prepared dynamic; no variant permits unescaped user markup.
 #[derive(Debug)]
 pub(crate) enum DynamicValue {
@@ -224,8 +316,10 @@ pub(crate) enum DynamicValue {
     Text(String),
     /// Stateless child, with every dynamic already prepared.
     Rendered(Prepared),
-    /// Actual Phoenix keyed-comprehension input.
+    /// Actual Phoenix keyed-comprehension input (connected diff-tracking path).
     Rows(PreparedRows),
+    /// Static SSR comprehension input without diff-baseline key/snapshot clones.
+    StaticRows(PreparedStaticRows),
 }
 
 /// Immutable static metadata and complete prepared dynamics.
@@ -254,6 +348,19 @@ pub(crate) struct PreparedRows {
     pub fingerprint: u64,
     /// Row keys, comparison snapshots and complete dynamics.
     pub entries: Vec<(RowKey, Value, Vec<Dynamic>)>,
+}
+
+/// One bounded static SSR comprehension without cloned keys or diff snapshots.
+#[derive(Debug)]
+pub(crate) struct PreparedStaticRows {
+    /// Required insertion context, including when the collection is empty.
+    pub context: ContentContext,
+    /// Row static segments.
+    pub statics: &'static [&'static str],
+    /// Row template identity.
+    pub fingerprint: u64,
+    /// Prepared row dynamics in collection order.
+    pub rows: Vec<Vec<Dynamic>>,
 }
 
 /// A stateless component's assign type selects its immutable compiled template.
@@ -430,20 +537,81 @@ impl RenderField for String {
         crate::html::escape_bounded(self, b).map(Dynamic::text)
     }
 }
-impl RenderField for i64 {
+
+fn render_signed_i64(n: i64, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+    let (buf, len) = format_i64_ascii(n);
+    b.nodes(1)?;
+    if len > b.limits.binary_bytes {
+        return Err(ViewError::LimitExceeded);
+    }
+    b.bytes(len)?;
+    Ok(Dynamic(DynamicValue::InlineAscii {
+        buf,
+        len: len as u8,
+    }))
+}
+
+fn render_unsigned_u64(n: u64, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+    let (buf, len) = format_u64_ascii(n);
+    b.nodes(1)?;
+    if len > b.limits.binary_bytes {
+        return Err(ViewError::LimitExceeded);
+    }
+    b.bytes(len)?;
+    Ok(Dynamic(DynamicValue::InlineAscii {
+        buf,
+        len: len as u8,
+    }))
+}
+
+macro_rules! impl_signed_render_field {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl RenderField for $ty {
+                fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+                    let n = i64::try_from(*self).map_err(|_| ViewError::InvalidField)?;
+                    render_signed_i64(n, b)
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_unsigned_render_field {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl RenderField for $ty {
+                fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+                    let n = u64::try_from(*self).map_err(|_| ViewError::InvalidField)?;
+                    render_unsigned_u64(n, b)
+                }
+            }
+        )*
+    };
+}
+
+impl_signed_render_field!(i8, i16, i32, i64, isize);
+impl_unsigned_render_field!(u8, u16, u32, u64, usize);
+
+impl RenderField for f64 {
     fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
-        let (buf, len) = format_i64_ascii(*self);
+        if !self.is_finite() {
+            return Err(ViewError::InvalidField);
+        }
+        let text = self.to_string();
         b.nodes(1)?;
-        if len > b.limits.binary_bytes {
+        if text.len() > b.limits.binary_bytes {
             return Err(ViewError::LimitExceeded);
         }
-        b.bytes(len)?;
-        Ok(Dynamic(DynamicValue::InlineAscii {
-            buf,
-            len: len as u8,
-        }))
+        b.bytes(text.len())?;
+        if text.len() <= 23 {
+            Ok(Dynamic::inline_ascii(text.as_bytes()))
+        } else {
+            Ok(Dynamic::text(text))
+        }
     }
 }
+
 impl RenderField for bool {
     fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
         let s: &[u8] = if *self { b"true" } else { b"false" };
@@ -478,7 +646,32 @@ impl<A: ComponentAssigns> RenderField for KeyedRows<A> {
                 return Err(ViewError::LimitExceeded);
             }
             let template = A::template();
+            if template.statics.len() != template.slots.len() + 1 {
+                return Err(ViewError::InvalidContext);
+            }
             metadata(template.statics, b)?;
+            if b.is_ssr_static() {
+                let mut rows = Vec::new();
+                rows.try_reserve(self.rows.len())
+                    .map_err(|_| ViewError::AllocationRefused)?;
+                for (key, row) in &self.rows {
+                    b.nodes(5)?;
+                    if let RowKey::Text(text) = key {
+                        if text.len() > b.limits.binary_bytes {
+                            return Err(ViewError::LimitExceeded);
+                        }
+                        b.bytes(text.len())?;
+                    }
+                    let dynamics = prepare_dynamics(template, row, b)?;
+                    rows.push(dynamics);
+                }
+                return Ok(Dynamic::static_rows(PreparedStaticRows {
+                    context: template.context,
+                    statics: template.statics,
+                    fingerprint: template.fingerprint,
+                    rows,
+                }));
+            }
             let mut entries = Vec::new();
             entries
                 .try_reserve(self.rows.len())
@@ -517,6 +710,9 @@ pub(crate) fn metadata(statics: &[&str], b: &ProjectionBudget) -> Result<(), Vie
 }
 
 fn prepare<A>(template: &Template<A>, a: &A, b: &ProjectionBudget) -> Result<Prepared, ViewError> {
+    if template.statics.len() != template.slots.len() + 1 {
+        return Err(ViewError::InvalidContext);
+    }
     b.nested(|| {
         metadata(template.statics, b)?;
         Ok(Prepared {
@@ -534,6 +730,9 @@ fn prepare_dynamics<A>(
     a: &A,
     b: &ProjectionBudget,
 ) -> Result<Vec<Dynamic>, ViewError> {
+    if template.statics.len() != template.slots.len() + 1 {
+        return Err(ViewError::InvalidContext);
+    }
     b.nodes(template.slots.len())?;
     let mut result = Vec::new();
     result
@@ -549,6 +748,7 @@ fn prepare_dynamics<A>(
 ///
 /// # Errors
 /// Returns [`ViewError::InvalidContext`] for SVG fragments, or the field's render/admission error.
+#[doc(hidden)]
 pub fn render_text<T: RenderField>(value: &T, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
     render_content(value, ContentContext::Html, b)
 }
@@ -563,6 +763,7 @@ pub fn render_text<T: RenderField>(value: &T, b: &ProjectionBudget) -> Result<Dy
 ///
 /// # Errors
 /// Returns [`ViewError::InvalidContext`] on structural mismatch, or the field's render/admission error.
+#[doc(hidden)]
 pub fn render_content<T: RenderField>(
     value: &T,
     context: ContentContext,
@@ -572,6 +773,7 @@ pub fn render_content<T: RenderField>(
     let actual = match &dynamic.0 {
         DynamicValue::Rendered(prepared) => Some(prepared.context),
         DynamicValue::Rows(prepared) => Some(prepared.context),
+        DynamicValue::StaticRows(prepared) => Some(prepared.context),
         _ => None,
     };
     if actual.is_some_and(|actual| context == ContentContext::TextOnly || actual != context) {
@@ -585,6 +787,7 @@ pub fn render_content<T: RenderField>(
 ///
 /// # Errors
 /// Returns a missing/incompatible field, source failure, or shared projection/render admission error.
+#[doc(hidden)]
 pub fn project_slot<A, F: Field>(
     payload: Payload<'_>,
     key: &'static str,
@@ -592,6 +795,6 @@ pub fn project_slot<A, F: Field>(
     render: fn(&F, &ProjectionBudget) -> Result<Dynamic, ViewError>,
     b: &ProjectionBudget,
 ) -> Result<Dynamic, ViewError> {
-    let field = payload.assign::<F>(key, b)?;
+    let field = payload.assign_with_budget::<F>(key, b)?;
     render(&field, b)
 }

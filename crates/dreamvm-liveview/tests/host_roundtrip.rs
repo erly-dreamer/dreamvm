@@ -119,9 +119,9 @@ impl LiveView for HostView {
         _: Payload<'_>,
         _: Payload<'_>,
         connect: Payload<'_>,
-        ctx: &ViewCtx<'_>,
+        _ctx: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
-        let _replay = connect.get::<Option<String>>("replay", ctx.budget())?;
+        let _replay = connect.get::<Option<String>>("replay")?;
         Ok(ViewAction::host(
             RequestMessage::HTTPReady,
             Continuation::HTTPReady,
@@ -173,8 +173,7 @@ impl LiveView for HostView {
                         old
                     }
                 };
-                Ok(ViewReady::new(new)
-                    .reply(vec![("status".into(), Value::Text("handled".into()))]))
+                ViewReady::new(new).reply([("status", "handled")])
             }
         }
     }

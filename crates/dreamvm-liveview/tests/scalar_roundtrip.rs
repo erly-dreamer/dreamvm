@@ -31,10 +31,10 @@ impl LiveView for ScalarView {
         params: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        ctx: &ViewCtx<'_>,
+        _: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
         let count = params
-            .get::<String>("count", ctx.budget())?
+            .get_str("count")?
             .parse()
             .map_err(|_| ViewError::InvalidField)?;
         Ok(ViewAction::ready(Counter { count }))
@@ -45,7 +45,9 @@ impl LiveView for ScalarView {
         _: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
         if matches!(event, Event::EmptyReply) {
-            return Ok(ViewAction::Ready(ViewReady::new(assigns).reply(Vec::new())));
+            return Ok(ViewAction::Ready(
+                ViewReady::new(assigns).reply(std::iter::empty::<(&str, Value)>())?,
+            ));
         }
         if let Event::Set { count } = event {
             assigns.count = count.parse().map_err(|_| ViewError::InvalidField)?;
@@ -68,17 +70,17 @@ impl LiveView for LimitView {
         params: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        ctx: &ViewCtx<'_>,
+        _: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
-        let kind = params.get::<String>("kind", ctx.budget())?;
+        let kind = params.get_str("kind")?;
         let limit = ProjectionBudget::new(Limits {
             candidate_pairs: 0,
             ..Limits::default()
         });
         let result = if kind == "map" {
-            params.get::<String>("count", &limit)
+            params.get_with_budget::<String>("count", &limit)
         } else {
-            params.get::<String>("count", ctx.budget())
+            params.get_str("count")
         };
         if !matches!(result, Err(ViewError::LimitExceeded)) {
             return Err(ViewError::InvalidField);

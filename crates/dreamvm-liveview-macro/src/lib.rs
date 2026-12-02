@@ -137,19 +137,19 @@ fn compile_template_in(input: TemplateInput, svg: bool) -> syn::Result<proc_macr
                 _ => None,
             };
             let render = match content {
-                Some(context) => quote!(::dreamvm_liveview::#helper(
-                    value, ::dreamvm_liveview::ContentContext::#context, budget,
+                Some(context) => quote!(::dreamvm_liveview::__private::#helper(
+                    value, ::dreamvm_liveview::__private::ContentContext::#context, budget,
                 )),
-                None => quote!(::dreamvm_liveview::#helper(value, #attribute, budget)),
+                None => quote!(::dreamvm_liveview::__private::#helper(value, #attribute, budget)),
             };
             quote! {
-                ::dreamvm_liveview::Slot {
+                ::dreamvm_liveview::__private::Slot {
                     field: #key,
                     render: |assigns: &#assigns, budget| {
                         let value = &assigns.#field;
                         #render
                     },
-                    project: |payload, budget| ::dreamvm_liveview::project_slot::<#assigns, _>(
+                    project: |payload, budget| ::dreamvm_liveview::__private::project_slot::<#assigns, _>(
                         payload, #key, |assigns: &#assigns| &assigns.#field,
                         |value, budget| #render, budget,
                     ),
@@ -164,12 +164,14 @@ fn compile_template_in(input: TemplateInput, svg: bool) -> syn::Result<proc_macr
             const __DREAMVM_DEV_TEMPLATE_FP: u64 = #fingerprint;
         };
 
-        &::dreamvm_liveview::Template::<#assigns> {
-            context: ::dreamvm_liveview::ContentContext::#context,
-            statics: &[#(#statics),*],
-            fingerprint: #fingerprint,
-            root: #root,
-            slots: &[#(#slots),*],
+        const {
+            &::dreamvm_liveview::Template::<#assigns>::__new(
+                ::dreamvm_liveview::__private::ContentContext::#context,
+                &[#(#statics),*],
+                #fingerprint,
+                #root,
+                &[#(#slots),*],
+            )
         }
     }})
 }
@@ -337,6 +339,10 @@ fn find_raw_text_close(haystack: &[u8], name_lower: &[u8]) -> Option<usize> {
         }
         if haystack[start + 1] == b'/'
             && haystack[start + 2..start + close_len].eq_ignore_ascii_case(name_lower)
+            && matches!(
+                haystack.get(start + close_len),
+                Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/')
+            )
         {
             return Some(start);
         }
@@ -829,15 +835,16 @@ fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         .map(|field| field.ident.as_ref().unwrap())
         .collect::<Vec<_>>();
     Ok(quote! {
-        impl ::dreamvm_liveview::Assigns for #name {            fn decode(payload: ::dreamvm_liveview::Payload<'_>, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<Self, ::dreamvm_liveview::ViewError> {
+        impl ::dreamvm_liveview::Assigns for #name {
+            fn decode(payload: ::dreamvm_liveview::Payload<'_>, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<Self, ::dreamvm_liveview::ViewError> {
                 payload.ensure_map()?;
                 budget.nested(|| {
-                    Ok(Self { #(#fields: payload.assign(#keys, budget)?),* })
+                    Ok(Self { #(#fields: payload.assign_with_budget(#keys, budget)?),* })
                 })
             }
             fn fields(&self, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<Vec<(&'static str, ::dreamvm_liveview::Value)>, ::dreamvm_liveview::ViewError> {
                 budget.nested(|| {
-                    Ok(vec![#(::dreamvm_liveview::write_named_field(#keys, &self.#fields, budget)?),*])
+                    Ok(vec![#(::dreamvm_liveview::__private::write_named_field(#keys, &self.#fields, budget)?),*])
                 })
             }
         }
@@ -847,7 +854,7 @@ fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     return Err(::dreamvm_liveview::ViewError::InvalidField);
                 }
                 budget.nested(|| {
-                    Ok(Self { #(#fields: ::dreamvm_liveview::read_named_field(&value, #keys, budget)?),* })
+                    Ok(Self { #(#fields: ::dreamvm_liveview::__private::read_named_field(&value, #keys, budget)?),* })
                 })
             }
             fn write(&self, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<::dreamvm_liveview::Value, ::dreamvm_liveview::ViewError> {
@@ -855,6 +862,215 @@ fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         }
     })
+}
+
+/// Derive the bounded `Field` codec for server `Info` messages, `HostProtocol`
+/// requests/replies/continuations, or nested records without implementing
+/// browser `LiveEvent` dispatch.
+///
+/// Supports named-field structs (encoded as atom-keyed maps) and enums with
+/// unit or named-field variants (encoded as snake-case atoms or
+/// `{tag, atom_keyed_record}`). Rename an enum variant tag with
+/// `#[field(rename = "...")]`.
+#[proc_macro_derive(Field, attributes(field))]
+pub fn field_derive(input: TokenStream) -> TokenStream {
+    derive_field(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn derive_field(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    for attr in &input.attrs {
+        if attr.path().is_ident("field") {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "field options belong on variants, not on the type",
+            ));
+        }
+    }
+    let name = input.ident;
+    if !input.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            name,
+            "Field does not support generic types",
+        ));
+    }
+    match input.data {
+        Data::Struct(data) => {
+            let Fields::Named(fields) = data.fields else {
+                return Err(syn::Error::new_spanned(
+                    name,
+                    "Field structs require named fields",
+                ));
+            };
+            for field in &fields.named {
+                if field.attrs.iter().any(|attr| attr.path().is_ident("field")) {
+                    let ident = field.ident.as_ref().expect("named field has an identifier");
+                    return Err(syn::Error::new_spanned(
+                        ident,
+                        "field options are only supported on enum variants",
+                    ));
+                }
+            }
+            let keys = record_keys(&fields)?;
+            let fields = fields
+                .named
+                .iter()
+                .map(|field| field.ident.as_ref().unwrap())
+                .collect::<Vec<_>>();
+            Ok(quote! {
+                impl ::dreamvm_liveview::Field for #name {
+                    fn read(value: ::dreamvm_liveview::MapValueRef<'_>, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<Self, ::dreamvm_liveview::ViewError> {
+                        if !value.is_map().map_err(|_| ::dreamvm_liveview::ViewError::ProjectionRefused)? {
+                            return Err(::dreamvm_liveview::ViewError::InvalidField);
+                        }
+                        budget.nested(|| {
+                            Ok(Self { #(#fields: ::dreamvm_liveview::__private::read_named_field(&value, #keys, budget)?),* })
+                        })
+                    }
+                    fn write(&self, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<::dreamvm_liveview::Value, ::dreamvm_liveview::ViewError> {
+                        let fields = budget.nested(|| {
+                            Ok(vec![#(::dreamvm_liveview::__private::write_named_field(#keys, &self.#fields, budget)?),*])
+                        })?;
+                        Ok(::dreamvm_liveview::Value::Record(fields))
+                    }
+                }
+            })
+        }
+        Data::Enum(data) => {
+            let (read_arms, write_arms, _) = collect_enum_arms(data, "field", "Field", false)?;
+            let write = if write_arms.is_empty() {
+                quote!(match *self {})
+            } else {
+                quote!(match self { #(#write_arms,)* })
+            };
+            Ok(quote! {
+                impl ::dreamvm_liveview::Field for #name {
+                    fn read(value: ::dreamvm_liveview::MapValueRef<'_>, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<Self, ::dreamvm_liveview::ViewError> {
+                        match ::dreamvm_liveview::__private::enum_tag(&value, budget)?.as_str() {
+                            #(#read_arms,)*
+                            _ => Err(::dreamvm_liveview::ViewError::UnknownEvent),
+                        }
+                    }
+                    fn write(&self, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<::dreamvm_liveview::Value, ::dreamvm_liveview::ViewError> {
+                        let _ = budget;
+                        #write
+                    }
+                }
+            })
+        }
+        Data::Union(_) => Err(syn::Error::new_spanned(
+            name,
+            "Field requires a named-field struct or enum",
+        )),
+    }
+}
+
+type EnumArms = (
+    Vec<proc_macro2::TokenStream>,
+    Vec<proc_macro2::TokenStream>,
+    Vec<proc_macro2::TokenStream>,
+);
+
+fn collect_enum_arms(
+    data: syn::DataEnum,
+    attr_name: &str,
+    derive_name: &str,
+    with_browser: bool,
+) -> syn::Result<EnumArms> {
+    let mut browser_arms = Vec::new();
+    let mut read_arms = Vec::new();
+    let mut write_arms = Vec::new();
+    let mut tags = std::collections::HashSet::new();
+    for variant in data.variants {
+        let ident = variant.ident;
+        let mut explicit_rename: Option<String> = None;
+        for attr in variant
+            .attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident(attr_name))
+        {
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("rename") {
+                    if explicit_rename.is_some() {
+                        return Err(meta.error("duplicate `rename` attribute"));
+                    }
+                    explicit_rename = Some(meta.value()?.parse::<LitStr>()?.value());
+                    Ok(())
+                } else {
+                    Err(meta.error("expected rename"))
+                }
+            })?;
+        }
+        let key = explicit_rename.unwrap_or_else(|| ident.unraw().to_string().to_snake_case());
+        if key.chars().count() > 255 {
+            return Err(syn::Error::new_spanned(
+                &ident,
+                format!("{derive_name} tags must fit BEAM's 255-character atom limit"),
+            ));
+        }
+        if key.is_empty() || !tags.insert(key.clone()) {
+            return Err(syn::Error::new_spanned(
+                ident,
+                format!("{derive_name} tags must be nonempty and unique"),
+            ));
+        }
+        match variant.fields {
+            Fields::Unit => {
+                if with_browser {
+                    browser_arms.push(quote!(#key => {
+                        payload.ensure_map()?;
+                        Ok(Self::#ident)
+                    }));
+                }
+                read_arms.push(quote!(#key => { ::dreamvm_liveview::__private::enum_unit(&value, budget)?; Ok(Self::#ident) }));
+                write_arms.push(quote!(Self::#ident => { budget.nodes(1)?; budget.bytes(#key.len())?; Ok(::dreamvm_liveview::Value::Atom(#key)) }));
+            }
+            Fields::Named(fields) => {
+                for field in &fields.named {
+                    if field
+                        .attrs
+                        .iter()
+                        .any(|attr| attr.path().is_ident(attr_name))
+                    {
+                        let ident = field.ident.as_ref().expect("named field has an identifier");
+                        return Err(syn::Error::new_spanned(
+                            ident,
+                            format!("{attr_name} options belong on variants, not on fields"),
+                        ));
+                    }
+                }
+                let keys = record_keys(&fields)?;
+                let fields = fields
+                    .named
+                    .iter()
+                    .map(|field| field.ident.as_ref().unwrap())
+                    .collect::<Vec<_>>();
+                if with_browser {
+                    browser_arms.push(quote!(#key => {
+                        payload.ensure_map()?;
+                        budget.nested(|| Ok(Self::#ident { #(#fields: payload.get_with_budget(#keys, budget)?),* }))
+                    }));
+                }
+                read_arms.push(quote!(#key => { ::dreamvm_liveview::__private::enum_record(&value, budget)?; budget.nested(|| budget.nested(|| Ok(Self::#ident { #(#fields: ::dreamvm_liveview::__private::enum_field(&value, #keys, budget)?),* }))) }));
+                write_arms.push(quote!(Self::#ident { #(#fields),* } => budget.nested(|| {
+                    budget.nodes(1)?;
+                    budget.bytes(#key.len())?;
+                    let record = budget.nested(|| {
+                        Ok(::dreamvm_liveview::Value::Record(vec![#(::dreamvm_liveview::__private::write_named_field(#keys, #fields, budget)?),*]))
+                    })?;
+                    Ok(::dreamvm_liveview::Value::Tuple(vec![::dreamvm_liveview::Value::Atom(#key), record]))
+                })));
+            }
+            Fields::Unnamed(_) => {
+                return Err(syn::Error::new_spanned(
+                    ident,
+                    format!("{derive_name} variants require unit or named fields"),
+                ));
+            }
+        }
+    }
+    Ok((read_arms, write_arms, browser_arms))
 }
 
 /// Dispatch browser events and decode bounded native notification/continuation enums.
@@ -891,94 +1107,8 @@ fn derive_event(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let Data::Enum(data) = input.data else {
         return Err(syn::Error::new_spanned(name, "LiveEvent requires an enum"));
     };
-    let mut browser_arms = Vec::new();
-    let mut read_arms = Vec::new();
-    let mut write_arms = Vec::new();
-    let mut tags = std::collections::HashSet::new();
-    for variant in data.variants {
-        let ident = variant.ident;
-        let mut explicit_rename: Option<String> = None;
-        for attr in variant
-            .attrs
-            .iter()
-            .filter(|attr| attr.path().is_ident("live_event"))
-        {
-            attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("rename") {
-                    if explicit_rename.is_some() {
-                        return Err(meta.error("duplicate `rename` attribute"));
-                    }
-                    explicit_rename = Some(meta.value()?.parse::<LitStr>()?.value());
-                    Ok(())
-                } else {
-                    Err(meta.error("expected rename"))
-                }
-            })?;
-        }
-        let key = explicit_rename.unwrap_or_else(|| ident.unraw().to_string().to_snake_case());
-        if key.chars().count() > 255 {
-            return Err(syn::Error::new_spanned(
-                &ident,
-                "LiveEvent tags must fit BEAM's 255-character atom limit",
-            ));
-        }
-        if key.is_empty() || !tags.insert(key.clone()) {
-            return Err(syn::Error::new_spanned(
-                ident,
-                "LiveEvent tags must be nonempty and unique",
-            ));
-        }
-        match variant.fields {
-            Fields::Unit => {
-                browser_arms.push(quote!(#key => {
-                    payload.ensure_map()?;
-                    Ok(Self::#ident)
-                }));
-                read_arms.push(quote!(#key => { ::dreamvm_liveview::enum_unit(&value, budget)?; Ok(Self::#ident) }));
-                write_arms.push(quote!(Self::#ident => { budget.nodes(1)?; budget.bytes(#key.len())?; Ok(::dreamvm_liveview::Value::Atom(#key)) }));
-            }
-            Fields::Named(fields) => {
-                for field in &fields.named {
-                    if field
-                        .attrs
-                        .iter()
-                        .any(|attr| attr.path().is_ident("live_event"))
-                    {
-                        let ident = field.ident.as_ref().expect("named field has an identifier");
-                        return Err(syn::Error::new_spanned(
-                            ident,
-                            "live_event options belong on variants, not on fields",
-                        ));
-                    }
-                }
-                let keys = record_keys(&fields)?;
-                let fields = fields
-                    .named
-                    .iter()
-                    .map(|field| field.ident.as_ref().unwrap())
-                    .collect::<Vec<_>>();
-                browser_arms.push(quote!(#key => {
-                    payload.ensure_map()?;
-                    budget.nested(|| Ok(Self::#ident { #(#fields: payload.get(#keys, budget)?),* }))
-                }));
-                read_arms.push(quote!(#key => { ::dreamvm_liveview::enum_record(&value, budget)?; budget.nested(|| budget.nested(|| Ok(Self::#ident { #(#fields: ::dreamvm_liveview::enum_field(&value, #keys, budget)?),* }))) }));
-                write_arms.push(quote!(Self::#ident { #(#fields),* } => budget.nested(|| {
-                    budget.nodes(1)?;
-                    budget.bytes(#key.len())?;
-                    let record = budget.nested(|| {
-                        Ok(::dreamvm_liveview::Value::Record(vec![#(::dreamvm_liveview::write_named_field(#keys, #fields, budget)?),*]))
-                    })?;
-                    Ok(::dreamvm_liveview::Value::Tuple(vec![::dreamvm_liveview::Value::Atom(#key), record]))
-                })));
-            }
-            Fields::Unnamed(_) => {
-                return Err(syn::Error::new_spanned(
-                    ident,
-                    "event variants require unit or named fields",
-                ));
-            }
-        }
-    }
+    let (read_arms, write_arms, browser_arms) =
+        collect_enum_arms(data, "live_event", "LiveEvent", true)?;
     let write = if write_arms.is_empty() {
         quote!(match *self {})
     } else {
@@ -993,7 +1123,7 @@ fn derive_event(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
         impl ::dreamvm_liveview::Field for #name {
             fn read(value: ::dreamvm_liveview::MapValueRef<'_>, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<Self, ::dreamvm_liveview::ViewError> {
-                match ::dreamvm_liveview::enum_tag(&value, budget)?.as_str() {
+                match ::dreamvm_liveview::__private::enum_tag(&value, budget)?.as_str() {
                     #(#read_arms,)*
                     _ => Err(::dreamvm_liveview::ViewError::UnknownEvent),
                 }
@@ -1375,9 +1505,10 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(code.contains("project_slot"));
+        assert!(code.contains("__private"));
         assert!(code.contains("attribute_text"));
         assert!(code.contains("render_content"));
-        assert!(code.contains("root : false"));
+        assert!(code.contains("__new"));
         let assigns = derive_assigns(syn::parse_quote!(
             struct A {
                 count: i64,
@@ -1386,9 +1517,88 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(assigns.contains("read_named_field"));
-        assert!(assigns.contains("payload . assign"));
+        assert!(assigns.contains("payload . assign_with_budget"));
         assert!(assigns.contains("write_named_field"));
         assert!(assigns.contains("budget . nested"));
+    }
+
+    #[test]
+    fn raw_text_close_requires_tag_delimiter_and_ignores_prefix_tags() {
+        assert_eq!(
+            find_raw_text_close(b"body </stylefoo> still style </style>", b"style"),
+            Some(29)
+        );
+        assert_eq!(
+            find_raw_text_close(b"body </scriptbar> more </script >", b"script"),
+            Some(23)
+        );
+        assert_eq!(find_raw_text_close(b"body </stylefoo>", b"style"), None);
+        assert_eq!(
+            find_raw_text_close(b"body </textarea_extra> ok </textarea\n>", b"textarea"),
+            Some(26)
+        );
+        // End-to-end tokenizer accepts `</textareafoo>` inside `<textarea>` without
+        // prematurely closing the raw-text element.
+        let parsed_ta = parsed("<textarea>literal </textareafoo> {braces}</textarea><p>{@x}</p>");
+        assert_eq!(parsed_ta.slots.len(), 1);
+        assert_eq!(
+            parsed_ta.statics,
+            [
+                "<textarea>literal </textareafoo> {braces}</textarea><p>",
+                "</p>"
+            ]
+        );
+        // Dynamic slot after a fake `</textareafoo>` inside `<textarea>` is still caught.
+        assert!(tokenize("<textarea></textareafoo>{@bad}</textarea>").is_err());
+    }
+
+    #[test]
+    fn derive_field_generates_struct_and_enum_codecs_with_renames() {
+        let enum_tokens = derive_field(syn::parse_quote!(
+            enum ServerInfo {
+                Ping,
+                #[field(rename = "sample_batch")]
+                Sample {
+                    service: String,
+                    latency_ms: u32,
+                },
+            }
+        ))
+        .unwrap()
+        .to_string();
+        assert!(enum_tokens.contains("impl :: dreamvm_liveview :: Field for ServerInfo"));
+        assert!(!enum_tokens.contains("LiveEvent"));
+        assert!(enum_tokens.contains("\"sample_batch\""));
+        assert!(enum_tokens.contains("__private :: enum_tag"));
+
+        let struct_tokens = derive_field(syn::parse_quote!(
+            struct MetricRecord {
+                count: usize,
+                ratio: f64,
+            }
+        ))
+        .unwrap()
+        .to_string();
+        assert!(struct_tokens.contains("impl :: dreamvm_liveview :: Field for MetricRecord"));
+        assert!(struct_tokens.contains("__private :: read_named_field"));
+        assert!(struct_tokens.contains("__private :: write_named_field"));
+
+        assert!(
+            derive_field(syn::parse_quote!(
+                enum Bad {
+                    Tuple(i64),
+                }
+            ))
+            .is_err()
+        );
+        assert!(
+            derive_field(syn::parse_quote!(
+                struct Generic<T> {
+                    v: T,
+                }
+            ))
+            .is_err()
+        );
     }
     #[test]
     fn unicode_and_static_boolean_attributes_preserve_source_boundaries() {

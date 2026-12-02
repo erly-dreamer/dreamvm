@@ -13,21 +13,21 @@ struct Counter {
 #[test]
 fn checked_flat_slots_preserve_static_boundaries_and_escape_text() {
     let template = heex!(Counter, "<p>{@label}: {@count}</p>");
-    assert_eq!(template.statics, &["<p>", ": ", "</p>"]);
-    assert_eq!(template.slots.len() + 1, template.statics.len());
-    assert_eq!(template.slots[0].field, "label");
-    assert_eq!(template.slots[1].field, "count");
+    assert_eq!(template.statics(), &["<p>", ": ", "</p>"]);
+    assert_eq!(template.slot_count() + 1, template.statics().len());
+    assert_eq!(template.slots()[0].field, "label");
+    assert_eq!(template.slots()[1].field, "count");
     let assigns = Counter {
         count: 42,
         label: "<Rust & 'Phoenix'> café".into(),
         enabled: true,
     };
     assert_eq!(
-        text((template.slots[0].render)(&assigns, &ProjectionBudget::default()).unwrap()),
+        text((template.slots()[0].render)(&assigns, &ProjectionBudget::default()).unwrap()),
         "&lt;Rust &amp; &#39;Phoenix&#39;&gt; café"
     );
     assert_eq!(
-        text((template.slots[1].render)(&assigns, &ProjectionBudget::default()).unwrap()),
+        text((template.slots()[1].render)(&assigns, &ProjectionBudget::default()).unwrap()),
         "42"
     );
     assert_eq!(
@@ -45,15 +45,15 @@ fn static_fingerprints_are_deterministic_and_frame_segment_boundaries() {
     let first = heex!(Counter, "<p>{@count}</p>");
     let same = heex!(Counter, "<p>{@count}</p>");
     let different = heex!(Counter, "<span>{@count}</span>");
-    assert_eq!(first.fingerprint, same.fingerprint);
-    assert_ne!(first.fingerprint, different.fingerprint);
+    assert_eq!(first.fingerprint(), same.fingerprint());
+    assert_ne!(first.fingerprint(), different.fingerprint());
 }
 
 #[test]
 fn literal_template_has_one_static_and_no_dynamic_slots() {
     let template = heex!(Counter, "<p>ready</p>");
-    assert_eq!(template.statics, &["<p>ready</p>"]);
-    assert!(template.slots.is_empty());
+    assert_eq!(template.statics(), &["<p>ready</p>"]);
+    assert_eq!(template.slot_count(), 0);
 }
 
 fn text(value: Dynamic) -> String {
@@ -62,9 +62,8 @@ fn text(value: Dynamic) -> String {
 
 #[test]
 fn contextual_attributes_routes_and_effect_builders_are_bounded() {
-    use dreamvm_liveview::{
-        InternalRoute, ViewEffects, ViewError, attribute_boolean, attribute_text,
-    };
+    use dreamvm_liveview::__private::{attribute_boolean, attribute_text};
+    use dreamvm_liveview::{InternalRoute, ViewEffects, ViewError};
     assert!(InternalRoute::parse("//outside.example/").is_err());
     assert!(InternalRoute::parse("javascript:alert(1)").is_err());
     assert!(InternalRoute::parse("/%2foutside").is_err());
@@ -93,7 +92,8 @@ fn contextual_attributes_routes_and_effect_builders_are_bounded() {
 
 #[test]
 fn internal_routes_preserve_opaque_query_and_fragment_bytes() {
-    use dreamvm_liveview::{InternalRoute, attribute_route};
+    use dreamvm_liveview::__private::attribute_route;
+    use dreamvm_liveview::InternalRoute;
     for encoded in [
         "/page?key%5Cname=value%5C%22quoted%5C%22&literal=%255C#section%5Ctail",
         "/page?key%5cname=value%5cpath#section%5ctail",
@@ -194,7 +194,8 @@ fn route_parse_validates_single_cow_representation_and_from_segments_bounds_sepa
 
 #[test]
 fn boolean_attribute_respects_binary_bytes_and_push_event_matches_ready_depth_and_single_borrow() {
-    use dreamvm_liveview::{Limits, ViewEffects, ViewError, attribute_boolean};
+    use dreamvm_liveview::__private::attribute_boolean;
+    use dreamvm_liveview::{Limits, ViewEffects, ViewError};
     use std::cell::Cell;
 
     let tight = ProjectionBudget::new(Limits {

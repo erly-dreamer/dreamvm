@@ -27,7 +27,7 @@ struct State {
     count: i64,
     status: String,
 }
-#[derive(LiveEvent, Encode, Decode, Request)]
+#[derive(Field, Encode, Decode, Request)]
 #[reply(State)]
 enum RequestMessage {
     Read {
@@ -44,11 +44,11 @@ enum RequestMessage {
 enum Event {
     Set { mode: String, count: String },
 }
-#[derive(LiveEvent, Encode)]
+#[derive(Field, Encode)]
 enum Info {
     Published { app: String, count: i64 },
 }
-#[derive(LiveEvent)]
+#[derive(Field)]
 enum Continue {
     Read,
     Set { previous: i64 },
@@ -150,7 +150,7 @@ impl<const APP: usize> LiveView for AppView<APP> {
                         old
                     }
                 };
-                Ok(ViewReady::new(state).reply(vec![("handled".into(), Value::Bool(true))]))
+                ViewReady::new(state).reply([("handled", true)])
             }
         }
     }

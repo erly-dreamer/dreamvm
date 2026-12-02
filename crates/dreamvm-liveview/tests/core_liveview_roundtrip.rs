@@ -74,9 +74,9 @@ impl LiveView for DashboardView {
         _connect: Payload<'_>,
         ctx: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
-        let initial = params.get::<i64>("initial", ctx.budget())?;
-        let title = session.get::<String>("title", ctx.budget())?;
-        let flag = params.get::<bool>("flag", ctx.budget())?;
+        let initial = params.get::<i64>("initial")?;
+        let title = session.get_str("title")?;
+        let flag = params.get::<bool>("flag")?;
         let mut ready = ViewReady::new(DashboardAssigns {
             zebra: initial,
             alpha: title,
@@ -115,14 +115,14 @@ impl LiveView for DashboardView {
             }
             DashboardEvent::RenameAndReply { label, code } => {
                 assigns.alpha = label;
-                Ok(ViewAction::Ready(ViewReady::new(assigns).reply(vec![
-                    ("status".to_owned(), Value::from("updated")),
-                    ("code".to_owned(), Value::from(code)),
-                ])))
+                Ok(ViewAction::Ready(ViewReady::new(assigns).reply([
+                    ("status", Value::from("updated")),
+                    ("code", Value::from(code)),
+                ])?))
             }
-            DashboardEvent::EmptyReply => {
-                Ok(ViewAction::Ready(ViewReady::new(assigns).reply(Vec::new())))
-            }
+            DashboardEvent::EmptyReply => Ok(ViewAction::Ready(
+                ViewReady::new(assigns).reply(std::iter::empty::<(&str, Value)>())?,
+            )),
         }
     }
 
@@ -753,11 +753,11 @@ impl LiveView for ZetaAlphaView {
         params: Payload<'_>,
         _session: Payload<'_>,
         _connect: Payload<'_>,
-        ctx: &ViewCtx<'_>,
+        _ctx: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
         Ok(ViewAction::ready(ZetaAlphaAssigns {
-            alpha: params.get::<String>("alpha", ctx.budget())?,
-            zeta: params.get::<i64>("zeta", ctx.budget())?,
+            alpha: params.get_str("alpha")?,
+            zeta: params.get::<i64>("zeta")?,
         }))
     }
 
@@ -1347,11 +1347,11 @@ impl LiveView for SubBinView {
         params: Payload<'_>,
         session: Payload<'_>,
         _: Payload<'_>,
-        ctx: &ViewCtx<'_>,
+        _ctx: &ViewCtx<'_>,
     ) -> Result<ViewAction<Self>, ViewError> {
-        let mode = session.get::<String>("mode", ctx.budget())?;
+        let mode = session.get_str("mode")?;
         if mode == "oob_key" {
-            let err = params.get::<String>("needle", ctx.budget()).unwrap_err();
+            let err = params.get_str("needle").unwrap_err();
             return Ok(ViewAction::ready(SingleStrAssign {
                 text: err.to_string(),
             }));
@@ -1362,13 +1362,13 @@ impl LiveView for SubBinView {
                 ..Limits::default()
             });
             let err = params
-                .get::<KeyedRows<SingleStrAssign>>("rows", &wide)
+                .get_with_budget::<KeyedRows<SingleStrAssign>>("rows", &wide)
                 .unwrap_err();
             return Ok(ViewAction::ready(SingleStrAssign {
                 text: err.to_string(),
             }));
         }
-        let val = params.get::<String>("shifted_key", ctx.budget())?;
+        let val = params.get_str("shifted_key")?;
         Ok(ViewAction::ready(SingleStrAssign { text: val }))
     }
 
@@ -1511,7 +1511,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
         let kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, tup[2]);
         assert_eq!(
             decode_utf8_from_owner(&owner, kv_value(&kv, "text")),
-            "ProjectionRefused",
+            ViewError::ProjectionRefused.to_string(),
             "aligned OOB sub_bin key (backing_len={backing_len}) must report ProjectionRefused"
         );
     }
@@ -1564,7 +1564,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
     let kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, tup[2]);
     assert_eq!(
         decode_utf8_from_owner(&owner, kv_value(&kv, "text")),
-        "LimitExceeded",
+        ViewError::LimitExceeded.to_string(),
         "KeyedRows::read must stop at 1024 before decoding malformed row 1026"
     );
 }

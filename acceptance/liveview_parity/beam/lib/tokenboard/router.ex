@@ -14,13 +14,10 @@ defmodule Tokenboard.Router do
   scope "/" do
     pipe_through(:browser)
 
-    live_session :rust_counter, session: %{"dreamvm_view" => "counter"} do
-      live("/", DreamVM.LiveView.Adapter, :index, as: :rust_counter)
-    end
-
-    live_session :rust_structural, session: %{"dreamvm_view" => "structural"} do
-      live("/structure", DreamVM.LiveView.Adapter, :index, as: :rust_structure)
-      live("/structure-next", DreamVM.LiveView.Adapter, :next, as: :rust_structure_next)
+    live_session :default do
+      live("/", Tokenboard.CounterLive, :index, as: :rust_counter)
+      live("/structure", Tokenboard.StructuralLive, :index, as: :rust_structure)
+      live("/structure-next", Tokenboard.StructuralLive, :next, as: :rust_structure_next)
     end
 
     if Mix.env() == :test do

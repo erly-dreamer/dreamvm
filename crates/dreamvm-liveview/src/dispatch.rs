@@ -4,12 +4,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::render::{DynamicValue as D, Prepared};
+use crate::render::{ContentContext, DynamicValue as D, Prepared};
 use crate::view::Navigation;
 use crate::{
-    Assigns, ContentContext, Dynamic, EventOutcome, Field, HostError, HostProtocol, InternalRoute,
-    LiveEvent, LiveView, Payload, ProjectionBudget, RowKey, Value, ViewAction, ViewCtx, ViewError,
-    ViewReady,
+    Assigns, Dynamic, EventOutcome, Field, HostError, HostProtocol, InternalRoute, LiveEvent,
+    LiveView, Payload, ProjectionBudget, RowKey, Value, ViewAction, ViewCtx, ViewError, ViewReady,
 };
 use dreamvm::__private::core_bif::{
     BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration,
@@ -28,6 +27,7 @@ static ATOM_PATCH: CachedAtomKey = CachedAtomKey::new("patch");
 static ATOM_NAVIGATE: CachedAtomKey = CachedAtomKey::new("navigate");
 static ATOM_RENDERED: CachedAtomKey = CachedAtomKey::new("rendered");
 static ATOM_ROWS: CachedAtomKey = CachedAtomKey::new("rows");
+static ATOM_STATIC_ROWS: CachedAtomKey = CachedAtomKey::new("static_rows");
 
 static VIEW_INDEX: OnceLock<HashMap<&'static str, Option<&'static Registration>>> = OnceLock::new();
 
@@ -131,22 +131,22 @@ impl Registration {
                 (t.statics, t.fingerprint, t.root, t.context)
             },
             mount: |env, args, ctx| {
-                let params = make_payload(env, args, 1)?;
-                let session = make_payload(env, args, 2)?;
-                let connect = make_payload(env, args, 3)?;
+                let params = make_payload(env, args, 1, ctx.budget())?;
+                let session = make_payload(env, args, 2, ctx.budget())?;
+                let connect = make_payload(env, args, 3, ctx.budget())?;
                 finish::<V>(V::mount(params, session, connect, ctx)?, false)
             },
             event: |env, args, ctx| {
                 let name = text(env, args, 1, ctx.budget())?;
-                let payload = make_payload(env, args, 2)?;
-                let source = make_payload(env, args, 3)?;
+                let payload = make_payload(env, args, 2, ctx.budget())?;
+                let source = make_payload(env, args, 3, ctx.budget())?;
                 let event = V::Event::decode(&name, payload, ctx.budget())?;
                 let assigns = V::Assigns::decode(source, ctx.budget())?;
                 finish::<V>(V::handle_event(event, assigns, ctx)?, true)
             },
             info: |env, args, ctx| {
-                let msg_payload = make_payload(env, args, 1)?;
-                let info = match msg_payload.assign::<V::Info>("__dreamvm_value__", ctx.budget()) {
+                let msg_payload = make_payload(env, args, 1, ctx.budget())?;
+                let info = match msg_payload.assign::<V::Info>("__dreamvm_value__") {
                     Ok(info) => info,
                     Err(ViewError::UnknownEvent) => {
                         return Ok(Action::Ready {
@@ -158,63 +158,64 @@ impl Registration {
                     }
                     Err(e) => return Err(e),
                 };
-                let assigns = V::Assigns::decode(make_payload(env, args, 2)?, ctx.budget())?;
+                let assigns =
+                    V::Assigns::decode(make_payload(env, args, 2, ctx.budget())?, ctx.budget())?;
                 finish::<V>(V::handle_info(info, assigns, ctx)?, false)
             },
             params: |env, args, ctx| {
                 let route = InternalRoute::parse(text(env, args, 2, ctx.budget())?)?;
-                let assigns = V::Assigns::decode(make_payload(env, args, 3)?, ctx.budget())?;
-                let params = make_payload(env, args, 1)?;
+                let assigns =
+                    V::Assigns::decode(make_payload(env, args, 3, ctx.budget())?, ctx.budget())?;
+                let params = make_payload(env, args, 1, ctx.budget())?;
                 finish::<V>(V::handle_params(params, route, assigns, ctx)?, false)
             },
             resume: |env, args, ctx| {
                 let allow_reply = boolean(args, 5)?;
-                let cont = make_payload(env, args, 1)?
-                    .assign::<<V::Host as HostProtocol>::Continuation>(
-                        "__dreamvm_value__",
-                        ctx.budget(),
-                    )?;
-                let original = if nil(env, args, 3)? {
+                let cont =
+                    make_payload(env, args, 1, ctx.budget())?
+                        .assign::<<V::Host as HostProtocol>::Continuation>("__dreamvm_value__")?;
+                let original = if nil(env, args, 3, ctx.budget())? {
                     None
                 } else {
                     Some(V::Assigns::decode(
-                        make_payload(env, args, 3)?,
+                        make_payload(env, args, 3, ctx.budget())?,
                         ctx.budget(),
                     )?)
                 };
-                let result_payload = make_payload(env, args, 2)?;
-                let error = result_payload
-                    .assign::<Option<HostError>>("__dreamvm_error__", ctx.budget())?;
+                let result_payload = make_payload(env, args, 2, ctx.budget())?;
+                let error = result_payload.assign::<Option<HostError>>("__dreamvm_error__")?;
                 let reply = match error {
                     Some(e) => Err(e),
                     None => result_payload
-                        .assign::<<V::Host as HostProtocol>::Reply>(
-                            "__dreamvm_value__",
-                            ctx.budget(),
-                        )
+                        .assign::<<V::Host as HostProtocol>::Reply>("__dreamvm_value__")
                         .map_err(|_| HostError::InvalidReply),
                 };
                 ready(V::resume_host(cont, reply, original, ctx)?, allow_reply)
             },
             render: |source, track, b| {
                 let template = V::template();
-                if template.context != ContentContext::Html {
+                if template.context != ContentContext::Html
+                    || template.statics.len() != template.slots.len() + 1
+                {
                     return Err(ViewError::InvalidContext);
                 }
                 source.ensure_map()?;
-                b.nodes(template.slots.len())?;
-                let mut dynamics = Vec::new();
-                dynamics
-                    .try_reserve(template.slots.len())
-                    .map_err(|_| ViewError::AllocationRefused)?;
-                for slot in template.slots {
-                    dynamics.push(if track && !source.changed(slot.field, b)? {
-                        Dynamic::unchanged()
-                    } else {
-                        (slot.project)(source, b)?
-                    });
-                }
-                Ok(dynamics)
+                let ssr_static = !track && source.connected_flag()? == Some(false);
+                b.with_ssr_static(ssr_static, || {
+                    b.nodes(template.slots.len())?;
+                    let mut dynamics = Vec::new();
+                    dynamics
+                        .try_reserve(template.slots.len())
+                        .map_err(|_| ViewError::AllocationRefused)?;
+                    for slot in template.slots {
+                        dynamics.push(if track && !source.changed(slot.field)? {
+                            Dynamic::unchanged()
+                        } else {
+                            (slot.project)(source, b)?
+                        });
+                    }
+                    Ok(dynamics)
+                })
             },
         }
     }
@@ -313,7 +314,13 @@ fn admit_pairs(pairs: &[(String, Value)], b: &ProjectionBudget) -> Result<(), Vi
 
 pub(crate) fn admit_value(v: &Value, b: &ProjectionBudget) -> Result<(), ViewError> {
     match v {
-        Value::Integer(_) | Value::Bool(_) | Value::Nil => b.nodes(1),
+        Value::Integer(_) | Value::Unsigned(_) | Value::Bool(_) | Value::Nil => b.nodes(1),
+        Value::Float(n) => {
+            if !n.is_finite() {
+                return Err(ViewError::InvalidField);
+            }
+            b.nodes(1)
+        }
         Value::Text(text) => {
             b.nodes(1)?;
             admit_text(text, b)
@@ -354,9 +361,10 @@ fn make_payload<'a>(
     env: &'a CoreBifEnv<'_, '_, '_>,
     args: &[BifVal<'_>],
     index: usize,
+    budget: &'a ProjectionBudget,
 ) -> Result<Payload<'a>, ViewError> {
     let raw = args.get(index).ok_or(ViewError::ProjectionRefused)?.raw();
-    Ok(Payload::from_env(env, raw))
+    Ok(Payload::from_env(env, raw, budget))
 }
 
 fn text(
@@ -367,7 +375,7 @@ fn text(
 ) -> Result<String, ViewError> {
     b.nodes(1)?;
     let raw = args.get(index).ok_or(ViewError::ProjectionRefused)?.raw();
-    let v = Payload::from_env(env, raw).value_ref();
+    let v = Payload::from_env(env, raw, b).value_ref();
     v.with_binary_bytes_bounded(b.limits.binary_bytes.min(b.remaining_bytes()), |bytes| {
         b.bytes(bytes.len())?;
         std::str::from_utf8(bytes)
@@ -377,9 +385,14 @@ fn text(
     .ok_or(ViewError::InvalidField)?
 }
 
-fn nil(env: &CoreBifEnv<'_, '_, '_>, args: &[BifVal<'_>], index: usize) -> Result<bool, ViewError> {
+fn nil(
+    env: &CoreBifEnv<'_, '_, '_>,
+    args: &[BifVal<'_>],
+    index: usize,
+    b: &ProjectionBudget,
+) -> Result<bool, ViewError> {
     let raw = args.get(index).ok_or(ViewError::ProjectionRefused)?.raw();
-    Payload::from_env(env, raw)
+    Payload::from_env(env, raw, b)
         .value_ref()
         .as_atom()
         .map(|v| v.is_some_and(|a| a.as_str() == "nil"))
@@ -413,7 +426,7 @@ fn find(
 ) -> Result<&'static Registration, ViewError> {
     b.nodes(1)?;
     let raw = args.first().ok_or(ViewError::ProjectionRefused)?.raw();
-    let v = Payload::from_env(env, raw).value_ref();
+    let v = Payload::from_env(env, raw, b).value_ref();
     v.with_binary_bytes_bounded(b.limits.binary_bytes.min(b.remaining_bytes()), |bytes| {
         b.bytes(bytes.len())?;
         let key = std::str::from_utf8(bytes).map_err(|_| ViewError::InvalidField)?;
@@ -467,6 +480,8 @@ fn caller_pid(env: &CoreBifEnv<'_, '_, '_>) -> Pid {
 fn encode_value<S: TermSink>(sink: &mut S, v: Value) -> Result<RawWord, EncodeError> {
     match v {
         Value::Integer(n) => sink.write_i64(n),
+        Value::Unsigned(n) => sink.write_u64(n),
+        Value::Float(n) => sink.write_f64(n),
         Value::Text(s) => sink.write_binary(s.as_bytes()),
         Value::Bool(b) => Ok(RawWord::atom(if b { ATOM_TRUE } else { ATOM_FALSE })),
         Value::Atom(name) => intern_static_key(sink, name),
@@ -642,6 +657,28 @@ fn encode_dynamic<S: TermSink>(sink: &mut S, v: Dynamic) -> Result<RawWord, Enco
             }
             sink.write_tuple(&[tag, statics, fingerprint, entries_tail])
         }
+        D::StaticRows(rows) => {
+            let tag = sink.intern_cached_atom(&ATOM_STATIC_ROWS)?;
+            let statics = encode_statics(sink, rows.statics)?;
+            let fingerprint = sink.write_i64(rows.fingerprint as i64)?;
+            let mut rows_tail = RawWord::nil();
+            for dyns in rows.rows.into_iter().rev() {
+                let dyns = encode_dynamics(sink, dyns)?;
+                rows_tail = sink.write_cons(dyns, rows_tail)?;
+            }
+            sink.write_tuple(&[tag, statics, fingerprint, rows_tail])
+        }
+    }
+}
+
+#[inline]
+const fn encode_err_to_bif_err(err: EncodeError) -> BifErr {
+    match err {
+        EncodeError::SystemLimit | EncodeError::InlineCapacityExceeded => BifErr::SystemLimit,
+        EncodeError::AtomTooLong
+        | EncodeError::NonFiniteFloat
+        | EncodeError::MissingResourceTable
+        | EncodeError::MapDuplicateKey => BifErr::BadArg,
     }
 }
 
@@ -685,7 +722,7 @@ fn invoke<'ctx, 'call, 'vm>(
     let mut sink = BifCtxSink::new(env.ctx, env.atoms);
     match encode_action(&mut sink, result) {
         Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(raw)),
-        Err(_) => BifRet::err(BifErr::SystemLimit),
+        Err(err) => BifRet::err(encode_err_to_bif_err(err)),
     }
 }
 
@@ -724,7 +761,7 @@ fn cbif_liveview_template<'ctx, 'call, 'vm>(
     })();
     match built {
         Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(raw)),
-        Err(_) => BifRet::err(BifErr::SystemLimit),
+        Err(err) => BifRet::err(encode_err_to_bif_err(err)),
     }
 }
 
@@ -822,7 +859,7 @@ fn cbif_liveview_render_dynamics<'ctx, 'call, 'vm>(
         Err(err) => return BifRet::err(view_err_to_bif_err(err)),
     };
     let values = {
-        let source = match make_payload(env, args, 1) {
+        let source = match make_payload(env, args, 1, &budget) {
             Ok(source) => source,
             Err(err) => return BifRet::err(view_err_to_bif_err(err)),
         };
@@ -834,7 +871,7 @@ fn cbif_liveview_render_dynamics<'ctx, 'call, 'vm>(
     let mut sink = BifCtxSink::new(env.ctx, env.atoms);
     match encode_dynamics(&mut sink, values) {
         Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(raw)),
-        Err(_) => BifRet::err(BifErr::SystemLimit),
+        Err(err) => BifRet::err(encode_err_to_bif_err(err)),
     }
 }
 
@@ -961,5 +998,38 @@ inventory::submit! {
         func: cbif_liveview_render_dynamics,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_error_maps_to_accurate_bif_error_reasons() {
+        assert_eq!(
+            encode_err_to_bif_err(EncodeError::AtomTooLong),
+            BifErr::BadArg
+        );
+        assert_eq!(
+            encode_err_to_bif_err(EncodeError::NonFiniteFloat),
+            BifErr::BadArg
+        );
+        assert_eq!(
+            encode_err_to_bif_err(EncodeError::MapDuplicateKey),
+            BifErr::BadArg
+        );
+        assert_eq!(
+            encode_err_to_bif_err(EncodeError::MissingResourceTable),
+            BifErr::BadArg
+        );
+        assert_eq!(
+            encode_err_to_bif_err(EncodeError::SystemLimit),
+            BifErr::SystemLimit
+        );
+        assert_eq!(
+            encode_err_to_bif_err(EncodeError::InlineCapacityExceeded),
+            BifErr::SystemLimit
+        );
     }
 }

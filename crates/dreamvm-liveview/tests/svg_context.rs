@@ -3,8 +3,9 @@
 
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
+use dreamvm_liveview::__private::{ContentContext, render_content, render_text};
+use dreamvm_liveview::RenderField;
 use dreamvm_liveview::prelude::*;
-use dreamvm_liveview::{ContentContext, RenderField, render_content, render_text};
 use std::time::Duration;
 
 #[derive(Assigns, Encode, Clone)]
@@ -56,7 +57,7 @@ fn compiled_slots_enforce_context_through_components_options_and_rows() {
         Composition,
         "<main>{@html}<svg>{@svg}{@rows}<title>{@label}</title></svg></main>"
     );
-    for slot in good.slots {
+    for slot in good.slots() {
         (slot.render)(&a, &ProjectionBudget::default()).unwrap();
     }
     let rendered_html = good.render_html(&a, &ProjectionBudget::default()).unwrap();
@@ -67,7 +68,7 @@ fn compiled_slots_enforce_context_through_components_options_and_rows() {
         Composition,
         "<main>{@svg}{@rows}<svg>{@html}<title>{@rows}</title><desc>{@svg}</desc></svg></main>"
     );
-    for slot in bad.slots {
+    for slot in bad.slots() {
         assert!(matches!(
             (slot.render)(&a, &ProjectionBudget::default()),
             Err(ViewError::InvalidContext)
@@ -80,28 +81,28 @@ fn compiled_slots_enforce_context_through_components_options_and_rows() {
     };
     // None clears safely, but an empty keyed collection retains its template context.
     assert!(
-        (bad.slots[2].render)(&absent, &ProjectionBudget::default())
+        (bad.slots()[2].render)(&absent, &ProjectionBudget::default())
             .unwrap()
             .is_empty_content()
     );
     for index in [1, 3] {
         assert!(matches!(
-            (bad.slots[index].render)(&absent, &ProjectionBudget::default()),
+            (bad.slots()[index].render)(&absent, &ProjectionBudget::default()),
             Err(ViewError::InvalidContext)
         ));
     }
     // A fragment containing only a slot still inherits SVG at its outer edge.
     let fragment = heex_svg!(Composition, "{@svg}{@rows}");
-    for slot in fragment.slots {
+    for slot in fragment.slots() {
         (slot.render)(&absent, &ProjectionBudget::default()).unwrap();
     }
     assert_ne!(
-        heex!(Composition, "{@svg}").fingerprint,
-        heex_svg!(Composition, "{@svg}").fingerprint
+        heex!(Composition, "{@svg}").fingerprint(),
+        heex_svg!(Composition, "{@svg}").fingerprint()
     );
     assert_ne!(
-        heex!(Composition, "static").fingerprint,
-        heex_svg!(Composition, "static").fingerprint
+        heex!(Composition, "static").fingerprint(),
+        heex_svg!(Composition, "static").fingerprint()
     );
 }
 
