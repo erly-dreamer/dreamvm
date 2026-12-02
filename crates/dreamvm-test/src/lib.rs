@@ -164,15 +164,15 @@ mod sim;
 mod source;
 
 #[cfg(feature = "runtime")]
-pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
-/// Cluster members and their configuration, as [`TestCluster`] exposes them.
+pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError, TestNode};
+/// Cluster member configuration and visibility categories used with [`TestCluster`].
 #[cfg(feature = "runtime")]
-pub use dreamvm_cluster::{CoreDreamNode as TestNode, LocalClusterNodeConfig, NodeVisibility};
+pub use dreamvm_cluster::{LocalClusterNodeConfig, NodeVisibility};
 /// Embedded archive handle accepted by [`Vm::with_embedded_archives`].
 #[cfg(feature = "runtime")]
 pub use dreamvm_core_code::EmbeddedArchive;
 #[cfg(feature = "runtime")]
-pub use live::{LiveVm, StubServerError, stub_server};
+pub use live::{FinalizerDrainStats, LiveVm, StubServerError, stub_server};
 #[cfg(feature = "runtime")]
 pub use oracle::{DifferentialOutcome, OracleCallOutcome, OtpOracle};
 #[cfg(feature = "runtime")]
@@ -205,7 +205,7 @@ pub use dreamvm_nif::OwnedTerm;
 /// typed servers.
 #[cfg(feature = "runtime")]
 pub use dreamvm_nif::{Decode, DecodeError, Encode, EncodeError, Request};
-/// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
+/// The `#[dreamvm_test::test]` attribute for [`Vm`], [`LiveVm`], and [`SimVm`] tests.
 #[cfg(feature = "runtime")]
 pub use dreamvm_test_macro::test;
 /// Atom, pid, and node-name identities used by the test facade.
@@ -353,6 +353,13 @@ pub enum TestVmError {
     /// The oracle file failed to parse as the committed TOML format.
     #[error("oracle parse error: {0}")]
     OracleParse(#[from] OracleParseError),
+
+    /// An oracle file contained no `[[entries]]` to replay.
+    #[error("oracle file {path} contains no [[entries]] to replay")]
+    OracleEmpty {
+        /// Path of the empty oracle file.
+        path: PathBuf,
+    },
 
     /// An oracle entry's argument could not be parsed as a term.
     #[error("oracle entry {entry:?}: cannot parse argument {arg:?}: {msg}")]
@@ -550,19 +557,20 @@ impl Vm {
         Ok(vm)
     }
 
-    /// Read a `.beam` file and add it to the modules every call starts with.
+    /// Read a `.beam` file, add it to the modules every call starts with, and
+    /// return its module name.
     ///
     /// # Errors
     ///
     /// [`TestVmError::BeamRead`] when the file cannot be read and
     /// [`TestVmError::BeamLoad`] when it is not a valid module.
-    pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), TestVmError> {
+    pub fn load(&mut self, path: impl AsRef<Path>) -> Result<Atom, TestVmError> {
         let bytes = std::fs::read(path).map_err(TestVmError::BeamRead)?;
         self.load_beam(&bytes)
     }
 
-    /// Validate a `.beam` image and add it to the modules every call starts
-    /// with.
+    /// Validate a `.beam` image, add it to the modules every call starts with,
+    /// and return its module name.
     ///
     /// NIF wrapper modules are accepted. Their `load_nif/2` call is handled by
     /// DREAM and exported wrapper functions dispatch to registered native
@@ -571,10 +579,11 @@ impl Vm {
     /// # Errors
     ///
     /// [`TestVmError::BeamLoad`] when `bytes` is not a valid module.
-    pub fn load_beam(&mut self, bytes: &[u8]) -> Result<(), TestVmError> {
+    pub fn load_beam(&mut self, bytes: &[u8]) -> Result<Atom, TestVmError> {
         let name = validate_and_extract_beam_module_name(bytes)?;
+        let atom = name.parse::<Atom>()?;
         self.modules.push((name, bytes.to_vec()));
-        Ok(())
+        Ok(atom)
     }
 
     /// Start `application` and its dependencies when the runtime boots, as
@@ -606,6 +615,7 @@ impl Vm {
     /// Create a minimal VM, pass it to `f`, and return the closure's result.
     ///
     /// This is the expansion target of `#[dreamvm_test::test]` on `&mut Vm`.
+    #[doc(hidden)]
     pub fn boot_test<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
         f(&mut Vm::new())
     }
@@ -618,6 +628,7 @@ impl Vm {
     /// # Panics
     ///
     /// Panics if [`Vm::with_otp`] cannot locate a usable OTP installation.
+    #[doc(hidden)]
     pub fn boot_test_otp<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
         let mut vm = Vm::with_otp().unwrap_or_else(|error| panic!("boot test VM: {error}"));
         f(&mut vm)
@@ -633,6 +644,7 @@ impl Vm {
     ///
     /// Panics if [`Vm::with_elixir`] cannot locate usable OTP and Elixir
     /// installations.
+    #[doc(hidden)]
     pub fn boot_test_elixir<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
         let mut vm = Vm::with_elixir().unwrap_or_else(|error| panic!("boot test VM: {error}"));
         f(&mut vm)
@@ -695,9 +707,23 @@ impl Vm {
         args: &[OwnedTerm],
         timeout: Duration,
     ) -> Result<OwnedTerm, TestVmError> {
-        let deadline = Instant::now() + timeout;
-        self.with_runtime(|node| {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        self.call_until(module, function, args, deadline, timeout)
+    }
+
+    fn call_until(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[OwnedTerm],
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, TestVmError> {
+        self.with_runtime_until(deadline, timeout, |node, deadline| {
             let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TestVmError::CallTimeout { timeout });
+            }
             node.eval_blocking(module, function, args, remaining)
                 .map_err(|error| match error {
                     EvalError::Timeout => TestVmError::CallTimeout { timeout },
@@ -739,6 +765,9 @@ impl Vm {
 
     /// [`Vm::call_typed`] with an explicit deadline.
     ///
+    /// `timeout` starts before encoding `args` and covers runtime boot and
+    /// evaluation.
+    ///
     /// # Errors
     ///
     /// As [`Vm::call_typed`].
@@ -753,9 +782,22 @@ impl Vm {
         Args: CallArgs,
         R: for<'a> Decode<'a>,
     {
-        let encoded = args.into_owned_terms()?;
-        let out = self.call_with_timeout(module, function, &encoded, timeout)?;
-        self.decode(&out)
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        self.with_runtime_until(deadline, timeout, |node, deadline| {
+            let mut encoder = NodeCallArgEncoder(node);
+            let encoded = args.encode_with(&mut encoder)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TestVmError::CallTimeout { timeout });
+            }
+            let out: OwnedTerm = node
+                .eval_blocking(module, function, &encoded, remaining)
+                .map_err(|error| match error {
+                    EvalError::Timeout => TestVmError::CallTimeout { timeout },
+                    other => TestVmError::Eval(other),
+                })?;
+            self.decode(&out)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -785,19 +827,23 @@ impl Vm {
     /// (the compiler's own diagnostics), or [`TestVmError::ModuleNotOnCodePath`]
     /// on a VM without an OTP code path.
     pub fn compile_erl(&self, source: &str) -> Result<Compiled, TestVmError> {
+        let deadline = dreamvm_core_actor::instant_after(DEFAULT_CALL_TIMEOUT);
         if let Some(fp) = self.code_path_fingerprint() {
             let key = compile_erl_cache_key(fp, source);
             if let Some(cached) = compile_erl_cache_get(&key) {
                 return Ok(cached);
             }
-            let compiled = self.with_runtime(|node| {
-                source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).compile_erl(source)
-            })?;
+            let compiled =
+                self.with_runtime_until(deadline, DEFAULT_CALL_TIMEOUT, |node, deadline| {
+                    source::SourceCall::with_deadline(node, DEFAULT_CALL_TIMEOUT, deadline)
+                        .compile_erl(source)
+                })?;
             compile_erl_cache_insert(key, compiled.clone());
             return Ok(compiled);
         }
-        self.with_runtime(|node| {
-            source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).compile_erl(source)
+        self.with_runtime_until(deadline, DEFAULT_CALL_TIMEOUT, |node, deadline| {
+            source::SourceCall::with_deadline(node, DEFAULT_CALL_TIMEOUT, deadline)
+                .compile_erl(source)
         })
     }
 
@@ -815,7 +861,8 @@ impl Vm {
     }
 
     /// Evaluate an Erlang expression sequence through the installed `erl_eval`
-    /// module. The source uses the `erl -eval` shape and ends with a period.
+    /// module using the default 60 second deadline. The source uses the
+    /// `erl -eval` shape and ends with a period.
     ///
     /// ```no_run
     /// # use dreamvm_test::Vm;
@@ -827,13 +874,31 @@ impl Vm {
     ///
     /// Eval runs a tree-walking interpreter on top of the VM and is intended
     /// for short test expressions. Use compiled modules for benchmarks.
+    /// Use [`Vm::eval_erl_with_timeout`] for an explicit deadline.
     ///
     /// # Errors
     ///
-    /// [`TestVmError::ErlSyntax`], [`TestVmError::ErlEval`], or
-    /// [`TestVmError::Eval`] if the expression raised.
+    /// [`TestVmError::ErlSyntax`], [`TestVmError::ErlEval`],
+    /// [`TestVmError::CallTimeout`], or [`TestVmError::Eval`] if the
+    /// expression raised.
     pub fn eval_erl(&self, source: &str) -> Result<OwnedTerm, TestVmError> {
-        self.eval_erl_with(source, &[])
+        self.eval_erl_with_timeout(source, DEFAULT_CALL_TIMEOUT)
+    }
+
+    /// [`Vm::eval_erl`] with an explicit deadline.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::eval_erl`].
+    pub fn eval_erl_with_timeout(
+        &self,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, TestVmError> {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        self.with_runtime_until(deadline, timeout, |node, deadline| {
+            source::SourceCall::with_deadline(node, timeout, deadline).eval_erl(source, &[])
+        })
     }
 
     /// [`Vm::eval_erl`] with Rust-supplied variables bound, so a test can hand
@@ -856,13 +921,16 @@ impl Vm {
         source: &str,
         bindings: &[(&str, OwnedTerm)],
     ) -> Result<OwnedTerm, TestVmError> {
-        self.with_runtime(|node| {
-            source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).eval_erl(source, bindings)
+        let deadline = dreamvm_core_actor::instant_after(DEFAULT_CALL_TIMEOUT);
+        self.with_runtime_until(deadline, DEFAULT_CALL_TIMEOUT, |node, deadline| {
+            source::SourceCall::with_deadline(node, DEFAULT_CALL_TIMEOUT, deadline)
+                .eval_erl(source, bindings)
         })
     }
 
     /// Evaluate an Elixir expression through the installed
-    /// `Code.eval_string/2`. Requires an Elixir code path.
+    /// `Code.eval_string/2` using the default 60 second deadline. Requires an
+    /// Elixir code path.
     ///
     /// ```no_run
     /// # use dreamvm_test::Vm;
@@ -879,13 +947,31 @@ impl Vm {
     /// `elixir` application started, through [`Vm::start_application`] or
     /// [`LiveVm::with_elixir`]. A stateless `Vm` starts a fresh runtime per
     /// call, so a module defined in one call is gone by the next.
+    /// Use [`Vm::eval_ex_with_timeout`] for an explicit deadline.
     ///
     /// # Errors
     ///
-    /// [`TestVmError::ErlEval`] on an unexpected shape, [`TestVmError::Eval`] if
-    /// the snippet raised (Elixir's own `CompileError` for bad syntax).
+    /// [`TestVmError::ErlEval`] on an unexpected shape,
+    /// [`TestVmError::CallTimeout`], or [`TestVmError::Eval`] if the snippet
+    /// raised (Elixir's own `CompileError` for bad syntax).
     pub fn eval_ex(&self, source: &str) -> Result<OwnedTerm, TestVmError> {
-        self.eval_ex_with(source, &[])
+        self.eval_ex_with_timeout(source, DEFAULT_CALL_TIMEOUT)
+    }
+
+    /// [`Vm::eval_ex`] with an explicit deadline.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::eval_ex`].
+    pub fn eval_ex_with_timeout(
+        &self,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, TestVmError> {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        self.with_runtime_until(deadline, timeout, |node, deadline| {
+            source::SourceCall::with_deadline(node, timeout, deadline).eval_ex(source, &[])
+        })
     }
 
     /// [`Vm::eval_ex`] with Rust-supplied variables bound (the
@@ -899,31 +985,46 @@ impl Vm {
         source: &str,
         bindings: &[(&str, OwnedTerm)],
     ) -> Result<OwnedTerm, TestVmError> {
-        self.with_runtime(|node| {
-            source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).eval_ex(source, bindings)
+        let deadline = dreamvm_core_actor::instant_after(DEFAULT_CALL_TIMEOUT);
+        self.with_runtime_until(deadline, DEFAULT_CALL_TIMEOUT, |node, deadline| {
+            source::SourceCall::with_deadline(node, DEFAULT_CALL_TIMEOUT, deadline)
+                .eval_ex(source, bindings)
         })
     }
 
-    /// Deterministic fingerprint of this VM's configured code path, or `None`
-    /// when neither library directories nor embedded archives are configured.
+    pub(crate) fn has_code_path(&self) -> bool {
+        !self.library_dirs.is_empty() || !self.embedded_archives.is_empty()
+    }
+
+    pub(crate) fn modules_digest(&self) -> [u8; 32] {
+        let mut buf = Vec::new();
+        for (name, bytes) in &self.modules {
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
+            let digest = toolchain::sha256_chunks(&[bytes]);
+            buf.extend_from_slice(&digest);
+        }
+        toolchain::sha256_chunks(&[&buf])
+    }
+
+    /// Deterministic fingerprint of this VM's configured code path, staged
+    /// modules, and started applications, or `None` when neither library
+    /// directories nor embedded archives are configured.
     pub(crate) fn code_path_fingerprint(&self) -> Option<[u8; 32]> {
-        if self.library_dirs.is_empty() && self.embedded_archives.is_empty() {
+        if !self.has_code_path() {
             return None;
         }
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"dirs\0");
-        for dir in &self.library_dirs {
-            buf.extend_from_slice(dir.as_os_str().as_encoded_bytes());
-            buf.push(0);
-        }
-        buf.extend_from_slice(b"archives\0");
-        for archive in &self.embedded_archives {
-            buf.extend_from_slice(archive.root().as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(archive.sha256().as_bytes());
-            buf.push(0);
-        }
-        Some(toolchain::sha256_chunks(&[&buf]))
+        let archive_digests: Vec<(String, String)> = self
+            .embedded_archives
+            .iter()
+            .map(|archive| (archive.root().to_owned(), archive.sha256()))
+            .collect();
+        compile_fingerprint_from_parts(
+            &self.library_dirs,
+            &archive_digests,
+            self.modules_digest(),
+            &self.applications,
+        )
     }
 
     /// The runtime configuration this VM's modules and code path describe.
@@ -951,68 +1052,146 @@ impl Vm {
         let _ = runtime.stop_blocking();
         result
     }
+
+    /// Run `f` against a fresh runtime while enforcing `deadline` before and
+    /// after runtime startup.
+    pub(crate) fn with_runtime_until<T>(
+        &self,
+        deadline: Instant,
+        timeout: Duration,
+        f: impl FnOnce(&Node, Instant) -> Result<T, TestVmError>,
+    ) -> Result<T, TestVmError> {
+        if Instant::now() >= deadline {
+            return Err(TestVmError::CallTimeout { timeout });
+        }
+        let runtime = dreamvm_host_runtime::Vm::start_blocking(self.runtime_config())?;
+        if Instant::now() >= deadline {
+            let _ = runtime.stop_blocking();
+            return Err(TestVmError::CallTimeout { timeout });
+        }
+        let result = f(runtime.node(), deadline);
+        let _ = runtime.stop_blocking();
+        result
+    }
 }
 
-/// Argument lists accepted by [`Vm::call_typed`] and [`LiveVm::call_typed`].
-///
-/// Implemented for `()` (0-arity), 1- through 12-element tuples of [`Encode`]
-/// values, and slices, arrays, or vectors of [`OwnedTerm`].
+/// Internal encoder sink used by [`CallArgs::encode_with`] so VM- and
+/// simulation-backed callers encode arguments directly against the target
+/// runtime's atom, node, and resource tables.
 #[cfg(feature = "runtime")]
-pub trait CallArgs {
+#[doc(hidden)]
+pub trait CallArgEncoder {
+    /// Target encoded argument representation.
+    type Item;
+
+    /// Encode one argument value into [`Self::Item`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError`] when the value fails validation or encoding.
+    fn encode_arg<T: Encode>(&mut self, value: &T) -> Result<Self::Item, EncodeError>;
+}
+
+#[cfg(feature = "runtime")]
+struct OffVmCallArgEncoder;
+
+#[cfg(feature = "runtime")]
+impl CallArgEncoder for OffVmCallArgEncoder {
+    type Item = OwnedTerm;
+
+    #[inline]
+    fn encode_arg<T: Encode>(&mut self, value: &T) -> Result<OwnedTerm, EncodeError> {
+        OwnedTerm::encode(value)
+    }
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) struct NodeCallArgEncoder<'a>(pub(crate) &'a Node);
+
+#[cfg(feature = "runtime")]
+impl CallArgEncoder for NodeCallArgEncoder<'_> {
+    type Item = OwnedTerm;
+
+    #[inline]
+    fn encode_arg<T: Encode>(&mut self, value: &T) -> Result<OwnedTerm, EncodeError> {
+        self.0.encode_term(value)
+    }
+}
+
+/// Argument lists accepted by [`Vm::call_typed`], [`LiveVm::call_typed`],
+/// [`SimVm::call`] / [`SimVm::call_typed`], and
+/// [`SimCluster::call_on`] / [`SimCluster::call_typed_on`].
+///
+/// Implemented for `()` (0-arity), 1- through 12-element heterogeneous tuples
+/// of [`Encode`] values, and homogeneous slices, arrays, or vectors of
+/// [`Encode`] values (including [`OwnedTerm`] and live NIF resources).
+#[cfg(feature = "runtime")]
+pub trait CallArgs: Sized {
+    /// Encode this argument list against a runtime-bound encoder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError`] when an argument value fails validation or
+    /// encoding.
+    #[doc(hidden)]
+    fn encode_with<E: CallArgEncoder>(self, enc: &mut E) -> Result<Vec<E::Item>, EncodeError>;
+
     /// Encode this argument list into process-independent [`OwnedTerm`] values.
     ///
     /// # Errors
     ///
     /// Returns [`EncodeError`] when an argument value fails validation (such as
     /// a non-finite float).
-    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError>;
+    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+        self.encode_with(&mut OffVmCallArgEncoder)
+    }
 }
 
 #[cfg(feature = "runtime")]
 impl CallArgs for () {
     #[inline]
-    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+    fn encode_with<E: CallArgEncoder>(self, _enc: &mut E) -> Result<Vec<E::Item>, EncodeError> {
         Ok(Vec::new())
     }
 }
 
 #[cfg(feature = "runtime")]
-impl CallArgs for &[OwnedTerm] {
+impl<A: Encode> CallArgs for &[A] {
     #[inline]
-    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
-        Ok(self.to_vec())
+    fn encode_with<E: CallArgEncoder>(self, enc: &mut E) -> Result<Vec<E::Item>, EncodeError> {
+        self.iter().map(|arg| enc.encode_arg(arg)).collect()
     }
 }
 
 #[cfg(feature = "runtime")]
-impl CallArgs for Vec<OwnedTerm> {
+impl<A: Encode> CallArgs for Vec<A> {
     #[inline]
-    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
-        Ok(self)
+    fn encode_with<E: CallArgEncoder>(self, enc: &mut E) -> Result<Vec<E::Item>, EncodeError> {
+        self.iter().map(|arg| enc.encode_arg(arg)).collect()
     }
 }
 
 #[cfg(feature = "runtime")]
-impl CallArgs for &Vec<OwnedTerm> {
+impl<A: Encode> CallArgs for &Vec<A> {
     #[inline]
-    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
-        Ok(self.clone())
+    fn encode_with<E: CallArgEncoder>(self, enc: &mut E) -> Result<Vec<E::Item>, EncodeError> {
+        self.iter().map(|arg| enc.encode_arg(arg)).collect()
     }
 }
 
 #[cfg(feature = "runtime")]
-impl<const N: usize> CallArgs for [OwnedTerm; N] {
+impl<A: Encode, const N: usize> CallArgs for [A; N] {
     #[inline]
-    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
-        Ok(Vec::from(self))
+    fn encode_with<E: CallArgEncoder>(self, enc: &mut E) -> Result<Vec<E::Item>, EncodeError> {
+        self.iter().map(|arg| enc.encode_arg(arg)).collect()
     }
 }
 
 #[cfg(feature = "runtime")]
-impl<const N: usize> CallArgs for &[OwnedTerm; N] {
+impl<A: Encode, const N: usize> CallArgs for &[A; N] {
     #[inline]
-    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
-        Ok(self.to_vec())
+    fn encode_with<E: CallArgEncoder>(self, enc: &mut E) -> Result<Vec<E::Item>, EncodeError> {
+        self.iter().map(|arg| enc.encode_arg(arg)).collect()
     }
 }
 
@@ -1021,9 +1200,12 @@ macro_rules! impl_call_args_tuples {
     ($(($cap:literal: $($idx:tt => $T:ident),+)),+ $(,)?) => {
         $(
             impl<$($T: Encode),+> CallArgs for ($($T,)+) {
-                fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+                fn encode_with<E: CallArgEncoder>(
+                    self,
+                    enc: &mut E,
+                ) -> Result<Vec<E::Item>, EncodeError> {
                     let mut out = Vec::with_capacity($cap);
-                    $(out.push(OwnedTerm::encode(&self.$idx)?);)+
+                    $(out.push(enc.encode_arg(&self.$idx)?);)+
                     Ok(out)
                 }
             }
@@ -1052,7 +1234,7 @@ impl_call_args_tuples!(
 /// without lowering bytecode or literals into a discarded `CodeModule` (`CoreVm`
 /// lowers each module once when the runtime boots).
 #[cfg(feature = "runtime")]
-fn validate_and_extract_beam_module_name(bytes: &[u8]) -> Result<String, TestVmError> {
+pub(crate) fn validate_and_extract_beam_module_name(bytes: &[u8]) -> Result<String, TestVmError> {
     if bytes.starts_with(b"\x1f\x8b") {
         use std::sync::{Arc, RwLock};
         static GZIP_ATOMS: OnceLock<RwLock<Arc<dreamvm_core_word::AtomTable>>> = OnceLock::new();
@@ -1219,9 +1401,130 @@ fn validate_and_extract_beam_module_name(bytes: &[u8]) -> Result<String, TestVmE
 
 #[cfg(feature = "runtime")]
 #[derive(Hash, PartialEq, Eq)]
+struct DirTreeStamp {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    children: Vec<(std::ffi::OsString, Option<SystemTime>, Option<SystemTime>)>,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Hash, PartialEq, Eq)]
 struct CodePathCacheKey {
-    library_dirs: Vec<(PathBuf, Option<SystemTime>)>,
+    library_dirs: Vec<DirTreeStamp>,
     archives: Vec<(String, String)>,
+}
+
+#[cfg(feature = "runtime")]
+fn library_dir_tree_stamp(dir: &Path) -> DirTreeStamp {
+    let mtime = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+    let mut children = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let path = entry.path();
+            let child_mtime = entry.metadata().and_then(|m| m.modified()).ok();
+            let ebin_mtime = std::fs::metadata(path.join("ebin"))
+                .and_then(|m| m.modified())
+                .ok();
+            children.push((name, child_mtime, ebin_mtime));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    DirTreeStamp {
+        path: dir.to_path_buf(),
+        mtime,
+        children,
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn push_time_stamp(buf: &mut Vec<u8>, time: Option<SystemTime>) {
+    match time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(dur) => {
+            buf.push(1);
+            buf.extend_from_slice(&dur.as_secs().to_be_bytes());
+            buf.extend_from_slice(&dur.subsec_nanos().to_be_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn hash_ebin_entries(buf: &mut Vec<u8>, ebin: &Path) {
+    let Ok(entries) = std::fs::read_dir(ebin) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let meta = entry.metadata().ok();
+        let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+        let mtime = meta.and_then(|m| m.modified().ok());
+        files.push((name, len, mtime));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    buf.extend_from_slice(&(files.len() as u64).to_be_bytes());
+    for (name, len, mtime) in files {
+        buf.extend_from_slice(name.as_encoded_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&len.to_be_bytes());
+        push_time_stamp(buf, mtime);
+    }
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn compile_fingerprint_from_parts(
+    library_dirs: &[PathBuf],
+    archive_digests: &[(String, String)],
+    modules_digest: [u8; 32],
+    applications: &[String],
+) -> Option<[u8; 32]> {
+    if library_dirs.is_empty() && archive_digests.is_empty() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"dirs\0");
+    for dir in library_dirs {
+        buf.extend_from_slice(dir.as_os_str().as_encoded_bytes());
+        buf.push(0);
+        let stamp = library_dir_tree_stamp(dir);
+        push_time_stamp(&mut buf, stamp.mtime);
+        buf.extend_from_slice(&(stamp.children.len() as u64).to_be_bytes());
+        for (name, child_mtime, ebin_mtime) in &stamp.children {
+            buf.extend_from_slice(name.as_encoded_bytes());
+            buf.push(0);
+            push_time_stamp(&mut buf, *child_mtime);
+            push_time_stamp(&mut buf, *ebin_mtime);
+            if ebin_mtime.is_some() {
+                hash_ebin_entries(&mut buf, &dir.join(name).join("ebin"));
+            }
+        }
+        // Also capture direct `.beam`/`.app` files if `dir` itself is an ebin directory.
+        let has_direct_beam = stamp.children.iter().any(|(name, _, _)| {
+            Path::new(name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| matches!(ext, "beam" | "app"))
+        });
+        if has_direct_beam {
+            hash_ebin_entries(&mut buf, dir);
+        }
+    }
+    buf.extend_from_slice(b"archives\0");
+    for (root, sha256) in archive_digests {
+        buf.extend_from_slice(root.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(sha256.as_bytes());
+        buf.push(0);
+    }
+    buf.extend_from_slice(b"modules\0");
+    buf.extend_from_slice(&modules_digest);
+    buf.extend_from_slice(b"apps\0");
+    for app in applications {
+        buf.extend_from_slice(app.as_bytes());
+        buf.push(0);
+    }
+    Some(toolchain::sha256_chunks(&[&buf]))
 }
 
 #[cfg(feature = "runtime")]
@@ -1265,7 +1568,8 @@ pub(crate) fn compile_erl_cache_insert(key: [u8; 32], compiled: Compiled) {
 }
 
 /// The code path the OTP library directories in `library_dirs` and any
-/// [`EmbeddedArchive`]s produce, cached per `(library_dirs, mtimes, archives)`.
+/// [`EmbeddedArchive`]s produce, cached per nested directory tree stamp and
+/// embedded archive digest.
 #[cfg(feature = "runtime")]
 fn code_path(library_dirs: &[PathBuf], embedded_archives: &[EmbeddedArchive]) -> CodePath {
     if library_dirs.is_empty() && embedded_archives.is_empty() {
@@ -1274,10 +1578,7 @@ fn code_path(library_dirs: &[PathBuf], embedded_archives: &[EmbeddedArchive]) ->
     let key = CodePathCacheKey {
         library_dirs: library_dirs
             .iter()
-            .map(|dir| {
-                let mtime = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
-                (dir.clone(), mtime)
-            })
+            .map(|dir| library_dir_tree_stamp(dir))
             .collect(),
         archives: embedded_archives
             .iter()
@@ -1317,14 +1618,15 @@ fn code_path(library_dirs: &[PathBuf], embedded_archives: &[EmbeddedArchive]) ->
 
 /// Replay a committed differential oracle against a [`Vm`]'s modules.
 ///
-/// The TOML file contains a `[provenance]` table and `[[entries]]`. Each entry
-/// provides `args` plus either `expected_value` or `expected_exception`.
-/// Arguments are applied to the supplied `module:function` and the exact result
-/// term, or the exception class and reason, is compared with the entry.
+/// The TOML file contains a `[provenance]` table and at least one `[[entries]]`
+/// entry. Each entry provides `args` plus either `expected_value` or
+/// `expected_exception`. Arguments are applied to the supplied
+/// `module:function` and the exact result term, or the exception class and
+/// reason, is compared with the entry.
 ///
 /// The oracle format does not store its module or function, so callers provide
 /// both once for the entire file. All entries run in one VM with `vm`'s
-/// modules and code path.
+/// modules, code path, and started applications (`Vm::start_application`).
 ///
 /// This function reads and applies an existing oracle. It does not invoke OTP
 /// or compare the recorded provenance with a toolchain pin; generation and
@@ -1346,8 +1648,11 @@ fn code_path(library_dirs: &[PathBuf], embedded_archives: &[EmbeddedArchive]) ->
 ///
 /// Returns [`TestVmError::OracleIo`] when the file cannot be read,
 /// [`TestVmError::OracleParse`] when its TOML is invalid,
-/// [`TestVmError::OracleArg`] when an argument cannot be parsed, or
-/// [`TestVmError::BeamLoad`] when a module cannot be loaded.
+/// [`TestVmError::OracleEmpty`] when the oracle file has no `[[entries]]`,
+/// [`TestVmError::OracleArg`] when an argument cannot be parsed,
+/// [`TestVmError::BeamLoad`] when a module cannot be loaded, or
+/// [`TestVmError::Boot`] / [`TestVmError::Eval`] when starting configured
+/// applications or evaluating an entry fails.
 ///
 /// # Panics
 ///
@@ -1362,6 +1667,7 @@ pub fn replay(
 ) -> Result<(), TestVmError> {
     use harness::HarnessError;
 
+    let oracle_path = oracle_path.as_ref();
     let oracle = harness::load_oracle(oracle_path).map_err(|error| match error {
         HarnessError::OracleIo(source) => TestVmError::OracleIo(source),
         HarnessError::OracleParse(source) => TestVmError::OracleParse(source),
@@ -1370,31 +1676,92 @@ pub fn replay(
         }
     })?;
 
-    let mut replay_vm = dreamvm_host_runtime::core_vm::VmIsolate::new();
-    replay_vm.configure_code_path(code_path(&vm.library_dirs, &vm.embedded_archives));
-    for (_name, bytes) in &vm.modules {
-        replay_vm
-            .load_bytes(bytes, "staged module")
-            .map_err(|error| TestVmError::BeamLoad(error.to_string()))?;
+    if oracle.entries.is_empty() {
+        return Err(TestVmError::OracleEmpty {
+            path: oracle_path.to_path_buf(),
+        });
     }
 
-    for entry in &oracle.entries {
-        let args = entry
-            .args
-            .iter()
-            .map(|raw| {
-                harness::parse_term_notation(raw).map_err(|error| TestVmError::OracleArg {
-                    entry: entry.name.clone(),
-                    arg: raw.clone(),
-                    msg: error.to_string(),
+    let parsed_entries: Vec<(&harness::OracleEntry, Vec<erly_etf::Term>)> = oracle
+        .entries
+        .iter()
+        .map(|entry| {
+            let args = entry
+                .args
+                .iter()
+                .map(|raw| {
+                    harness::parse_term_notation(raw).map_err(|error| TestVmError::OracleArg {
+                        entry: entry.name.clone(),
+                        arg: raw.clone(),
+                        msg: error.to_string(),
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let result = replay_vm.run_scheduled_etf(module, function, &args);
-        harness::assert_matches_oracle(harness::CallResult { result }, entry);
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((entry, args))
+        })
+        .collect::<Result<Vec<_>, TestVmError>>()?;
+
+    if vm.applications.is_empty() {
+        let mut replay_vm = dreamvm_host_runtime::core_vm::VmIsolate::new();
+        replay_vm.configure_code_path(code_path(&vm.library_dirs, &vm.embedded_archives));
+        for (_name, bytes) in &vm.modules {
+            replay_vm
+                .load_bytes(bytes, "staged module")
+                .map_err(|error| TestVmError::BeamLoad(error.to_string()))?;
+        }
+
+        for (entry, args) in parsed_entries {
+            let result = replay_vm.run_scheduled_etf(module, function, &args);
+            harness::assert_matches_oracle(harness::CallResult { result }, entry);
+        }
+        return Ok(());
     }
 
-    Ok(())
+    vm.with_runtime(|node| {
+        for (entry, args) in &parsed_entries {
+            let owned_args: Vec<OwnedTerm> = args
+                .iter()
+                .map(|term| {
+                    let etf = erly_etf::encode_with_prefix(term);
+                    oracle::etf_to_owned_term(&etf)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let outcome = match node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                module,
+                function,
+                &owned_args,
+                DEFAULT_CALL_TIMEOUT,
+            ) {
+                Ok(value) => harness::ExecOutcome::Value(owned_to_etf_term(&value)?),
+                Err(EvalError::Raised { class, reason }) => harness::ExecOutcome::Exception {
+                    class: class.as_str().to_owned(),
+                    reason: owned_to_etf_term(&reason)?,
+                },
+                Err(EvalError::Undef { .. }) => harness::ExecOutcome::Exception {
+                    class: "error".to_owned(),
+                    reason: erly_etf::Term::Atom(Atom::known("undef")),
+                },
+                Err(other) => return Err(TestVmError::Eval(other)),
+            };
+            harness::assert_matches_oracle(
+                harness::CallResult {
+                    result: Ok(outcome),
+                },
+                entry,
+            );
+        }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "runtime")]
+fn owned_to_etf_term(term: &OwnedTerm) -> Result<erly_etf::Term, TestVmError> {
+    let etf_bytes = oracle::owned_term_to_etf(term)?;
+    erly_etf::decode_with_prefix(&etf_bytes).map_err(|err| {
+        TestVmError::Oracle(toolchain::OtpOracleError::Protocol(format!(
+            "decode replay result ETF: {err}"
+        )))
+    })
 }
 
 // ---------------------------------------------------------------------------

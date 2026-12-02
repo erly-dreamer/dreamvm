@@ -202,3 +202,84 @@ fn call_typed_and_owned_term_from_conversions_round_trip_ergonomically() {
         Err(TestVmError::BeamLoad(_))
     ));
 }
+
+#[test]
+fn replay_rejects_empty_entries_with_typed_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let empty_oracle = dir.path().join("empty_oracle.toml");
+    std::fs::write(
+        &empty_oracle,
+        "entries = []\n\n\
+         [provenance]\n\
+         otp_version = \"29.1.2\"\n\
+         generated_at = \"2026-07-03T00:00:00Z\"\n\
+         xtask_command = \"test\"\n",
+    )
+    .expect("write empty oracle");
+
+    let mut vm = Vm::new();
+    let loaded = vm
+        .load_beam(dreamvm_test_support::fixtures::fixture_bytes("factorial"))
+        .expect("load factorial");
+    assert_eq!(loaded.as_str(), "factorial");
+
+    let err = replay(&vm, "factorial", "fact", &empty_oracle)
+        .expect_err("empty [[entries]] oracle must fail");
+    assert!(
+        matches!(err, TestVmError::OracleEmpty { ref path } if path == &empty_oracle),
+        "expected TestVmError::OracleEmpty, got {err:?}"
+    );
+}
+
+#[test]
+fn call_with_timeout_handles_duration_max_and_zero_cleanly() {
+    let mut vm = Vm::new();
+    vm.load_beam(dreamvm_test_support::fixtures::fixture_bytes("arith"))
+        .expect("load arith");
+
+    let sum: i64 = vm
+        .call_typed_with_timeout("arith", "add", (20_i32, 22_i64), Duration::MAX)
+        .expect("Duration::MAX must not panic on checked deadline");
+    assert_eq!(sum, 42);
+
+    let zero = vm
+        .call_typed_with_timeout::<_, i64>("arith", "add", (20_i64, 22_i64), Duration::ZERO)
+        .expect_err("Duration::ZERO must return CallTimeout before boot");
+    assert!(matches!(
+        zero,
+        TestVmError::CallTimeout { timeout } if timeout == Duration::ZERO
+    ));
+}
+
+#[test]
+fn code_path_cache_detects_nested_ebin_directory_additions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let otp_root = dir.path().join("fake_otp");
+    let app_dir = otp_root.join("lib/demo-1.0");
+    let seed_ebin = otp_root.join("lib/seed-1.0/ebin");
+    std::fs::create_dir_all(&seed_ebin).expect("create seed ebin");
+    std::fs::create_dir_all(&app_dir).expect("create demo app dir without ebin yet");
+
+    // First probe caches code_path without demo-1.0/ebin.
+    let vm1 = Vm::with_otp_root(&otp_root).expect("seed-1.0/ebin makes root valid");
+    assert!(matches!(
+        vm1.call("arith", "add", &[small(1), small(2)]),
+        Err(TestVmError::Eval(EvalError::Undef { .. }))
+    ));
+
+    // Add nested `ebin` inside the already-existing `demo-1.0` dir (does NOT
+    // update `otp_root/lib` mtime!).
+    let demo_ebin = app_dir.join("ebin");
+    std::fs::create_dir_all(&demo_ebin).expect("create nested ebin dir");
+    std::fs::write(
+        demo_ebin.join("arith.beam"),
+        dreamvm_test_support::fixtures::fixture_bytes("arith"),
+    )
+    .expect("write arith.beam");
+
+    let vm2 = Vm::with_otp_root(&otp_root).expect("root remains valid");
+    let sum: i64 = vm2
+        .call_typed("arith", "add", (20_i64, 22_i64))
+        .expect("nested ebin addition must invalidate code_path cache");
+    assert_eq!(sum, 42);
+}

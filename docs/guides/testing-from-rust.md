@@ -46,7 +46,6 @@ For concise test declarations, `#[dreamvm_test::test]` injects `&mut Vm`,
 deterministic `sim` options:
 
 ```rust,no_run
-use std::time::Duration;
 use dreamvm_test::{Atom, LiveVm, OwnedTerm, SimVm, TestVmError, Vm};
 
 #[dreamvm_test::test(otp)]
@@ -59,7 +58,7 @@ fn inline_module_runs_on_otp_vm(vm: &mut Vm) -> Result<(), TestVmError> {
 
 #[dreamvm_test::test(otp)]
 fn live_vm_receives_message(vm: &mut LiveVm) -> Result<(), TestVmError> {
-    vm.eval_erl("dreamvm_test_sink ! {hello, 42}.", Duration::from_secs(2))?;
+    vm.eval_erl("dreamvm_test_sink ! {hello, 42}.")?;
     let (tag, n): (Atom, i64) = vm.assert_received();
     assert_eq!((tag.as_str(), n), ("hello", 42));
     Ok(())
@@ -69,7 +68,7 @@ fn live_vm_receives_message(vm: &mut LiveVm) -> Result<(), TestVmError> {
 fn simulated_call_is_schedule_invariant(sim: &mut SimVm) -> i64 {
     let beam = std::fs::read("tests/fixtures/factorial.beam").unwrap();
     sim.load_beam(&beam).unwrap();
-    sim.call::<i64, i64>("factorial", "fact", &[10], 500).unwrap()
+    sim.call("factorial", "fact", (10_i64,), 500).unwrap()
 }
 ```
 
@@ -152,7 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     vm.load_erl(CHECKOUT_GUARD, Duration::from_secs(10))?;
 
-    let approved = vm.eval_erl("checkout_guard:decision(100, 0).", Duration::from_secs(2))?;
+    let approved = vm.eval_erl_with_timeout("checkout_guard:decision(100, 0).", Duration::from_secs(2))?;
     assert_eq!(approved.as_portable_atom(), Some(&atom("approve")));
     Ok(())
 }
@@ -237,7 +236,7 @@ use dreamvm_test::{SimVm, assert_deterministic_across_seeds};
 let factorial_beam = std::fs::read("tests/fixtures/factorial.beam").expect("read fixture");
 let outcome = assert_deterministic_across_seeds(&[1, 2, 3], 4, |sim: &mut SimVm| {
     sim.load_beam(&factorial_beam).expect("load factorial");
-    sim.call::<i64, i64>("factorial", "fact", &[12], 500)
+    sim.call::<_, i64>("factorial", "fact", (12_i64,), 500)
         .expect("simulated fact(12)")
 });
 assert_eq!(outcome, 479_001_600);
@@ -262,7 +261,7 @@ use dreamvm_test::TestCluster;
 async fn survivors_keep_serving_when_a_node_stops() -> Result<(), Box<dyn std::error::Error>> {
     let mut cluster = TestCluster::start(["a", "b", "c"]).await?;
     cluster.kill("c").await?;
-    let name = cluster.on("a", |node| async move { node.local_name() }).await?;
+    let name = cluster.on("a", |node| async move { node.name() }).await?;
     assert!(name.as_str().starts_with("a@"));
     assert!(!cluster.is_running("c"));
     cluster.stop().await;

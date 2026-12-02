@@ -32,10 +32,18 @@ pub(crate) struct SourceCall<'a> {
 
 impl<'a> SourceCall<'a> {
     pub(crate) fn new(node: &'a Node, timeout: Duration) -> Self {
+        Self::with_deadline(node, timeout, dreamvm_core_actor::instant_after(timeout))
+    }
+
+    pub(crate) const fn with_deadline(
+        node: &'a Node,
+        timeout: Duration,
+        deadline: Instant,
+    ) -> Self {
         Self {
             node,
             timeout,
-            deadline: Instant::now() + timeout,
+            deadline,
         }
     }
 

@@ -29,18 +29,20 @@
 //!
 //! # Members
 //!
-//! Each member is a [`TestNode`]: a distribution endpoint with its own
-//! atom table, node identity table, and pid directory. [`TestCluster::on`]
-//! hands a closure that node, so a test can read `nodes()`, monitor nodes, or
-//! send to a remote pid. Bind a VM's tables with
-//! [`LocalClusterNodeConfig::tables`] to give a member a process directory the
-//! test also owns.
+//! Each member is exposed as a [`TestNode`]: a high-level handle for inspecting
+//! the node's identity, connected peers, visibility, and links without exposing
+//! low-level VM tables. [`TestCluster::on`] hands a closure that member handle,
+//! so a test can read `peers()` / `nodes(...)`, check `is_connected(...)`, or
+//! call `connect(...)` / `disconnect(...)`.
 
 use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use dreamvm_cluster::{
-    CoreDreamNode as TestNode, LocalCluster, LocalClusterConfig, LocalClusterMemberError,
-    LocalClusterNodeConfig, LocalClusterStartError,
+    CoreDreamNode, LocalCluster, LocalClusterConfig, LocalClusterMemberError,
+    LocalClusterNodeConfig, LocalClusterStartError, NodeVisibility,
 };
 use erly_symbols::NodeName;
 
@@ -95,6 +97,124 @@ pub enum TestClusterError {
     /// injection hooks are refused.
     #[error("this cluster was not constructed with the test capability")]
     CapabilityRequired,
+    /// A distribution operation initiated on a [`TestNode`] failed.
+    #[error("test cluster node operation failed: {0}")]
+    Node(String),
+}
+
+/// High-level handle to one running member of a [`TestCluster`].
+///
+/// Obtained inside [`TestCluster::on`]. Exposes node identity, peer views, and
+/// distribution link controls without leaking low-level VM table types.
+#[derive(Clone)]
+pub struct TestNode {
+    inner: Arc<CoreDreamNode>,
+}
+
+impl TestNode {
+    /// Local node name of this cluster member.
+    #[must_use]
+    pub fn name(&self) -> NodeName {
+        self.inner.local_name()
+    }
+
+    /// Current incarnation creation number of this member.
+    #[must_use]
+    pub fn creation(&self) -> u32 {
+        self.inner.creation()
+    }
+
+    /// Whether this member advertises itself as a visible distribution node.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.inner.is_visible()
+    }
+
+    /// Visible connected peer nodes (equivalent to `erlang:nodes/0`).
+    #[must_use]
+    pub fn peers(&self) -> Vec<NodeName> {
+        self.inner.nodes(NodeVisibility::Visible)
+    }
+
+    /// Nodes matching `visibility` (equivalent to `erlang:nodes/1`).
+    #[must_use]
+    pub fn nodes(&self, visibility: NodeVisibility) -> Vec<NodeName> {
+        self.inner.nodes(visibility)
+    }
+
+    /// Deduplicated union of nodes matching any category in `kinds`.
+    #[must_use]
+    pub fn nodes_list(&self, kinds: &[NodeVisibility]) -> Vec<NodeName> {
+        self.inner.nodes_list(kinds)
+    }
+
+    /// Whether this member currently has an active distribution connection to `peer`.
+    #[must_use]
+    pub fn is_connected(&self, peer: &NodeName) -> bool {
+        self.inner.is_connected(peer)
+    }
+
+    /// Number of currently active distribution connections.
+    #[must_use]
+    pub fn connection_count(&self) -> usize {
+        self.inner.connection_count()
+    }
+
+    /// Loopback socket address this member is listening on, if bound.
+    #[must_use]
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        self.inner.listen_addr()
+    }
+
+    /// Full cluster membership view observed by this member.
+    #[must_use]
+    pub fn cluster_members(&self) -> Vec<NodeName> {
+        self.inner.cluster_members()
+    }
+
+    /// Configured distribution `net_ticktime` for this member.
+    #[must_use]
+    pub fn net_ticktime(&self) -> Duration {
+        self.inner.net_ticktime()
+    }
+
+    /// Establish a distribution connection to `peer`, returning `true` when
+    /// connected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestClusterError::Node`] if the dial or handshake fails.
+    pub async fn connect(&self, peer: &NodeName) -> Result<bool, TestClusterError> {
+        self.inner
+            .connect_node(peer)
+            .await
+            .map_err(|error| TestClusterError::Node(error.to_string()))
+    }
+
+    /// Disconnect from `peer`, returning `true` if an active connection was
+    /// closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestClusterError::Node`] if disconnecting fails.
+    pub async fn disconnect(&self, peer: &NodeName) -> Result<bool, TestClusterError> {
+        self.inner
+            .disconnect_node(peer)
+            .await
+            .map_err(|error| TestClusterError::Node(error.to_string()))
+    }
+}
+
+impl std::fmt::Debug for TestNode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TestNode")
+            .field("name", &self.name())
+            .field("creation", &self.creation())
+            .field("visible", &self.is_visible())
+            .field("connections", &self.connection_count())
+            .finish()
+    }
 }
 
 impl From<LocalClusterStartError> for TestClusterError {
@@ -276,13 +396,9 @@ impl TestCluster {
     /// [`TestClusterError::UnknownMember`] when `node` does not resolve to a
     /// member, and [`TestClusterError::MemberDown`] when the member is currently
     /// down.
-    pub async fn on<'cluster, F, Fut, R>(
-        &'cluster self,
-        node: &str,
-        f: F,
-    ) -> Result<R, TestClusterError>
+    pub async fn on<F, Fut, R>(&self, node: &str, f: F) -> Result<R, TestClusterError>
     where
-        F: FnOnce(&'cluster TestNode) -> Fut,
+        F: FnOnce(TestNode) -> Fut,
         Fut: Future<Output = R>,
     {
         self.require_capability()?;
@@ -468,13 +584,14 @@ impl TestCluster {
         self.capability.ok_or(TestClusterError::CapabilityRequired)
     }
 
-    fn running_node(&self, node: &str) -> Result<&TestNode, TestClusterError> {
+    fn running_node(&self, node: &str) -> Result<TestNode, TestClusterError> {
         let name = resolve_name(node)?;
         if !self.names.contains(&name) {
             return Err(TestClusterError::UnknownMember { node: name });
         }
         self.inner
-            .node(&name)
+            .node_arc(&name)
+            .map(|inner| TestNode { inner })
             .ok_or(TestClusterError::MemberDown { node: name })
     }
 }

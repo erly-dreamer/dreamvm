@@ -8,9 +8,7 @@
 
 use dreamvm_nif::{Resource, resource, resource_info_all};
 
-use dreamvm_test::LiveVm;
-
-use dreamvm_test::{OwnedTerm, Vm};
+use dreamvm_test::{LiveVm, OwnedTerm, SimCluster, SimVm, Vm};
 
 use std::time::Duration;
 
@@ -210,4 +208,181 @@ fn resource_info_is_host_process_wide_across_vms() {
     drop(second_held);
     assert_eq!(read(&first), 0);
     assert_eq!(read(&second), 0);
+}
+
+/// `CallArgs` preserves the target runtime's `SharedColdResourceTable` context
+/// across `Vm::call_typed`, `LiveVm::call_typed`, `SimVm::call`, and
+/// `SimCluster::call_on` for both `&Resource<T>` (tuple and slice) and
+/// resource-bearing `OwnedTerm` values.
+#[test]
+fn call_args_preserve_live_resources_across_vm_live_sim_and_cluster() {
+    let beam = dreamvm_test_support::fixtures::fixture_bytes("nif_resource_fixture");
+
+    // 1. Stateless `Vm::call_typed`: `&Resource<T>` in tuple and slice decodes
+    // back to the exact same allocation while the per-call runtime is live.
+    let vm = loaded_vm();
+    let vm_ticket = Resource::new(Ticket { seat: 10 });
+    let echoed_tuple: Resource<Ticket> = vm
+        .call_typed("nif_resource_fixture", "echo", (&vm_ticket,))
+        .expect("Vm::call_typed tuple (&Resource,) must preserve live resource");
+    echoed_tuple.with_value_mut(|t| t.seat = 11).unwrap();
+    assert_eq!(vm_ticket.with_value(|t| t.seat).unwrap(), 11);
+
+    let echoed_slice: Resource<Ticket> = vm
+        .call_typed(
+            "nif_resource_fixture",
+            "echo",
+            std::slice::from_ref(&vm_ticket),
+        )
+        .expect("Vm::call_typed slice &[Resource] must preserve live resource");
+    echoed_slice.with_value_mut(|t| t.seat = 12).unwrap();
+    assert_eq!(vm_ticket.with_value(|t| t.seat).unwrap(), 12);
+
+    // 2. Persistent `LiveVm::call_typed`: `&Resource<T>` and resource-bearing
+    // `OwnedTerm` in tuple, slice, and Vec all keep the live cold handle.
+    let live = loaded_live_vm();
+    let live_ticket = Resource::new(Ticket { seat: 20 });
+    let live_tuple: Resource<Ticket> = live
+        .call_typed("nif_resource_fixture", "echo", (&live_ticket,))
+        .expect("LiveVm::call_typed tuple (&Resource,)");
+    live_tuple.with_value_mut(|t| t.seat = 21).unwrap();
+    assert_eq!(live_ticket.with_value(|t| t.seat).unwrap(), 21);
+
+    let live_slice: Resource<Ticket> = live
+        .call_typed(
+            "nif_resource_fixture",
+            "echo",
+            std::slice::from_ref(&live_ticket),
+        )
+        .expect("LiveVm::call_typed slice &[Resource]");
+    live_slice.with_value_mut(|t| t.seat = 22).unwrap();
+    assert_eq!(live_ticket.with_value(|t| t.seat).unwrap(), 22);
+
+    let live_owned: OwnedTerm = live
+        .call_typed("nif_resource_fixture", "echo", (&live_ticket,))
+        .expect("LiveVm::call_typed returns resource-bearing OwnedTerm");
+    let from_owned_tuple: Resource<Ticket> = live
+        .call_typed("nif_resource_fixture", "echo", (&live_owned,))
+        .expect("LiveVm::call_typed tuple (&OwnedTerm,) preserves live resource");
+    from_owned_tuple.with_value_mut(|t| t.seat = 23).unwrap();
+    assert_eq!(live_ticket.with_value(|t| t.seat).unwrap(), 23);
+
+    let from_owned_slice: Resource<Ticket> = live
+        .call_typed(
+            "nif_resource_fixture",
+            "echo",
+            std::slice::from_ref(&live_owned),
+        )
+        .expect("LiveVm::call_typed slice &[OwnedTerm] preserves live resource");
+    from_owned_slice.with_value_mut(|t| t.seat = 24).unwrap();
+    assert_eq!(live_ticket.with_value(|t| t.seat).unwrap(), 24);
+
+    let from_owned_vec: Resource<Ticket> = live
+        .call_typed("nif_resource_fixture", "echo", vec![live_owned.clone()])
+        .expect("LiveVm::call_typed Vec<OwnedTerm> preserves live resource");
+    from_owned_vec.with_value_mut(|t| t.seat = 25).unwrap();
+    assert_eq!(live_ticket.with_value(|t| t.seat).unwrap(), 25);
+
+    // Passing a resource-bearing OwnedTerm to a fresh stateless Vm::call_typed
+    // succeeds cleanly without MissingResourceTable (cross-VM resource degrades
+    // to a reference per isolation semantics).
+    let cross_vm_out: OwnedTerm = vm
+        .call_typed("nif_resource_fixture", "echo", (&live_owned,))
+        .expect("Vm::call_typed accepts resource-bearing OwnedTerm without encode failure");
+    assert!(
+        cross_vm_out.decode::<Resource<Ticket>>().is_err(),
+        "cross-VM resource handle must not leak into a different VM's table"
+    );
+
+    // 3. `SimVm::call`: `&Resource<T>` and resource-bearing `OwnedTerm`.
+    let mut sim = SimVm::new(2, 0xBEEF);
+    sim.load_beam(beam).expect("load fixture in SimVm");
+    let sim_ticket = Resource::new(Ticket { seat: 30 });
+    let sim_tuple: Resource<Ticket> = sim
+        .call("nif_resource_fixture", "echo", (&sim_ticket,), 500)
+        .expect("SimVm::call tuple (&Resource,)");
+    sim_tuple.with_value_mut(|t| t.seat = 31).unwrap();
+    assert_eq!(sim_ticket.with_value(|t| t.seat).unwrap(), 31);
+
+    let sim_slice: Resource<Ticket> = sim
+        .call(
+            "nif_resource_fixture",
+            "echo",
+            std::slice::from_ref(&sim_ticket),
+            500,
+        )
+        .expect("SimVm::call slice &[Resource]");
+    sim_slice.with_value_mut(|t| t.seat = 32).unwrap();
+    assert_eq!(sim_ticket.with_value(|t| t.seat).unwrap(), 32);
+
+    let sim_owned: OwnedTerm = sim
+        .call("nif_resource_fixture", "echo", (&sim_ticket,), 500)
+        .expect("SimVm::call returns resource-bearing OwnedTerm");
+    let sim_from_owned_tuple: Resource<Ticket> = sim
+        .call("nif_resource_fixture", "echo", (&sim_owned,), 500)
+        .expect("SimVm::call tuple (&OwnedTerm,) preserves live resource");
+    sim_from_owned_tuple
+        .with_value_mut(|t| t.seat = 33)
+        .unwrap();
+    assert_eq!(sim_ticket.with_value(|t| t.seat).unwrap(), 33);
+
+    let sim_from_owned_slice: Resource<Ticket> = sim
+        .call(
+            "nif_resource_fixture",
+            "echo",
+            std::slice::from_ref(&sim_owned),
+            500,
+        )
+        .expect("SimVm::call slice &[OwnedTerm] preserves live resource");
+    sim_from_owned_slice
+        .with_value_mut(|t| t.seat = 34)
+        .unwrap();
+    assert_eq!(sim_ticket.with_value(|t| t.seat).unwrap(), 34);
+
+    // 4. `SimCluster::call_on`: `&Resource<T>` and resource-bearing `OwnedTerm`.
+    let mut cluster = SimCluster::new(&["a", "b"], 2, 0xCAFE);
+    cluster.load_beam(beam).expect("load fixture in SimCluster");
+    let cluster_ticket = Resource::new(Ticket { seat: 40 });
+    let cluster_tuple: Resource<Ticket> = cluster
+        .call_on("a", "nif_resource_fixture", "echo", (&cluster_ticket,), 500)
+        .expect("SimCluster::call_on tuple (&Resource,)");
+    cluster_tuple.with_value_mut(|t| t.seat = 41).unwrap();
+    assert_eq!(cluster_ticket.with_value(|t| t.seat).unwrap(), 41);
+
+    let cluster_slice: Resource<Ticket> = cluster
+        .call_on(
+            "a",
+            "nif_resource_fixture",
+            "echo",
+            std::slice::from_ref(&cluster_ticket),
+            500,
+        )
+        .expect("SimCluster::call_on slice &[Resource]");
+    cluster_slice.with_value_mut(|t| t.seat = 42).unwrap();
+    assert_eq!(cluster_ticket.with_value(|t| t.seat).unwrap(), 42);
+
+    let cluster_owned: OwnedTerm = cluster
+        .call_on("a", "nif_resource_fixture", "echo", (&cluster_ticket,), 500)
+        .expect("SimCluster::call_on returns resource-bearing OwnedTerm");
+    let cluster_from_owned_tuple: Resource<Ticket> = cluster
+        .call_on("a", "nif_resource_fixture", "echo", (&cluster_owned,), 500)
+        .expect("SimCluster::call_on tuple (&OwnedTerm,) preserves live resource");
+    cluster_from_owned_tuple
+        .with_value_mut(|t| t.seat = 43)
+        .unwrap();
+    assert_eq!(cluster_ticket.with_value(|t| t.seat).unwrap(), 43);
+
+    let cluster_from_owned_slice: Resource<Ticket> = cluster
+        .call_on(
+            "a",
+            "nif_resource_fixture",
+            "echo",
+            std::slice::from_ref(&cluster_owned),
+            500,
+        )
+        .expect("SimCluster::call_on slice &[OwnedTerm] preserves live resource");
+    cluster_from_owned_slice
+        .with_value_mut(|t| t.seat = 44)
+        .unwrap();
+    assert_eq!(cluster_ticket.with_value(|t| t.seat).unwrap(), 44);
 }

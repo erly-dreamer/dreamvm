@@ -19,7 +19,7 @@
 //!
 //! #[dreamvm_test::test(otp)]
 //! fn with_otp_code_path(vm: &mut LiveVm) -> Result<(), dreamvm_test::TestVmError> {
-//!     let sum = vm.eval_erl("lists:sum([20, 22]).", std::time::Duration::from_secs(2))?;
+//!     let sum = vm.eval_erl("lists:sum([20, 22]).")?;
 //!     assert_eq!(sum.decode::<i64>()?, 42);
 //!     Ok(())
 //! }
@@ -27,7 +27,7 @@
 //! #[dreamvm_test::test(sim, schedulers = 4, seeds = 8)]
 //! fn schedule_invariant(sim: &mut SimVm) -> i64 {
 //!     sim.load_beam(BYTES).unwrap();
-//!     sim.call::<i64, i64>("m", "f", &[16], 10_000).unwrap()
+//!     sim.call("m", "f", (16_i64,), 10_000).unwrap()
 //! }
 //! ```
 //!
@@ -35,10 +35,9 @@
 //!
 //! - No arguments: minimal runtime (`Vm::new()`, `LiveVm::new()`, or default
 //!   simulated schedulers and seeds on `SimVm`).
-//! - `otp`: discovered OTP code path (`Vm::boot_test_otp` /
-//!   `LiveVm::boot_test_otp`).
-//! - `elixir`: discovered OTP and Elixir code path (`Vm::boot_test_elixir` /
-//!   `LiveVm::boot_test_elixir`).
+//! - `otp`: discovered OTP code path (`Vm::with_otp()` / `LiveVm::with_otp()`).
+//! - `elixir`: discovered OTP and Elixir code path (`Vm::with_elixir()` /
+//!   `LiveVm::with_elixir()`).
 //! - `sim`, `schedulers = N` (1 to 1024), `seeds = K`: deterministic
 //!   multi-seed execution on `&mut SimVm`. Return `()` for assertion-only
 //!   bodies. Any other return type must be a `Result<T, E>` (or an alias of

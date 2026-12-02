@@ -3,17 +3,33 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use dreamvm_core_code::CodeModule;
+use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+use dreamvm_core_word::AtomTable;
 use dreamvm_host_runtime::{
     CoreSimVm, DEFAULT_SLICE_REDUCTIONS, MultiNodeSimCluster, decode_from_detached,
     encode_to_detached,
 };
-use dreamvm_nif::{Decode, Encode, NifResource};
+use dreamvm_nif::{Decode, Encode, EncodeError, NifResource};
 use dreamvm_resources::core_resource::load_count;
 use erly_etf::Term as EtfTerm;
+use erly_symbols::Atom;
 
-use crate::TestVmError;
+use crate::{CallArgEncoder, CallArgs, TestVmError};
+
+struct DetachedCallArgEncoder<'a> {
+    atoms: &'a AtomTable,
+    resources: &'a SharedColdResourceTable,
+}
+
+impl CallArgEncoder for DetachedCallArgEncoder<'_> {
+    type Item = DetachedTerm;
+
+    #[inline]
+    fn encode_arg<T: Encode>(&mut self, value: &T) -> Result<Self::Item, EncodeError> {
+        encode_to_detached(value, self.atoms, Some(self.resources))
+    }
+}
 
 /// Multi-node deterministic simulation cluster stepped on a single OS thread
 /// with virtual time and programmable network partitions and link delays.
@@ -54,7 +70,8 @@ impl SimCluster {
     }
 
     /// Load a `.beam` module atomically across all simulated nodes, running its `-on_load` hook
-    /// on each node inside the active cluster simulation context (`dreamvm_sim` / `DreamVM.Sim`).
+    /// on each node inside the active cluster simulation context (`dreamvm_sim` / `DreamVM.Sim`),
+    /// and return its module name.
     ///
     /// Module publication is staged across all nodes: if decoding or `-on_load` fails on any
     /// node, staged entries on every node are rolled back so no partial installation remains.
@@ -62,18 +79,21 @@ impl SimCluster {
     /// # Errors
     ///
     /// [`TestVmError::BeamLoad`] when the image is invalid or its `-on_load` hook fails.
-    pub fn load_beam(&mut self, bytes: &[u8]) -> Result<(), TestVmError> {
+    pub fn load_beam(&mut self, bytes: &[u8]) -> Result<Atom, TestVmError> {
         self.inner
             .load_beam_on_all_nodes(bytes)
-            .map_err(TestVmError::BeamLoad)
+            .map_err(TestVmError::BeamLoad)?;
+        let name = crate::validate_and_extract_beam_module_name(bytes)?;
+        Ok(name.parse::<Atom>()?)
     }
 
-    /// Read and load a `.beam` file across all simulated nodes.
+    /// Read and load a `.beam` file across all simulated nodes, returning its
+    /// module name.
     ///
     /// # Errors
     ///
     /// [`TestVmError::BeamRead`] or [`TestVmError::BeamLoad`].
-    pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), TestVmError> {
+    pub fn load(&mut self, path: impl AsRef<Path>) -> Result<Atom, TestVmError> {
         let bytes = std::fs::read(path).map_err(TestVmError::BeamRead)?;
         self.load_beam(&bytes)
     }
@@ -191,30 +211,36 @@ impl SimCluster {
     /// Spawn `module:function(args)` on `node`, run the cluster until quiescence
     /// (up to `max_turns`), and decode the return value as `R`.
     ///
+    /// Accepts any [`CallArgs`] argument list: `()`, heterogeneous tuples such
+    /// as `("hello", 42_i64)`, or homogeneous slices/arrays/vectors `&[A]`,
+    /// `&[A; N]`, `Vec<A>`.
+    ///
     /// # Errors
     ///
     /// Returns [`TestVmError::UnknownSimNode`] when `node` is unknown,
     /// [`TestVmError::Encode`] or [`TestVmError::Decode`] for codec failures,
     /// [`TestVmError::Raised`] when the entry raises or exits abnormally, and
     /// [`TestVmError::SimDidNotFinish`] when `max_turns` elapses before completion.
-    pub fn call_on<A, R>(
+    pub fn call_on<Args, R>(
         &mut self,
         node: &str,
         module: &str,
         function: &str,
-        args: &[A],
+        args: Args,
         max_turns: usize,
     ) -> Result<R, TestVmError>
     where
-        A: Encode,
+        Args: CallArgs,
         R: for<'a> Decode<'a>,
     {
         let (idx, _) = self.resolve_node_idx_and_name(node)?;
         let encoded = {
             let sim_node = &self.inner.nodes[idx];
-            args.iter()
-                .map(|arg| encode_to_detached(arg, &sim_node.atoms, Some(&self.resources)))
-                .collect::<Result<Vec<_>, _>>()?
+            let mut encoder = DetachedCallArgEncoder {
+                atoms: &sim_node.atoms,
+                resources: &self.resources,
+            };
+            args.encode_with(&mut encoder)?
         };
         let pid = self.inner.nodes[idx].spawn_beam_mfa(module, function, &encoded);
         let _ = self
@@ -251,6 +277,29 @@ impl SimCluster {
                         .unwrap_or_else(|_| format!("{reason:?}"))
                 }),
         })
+    }
+
+    /// Typed alias for [`SimCluster::call_on`], symmetrical with
+    /// [`Vm::call_typed`](crate::Vm::call_typed),
+    /// [`LiveVm::call_typed`](crate::LiveVm::call_typed), and
+    /// [`SimVm::call_typed`].
+    ///
+    /// # Errors
+    ///
+    /// As [`SimCluster::call_on`].
+    pub fn call_typed_on<Args, R>(
+        &mut self,
+        node: &str,
+        module: &str,
+        function: &str,
+        args: Args,
+        max_turns: usize,
+    ) -> Result<R, TestVmError>
+    where
+        Args: CallArgs,
+        R: for<'a> Decode<'a>,
+    {
+        self.call_on(node, module, function, args, max_turns)
     }
 }
 
@@ -297,23 +346,32 @@ impl SimVm {
         }
     }
 
-    /// Load a `.beam` image, running its `-on_load` hook.
+    /// Load a `.beam` image, running its `-on_load` hook, and return its module
+    /// name.
     ///
     /// # Errors
     ///
     /// [`TestVmError::BeamLoad`] when the image is not a valid module.
-    pub fn load_beam(&mut self, bytes: &[u8]) -> Result<Arc<CodeModule>, TestVmError> {
-        self.sim
+    pub fn load_beam(&mut self, bytes: &[u8]) -> Result<Atom, TestVmError> {
+        let loaded = self
+            .sim
             .load_beam_bytes(bytes)
-            .map_err(|error| TestVmError::BeamLoad(format!("{error:?}")))
+            .map_err(|error| TestVmError::BeamLoad(format!("{error:?}")))?;
+        let name = self
+            .sim
+            .cluster
+            .atoms
+            .resolve(loaded.name_atom)
+            .ok_or_else(|| TestVmError::BeamLoad("missing loaded module atom".to_owned()))?;
+        Ok(name.parse::<Atom>()?)
     }
 
-    /// Read and load a `.beam` file.
+    /// Read and load a `.beam` file, returning its module name.
     ///
     /// # Errors
     ///
     /// [`TestVmError::BeamRead`] or [`TestVmError::BeamLoad`].
-    pub fn load(&mut self, path: impl AsRef<Path>) -> Result<Arc<CodeModule>, TestVmError> {
+    pub fn load(&mut self, path: impl AsRef<Path>) -> Result<Atom, TestVmError> {
         let bytes = std::fs::read(path).map_err(TestVmError::BeamRead)?;
         self.load_beam(&bytes)
     }
@@ -335,27 +393,34 @@ impl SimVm {
     /// Spawn `module:function(args)`, run up to `max_turns` turns, and decode
     /// the return value as `R`.
     ///
+    /// Accepts any [`CallArgs`] argument list: `()`, heterogeneous tuples such
+    /// as `("hello", 42_i64)`, or homogeneous slices/arrays/vectors `&[A]`,
+    /// `&[A; N]`, `Vec<A>`.
+    ///
     /// # Errors
     ///
     /// [`TestVmError::SimDidNotFinish`] when the entry has not returned within
     /// `max_turns`, [`TestVmError::Raised`] when it raised, and
     /// [`TestVmError::Encode`] or [`TestVmError::Decode`] for codec failures.
-    pub fn call<A, R>(
+    pub fn call<Args, R>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: Args,
         max_turns: usize,
     ) -> Result<R, TestVmError>
     where
-        A: Encode,
+        Args: CallArgs,
         R: for<'a> Decode<'a>,
     {
         let cluster = &mut self.sim.cluster;
-        let args = args
-            .iter()
-            .map(|arg| encode_to_detached(arg, &cluster.atoms, Some(&self.resources)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let args = {
+            let mut encoder = DetachedCallArgEncoder {
+                atoms: &cluster.atoms,
+                resources: &self.resources,
+            };
+            args.encode_with(&mut encoder)?
+        };
         let pid = cluster.spawn_beam_mfa(module, function, &args);
         let _ = self.sim.run_until_quiescent(max_turns);
         let Some(done) = self.sim.cluster.take_completed_record(pid) else {
@@ -395,6 +460,28 @@ impl SimVm {
         })
     }
 
+    /// Typed alias for [`SimVm::call`], symmetrical with
+    /// [`Vm::call_typed`](crate::Vm::call_typed),
+    /// [`LiveVm::call_typed`](crate::LiveVm::call_typed), and
+    /// [`SimCluster::call_typed_on`].
+    ///
+    /// # Errors
+    ///
+    /// As [`SimVm::call`].
+    pub fn call_typed<Args, R>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: Args,
+        max_turns: usize,
+    ) -> Result<R, TestVmError>
+    where
+        Args: CallArgs,
+        R: for<'a> Decode<'a>,
+    {
+        self.call(module, function, args, max_turns)
+    }
+
     /// Run a unit-returning simulated test across `seed_count` deterministic
     /// seeds (replaying each seed twice to catch non-determinism).
     ///
@@ -404,6 +491,7 @@ impl SimVm {
     /// # Panics
     ///
     /// Panics when `seed_count` is zero or the scenario panics.
+    #[doc(hidden)]
     pub fn boot_test(schedulers: usize, seed_count: usize, mut f: impl FnMut(&mut Self)) {
         let seeds = default_seeds(seed_count);
         assert_deterministic_across_seeds(&seeds, schedulers, |sim| f(sim));
@@ -419,6 +507,7 @@ impl SimVm {
     /// # Panics
     ///
     /// Panics when `seed_count` is zero or any two runs disagree.
+    #[doc(hidden)]
     pub fn boot_test_value<R>(
         schedulers: usize,
         seed_count: usize,
@@ -445,6 +534,7 @@ impl SimVm {
     /// # Panics
     ///
     /// Panics when `seed_count` is zero or any two `Ok` runs disagree.
+    #[doc(hidden)]
     pub fn boot_test_result<T, E>(
         schedulers: usize,
         seed_count: usize,
@@ -603,21 +693,29 @@ mod tests {
     #[test]
     fn call_consumes_completed_records_and_retires_abandoned_watches() {
         let mut sim = SimVm::new(1, 0xBEEF);
-        sim.load_beam(dreamvm_test_support::fixtures::fixture_bytes("arith"))
+        let arith_mod = sim
+            .load_beam(dreamvm_test_support::fixtures::fixture_bytes("arith"))
             .expect("load arith");
-        sim.load_beam(dreamvm_test_support::fixtures::fixture_bytes("factorial"))
+        assert_eq!(arith_mod.as_str(), "arith");
+        let fact_mod = sim
+            .load_beam(dreamvm_test_support::fixtures::fixture_bytes("factorial"))
             .expect("load factorial");
+        assert_eq!(fact_mod.as_str(), "factorial");
 
-        // Normal return must consume its completed record.
+        // Normal return (slice, array, and heterogeneous tuple) must consume its completed record.
         let sum: i64 = sim
-            .call("arith", "add", &[20_i64, 22_i64], 500)
+            .call("arith", "add", [20_i64, 22_i64].as_slice(), 500)
             .expect("arith:add succeeds");
         assert_eq!(sum, 42);
+        let sum_tuple: i64 = sim
+            .call_typed("arith", "add", (20_i32, 22_i64), 500)
+            .expect("arith:add tuple succeeds");
+        assert_eq!(sum_tuple, 42);
         assert_no_retained_completed_records(&sim);
 
         // Raised exception must also consume its completed record.
         let err = sim
-            .call::<i64, i64>("arith", "div_", &[10, 0], 500)
+            .call::<_, i64>("arith", "div_", (10_i64, 0_i64), 500)
             .expect_err("div by zero raises");
         assert!(matches!(err, TestVmError::Raised { .. }));
         assert_no_retained_completed_records(&sim);
@@ -625,7 +723,7 @@ mod tests {
         // Abandoned wait (`SimDidNotFinish`) must retire its watch so a later
         // completion does not publish a stray retained record.
         let unfinished = sim
-            .call::<i64, i64>("factorial", "fact", &[10], 0)
+            .call::<_, i64>("factorial", "fact", (10_i64,), 0)
             .expect_err("zero turns cannot finish factorial:fact(10)");
         assert!(matches!(unfinished, TestVmError::SimDidNotFinish { .. }));
         let _ = sim.run_until_quiescent(500);
@@ -636,7 +734,7 @@ mod tests {
     fn call_on_and_sim_vm_call_consume_completed_records_and_reap_timed_out_calls() {
         let mut cluster = SimCluster::new(&["a"], 1, 0xCAFE);
         let node_out: Atom = cluster
-            .call_on::<i64, Atom>("a", "erlang", "node", &[], 100)
+            .call_on("a", "erlang", "node", (), 100)
             .expect("erlang:node/0 on a@sim");
         assert_eq!(node_out.as_str(), "a@sim");
         assert_eq!(
@@ -646,7 +744,7 @@ mod tests {
         );
 
         let err = cluster
-            .call_on::<Atom, Atom>("a", "erlang", "error", &[Atom::known("boom")], 100)
+            .call_typed_on::<_, Atom>("a", "erlang", "error", (Atom::known("boom"),), 100)
             .expect_err("erlang:error(boom) raises");
         assert!(matches!(err, TestVmError::Raised { ref class, .. } if class == "error"));
         assert_eq!(
@@ -656,7 +754,7 @@ mod tests {
         );
 
         let timed_out = cluster
-            .call_on::<i64, Atom>("a", "erlang", "node", &[], 0)
+            .call_on::<_, Atom>("a", "erlang", "node", (), 0)
             .expect_err("max_turns = 0 must time out");
         assert!(matches!(
             timed_out,
@@ -675,7 +773,7 @@ mod tests {
 
         let mut sim = SimVm::new(1, 0xCAFE);
         let sum: i64 = sim
-            .call("erlang", "+", &[20_i64, 22_i64], 100)
+            .call("erlang", "+", [20_i64, 22_i64], 100)
             .expect("erlang:+/2");
         assert_eq!(sum, 42);
         assert_eq!(
@@ -684,7 +782,7 @@ mod tests {
             "SimVm::call must also consume completed records"
         );
         let sim_timeout = sim
-            .call::<i64, i64>("erlang", "+", &[1_i64, 2_i64], 0)
+            .call::<_, i64>("erlang", "+", (1_i64, 2_i64), 0)
             .expect_err("SimVm::call max_turns = 0");
         assert!(matches!(
             sim_timeout,

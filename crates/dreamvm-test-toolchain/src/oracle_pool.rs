@@ -15,11 +15,11 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::bounded::{BoundedChild, spawn_bounded};
+use crate::bounded::{BoundedChild, try_spawn_bounded};
 use crate::sha256::sha256_chunks;
 use crate::{OtpInstallation, OtpToolchainError, PINNED_OTP_VERSION, scrubbed_erl};
 
@@ -35,6 +35,10 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const OP_EVAL_ERL: u8 = 1;
 const OP_APPLY_ETF: u8 = 2;
 const OP_COMPILE_ERL: u8 = 3;
+const OP_APPLY_ETF_ENV: u8 = 4;
+const OP_EVAL_ERL_ENV: u8 = 5;
+
+const ETF_VERSION_MAGIC: u8 = 131;
 
 const RES_OK_VALUE: u8 = 0;
 const RES_RAISED: u8 = 1;
@@ -292,8 +296,38 @@ impl OtpOraclePool {
         payload.push(OP_EVAL_ERL);
         payload.extend_from_slice(expr.as_bytes());
 
-        let reply = self.round_trip(&payload, timeout)?;
-        parse_eval_reply(&reply)
+        self.round_trip_with(&payload, timeout, true, parse_eval_reply)
+    }
+
+    /// Evaluate an Erlang expression sequence (ending with `.`) with temporary
+    /// modules, extra code-path directories, and optional started OTP
+    /// applications on a canonical C-BEAM worker.
+    ///
+    /// When `applications` is non-empty, the worker is retired after replying
+    /// so started application state never leaks into subsequent pooled calls.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::eval_erl`], plus [`OtpOracleError::Protocol`] if an extra
+    /// code path is not valid UTF-8 or a requested application fails to start.
+    pub fn eval_erl_with_env(
+        &self,
+        beams: &[(&str, &[u8])],
+        code_paths: &[&Path],
+        applications: &[&str],
+        expr: &str,
+        timeout: Duration,
+    ) -> Result<OtpOracleOutcome, OtpOracleError> {
+        if beams.is_empty() && code_paths.is_empty() && applications.is_empty() {
+            return self.eval_erl(expr, timeout);
+        }
+        let mut payload = Vec::with_capacity(64 + expr.len());
+        payload.push(OP_EVAL_ERL_ENV);
+        push_env_prefix(&mut payload, code_paths, applications, beams)?;
+        push_bytes(&mut payload, expr.as_bytes(), "expression")?;
+
+        let reusable = applications.is_empty();
+        self.round_trip_with(&payload, timeout, reusable, parse_eval_reply)
     }
 
     /// Load any supplied `(module_name, beam_bytes)` images onto a canonical
@@ -328,8 +362,46 @@ impl OtpOraclePool {
             push_bytes(&mut payload, arg, "ETF argument")?;
         }
 
-        let reply = self.round_trip(&payload, timeout)?;
-        parse_eval_reply(&reply)
+        self.round_trip_with(&payload, timeout, true, parse_eval_reply)
+    }
+
+    /// Like [`Self::apply_etf`], additionally forwarding extra code-path
+    /// directories and OTP applications to start before evaluating
+    /// `module:function(Args)`.
+    ///
+    /// When `applications` is non-empty, the worker is retired after replying
+    /// so started application state never leaks into subsequent pooled calls.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply_etf`], plus [`OtpOracleError::Protocol`] if an extra
+    /// code path is not valid UTF-8 or a requested application fails to start.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_etf_with_env(
+        &self,
+        beams: &[(&str, &[u8])],
+        code_paths: &[&Path],
+        applications: &[&str],
+        module: &str,
+        function: &str,
+        args_etf: &[Vec<u8>],
+        timeout: Duration,
+    ) -> Result<OtpOracleOutcome, OtpOracleError> {
+        if code_paths.is_empty() && applications.is_empty() {
+            return self.apply_etf(beams, module, function, args_etf, timeout);
+        }
+        let mut payload = Vec::with_capacity(96);
+        payload.push(OP_APPLY_ETF_ENV);
+        push_env_prefix(&mut payload, code_paths, applications, beams)?;
+        push_bytes(&mut payload, module.as_bytes(), "module name")?;
+        push_bytes(&mut payload, function.as_bytes(), "function name")?;
+        push_u32(&mut payload, args_etf.len(), "argument count")?;
+        for arg in args_etf {
+            push_bytes(&mut payload, arg, "ETF argument")?;
+        }
+
+        let reusable = applications.is_empty();
+        self.round_trip_with(&payload, timeout, reusable, parse_eval_reply)
     }
 
     /// Compile inline Erlang module source through C BEAM's `erl_scan`,
@@ -369,8 +441,7 @@ impl OtpOraclePool {
         payload.push(OP_COMPILE_ERL);
         payload.extend_from_slice(source.as_bytes());
 
-        let reply = self.round_trip(&payload, timeout)?;
-        let compiled = parse_compile_reply(&reply)?;
+        let compiled = self.round_trip_with(&payload, timeout, true, parse_compile_reply)?;
         self.compile_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -378,30 +449,41 @@ impl OtpOraclePool {
         Ok(compiled)
     }
 
-    fn round_trip(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, OtpOracleError> {
-        let mut checked = self.checkout(timeout)?;
-        let deadline = Instant::now() + timeout;
-        let result = exchange_frame(&mut checked.worker_mut().stream, payload, deadline, timeout);
-        match result {
-            Ok(reply) => {
-                // Only protocol-corrupt frames discard the worker; valid
-                // application replies (values, exceptions, syntax/compile
-                // diagnostics) leave the worker clean and reusable.
-                if reply.is_empty() {
-                    return Err(OtpOracleError::Protocol("empty reply frame".to_owned()));
-                }
-                checked.return_healthy();
-                Ok(reply)
-            }
-            Err(error) => {
-                // Dropping `checked` kills and reaps the wedged/broken worker.
-                Err(error)
-            }
+    fn round_trip_with<T>(
+        &self,
+        payload: &[u8],
+        timeout: Duration,
+        reusable_after_ok: bool,
+        parse: impl FnOnce(&[u8]) -> Result<T, OtpOracleError>,
+    ) -> Result<T, OtpOracleError> {
+        let deadline = checked_deadline(timeout);
+        let mut checked = self.checkout(deadline, timeout)?;
+        let reply = exchange_frame(&mut checked.worker_mut().stream, payload, deadline, timeout)?;
+        if reply.is_empty() {
+            // Dropping `checked` kills and reaps the broken worker.
+            return Err(OtpOracleError::Protocol("empty reply frame".to_owned()));
         }
+        let parsed = parse(&reply);
+        match &parsed {
+            // Only return the worker after reply framing and validation succeed
+            // (or for clean application-level syntax/compile diagnostics).
+            // Protocol errors, timeouts, I/O errors, or stateful app runs
+            // discard the worker so subsequent requests get a clean BEAM node.
+            Ok(_) | Err(OtpOracleError::Syntax(_)) | Err(OtpOracleError::Compile(_))
+                if reusable_after_ok =>
+            {
+                checked.return_healthy();
+            }
+            _ => {}
+        }
+        parsed
     }
 
-    fn checkout(&self, wait_timeout: Duration) -> Result<CheckedOutWorker<'_>, OtpOracleError> {
-        let deadline = Instant::now() + wait_timeout;
+    fn checkout(
+        &self,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<CheckedOutWorker<'_>, OtpOracleError> {
         let reservation = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
@@ -421,9 +503,7 @@ impl OtpOraclePool {
                 }
                 let now = Instant::now();
                 if now >= deadline {
-                    return Err(OtpOracleError::Timeout {
-                        timeout: wait_timeout,
-                    });
+                    return Err(OtpOracleError::Timeout { timeout });
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 let (next_guard, _) = self
@@ -434,11 +514,15 @@ impl OtpOraclePool {
             }
         };
 
-        let worker = self.spawn_worker()?;
+        let worker = self.spawn_worker(deadline, timeout)?;
         Ok(reservation.into_checked_out(worker))
     }
 
-    fn spawn_worker(&self) -> Result<OracleWorker, OtpOracleError> {
+    fn spawn_worker(
+        &self,
+        request_deadline: Instant,
+        timeout: Duration,
+    ) -> Result<OracleWorker, OtpOracleError> {
         let listener =
             TcpListener::bind("127.0.0.1:0").map_err(|err| OtpOracleError::WorkerStartup {
                 detail: format!("bind loopback listener: {err}"),
@@ -465,9 +549,13 @@ impl OtpOraclePool {
             "-eval",
             &script,
         ]);
-        let mut child = spawn_bounded(&mut cmd);
+        let mut child =
+            try_spawn_bounded(&mut cmd).map_err(|err| OtpOracleError::WorkerStartup {
+                detail: format!("spawn oracle erl ({}): {err}", self.erl.display()),
+            })?;
 
-        let deadline = Instant::now() + WORKER_BOOT_TIMEOUT;
+        let boot_deadline = checked_deadline(WORKER_BOOT_TIMEOUT);
+        let effective_deadline = boot_deadline.min(request_deadline);
         let stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -482,7 +570,11 @@ impl OtpOraclePool {
                             ),
                         });
                     }
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= effective_deadline {
+                        if now >= request_deadline && request_deadline < boot_deadline {
+                            return Err(OtpOracleError::Timeout { timeout });
+                        }
                         let run = child.wait(Duration::from_millis(200));
                         return Err(OtpOracleError::WorkerStartup {
                             detail: format!(
@@ -519,6 +611,14 @@ impl OtpOraclePool {
     }
 }
 
+fn checked_deadline(timeout: Duration) -> Instant {
+    const FOREVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .or_else(|| now.checked_add(FOREVER))
+        .expect("the monotonic clock represents a century ahead")
+}
+
 fn default_max_workers() -> usize {
     std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -536,6 +636,34 @@ fn push_u32(buf: &mut Vec<u8>, value: usize, label: &str) -> Result<(), OtpOracl
 fn push_bytes(buf: &mut Vec<u8>, bytes: &[u8], label: &str) -> Result<(), OtpOracleError> {
     push_u32(buf, bytes.len(), label)?;
     buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn push_env_prefix(
+    buf: &mut Vec<u8>,
+    code_paths: &[&Path],
+    applications: &[&str],
+    beams: &[(&str, &[u8])],
+) -> Result<(), OtpOracleError> {
+    push_u32(buf, code_paths.len(), "code path count")?;
+    for path in code_paths {
+        let utf8 = path.to_str().ok_or_else(|| {
+            OtpOracleError::Protocol(format!(
+                "oracle code path is not valid UTF-8: {}",
+                path.display()
+            ))
+        })?;
+        push_bytes(buf, utf8.as_bytes(), "code path")?;
+    }
+    push_u32(buf, applications.len(), "application count")?;
+    for app in applications {
+        push_bytes(buf, app.as_bytes(), "application name")?;
+    }
+    push_u32(buf, beams.len(), "beam module count")?;
+    for (name, bytes) in beams {
+        push_bytes(buf, name.as_bytes(), "beam module name")?;
+        push_bytes(buf, bytes, "beam module bytes")?;
+    }
     Ok(())
 }
 
@@ -633,7 +761,14 @@ fn parse_eval_reply(reply: &[u8]) -> Result<OtpOracleOutcome, OtpOracleError> {
         .split_first()
         .ok_or_else(|| OtpOracleError::Protocol("empty reply frame".to_owned()))?;
     match tag {
-        RES_OK_VALUE => Ok(OtpOracleOutcome::Value(rest.to_vec())),
+        RES_OK_VALUE => {
+            if rest.first() != Some(&ETF_VERSION_MAGIC) {
+                return Err(OtpOracleError::Protocol(
+                    "invalid ETF v131 magic in value reply frame".to_owned(),
+                ));
+            }
+            Ok(OtpOracleOutcome::Value(rest.to_vec()))
+        }
         RES_RAISED => {
             if rest.len() < 2 {
                 return Err(OtpOracleError::Protocol(
@@ -650,8 +785,21 @@ fn parse_eval_reply(reply: &[u8]) -> Result<OtpOracleOutcome, OtpOracleError> {
             let class = String::from_utf8(body[..class_len].to_vec()).map_err(|err| {
                 OtpOracleError::Protocol(format!("non-UTF-8 exception class: {err}"))
             })?;
-            let reason_etf = body[class_len..].to_vec();
-            Ok(OtpOracleOutcome::Raised { class, reason_etf })
+            if !matches!(class.as_str(), "error" | "exit" | "throw") {
+                return Err(OtpOracleError::Protocol(format!(
+                    "unexpected exception class `{class}` in reply frame"
+                )));
+            }
+            let reason_etf = &body[class_len..];
+            if reason_etf.first() != Some(&ETF_VERSION_MAGIC) {
+                return Err(OtpOracleError::Protocol(
+                    "invalid ETF v131 magic in raised-exception reason".to_owned(),
+                ));
+            }
+            Ok(OtpOracleOutcome::Raised {
+                class,
+                reason_etf: reason_etf.to_vec(),
+            })
         }
         RES_SYNTAX_ERR => Err(OtpOracleError::Syntax(
             String::from_utf8_lossy(rest).into_owned(),
@@ -689,8 +837,21 @@ fn parse_compile_reply(reply: &[u8]) -> Result<OtpCompiledModule, OtpOracleError
             let module = String::from_utf8(body[..mod_len].to_vec()).map_err(|err| {
                 OtpOracleError::Protocol(format!("non-UTF-8 compiled module name: {err}"))
             })?;
-            let bytes = body[mod_len..].to_vec();
-            Ok(OtpCompiledModule { module, bytes })
+            if module.is_empty() {
+                return Err(OtpOracleError::Protocol(
+                    "empty module name in compile-ok frame".to_owned(),
+                ));
+            }
+            let bytes = &body[mod_len..];
+            if bytes.len() < 12 || &bytes[0..4] != b"FOR1" || &bytes[8..12] != b"BEAM" {
+                return Err(OtpOracleError::Protocol(
+                    "invalid BEAM container in compile-ok frame".to_owned(),
+                ));
+            }
+            Ok(OtpCompiledModule {
+                module,
+                bytes: bytes.to_vec(),
+            })
         }
         RES_SYNTAX_ERR => Err(OtpOracleError::Syntax(
             String::from_utf8_lossy(rest).into_owned(),
@@ -737,6 +898,11 @@ ParseForms = fun PF([], Acc) -> {{ok, lists:reverse(Acc)}};
         end
 end,
 ReadBytes = fun(<<Len:32/big, Data:Len/binary, Rest/binary>>) -> {{Data, Rest}} end,
+ReadStrings = fun RS(0, Bin, Acc) -> {{lists:reverse(Acc), Bin}};
+    RS(N, Bin, Acc) ->
+        {{StrBin, Bin1}} = ReadBytes(Bin),
+        RS(N - 1, Bin1, [StrBin | Acc])
+end,
 ReadBeams = fun RB(0, Bin, Acc) -> {{lists:reverse(Acc), Bin}};
     RB(N, Bin, Acc) ->
         {{Name, Bin1}} = ReadBytes(Bin),
@@ -764,6 +930,67 @@ RunIsolated = fun(Fun) ->
             Res;
         {{'DOWN', Ref, process, Pid, Reason}} ->
             {{raised, <<"exit">>, erlang:term_to_binary(Reason, [deterministic])}}
+    end
+end,
+WithEnv = fun(PathBins, AppBins, Beams, BodyFun) ->
+    OrigPath = code:get_path(),
+    ExtraPaths = [P || P <- [unicode:characters_to_list(B) || B <- PathBins], not lists:member(P, OrigPath)],
+    lists:foreach(fun(P) -> code:add_pathz(P) end, ExtraPaths),
+    PreLoaded = case ExtraPaths of
+        [] -> [];
+        _ -> [M || {{M, _}} <- code:all_loaded()]
+    end,
+    LoadRes = lists:foldl(fun
+        ({{NameBin, CodeBin}}, {{ok, Loaded}}) ->
+            ModAtom = binary_to_atom(NameBin, utf8),
+            code:purge(ModAtom),
+            code:delete(ModAtom),
+            code:purge(ModAtom),
+            case code:load_binary(ModAtom, atom_to_list(ModAtom) ++ ".beam", CodeBin) of
+                {{module, ModAtom}} -> {{ok, [ModAtom | Loaded]}};
+                {{error, Err}} -> {{error, {{Err, Loaded}}}}
+            end;
+        (_, Err) -> Err
+    end, {{ok, []}}, Beams),
+    Cleanup = fun(Loaded) ->
+        lists:foreach(fun(M) -> code:purge(M), code:delete(M), code:purge(M) end, Loaded),
+        case ExtraPaths of
+            [] -> ok;
+            _ ->
+                lists:foreach(fun({{M, _}}) ->
+                    case lists:member(M, PreLoaded) orelse code:is_sticky(M) of
+                        true -> ok;
+                        false -> code:purge(M), code:delete(M), code:purge(M)
+                    end
+                end, code:all_loaded()),
+                code:set_path(OrigPath)
+        end
+    end,
+    case LoadRes of
+        {{ok, Loaded}} ->
+            AppRes = lists:foldl(fun
+                (AppBin, ok) ->
+                    AppAtom = binary_to_atom(AppBin, utf8),
+                    case application:ensure_all_started(AppAtom) of
+                        {{ok, _}} -> ok;
+                        {{error, Reason}} -> {{error, {{AppAtom, Reason}}}}
+                    end;
+                (_, Err) -> Err
+            end, ok, AppBins),
+            case AppRes of
+                ok ->
+                    Out = BodyFun(),
+                    Cleanup(Loaded),
+                    Out;
+                {{error, {{AppAtom, Reason}}}} ->
+                    Cleanup(Loaded),
+                    Msg = unicode:characters_to_binary(io_lib:format("application:ensure_all_started(~p) failed: ~p", [AppAtom, Reason])),
+                    {{proto_err, Msg}}
+            end;
+        {{error, {{Err, Loaded}}}} ->
+            Cleanup(Loaded),
+            Msg = unicode:characters_to_binary(io_lib:format("code:load_binary failed: ~p", [Err])),
+            {{proto_err, Msg}}
     end
 end,
 SendOutcome = fun
@@ -843,6 +1070,49 @@ Loop = fun L() ->
                     ok = gen_tcp:send(Sock, <<3, (FmtInfo(Info))/binary>>)
             end,
             L();
+        {{ok, <<4, PathCount:32/big, E0/binary>>}} ->
+            {{PathBins, E1}} = ReadStrings(PathCount, E0, []),
+            <<AppCount:32/big, E2/binary>> = E1,
+            {{AppBins, E3}} = ReadStrings(AppCount, E2, []),
+            <<BeamCount:32/big, E4/binary>> = E3,
+            {{Beams, E5}} = ReadBeams(BeamCount, E4, []),
+            {{ModBin, E6}} = ReadBytes(E5),
+            {{FunBin, E7}} = ReadBytes(E6),
+            <<ArgCount:32/big, E8/binary>> = E7,
+            {{Args, <<>>}} = ReadArgs(ArgCount, E8, []),
+            case WithEnv(PathBins, AppBins, Beams, fun() ->
+                Mod = binary_to_atom(ModBin, utf8),
+                Fun = binary_to_atom(FunBin, utf8),
+                {{outcome, RunIsolated(fun() -> apply(Mod, Fun, Args) end)}}
+            end) of
+                {{outcome, Res}} -> ok = SendOutcome(Res);
+                {{proto_err, Msg}} -> ok = gen_tcp:send(Sock, <<5, Msg/binary>>)
+            end,
+            L();
+        {{ok, <<5, PathCount:32/big, E0/binary>>}} ->
+            {{PathBins, E1}} = ReadStrings(PathCount, E0, []),
+            <<AppCount:32/big, E2/binary>> = E1,
+            {{AppBins, E3}} = ReadStrings(AppCount, E2, []),
+            <<BeamCount:32/big, E4/binary>> = E3,
+            {{Beams, E5}} = ReadBeams(BeamCount, E4, []),
+            {{SrcBin, <<>>}} = ReadBytes(E5),
+            case erl_scan:string(unicode:characters_to_list(SrcBin)) of
+                {{ok, Ts, _}} ->
+                    case erl_parse:parse_exprs(Ts) of
+                        {{ok, Exprs}} ->
+                            case WithEnv(PathBins, AppBins, Beams, fun() ->
+                                {{outcome, RunIsolated(fun() -> {{value, V, _}} = erl_eval:exprs(Exprs, []), V end)}}
+                            end) of
+                                {{outcome, Res}} -> ok = SendOutcome(Res);
+                                {{proto_err, Msg}} -> ok = gen_tcp:send(Sock, <<5, Msg/binary>>)
+                            end;
+                        {{error, Info}} ->
+                            ok = gen_tcp:send(Sock, <<3, (FmtInfo(Info))/binary>>)
+                    end;
+                {{error, Info, _}} ->
+                    ok = gen_tcp:send(Sock, <<3, (FmtInfo(Info))/binary>>)
+            end,
+            L();
         {{ok, _Unknown}} ->
             ok = gen_tcp:send(Sock, <<5, "unknown opcode">>),
             L();
@@ -853,4 +1123,184 @@ end,
 Loop().
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn checked_deadline_handles_duration_max_without_panicking() {
+        let deadline = checked_deadline(Duration::MAX);
+        assert!(deadline > Instant::now());
+    }
+
+    #[test]
+    fn spawn_worker_propagates_missing_binary_as_worker_startup_error() {
+        let pool = OtpOraclePool {
+            erl: PathBuf::from("/nonexistent/dreamvm-missing-erl-binary"),
+            max_workers: 1,
+            state: Mutex::new(PoolState::default()),
+            cv: Condvar::new(),
+            compile_cache: Mutex::new(HashMap::new()),
+        };
+        let err = pool
+            .eval_erl("1 + 1.", Duration::from_secs(2))
+            .expect_err("missing erl executable must return WorkerStartup error, not panic");
+        assert!(
+            matches!(err, OtpOracleError::WorkerStartup { ref detail } if detail.contains("spawn oracle erl")),
+            "expected WorkerStartup, got {err:?}"
+        );
+        // Reservation must be released cleanly on spawn failure.
+        let guard = pool.state.lock().unwrap();
+        assert_eq!(guard.in_use, 0);
+        assert!(guard.idle.is_empty());
+    }
+
+    #[test]
+    fn corrupt_reply_discards_worker_instead_of_returning_it_to_pool() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock worker");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept client");
+            let mut hdr = [0u8; 4];
+            sock.read_exact(&mut hdr).expect("read req hdr");
+            let req_len = u32::from_be_bytes(hdr) as usize;
+            let mut req = vec![0u8; req_len];
+            sock.read_exact(&mut req).expect("read req body");
+            // Reply with RES_OK_VALUE but bogus non-ETF payload (magic != 131).
+            let bad_reply = [RES_OK_VALUE, 0x00, 0xFF];
+            let len = (bad_reply.len() as u32).to_be_bytes();
+            sock.write_all(&len).unwrap();
+            sock.write_all(&bad_reply).unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).expect("connect mock worker");
+        let mut sleep_cmd = Command::new("/bin/sh");
+        sleep_cmd.args(["-c", "sleep 30"]);
+        let child = try_spawn_bounded(&mut sleep_cmd).expect("spawn dummy child");
+
+        let pool = OtpOraclePool {
+            erl: PathBuf::from("/nonexistent/should-not-spawn"),
+            max_workers: 1,
+            state: Mutex::new(PoolState {
+                idle: vec![OracleWorker {
+                    stream,
+                    _child: child,
+                }],
+                in_use: 0,
+            }),
+            cv: Condvar::new(),
+            compile_cache: Mutex::new(HashMap::new()),
+        };
+
+        let err = pool
+            .eval_erl("1 + 1.", Duration::from_secs(2))
+            .expect_err("corrupt reply frame must return Protocol error");
+        assert!(
+            matches!(err, OtpOracleError::Protocol(_)),
+            "expected Protocol error, got {err:?}"
+        );
+        server.join().expect("mock server thread finishes");
+
+        let guard = pool.state.lock().unwrap();
+        assert_eq!(guard.in_use, 0, "worker slot must be released");
+        assert!(
+            guard.idle.is_empty(),
+            "corrupted worker must be discarded, not returned to idle pool"
+        );
+    }
+
+    #[test]
+    fn single_deadline_spans_checkout_wait_and_round_trip() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock worker");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept client");
+            let mut hdr = [0u8; 4];
+            if sock.read_exact(&mut hdr).is_err() {
+                return;
+            }
+            let req_len = u32::from_be_bytes(hdr) as usize;
+            let mut req = vec![0u8; req_len];
+            if sock.read_exact(&mut req).is_err() {
+                return;
+            }
+            // Hold the reply longer than the remaining post-checkout budget.
+            std::thread::sleep(Duration::from_millis(250));
+            let ok_reply = [RES_OK_VALUE, ETF_VERSION_MAGIC, 97, 1];
+            let len = (ok_reply.len() as u32).to_be_bytes();
+            let _ = sock.write_all(&len);
+            let _ = sock.write_all(&ok_reply);
+        });
+
+        let stream = TcpStream::connect(addr).expect("connect mock worker");
+        let mut sleep_cmd = Command::new("/bin/sh");
+        sleep_cmd.args(["-c", "sleep 30"]);
+        let child = try_spawn_bounded(&mut sleep_cmd).expect("spawn dummy child");
+
+        // Start with the single slot occupied (`in_use = 1`, `idle = []`),
+        // then release the worker after 120 ms while the caller has a 200 ms
+        // total timeout. A fresh 200 ms post-checkout timeout would wait up to
+        // ~320 ms and succeed; a shared deadline times out near 200 ms.
+        let pool = std::sync::Arc::new(OtpOraclePool {
+            erl: PathBuf::from("/nonexistent/should-not-spawn"),
+            max_workers: 1,
+            state: Mutex::new(PoolState {
+                idle: Vec::new(),
+                in_use: 1,
+            }),
+            cv: Condvar::new(),
+            compile_cache: Mutex::new(HashMap::new()),
+        });
+
+        let pool_release = std::sync::Arc::clone(&pool);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let mut guard = pool_release.state.lock().unwrap();
+            guard.idle.push(OracleWorker {
+                stream,
+                _child: child,
+            });
+            guard.in_use = 0;
+            pool_release.cv.notify_one();
+        });
+
+        let started = Instant::now();
+        let err = pool
+            .eval_erl("1.", Duration::from_millis(200))
+            .expect_err("shared checkout + round_trip deadline must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, OtpOracleError::Timeout { timeout } if timeout == Duration::from_millis(200)),
+            "expected Timeout(200ms), got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "total elapsed {elapsed:?} should track the shared 200 ms deadline"
+        );
+        releaser.join().expect("releaser joins");
+        server.join().expect("mock server joins");
+    }
+
+    #[test]
+    fn parse_replies_validate_etf_and_beam_framing() {
+        assert!(matches!(
+            parse_eval_reply(&[RES_OK_VALUE, 0x01]),
+            Err(OtpOracleError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_eval_reply(&[RES_RAISED, 0, 5, b'b', b'o', b'g', b'u', b's', 131, 97, 1]),
+            Err(OtpOracleError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_eval_reply(&[RES_RAISED, 0, 5, b'e', b'r', b'r', b'o', b'r', 0x00]),
+            Err(OtpOracleError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_compile_reply(&[RES_COMPILE_OK, 0, 1, b'm', b'N', b'O', b'P', b'E']),
+            Err(OtpOracleError::Protocol(_))
+        ));
+    }
 }

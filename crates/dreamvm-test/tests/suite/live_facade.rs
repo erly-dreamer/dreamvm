@@ -167,4 +167,69 @@ fn kill_removes_a_process_so_messages_no_longer_reach_it() {
         node.whereis("dreamvm_test_sink").is_none(),
         "the killed sink's registered name is released"
     );
+
+    // Killing an already-dead local process on a still-running VM is an OTP no-op,
+    // never a false SchedulerStopped error.
+    vm.kill(&vm.sink_pid())
+        .expect("killing an already-dead local PID must succeed as a no-op");
+}
+
+#[test]
+fn kill_rejects_mismatched_creation_even_on_same_node_name() {
+    let vm = LiveVm::new();
+    let sink = vm.sink_pid();
+    let stale_creation = sink.creation().wrapping_add(1);
+    let foreign_incarnation = dreamvm_test::Pid::new(
+        sink.node().clone(),
+        sink.id(),
+        sink.serial(),
+        stale_creation,
+    );
+    let err = vm
+        .kill(&foreign_incarnation)
+        .expect_err("PID with mismatched creation must be rejected");
+    assert!(
+        matches!(err, TestVmError::NotLocalPid(ref pid) if pid == &foreign_incarnation),
+        "expected NotLocalPid for mismatched creation, got {err:?}"
+    );
+}
+
+#[test]
+fn live_vm_untyped_call_load_and_checked_deadlines_work() {
+    let vm = LiveVm::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let beam_path = dir.path().join("arith.beam");
+    std::fs::write(
+        &beam_path,
+        dreamvm_test_support::fixtures::fixture_bytes("arith"),
+    )
+    .expect("write arith.beam");
+
+    let loaded = vm.load(&beam_path).expect("LiveVm::load from file");
+    assert_eq!(loaded.as_str(), "arith");
+
+    let sum = vm
+        .call(
+            "arith",
+            "add",
+            &[
+                dreamvm_test::OwnedTerm::from_i64(20),
+                dreamvm_test::OwnedTerm::from_i64(22),
+            ],
+        )
+        .expect("LiveVm::call");
+    assert_eq!(sum.decode::<i64>().unwrap(), 42);
+
+    let max_sum: i64 = vm
+        .call_typed_with_timeout("arith", "add", (19_i32, 23_i64), Duration::MAX)
+        .expect("Duration::MAX must not panic");
+    assert_eq!(max_sum, 42);
+
+    let zero_timeout = vm
+        .call_with_timeout("arith", "add", &[], Duration::ZERO)
+        .expect_err("Duration::ZERO must time out");
+    assert!(matches!(
+        zero_timeout,
+        TestVmError::CallTimeout { timeout } if timeout == Duration::ZERO
+    ));
 }

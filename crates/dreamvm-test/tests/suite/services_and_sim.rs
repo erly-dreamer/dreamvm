@@ -280,7 +280,8 @@ fn owner_bound_resource_survives_its_owner_and_is_released_once() {
         assert_eq!(live_resource_count::<TrackedResource>(), 1);
 
         drop(received);
-        let _ = live.drain_resource_finalizers();
+        let stats: dreamvm_test::FinalizerDrainStats = live.drain_resource_finalizers();
+        assert_eq!(stats.panicked_destructors, 0);
         assert_eq!(live.stop(), ShutdownOutcome::Drained);
     });
 
@@ -292,7 +293,7 @@ fn sim_vm_replays_deterministically_across_seeds() {
     let factorial = dreamvm_test_support::fixtures::fixture_bytes("factorial");
     let arith = dreamvm_test_support::fixtures::fixture_bytes("arith");
 
-    let outcome = assert_deterministic_across_seeds(
+    let outcome: i64 = assert_deterministic_across_seeds(
         &[0xCAFE_0001, 0xCAFE_0002, 0xCAFE_0003],
         4,
         |sim: &mut SimVm| {
@@ -301,9 +302,9 @@ fn sim_vm_replays_deterministically_across_seeds() {
             sim.advance_timers_to(50);
 
             let f12: i64 = sim
-                .call("factorial", "fact", &[12_i64], 500)
+                .call("factorial", "fact", [12_i64], 500)
                 .expect("simulated fact(12)");
-            sim.call::<i64, i64>("arith", "mul", &[f12, 2], 500)
+            sim.call_typed("arith", "mul", (f12, 2_i64), 500)
                 .expect("simulated mul")
         },
     );
@@ -318,7 +319,7 @@ fn sim_vm_reports_a_raised_exception() {
         .expect("load arith");
 
     let err = sim
-        .call::<i64, i64>("arith", "div_", &[10, 0], 500)
+        .call::<_, i64>("arith", "div_", (10_i64, 0_i64), 500)
         .expect_err("division by zero raises");
     assert!(
         matches!(&err, TestVmError::Raised { class, reason } if class == "error" && reason == "badarith"),
@@ -338,7 +339,7 @@ fn sim_vm_renders_a_compound_raised_reason() {
     let reason = OwnedTerm::encode(&(Atom::known("badmatch"), (1..=8).collect::<Vec<i64>>()))
         .expect("encode a compound reason");
     let err = sim
-        .call::<OwnedTerm, i64>("exceptions", "raise_error", &[reason], 500)
+        .call::<_, i64>("exceptions", "raise_error", (reason,), 500)
         .expect_err("a raised compound reason fails the call");
     let TestVmError::Raised { class, reason } = &err else {
         panic!("expected a raised error, got {err:?}")
@@ -374,7 +375,7 @@ fn sim_cluster_rejects_failed_on_load_and_leaves_exports_uncallable() {
     );
 
     let call_err = cluster
-        .call_on::<i64, Atom>("a", "on_load_refused", "hello", &[], 500)
+        .call_on::<_, Atom>("a", "on_load_refused", "hello", (), 500)
         .expect_err("refused module must not publish callable exports");
     assert!(
         matches!(&call_err, TestVmError::Raised { class, reason } if class == "error" && reason.contains("undef")),
@@ -394,7 +395,7 @@ fn sim_cluster_rejects_failed_on_load_and_leaves_exports_uncallable() {
     );
     for node in ["a", "b"] {
         let undef_err = cluster
-            .call_on::<i64, i64>(node, "sim_on_load_partial_fail", "answer", &[], 500)
+            .call_on::<_, i64>(node, "sim_on_load_partial_fail", "answer", (), 500)
             .expect_err("rolled-back module must not be callable on any node");
         assert!(
             matches!(&undef_err, TestVmError::Raised { class, reason } if class == "error" && reason.contains("undef")),
@@ -406,14 +407,15 @@ fn sim_cluster_rejects_failed_on_load_and_leaves_exports_uncallable() {
 #[test]
 fn sim_cluster_runs_on_load_inside_active_cluster_simulation() {
     let mut cluster = SimCluster::new(&["a", "b"], 2, 0xABCD_5678);
-    cluster
+    let mod_atom = cluster
         .load_beam(dreamvm_test_support::fixtures::fixture_bytes(
             "sim_on_load_active",
         ))
         .expect("on_load calling dreamvm_sim:is_active/0 and node_names/0 must succeed");
+    assert_eq!(mod_atom.as_str(), "sim_on_load_active");
 
     let on_a: (Atom, Atom, bool) = cluster
-        .call_on::<i64, (Atom, Atom, bool)>("a", "sim_on_load_active", "probe", &[], 500)
+        .call_on("a", "sim_on_load_active", "probe", (), 500)
         .expect("probe on a");
     assert_eq!(
         on_a,
@@ -421,7 +423,7 @@ fn sim_cluster_runs_on_load_inside_active_cluster_simulation() {
     );
 
     let on_b: (Atom, Atom, bool) = cluster
-        .call_on::<i64, (Atom, Atom, bool)>("b", "sim_on_load_active", "probe", &[], 500)
+        .call_typed_on("b", "sim_on_load_active", "probe", (), 500)
         .expect("probe on b");
     assert_eq!(
         on_b,
@@ -446,7 +448,7 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
 
     // 1. Normal return on short node name `"a"` and `"b@sim"`:
     let sum: i64 = cluster
-        .call_on("a", "arith", "add", &[19_i64, 23_i64], 500)
+        .call_on("a", "arith", "add", [19_i64, 23_i64], 500)
         .expect("arith:add on a");
     assert_eq!(sum, 42);
 
@@ -454,7 +456,7 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
     let compound = OwnedTerm::encode(&(Atom::known("badmatch"), vec![10_i64, 20, 30, 40, 50]))
         .expect("encode compound reason");
     let raised = cluster
-        .call_on::<OwnedTerm, i64>("b", "exceptions", "raise_error", &[compound], 500)
+        .call_on::<_, i64>("b", "exceptions", "raise_error", (compound,), 500)
         .expect_err("compound raise_error must return TestVmError::Raised");
     let TestVmError::Raised { class, reason } = &raised else {
         panic!("expected TestVmError::Raised, got {raised:?}");
@@ -468,7 +470,7 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
 
     // 3. Unknown node names fail loudly on `call_on` and network controls:
     assert!(matches!(
-        cluster.call_on::<i64, i64>("typo_node", "arith", "add", &[1, 2], 100),
+        cluster.call_on::<_, i64>("typo_node", "arith", "add", (1_i64, 2_i64), 100),
         Err(TestVmError::UnknownSimNode(ref n)) if n == "typo_node"
     ));
     assert!(matches!(
@@ -488,21 +490,19 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
         Err(TestVmError::UnknownSimNode(ref n)) if n == "missing"
     ));
 
-    // 4. Cross-node messaging, short-name `partition`, `reset_link`, and `heal_network`:
+    // 4. Cross-node messaging with heterogeneous tuple CallArgs, short-name `partition`,
+    //    `reset_link`, and `heal_network`:
     let started: Atom = cluster
-        .call_on::<i64, Atom>("b", "sim_cluster_contract", "start_responder", &[], 500)
+        .call_on("b", "sim_cluster_contract", "start_responder", (), 500)
         .expect("start_responder on b");
     assert_eq!(started.as_str(), "ok");
 
     let ok_ping: (Atom, Atom, i64) = cluster
-        .call_on(
+        .call_typed_on(
             "a",
             "sim_cluster_contract",
             "ping_peer",
-            &[
-                OwnedTerm::encode(&Atom::known("b@sim")).unwrap(),
-                OwnedTerm::encode(&1_i64).unwrap(),
-            ],
+            (Atom::known("b@sim"), 1_i64),
             2_000,
         )
         .expect("connected ping_peer");
@@ -531,10 +531,7 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
             "a",
             "sim_cluster_contract",
             "ping_peer",
-            &[
-                OwnedTerm::encode(&Atom::known("b@sim")).unwrap(),
-                OwnedTerm::encode(&2_i64).unwrap(),
-            ],
+            (Atom::known("b@sim"), 2_i64),
             5_000,
         )
         .expect("partitioned ping_peer times out cleanly in virtual time");
@@ -550,10 +547,7 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
             "a",
             "sim_cluster_contract",
             "ping_peer",
-            &[
-                OwnedTerm::encode(&Atom::known("b@sim")).unwrap(),
-                OwnedTerm::encode(&3_i64).unwrap(),
-            ],
+            (Atom::known("b@sim"), 3_i64),
             5_000,
         )
         .expect("healed ping_peer");
@@ -569,7 +563,7 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
             "a",
             "sim_cluster_contract",
             "wait_virtual_timer",
-            &[25_i64],
+            (25_i64,),
             2_000,
         )
         .expect("wait_virtual_timer completes in virtual time");
@@ -578,11 +572,11 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
 
     // 6. `SimDidNotFinish` reaps the timed-out call actor so later simulation steps do not run
     //    an orphaned call:
-    let timed_out = cluster.call_on::<i64, Atom>(
+    let timed_out = cluster.call_on::<_, Atom>(
         "a",
         "sim_cluster_contract",
         "wait_virtual_timer",
-        &[250_i64],
+        (250_i64,),
         0,
     );
     assert!(
@@ -609,15 +603,15 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
         .expect("load sim_cluster_contract on multi_domain");
     assert_eq!(multi_domain.node_names(), ["a@one", "a@two", "n1@sim"]);
     assert!(matches!(
-        multi_domain.call_on::<i64, Atom>("a", "erlang", "node", &[], 100),
+        multi_domain.call_on::<_, Atom>("a", "erlang", "node", (), 100),
         Err(TestVmError::UnknownSimNode(ref n)) if n == "a"
     ));
     let n1_self: Atom = multi_domain
-        .call_on::<i64, Atom>("n1", "erlang", "node", &[], 100)
+        .call_on("n1", "erlang", "node", (), 100)
         .expect("bare n1 normalizes to n1@sim");
     assert_eq!(n1_self.as_str(), "n1@sim");
     let started_two: Atom = multi_domain
-        .call_on::<i64, Atom>("a@two", "sim_cluster_contract", "start_responder", &[], 500)
+        .call_on("a@two", "sim_cluster_contract", "start_responder", (), 500)
         .expect("start_responder on a@two");
     assert_eq!(started_two.as_str(), "ok");
     let ping_two: (Atom, Atom, i64) = multi_domain
@@ -625,10 +619,7 @@ fn sim_cluster_call_on_partition_reset_link_heal_and_timers_work_with_short_name
             "a@one",
             "sim_cluster_contract",
             "ping_peer",
-            &[
-                OwnedTerm::encode(&Atom::known("a@two")).unwrap(),
-                OwnedTerm::encode(&99_i64).unwrap(),
-            ],
+            (Atom::known("a@two"), 99_i64),
             2_000,
         )
         .expect("a@one pings a@two without colliding");

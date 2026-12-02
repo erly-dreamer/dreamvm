@@ -350,7 +350,7 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
         .expect("start typed adder stub");
 
     let registered = vm
-        .eval_erl("erlang:whereis(adder).", Duration::from_secs(2))
+        .eval_erl_with_timeout("erlang:whereis(adder).", Duration::from_secs(2))
         .expect("the native server is registered in the live VM");
     assert_eq!(
         registered.decode::<Pid>().ok(),
@@ -359,10 +359,7 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
     );
 
     let sum = vm
-        .eval_erl(
-            "gen_server:call(adder, {add, 2, 40}).",
-            Duration::from_secs(2),
-        )
+        .eval_erl("gen_server:call(adder, {add, 2, 40}).")
         .expect("inline gen_server:call into the Rust server");
     assert_small(&sum, 42);
 }
@@ -386,7 +383,7 @@ fn live_vm_loads_an_inline_compiled_module() {
     assert_eq!(compiled.module, "adder");
 
     let v = vm
-        .eval_erl("adder:twice(21).", Duration::from_secs(2))
+        .eval_erl_with_timeout("adder:twice(21).", Duration::from_secs(2))
         .expect("call it from the VM");
     assert_small(&v, 42);
 }
@@ -443,7 +440,7 @@ fn erlang_load_module_returns_the_module_tuple() {
 
     // And the module is genuinely callable afterwards.
     assert_small(
-        &vm.eval_erl("adder:add(1, 2).", Duration::from_secs(2))
+        &vm.eval_erl_with_timeout("adder:add(1, 2).", Duration::from_secs(2))
             .expect("call"),
         3,
     );
@@ -529,7 +526,7 @@ fn inline_elixir_gen_server_calls_a_native_rust_server() {
         .expect("start typed adder stub");
 
     let sum = vm
-        .eval_ex(
+        .eval_ex_with_timeout(
             "GenServer.call(:adder, {:add, 2, 40})",
             Duration::from_secs(2),
         )
@@ -551,13 +548,171 @@ fn elixir_module_definition_runs_with_the_elixir_application_started() {
         Err(e) => panic!("{e}"),
     };
 
-    vm.eval_ex(
+    vm.eval_ex_with_timeout(
         "defmodule Probe do\n  def go, do: :ok\nend",
         Duration::from_secs(10),
     )
     .expect("defmodule with the elixir application started");
     let result = vm
-        .eval_ex("Probe.go()", Duration::from_secs(2))
+        .eval_ex("Probe.go()")
         .expect("the defined module is callable");
     assert_eq!(result.decode::<Atom>().unwrap().as_str(), "ok");
+}
+
+#[test]
+fn live_vm_compile_erl_invalidates_cache_on_direct_node_code_path_and_load_mutations() {
+    let compiler_vm = vm_or_skip!();
+
+    let pt_src = "\
+        -module(live_cache_pt).\n\
+        -export([parse_transform/2]).\n\
+        parse_transform(Forms, _Options) ->\n\
+            Val = try live_cache_helper:value() catch error:undef -> 10 end,\n\
+            [rewrite(F, Val) || F <- Forms].\n\
+        rewrite({function, L, val, 0, [{clause, CL, [], [], [_]}]}, Val) ->\n\
+            {function, L, val, 0, [{clause, CL, [], [], [{integer, CL, Val}]}]};\n\
+        rewrite(Other, _Val) -> Other.\n";
+    let pt_v30_src = "\
+        -module(live_cache_pt).\n\
+        -export([parse_transform/2]).\n\
+        parse_transform(Forms, _Options) -> [rewrite(F) || F <- Forms].\n\
+        rewrite({function, L, val, 0, [{clause, CL, [], [], [_]}]}) ->\n\
+            {function, L, val, 0, [{clause, CL, [], [], [{integer, CL, 30}]}]};\n\
+        rewrite(Other) -> Other.\n";
+    let helper_v20_src = "\
+        -module(live_cache_helper).\n\
+        -export([value/0]).\n\
+        value() -> 20.\n";
+    let target_src = "\
+        -module(live_cache_target).\n\
+        -compile({parse_transform, live_cache_pt}).\n\
+        -export([val/0]).\n\
+        val() -> 1.\n";
+
+    let pt = compiler_vm
+        .compile_erl(pt_src)
+        .expect("compile parse_transform");
+    let pt_v30 = compiler_vm
+        .compile_erl(pt_v30_src)
+        .expect("compile replacement parse_transform");
+    let helper_v20 = compiler_vm
+        .compile_erl(helper_v20_src)
+        .expect("compile helper v20");
+
+    let dir_v20 = tempfile::tempdir().expect("tempdir v20");
+    let ebin_v20 = dir_v20.path().join("helper_app-1.0").join("ebin");
+    std::fs::create_dir_all(&ebin_v20).expect("create v20 ebin");
+    std::fs::write(ebin_v20.join("live_cache_helper.beam"), &helper_v20.bytes)
+        .expect("write helper beam");
+
+    let make_staged_vm = || {
+        let mut vm = Vm::with_otp().expect("OTP root available");
+        vm.load_beam(&pt.bytes).expect("stage parse_transform");
+        vm
+    };
+
+    // Warm the shared compile_erl cache for (otp + staged pt, target_src) -> 10.
+    let mut warm_vm = make_staged_vm();
+    let warm_compiled = warm_vm
+        .load_erl(target_src)
+        .expect("warm compile without helper on path");
+    assert_eq!(
+        warm_vm
+            .call_typed::<_, i64>("live_cache_target", "val", ())
+            .expect("warm target returns fallback value"),
+        10
+    );
+
+    // 1. Direct `live.node().code_path()` mutation (`add_patha`) must bypass
+    // the warm cache and compile against the newly added helper directory.
+    let live_path_mut =
+        LiveVm::start(make_staged_vm()).expect("start live VM for code_path mutation");
+    {
+        let code_path = live_path_mut
+            .node()
+            .code_path()
+            .expect("live VM has code_path");
+        code_path
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .add_patha(ebin_v20.clone());
+    }
+    let compiled_after_path = live_path_mut
+        .compile_erl(target_src, Duration::from_secs(30))
+        .expect("compile_erl after direct code_path mutation");
+    assert_ne!(
+        compiled_after_path.bytes, warm_compiled.bytes,
+        "direct code_path mutation must not return stale cached bytes"
+    );
+    live_path_mut
+        .load_beam(&compiled_after_path.bytes)
+        .expect("load compiled target");
+    assert_eq!(
+        live_path_mut
+            .call_typed::<_, i64>("live_cache_target", "val", ())
+            .expect("target compiled after add_patha must see live_cache_helper"),
+        20
+    );
+
+    // 2. Direct `live.node().load_beam_bytes(...)` loading a new module must
+    // bypass the warm cache and compile against the newly loaded helper.
+    let live_load_mut =
+        LiveVm::start(make_staged_vm()).expect("start live VM for direct load_beam_bytes mutation");
+    live_load_mut
+        .node()
+        .load_beam_bytes(&helper_v20.bytes)
+        .expect("load helper directly on node");
+    let compiled_after_load = live_load_mut
+        .compile_erl(target_src, Duration::from_secs(30))
+        .expect("compile_erl after direct node load_beam_bytes");
+    assert_ne!(
+        compiled_after_load.bytes, warm_compiled.bytes,
+        "direct node load_beam_bytes must not return stale cached bytes"
+    );
+    live_load_mut
+        .load_beam(&compiled_after_load.bytes)
+        .expect("load compiled target");
+    assert_eq!(
+        live_load_mut
+            .call_typed::<_, i64>("live_cache_target", "val", ())
+            .expect("target compiled after direct load_beam_bytes must see helper"),
+        20
+    );
+
+    // 3. Direct `live.node().load_beam_bytes(...)` replacing an already-staged
+    // module must also bypass the warm cache.
+    let live_replace_mut =
+        LiveVm::start(make_staged_vm()).expect("start live VM for staged module replacement");
+    live_replace_mut
+        .node()
+        .load_beam_bytes(&pt_v30.bytes)
+        .expect("replace staged parse transform directly on node");
+    let compiled_after_replace = live_replace_mut
+        .compile_erl(target_src, Duration::from_secs(30))
+        .expect("compile_erl after replacing staged module via node");
+    assert_ne!(
+        compiled_after_replace.bytes, warm_compiled.bytes,
+        "direct replacement of a staged module must not return stale cached bytes"
+    );
+    live_replace_mut
+        .load_beam(&compiled_after_replace.bytes)
+        .expect("load compiled target");
+    assert_eq!(
+        live_replace_mut
+            .call_typed::<_, i64>("live_cache_target", "val", ())
+            .expect("target compiled after staged module replacement must use v30"),
+        30
+    );
+
+    // 4. Repeated `live.compile_erl` without external mutation stays consistent.
+    let live_repeat =
+        LiveVm::start(make_staged_vm()).expect("start live VM for repeated compile_erl");
+    let first = live_repeat
+        .compile_erl(target_src, Duration::from_secs(30))
+        .expect("first compile_erl");
+    let second = live_repeat
+        .compile_erl(target_src, Duration::from_secs(30))
+        .expect("second compile_erl");
+    assert_eq!(first.bytes, warm_compiled.bytes);
+    assert_eq!(second.bytes, warm_compiled.bytes);
 }

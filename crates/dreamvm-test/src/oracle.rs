@@ -6,6 +6,8 @@
 //! arguments on DREAM and on the pinned canonical C BEAM in parallelizable,
 //! millisecond-latency loopback IPC calls.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -183,14 +185,57 @@ impl OtpOracle {
         args: &[OwnedTerm],
         timeout: Duration,
     ) -> Result<OracleCallOutcome, TestVmError> {
+        self.apply_with_env(beams, &[], &[], module, function, args, timeout)
+    }
+
+    /// Like [`Self::apply`], also forwarding extra code-path `ebin` directories
+    /// and OTP applications to start on the C-BEAM oracle worker.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_with_env(
+        &self,
+        beams: &[(&str, &[u8])],
+        code_paths: &[&Path],
+        applications: &[&str],
+        module: &str,
+        function: &str,
+        args: &[OwnedTerm],
+        timeout: Duration,
+    ) -> Result<OracleCallOutcome, TestVmError> {
         let args_etf = args
             .iter()
             .map(owned_term_to_etf)
             .collect::<Result<Vec<_>, _>>()?;
-        let raw = self
-            .pool
-            .as_pool()
-            .apply_etf(beams, module, function, &args_etf, timeout)?;
+        let raw = self.pool.as_pool().apply_etf_with_env(
+            beams,
+            code_paths,
+            applications,
+            module,
+            function,
+            &args_etf,
+            timeout,
+        )?;
+        decode_oracle_outcome(raw)
+    }
+
+    pub(crate) fn eval_erl_with_env(
+        &self,
+        beams: &[(&str, &[u8])],
+        code_paths: &[&Path],
+        applications: &[&str],
+        expr: &str,
+        timeout: Duration,
+    ) -> Result<OracleCallOutcome, TestVmError> {
+        let raw = self.pool.as_pool().eval_erl_with_env(
+            beams,
+            code_paths,
+            applications,
+            expr,
+            timeout,
+        )?;
         decode_oracle_outcome(raw)
     }
 }
@@ -200,8 +245,10 @@ impl Vm {
     /// oracle, returning both outcomes without panicking on mismatch.
     ///
     /// Modules loaded into this [`Vm`] via [`Vm::load`], [`Vm::load_beam`], or
-    /// [`Vm::load_erl`] are also loaded temporarily into the oracle worker for
-    /// the duration of the call.
+    /// [`Vm::load_erl`], along with configured library directories, embedded
+    /// archives, and started applications, are forwarded to the oracle worker
+    /// for the duration of the call so both runtimes evaluate under the same
+    /// environment.
     ///
     /// # Errors
     ///
@@ -242,12 +289,16 @@ impl Vm {
         };
 
         let oracle = OtpOracle::global()?;
+        let staged = self.stage_oracle_env()?;
+        let code_paths: Vec<&Path> = staged.code_paths.iter().map(PathBuf::as_path).collect();
+        let apps: Vec<&str> = self.applications.iter().map(String::as_str).collect();
         let beams: Vec<(&str, &[u8])> = self
             .modules
             .iter()
             .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
             .collect();
-        let otp = oracle.apply(&beams, module, function, args, timeout)?;
+        let otp =
+            oracle.apply_with_env(&beams, &code_paths, &apps, module, function, args, timeout)?;
 
         Ok(DifferentialOutcome { dream, otp })
     }
@@ -322,8 +373,10 @@ impl Vm {
         erl_expr: &str,
         timeout: Duration,
     ) -> Result<DifferentialOutcome, TestVmError> {
-        let dream = match self.with_runtime(|node| {
-            crate::source::SourceCall::new(node, timeout).eval_erl(erl_expr, &[])
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        let dream = match self.with_runtime_until(deadline, timeout, |node, deadline| {
+            crate::source::SourceCall::with_deadline(node, timeout, deadline)
+                .eval_erl(erl_expr, &[])
         }) {
             Ok(value) => OracleCallOutcome::Value(value),
             Err(TestVmError::Eval(EvalError::Raised { class, reason })) => {
@@ -335,9 +388,108 @@ impl Vm {
             },
             Err(other) => return Err(other),
         };
-        let otp = OtpOracle::global()?.eval_erl(erl_expr, timeout)?;
+        let oracle = OtpOracle::global()?;
+        let staged = self.stage_oracle_env()?;
+        let code_paths: Vec<&Path> = staged.code_paths.iter().map(PathBuf::as_path).collect();
+        let apps: Vec<&str> = self.applications.iter().map(String::as_str).collect();
+        let beams: Vec<(&str, &[u8])> = self
+            .modules
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let otp = oracle.eval_erl_with_env(&beams, &code_paths, &apps, erl_expr, timeout)?;
         Ok(DifferentialOutcome { dream, otp })
     }
+
+    fn stage_oracle_env(&self) -> Result<StagedOracleEnv, TestVmError> {
+        let mut code_paths = Vec::new();
+        for dir in &self.library_dirs {
+            collect_library_ebin_dirs(dir, &mut code_paths);
+        }
+        let mut temp_root = None;
+        if !self.embedded_archives.is_empty() {
+            static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "dreamvm_oracle_stage_{}_{}",
+                std::process::id(),
+                seq
+            ));
+            std::fs::create_dir_all(&root)
+                .map_err(|err| TestVmError::Oracle(crate::toolchain::OtpOracleError::Io(err)))?;
+            let guard = TempDirGuard(root.clone());
+            for (idx, archive) in self.embedded_archives.iter().enumerate() {
+                let arc_root = root.join(format!("arc_{idx}"));
+                let virtual_root = archive.root().trim_end_matches('/');
+                for virtual_ebin in archive.lib_ebin_dirs() {
+                    let v_str = virtual_ebin.to_string_lossy();
+                    let rel = v_str
+                        .strip_prefix(virtual_root)
+                        .unwrap_or(&v_str)
+                        .trim_start_matches('/');
+                    let host_ebin = arc_root.join(rel);
+                    std::fs::create_dir_all(&host_ebin).map_err(|err| {
+                        TestVmError::Oracle(crate::toolchain::OtpOracleError::Io(err))
+                    })?;
+                    if let Some(entries) = archive.list_dir(&virtual_ebin) {
+                        for entry in entries {
+                            let v_file = virtual_ebin.join(&entry);
+                            if let Some(bytes) = archive.read_file(&v_file) {
+                                std::fs::write(host_ebin.join(&entry), bytes).map_err(|err| {
+                                    TestVmError::Oracle(crate::toolchain::OtpOracleError::Io(err))
+                                })?;
+                            }
+                        }
+                    }
+                    code_paths.push(host_ebin);
+                }
+            }
+            temp_root = Some(guard);
+        }
+        Ok(StagedOracleEnv {
+            code_paths,
+            _temp_root: temp_root,
+        })
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct StagedOracleEnv {
+    code_paths: Vec<PathBuf>,
+    _temp_root: Option<TempDirGuard>,
+}
+
+fn collect_library_ebin_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    let mut has_direct_beam_or_app = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let ebin = path.join("ebin");
+            if ebin.is_dir() {
+                subdirs.push(ebin);
+            }
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && matches!(ext, "beam" | "app")
+        {
+            has_direct_beam_or_app = true;
+        }
+    }
+    subdirs.sort();
+    if has_direct_beam_or_app {
+        out.push(dir.to_path_buf());
+    }
+    out.extend(subdirs);
 }
 
 fn decode_oracle_outcome(raw: OtpOracleOutcome) -> Result<OracleCallOutcome, TestVmError> {
@@ -410,7 +562,7 @@ impl OracleTables {
     }
 }
 
-fn owned_term_to_etf(term: &OwnedTerm) -> Result<Vec<u8>, TestVmError> {
+pub(crate) fn owned_term_to_etf(term: &OwnedTerm) -> Result<Vec<u8>, TestVmError> {
     let (atoms, nodes, local_node, local) = OracleTables::shared();
     let slab = encode_to_detached_slab_with_node(
         term,
@@ -440,7 +592,7 @@ fn owned_term_to_etf(term: &OwnedTerm) -> Result<Vec<u8>, TestVmError> {
     })
 }
 
-fn etf_to_owned_term(bytes: &[u8]) -> Result<OwnedTerm, TestVmError> {
+pub(crate) fn etf_to_owned_term(bytes: &[u8]) -> Result<OwnedTerm, TestVmError> {
     let (atoms, nodes, local_node, local) = OracleTables::shared();
     let (slab, consumed) = decode_etf_v131_to_detached(
         bytes,

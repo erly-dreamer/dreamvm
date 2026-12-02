@@ -13,16 +13,17 @@ fn macro_default_live_vm_delivers_sink_message(vm: &mut LiveVm) -> Result<(), Te
 fn macro_sim_unit_return_runs_across_seeds(sim: &mut SimVm) {
     sim.load_beam(dreamvm_test_support::fixtures::fixture_bytes("arith"))
         .expect("load arith");
-    let sum: i64 = sim.call("arith", "add", &[20_i64, 22_i64], 500).unwrap();
+    let sum: i64 = sim.call("arith", "add", [20_i64, 22_i64], 500).unwrap();
     assert_eq!(sum, 42);
 }
 
 #[dreamvm_test::test(sim, value, schedulers = 4, seeds = 4)]
 fn macro_sim_value_return_checks_cross_seed_equality(sim: &mut SimVm) -> i64 {
-    sim.load_beam(dreamvm_test_support::fixtures::fixture_bytes("factorial"))
+    let loaded = sim
+        .load_beam(dreamvm_test_support::fixtures::fixture_bytes("factorial"))
         .expect("load factorial");
-    sim.call::<i64, i64>("factorial", "fact", &[10], 500)
-        .unwrap()
+    assert_eq!(loaded.as_str(), "factorial");
+    sim.call("factorial", "fact", (10_i64,), 500).unwrap()
 }
 
 #[dreamvm_test::test(sim, value, schedulers = 1, seeds = 2)]
@@ -38,7 +39,7 @@ fn macro_sim_result_return_propagates_err_and_checks_ok(
     sim: &mut SimVm,
 ) -> Result<i64, TestVmError> {
     sim.load_beam(dreamvm_test_support::fixtures::fixture_bytes("factorial"))?;
-    sim.call::<i64, i64>("factorial", "fact", &[8], 500)
+    sim.call_typed("factorial", "fact", (8_i64,), 500)
 }
 
 #[test]

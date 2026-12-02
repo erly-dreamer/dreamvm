@@ -83,7 +83,7 @@ async fn kill_and_restart_reforms_the_mesh_under_a_stable_identity() {
 
     // A hook against the downed member is a typed error, not a torn read.
     let down = cluster
-        .on("b", |member| async move { member.local_name().clone() })
+        .on("b", |member| async move { member.name() })
         .await
         .expect_err("b is down");
     assert!(matches!(down, TestClusterError::MemberDown { .. }));
@@ -92,11 +92,15 @@ async fn kill_and_restart_reforms_the_mesh_under_a_stable_identity() {
     // it rejoin with the same identity.
     cluster.restart("b").await.expect("b restarts and rejoins");
     assert!(cluster.is_running("b"));
-    let name = cluster
-        .on("b", |member| async move { member.local_name().clone() })
+    let (name, is_visible, peers) = cluster
+        .on("b", |member| async move {
+            (member.name(), member.is_visible(), member.peers())
+        })
         .await
         .expect("b is running again");
     assert_eq!(name.as_str(), "b@127.0.0.1");
+    assert!(is_visible);
+    assert_eq!(peers.len(), 2);
     await_view(&cluster, "a", &["b@127.0.0.1", "c@127.0.0.1"]).await;
     await_view(&cluster, "b", &["a@127.0.0.1", "c@127.0.0.1"]).await;
     await_view(&cluster, "c", &["a@127.0.0.1", "b@127.0.0.1"]).await;
@@ -180,7 +184,7 @@ async fn a_capability_off_cluster_refuses_every_hook() {
     assert!(!cluster.has_test_capability());
 
     let on_err = cluster
-        .on("solo", |member| async move { member.local_name().clone() })
+        .on("solo", |member| async move { member.name() })
         .await
         .expect_err("on() is gated");
     assert!(matches!(on_err, TestClusterError::CapabilityRequired));
