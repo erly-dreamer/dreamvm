@@ -944,7 +944,6 @@ name = "dreamvm-cluster"
 version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-actor",
- "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "erly-dist",

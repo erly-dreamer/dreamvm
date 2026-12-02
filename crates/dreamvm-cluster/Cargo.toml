@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
-description = "Plaintext, TLS, and multi-stream QUIC Erlang distribution, node coordination, EPMD leasing, and 2PC code reload for DREAM"
+description = "Plaintext, TLS, and multi-stream QUIC Erlang distribution, node coordination, and EPMD leasing for DREAM"
 
 [features]
 default = ["distribution", "tls", "grains"]
@@ -20,9 +20,6 @@ quic = [
     "tls",
     "erly-dist/quic",
 ]
-beam-reload = [
-    "dep:dreamvm-core-code",
-]
 grains = [
     "dep:erly-etf",
 ]
@@ -32,7 +29,6 @@ dist-quic = ["quic"]
 
 [dependencies]
 dreamvm-core-actor = { path = "../dreamvm-core-actor", version = "0.1.0-dev", default-features = false, features = ["native-processes"] }
-dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
 erly-dist = { workspace = true, features = ["tokio"] }

@@ -23,6 +23,17 @@ pub(crate) fn saturating_deadline(base: std::time::Instant, delta: Duration) -> 
         .unwrap_or(base)
 }
 
+/// Add `delta` to Tokio `base`, clamping at [`MAX_DEADLINE_HORIZON`] if the sum
+/// would exceed the platform `Instant` ceiling.
+pub(crate) fn saturating_tokio_deadline(
+    base: ::tokio::time::Instant,
+    delta: Duration,
+) -> ::tokio::time::Instant {
+    base.checked_add(delta)
+        .or_else(|| base.checked_add(MAX_DEADLINE_HORIZON))
+        .unwrap_or(base)
+}
+
 /// Whether `delta` can be added to both `std::time::Instant` (`now`) and
 /// `tokio::time::Instant::now()` without overflowing.
 pub(crate) fn is_representable_deadline(now: std::time::Instant, delta: Duration) -> bool {

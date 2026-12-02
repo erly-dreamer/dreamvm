@@ -98,8 +98,9 @@
 //! ## Runtime stance and limitations
 //!
 //! Tokio with `tokio-rustls` (pure-Rust TLS via the `ring` provider). No
-//! blocking I/O. TLS 1.2 is the default, matching OTP's `inet_tls_dist`;
-//! pass `&rustls::version::TLS13` in `allowed_versions` to opt into TLS 1.3.
+//! blocking I/O. `[TLS 1.3, TLS 1.2]` is the default, preferring TLS 1.3
+//! (`0` extra handshake round-trip) while negotiating TLS 1.2 against older
+//! OTP `inet_tls_dist` peers; override `allowed_versions` to restrict it.
 //! The `TlsClientMode::Insecure` and `TlsServerMode::Insecure` variants
 //! disable certificate verification and are intended for test fixtures.
 

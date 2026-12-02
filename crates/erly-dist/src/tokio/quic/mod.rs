@@ -100,12 +100,12 @@ pub use crate::tokio::tls::{
 pub use erly_symbols::NodeName;
 
 pub use config::{QuicAcceptOptions, QuicConnectOptions, QuicTransportTuning};
-pub use connection::{QuicDistConnection, QuicDistStats};
+pub use connection::{QuicDistConnection, QuicDistStats, QuicInboundFrame, RawEnqueueError};
 pub use error::QuicDistError;
 pub use handshake::{QuicClientEndpoint, connect, connect_at};
 pub use lane::{
     BULK_TICKET_FRAME_LEN, BulkTransferToken, DEFAULT_BULK_THRESHOLD_BYTES, DEFAULT_CAUSAL_LANES,
-    DEFAULT_MAX_INFLIGHT_BULK_BYTES, MAX_CAUSAL_LANES, QUIC_DIST_ALPN, StreamClass,
-    causal_lane_for, estimated_payload_bytes,
+    DEFAULT_MAX_INFLIGHT_BULK_BYTES, MAX_CAUSAL_LANES, QUIC_DIST_ALPN, QuicFrameClass, SenderKey,
+    StreamClass, causal_lane_for, causal_lane_for_sender, estimated_payload_bytes, sender_key_for,
 };
 pub use listener::{QuicDistListener, QuicDistListenerNoEpmd, bind, bind_without_epmd};

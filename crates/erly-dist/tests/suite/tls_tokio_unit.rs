@@ -440,9 +440,14 @@ async fn mutual_auth_rejects_ca_valid_certificate_for_wrong_claimed_node() {
 
     // The client certificate chains to the configured CA, but its policy
     // identity is client@127.0.0.1 while the dist handshake claims impostor.
-    // The client may observe the final handshake ack before the acceptor
-    // closes; the acceptor result is the security boundary asserted here.
-    let _ = connect_mutual_auth_client(addr, "impostor@127.0.0.1", &certs).await;
+    // Because the acceptor runs `client_cert_verifier` as soon as the peer
+    // name is known (before emitting `challenge_ack`), BOTH sides reject the
+    // handshake — the impostor never receives a completed connection.
+    let client_result = connect_mutual_auth_client(addr, "impostor@127.0.0.1", &certs).await;
+    assert!(
+        client_result.is_err(),
+        "rejected impostor must never observe a completed handshake (pre-ack rejection)"
+    );
     let server_result = server_handle.await.expect("server task panicked");
 
     match server_result {
@@ -730,7 +735,10 @@ fn tls_config_server_auth_from_pem_files_builds_server_auth_config() {
         matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
         "expected ServerAuth client mode"
     );
-    assert_eq!(cfg.allowed_versions, vec![&rustls::version::TLS12]);
+    assert_eq!(
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
+    );
     assert!(cfg.server_name_override.is_none());
 }
 
@@ -751,7 +759,10 @@ fn tls_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
         matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
         "expected MutualAuth client mode"
     );
-    assert_eq!(cfg.allowed_versions, vec![&rustls::version::TLS12]);
+    assert_eq!(
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
+    );
     assert!(cfg.server_name_override.is_none());
 }
 
@@ -770,7 +781,10 @@ fn tls_server_config_server_auth_from_pem_files_builds_server_auth_config() {
         matches!(cfg.mode, TlsServerMode::ServerAuth),
         "expected ServerAuth server mode"
     );
-    assert_eq!(cfg.allowed_versions, vec![&rustls::version::TLS12]);
+    assert_eq!(
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
+    );
 }
 
 #[tokio::test]
@@ -1125,45 +1139,30 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
 }
 
 // ---------------------------------------------------------------------------
-// default allowed_versions is TLS 1.2 only (matches OTP inet_tls_dist)
+// default allowed_versions is [TLS 1.3, TLS 1.2] (matches OTP inet_tls_dist)
 // ---------------------------------------------------------------------------
 
-/// `TlsConnectOptions::default()` must produce `allowed_versions = [TLSv1.2]`,
-/// matching OTP's `inet_tls_dist` distribution default (dist_defaults/1,
-/// inet_tls_dist.erl:861-867, which injects `{versions, ['tlsv1.2']}` when
-/// the caller omits `versions`). TLS 1.3 is an explicit opt-in.
+/// `TlsConnectOptions::default()` must produce `allowed_versions = [TLSv1.3, TLSv1.2]`,
+/// matching OTP's `inet_tls_dist` default.
 #[test]
-fn default_tls_connect_options_allowed_versions_is_tls12_only() {
+fn default_tls_connect_options_allowed_versions_is_tls13_and_tls12() {
     let opts = erly_dist::tokio::tls::TlsConnectOptions::default();
     assert_eq!(
-        opts.tls.allowed_versions.len(),
-        1,
-        "default allowed_versions must contain exactly one entry (TLS 1.2)"
-    );
-    assert_eq!(
-        opts.tls.allowed_versions[0].version,
-        rustls::ProtocolVersion::TLSv1_2,
-        "default allowed_versions must be TLS 1.2 only"
+        opts.tls.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12],
+        "default allowed_versions must prefer TLS 1.3 with TLS 1.2 fallback"
     );
 }
 
-/// `TlsAcceptOptions::default()` must produce `allowed_versions = [TLSv1.2]`,
-/// matching OTP's `inet_tls_dist` distribution default (dist_defaults/1,
-/// inet_tls_dist.erl:861-867, which injects `{versions, ['tlsv1.2']}` when
-/// the caller omits `versions`), and matching the blocking sibling. TLS 1.3
-/// is an explicit opt-in.
+/// `TlsAcceptOptions::default()` must produce `allowed_versions = [TLSv1.3, TLSv1.2]`,
+/// matching OTP's `inet_tls_dist` default and the blocking sibling.
 #[test]
-fn default_tls_accept_options_allowed_versions_is_tls12_only() {
+fn default_tls_accept_options_allowed_versions_is_tls13_and_tls12() {
     let opts = erly_dist::tokio::tls::TlsAcceptOptions::default();
     assert_eq!(
-        opts.tls.allowed_versions.len(),
-        1,
-        "default TlsAcceptOptions allowed_versions must contain exactly one entry (TLS 1.2)"
-    );
-    assert_eq!(
-        opts.tls.allowed_versions[0].version,
-        rustls::ProtocolVersion::TLSv1_2,
-        "default TlsAcceptOptions allowed_versions must be TLS 1.2 only"
+        opts.tls.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12],
+        "default TlsAcceptOptions allowed_versions must prefer TLS 1.3 with TLS 1.2 fallback"
     );
 }
 
@@ -2538,4 +2537,54 @@ async fn tls_bad_frame_preserves_prior_events_ahead_of_close() {
         .await
         .expect_err("subsequent poll must return Closed");
     assert!(matches!(err, TlsDistTokioError::Closed), "got {err:?}");
+}
+
+#[tokio::test]
+async fn slow_drip_tls_acceptor_hits_whole_handshake_deadline() {
+    use tokio::io::AsyncWriteExt;
+
+    let certs = generate_test_certs();
+    let acceptor_id = acceptor_identity("slow_tls_server@127.0.0.1");
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| {
+        let mut opts = accept_opts(insecure_server_config(&certs));
+        opts.handshake_timeout = Duration::from_millis(200);
+        opts
+    })
+    .await;
+
+    let server_handle = tokio::spawn(async move { listener.accept().await });
+
+    let mut raw = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("raw tcp connect");
+    // Drip a partial TLS record header slower than the whole-handshake budget
+    // so per-read resets would never expire, but the single deadline must fire.
+    let drip_task = tokio::spawn(async move {
+        let partial_record = [0x16u8, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00, 0x3c];
+        for &b in &partial_record {
+            if raw.write_all(&[b]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let start = std::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(2), server_handle)
+        .await
+        .expect("acceptor must not stall past whole-handshake deadline")
+        .expect("server task panicked")
+        .expect_err("slow-drip peer must fail handshake");
+    drip_task.abort();
+
+    assert!(
+        matches!(err, TlsDistTokioError::Timeout { .. }),
+        "expected Timeout, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "whole-handshake deadline should fire near 200ms, took {:?}",
+        start.elapsed()
+    );
 }

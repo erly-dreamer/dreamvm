@@ -117,7 +117,7 @@ mod error;
 mod events;
 mod handshake;
 mod listener;
-mod options;
+pub(crate) mod options;
 mod transport;
 
 #[cfg(feature = "quic")]

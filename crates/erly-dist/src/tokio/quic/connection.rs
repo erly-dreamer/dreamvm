@@ -23,8 +23,9 @@ use rustls::pki_types::CertificateDer;
 use crate::tokio::quic::error::QuicDistError;
 use crate::tokio::quic::lane::{
     APP_ERR_NORMAL_CLOSE, APP_ERR_PROTOCOL, BULK_TICKET_FRAME_LEN, BulkTransferToken, ETF_VERSION,
-    STREAM_CLASS_BULK, STREAM_CLASS_CAUSAL, TAG_CTRL_EPOCH_ACK, TAG_CTRL_EPOCH_SYNC,
-    TAG_CTRL_GOAWAY, causal_lane_for, decode_bulk_ticket_body, encode_bulk_ticket_frame,
+    QuicFrameClass, STREAM_CLASS_BULK, STREAM_CLASS_CAUSAL, STREAM_CLASS_RAW_BULK,
+    STREAM_CLASS_RAW_CAUSAL, SenderKey, TAG_CTRL_EPOCH_ACK, TAG_CTRL_EPOCH_SYNC, TAG_CTRL_GOAWAY,
+    causal_lane_for, causal_lane_for_sender, decode_bulk_ticket_body, encode_bulk_ticket_frame,
     encode_ctrl_epoch_frame, encode_ctrl_goaway_frame, estimated_payload_bytes,
 };
 
@@ -46,12 +47,19 @@ fn saturating_tokio_deadline(base: time::Instant, delta: Duration) -> time::Inst
 
 async fn await_close_barriers(
     outbound_lanes: &mut [Option<OutboundLaneSlot>],
+    outbound_raw_lanes: &mut [Option<RawOutboundLaneSlot>],
     ctrl_tx: &mpsc::UnboundedSender<ControlWriteCmd>,
     timeout: Duration,
 ) {
     let close_deadline = saturating_tokio_deadline(time::Instant::now(), timeout);
     let mut lane_finish_rxs = Vec::new();
     for slot in outbound_lanes.iter_mut().flatten() {
+        let (tx, rx) = oneshot::channel();
+        if slot.tx.send(LaneWriteCmd::Finish(tx)).is_ok() {
+            lane_finish_rxs.push(rx);
+        }
+    }
+    for slot in outbound_raw_lanes.iter_mut().flatten() {
         let (tx, rx) = oneshot::channel();
         if slot.tx.send(LaneWriteCmd::Finish(tx)).is_ok() {
             lane_finish_rxs.push(rx);
@@ -123,9 +131,48 @@ pub struct QuicDistStats {
     pub remote_address: SocketAddr,
 }
 
+/// Inbound item delivered by [`QuicDistConnection::poll_frames_with_timeout`].
+#[derive(Debug)]
+pub enum QuicInboundFrame {
+    /// Decoded distribution event (Stream 0 ticks / close, or Stream Class 1/2
+    /// `DistMessage` streams).
+    Dist(DistEvent),
+    /// Zero-AST raw frame carried on Stream Class 3/4 with its authenticated
+    /// wire [`QuicFrameClass`].
+    Raw {
+        /// Causal lane index (`0..L`) on which this frame arrived.
+        lane: u8,
+        /// Authenticated wire frame class (`Dist` vs `Hub`).
+        class: QuicFrameClass,
+        /// Raw frame body bytes (excluding the 4-byte length prefix and 1-byte
+        /// class tag).
+        body: Vec<u8>,
+    },
+}
+
+/// Error returned by [`QuicDistConnection::enqueue_raw_frame`].
+#[derive(Debug)]
+pub enum RawEnqueueError {
+    /// Global or per-lane write buffer watermark reached; returns `body`
+    /// intact without mutating transport state.
+    BufferFull {
+        /// The rejected frame body bytes.
+        body: Vec<u8>,
+        /// Pending write bytes that triggered backpressure.
+        pending_bytes: usize,
+    },
+    /// Fatal transport or protocol error.
+    Fatal(QuicDistError),
+}
+
 enum InboundSignal {
     Event {
         evt: DistEvent,
+    },
+    RawFrame {
+        lane: u8,
+        class: QuicFrameClass,
+        body: Vec<u8>,
     },
     ControlEpochAck(u64),
     PeerGoaway,
@@ -152,6 +199,10 @@ enum LaneWriteCmd {
 
 struct OutboundLaneSlot {
     encoder: Connection,
+    tx: mpsc::UnboundedSender<LaneWriteCmd>,
+}
+
+struct RawOutboundLaneSlot {
     tx: mpsc::UnboundedSender<LaneWriteCmd>,
 }
 
@@ -186,20 +237,28 @@ impl TaskRegistry {
     }
 }
 
+enum BulkPayload {
+    Dist(DistEvent),
+    Raw {
+        class: QuicFrameClass,
+        body: Vec<u8>,
+    },
+}
+
 enum BulkSlotEntry {
     Ready {
         lane: u8,
-        outcome: Result<DistEvent, DistError>,
+        outcome: Result<BulkPayload, DistError>,
         reserved_bytes: usize,
     },
     Waiting {
         lane: u8,
-        waiter: oneshot::Sender<Result<DistEvent, DistError>>,
+        waiter: oneshot::Sender<Result<BulkPayload, DistError>>,
     },
 }
 
 enum BulkWaitOutcome {
-    Ready(Result<DistEvent, DistError>),
+    Ready(Result<BulkPayload, DistError>),
     Closed,
     ProtocolViolation(&'static str),
 }
@@ -303,7 +362,7 @@ impl BulkRendezvous {
         &self,
         token: BulkTransferToken,
         lane: u8,
-        outcome: Result<DistEvent, DistError>,
+        outcome: Result<BulkPayload, DistError>,
         mut lease: BulkByteLease,
     ) -> Result<(), &'static str> {
         let reserved_bytes = lease.take();
@@ -413,7 +472,10 @@ struct FatalCloseState {
 }
 
 struct SharedMetrics {
+    connected_at: Instant,
+    last_rx_nanos: AtomicU64,
     pending_write_bytes: AtomicUsize,
+    lane_pending_write_bytes: Vec<AtomicUsize>,
     flushed_since_last_check: AtomicUsize,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
@@ -424,6 +486,62 @@ struct SharedMetrics {
 }
 
 impl SharedMetrics {
+    fn new(now: Instant, initial_rx_bytes: u64, causal_lanes: usize) -> Self {
+        let mut lane_pending = Vec::with_capacity(causal_lanes);
+        lane_pending.resize_with(causal_lanes, || AtomicUsize::new(0));
+        Self {
+            connected_at: now,
+            last_rx_nanos: AtomicU64::new(0),
+            pending_write_bytes: AtomicUsize::new(0),
+            lane_pending_write_bytes: lane_pending,
+            flushed_since_last_check: AtomicUsize::new(0),
+            bytes_sent: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(initial_rx_bytes),
+            active_inbound_lanes: AtomicUsize::new(0),
+            bulk_transfers_received: AtomicU64::new(0),
+            fatal_transport_closed: AtomicBool::new(false),
+            fatal_state: Mutex::new(FatalCloseState {
+                recorded: false,
+                reason: None,
+                write_error: None,
+            }),
+        }
+    }
+
+    fn record_rx_bytes(&self, bytes: u64) {
+        self.bytes_received.fetch_add(bytes, Ordering::AcqRel);
+        let nanos = self
+            .connected_at
+            .elapsed()
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        self.last_rx_nanos.fetch_max(nanos, Ordering::AcqRel);
+    }
+
+    fn last_rx_at(&self) -> Instant {
+        self.connected_at + Duration::from_nanos(self.last_rx_nanos.load(Ordering::Acquire))
+    }
+
+    fn add_lane_pending(&self, lane: usize, bytes: usize) {
+        self.pending_write_bytes.fetch_add(bytes, Ordering::AcqRel);
+        if let Some(slot) = self.lane_pending_write_bytes.get(lane) {
+            slot.fetch_add(bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn sub_lane_pending(&self, lane: usize, bytes: usize) {
+        self.pending_write_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        if let Some(slot) = self.lane_pending_write_bytes.get(lane) {
+            slot.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn lane_pending(&self, lane: usize) -> usize {
+        self.lane_pending_write_bytes
+            .get(lane)
+            .map_or(0, |s| s.load(Ordering::Acquire))
+    }
+
     fn record_transport_closed(&self, reason: NodeDownReason, fatal_err: Option<QuicDistError>) {
         {
             let mut guard = self
@@ -553,7 +671,9 @@ pub struct QuicDistConnection {
     pending_epoch_waiters: EpochWaiterMap,
 
     outbound_lanes: Vec<Option<OutboundLaneSlot>>,
+    outbound_raw_lanes: Vec<Option<RawOutboundLaneSlot>>,
     bulk_encoder: Connection,
+    raw_compat_decoder: Option<Connection>,
     ctrl_tx: mpsc::UnboundedSender<ControlWriteCmd>,
     inbound_rx: mpsc::Receiver<InboundSignal>,
     inbound_tx: mpsc::Sender<InboundSignal>,
@@ -561,7 +681,7 @@ pub struct QuicDistConnection {
     rendezvous: Arc<BulkRendezvous>,
     task_registry: Arc<TaskRegistry>,
 
-    event_queue: VecDeque<DistEvent>,
+    event_queue: VecDeque<QuicInboundFrame>,
     lifecycle_queue: VecDeque<DistConnectionEvent>,
     closed_signaled: bool,
     post_close_failed: bool,
@@ -570,7 +690,7 @@ pub struct QuicDistConnection {
     ticks_sent: u64,
     ticks_received: u64,
     bulk_transfers_sent: u64,
-    last_write_at: Instant,
+    last_tick_enqueued_at: Instant,
     last_read_at: Instant,
     not_responding_at: Instant,
     last_event_at: Option<Instant>,
@@ -625,20 +745,11 @@ impl QuicDistConnection {
         let bulk_encoder =
             Connection::establish(bulk_flags, params.local_creation, params.peer_info.creation);
 
-        let metrics = Arc::new(SharedMetrics {
-            pending_write_bytes: AtomicUsize::new(0),
-            flushed_since_last_check: AtomicUsize::new(0),
-            bytes_sent: AtomicU64::new(0),
-            bytes_received: AtomicU64::new(params.ctrl_unread.len() as u64),
-            active_inbound_lanes: AtomicUsize::new(0),
-            bulk_transfers_received: AtomicU64::new(0),
-            fatal_transport_closed: AtomicBool::new(false),
-            fatal_state: Mutex::new(FatalCloseState {
-                recorded: false,
-                reason: None,
-                write_error: None,
-            }),
-        });
+        let metrics = Arc::new(SharedMetrics::new(
+            now,
+            params.ctrl_unread.len() as u64,
+            params.causal_lanes,
+        ));
 
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_SIGNAL_CAPACITY);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
@@ -684,6 +795,8 @@ impl QuicDistConnection {
         let conn_nonce: u64 = rand::random();
         let mut outbound_lanes = Vec::with_capacity(params.causal_lanes);
         outbound_lanes.resize_with(params.causal_lanes, || None);
+        let mut outbound_raw_lanes = Vec::with_capacity(params.causal_lanes);
+        outbound_raw_lanes.resize_with(params.causal_lanes, || None);
 
         Ok(Self {
             quinn_conn: params.quinn_conn,
@@ -712,7 +825,9 @@ impl QuicDistConnection {
             control_epochs_acked: 0,
             pending_epoch_waiters: Arc::new(Mutex::new(HashMap::new())),
             outbound_lanes,
+            outbound_raw_lanes,
             bulk_encoder,
+            raw_compat_decoder: None,
             ctrl_tx,
             inbound_rx,
             inbound_tx,
@@ -728,7 +843,7 @@ impl QuicDistConnection {
             ticks_sent: 0,
             ticks_received: 0,
             bulk_transfers_sent: 0,
-            last_write_at: now,
+            last_tick_enqueued_at: now,
             last_read_at: now,
             not_responding_at,
             last_event_at: None,
@@ -916,7 +1031,12 @@ impl QuicDistConnection {
     /// [`Self::atom_cache_stats`].
     #[must_use]
     pub fn stats(&self) -> QuicDistStats {
-        let active_outbound_lanes = self.outbound_lanes.iter().filter(|s| s.is_some()).count();
+        let active_outbound_lanes = self
+            .outbound_lanes
+            .iter()
+            .zip(self.outbound_raw_lanes.iter())
+            .filter(|(a, b)| a.is_some() || b.is_some())
+            .count();
         QuicDistStats {
             inner: DistConnectionStats {
                 bytes_sent: self.metrics.bytes_sent.load(Ordering::Acquire),
@@ -977,7 +1097,6 @@ impl QuicDistConnection {
             waiters: Arc::clone(&self.pending_epoch_waiters),
             epoch,
         };
-        self.last_write_at = Instant::now();
 
         let deadline = saturating_tokio_deadline(time::Instant::now(), self.net_ticktime);
         loop {
@@ -1026,21 +1145,20 @@ impl QuicDistConnection {
         }
     }
 
-    /// Poll for inbound [`DistEvent`]s up to `timeout` (returning `Ok(vec![])`
-    /// if `timeout` elapses with the connection still healthy).
+    /// Poll for inbound [`QuicInboundFrame`]s (both standard [`DistEvent`]s and
+    /// zero-AST raw pass-through frames) up to `timeout`.
     ///
     /// Cancellation-safe: per-lane and control stream readers run in dedicated
     /// tasks and preserve partial frame state across cancelled futures.
     ///
-    /// The caller deadline starts at entry and bounds the synchronous ingest
-    /// drains as well as the wait phase: a drain stops at the deadline even
-    /// with ingress still queued (the remainder is delivered by the next
-    /// poll). Once the terminal [`DistEvent::Closed`] has been queued, further
-    /// ingress is closed and drained so the close stays the final event.
-    pub async fn poll_with_timeout(
+    /// Stream Class 0 keepalive ticks fire periodically every `tick_interval`
+    /// independently of data-lane writes, while inbound byte progress across
+    /// any QUIC stream (including in-progress bulk transfers) refreshes the
+    /// dead-peer `not_responding_at` window.
+    pub async fn poll_frames_with_timeout(
         &mut self,
         timeout: Duration,
-    ) -> Result<Vec<DistEvent>, QuicDistError> {
+    ) -> Result<Vec<QuicInboundFrame>, QuicDistError> {
         let caller_deadline = saturating_deadline(Instant::now(), timeout);
         if !self.post_close_failed && !self.closed_signaled {
             let mut hit_deadline = false;
@@ -1081,6 +1199,11 @@ impl QuicDistConnection {
 
         loop {
             let now = Instant::now();
+            let last_rx = self.metrics.last_rx_at();
+            if last_rx > self.last_read_at {
+                self.last_read_at = last_rx;
+                self.not_responding_at = saturating_deadline(last_rx, self.net_ticktime);
+            }
             if now >= self.not_responding_at {
                 self.push_lifecycle(DistConnectionEvent::PeerNotResponding);
                 self.emit_closed_once(NodeDownReason::NetTickTimeout);
@@ -1090,7 +1213,7 @@ impl QuicDistConnection {
                 );
                 return Ok(self.event_queue.drain(..).collect());
             }
-            if now.saturating_duration_since(self.last_write_at) >= self.tick_interval {
+            if now.saturating_duration_since(self.last_tick_enqueued_at) >= self.tick_interval {
                 if self.ctrl_tx.send(ControlWriteCmd::Tick).is_err() {
                     let reason = NodeDownReason::SendNetTickFailed {
                         source: Arc::new(QuicDistError::Closed),
@@ -1098,7 +1221,7 @@ impl QuicDistConnection {
                     self.emit_closed_once(reason);
                     return Ok(self.event_queue.drain(..).collect());
                 }
-                self.last_write_at = now;
+                self.last_tick_enqueued_at = now;
                 self.ticks_sent += 1;
                 self.push_lifecycle(DistConnectionEvent::TickSent);
             }
@@ -1106,7 +1229,7 @@ impl QuicDistConnection {
                 return Ok(self.event_queue.drain(..).collect());
             }
 
-            let next_tick_at = saturating_deadline(self.last_write_at, self.tick_interval);
+            let next_tick_at = saturating_deadline(self.last_tick_enqueued_at, self.tick_interval);
             let wake_at = caller_deadline
                 .min(self.not_responding_at)
                 .min(next_tick_at);
@@ -1151,6 +1274,70 @@ impl QuicDistConnection {
         }
     }
 
+    /// Poll for inbound [`DistEvent`]s up to `timeout` (returning `Ok(vec![])`
+    /// if `timeout` elapses with the connection still healthy).
+    ///
+    /// Cancellation-safe: per-lane and control stream readers run in dedicated
+    /// tasks and preserve partial frame state across cancelled futures.
+    pub async fn poll_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<DistEvent>, QuicDistError> {
+        let frames = self.poll_frames_with_timeout(timeout).await?;
+        let mut events = Vec::with_capacity(frames.len());
+        for frame in frames {
+            match frame {
+                QuicInboundFrame::Dist(ev) => events.push(ev),
+                QuicInboundFrame::Raw {
+                    class: QuicFrameClass::Dist,
+                    body,
+                    ..
+                } => {
+                    let decoder = self.raw_compat_decoder.get_or_insert_with(|| {
+                        let compat_flags = self
+                            .negotiated_flags
+                            .clear(DFlag::DistHdrAtomCache)
+                            .clear(DFlag::Fragments);
+                        Connection::establish(
+                            compat_flags,
+                            self.local_creation,
+                            self.peer_info.creation,
+                        )
+                    });
+                    let mut framed = Vec::with_capacity(4 + body.len());
+                    framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                    framed.extend_from_slice(&body);
+                    let mut saw_bad_frame = false;
+                    for ev in decoder.feed_bytes(&framed) {
+                        let is_bad = matches!(ev, DistEvent::BadFrame { .. });
+                        events.push(ev);
+                        if is_bad {
+                            saw_bad_frame = true;
+                            break;
+                        }
+                    }
+                    if saw_bad_frame {
+                        self.emit_closed_once(NodeDownReason::ConnectionClosed);
+                        self.post_close_failed = true;
+                        self.quinn_conn
+                            .close(quinn::VarInt::from_u32(APP_ERR_PROTOCOL), b"bad_frame");
+                        for queued in self.event_queue.drain(..) {
+                            if let QuicInboundFrame::Dist(ev) = queued {
+                                events.push(ev);
+                            }
+                        }
+                        break;
+                    }
+                }
+                QuicInboundFrame::Raw {
+                    class: QuicFrameClass::Hub,
+                    ..
+                } => {}
+            }
+        }
+        Ok(events)
+    }
+
     /// Best-effort close of Stream Class 0, active causal lanes, and the
     /// underlying QUIC connection.
     ///
@@ -1167,6 +1354,7 @@ impl QuicDistConnection {
     pub async fn close(mut self) -> Result<(), QuicDistError> {
         await_close_barriers(
             &mut self.outbound_lanes,
+            &mut self.outbound_raw_lanes,
             &self.ctrl_tx,
             Duration::from_millis(250),
         )
@@ -1194,7 +1382,8 @@ impl QuicDistConnection {
                 reason: reason.clone(),
             });
             self.push_lifecycle(DistConnectionEvent::Closed);
-            self.event_queue.push_back(DistEvent::Closed { reason });
+            self.event_queue
+                .push_back(QuicInboundFrame::Dist(DistEvent::Closed { reason }));
         }
         // Close and drain the bounded ingress channel so no post-close signals
         // remain retained and any worker parked on `send().await` wakes immediately.
@@ -1222,23 +1411,31 @@ impl QuicDistConnection {
                     DistEvent::Tick => {
                         self.ticks_received += 1;
                         self.push_lifecycle(DistConnectionEvent::TickReceived);
-                        self.event_queue.push_back(evt);
+                        self.event_queue.push_back(QuicInboundFrame::Dist(evt));
                     }
                     DistEvent::Message(_) => {
                         self.messages_received += 1;
-                        self.event_queue.push_back(evt);
+                        self.event_queue.push_back(QuicInboundFrame::Dist(evt));
                     }
                     DistEvent::BadFrame { .. } => {
-                        self.event_queue.push_back(evt);
+                        self.event_queue.push_back(QuicInboundFrame::Dist(evt));
                         self.emit_closed_once(NodeDownReason::ConnectionClosed);
                     }
                     DistEvent::Closed { reason } => {
                         self.emit_closed_once(reason.clone());
                     }
                     DistEvent::FragmentFrame { .. } => {
-                        self.event_queue.push_back(evt);
+                        self.event_queue.push_back(QuicInboundFrame::Dist(evt));
                     }
                 }
+            }
+            InboundSignal::RawFrame { lane, class, body } => {
+                self.last_read_at = now;
+                self.not_responding_at = saturating_deadline(now, self.net_ticktime);
+                self.last_event_at = Some(now);
+                self.messages_received += 1;
+                self.event_queue
+                    .push_back(QuicInboundFrame::Raw { lane, class, body });
             }
             InboundSignal::ControlEpochAck(epoch) => {
                 self.last_read_at = now;
@@ -1282,6 +1479,21 @@ impl QuicDistConnection {
         }
     }
 
+    /// Per-lane pending-write byte cap derived from `max_pending_writes_bytes`
+    /// and `causal_lanes` so one congested lane cannot exhaust the global write
+    /// budget and block the remaining lanes.
+    #[inline]
+    pub fn per_lane_max_pending_writes_bytes(&self) -> usize {
+        let divisor = self.causal_lanes.clamp(1, 4);
+        (self.max_pending_writes_bytes / divisor).max(1)
+    }
+
+    /// Pending outbound bytes currently queued on causal `lane`.
+    #[must_use]
+    pub fn lane_pending_write_bytes(&self, lane: usize) -> usize {
+        self.metrics.lane_pending(lane)
+    }
+
     fn ensure_outbound_lane(&mut self, lane: usize) -> &mut OutboundLaneSlot {
         if self.outbound_lanes[lane].is_none() {
             let encoder = Connection::establish(
@@ -1292,6 +1504,7 @@ impl QuicDistConnection {
             let (tx, rx) = mpsc::unbounded_channel();
             let handle = spawn_lane_writer_task(
                 self.quinn_conn.clone(),
+                STREAM_CLASS_CAUSAL,
                 lane as u8,
                 rx,
                 Arc::clone(&self.metrics),
@@ -1303,6 +1516,141 @@ impl QuicDistConnection {
         self.outbound_lanes[lane]
             .as_mut()
             .expect("lane initialized")
+    }
+
+    fn ensure_outbound_raw_lane(&mut self, lane: usize) -> &mut RawOutboundLaneSlot {
+        if self.outbound_raw_lanes[lane].is_none() {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let handle = spawn_lane_writer_task(
+                self.quinn_conn.clone(),
+                STREAM_CLASS_RAW_CAUSAL,
+                lane as u8,
+                rx,
+                Arc::clone(&self.metrics),
+                self.inbound_tx.clone(),
+            );
+            self.task_registry.register(handle.abort_handle());
+            self.outbound_raw_lanes[lane] = Some(RawOutboundLaneSlot { tx });
+        }
+        self.outbound_raw_lanes[lane]
+            .as_mut()
+            .expect("raw lane initialized")
+    }
+
+    /// Enqueue a zero-AST raw frame body on the causal lane selected by
+    /// `sender` with authenticated [`QuicFrameClass`], offloading bodies
+    /// `>= bulk_threshold_bytes` onto a dedicated raw ephemeral bulk stream.
+    ///
+    /// Enforces both per-lane and connection-wide write watermarks so one
+    /// congested lane cannot block unrelated lanes.
+    pub fn enqueue_raw_frame(
+        &mut self,
+        sender: SenderKey<'_>,
+        class: QuicFrameClass,
+        body: Vec<u8>,
+    ) -> Result<(), RawEnqueueError> {
+        if self.closed_signaled
+            || self.post_close_failed
+            || self.metrics.fatal_transport_closed.load(Ordering::Acquire)
+        {
+            let err = self
+                .metrics
+                .take_fatal_write()
+                .unwrap_or(QuicDistError::Closed);
+            return Err(RawEnqueueError::Fatal(err));
+        }
+
+        let lane = causal_lane_for_sender(sender, self.causal_lanes);
+        let global_pending = self.pending_write_bytes();
+        let lane_pending = self.metrics.lane_pending(lane);
+        if global_pending >= self.max_pending_writes_bytes {
+            return Err(RawEnqueueError::BufferFull {
+                body,
+                pending_bytes: global_pending,
+            });
+        }
+        if lane_pending >= self.per_lane_max_pending_writes_bytes() {
+            return Err(RawEnqueueError::BufferFull {
+                body,
+                pending_bytes: lane_pending,
+            });
+        }
+
+        if body.is_empty() || body.len() > MAX_FRAME_LEN {
+            return Err(RawEnqueueError::Fatal(QuicDistError::ProtocolViolation {
+                reason: format!("raw QUIC frame length {} out of bounds", body.len()),
+            }));
+        }
+
+        if body.len() >= self.bulk_threshold_bytes {
+            let seq = self.next_bulk_seq;
+            self.next_bulk_seq += 1;
+            let token = BulkTransferToken::new(self.conn_nonce, seq);
+            let ticket_frame = encode_bulk_ticket_frame(token).to_vec();
+
+            let total_added = body.len() + BULK_TICKET_FRAME_LEN;
+            self.metrics.add_lane_pending(lane, total_added);
+
+            let (bulk_done_tx, _bulk_done_rx) = oneshot::channel();
+            let slot = self.ensure_outbound_raw_lane(lane);
+            if slot
+                .tx
+                .send(LaneWriteCmd::Frame {
+                    bytes: ticket_frame,
+                    done: None,
+                })
+                .is_err()
+            {
+                self.metrics.sub_lane_pending(lane, total_added);
+                return Err(RawEnqueueError::Fatal(QuicDistError::Closed));
+            }
+
+            let bulk_handle = spawn_ephemeral_raw_bulk_writer_task(
+                self.quinn_conn.clone(),
+                lane as u8,
+                token,
+                class,
+                body,
+                Arc::clone(&self.metrics),
+                self.inbound_tx.clone(),
+                bulk_done_tx,
+            );
+            self.task_registry.register(bulk_handle.abort_handle());
+
+            self.messages_sent += 1;
+            self.bulk_transfers_sent += 1;
+            self.maybe_update_backpressure_events();
+            return Ok(());
+        }
+
+        let wire_body_len = u32::try_from(1 + body.len()).map_err(|_| {
+            RawEnqueueError::Fatal(QuicDistError::ProtocolViolation {
+                reason: "raw QUIC frame length overflow".to_owned(),
+            })
+        })?;
+        let mut framed = Vec::with_capacity(5 + body.len());
+        framed.extend_from_slice(&wire_body_len.to_be_bytes());
+        framed.push(class.to_wire());
+        framed.extend_from_slice(&body);
+
+        let byte_len = framed.len();
+        self.metrics.add_lane_pending(lane, byte_len);
+
+        let lane_tx = self.ensure_outbound_raw_lane(lane).tx.clone();
+        if lane_tx
+            .send(LaneWriteCmd::Frame {
+                bytes: framed,
+                done: None,
+            })
+            .is_err()
+        {
+            self.metrics.sub_lane_pending(lane, byte_len);
+            return Err(RawEnqueueError::Fatal(QuicDistError::Closed));
+        }
+
+        self.messages_sent += 1;
+        self.maybe_update_backpressure_events();
+        Ok(())
     }
 
     fn dispatch_outbound(
@@ -1332,9 +1680,7 @@ impl QuicDistConnection {
             let ticket_frame = encode_bulk_ticket_frame(token).to_vec();
 
             let total_added = bulk_bytes.len() + BULK_TICKET_FRAME_LEN;
-            self.metrics
-                .pending_write_bytes
-                .fetch_add(total_added, Ordering::AcqRel);
+            self.metrics.add_lane_pending(lane, total_added);
 
             let (done_tx, done_rx) = if await_write {
                 let (tx, rx) = oneshot::channel();
@@ -1357,9 +1703,7 @@ impl QuicDistConnection {
                 })
                 .is_err()
             {
-                self.metrics
-                    .pending_write_bytes
-                    .fetch_sub(total_added, Ordering::AcqRel);
+                self.metrics.sub_lane_pending(lane, total_added);
                 return Err(QuicDistError::Closed);
             }
 
@@ -1384,7 +1728,6 @@ impl QuicDistConnection {
 
             self.messages_sent += 1;
             self.bulk_transfers_sent += 1;
-            self.last_write_at = Instant::now();
             self.maybe_update_backpressure_events();
             Ok(done_rx)
         } else {
@@ -1393,9 +1736,7 @@ impl QuicDistConnection {
                 (slot.encoder.send(msg)?, slot.tx.clone())
             };
             let byte_len = bytes.len();
-            self.metrics
-                .pending_write_bytes
-                .fetch_add(byte_len, Ordering::AcqRel);
+            self.metrics.add_lane_pending(lane, byte_len);
 
             let (done_tx, done_rx) = if await_write {
                 let (tx, rx) = oneshot::channel();
@@ -1411,14 +1752,11 @@ impl QuicDistConnection {
                 })
                 .is_err()
             {
-                self.metrics
-                    .pending_write_bytes
-                    .fetch_sub(byte_len, Ordering::AcqRel);
+                self.metrics.sub_lane_pending(lane, byte_len);
                 return Err(QuicDistError::Closed);
             }
 
             self.messages_sent += 1;
-            self.last_write_at = Instant::now();
             self.maybe_update_backpressure_events();
             Ok(done_rx)
         }
@@ -1447,13 +1785,23 @@ impl AsyncAdapter for QuicDistConnection {
             return Err(EnqueueError::Fatal(err));
         }
 
-        // Check watermark BEFORE mutating any lane AtomCache so a refused
-        // message can be handed back intact without desynchronizing the cache.
+        // Check global AND per-lane watermarks BEFORE mutating any lane
+        // AtomCache so a refused message can be handed back intact without
+        // desynchronizing the cache, and one congested lane cannot block the
+        // remaining lanes.
+        let lane = causal_lane_for(&msg, self.causal_lanes);
         let pending = self.pending_write_bytes();
         if pending >= self.max_pending_writes_bytes {
             return Err(EnqueueError::BufferFull {
                 msg: Box::new(msg),
                 pending_bytes: pending,
+            });
+        }
+        let lane_pending = self.metrics.lane_pending(lane);
+        if lane_pending >= self.per_lane_max_pending_writes_bytes() {
+            return Err(EnqueueError::BufferFull {
+                msg: Box::new(msg),
+                pending_bytes: lane_pending,
             });
         }
 
@@ -1657,7 +2005,7 @@ fn spawn_control_reader_task(
             }
             match recv.read(&mut scratch).await {
                 Ok(Some(n)) => {
-                    metrics.bytes_received.fetch_add(n as u64, Ordering::AcqRel);
+                    metrics.record_rx_bytes(n as u64);
                     buf.extend_from_slice(&scratch[..n]);
                 }
                 Ok(None) => {
@@ -1685,11 +2033,13 @@ fn spawn_control_reader_task(
 
 fn spawn_lane_writer_task(
     quinn_conn: quinn::Connection,
+    stream_class: u8,
     lane_idx: u8,
     mut rx: mpsc::UnboundedReceiver<LaneWriteCmd>,
     metrics: Arc<SharedMetrics>,
     inbound_tx: mpsc::Sender<InboundSignal>,
 ) -> JoinHandle<()> {
+    let lane = usize::from(lane_idx);
     ::tokio::spawn(async move {
         let mut stream: Option<quinn::SendStream> = None;
         while let Some(cmd) = rx.recv().await {
@@ -1699,9 +2049,8 @@ fn spawn_lane_writer_task(
                     if stream.is_none() {
                         match quinn_conn.open_uni().await {
                             Ok(mut s) => {
-                                if let Err(e) = s.write_all(&[STREAM_CLASS_CAUSAL, lane_idx]).await
-                                {
-                                    metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
+                                if let Err(e) = s.write_all(&[stream_class, lane_idx]).await {
+                                    metrics.sub_lane_pending(lane, len);
                                     let qerr = QuicDistError::Write(e);
                                     if let Some(d) = done {
                                         let _ = d.send(Err(QuicDistError::Closed));
@@ -1718,7 +2067,7 @@ fn spawn_lane_writer_task(
                                 stream = Some(s);
                             }
                             Err(e) => {
-                                metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
+                                metrics.sub_lane_pending(lane, len);
                                 let qerr = QuicDistError::Connection(e);
                                 if let Some(d) = done {
                                     let _ = d.send(Err(QuicDistError::Closed));
@@ -1737,7 +2086,7 @@ fn spawn_lane_writer_task(
                     let s = stream.as_mut().expect("stream opened");
                     match s.write_all(&bytes).await {
                         Ok(()) => {
-                            metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
+                            metrics.sub_lane_pending(lane, len);
                             metrics
                                 .flushed_since_last_check
                                 .fetch_add(len, Ordering::AcqRel);
@@ -1747,7 +2096,7 @@ fn spawn_lane_writer_task(
                             }
                         }
                         Err(e) => {
-                            metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
+                            metrics.sub_lane_pending(lane, len);
                             let qerr = QuicDistError::Write(e);
                             if let Some(d) = done {
                                 let _ = d.send(Err(QuicDistError::Closed));
@@ -1783,12 +2132,13 @@ fn spawn_ephemeral_bulk_writer_task(
     inbound_tx: mpsc::Sender<InboundSignal>,
     done: oneshot::Sender<Result<(), QuicDistError>>,
 ) -> JoinHandle<()> {
+    let lane = usize::from(lane_idx);
     ::tokio::spawn(async move {
         let len = bulk_bytes.len();
         let mut s = match quinn_conn.open_uni().await {
             Ok(s) => s,
             Err(e) => {
-                metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
+                metrics.sub_lane_pending(lane, len);
                 let _ = done.send(Err(QuicDistError::Connection(e.clone())));
                 notify_transport_closed(
                     &metrics,
@@ -1806,7 +2156,7 @@ fn spawn_ephemeral_bulk_writer_task(
         header[2..18].copy_from_slice(&token.0);
 
         if let Err(e) = s.write_all(&header).await {
-            metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
+            metrics.sub_lane_pending(lane, len);
             let _ = done.send(Err(QuicDistError::Closed));
             notify_transport_closed(
                 &metrics,
@@ -1823,7 +2173,7 @@ fn spawn_ephemeral_bulk_writer_task(
         match s.write_all(&bulk_bytes).await {
             Ok(()) => {
                 let _ = s.finish();
-                metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
+                metrics.sub_lane_pending(lane, len);
                 metrics
                     .flushed_since_last_check
                     .fetch_add(len, Ordering::AcqRel);
@@ -1831,7 +2181,82 @@ fn spawn_ephemeral_bulk_writer_task(
                 let _ = done.send(Ok(()));
             }
             Err(e) => {
-                metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
+                metrics.sub_lane_pending(lane, len);
+                let _ = done.send(Err(QuicDistError::Closed));
+                notify_transport_closed(
+                    &metrics,
+                    &inbound_tx,
+                    NodeDownReason::ConnectionClosed,
+                    Some(QuicDistError::Write(e)),
+                );
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_ephemeral_raw_bulk_writer_task(
+    quinn_conn: quinn::Connection,
+    lane_idx: u8,
+    token: BulkTransferToken,
+    class: QuicFrameClass,
+    body: Vec<u8>,
+    metrics: Arc<SharedMetrics>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
+    done: oneshot::Sender<Result<(), QuicDistError>>,
+) -> JoinHandle<()> {
+    let lane = usize::from(lane_idx);
+    ::tokio::spawn(async move {
+        let len = body.len();
+        let mut s = match quinn_conn.open_uni().await {
+            Ok(s) => s,
+            Err(e) => {
+                metrics.sub_lane_pending(lane, len);
+                let _ = done.send(Err(QuicDistError::Connection(e.clone())));
+                notify_transport_closed(
+                    &metrics,
+                    &inbound_tx,
+                    NodeDownReason::ConnectionClosed,
+                    Some(QuicDistError::Connection(e)),
+                );
+                return;
+            }
+        };
+
+        let mut header = [0u8; 23];
+        header[0] = STREAM_CLASS_RAW_BULK;
+        header[1] = lane_idx;
+        header[2..18].copy_from_slice(&token.0);
+        header[18] = class.to_wire();
+        header[19..23].copy_from_slice(&(len as u32).to_be_bytes());
+
+        if let Err(e) = s.write_all(&header).await {
+            metrics.sub_lane_pending(lane, len);
+            let _ = done.send(Err(QuicDistError::Closed));
+            notify_transport_closed(
+                &metrics,
+                &inbound_tx,
+                NodeDownReason::ConnectionClosed,
+                Some(QuicDistError::Write(e)),
+            );
+            return;
+        }
+        metrics
+            .bytes_sent
+            .fetch_add(header.len() as u64, Ordering::AcqRel);
+
+        match s.write_all(&body).await {
+            Ok(()) => {
+                let _ = s.finish();
+                metrics.sub_lane_pending(lane, len);
+                metrics
+                    .flushed_since_last_check
+                    .fetch_add(len, Ordering::AcqRel);
+                metrics.bytes_sent.fetch_add(len as u64, Ordering::AcqRel);
+                let _ = done.send(Ok(()));
+            }
+            Err(e) => {
+                metrics.sub_lane_pending(lane, len);
                 let _ = done.send(Err(QuicDistError::Closed));
                 notify_transport_closed(
                     &metrics,
@@ -1860,6 +2285,8 @@ fn spawn_uni_acceptor_task(
     ::tokio::spawn(async move {
         let seen_lanes: Arc<Vec<AtomicBool>> =
             Arc::new((0..max_lanes).map(|_| AtomicBool::new(false)).collect());
+        let seen_raw_lanes: Arc<Vec<AtomicBool>> =
+            Arc::new((0..max_lanes).map(|_| AtomicBool::new(false)).collect());
         loop {
             let mut uni = match quinn_conn.accept_uni().await {
                 Ok(s) => s,
@@ -1874,6 +2301,7 @@ fn spawn_uni_acceptor_task(
             let m = Arc::clone(&metrics);
             let tx = inbound_tx.clone();
             let seen = Arc::clone(&seen_lanes);
+            let seen_raw = Arc::clone(&seen_raw_lanes);
             let child = ::tokio::spawn(async move {
                 let mut hdr = [0u8; 2];
                 if let Err(e) = uni.read_exact(&mut hdr).await {
@@ -1891,7 +2319,7 @@ fn spawn_uni_acceptor_task(
                     );
                     return;
                 }
-                m.bytes_received.fetch_add(2, Ordering::AcqRel);
+                m.record_rx_bytes(2);
                 let class = hdr[0];
                 let lane_idx = hdr[1] as usize;
 
@@ -1946,6 +2374,44 @@ fn spawn_uni_acceptor_task(
                             tx,
                         )
                         .await;
+                    }
+                    STREAM_CLASS_RAW_CAUSAL => {
+                        if lane_idx >= max_lanes || seen_raw[lane_idx].swap(true, Ordering::AcqRel)
+                        {
+                            fail_bulk_or_uni_stream(
+                                &qc,
+                                &rv,
+                                &m,
+                                &tx,
+                                b"invalid or duplicate raw causal lane stream",
+                                QuicDistError::ProtocolViolation {
+                                    reason: format!(
+                                        "invalid or duplicate Stream Class 3 lane index {lane_idx}"
+                                    ),
+                                },
+                            );
+                            return;
+                        }
+                        m.active_inbound_lanes.fetch_add(1, Ordering::AcqRel);
+                        run_inbound_raw_causal_lane(qc, uni, lane_idx as u8, rv, m, tx).await;
+                    }
+                    STREAM_CLASS_RAW_BULK => {
+                        if lane_idx >= max_lanes {
+                            fail_bulk_or_uni_stream(
+                                &qc,
+                                &rv,
+                                &m,
+                                &tx,
+                                b"invalid raw bulk lane index",
+                                QuicDistError::ProtocolViolation {
+                                    reason: format!(
+                                        "invalid Stream Class 4 raw bulk lane index {lane_idx}"
+                                    ),
+                                },
+                            );
+                            return;
+                        }
+                        run_inbound_raw_bulk_stream(qc, uni, lane_idx as u8, rv, m, tx).await;
                     }
                     other => {
                         fail_bulk_or_uni_stream(
@@ -2070,8 +2536,21 @@ async fn run_inbound_causal_lane(
                 // behind the bulk payload, while the other lanes' readers
                 // keep running unblocked.
                 match rendezvous.take_or_wait(token, lane_idx).await {
-                    BulkWaitOutcome::Ready(Ok(evt)) => {
+                    BulkWaitOutcome::Ready(Ok(BulkPayload::Dist(evt))) => {
                         let _ = inbound_tx.send(InboundSignal::Event { evt }).await;
+                    }
+                    BulkWaitOutcome::Ready(Ok(BulkPayload::Raw { .. })) => {
+                        fail_bulk_or_uni_stream(
+                            &quinn_conn,
+                            &rendezvous,
+                            &metrics,
+                            &inbound_tx,
+                            b"bulk stream class mismatch",
+                            QuicDistError::ProtocolViolation {
+                                reason: "raw bulk stream paired with typed causal lane".to_owned(),
+                            },
+                        );
+                        return;
                     }
                     BulkWaitOutcome::Ready(Err(err)) => {
                         let _ = inbound_tx
@@ -2117,7 +2596,7 @@ async fn run_inbound_causal_lane(
         }
         match recv.read(&mut scratch).await {
             Ok(Some(n)) => {
-                metrics.bytes_received.fetch_add(n as u64, Ordering::AcqRel);
+                metrics.record_rx_bytes(n as u64);
                 buf.extend_from_slice(&scratch[..n]);
             }
             Ok(None) => {
@@ -2185,9 +2664,7 @@ async fn run_inbound_bulk_stream(
         );
         return;
     }
-    metrics
-        .bytes_received
-        .fetch_add(header.len() as u64, Ordering::AcqRel);
+    metrics.record_rx_bytes(header.len() as u64);
 
     let mut raw_tok = [0u8; 16];
     raw_tok.copy_from_slice(&header[..16]);
@@ -2297,7 +2774,7 @@ async fn run_inbound_bulk_stream(
                         return;
                     }
                 }
-                metrics.bytes_received.fetch_add(n as u64, Ordering::AcqRel);
+                metrics.record_rx_bytes(n as u64);
                 if frame.capacity() - frame.len() < n {
                     let next_remaining = total_frame_len - (frame.len() + n);
                     frame.reserve(n + next_remaining.min(BULK_READ_CHUNK));
@@ -2365,7 +2842,7 @@ async fn run_inbound_bulk_stream(
             metrics
                 .bulk_transfers_received
                 .fetch_add(1, Ordering::AcqRel);
-            Ok(evt)
+            Ok(BulkPayload::Dist(evt))
         }
         None => Err(DistError::BadFraming {
             reason: "ephemeral bulk stream carried incomplete distribution frame",
@@ -2373,6 +2850,377 @@ async fn run_inbound_bulk_stream(
     };
 
     if let Err(reason) = rendezvous.complete(token, lane_idx, outcome, lease) {
+        fail_bulk_or_uni_stream(
+            &quinn_conn,
+            &rendezvous,
+            &metrics,
+            &inbound_tx,
+            reason.as_bytes(),
+            QuicDistError::ProtocolViolation {
+                reason: reason.to_owned(),
+            },
+        );
+    }
+}
+
+async fn run_inbound_raw_causal_lane(
+    quinn_conn: quinn::Connection,
+    mut recv: quinn::RecvStream,
+    lane_idx: u8,
+    rendezvous: Arc<BulkRendezvous>,
+    metrics: Arc<SharedMetrics>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
+) {
+    let mut buf = Vec::with_capacity(8192);
+    let mut scratch = [0u8; 8192];
+    loop {
+        let mut consumed = 0usize;
+        while buf.len().saturating_sub(consumed) >= 4 {
+            let unread = &buf[consumed..];
+            let len_u32 = u32::from_be_bytes([unread[0], unread[1], unread[2], unread[3]]);
+            let len = len_u32 as usize;
+            if len == 0 || len > MAX_FRAME_LEN + 1 {
+                fail_bulk_or_uni_stream(
+                    &quinn_conn,
+                    &rendezvous,
+                    &metrics,
+                    &inbound_tx,
+                    b"raw causal frame length out of bounds",
+                    QuicDistError::ProtocolViolation {
+                        reason: format!("invalid raw causal lane frame length {len}"),
+                    },
+                );
+                return;
+            }
+            if unread.len() < 4 + len {
+                break;
+            }
+            let body = &unread[4..4 + len];
+            consumed += 4 + len;
+
+            if let Some(token) = decode_bulk_ticket_body(body) {
+                match rendezvous.take_or_wait(token, lane_idx).await {
+                    BulkWaitOutcome::Ready(Ok(BulkPayload::Raw { class, body })) => {
+                        let _ = inbound_tx
+                            .send(InboundSignal::RawFrame {
+                                lane: lane_idx,
+                                class,
+                                body,
+                            })
+                            .await;
+                    }
+                    BulkWaitOutcome::Ready(Ok(BulkPayload::Dist(_))) => {
+                        fail_bulk_or_uni_stream(
+                            &quinn_conn,
+                            &rendezvous,
+                            &metrics,
+                            &inbound_tx,
+                            b"bulk stream class mismatch",
+                            QuicDistError::ProtocolViolation {
+                                reason: "typed bulk stream paired with raw causal lane".to_owned(),
+                            },
+                        );
+                        return;
+                    }
+                    BulkWaitOutcome::Ready(Err(err)) => {
+                        let _ = inbound_tx
+                            .send(InboundSignal::Event {
+                                evt: DistEvent::BadFrame { source: err },
+                            })
+                            .await;
+                        quinn_conn
+                            .close(quinn::VarInt::from_u32(APP_ERR_PROTOCOL), b"bad bulk frame");
+                        return;
+                    }
+                    BulkWaitOutcome::ProtocolViolation(reason) => {
+                        fail_bulk_or_uni_stream(
+                            &quinn_conn,
+                            &rendezvous,
+                            &metrics,
+                            &inbound_tx,
+                            reason.as_bytes(),
+                            QuicDistError::ProtocolViolation {
+                                reason: reason.to_owned(),
+                            },
+                        );
+                        return;
+                    }
+                    BulkWaitOutcome::Closed => return,
+                }
+                continue;
+            }
+
+            let Some(class) = QuicFrameClass::from_wire(body[0]) else {
+                fail_bulk_or_uni_stream(
+                    &quinn_conn,
+                    &rendezvous,
+                    &metrics,
+                    &inbound_tx,
+                    b"invalid raw frame class tag",
+                    QuicDistError::ProtocolViolation {
+                        reason: format!("invalid raw frame class tag 0x{:02x}", body[0]),
+                    },
+                );
+                return;
+            };
+            if body.len() < 2 {
+                fail_bulk_or_uni_stream(
+                    &quinn_conn,
+                    &rendezvous,
+                    &metrics,
+                    &inbound_tx,
+                    b"empty raw frame body",
+                    QuicDistError::ProtocolViolation {
+                        reason: "empty raw causal frame body".to_owned(),
+                    },
+                );
+                return;
+            }
+            let _ = inbound_tx
+                .send(InboundSignal::RawFrame {
+                    lane: lane_idx,
+                    class,
+                    body: body[1..].to_vec(),
+                })
+                .await;
+        }
+        if consumed > 0 {
+            buf.drain(..consumed);
+        }
+        match recv.read(&mut scratch).await {
+            Ok(Some(n)) => {
+                metrics.record_rx_bytes(n as u64);
+                buf.extend_from_slice(&scratch[..n]);
+            }
+            Ok(None) => {
+                if !buf.is_empty() {
+                    if quinn_conn.close_reason().is_some() {
+                        rendezvous.close_all();
+                    } else {
+                        fail_bulk_or_uni_stream(
+                            &quinn_conn,
+                            &rendezvous,
+                            &metrics,
+                            &inbound_tx,
+                            b"truncated raw causal lane frame",
+                            QuicDistError::ProtocolViolation {
+                                reason: "raw causal lane ended mid-frame".to_owned(),
+                            },
+                        );
+                    }
+                }
+                return;
+            }
+            Err(e) => {
+                notify_transport_closed(
+                    &metrics,
+                    &inbound_tx,
+                    NodeDownReason::ConnectionClosed,
+                    Some(QuicDistError::Read(e)),
+                );
+                return;
+            }
+        }
+    }
+}
+
+async fn run_inbound_raw_bulk_stream(
+    quinn_conn: quinn::Connection,
+    mut recv: quinn::RecvStream,
+    lane_idx: u8,
+    rendezvous: Arc<BulkRendezvous>,
+    metrics: Arc<SharedMetrics>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
+) {
+    let mut header = [0u8; 21];
+    if let Err(e) = recv.read_exact(&mut header).await {
+        if quinn_conn.close_reason().is_some() {
+            rendezvous.close_all();
+            return;
+        }
+        fail_bulk_or_uni_stream(
+            &quinn_conn,
+            &rendezvous,
+            &metrics,
+            &inbound_tx,
+            b"truncated raw bulk stream header",
+            QuicDistError::ReadExact(e),
+        );
+        return;
+    }
+    metrics.record_rx_bytes(header.len() as u64);
+
+    let mut raw_tok = [0u8; 16];
+    raw_tok.copy_from_slice(&header[..16]);
+    let token = BulkTransferToken(raw_tok);
+    let Some(class) = QuicFrameClass::from_wire(header[16]) else {
+        fail_bulk_or_uni_stream(
+            &quinn_conn,
+            &rendezvous,
+            &metrics,
+            &inbound_tx,
+            b"invalid raw bulk frame class tag",
+            QuicDistError::ProtocolViolation {
+                reason: format!("invalid raw bulk frame class tag 0x{:02x}", header[16]),
+            },
+        );
+        return;
+    };
+    let len = u32::from_be_bytes([header[17], header[18], header[19], header[20]]) as usize;
+
+    if len == 0 || len > MAX_FRAME_LEN {
+        fail_bulk_or_uni_stream(
+            &quinn_conn,
+            &rendezvous,
+            &metrics,
+            &inbound_tx,
+            b"invalid raw bulk frame length",
+            QuicDistError::ProtocolViolation {
+                reason: format!("invalid raw bulk frame length {len}"),
+            },
+        );
+        return;
+    }
+    if len.saturating_add(4) > rendezvous.max_inflight_bytes {
+        fail_bulk_or_uni_stream(
+            &quinn_conn,
+            &rendezvous,
+            &metrics,
+            &inbound_tx,
+            b"raw bulk frame exceeds max_inflight_bulk_bytes",
+            QuicDistError::ProtocolViolation {
+                reason: format!(
+                    "inbound raw bulk frame ({len} B) exceeds max_inflight_bulk_bytes ({} B)",
+                    rendezvous.max_inflight_bytes
+                ),
+            },
+        );
+        return;
+    }
+
+    let mut lease = BulkByteLease::new(Arc::clone(&rendezvous));
+    match lease.try_grow(4) {
+        Ok(()) => {}
+        Err(BulkReserveErr::Closed) => return,
+        Err(BulkReserveErr::BudgetExceeded(reason)) => {
+            fail_bulk_or_uni_stream(
+                &quinn_conn,
+                &rendezvous,
+                &metrics,
+                &inbound_tx,
+                reason.as_bytes(),
+                QuicDistError::ProtocolViolation {
+                    reason: reason.to_owned(),
+                },
+            );
+            return;
+        }
+    }
+
+    let mut body = Vec::with_capacity(len.min(BULK_READ_CHUNK));
+    let mut scratch = vec![0u8; len.min(BULK_READ_CHUNK)];
+    while body.len() < len {
+        let want = (len - body.len()).min(scratch.len());
+        match recv.read(&mut scratch[..want]).await {
+            Ok(Some(0)) | Ok(None) => {
+                if quinn_conn.close_reason().is_some() {
+                    rendezvous.close_all();
+                    return;
+                }
+                fail_bulk_or_uni_stream(
+                    &quinn_conn,
+                    &rendezvous,
+                    &metrics,
+                    &inbound_tx,
+                    b"truncated raw bulk stream body",
+                    QuicDistError::ProtocolViolation {
+                        reason: "raw bulk stream ended before declared length".to_owned(),
+                    },
+                );
+                return;
+            }
+            Ok(Some(n)) => {
+                match lease.try_grow(n) {
+                    Ok(()) => {}
+                    Err(BulkReserveErr::Closed) => return,
+                    Err(BulkReserveErr::BudgetExceeded(reason)) => {
+                        fail_bulk_or_uni_stream(
+                            &quinn_conn,
+                            &rendezvous,
+                            &metrics,
+                            &inbound_tx,
+                            reason.as_bytes(),
+                            QuicDistError::ProtocolViolation {
+                                reason: reason.to_owned(),
+                            },
+                        );
+                        return;
+                    }
+                }
+                metrics.record_rx_bytes(n as u64);
+                if body.capacity() - body.len() < n {
+                    let next_remaining = len - (body.len() + n);
+                    body.reserve(n + next_remaining.min(BULK_READ_CHUNK));
+                }
+                body.extend_from_slice(&scratch[..n]);
+            }
+            Err(e) => {
+                if quinn_conn.close_reason().is_some() {
+                    rendezvous.close_all();
+                    return;
+                }
+                fail_bulk_or_uni_stream(
+                    &quinn_conn,
+                    &rendezvous,
+                    &metrics,
+                    &inbound_tx,
+                    b"raw bulk stream read error",
+                    QuicDistError::Read(e),
+                );
+                return;
+            }
+        }
+    }
+
+    let mut trailing = [0u8; 1];
+    match recv.read(&mut trailing).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            fail_bulk_or_uni_stream(
+                &quinn_conn,
+                &rendezvous,
+                &metrics,
+                &inbound_tx,
+                b"trailing bytes on raw bulk stream",
+                QuicDistError::ProtocolViolation {
+                    reason: "raw bulk stream carried trailing bytes after frame".to_owned(),
+                },
+            );
+            return;
+        }
+        Err(e) => {
+            if quinn_conn.close_reason().is_some() {
+                rendezvous.close_all();
+                return;
+            }
+            fail_bulk_or_uni_stream(
+                &quinn_conn,
+                &rendezvous,
+                &metrics,
+                &inbound_tx,
+                b"raw bulk stream end-of-stream read error",
+                QuicDistError::Read(e),
+            );
+            return;
+        }
+    }
+
+    metrics
+        .bulk_transfers_received
+        .fetch_add(1, Ordering::AcqRel);
+    if let Err(reason) =
+        rendezvous.complete(token, lane_idx, Ok(BulkPayload::Raw { class, body }), lease)
+    {
         fail_bulk_or_uni_stream(
             &quinn_conn,
             &rendezvous,
@@ -2431,20 +3279,7 @@ mod connection_unit_tests {
     /// lose the fatal reason and error when `try_send` drops on full.
     #[test]
     fn notify_transport_closed_is_nonblocking_on_full_channel_and_preserves_cause() {
-        let metrics = SharedMetrics {
-            pending_write_bytes: AtomicUsize::new(0),
-            flushed_since_last_check: AtomicUsize::new(0),
-            bytes_sent: AtomicU64::new(0),
-            bytes_received: AtomicU64::new(0),
-            active_inbound_lanes: AtomicUsize::new(0),
-            bulk_transfers_received: AtomicU64::new(0),
-            fatal_transport_closed: AtomicBool::new(false),
-            fatal_state: Mutex::new(FatalCloseState {
-                recorded: false,
-                reason: None,
-                write_error: None,
-            }),
-        };
+        let metrics = SharedMetrics::new(Instant::now(), 0, 1);
         let (tx, _rx) = mpsc::channel(1);
         tx.try_send(InboundSignal::Event {
             evt: DistEvent::Tick,
@@ -2514,7 +3349,14 @@ mod connection_unit_tests {
             encoder: Connection::establish(DFlags::default(), 1, 1),
             tx: lane_tx,
         })];
-        await_close_barriers(&mut lanes, &ctrl_tx, Duration::from_millis(250)).await;
+        let mut raw_lanes: Vec<Option<RawOutboundLaneSlot>> = Vec::new();
+        await_close_barriers(
+            &mut lanes,
+            &mut raw_lanes,
+            &ctrl_tx,
+            Duration::from_millis(250),
+        )
+        .await;
         assert!(
             lane_finished.load(Ordering::Acquire),
             "close must await LaneWriteCmd::Finish before abort_all"
@@ -2534,8 +3376,15 @@ mod connection_unit_tests {
             encoder: Connection::establish(DFlags::default(), 1, 1),
             tx: stalled_tx,
         })];
+        let mut raw_lanes2: Vec<Option<RawOutboundLaneSlot>> = Vec::new();
         let started = Instant::now();
-        await_close_barriers(&mut stalled_lanes, &ctrl_tx2, Duration::from_millis(30)).await;
+        await_close_barriers(
+            &mut stalled_lanes,
+            &mut raw_lanes2,
+            &ctrl_tx2,
+            Duration::from_millis(30),
+        )
+        .await;
         assert!(
             started.elapsed() < Duration::from_millis(200),
             "stalled lane must remain bounded by close timeout"
@@ -2601,20 +3450,7 @@ mod connection_unit_tests {
     /// overwrite it even after the initiating error is consumed.
     #[test]
     fn shared_metrics_first_recorded_close_wins_atomically() {
-        let metrics = SharedMetrics {
-            pending_write_bytes: AtomicUsize::new(0),
-            flushed_since_last_check: AtomicUsize::new(0),
-            bytes_sent: AtomicU64::new(0),
-            bytes_received: AtomicU64::new(0),
-            active_inbound_lanes: AtomicUsize::new(0),
-            bulk_transfers_received: AtomicU64::new(0),
-            fatal_transport_closed: AtomicBool::new(false),
-            fatal_state: Mutex::new(FatalCloseState {
-                recorded: false,
-                reason: None,
-                write_error: None,
-            }),
-        };
+        let metrics = SharedMetrics::new(Instant::now(), 0, 1);
 
         // Clean GOAWAY (no fatal error) must not be upgraded later into a Read error.
         metrics.record_transport_closed(NodeDownReason::ConnectionClosed, None);
@@ -2638,7 +3474,7 @@ mod connection_unit_tests {
         let rv = BulkRendezvous::new(4096);
         let tok = BulkTransferToken::new(1, 1);
         let lease = BulkByteLease::new(Arc::clone(&rv));
-        rv.complete(tok, 3, Ok(DistEvent::Tick), lease)
+        rv.complete(tok, 3, Ok(BulkPayload::Dist(DistEvent::Tick)), lease)
             .expect("store ready");
         assert!(matches!(
             rv.take_or_wait(tok, 5).await,
@@ -2652,7 +3488,10 @@ mod connection_unit_tests {
         let waiter = ::tokio::spawn(async move { rv2_wait.take_or_wait(tok2, 2).await });
         ::tokio::task::yield_now().await;
         let lease2 = BulkByteLease::new(Arc::clone(&rv2));
-        assert!(rv2.complete(tok2, 4, Ok(DistEvent::Tick), lease2).is_err());
+        assert!(
+            rv2.complete(tok2, 4, Ok(BulkPayload::Dist(DistEvent::Tick)), lease2)
+                .is_err()
+        );
         assert!(matches!(waiter.await.unwrap(), BulkWaitOutcome::Closed));
 
         // Duplicate waiter on same token reports ProtocolViolation.
@@ -2884,9 +3723,9 @@ mod connection_unit_tests {
         client_conn.ingest_signal(InboundSignal::PeerGoaway);
         assert!(matches!(
             client_conn.event_queue.front(),
-            Some(DistEvent::Closed {
+            Some(QuicInboundFrame::Dist(DistEvent::Closed {
                 reason: NodeDownReason::NetTickTimeout
-            })
+            }))
         ));
 
         let rv = BulkRendezvous::new(16);

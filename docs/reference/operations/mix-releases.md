@@ -304,16 +304,11 @@ installation is covered by an end-to-end test, including `code_change`.
   restarts the binary. A relup requesting `restart_new_emulator` or targeting a
   different `erts_vsn` fails loudly with `{error, no_erts_upgrade_path}`; the
   Rust executable must be replaced by the service manager.
-- **OTP `sync_nodes` vs. programmatic 2PC reload:** OTP relups use
+- **OTP `sync_nodes` coordination barrier:** OTP relups use
   `point_of_no_return` and `sync_nodes` as a coordination barrier rather than
   strict two-phase commit: if a peer crashes after the barrier, the cluster is
-  left partially upgraded. For applications that need strict prepare/vote/commit
-  module reload across a cluster, DREAM provides the programmatic
-  `CoreClusterReload` state machine in `dreamvm-cluster` (enabled under
-  `feature = "beam-reload"`). Its commit is the coordinator's final decision:
-  participants do not acknowledge it, so each node's apply result reaches only
-  that node's own driver and the coordinator cannot report a partially applied
-  reload.
+  left partially upgraded. Coordinating rolling or atomic multi-node upgrades
+  belongs to an external orchestrator rather than an in-VM 2PC reload protocol.
 
 That does not yet amount to a proven rolling cluster deployment. The current
 suite does not provide application admission control, a ready-to-draining

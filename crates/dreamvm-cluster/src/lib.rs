@@ -1,6 +1,6 @@
 //! Erlang distribution wire engine, distributed node coordination, EPMD
-//! ownership, TLS certificate pinning, multi-stream QUIC transport, and
-//! optional two-phase-commit (2PC) `.beam` code reload for DREAM.
+//! ownership, TLS certificate pinning, and multi-stream QUIC transport for
+//! DREAM.
 //!
 //! `dreamvm-cluster` sits strictly below `dreamvm-host-runtime` so pure-Rust
 //! distributed actor applications (`dreamvm` with `features = ["actors", "cluster"]`)
@@ -54,16 +54,11 @@
 //! - `quic_bridge`, `NodeQuicConfig`, and `QuicTransportTuning` (with feature
 //!   `quic`): multi-stream QUIC distribution (default `64` causal actor lanes,
 //!   tunable through `QuicTransportTuning`, plus ephemeral bulk streams).
-//! - `CoreClusterReload` and `CoreClusterNode` (with feature `beam-reload`):
-//!   sans-I/O two-phase-commit state machine and ETF v131 wire codec for
-//!   coordinated cross-node `.beam` hot reloads.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod cluster;
-#[cfg(feature = "beam-reload")]
-pub mod core_cluster_reload;
 pub mod core_dist;
 pub mod core_node;
 pub mod epmd;
@@ -91,8 +86,6 @@ pub use cluster::{
     LocalCluster, LocalClusterConfig, LocalClusterMemberError, LocalClusterNodeConfig,
     LocalClusterStartError,
 };
-#[cfg(feature = "beam-reload")]
-pub use core_cluster_reload::*;
 pub use core_dist::*;
 pub use core_node::*;
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};

@@ -23,8 +23,9 @@ use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope};
 use erly_dist::tokio::quic::{
     AsyncAdapter, DFlag, DFlags, DistEvent, DistMessage, DistTlsConfig, EnqueueError,
     HandshakeIdentity, HandshakeRole, MonitorTarget, NodeDownReason, QuicAcceptOptions,
-    QuicClientEndpoint, QuicConnectOptions, QuicDistConnection, QuicDistError, bind_without_epmd,
-    causal_lane_for, connect_at,
+    QuicClientEndpoint, QuicConnectOptions, QuicDistConnection, QuicDistError, QuicFrameClass,
+    QuicInboundFrame, RawEnqueueError, SenderKey, bind_without_epmd, causal_lane_for,
+    causal_lane_for_sender, connect_at,
 };
 use erly_dist::tokio::rpc::{AsyncClient, DriveError};
 use erly_etf::Term;
@@ -670,19 +671,19 @@ async fn ephemeral_bulk_streams_preserve_same_pair_fifo_and_avoid_hol_blocking()
         64,
     );
 
-    let from_fast = Pid::new(Atom::from_static("n2@127.0.0.1"), 11, 0, 1);
-    let mut to_fast = Pid::new(Atom::from_static("n1@127.0.0.1"), 21, 0, 1);
-    for candidate in 21..500u32 {
-        let cand = Pid::new(Atom::from_static("n1@127.0.0.1"), candidate, 0, 1);
+    let mut from_fast = Pid::new(Atom::from_static("n2@127.0.0.1"), 11, 0, 1);
+    let to_fast = Pid::new(Atom::from_static("n1@127.0.0.1"), 21, 0, 1);
+    for candidate in 11..500u32 {
+        let cand = Pid::new(Atom::from_static("n2@127.0.0.1"), candidate, 0, 1);
         let lane = causal_lane_for(
             &DistMessage::Link {
-                from: from_fast.clone(),
-                to: cand.clone(),
+                from: cand.clone(),
+                to: to_fast.clone(),
             },
             64,
         );
         if lane != bulk_lane {
-            to_fast = cand;
+            from_fast = cand;
             break;
         }
     }
@@ -912,19 +913,19 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
         64,
     );
 
-    let from_b = Pid::new(Atom::from_static("n2@127.0.0.1"), 3, 0, 1);
-    let mut to_b = Pid::new(Atom::from_static("n1@127.0.0.1"), 4, 0, 1);
-    for cand_id in 4..500u32 {
-        let cand = Pid::new(Atom::from_static("n1@127.0.0.1"), cand_id, 0, 1);
+    let mut from_b = Pid::new(Atom::from_static("n2@127.0.0.1"), 3, 0, 1);
+    let to_b = Pid::new(Atom::from_static("n1@127.0.0.1"), 4, 0, 1);
+    for cand_id in 3..500u32 {
+        let cand = Pid::new(Atom::from_static("n2@127.0.0.1"), cand_id, 0, 1);
         if causal_lane_for(
             &DistMessage::Link {
-                from: from_b.clone(),
-                to: cand.clone(),
+                from: cand.clone(),
+                to: to_b.clone(),
             },
             64,
         ) != lane_a
         {
-            to_b = cand;
+            from_b = cand;
             break;
         }
     }
@@ -1387,19 +1388,21 @@ async fn live_net_ticktime_change_restarts_the_dead_peer_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn same_receiver_300k_reply_precedes_regname_monitor_down_and_exit2() {
+async fn same_sender_300k_bulk_precedes_regsend_aliassend_monitor_and_exit2() {
     let pki = TempPki::generate();
     let (mut sender_conn, mut receiver_conn) = establish_mtls_pair(&pki).await;
 
     let pid_s = Pid::new(Atom::from_static("n2@127.0.0.1"), 500, 0, 1);
     let pid_w = Pid::new(Atom::from_static("n1@127.0.0.1"), 600, 0, 1);
     let mon_ref = Ref::new(Atom::from_static("n1@127.0.0.1"), 1, &[42, 0, 0]).unwrap();
+    let alias_ref = Ref::new(Atom::from_static("n1@127.0.0.1"), 1, &[43, 0, 0]).unwrap();
     let reply_300k = vec![0xCCu8; 300 * 1024];
 
-    // 1. Registered server process `pid_s` sends a 300 KiB reply (`>= 256 KiB`
-    //    ephemeral bulk stream) to `pid_w`, followed IMMEDIATELY by an anonymous
-    //    `Send`, a `{srv, Node}` registered-name `PayloadMonitorPExit` ('DOWN'),
-    //    and a `PayloadExit2` signal targeting the same receiver `pid_w`.
+    // 1. Sender process `pid_s` sends a 300 KiB bulk reply (`>= 256 KiB`
+    //    ephemeral bulk stream) followed IMMEDIATELY by cross-addressing-mode
+    //    signals (`RegSend`, `AliasSend`, `MonitorP(Name)`, `PayloadMonitorPExit(Pid)`,
+    //    and `PayloadExit2`). SenderKey lane hashing keeps every signal from `pid_s`
+    //    on one causal lane regardless of target addressing mode.
     sender_conn
         .enqueue(DistMessage::SendSender {
             from: pid_s.clone(),
@@ -1409,15 +1412,31 @@ async fn same_receiver_300k_reply_precedes_regname_monitor_down_and_exit2() {
         })
         .unwrap();
     sender_conn
-        .enqueue(DistMessage::Send {
-            to: pid_w.clone(),
-            message: Term::Atom(Atom::from_static("plain_send_after_300k")),
+        .enqueue(DistMessage::RegSend {
+            from: pid_s.clone(),
+            to_name: Atom::from_static("srv"),
+            message: Term::Atom(Atom::from_static("reg_send_after_300k")),
             trace_token: None,
         })
         .unwrap();
     sender_conn
+        .enqueue(DistMessage::AliasSend {
+            from: pid_s.clone(),
+            alias: alias_ref.clone(),
+            message: Term::Atom(Atom::from_static("alias_send_after_300k")),
+            trace_token: None,
+        })
+        .unwrap();
+    sender_conn
+        .enqueue(DistMessage::MonitorP {
+            from: pid_s.clone(),
+            to: MonitorTarget::Name(Atom::from_static("srv")),
+            ref_: mon_ref.clone(),
+        })
+        .unwrap();
+    sender_conn
         .enqueue(DistMessage::PayloadMonitorPExit {
-            from: MonitorTarget::Name(Atom::from_static("srv")),
+            from: MonitorTarget::Pid(pid_s.clone()),
             to: pid_w.clone(),
             ref_: mon_ref.clone(),
             reason: Term::Atom(Atom::from_static("normal")),
@@ -1425,60 +1444,109 @@ async fn same_receiver_300k_reply_precedes_regname_monitor_down_and_exit2() {
         .unwrap();
     sender_conn
         .enqueue(DistMessage::PayloadExit2 {
-            from: pid_s,
+            from: pid_s.clone(),
             to: pid_w,
             reason: Term::Atom(Atom::from_static("shutdown")),
             trace_token: None,
         })
         .unwrap();
 
+    // Also verify zero-AST raw frames carry explicit SenderKey even for
+    // registered-name `'DOWN'` frames: a 300 KiB raw bulk frame for `pid_s`
+    // must arrive strictly before a raw `{srv, Node}` `'DOWN'` frame tagged
+    // with the same `SenderKey::Pid(&pid_s)`.
+    let raw_bulk = vec![0xDDu8; 300 * 1024];
+    let raw_regname_down = b"raw-regname-monitor-down".to_vec();
+    sender_conn
+        .enqueue_raw_frame(
+            SenderKey::Pid(&pid_s),
+            QuicFrameClass::Dist,
+            raw_bulk.clone(),
+        )
+        .unwrap();
+    sender_conn
+        .enqueue_raw_frame(
+            SenderKey::Pid(&pid_s),
+            QuicFrameClass::Dist,
+            raw_regname_down.clone(),
+        )
+        .unwrap();
+
     let mut tags = Vec::new();
+    let mut raw_tags = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while tags.len() < 4 {
-        assert!(Instant::now() < deadline, "timed out waiting for signals");
-        for evt in receiver_conn
-            .poll_with_timeout(Duration::from_millis(200))
+    while (tags.len() < 6 || raw_tags.len() < 2) && Instant::now() < deadline {
+        for frame in receiver_conn
+            .poll_frames_with_timeout(Duration::from_millis(200))
             .await
             .unwrap()
         {
-            let DistEvent::Message(msg) = evt else {
-                continue;
-            };
-            match *msg {
-                DistMessage::SendSender { message, .. } => {
-                    let Term::Binary(ref bin) = message else {
-                        panic!("expected 300 KiB binary");
-                    };
-                    assert_eq!(bin.len(), 300 * 1024);
-                    tags.push("reply_300k");
+            match frame {
+                QuicInboundFrame::Dist(DistEvent::Message(msg)) => match *msg {
+                    DistMessage::SendSender { message, .. } => {
+                        let Term::Binary(ref bin) = message else {
+                            panic!("expected 300 KiB binary");
+                        };
+                        assert_eq!(bin.len(), 300 * 1024);
+                        tags.push("reply_300k");
+                    }
+                    DistMessage::RegSend { to_name, .. } => {
+                        assert_eq!(to_name, Atom::from_static("srv"));
+                        tags.push("reg_send");
+                    }
+                    DistMessage::AliasSend { alias, .. } => {
+                        assert_eq!(alias, alias_ref);
+                        tags.push("alias_send");
+                    }
+                    DistMessage::MonitorP { to, ref_, .. } => {
+                        assert_eq!(to, MonitorTarget::Name(Atom::from_static("srv")));
+                        assert_eq!(ref_, mon_ref);
+                        tags.push("monitor_name");
+                    }
+                    DistMessage::PayloadMonitorPExit { from, ref_, .. } => {
+                        assert_eq!(from, MonitorTarget::Pid(pid_s.clone()));
+                        assert_eq!(ref_, mon_ref);
+                        tags.push("monitor_down");
+                    }
+                    DistMessage::PayloadExit2 { .. } => {
+                        tags.push("exit2");
+                    }
+                    other => panic!("unexpected message: {other:?}"),
+                },
+                QuicInboundFrame::Dist(_) => {}
+                QuicInboundFrame::Raw { class, body, .. } => {
+                    assert_eq!(class, QuicFrameClass::Dist);
+                    if body == raw_bulk {
+                        raw_tags.push("raw_bulk_300k");
+                    } else if body == raw_regname_down {
+                        raw_tags.push("raw_regname_down");
+                    } else {
+                        panic!("unexpected raw frame len={}", body.len());
+                    }
                 }
-                DistMessage::Send { message, .. } => {
-                    assert_eq!(
-                        message,
-                        Term::Atom(Atom::from_static("plain_send_after_300k"))
-                    );
-                    tags.push("plain_send");
-                }
-                DistMessage::PayloadMonitorPExit { from, ref_, .. } => {
-                    assert_eq!(from, MonitorTarget::Name(Atom::from_static("srv")));
-                    assert_eq!(ref_, mon_ref);
-                    tags.push("regname_down");
-                }
-                DistMessage::PayloadExit2 { .. } => {
-                    tags.push("exit2");
-                }
-                other => panic!("unexpected message: {other:?}"),
             }
         }
     }
 
     assert_eq!(
         tags,
-        vec!["reply_300k", "plain_send", "regname_down", "exit2"],
-        "300 KiB reply must arrive strictly before plain Send, {{RegName, Node}} 'DOWN', and Exit2"
+        vec![
+            "reply_300k",
+            "reg_send",
+            "alias_send",
+            "monitor_name",
+            "monitor_down",
+            "exit2"
+        ],
+        "300 KiB reply must arrive strictly before RegSend, AliasSend, MonitorP(Name), MonitorPExit, and Exit2 from the same sender"
     );
-    assert_eq!(sender_conn.stats().bulk_transfers_sent, 1);
-    assert_eq!(receiver_conn.stats().bulk_transfers_received, 1);
+    assert_eq!(
+        raw_tags,
+        vec!["raw_bulk_300k", "raw_regname_down"],
+        "explicit SenderKey raw frames must keep 300 KiB bulk strictly before regname DOWN"
+    );
+    assert_eq!(sender_conn.stats().bulk_transfers_sent, 2);
+    assert_eq!(receiver_conn.stats().bulk_transfers_received, 2);
 
     sender_conn.close().await.unwrap();
     receiver_conn.close().await.unwrap();
@@ -3095,4 +3163,150 @@ async fn concurrent_full_handshake_does_not_corrupt_resumed_1rtt_detection_or_pi
     full_client.close().await.unwrap();
     resumed_server.close().await.unwrap();
     full_server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_frames_round_trip_with_class_isolation_and_bulk_promotion() {
+    let pki = TempPki::generate();
+    let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+    let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
+
+    let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+    let mut connect_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+    connect_opts.transport.bulk_threshold_bytes = 4 * 1024;
+
+    let mut listener = bind_without_epmd(
+        &server_id,
+        "test-cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts,
+    )
+    .await
+    .unwrap();
+    let addr = listener.local_addr();
+
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+    let mut client = connect_at(
+        addr,
+        &client_id,
+        &server_id.node_name,
+        "test-cookie",
+        &connect_opts,
+    )
+    .await
+    .unwrap();
+    let mut server = accept_task.await.unwrap().unwrap();
+
+    let sender_a = SenderKey::Hash(0xAA01);
+    let sender_b = SenderKey::Hash(0xBB02);
+    let small_dist = b"raw-dist-small-frame".to_vec();
+    let bulk_hub = vec![0x5Au8; 16 * 1024];
+    let tail_hub = b"raw-hub-tail-after-bulk".to_vec();
+
+    client
+        .enqueue_raw_frame(sender_a, QuicFrameClass::Dist, small_dist.clone())
+        .unwrap();
+    client
+        .enqueue_raw_frame(sender_b, QuicFrameClass::Hub, bulk_hub.clone())
+        .unwrap();
+    client
+        .enqueue_raw_frame(sender_b, QuicFrameClass::Hub, tail_hub.clone())
+        .unwrap();
+
+    let mut got_dist = Vec::new();
+    let mut got_hub = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (got_dist.is_empty() || got_hub.len() < 2) && Instant::now() < deadline {
+        for frame in server
+            .poll_frames_with_timeout(Duration::from_millis(50))
+            .await
+            .unwrap()
+        {
+            match frame {
+                QuicInboundFrame::Raw { class, body, .. } => match class {
+                    QuicFrameClass::Dist => got_dist.push(body),
+                    QuicFrameClass::Hub => got_hub.push(body),
+                },
+                QuicInboundFrame::Dist(_) => {}
+            }
+        }
+    }
+
+    assert_eq!(got_dist, vec![small_dist]);
+    assert_eq!(
+        got_hub,
+        vec![bulk_hub, tail_hub],
+        "bulk-promoted raw hub frame must preserve same-sender FIFO and exact class"
+    );
+    assert!(
+        client.stats().bulk_transfers_sent >= 1,
+        "large raw frame must promote onto an ephemeral raw bulk stream"
+    );
+
+    client.close().await.unwrap();
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn per_lane_watermark_isolates_congested_lane_from_other_lanes() {
+    let pki = TempPki::generate();
+    let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+    let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
+
+    let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+    let mut connect_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+    connect_opts.max_pending_writes_bytes = 128 * 1024;
+    connect_opts.transport.bulk_threshold_bytes = 1024 * 1024;
+    connect_opts.transport.causal_lanes = 8;
+
+    let mut listener = bind_without_epmd(
+        &server_id,
+        "test-cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts,
+    )
+    .await
+    .unwrap();
+    let addr = listener.local_addr();
+
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+    let mut client = connect_at(
+        addr,
+        &client_id,
+        &server_id.node_name,
+        "test-cookie",
+        &connect_opts,
+    )
+    .await
+    .unwrap();
+    let _server = accept_task.await.unwrap().unwrap();
+
+    let sender_a = SenderKey::Hash(10);
+    let lane_a = causal_lane_for_sender(sender_a, 8);
+    let sender_b = (11..500u64)
+        .map(SenderKey::Hash)
+        .find(|s| causal_lane_for_sender(*s, 8) != lane_a)
+        .expect("distinct lane");
+
+    let chunk = vec![0x33u8; 8 * 1024];
+    let mut hit_full = false;
+    for _ in 0..64 {
+        match client.enqueue_raw_frame(sender_a, QuicFrameClass::Dist, chunk.clone()) {
+            Ok(()) => {}
+            Err(RawEnqueueError::BufferFull { .. }) => {
+                hit_full = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error while saturating lane_a: {other:?}"),
+        }
+    }
+    assert!(hit_full, "saturating lane_a must hit per-lane watermark");
+    assert!(
+        client
+            .enqueue_raw_frame(sender_b, QuicFrameClass::Dist, b"other-lane-ok".to_vec())
+            .is_ok(),
+        "another causal lane must still admit frames when lane_a hits its per-lane cap"
+    );
+
+    client.close().await.unwrap();
 }

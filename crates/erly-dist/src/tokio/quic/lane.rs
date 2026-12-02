@@ -9,30 +9,33 @@
 //!    shutdown markers, and explicit epoch synchronization barriers.
 //! 2. **Stream Class 1 (`StreamClass::CausalLane(0..L)`)** — Up to `L`
 //!    (default `64`) persistent unidirectional QUIC streams opened lazily on
-//!    demand. Every distribution signal hashes its canonical destination
-//!    endpoint (`Pid(to)` for all PID-targeted mailbox/exit/monitor-down/link
-//!    signals including `{RegName, Node}` `'DOWN'`, `Name(to_name)` for
-//!    registered-name targets, `Alias(alias)` for alias replies, and
-//!    `SpawnFrom(from)` for spawn requests) to a deterministic lane
-//!    (`lane = hash & (L - 1)`), preserving strict OTP causal FIFO across
-//!    `Send`, `SendSender`, `Exit*`, and `{RegName, Node}` `MonitorPExit*` to
-//!    the same receiver while packet loss on one lane never stalls the other
-//!    `L - 1` lanes. Each causal lane owns its own independent `AtomCache`, so
-//!    UDP packet reordering across lanes can never corrupt `ATOM_CACHE_REF`
-//!    indices.
+//!    demand. Every distribution signal hashes its canonical **sender identity**
+//!    ([`SenderKey`]: sending process `Pid` or pre-hashed sender key; anonymous
+//!    / senderless frames route on lane `0`) to a deterministic lane
+//!    (`lane = hash & (L - 1)`). Hashing by sender preserves strict OTP causal
+//!    FIFO across addressing modes — `{srv, Node} ! m1`, `Alias ! m2`,
+//!    `monitor(process, {srv, Node})`, `SrvPid ! m3`, and `exit(SrvPid, kill)`
+//!    from the same sender always share one lane and can never reorder — while
+//!    packet loss on one lane never stalls the other `L - 1` lanes. Each causal
+//!    lane owns its own independent `AtomCache`, so UDP packet reordering across
+//!    lanes can never corrupt `ATOM_CACHE_REF` indices.
 //! 3. **Stream Class 2 (`StreamClass::EphemeralBulk`)** — Short-lived
 //!    unidirectional QUIC stream opened per `>= bulk_threshold_bytes`
 //!    (default `256 KiB`) payload. Bound back to the selected causal lane by a
 //!    `16 B` [`BulkTransferToken`] ticket frame (`22 B` total on the causal
 //!    lane). The lane writer emits later frames only behind the ticket, and
 //!    the lane's inbound reader pauses until the bulk payload lands, so every
-//!    message co-routed onto that lane — including different targets hashing
+//!    message co-routed onto that lane — including different senders hashing
 //!    to it — waits in exact FIFO order while other lanes see no head-of-line
 //!    blocking.
+//! 4. **Zero-AST Raw Pass-Through Streams (`0x03` / `0x04`)** — Parallel raw
+//!    causal and raw bulk unidirectional stream classes carrying authenticated
+//!    [`QuicFrameClass`] (`Dist` vs `Hub`) byte frames without intermediate
+//!    `erly_etf::Term` AST decode or re-encode passes.
 
-use crate::{AltactTarget, DistMessage, MonitorTarget};
+use crate::{DistMessage, MonitorTarget};
 use erly_etf::Term;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::Pid;
 
 /// ALPN protocol identifier negotiated by `inet_quic_dist` peers.
 pub const QUIC_DIST_ALPN: &[u8] = b"erl-dist-quic-v1";
@@ -58,11 +61,55 @@ pub const BULK_TICKET_FRAME_LEN: usize = 22;
 pub(crate) const ETF_VERSION: u8 = 131;
 pub(crate) const STREAM_CLASS_CAUSAL: u8 = 0x01;
 pub(crate) const STREAM_CLASS_BULK: u8 = 0x02;
+pub(crate) const STREAM_CLASS_RAW_CAUSAL: u8 = 0x03;
+pub(crate) const STREAM_CLASS_RAW_BULK: u8 = 0x04;
+
+pub(crate) const RAW_FRAME_CLASS_DIST: u8 = 0x01;
+pub(crate) const RAW_FRAME_CLASS_HUB: u8 = 0x02;
 
 pub(crate) const TAG_QUIC_BULK_TICKET: u8 = b'B';
 pub(crate) const TAG_CTRL_EPOCH_SYNC: u8 = b'S';
 pub(crate) const TAG_CTRL_EPOCH_ACK: u8 = b'A';
 pub(crate) const TAG_CTRL_GOAWAY: u8 = b'G';
+
+/// Authenticated wire class for zero-AST raw pass-through frames carried on
+/// QUIC raw causal and raw bulk streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuicFrameClass {
+    /// Standard Erlang distribution frame (`'p'` pass-through or `'D'` header).
+    Dist,
+    /// Authenticated hub-tier control or routed frame (`[131, b'H' | b'R', ...]`).
+    Hub,
+}
+
+impl QuicFrameClass {
+    pub(crate) const fn to_wire(self) -> u8 {
+        match self {
+            Self::Dist => RAW_FRAME_CLASS_DIST,
+            Self::Hub => RAW_FRAME_CLASS_HUB,
+        }
+    }
+
+    pub(crate) const fn from_wire(tag: u8) -> Option<Self> {
+        match tag {
+            RAW_FRAME_CLASS_DIST => Some(Self::Dist),
+            RAW_FRAME_CLASS_HUB => Some(Self::Hub),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical sender identity used to assign QUIC causal lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SenderKey<'a> {
+    /// Sending Erlang process `Pid`.
+    Pid(&'a Pid),
+    /// Pre-hashed 64-bit sender key (for zero-AST callers that already carry a
+    /// canonical sender or routed-sender identity).
+    Hash(u64),
+    /// Anonymous or senderless frame — always routes onto causal lane `0`.
+    Anonymous,
+}
 
 /// QUIC application close code when post-handshake client-cert CN/SAN pinning fails.
 pub(crate) const APP_ERR_CERT_VERIFY: u32 = 0x4552_4c01;
@@ -139,14 +186,6 @@ pub(crate) fn encode_ctrl_goaway_frame() -> [u8; 6] {
     frame
 }
 
-#[derive(Clone, Copy)]
-enum EndpointKey<'a> {
-    Pid(&'a Pid),
-    Name(&'a Atom),
-    Alias(&'a Ref),
-    SpawnFrom(&'a Pid),
-}
-
 #[inline]
 fn fnv_mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -161,38 +200,6 @@ fn fnv_mix_u32(h: u64, v: u32) -> u64 {
     fnv_mix_bytes(h, &v.to_le_bytes())
 }
 
-fn hash_endpoint(mut h: u64, key: EndpointKey<'_>) -> u64 {
-    match key {
-        EndpointKey::Pid(pid) => {
-            h = fnv_mix_bytes(h, &[0x01]);
-            h = fnv_mix_bytes(h, pid.node().as_bytes());
-            h = fnv_mix_u32(h, pid.id());
-            h = fnv_mix_u32(h, pid.serial());
-            fnv_mix_u32(h, pid.creation())
-        }
-        EndpointKey::Name(name) => {
-            h = fnv_mix_bytes(h, &[0x02]);
-            fnv_mix_bytes(h, name.as_bytes())
-        }
-        EndpointKey::Alias(r) => {
-            h = fnv_mix_bytes(h, &[0x03]);
-            h = fnv_mix_bytes(h, r.node().as_bytes());
-            h = fnv_mix_u32(h, r.creation());
-            for &word in r.ids() {
-                h = fnv_mix_u32(h, word);
-            }
-            h
-        }
-        EndpointKey::SpawnFrom(pid) => {
-            h = fnv_mix_bytes(h, &[0x04]);
-            h = fnv_mix_bytes(h, pid.node().as_bytes());
-            h = fnv_mix_u32(h, pid.id());
-            h = fnv_mix_u32(h, pid.serial());
-            fnv_mix_u32(h, pid.creation())
-        }
-    }
-}
-
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -200,62 +207,92 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn monitor_target_key(target: &MonitorTarget) -> EndpointKey<'_> {
-    match target {
-        MonitorTarget::Pid(pid) => EndpointKey::Pid(pid),
-        MonitorTarget::Name(name) => EndpointKey::Name(name),
-    }
+fn hash_sender_pid(pid: &Pid) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv_mix_bytes(h, &[0x01]);
+    h = fnv_mix_bytes(h, pid.node().as_bytes());
+    h = fnv_mix_u32(h, pid.id());
+    h = fnv_mix_u32(h, pid.serial());
+    fnv_mix_u32(h, pid.creation())
 }
 
-fn altact_target_key(target: &AltactTarget) -> EndpointKey<'_> {
-    match target {
-        AltactTarget::Pid(pid) => EndpointKey::Pid(pid),
-        AltactTarget::Alias(alias) => EndpointKey::Alias(alias),
-        AltactTarget::Name(name) => EndpointKey::Name(name),
+/// Extract the canonical [`SenderKey`] for `msg`.
+#[must_use]
+pub fn sender_key_for(msg: &DistMessage) -> SenderKey<'_> {
+    match msg {
+        DistMessage::Link { from, .. }
+        | DistMessage::Exit { from, .. }
+        | DistMessage::RegSend { from, .. }
+        | DistMessage::GroupLeader { from, .. }
+        | DistMessage::Exit2 { from, .. }
+        | DistMessage::MonitorP { from, .. }
+        | DistMessage::DemonitorP { from, .. }
+        | DistMessage::SendSender { from, .. }
+        | DistMessage::PayloadExit { from, .. }
+        | DistMessage::PayloadExit2 { from, .. }
+        | DistMessage::UnlinkId { from, .. }
+        | DistMessage::UnlinkIdAck { from, .. }
+        | DistMessage::AliasSend { from, .. }
+        | DistMessage::SpawnRequest { from, .. }
+        | DistMessage::AltactSigSend { from, .. } => SenderKey::Pid(from),
+        DistMessage::MonitorPExit {
+            from: MonitorTarget::Pid(pid),
+            ..
+        }
+        | DistMessage::PayloadMonitorPExit {
+            from: MonitorTarget::Pid(pid),
+            ..
+        } => SenderKey::Pid(pid),
+        DistMessage::SpawnReply {
+            result: crate::SpawnResult::Spawned(pid),
+            ..
+        } => SenderKey::Pid(pid),
+        DistMessage::Send { .. }
+        | DistMessage::SpawnReply {
+            result: crate::SpawnResult::Error(_),
+            ..
+        }
+        | DistMessage::MonitorPExit {
+            from: MonitorTarget::Name(_),
+            ..
+        }
+        | DistMessage::PayloadMonitorPExit {
+            from: MonitorTarget::Name(_),
+            ..
+        } => SenderKey::Anonymous,
     }
 }
 
 /// Compute the deterministic Stream Class 1 causal lane index in `0..lane_count`
-/// for `msg`.
+/// for `sender`.
 ///
-/// `lane_count` must be a power of two in `1..=MAX_CAUSAL_LANES` (for example
-/// [`DEFAULT_CAUSAL_LANES`] = `64`). All PID-targeted mailbox/exit/monitor-down
-/// signals (`Send`, `SendSender`, `Exit*`, `PayloadExit*`, `MonitorPExit*` for
-/// both `Pid` and `Name` origins, `Link`, `UnlinkId*`, `GroupLeader`,
-/// `SpawnReply`, `MonitorP(Pid)`, `DemonitorP(Pid)`, `AltactSigSend(Pid)`) hash
-/// `EndpointKey::Pid(to)` so signals targeting the same receiver `Pid` can
-/// never overtake one another across lanes.
+/// `lane_count` must be a power of two in `1..=MAX_CAUSAL_LANES`.
+/// [`SenderKey::Anonymous`] always routes onto lane `0`.
 #[must_use]
-pub fn causal_lane_for(msg: &DistMessage, lane_count: usize) -> usize {
+pub fn causal_lane_for_sender(sender: SenderKey<'_>, lane_count: usize) -> usize {
     debug_assert!(
         lane_count.is_power_of_two() && (1..=MAX_CAUSAL_LANES).contains(&lane_count),
         "lane_count must be a power of two in 1..={MAX_CAUSAL_LANES}"
     );
-    let target_key = match msg {
-        DistMessage::Link { to, .. }
-        | DistMessage::Send { to, .. }
-        | DistMessage::SendSender { to, .. }
-        | DistMessage::GroupLeader { to, .. }
-        | DistMessage::UnlinkId { to, .. }
-        | DistMessage::UnlinkIdAck { to, .. }
-        | DistMessage::Exit { to, .. }
-        | DistMessage::Exit2 { to, .. }
-        | DistMessage::PayloadExit { to, .. }
-        | DistMessage::PayloadExit2 { to, .. }
-        | DistMessage::MonitorPExit { to, .. }
-        | DistMessage::PayloadMonitorPExit { to, .. }
-        | DistMessage::SpawnReply { to, .. } => EndpointKey::Pid(to),
-        DistMessage::RegSend { to_name, .. } => EndpointKey::Name(to_name),
-        DistMessage::MonitorP { to, .. } | DistMessage::DemonitorP { to, .. } => {
-            monitor_target_key(to)
-        }
-        DistMessage::AliasSend { alias, .. } => EndpointKey::Alias(alias),
-        DistMessage::SpawnRequest { from, .. } => EndpointKey::SpawnFrom(from),
-        DistMessage::AltactSigSend { to, .. } => altact_target_key(to),
-    };
+    match sender {
+        SenderKey::Anonymous => 0,
+        SenderKey::Pid(pid) => (splitmix64(hash_sender_pid(pid)) as usize) & (lane_count - 1),
+        SenderKey::Hash(h) => (splitmix64(h) as usize) & (lane_count - 1),
+    }
+}
 
-    let h = hash_endpoint(0xcbf2_9ce4_8422_2325, target_key);
-    (splitmix64(h) as usize) & (lane_count - 1)
+/// Compute the deterministic Stream Class 1 causal lane index in `0..lane_count`
+/// for `msg` by hashing its sender identity ([`SenderKey`]).
+///
+/// `lane_count` must be a power of two in `1..=MAX_CAUSAL_LANES` (for example
+/// [`DEFAULT_CAUSAL_LANES`] = `64`). Hashing by sender guarantees that one
+/// sending process addressing a remote target through different modes
+/// (`{srv, Node} ! m1`, `Alias ! m2`, `monitor(process, {srv, Node})`,
+/// `SrvPid ! m3`, `exit(SrvPid, kill)`) always travels on the same causal lane
+/// and can never reorder. Anonymous/senderless frames route onto lane `0`.
+#[must_use]
+pub fn causal_lane_for(msg: &DistMessage, lane_count: usize) -> usize {
+    causal_lane_for_sender(sender_key_for(msg), lane_count)
 }
 
 /// Estimate the serialized payload byte size of `msg` using an explicit heap
@@ -414,27 +451,45 @@ pub fn estimated_payload_bytes(msg: &DistMessage, cap: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_symbols::MonitorTarget;
+    use erly_symbols::{Atom, MonitorTarget, Ref};
 
     #[test]
-    fn related_signals_between_same_actor_pair_map_to_identical_lane() {
+    fn related_signals_from_same_sender_across_addressing_modes_share_one_lane() {
         let a = Pid::new(Atom::from_static("a@host"), 11, 0, 1);
         let b = Pid::new(Atom::from_static("b@host"), 22, 0, 1);
         let r = Ref::new(Atom::from_static("a@host"), 1, &[9, 0, 0]).unwrap();
+        let alias = Ref::new(Atom::from_static("b@host"), 1, &[5, 6, 7]).unwrap();
 
         let link = DistMessage::Link {
             from: a.clone(),
             to: b.clone(),
         };
-        let mon = DistMessage::MonitorP {
+        let mon_pid = DistMessage::MonitorP {
             from: a.clone(),
             to: MonitorTarget::Pid(b.clone()),
             ref_: r.clone(),
         };
-        let send = DistMessage::SendSender {
+        let mon_name = DistMessage::MonitorP {
+            from: a.clone(),
+            to: MonitorTarget::Name(Atom::from_static("srv")),
+            ref_: r.clone(),
+        };
+        let reg_send = DistMessage::RegSend {
+            from: a.clone(),
+            to_name: Atom::from_static("srv"),
+            message: Term::SmallInteger(1),
+            trace_token: None,
+        };
+        let alias_send = DistMessage::AliasSend {
+            from: a.clone(),
+            alias,
+            message: Term::SmallInteger(2),
+            trace_token: None,
+        };
+        let send_pid = DistMessage::SendSender {
             from: a.clone(),
             to: b.clone(),
-            message: Term::SmallInteger(7),
+            message: Term::SmallInteger(3),
             trace_token: None,
         };
         let exit2 = DistMessage::PayloadExit2 {
@@ -447,6 +502,20 @@ mod tests {
             id: 99,
             from: a.clone(),
             to: b.clone(),
+        };
+        let spawn_reply_ok = DistMessage::SpawnReply {
+            request_id: r.clone(),
+            to: b.clone(),
+            flags: crate::SpawnReplyFlags::from_raw(0),
+            result: crate::SpawnResult::Spawned(a.clone()),
+            trace_token: None,
+        };
+        let spawn_reply_err = DistMessage::SpawnReply {
+            request_id: r.clone(),
+            to: b.clone(),
+            flags: crate::SpawnReplyFlags::from_raw(0),
+            result: crate::SpawnResult::Error(Atom::from_static("system_limit")),
+            trace_token: None,
         };
         let anon_send = DistMessage::Send {
             to: b.clone(),
@@ -461,15 +530,21 @@ mod tests {
         };
 
         let expected = causal_lane_for(&link, DEFAULT_CAUSAL_LANES);
-        assert_eq!(causal_lane_for(&mon, DEFAULT_CAUSAL_LANES), expected);
-        assert_eq!(causal_lane_for(&send, DEFAULT_CAUSAL_LANES), expected);
-        assert_eq!(causal_lane_for(&anon_send, DEFAULT_CAUSAL_LANES), expected);
-        assert_eq!(
-            causal_lane_for(&regname_down, DEFAULT_CAUSAL_LANES),
-            expected
-        );
+        assert_eq!(causal_lane_for(&mon_pid, DEFAULT_CAUSAL_LANES), expected);
+        assert_eq!(causal_lane_for(&mon_name, DEFAULT_CAUSAL_LANES), expected);
+        assert_eq!(causal_lane_for(&reg_send, DEFAULT_CAUSAL_LANES), expected);
+        assert_eq!(causal_lane_for(&alias_send, DEFAULT_CAUSAL_LANES), expected);
+        assert_eq!(causal_lane_for(&send_pid, DEFAULT_CAUSAL_LANES), expected);
         assert_eq!(causal_lane_for(&exit2, DEFAULT_CAUSAL_LANES), expected);
         assert_eq!(causal_lane_for(&unlink, DEFAULT_CAUSAL_LANES), expected);
+        assert_eq!(
+            causal_lane_for(&spawn_reply_ok, DEFAULT_CAUSAL_LANES),
+            expected
+        );
+        // Anonymous / senderless frames always route onto lane 0.
+        assert_eq!(causal_lane_for(&spawn_reply_err, DEFAULT_CAUSAL_LANES), 0);
+        assert_eq!(causal_lane_for(&anon_send, DEFAULT_CAUSAL_LANES), 0);
+        assert_eq!(causal_lane_for(&regname_down, DEFAULT_CAUSAL_LANES), 0);
     }
 
     #[test]

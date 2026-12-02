@@ -18,14 +18,11 @@
 //!
 //! ## Bookkeeping
 //!
-//! The `live_count` atomic is shared with the pool: the pool increments
-//! before sending a new peer future; the coordinator decrements when a peer
-//! future completes (regardless of whether it returned normally, exited on
-//! adapter close, or unwound via panic-capture). The pool reads this count
-//! during placement to decide whether the coordinator still has capacity.
-
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! Each peer body carries a `LiveCountGuard` referencing the coordinator's
+//! `live_count` atomic: the pool increments `live_count` when reserving a slot
+//! and the guard decrements it right after the peer actor finishes (before
+//! publishing `ExitNotice` or resolving completion), so coordinator reaping
+//! always observes the updated count immediately.
 
 use ::tokio::sync::mpsc;
 use futures_util::StreamExt;
@@ -41,11 +38,10 @@ pub(crate) struct CoordinatorId(pub(crate) u64);
 
 /// Drive a multiplexed group of peer actor futures.
 ///
-/// Returns when `new_peer_rx` is closed (pool shutdown) and the
-/// `FuturesUnordered` has drained.
+/// Returns when `new_peer_rx` is closed (pool shutdown or empty-coordinator
+/// reaping) and the `FuturesUnordered` has drained.
 pub(crate) async fn run_coordinator(
     mut new_peer_rx: mpsc::UnboundedReceiver<BoxFuture<'static, ()>>,
-    live_count: Arc<AtomicUsize>,
 ) {
     let mut peers: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
 
@@ -68,9 +64,7 @@ pub(crate) async fn run_coordinator(
                             // Pool dropped the sender; drain remaining peer
                             // futures so their cleanup (PeerDown emission)
                             // runs before we exit, then return.
-                            while peers.next().await.is_some() {
-                                live_count.fetch_sub(1, Ordering::Relaxed);
-                            }
+                            while peers.next().await.is_some() {}
                             return;
                         }
                     }
@@ -85,10 +79,6 @@ pub(crate) async fn run_coordinator(
                             "FuturesUnordered::next returned None on a non-empty stream"
                         );
                     };
-                    // A peer's future completed (normal exit, adapter close,
-                    // or caught panic). Decrement so the pool can reuse the
-                    // slot.
-                    live_count.fetch_sub(1, Ordering::Relaxed);
                 }
             }
         }

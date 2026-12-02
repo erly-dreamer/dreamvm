@@ -211,29 +211,30 @@ async fn connect_over_tcp(
         };
 
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
-
-    let tls_stream = time::timeout(
+    let deadline = crate::tokio::options::saturating_tokio_deadline(
+        time::Instant::now(),
         options.handshake_timeout,
-        connector.connect(server_name, tcp),
-    )
-    .await
-    .map_err(|_| TlsDistTokioError::Timeout {
-        stage: TimeoutStage::Connect,
-    })?
-    .map_err(|e| {
-        if let Some(tls_err) = try_extract_verify_error(&e) {
-            tls_err
-        } else {
-            // The rustls::Error case and the IO case both map onto
-            // TlsHandshakeIo for now; differentiating is a future refinement.
-            TlsDistTokioError::TlsHandshakeIo(e)
-        }
-    })?;
+    );
+
+    let tls_stream = time::timeout_at(deadline, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| TlsDistTokioError::Timeout {
+            stage: TimeoutStage::Connect,
+        })?
+        .map_err(|e| {
+            if let Some(tls_err) = try_extract_verify_error(&e) {
+                tls_err
+            } else {
+                // The rustls::Error case and the IO case both map onto
+                // TlsHandshakeIo for now; differentiating is a future refinement.
+                TlsDistTokioError::TlsHandshakeIo(e)
+            }
+        })?;
 
     // Step 4: dist initiator handshake over the TLS stream.
     // TLS dist uses Packet4 (inet_tls_dist.erl:657); plaintext uses Packet2.
     let tls_stream = TlsStream::Client(tls_stream);
-    run_initiator_dist_handshake(tls_stream, local, peer, cookie, options).await
+    run_initiator_dist_handshake(tls_stream, local, peer, cookie, options, deadline).await
 }
 
 // ---------------------------------------------------------------------------
@@ -246,17 +247,16 @@ async fn run_initiator_dist_handshake<S>(
     peer: &NodeName,
     cookie: &str,
     options: &TlsConnectOptions,
+    deadline: time::Instant,
 ) -> Result<TlsDistConnection<S>, TlsDistTokioError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let hs_timeout = options.handshake_timeout;
-
     // TLS dist uses Packet4 per inet_tls_dist.erl:657 (initiator).
     let (mut handshake, initial_bytes) =
         Handshake::initiate(local.clone(), peer.clone(), cookie, 0, Framing::Packet4);
 
-    time::timeout(hs_timeout, stream.write_all(&initial_bytes))
+    time::timeout_at(deadline, stream.write_all(&initial_bytes))
         .await
         .map_err(|_| TlsDistTokioError::Timeout {
             stage: TimeoutStage::HandshakeWrite,
@@ -272,7 +272,7 @@ where
     let mut assigned_identity: Option<(NodeName, u32)> = None;
 
     let (peer_info, negotiated_flags) = 'hs: loop {
-        let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
+        let n = time::timeout_at(deadline, stream.read(&mut read_buf))
             .await
             .map_err(|_| TlsDistTokioError::Timeout {
                 stage: TimeoutStage::HandshakeRead,
@@ -289,7 +289,7 @@ where
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
-                    time::timeout(hs_timeout, stream.write_all(&bytes))
+                    time::timeout_at(deadline, stream.write_all(&bytes))
                         .await
                         .map_err(|_| TlsDistTokioError::Timeout {
                             stage: TimeoutStage::HandshakeWrite,
@@ -325,7 +325,7 @@ where
                     for rev in resolve_events {
                         match rev {
                             HandshakeEvent::WriteBytes(bytes) => {
-                                time::timeout(hs_timeout, stream.write_all(&bytes))
+                                time::timeout_at(deadline, stream.write_all(&bytes))
                                     .await
                                     .map_err(|_| TlsDistTokioError::Timeout {
                                         stage: TimeoutStage::HandshakeWrite,
@@ -406,11 +406,11 @@ pub(crate) async fn run_acceptor_dist_handshake<S>(
     cookie: &str,
     accept_options: &crate::tokio::tls::TlsAcceptOptions,
     client_cert_verifier: Option<&dyn ClientCertVerifier>,
+    deadline: time::Instant,
 ) -> Result<TlsDistConnection<S>, TlsDistTokioError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let hs_timeout = accept_options.handshake_timeout;
     let connection_options = accept_opts_as_connect_opts(accept_options);
     let options = &connection_options;
     let dynamic_name_assigner = accept_options.dynamic_name_assigner.as_ref();
@@ -418,7 +418,7 @@ where
     let framing = Framing::Packet4;
     let prefix_len = framing.prefix_len();
     let mut len_buf = vec![0u8; prefix_len];
-    time::timeout(hs_timeout, stream.read_exact(&mut len_buf))
+    time::timeout_at(deadline, stream.read_exact(&mut len_buf))
         .await
         .map_err(|_| TlsDistTokioError::Timeout {
             stage: TimeoutStage::AcceptHandshakeRead,
@@ -439,12 +439,25 @@ where
         });
     }
     let mut frame_body = vec![0u8; frame_len];
-    time::timeout(hs_timeout, stream.read_exact(&mut frame_body))
+    time::timeout_at(deadline, stream.read_exact(&mut frame_body))
         .await
         .map_err(|_| TlsDistTokioError::Timeout {
             stage: TimeoutStage::AcceptHandshakeRead,
         })?
         .map_err(TlsDistTokioError::Read)?;
+
+    // Verify the client certificate against the claimed peer node name as soon
+    // as `send_name` reveals it — before emitting `status`, `challenge`, or
+    // `challenge_ack` — so a rejected impostor never observes an acknowledged
+    // handshake. Dynamic-name (`DFLAG_NAME_ME`) peers are verified immediately
+    // after name assignment below.
+    let mut cert_verified = false;
+    if let (Some(verifier), Some(peer_name)) =
+        (client_cert_verifier, crate::send_name_peer(&frame_body))
+    {
+        verify_client_cert_for_node(&stream, verifier, &peer_name)?;
+        cert_verified = true;
+    }
 
     let mut full_frame = Vec::with_capacity(prefix_len + frame_len);
     full_frame.extend_from_slice(&len_buf);
@@ -461,7 +474,7 @@ where
     while let Some(event) = pending.pop_front() {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
-                time::timeout(hs_timeout, stream.write_all(&bytes))
+                time::timeout_at(deadline, stream.write_all(&bytes))
                     .await
                     .map_err(|_| TlsDistTokioError::Timeout {
                         stage: TimeoutStage::AcceptHandshakeWrite,
@@ -512,7 +525,7 @@ where
                     .cookie_resolver
                     .as_ref()
                     .expect("deferred cookie selection requires its admitted resolver");
-                let result = time::timeout(hs_timeout, resolver(peer))
+                let result = time::timeout_at(deadline, resolver(peer))
                     .await
                     .map_err(|_| TlsDistTokioError::Timeout {
                         stage: TimeoutStage::CookieResolution,
@@ -534,8 +547,10 @@ where
                         &mut stream,
                         &mut handshake,
                         dynamic_name_assigner,
+                        client_cert_verifier,
+                        &mut cert_verified,
                         host,
-                        hs_timeout,
+                        deadline,
                     )
                     .await?,
                 );
@@ -545,8 +560,9 @@ where
 
     // Continue acceptor handshake loop.
     let mut read_buf = vec![0u8; 4096];
+    let mut withheld_ack: Vec<u8> = Vec::new();
     let (peer_info, negotiated_flags) = 'hs: loop {
-        let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
+        let n = time::timeout_at(deadline, stream.read(&mut read_buf))
             .await
             .map_err(|_| TlsDistTokioError::Timeout {
                 stage: TimeoutStage::AcceptHandshakeRead,
@@ -564,12 +580,22 @@ where
         while let Some(event) = pending.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
-                    time::timeout(hs_timeout, stream.write_all(&bytes))
-                        .await
-                        .map_err(|_| TlsDistTokioError::Timeout {
-                            stage: TimeoutStage::AcceptHandshakeWrite,
-                        })?
-                        .map_err(TlsDistTokioError::Write)?;
+                    if !cert_verified
+                        && client_cert_verifier.is_some()
+                        && matches!(
+                            pending.front(),
+                            Some(HandshakeEvent::HandshakeComplete { .. })
+                        )
+                    {
+                        withheld_ack.extend_from_slice(&bytes);
+                    } else {
+                        time::timeout_at(deadline, stream.write_all(&bytes))
+                            .await
+                            .map_err(|_| TlsDistTokioError::Timeout {
+                                stage: TimeoutStage::AcceptHandshakeWrite,
+                            })?
+                            .map_err(TlsDistTokioError::Write)?;
+                    }
                 }
                 HandshakeEvent::HandshakeComplete {
                     peer,
@@ -616,11 +642,12 @@ where
                         .cookie_resolver
                         .as_ref()
                         .expect("deferred cookie selection requires its admitted resolver");
-                    let result = time::timeout(hs_timeout, resolver(peer))
-                        .await
-                        .map_err(|_| TlsDistTokioError::Timeout {
-                            stage: TimeoutStage::CookieResolution,
-                        })?;
+                    let result =
+                        time::timeout_at(deadline, resolver(peer))
+                            .await
+                            .map_err(|_| TlsDistTokioError::Timeout {
+                                stage: TimeoutStage::CookieResolution,
+                            })?;
                     let failure = result.as_ref().err().copied();
                     pending.extend(handshake.resolve_accept_cookie(result));
                     if let Some(source) = failure {
@@ -633,8 +660,10 @@ where
                             &mut stream,
                             &mut handshake,
                             dynamic_name_assigner,
+                            client_cert_verifier,
+                            &mut cert_verified,
                             host,
-                            hs_timeout,
+                            deadline,
                         )
                         .await?,
                     );
@@ -643,24 +672,16 @@ where
         }
     };
 
-    if let Some(verifier) = client_cert_verifier {
-        let certificates = peer_certificates(&stream).ok_or_else(|| {
-            TlsDistTokioError::TlsCertVerification(crate::tokio::tls::config::VerifyError::new(
-                "mutual TLS completed without a retained client certificate",
-            ))
-        })?;
-        let (peer_cert, intermediates) = certificates.split_first().ok_or_else(|| {
-            TlsDistTokioError::TlsCertVerification(crate::tokio::tls::config::VerifyError::new(
-                "mutual TLS retained an empty client certificate chain",
-            ))
-        })?;
-        crate::tokio::tls::verifier::call_client_hook_catching_panic(
-            verifier,
-            peer_cert,
-            intermediates,
-            &peer_info.name,
-        )
-        .map_err(TlsDistTokioError::TlsCertVerification)?;
+    if !cert_verified && let Some(verifier) = client_cert_verifier {
+        verify_client_cert_for_node(&stream, verifier, &peer_info.name)?;
+    }
+    if !withheld_ack.is_empty() {
+        time::timeout_at(deadline, stream.write_all(&withheld_ack))
+            .await
+            .map_err(|_| TlsDistTokioError::Timeout {
+                stage: TimeoutStage::AcceptHandshakeWrite,
+            })?
+            .map_err(TlsDistTokioError::Write)?;
     }
 
     let (connection, remainder) = handshake
@@ -679,6 +700,30 @@ where
         local.creation(),
         remainder,
     )
+}
+
+fn verify_client_cert_for_node<S>(
+    stream: &TlsStream<S>,
+    verifier: &dyn ClientCertVerifier,
+    peer_node: &NodeName,
+) -> Result<(), TlsDistTokioError> {
+    let certificates = peer_certificates(stream).ok_or_else(|| {
+        TlsDistTokioError::TlsCertVerification(crate::tokio::tls::config::VerifyError::new(
+            "mutual TLS completed without a retained client certificate",
+        ))
+    })?;
+    let (peer_cert, intermediates) = certificates.split_first().ok_or_else(|| {
+        TlsDistTokioError::TlsCertVerification(crate::tokio::tls::config::VerifyError::new(
+            "mutual TLS retained an empty client certificate chain",
+        ))
+    })?;
+    crate::tokio::tls::verifier::call_client_hook_catching_panic(
+        verifier,
+        peer_cert,
+        intermediates,
+        peer_node,
+    )
+    .map_err(TlsDistTokioError::TlsCertVerification)
 }
 
 fn peer_certificates<S>(
@@ -825,7 +870,7 @@ pub(crate) fn accept_opts_as_connect_opts(
         tls: crate::tokio::tls::config::TlsConfig {
             mode: crate::tokio::tls::config::TlsClientMode::Insecure,
             server_name_override: None,
-            allowed_versions: vec![&rustls::version::TLS12],
+            allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
             require_ocsp_staple: false,
         },
         alive_resolution: AliveResolution::Decline,
@@ -856,8 +901,10 @@ async fn handle_dynamic_peer_name_tls<S>(
     stream: &mut TlsStream<S>,
     handshake: &mut crate::Handshake,
     assigner: Option<&DynamicNameAssigner>,
+    client_cert_verifier: Option<&dyn ClientCertVerifier>,
+    cert_verified: &mut bool,
     host: String,
-    hs_timeout: std::time::Duration,
+    deadline: time::Instant,
 ) -> Result<Vec<HandshakeEvent>, TlsDistTokioError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -866,14 +913,19 @@ where
         // No assigner: reject with not_allowed status (Packet4 framing),
         // bounded so a stalled peer cannot hold the acceptor open.
         let frame = encode_not_allowed_frame();
-        let _ = time::timeout(hs_timeout, stream.write_all(&frame)).await;
+        let _ = time::timeout_at(deadline, stream.write_all(&frame)).await;
         return Err(TlsDistTokioError::DynamicPeerNameNotAllowed);
     };
     let Some((name, creation)) = assigner(&host) else {
         let frame = encode_not_allowed_frame();
-        let _ = time::timeout(hs_timeout, stream.write_all(&frame)).await;
+        let _ = time::timeout_at(deadline, stream.write_all(&frame)).await;
         return Err(TlsDistTokioError::DynamicPeerNameNotAllowed);
     };
+
+    if let Some(verifier) = client_cert_verifier {
+        verify_client_cert_for_node(stream, verifier, &name)?;
+        *cert_verified = true;
+    }
 
     Ok(handshake.assign_dynamic_peer(name, creation))
 }

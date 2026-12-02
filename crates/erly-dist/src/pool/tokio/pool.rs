@@ -5,7 +5,7 @@
 //! default) or in groups under a coordinator task (`Multiplexed` layout).
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
@@ -20,7 +20,7 @@ use crate::pool::{
 };
 use crate::rpc::{LocalCaller, Rpc};
 use crate::{AsyncAdapter, DFlag};
-use ::tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
+use ::tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use erly_symbols::NodeName;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
@@ -179,7 +179,12 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
     peer_order: Vec<NodeName>,
     peers: HashMap<NodeName, PeerEntry<A>>,
     events_tx: mpsc::Sender<PoolEvent>,
-    broadcast_tx: broadcast::Sender<PoolEvent>,
+    /// Live `subscribe_events` fan-out queues. Pruned lazily on `push_event`
+    /// when a subscriber's wake channel closes.
+    subscribers: Vec<EventSubscriber>,
+    /// Wakes `fan_out_wait_connecting` waiters whenever any peer transitions
+    /// out of `Connecting` (to `Up`, `Reconnecting`, `Failed`, or removed).
+    state_notify: Arc<::tokio::sync::Notify>,
     events_dropped: usize,
     /// Multiplexed-only: live coordinator tasks. Empty under `TaskPerPeer`.
     coordinators: HashMap<CoordinatorId, CoordinatorHandle>,
@@ -255,8 +260,37 @@ struct CoordinatorHandle {
     live_count: Arc<AtomicUsize>,
 }
 
+/// Shared bounded oldest-drop ring buffer backing one [`EventStream`].
+struct SubscriberQueue {
+    buf: VecDeque<PoolEvent>,
+    cap: usize,
+    dropped: usize,
+}
+
+/// Pool-side handle to one live [`EventStream`] subscriber.
+struct EventSubscriber {
+    queue: Arc<Mutex<SubscriberQueue>>,
+    /// Capacity-1 wake channel: `try_send(())` coalesces multiple pushes into a
+    /// single wake without allocating per event. Dropping `wake_tx` (on `Inner`
+    /// drop) closes the subscriber stream cleanly.
+    wake_tx: mpsc::Sender<()>,
+}
+
+/// Decrements a multiplexed coordinator's `live_count` when a peer actor
+/// finishes (or if the body is dropped before running).
+struct LiveCountGuard(Option<Arc<AtomicUsize>>);
+
+impl Drop for LiveCountGuard {
+    fn drop(&mut self) {
+        if let Some(count) = self.0.take() {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 impl<A: AsyncAdapter + Send + 'static> Inner<A> {
-    /// Publish `event` to both the mpsc and broadcast channels.
+    /// Publish `event` to both the mpsc queue (`poll_events`) and every live
+    /// [`EventStream`] subscriber (`subscribe_events`).
     ///
     /// **mpsc channel** (`poll_events`): bounded by `max_pending_events`; an
     /// event that finds the channel full (or a zero cap) is discarded and
@@ -264,19 +298,55 @@ impl<A: AsyncAdapter + Send + 'static> Inner<A> {
     /// The next `poll_events` call prepends an `EventsDropped` marker so
     /// callers know they missed events.
     ///
-    /// **broadcast channel** (`subscribe_events`): lagged subscribers observe
-    /// `RecvError::Lagged(n)` on their next `recv` call, which `EventStream`
-    /// converts to a `PoolEvent::EventsDropped` marker. A `SendError` here
-    /// means there are no active subscribers at this instant, which is fine --
-    /// the event is not lost from the mpsc path, and a future subscriber
-    /// simply won't see historical events (broadcast channels are not
-    /// persistent). We intentionally do not increment `events_dropped` for the
-    /// broadcast no-receivers case: the mpsc path is the authoritative
-    /// delivery channel; the broadcast is a supplementary "live" channel.
+    /// **subscriber queues** (`subscribe_events`): each subscriber has a
+    /// bounded ring buffer of `max_pending_events.max(1)` entries with
+    /// oldest-drop semantics matching a broadcast channel; overflow increments
+    /// its `dropped` counter so the next poll emits `PoolEvent::EventsDropped`.
     fn push_event(&mut self, event: PoolEvent) {
-        let _ = self.broadcast_tx.send(event.clone());
+        self.subscribers.retain(|sub| {
+            if sub.wake_tx.is_closed() {
+                return false;
+            }
+            {
+                let mut q = sub.queue.lock().unwrap();
+                if q.buf.len() >= q.cap {
+                    q.buf.pop_front();
+                    q.dropped += 1;
+                }
+                q.buf.push_back(event.clone());
+            }
+            let _ = sub.wake_tx.try_send(());
+            true
+        });
         if self.config.max_pending_events == 0 || self.events_tx.try_send(event).is_err() {
             self.events_dropped += 1;
+        }
+    }
+
+    /// Reap idle multiplexed coordinators (`live_count == 0`) whenever more
+    /// than one coordinator exists, keeping at least one warm coordinator to
+    /// absorb burst reconnects without thrashing spawns.
+    fn reap_empty_coordinators(&mut self) {
+        if self.coordinators.len() <= 1 {
+            return;
+        }
+        let mut to_remove = Vec::new();
+        let mut remaining = self.coordinators.len();
+        for (&id, handle) in &self.coordinators {
+            if remaining <= 1 {
+                break;
+            }
+            if handle.live_count.load(Ordering::Acquire) == 0 {
+                to_remove.push(id);
+                remaining -= 1;
+            }
+        }
+        for id in to_remove {
+            if let Some(handle) = self.coordinators.remove(&id) {
+                // Dropping `new_peer_tx` signals `run_coordinator` to exit once
+                // its (empty) `FuturesUnordered` drains.
+                drop(handle.new_peer_tx);
+            }
         }
     }
 
@@ -319,6 +389,8 @@ impl<A: AsyncAdapter + Send + 'static> Drop for Inner<A> {
     /// tracked once shutdown is marked, and a still-tracked task would keep
     /// `Inner` alive. The drain only keeps the invariant local.
     fn drop(&mut self) {
+        // Dropping each subscriber's `wake_tx` closes and wakes its `EventStream`.
+        self.subscribers.clear();
         for h in self.connect_tasks.drain(..) {
             h.abort();
         }
@@ -358,21 +430,27 @@ impl<A: AsyncAdapter + Send + 'static> Clone for Pool<A> {
 /// Caller-handle owner shared by every `Pool` clone.
 ///
 /// Dropping the last `Pool` clone drops this, which marks the pool shutting
-/// down and aborts the in-flight connect tasks so they release the
-/// `Arc<Mutex<Inner<A>>>` clones they hold. Without this, a pending
-/// reconnect sleep or a stalled connector would keep `Inner` alive (and
-/// `Inner::drop` unreachable). Marking shutdown first makes any task that
-/// was past its last await abort its own follow-up retry rather than track
-/// it. After a completed `Pool::shutdown` the task list is already empty.
+/// down, signals every `Up` peer actor to exit cleanly, closes multiplexed
+/// coordinator intake channels, and aborts the in-flight connect tasks so they
+/// release the `Arc<Mutex<Inner<A>>>` clones they hold. Without this, a
+/// pending reconnect sleep, a stalled connector, or an idle `Up` peer actor
+/// would outlive the dropped pool.
 struct PoolHandle<A: AsyncAdapter + Send + 'static>(Arc<Mutex<Inner<A>>>);
 
 impl<A: AsyncAdapter + Send + 'static> Drop for PoolHandle<A> {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.0.lock() {
             inner.shutting_down = true;
+            for entry in inner.peers.values() {
+                if let PeerInternalState::Up { shutdown, .. } = &entry.state {
+                    shutdown.notify_one();
+                }
+            }
+            inner.coordinators.clear();
             for h in inner.connect_tasks.drain(..) {
                 h.abort();
             }
+            inner.state_notify.notify_waiters();
         }
     }
 }
@@ -419,7 +497,6 @@ where
         // dropped); the broadcast buffer still holds one event.
         let capacity = config.max_pending_events.max(1);
         let (events_tx, events_rx) = mpsc::channel(capacity);
-        let (broadcast_tx, _) = broadcast::channel(capacity);
         let (exit_tx, exit_rx) = mpsc::unbounded_channel::<ExitNotice>();
 
         let inner = Inner {
@@ -431,7 +508,8 @@ where
             peer_order: Vec::new(),
             peers: HashMap::new(),
             events_tx,
-            broadcast_tx,
+            subscribers: Vec::new(),
+            state_notify: Arc::new(::tokio::sync::Notify::new()),
             events_dropped: 0,
             coordinators: HashMap::new(),
             next_coordinator_id: 0,
@@ -525,7 +603,12 @@ where
                     PeerInternalState::Failed { .. } | PeerInternalState::Reconnecting { .. } => {
                         entry.state = PeerInternalState::Connecting;
                         entry.reconnect = reconnect;
-                        true
+                        // If a reconnect attempt is already in flight, let it
+                        // finish instead of spawning a redundant task that
+                        // would immediately bail out. Marking `Connecting`
+                        // ensures `on_connect_failure_inner` resets the retry
+                        // sequence to attempt 1 if that in-flight attempt fails.
+                        entry.attempt.is_none()
                     }
                     PeerInternalState::Connecting | PeerInternalState::Up { .. } => false,
                 }
@@ -579,6 +662,7 @@ where
             let mut inner = self.inner.lock().unwrap();
             if let Some(entry) = inner.peers.remove(node) {
                 inner.peer_order.retain(|n| n != node);
+                inner.state_notify.notify_waiters();
                 match entry.state {
                     PeerInternalState::Up { shutdown, host, .. } => {
                         // The notify is independent of the command channel's
@@ -594,7 +678,11 @@ where
             }
         };
         if let Some(h) = host {
+            let is_coord = matches!(h, PeerHost::Coordinator { .. });
             h.await_completion().await;
+            if is_coord {
+                self.inner.lock().unwrap().reap_empty_coordinators();
+            }
         }
     }
 
@@ -729,7 +817,7 @@ where
             + 'static,
         R: Send + 'static,
     {
-        let (up_peers, connecting_peers, skipped_peers) = {
+        let (up_peers, connecting_peers, skipped_peers, state_notify) = {
             let inner = self.inner.lock().unwrap();
             let wait_connecting = inner.config.fan_out_wait_connecting;
             let mut sorted: Vec<NodeName> = inner.peer_order.clone();
@@ -752,7 +840,7 @@ where
                     }
                 }
             }
-            (up, connecting, skipped)
+            (up, connecting, skipped, Arc::clone(&inner.state_notify))
         };
 
         // Outcome of one per-peer future. `Skipped` only arises on the
@@ -766,25 +854,29 @@ where
         let pool = self.clone();
         let dispatch = move |node: NodeName, op: F, wait_for_up: bool| {
             let pool = pool.clone();
+            let state_notify = Arc::clone(&state_notify);
             async move {
                 // One deadline covers both phases. Running out while waiting
                 // for a deferred peer to come up is a skip ("never got to
                 // run"); running out inside `op` is a timeout failure ("ran
                 // and timed out").
-                let deadline = ::tokio::time::Instant::now() + per_peer_timeout;
+                let deadline = crate::tokio::options::saturating_tokio_deadline(
+                    ::tokio::time::Instant::now(),
+                    per_peer_timeout,
+                );
                 if wait_for_up {
-                    // Poll for the deferred peer to reach `Up`. A terminal
-                    // transition (Reconnecting / Failed / removed) ends the
-                    // wait early with a skip.
+                    // Wait on `state_notify` for the deferred peer to leave
+                    // `Connecting`. Enabling the waiter before checking state
+                    // guarantees no lost wakeup without sleep-polling.
                     let wait = async {
                         loop {
+                            let notified = state_notify.notified();
+                            ::tokio::pin!(notified);
+                            notified.as_mut().enable();
                             match pool.peer_fanout_state(&node) {
                                 PeerFanoutState::Up => return None,
                                 PeerFanoutState::Connecting => {
-                                    // Light poll cadence: a connect may take
-                                    // a while, so sleep briefly rather than
-                                    // hot-spinning on yield_now.
-                                    ::tokio::time::sleep(Duration::from_millis(2)).await;
+                                    notified.await;
                                 }
                                 PeerFanoutState::Settled(reason) => return Some(reason),
                             }
@@ -935,14 +1027,28 @@ where
         events
     }
 
-    /// Subscribe to lifecycle events as a broadcast stream.
+    /// Subscribe to lifecycle events as a stream.
     ///
     /// Lagged receivers observe a [`PoolEvent::EventsDropped`] marker when
-    /// the broadcast channel's buffer overflows.
+    /// their bounded event buffer overflows.
     pub fn subscribe_events(&self) -> EventStream {
-        let rx = self.inner.lock().unwrap().broadcast_tx.subscribe();
+        let mut inner = self.inner.lock().unwrap();
+        let cap = inner.config.max_pending_events.max(1);
+        let queue = Arc::new(Mutex::new(SubscriberQueue {
+            buf: VecDeque::with_capacity(cap.min(64)),
+            cap,
+            dropped: 0,
+        }));
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        inner.subscribers.push(EventSubscriber {
+            queue: Arc::clone(&queue),
+            wake_tx,
+        });
         EventStream {
-            recv_fut: make_recv_fut(rx),
+            queue,
+            wake_rx,
+            eof_returned: false,
+            eof_yielded: false,
         }
     }
 
@@ -1025,10 +1131,14 @@ where
             for h in inner.connect_tasks.drain(..) {
                 h.abort();
             }
+            inner.state_notify.notify_waiters();
             (up_hosts, coordinators)
         };
 
-        let deadline = ::tokio::time::Instant::now() + shutdown_timeout;
+        let deadline = crate::tokio::options::saturating_tokio_deadline(
+            ::tokio::time::Instant::now(),
+            shutdown_timeout,
+        );
 
         // Step 2: await every peer's actor completion concurrently. The actor
         // exits once it observes the shutdown notify; the wrapper sends its
@@ -1274,37 +1384,42 @@ where
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let shutdown = Arc::new(::tokio::sync::Notify::new());
 
-    // Both layouts use the same wrapper so panic-to-event and completion
-    // semantics are identical regardless of host. `generation` is stamped
-    // into the eventual `ExitNotice` so the supervisor can tell a stale
-    // notice (from a prior `Up` that has since been removed and re-added)
-    // from a current one.
-    let (body, completion_rx) = build_peer_body(
-        node.clone(),
-        generation,
-        actor,
-        cmd_rx,
-        Arc::clone(&shutdown),
-        exit_tx,
-    );
-
     let host = match inner_g.layout.clone() {
         PoolLayout::TaskPerPeer => {
+            let (body, completion_rx) = build_peer_body(
+                node.clone(),
+                generation,
+                actor,
+                cmd_rx,
+                Arc::clone(&shutdown),
+                exit_tx,
+                LiveCountGuard(None),
+            );
             // `JoinHandle` serves as the completion signal for this layout.
             drop(completion_rx);
             PeerHost::OwnTask(::tokio::spawn(body))
         }
         PoolLayout::Multiplexed { peers_per_task } => {
-            let coord_id = match place_into_coordinator_inner(&mut inner_g, body, peers_per_task) {
-                Ok(coord_id) => coord_id,
-                Err(body) => {
-                    // Drop the unpolled body (and the caller's adapter in
-                    // it) outside the lock.
-                    drop(inner_g);
-                    drop(body);
-                    return Err(ConnectError::message("multiplexed coordinator task exited"));
-                }
-            };
+            let (coord_id, live_count) =
+                reserve_coordinator_slot_inner(&mut inner_g, peers_per_task);
+            let (body, completion_rx) = build_peer_body(
+                node.clone(),
+                generation,
+                actor,
+                cmd_rx,
+                Arc::clone(&shutdown),
+                exit_tx,
+                LiveCountGuard(Some(live_count)),
+            );
+            let handle = inner_g.coordinators.get(&coord_id).expect("just reserved");
+            if let Err(mpsc::error::SendError(body)) = handle.new_peer_tx.send(body) {
+                inner_g.coordinators.remove(&coord_id);
+                // Drop the unpolled body (and the caller's adapter + live_count
+                // guard in it) outside the lock.
+                drop(inner_g);
+                drop(body);
+                return Err(ConnectError::message("multiplexed coordinator task exited"));
+            }
             PeerHost::Coordinator {
                 coord_id,
                 completion_rx,
@@ -1322,6 +1437,7 @@ where
         connected_at: now,
         epoch: generation,
     };
+    inner_g.state_notify.notify_waiters();
     inner_g.push_event(PoolEvent::PeerUp {
         node: node.clone(),
         at: now,
@@ -1329,30 +1445,27 @@ where
     Ok(())
 }
 
-/// Place a per-peer body future into a multiplexed coordinator.
+/// Reserve one slot in a multiplexed coordinator, reaping surplus empty
+/// coordinators first.
 ///
 /// Fill-up placement: scans existing coordinators for the first one with
-/// `live_count < peers_per_task` and reuses it; otherwise spawns a new
-/// coordinator. Coordinators stay alive until pool shutdown. Runs under the
-/// pool lock: the intake channel is unbounded (admissions are already
-/// bounded by `live_count`), so the hand-off never waits.
-///
-/// Returns the body unpolled when the chosen coordinator's task has exited
-/// (only possible while the runtime itself shuts down); that coordinator's
-/// handle is removed.
-fn place_into_coordinator_inner<A>(
+/// `live_count < peers_per_task` and increments its `live_count`; otherwise
+/// spawns a new coordinator. The returned `Arc<AtomicUsize>` is wrapped in a
+/// [`LiveCountGuard`] inside the peer body so the slot is released as soon as
+/// the actor finishes or is dropped.
+fn reserve_coordinator_slot_inner<A>(
     inner_g: &mut Inner<A>,
-    body: BoxFuture<'static, ()>,
     peers_per_task: NonZeroUsize,
-) -> Result<CoordinatorId, BoxFuture<'static, ()>>
+) -> (CoordinatorId, Arc<AtomicUsize>)
 where
     A: AsyncAdapter + Send + 'static,
 {
+    inner_g.reap_empty_coordinators();
     let max = peers_per_task.get();
     let chosen = inner_g
         .coordinators
         .iter()
-        .find(|(_, h)| h.live_count.load(Ordering::Relaxed) < max)
+        .find(|(_, h)| h.live_count.load(Ordering::Acquire) < max)
         .map(|(id, _)| *id);
 
     let id = match chosen {
@@ -1364,7 +1477,7 @@ where
             // Unbounded, yet never holds more than `peers_per_task` bodies:
             // each send follows a `live_count` reservation below that cap.
             let (new_peer_tx, new_peer_rx) = mpsc::unbounded_channel::<BoxFuture<'static, ()>>();
-            let join = ::tokio::spawn(run_coordinator(new_peer_rx, live_count.clone()));
+            let join = ::tokio::spawn(run_coordinator(new_peer_rx));
             inner_g.coordinators.insert(
                 id,
                 CoordinatorHandle {
@@ -1381,12 +1494,8 @@ where
         .coordinators
         .get(&id)
         .expect("just inserted or found");
-    handle.live_count.fetch_add(1, Ordering::Relaxed);
-    if let Err(mpsc::error::SendError(body)) = handle.new_peer_tx.send(body) {
-        inner_g.coordinators.remove(&id);
-        return Err(body);
-    }
-    Ok(id)
+    handle.live_count.fetch_add(1, Ordering::AcqRel);
+    (id, Arc::clone(&handle.live_count))
 }
 
 /// Handle a connect failure: update state, emit events, schedule retry.
@@ -1412,7 +1521,7 @@ fn on_connect_failure_inner<A>(
     let failure = PeerFailure::Connect(error.clone());
 
     let mut inner_g = inner.lock().unwrap();
-    let jitter_rand = sample_jitter(inner_g.config.jitter_seed, node, attempt);
+    let jitter_seed = inner_g.config.jitter_seed;
     let Some(entry) = inner_g.peers.get_mut(node) else {
         return;
     };
@@ -1421,6 +1530,16 @@ fn on_connect_failure_inner<A>(
     }
     entry.attempt = None;
     entry.failure_count = entry.failure_count.saturating_add(1);
+    // If `add_peer_with_policy` re-armed the peer while this reconnect attempt
+    // was already in flight, `entry.state` was reset to `Connecting`; treat
+    // this failure as attempt 1 under the fresh policy instead of carrying the
+    // pre-rearm attempt counter forward.
+    let attempt = if matches!(entry.state, PeerInternalState::Connecting) {
+        1
+    } else {
+        attempt
+    };
+    let jitter_rand = sample_jitter(jitter_seed, node, attempt);
     let next_state =
         compute_next_state(&entry.reconnect, attempt, failure.clone(), now, jitter_rand);
 
@@ -1469,6 +1588,7 @@ fn on_connect_failure_inner<A>(
         }
     };
 
+    inner_g.state_notify.notify_waiters();
     inner_g.push_event(failed_event);
     inner_g.push_event(extra_event);
 
@@ -1509,6 +1629,7 @@ fn on_peer_exit_inner<A>(
     let failure = PeerFailure::Down(reason.clone());
 
     let mut inner_g = inner.lock().unwrap();
+    inner_g.reap_empty_coordinators();
     let jitter_rand = sample_jitter(inner_g.config.jitter_seed, &node, 1);
     let Some(entry) = inner_g.peers.get_mut(&node) else {
         return;
@@ -1631,6 +1752,7 @@ async fn run_supervisor<A>(
             // departure (every actor was published as `Up` at launch).
             let now = Instant::now();
             let mut inner = inner_arc.lock().unwrap();
+            inner.reap_empty_coordinators();
             if inner.shutting_down {
                 continue;
             }
@@ -1655,49 +1777,19 @@ async fn run_supervisor<A>(
 }
 
 // ---------------------------------------------------------------------------
-// EventStream: Stream<Item = PoolEvent> backed by broadcast::Receiver
+// EventStream: zero-alloc Stream<Item = PoolEvent> over ring buffer + wake
 // ---------------------------------------------------------------------------
-
-/// Output type of the `recv` future stored in [`EventStream`]: the receive
-/// result plus the receiver, threaded back out so the caller can re-arm
-/// without keeping a `&mut` reference alive across the `.await`.
-type RecvFutOutput = (
-    Result<PoolEvent, ::tokio::sync::broadcast::error::RecvError>,
-    broadcast::Receiver<PoolEvent>,
-);
-
-/// Boxed recv future. Ownership of the `Receiver` lives inside the future
-/// and is returned via [`RecvFutOutput`] on completion.
-type RecvFut = std::pin::Pin<Box<dyn std::future::Future<Output = RecvFutOutput> + Send>>;
 
 /// Lifecycle event stream returned by [`Pool::subscribe_events`].
 ///
-/// Backed by `tokio::sync::broadcast`. Lags surface as
-/// [`PoolEvent::EventsDropped`] markers.
+/// Backed by a per-subscriber bounded ring buffer and a capacity-1 wake
+/// channel so `poll_next` performs zero per-event heap allocations while
+/// preserving oldest-drop lag markers ([`PoolEvent::EventsDropped`]).
 pub struct EventStream {
-    /// In-flight async `recv` future. The `Receiver` is threaded through
-    /// the future as `(result, rx)` so ownership can be recovered after each
-    /// poll without borrowing from `self` across an await point.
-    ///
-    /// The pattern mirrors `tokio_stream::wrappers::BroadcastStream`: build
-    /// `Box::pin(async move { let r = rx.recv().await; (r, rx) })`, poll it
-    /// to completion to get the result and the receiver back, then build a
-    /// fresh future for the next item. This avoids the busy-spin that results
-    /// from registering `cx.waker().wake_by_ref()` and returning
-    /// `Poll::Pending` every time the channel is momentarily empty -- the
-    /// waker registered inside `recv().await` fires only when a new item or
-    /// a close arrives.
-    recv_fut: RecvFut,
-}
-
-/// Build an owned async future that drives one `recv` call on `rx` and
-/// returns both the result and the receiver so `EventStream` can recover
-/// ownership after polling.
-fn make_recv_fut(mut rx: broadcast::Receiver<PoolEvent>) -> RecvFut {
-    Box::pin(async move {
-        let result = rx.recv().await;
-        (result, rx)
-    })
+    queue: Arc<Mutex<SubscriberQueue>>,
+    wake_rx: mpsc::Receiver<()>,
+    eof_returned: bool,
+    eof_yielded: bool,
 }
 
 impl futures_util::Stream for EventStream {
@@ -1707,23 +1799,54 @@ impl futures_util::Stream for EventStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        use ::tokio::sync::broadcast::error::RecvError;
         use std::task::Poll;
 
-        match self.recv_fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready((result, rx)) => {
-                // Immediately arm the next future so `EventStream` is ready
-                // to receive the following item without an extra `poll_next`
-                // call to re-arm.
-                self.recv_fut = make_recv_fut(rx);
-                match result {
-                    Ok(event) => Poll::Ready(Some(event)),
-                    Err(RecvError::Lagged(n)) => Poll::Ready(Some(PoolEvent::EventsDropped {
-                        dropped: n as usize,
+        if self.eof_returned {
+            // If a caller keeps polling past EOF in a tight loop (for example
+            // inside `tokio::time::timeout`), yield cooperatively so timers and
+            // sibling tasks can make progress.
+            if !self.eof_yielded {
+                self.eof_yielded = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.eof_yielded = false;
+            return Poll::Ready(None);
+        }
+
+        loop {
+            {
+                let mut q = self.queue.lock().unwrap();
+                if q.dropped > 0 {
+                    let dropped = std::mem::take(&mut q.dropped);
+                    return Poll::Ready(Some(PoolEvent::EventsDropped {
+                        dropped,
                         at: Instant::now(),
-                    })),
-                    Err(RecvError::Closed) => Poll::Ready(None),
+                    }));
+                }
+                if let Some(event) = q.buf.pop_front() {
+                    return Poll::Ready(Some(event));
+                }
+            }
+
+            match self.wake_rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(())) => continue,
+                Poll::Ready(None) => {
+                    let mut q = self.queue.lock().unwrap();
+                    if q.dropped > 0 {
+                        let dropped = std::mem::take(&mut q.dropped);
+                        return Poll::Ready(Some(PoolEvent::EventsDropped {
+                            dropped,
+                            at: Instant::now(),
+                        }));
+                    }
+                    if let Some(event) = q.buf.pop_front() {
+                        return Poll::Ready(Some(event));
+                    }
+                    drop(q);
+                    self.eof_returned = true;
+                    return Poll::Ready(None);
                 }
             }
         }
@@ -1875,6 +1998,7 @@ fn build_peer_body<A>(
     cmd_rx: mpsc::Receiver<ActorRequest<A>>,
     shutdown: Arc<::tokio::sync::Notify>,
     exit_tx: mpsc::UnboundedSender<ExitNotice>,
+    live_count_guard: LiveCountGuard,
 ) -> (BoxFuture<'static, ()>, oneshot::Receiver<()>)
 where
     A: AsyncAdapter + Send + 'static,
@@ -1882,6 +2006,7 @@ where
 {
     let (completion_tx, completion_rx) = oneshot::channel();
     let body: BoxFuture<'static, ()> = Box::pin(async move {
+        let _guard = live_count_guard;
         let result = AssertUnwindSafe(actor.run(cmd_rx, shutdown))
             .catch_unwind()
             .await;
@@ -1892,6 +2017,10 @@ where
             // Caught panic. Synthesise a `Panicked` reason from the payload.
             Err(payload) => Some(PeerDownReason::Panicked(panic_message(&*payload))),
         };
+        // Decrement the coordinator's `live_count` before notifying the
+        // supervisor or resolving `completion_rx`, so coordinator reaping
+        // immediately observes the freed slot.
+        drop(_guard);
         // `let _ = ...` because the supervisor task may already be gone
         // (pool shutting down).
         let _ = exit_tx.send(ExitNotice {
@@ -2185,5 +2314,193 @@ mod tests {
             }
             NextState::Failed => panic!("unlimited retries should keep reconnecting"),
         }
+    }
+
+    #[::tokio::test]
+    async fn pool_drop_signals_up_peer_actors_to_exit() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlagAdapter(Arc<AtomicBool>);
+        impl Drop for DropFlagAdapter {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl AsyncAdapter for DropFlagAdapter {
+            type Error = DummyError;
+            async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn enqueue(&mut self, _msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+                Ok(())
+            }
+            fn try_flush(&mut self) -> Result<usize, Self::Error> {
+                Ok(0)
+            }
+            fn pending_write_bytes(&self) -> usize {
+                0
+            }
+            async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+                std::future::pending().await
+            }
+            fn negotiated_flags(&self) -> DFlags {
+                DFlags::default()
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_flag = Arc::clone(&dropped);
+        let pool = Pool::with_connector(
+            PoolConfig::default(),
+            test_local_caller(),
+            PoolLayout::TaskPerPeer,
+            move |_node| {
+                let flag = Arc::clone(&dropped_flag);
+                futures_util::future::ready(Ok::<DropFlagAdapter, ConnectError>(DropFlagAdapter(
+                    flag,
+                )))
+            },
+        );
+        let node = NodeName::parse("drop-up@localhost").unwrap();
+        pool.add_peer(node).await;
+        ::tokio::time::timeout(Duration::from_secs(1), async {
+            while pool.healthy_count() != 1 {
+                ::tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer should become Up");
+
+        drop(pool);
+        ::tokio::time::timeout(Duration::from_secs(1), async {
+            while !dropped.load(Ordering::SeqCst) {
+                ::tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dropping PoolHandle must signal Up peer actors to exit");
+    }
+
+    #[::tokio::test]
+    async fn rearm_during_inflight_reconnect_resets_attempt_on_failure() {
+        use ::tokio::sync::Notify;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempt2_started = Arc::new(Notify::new());
+        let release_attempt2 = Arc::new(Notify::new());
+
+        let calls_c = Arc::clone(&calls);
+        let started_c = Arc::clone(&attempt2_started);
+        let release_c = Arc::clone(&release_attempt2);
+
+        let pool = Pool::with_connector(
+            PoolConfig {
+                reconnect: ReconnectPolicy::FixedDelay {
+                    delay: Duration::from_millis(5),
+                    max_attempts: Some(2),
+                },
+                ..PoolConfig::default()
+            },
+            test_local_caller(),
+            PoolLayout::TaskPerPeer,
+            move |_node| {
+                let call = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let started = Arc::clone(&started_c);
+                let release = Arc::clone(&release_c);
+                async move {
+                    if call == 2 {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    Err::<IdleAdapter, ConnectError>(ConnectError::message(format!("fail-{call}")))
+                }
+            },
+        );
+
+        let node = NodeName::parse("rearm-reset@localhost").unwrap();
+        pool.add_peer(node.clone()).await;
+        ::tokio::time::timeout(Duration::from_secs(1), attempt2_started.notified())
+            .await
+            .expect("second reconnect attempt should start");
+
+        // Re-arm while attempt 2 (the final attempt under the old policy) is in
+        // flight, with a fresh policy allowing 2 attempts. Because attempt 2 is
+        // in flight, no duplicate task is spawned, and when it fails it must
+        // report attempt 1 (not stale attempt 2 / ReconnectGaveUp).
+        let tasks_before = pool.inner.lock().unwrap().connect_tasks.len();
+        pool.add_peer_with_policy(
+            node.clone(),
+            ReconnectPolicy::FixedDelay {
+                delay: Duration::from_secs(60),
+                max_attempts: Some(2),
+            },
+        )
+        .await;
+        let tasks_after = pool.inner.lock().unwrap().connect_tasks.len();
+        assert_eq!(
+            tasks_after, tasks_before,
+            "re-arm during in-flight reconnect must not spawn a redundant task"
+        );
+
+        release_attempt2.notify_one();
+        ::tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if matches!(
+                    pool.peers()[0].state,
+                    crate::pool::PeerState::Reconnecting { attempt: 2, .. }
+                ) {
+                    break;
+                }
+                ::tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("re-armed failure must reset attempt count to 1 and schedule attempt 2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let _ = pool.shutdown().await;
+    }
+
+    #[::tokio::test]
+    async fn multiplexed_reaps_empty_coordinators_above_one() {
+        let pool = Pool::with_connector(
+            PoolConfig::default(),
+            test_local_caller(),
+            PoolLayout::Multiplexed {
+                peers_per_task: NonZeroUsize::new(1).unwrap(),
+            },
+            |_node| futures_util::future::ready(Ok::<IdleAdapter, ConnectError>(IdleAdapter)),
+        );
+        let n1 = NodeName::parse("m1@localhost").unwrap();
+        let n2 = NodeName::parse("m2@localhost").unwrap();
+        let n3 = NodeName::parse("m3@localhost").unwrap();
+        pool.add_peer(n1.clone()).await;
+        pool.add_peer(n2.clone()).await;
+        pool.add_peer(n3.clone()).await;
+        ::tokio::time::timeout(Duration::from_secs(1), async {
+            while pool.healthy_count() != 3 {
+                ::tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 3 peers should connect");
+        assert_eq!(pool.inner.lock().unwrap().coordinators.len(), 3);
+
+        pool.remove_peer(&n1).await;
+        pool.remove_peer(&n2).await;
+        assert_eq!(
+            pool.inner.lock().unwrap().coordinators.len(),
+            1,
+            "empty coordinators must be reaped down to 1"
+        );
+        pool.remove_peer(&n3).await;
+        assert_eq!(
+            pool.inner.lock().unwrap().coordinators.len(),
+            1,
+            "one warm coordinator is retained when coordinators.len() == 1"
+        );
+        let _ = pool.shutdown().await;
     }
 }

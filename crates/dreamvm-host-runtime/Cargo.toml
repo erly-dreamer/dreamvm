@@ -54,7 +54,6 @@ beam-core = [
     "dep:serde",
     "dep:sha2",
     "dep:tracing",
-    "dreamvm-cluster?/beam-reload",
 ]
 
 aot = ["beam-core", "dep:dreamvm-core-jit", "dreamvm-core-jit/aot-runtime"]

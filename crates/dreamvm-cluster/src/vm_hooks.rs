@@ -1668,14 +1668,26 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Err(noconn);
         };
         if self.is_up(&node, &peer) {
-            if node
-                .link(&peer, caller_pid, to_slot, remote_id_serial)
-                .is_ok()
-            {
-                return Ok(());
-            }
-            if !trap_exit {
-                return Err(noconn);
+            match node.link(&peer, caller_pid, to_slot, remote_id_serial) {
+                Ok(()) => return Ok(()),
+                Err(DistNodeError::PeerChannelUnavailable { .. }) if trap_exit => {
+                    let pid_det = DetachedTerm::from_owner(heap, remote_pid_word);
+                    let _ = self.dir.send_signal(
+                        caller_pid,
+                        SignalEnvelope::RemoteExit {
+                            link: dreamvm_core_actor::RemoteLink {
+                                slot: to_slot,
+                                id_serial: remote_id_serial,
+                            },
+                            sender: pid_det,
+                            reason: DetachedTerm::immediate(RawWord::atom(noconn)),
+                            linked: true,
+                        },
+                    );
+                    return Ok(());
+                }
+                Err(_) if !trap_exit => return Err(noconn),
+                Err(_) => {}
             }
         }
         // The link's `noconnection` exit when the connection is never made. The

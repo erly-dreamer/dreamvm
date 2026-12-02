@@ -1128,7 +1128,10 @@ fn tls_config_server_auth_from_pem_files_builds_server_auth_config() {
         matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
         "expected ServerAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
+    );
     assert!(cfg.server_name_override.is_none());
 }
 
@@ -1152,7 +1155,10 @@ fn tls_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
         matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
         "expected MutualAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
+    );
     assert!(cfg.server_name_override.is_none());
 }
 
@@ -1174,7 +1180,10 @@ fn tls_server_config_server_auth_from_pem_files_builds_server_auth_config() {
         matches!(cfg.mode, TlsServerMode::ServerAuth),
         "expected ServerAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
+    );
 }
 
 #[test]
@@ -1199,7 +1208,10 @@ fn tls_server_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
         matches!(cfg.mode, TlsServerMode::MutualAuth { .. }),
         "expected MutualAuth mode"
     );
-    assert_eq!(cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,10 +1268,9 @@ fn tls_config_server_auth_from_pem_bytes_builds_server_auth_config() {
         }
         _ => panic!("expected ServerAuth mode"),
     }
-    assert_eq!(cfg.allowed_versions.len(), 1);
     assert_eq!(
-        cfg.allowed_versions[0].version,
-        rustls::ProtocolVersion::TLSv1_2
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
     );
     assert!(cfg.server_name_override.is_none());
     assert!(!cfg.require_ocsp_staple);
@@ -1305,10 +1316,9 @@ fn tls_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
         }
         _ => panic!("expected MutualAuth mode"),
     }
-    assert_eq!(cfg.allowed_versions.len(), 1);
     assert_eq!(
-        cfg.allowed_versions[0].version,
-        rustls::ProtocolVersion::TLSv1_2
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
     );
     assert!(cfg.server_name_override.is_none());
     assert!(!cfg.require_ocsp_staple);
@@ -1334,10 +1344,9 @@ fn tls_server_config_server_auth_from_pem_bytes_builds_server_auth_config() {
         cfg.server_cert_chain.as_slice(),
         [CertificateDer::from(certs.server_cert_der.clone())]
     );
-    assert_eq!(cfg.allowed_versions.len(), 1);
     assert_eq!(
-        cfg.allowed_versions[0].version,
-        rustls::ProtocolVersion::TLSv1_2
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
     );
     assert!(cfg.ocsp_response.is_none());
 }
@@ -1371,10 +1380,9 @@ fn tls_server_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
         cfg.server_cert_chain.as_slice(),
         [CertificateDer::from(certs.server_cert_der.clone())]
     );
-    assert_eq!(cfg.allowed_versions.len(), 1);
     assert_eq!(
-        cfg.allowed_versions[0].version,
-        rustls::ProtocolVersion::TLSv1_2
+        cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
     );
     assert!(cfg.ocsp_response.is_none());
 }
@@ -2518,16 +2526,14 @@ fn tick_in_the_ack_record_is_accounted_before_the_first_poll() {
 }
 
 // ---------------------------------------------------------------------------
-// helper defaults for allowed_versions are TLS 1.2 only
+// helper defaults for allowed_versions are [TLS 1.3, TLS 1.2]
 // ---------------------------------------------------------------------------
 
 /// The server-auth PEM-bytes config helpers (client and server) must produce
-/// `allowed_versions = [TLSv1.2]`. This is this crate's own conservative
-/// default: OTP's `inet_tls_dist` injects `['tlsv1.3', 'tlsv1.2']` when the
-/// caller omits `versions` (`dist_defaults/1`). TLS 1.3 is an explicit opt-in
-/// here.
+/// `allowed_versions = [TLSv1.3, TLSv1.2]`, matching OTP's `inet_tls_dist`
+/// default (`dist_defaults/1`).
 #[test]
-fn server_auth_pem_bytes_helpers_default_to_tls12_only() {
+fn server_auth_pem_bytes_helpers_default_to_tls13_and_tls12() {
     use erly_dist::blocking::tls::{
         tls_config_server_auth_from_pem_bytes, tls_server_config_server_auth_from_pem_bytes,
     };
@@ -2539,20 +2545,18 @@ fn server_auth_pem_bytes_helpers_default_to_tls12_only() {
 
     let client_cfg = tls_config_server_auth_from_pem_bytes(&ca_bytes)
         .expect("tls_config_server_auth_from_pem_bytes");
-    assert_eq!(client_cfg.allowed_versions.len(), 1);
     assert_eq!(
-        client_cfg.allowed_versions[0].version,
-        rustls::ProtocolVersion::TLSv1_2,
-        "client helper default must be TLS 1.2 only"
+        client_cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12],
+        "client helper default must prefer TLS 1.3 with TLS 1.2 fallback"
     );
 
     let server_cfg = tls_server_config_server_auth_from_pem_bytes(&cert_bytes, &key_bytes)
         .expect("tls_server_config_server_auth_from_pem_bytes");
-    assert_eq!(server_cfg.allowed_versions.len(), 1);
     assert_eq!(
-        server_cfg.allowed_versions[0].version,
-        rustls::ProtocolVersion::TLSv1_2,
-        "server helper default must be TLS 1.2 only"
+        server_cfg.allowed_versions,
+        vec![&rustls::version::TLS13, &rustls::version::TLS12],
+        "server helper default must prefer TLS 1.3 with TLS 1.2 fallback"
     );
 }
 
@@ -3015,4 +3019,52 @@ fn tls_listener_bind_rejects_non_latin1_cookie() {
         "expected CookieNotLatin1, got {err:?}"
     );
     TcpListener::bind(addr).expect("a rejected bind must leave the port free");
+}
+
+#[test]
+fn blocking_slow_drip_tls_acceptor_hits_whole_handshake_deadline() {
+    use std::io::Write;
+
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let mut opts = accept_opts(server_auth_server_config(&certs));
+    opts.accept_timeout = Duration::from_millis(200);
+    let mut listener = TlsListener::bind(
+        addr,
+        acceptor_identity("slow_blocking_tls@127.0.0.1"),
+        COOKIE.to_owned(),
+        opts,
+    )
+    .expect("TlsListener::bind");
+
+    let drip = std::thread::spawn(move || {
+        let mut raw = std::net::TcpStream::connect(addr).expect("raw connect");
+        let partial_record = [0x16u8, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00, 0x3c];
+        for &b in &partial_record {
+            if raw.write_all(&[b]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    });
+
+    let start = std::time::Instant::now();
+    let err = listener
+        .accept()
+        .expect_err("slow-drip peer must hit blocking whole-handshake deadline");
+    let _ = drip.join();
+
+    assert!(
+        matches!(
+            err,
+            TlsDistBlockingError::Timeout { .. } | TlsDistBlockingError::TlsHandshakeIo { .. }
+        ),
+        "expected timeout or handshake I/O error, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "whole-handshake deadline must bound total elapsed time, took {:?}",
+        start.elapsed()
+    );
 }

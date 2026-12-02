@@ -14,7 +14,7 @@
 //! - `net_kernel:monitor_nodes/1,2` and `erlang:monitor_node/2,3` notifications
 //!   constructed in [`DetachedTerm`] (`InlineWords` / `ProcessSlab`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(feature = "tls")]
@@ -64,7 +64,7 @@ use erly_symbols::NodeName;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
 #[cfg(feature = "tls")]
@@ -856,15 +856,6 @@ impl CorePeerHandle {
             .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    fn enqueue_cmd(&self, cmd: CorePeerCmd, check_backpressure: bool) -> Result<(), DistNodeError> {
-        let admission = if check_backpressure {
-            TxAdmission::Refuse
-        } else {
-            TxAdmission::Uncounted
-        };
-        self.enqueue_with(cmd, admission)
-    }
-
     /// Whether senders must suspend: the queued bytes reached `max_tx_queue_bytes`
     /// or the command queue is full (`ERTS_DE_QFLG_BUSY`).
     fn is_busy(&self) -> bool {
@@ -988,14 +979,76 @@ impl CorePeerHandle {
     }
 }
 
-struct PeerShutdownReq {
-    cause: Option<CoreNodeDownCause>,
-    done: Option<oneshot::Sender<()>>,
+/// Cloneable, multi-caller peer shutdown coordination signal.
+///
+/// Replaces a single-consumer `Option<oneshot::Sender>` so concurrent callers
+/// (`close_peer_connection`, `shutdown_peer_entry`, `abort_peer_entry_silent`)
+/// never race into an empty slot and prematurely `task.abort()` before the peer
+/// task runs `on_nodedown` and wakes suspended `busy_senders`.
+struct PeerShutdownSignal {
+    request_notify: tokio::sync::Notify,
+    cause: Mutex<Option<Option<CoreNodeDownCause>>>,
+    done_notify: tokio::sync::Notify,
+    finished: AtomicBool,
+}
+
+impl PeerShutdownSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            request_notify: tokio::sync::Notify::new(),
+            cause: Mutex::new(None),
+            done_notify: tokio::sync::Notify::new(),
+            finished: AtomicBool::new(false),
+        })
+    }
+
+    fn request(&self, cause: Option<CoreNodeDownCause>) {
+        {
+            let mut guard = self.cause.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(cause);
+            }
+        }
+        self.request_notify.notify_waiters();
+    }
+
+    fn requested_cause(&self) -> Option<Option<CoreNodeDownCause>> {
+        *self.cause.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn wait_requested(&self) -> Option<CoreNodeDownCause> {
+        loop {
+            let notified = self.request_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(cause) = self.requested_cause() {
+                return cause;
+            }
+            notified.await;
+        }
+    }
+
+    fn mark_finished(&self) {
+        self.finished.store(true, Ordering::Release);
+        self.done_notify.notify_waiters();
+    }
+
+    async fn wait_finished(&self) {
+        loop {
+            let notified = self.done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.finished.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 struct PeerPoolEntry {
     handle: CorePeerHandle,
-    shutdown_tx: Option<oneshot::Sender<PeerShutdownReq>>,
+    shutdown: Option<Arc<PeerShutdownSignal>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -1335,9 +1388,35 @@ struct CoreSharedState {
     system_logger: std::sync::RwLock<Option<SystemLoggerFn>>,
     has_link_faults: AtomicBool,
     link_faults: Mutex<crate::link_fault::LinkFaultController>,
+    /// Peers blocked by simulated network partitions (`LocalCluster::sever`/`partition`).
+    blocked_peers: Mutex<HashSet<NodeName>>,
+    /// Normalized `(low, high)` endpoint pairs whose hub-relayed frames are dropped.
+    blocked_relay_pairs: Mutex<HashSet<(NodeName, NodeName)>>,
+}
+
+fn normalized_node_pair(a: &NodeName, b: &NodeName) -> (NodeName, NodeName) {
+    if a <= b {
+        (a.clone(), b.clone())
+    } else {
+        (b.clone(), a.clone())
+    }
 }
 
 impl CoreSharedState {
+    fn is_peer_blocked(&self, peer: &NodeName) -> bool {
+        self.blocked_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(peer)
+    }
+
+    fn is_relay_pair_blocked(&self, a: &NodeName, b: &NodeName) -> bool {
+        let key = normalized_node_pair(a, b);
+        self.blocked_relay_pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+    }
     fn local_name(&self) -> NodeName {
         self.local_name
             .read()
@@ -1634,7 +1713,7 @@ impl CoreSharedState {
                 ref core_nodes,
                 ..
             } => {
-                let live_cores: BTreeSet<NodeName> = core::iter::once(local)
+                let live_cores: BTreeSet<NodeName> = core::iter::once(local.clone())
                     .chain(
                         direct_handles
                             .iter()
@@ -1664,6 +1743,7 @@ impl CoreSharedState {
                 }
             }
         }
+        set.retain(|n| n == &local || !self.is_peer_blocked(n));
         set.into_iter().collect()
     }
 
@@ -1736,12 +1816,12 @@ impl CoreSharedState {
         }
         if let Some(body) = self.build_core_hub_snapshot(true) {
             for h in self.connected_peer_handles() {
-                let _ = h.enqueue_with(
+                let _ = self.enqueue_uncounted_or_close(
+                    &h,
                     CorePeerCmd::RawRoutedFrames {
                         sender: SenderKey::Anonymous,
                         bodies: vec![body.clone()],
                     },
-                    TxAdmission::Uncounted,
                 );
             }
         }
@@ -1799,12 +1879,12 @@ impl CoreSharedState {
                     // Push updated cluster membership down to attached Worker spokes only (loop-free!).
                     for h in self.connected_peer_handles() {
                         if !core_nodes.iter().any(|c| c == &h.peer_name) {
-                            let _ = h.enqueue_with(
+                            let _ = self.enqueue_uncounted_or_close(
+                                &h,
                                 CorePeerCmd::RawRoutedFrames {
                                     sender: SenderKey::Anonymous,
                                     bodies: vec![merged_body.clone()],
                                 },
-                                TxAdmission::Uncounted,
                             );
                         }
                     }
@@ -1846,7 +1926,7 @@ impl CoreSharedState {
             let mut routed = self.routed_peers.lock().unwrap_or_else(|e| e.into_inner());
             let dead_keys: Vec<NodeName> = routed
                 .keys()
-                .filter(|k| !has_uplink || !live.contains(*k))
+                .filter(|k| !has_uplink || !live.contains(*k) || self.is_peer_blocked(k))
                 .cloned()
                 .collect();
             dead_keys
@@ -1927,27 +2007,14 @@ impl CoreSharedState {
         }
     }
 
-    /// Like [`Self::route_inner_frames`] for a sender that waits for queue
-    /// capacity: the batch is one command, so cancelling the wait queues none of it.
-    async fn route_pending_frames(
-        &self,
-        dst: &NodeName,
-        sender_key_u64: u64,
-        inner_frames: Vec<Vec<u8>>,
-    ) -> Result<(), DistNodeError> {
-        if inner_frames.is_empty() {
-            return Ok(());
-        }
-        let (handle, sender) = self.routed_tx_target(dst, sender_key_u64)?;
-        let cmd = self.routed_tx_command(dst, sender_key_u64, sender, &inner_frames)?;
-        handle.enqueue_pending_send(cmd).await
-    }
-
     fn routed_tx_target(
         &self,
         dst: &NodeName,
         sender_key_u64: u64,
     ) -> Result<(CorePeerHandle, SenderKey), DistNodeError> {
+        if self.is_peer_blocked(dst) {
+            return Err(DistNodeError::NotConnected { peer: dst.clone() });
+        }
         let cores = self.connected_core_peers();
         let Some(relay_core) = select_hub_relay(sender_key_u64, dst, &cores) else {
             return Err(DistNodeError::NotConnected { peer: dst.clone() });
@@ -2005,30 +2072,127 @@ impl CoreSharedState {
     where
         F: FnOnce(&mut CoreDistPeer) -> Result<(), CoreDistErr>,
     {
-        let frames = self.collect_routed_peer_tx(dst, hint_slot, f)?;
-        self.route_inner_frames(dst, sender_key_u64, frames, admission)
+        let (handle, sender) = self.routed_tx_target(dst, sender_key_u64)?;
+        if handle.is_closed() {
+            return Err(DistNodeError::NotConnected {
+                peer: handle.peer_name.clone(),
+            });
+        }
+        if admission == TxAdmission::Refuse {
+            let queued = handle.tx_queued_bytes();
+            if !core_node_can_admit_tx(queued, handle.max_tx_queue_bytes) {
+                return Err(DistNodeError::TxQueueFull {
+                    peer: handle.peer_name.clone(),
+                    queued_bytes: queued,
+                    max_bytes: handle.max_tx_queue_bytes,
+                });
+            }
+        }
+
+        let mut map = self.routed_peers.lock().unwrap_or_else(|e| e.into_inner());
+        if handle.is_closed() {
+            return Err(DistNodeError::NotConnected {
+                peer: handle.peer_name.clone(),
+            });
+        }
+        let queued = handle.tx_queued_bytes();
+        if admission == TxAdmission::Refuse
+            && !core_node_can_admit_tx(queued, handle.max_tx_queue_bytes)
+        {
+            return Err(DistNodeError::TxQueueFull {
+                peer: handle.peer_name.clone(),
+                queued_bytes: queued,
+                max_bytes: handle.max_tx_queue_bytes,
+            });
+        }
+
+        // Reserve a slot in the relay hop's `cmd_tx` BEFORE mutating the virtual
+        // `CoreDistPeer`, and hold `routed_peers` through `permit.send(...)` so
+        // frame encoding and channel enqueue are atomic and FIFO-ordered.
+        let permit = match handle.cmd_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(DistNodeError::NotConnected {
+                    peer: handle.peer_name.clone(),
+                });
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                drop(map);
+                if admission == TxAdmission::Uncounted {
+                    self.close_peer_connection(&handle, CoreNodeDownCause::ConnectionClosed);
+                    return Err(DistNodeError::PeerChannelUnavailable {
+                        peer: handle.peer_name.clone(),
+                    });
+                }
+                return Err(DistNodeError::TxQueueFull {
+                    peer: handle.peer_name.clone(),
+                    queued_bytes: queued,
+                    max_bytes: handle.max_tx_queue_bytes,
+                });
+            }
+        };
+
+        let vp = self.ensure_routed_peer_entry(&mut map, dst, hint_slot);
+        f(vp)?;
+        let mut frames = Vec::new();
+        while let Some((_, body)) = vp.pop_next_wire_parts() {
+            frames.push(body);
+        }
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let cmd = self.routed_tx_command(dst, sender_key_u64, sender, &frames)?;
+        let est_bytes = if admission == TxAdmission::Uncounted {
+            0
+        } else {
+            estimate_cmd_bytes(&cmd)
+        };
+        if est_bytes > 0 {
+            handle
+                .pending_cmd_bytes
+                .fetch_add(est_bytes, Ordering::AcqRel);
+        }
+        permit.send(QueuedPeerCmd { est_bytes, cmd });
+        Ok(())
     }
 
-    fn collect_routed_peer_tx<F>(
+    async fn with_routed_peer_tx_pending<F>(
         &self,
         dst: &NodeName,
         hint_slot: Option<NodeSlot>,
+        sender_key_u64: u64,
         f: F,
-    ) -> Result<Vec<Vec<u8>>, DistNodeError>
+    ) -> Result<(), DistNodeError>
     where
         F: FnOnce(&mut CoreDistPeer) -> Result<(), CoreDistErr>,
     {
-        if self.connected_core_peers().is_empty() {
-            return Err(DistNodeError::NotConnected { peer: dst.clone() });
-        }
+        let (handle, sender) = self.routed_tx_target(dst, sender_key_u64)?;
+        let disconnected = || DistNodeError::NotConnected {
+            peer: handle.peer_name.clone(),
+        };
+        // Await capacity before locking `routed_peers` so task cancellation
+        // while backpressured leaves the virtual `CoreDistPeer` untouched.
+        let permit = handle.cmd_tx.reserve().await.map_err(|_| disconnected())?;
         let mut map = self.routed_peers.lock().unwrap_or_else(|e| e.into_inner());
+        if handle.is_closed() {
+            return Err(disconnected());
+        }
         let vp = self.ensure_routed_peer_entry(&mut map, dst, hint_slot);
         f(vp)?;
-        let mut out = Vec::new();
+        let mut frames = Vec::new();
         while let Some((_, body)) = vp.pop_next_wire_parts() {
-            out.push(body);
+            frames.push(body);
         }
-        Ok(out)
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let cmd = self.routed_tx_command(dst, sender_key_u64, sender, &frames)?;
+        let est_bytes = estimate_cmd_bytes(&cmd);
+        handle
+            .pending_cmd_bytes
+            .fetch_add(est_bytes, Ordering::AcqRel);
+        permit.send(QueuedPeerCmd { est_bytes, cmd });
+        Ok(())
     }
 
     fn forward_hub_routed_on_core(
@@ -2046,6 +2210,14 @@ impl CoreSharedState {
         let Ok(dst_node) = NodeName::parse(env.dst_node) else {
             return Err(CoreNodeDownCause::BadFrame);
         };
+        if self.is_peer_blocked(from_peer) || self.is_peer_blocked(&dst_node) {
+            return Ok(());
+        }
+        if let Ok(src_node) = NodeName::parse(env.src_node)
+            && (self.is_peer_blocked(&src_node) || self.is_relay_pair_blocked(&src_node, &dst_node))
+        {
+            return Ok(());
+        }
         let Some(forwarded) = decrement_hub_routed_body_ttl(raw_body) else {
             return Ok(());
         };
@@ -2126,18 +2298,15 @@ impl CoreSharedState {
     /// at once, and its task reports the `nodedown` with `cause` as it exits.
     fn close_peer_connection(&self, handle: &CorePeerHandle, cause: CoreNodeDownCause) {
         handle.closed.store(true, Ordering::Release);
-        let shutdown_tx = self
+        let shutdown = self
             .peers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&handle.peer_name)
+            .get(&handle.peer_name)
             .filter(|entry| entry.handle.connection_id == handle.connection_id)
-            .and_then(|entry| entry.shutdown_tx.take());
-        if let Some(tx) = shutdown_tx {
-            let _ = tx.send(PeerShutdownReq {
-                cause: Some(cause),
-                done: None,
-            });
+            .and_then(|entry| entry.shutdown.clone());
+        if let Some(signal) = shutdown {
+            signal.request(Some(cause));
         }
     }
 }
@@ -2229,6 +2398,8 @@ impl CoreDreamNode {
             system_logger: std::sync::RwLock::new(None),
             has_link_faults: AtomicBool::new(false),
             link_faults: Mutex::new(crate::link_fault::LinkFaultController::default()),
+            blocked_peers: Mutex::new(HashSet::new()),
+            blocked_relay_pairs: Mutex::new(HashSet::new()),
         });
         Ok(Self {
             shared,
@@ -2473,7 +2644,7 @@ impl CoreDreamNode {
             peer,
             PeerPoolEntry {
                 handle,
-                shutdown_tx: None,
+                shutdown: None,
                 task: None,
             },
         );
@@ -3199,7 +3370,16 @@ impl CoreDreamNode {
     /// # Errors
     /// Returns [`DistNodeError`] if address resolution, TCP/TLS connect, or handshake fails.
     pub async fn connect_node(&self, peer: &NodeName) -> Result<bool, DistNodeError> {
-        if *peer == self.shared.local_name() || self.is_connected(peer) {
+        if *peer == self.shared.local_name() {
+            return Ok(true);
+        }
+        if self.shared.is_peer_blocked(peer) {
+            return Err(DistNodeError::Io(std::io::Error::new(
+                ErrorKind::ConnectionRefused,
+                format!("peer '{peer}' is blocked by network partition"),
+            )));
+        }
+        if self.is_connected(peer) {
             return Ok(true);
         }
         if !self.awaits_dynamic_name() && !self.has_bound_listener() {
@@ -3492,6 +3672,12 @@ impl CoreDreamNode {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(peer)?;
+        // Mark the removed handle closed synchronously before spawning teardown
+        // so concurrent callers holding a cloned handle fail immediately.
+        entry.handle.closed.store(true, Ordering::Release);
+        if let Some(signal) = entry.shutdown.as_ref() {
+            signal.request(Some(CoreNodeDownCause::Disconnect));
+        }
         let shared = Arc::clone(&self.shared);
         let peer = peer.clone();
         Some(rt.spawn(async move {
@@ -3747,6 +3933,43 @@ impl CoreDreamNode {
         )
     }
 
+    /// Blocks all outbound dials, inbound admissions, and hub-routed delivery with `peer`.
+    pub(crate) fn block_peer(&self, peer: &NodeName) {
+        self.shared
+            .blocked_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.clone());
+        self.shared.evict_unreachable_routed_peers();
+    }
+
+    /// Removes a partition block on `peer`.
+    pub(crate) fn unblock_peer(&self, peer: &NodeName) {
+        self.shared
+            .blocked_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
+    }
+
+    /// Blocks hub-relayed frames between `a` and `b` in both directions.
+    pub(crate) fn block_relay_pair(&self, a: &NodeName, b: &NodeName) {
+        self.shared
+            .blocked_relay_pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(normalized_node_pair(a, b));
+    }
+
+    /// Unblocks hub-relayed frames between `a` and `b` in both directions.
+    pub(crate) fn unblock_relay_pair(&self, a: &NodeName, b: &NodeName) {
+        self.shared
+            .blocked_relay_pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&normalized_node_pair(a, b));
+    }
+
     pub(crate) fn send_vm_command(
         &self,
         peer: &NodeName,
@@ -3756,9 +3979,11 @@ impl CoreDreamNode {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_with(cmd, admission),
             Err(_) if self.should_route_via_core(peer) => {
-                let (sender_key, frames) = self.encode_routed_vm_send(peer, &cmd)?;
+                let (sender_key, slot) = routed_vm_send_meta(&cmd);
                 self.shared
-                    .route_inner_frames(peer, sender_key, frames, admission)
+                    .with_routed_peer_tx(peer, slot, sender_key, admission, |vp| {
+                        encode_routed_vm_send_into(vp, &cmd, &self.shared.atoms, &self.shared.nodes)
+                    })
             }
             Err(err) => Err(err),
         }
@@ -3772,108 +3997,15 @@ impl CoreDreamNode {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_pending_send(cmd).await,
             Err(_) if self.should_route_via_core(peer) => {
-                let (sender_key, frames) = self.encode_routed_vm_send(peer, &cmd)?;
-                drop(cmd);
+                let (sender_key, slot) = routed_vm_send_meta(&cmd);
                 self.shared
-                    .route_pending_frames(peer, sender_key, frames)
+                    .with_routed_peer_tx_pending(peer, slot, sender_key, |vp| {
+                        encode_routed_vm_send_into(vp, &cmd, &self.shared.atoms, &self.shared.nodes)
+                    })
                     .await
             }
             Err(err) => Err(err),
         }
-    }
-
-    fn encode_routed_vm_send(
-        &self,
-        peer: &NodeName,
-        cmd: &CorePeerCmd,
-    ) -> Result<(u64, Vec<Vec<u8>>), DistNodeError> {
-        let (from, slot, payload, token) = match cmd {
-            CorePeerCmd::SendPid {
-                from_local_pid,
-                to_slot,
-                payload,
-                trace_token,
-                ..
-            } => (*from_local_pid, Some(*to_slot), payload, trace_token),
-            CorePeerCmd::RegSend {
-                from_local_pid,
-                payload,
-                trace_token,
-                ..
-            } => (Some(*from_local_pid), None, payload, trace_token),
-            CorePeerCmd::AliasSend {
-                from_local_pid,
-                remote_alias_ref,
-                payload,
-                trace_token,
-            } => (
-                Some(*from_local_pid),
-                Some(remote_alias_ref.node_slot),
-                payload,
-                trace_token,
-            ),
-            _ => unreachable!("only message sends use routed VM send admission"),
-        };
-        let atoms = &self.shared.atoms;
-        let nodes = &self.shared.nodes;
-        let sender = from.map_or(SenderKey::Anonymous, |pid| SenderKey::Pid(pid.0));
-        let frames = self.shared.collect_routed_peer_tx(peer, slot, |vp| {
-            payload.with_read(|read, root| {
-                let root = root.raw();
-                let mut encode = |token: Option<(&TurnRead<'_, '_>, RawWord)>| match *cmd {
-                    CorePeerCmd::SendPid {
-                        to_slot,
-                        remote_id_serial,
-                        ..
-                    } => vp.send_dop_send_ext_pid_detached_from(
-                        sender,
-                        read,
-                        to_slot,
-                        remote_id_serial,
-                        root,
-                        token,
-                        atoms,
-                        nodes,
-                    ),
-                    CorePeerCmd::RegSend {
-                        from_local_pid,
-                        to_name_atom,
-                        ..
-                    } => vp.send_dop_reg_send_turn_read(
-                        read,
-                        from_local_pid,
-                        to_name_atom,
-                        root,
-                        token,
-                        atoms,
-                        nodes,
-                    ),
-                    CorePeerCmd::AliasSend {
-                        from_local_pid,
-                        remote_alias_ref,
-                        ..
-                    } => vp.send_dop_alias_send_turn_read(
-                        read,
-                        from_local_pid,
-                        remote_alias_ref,
-                        root,
-                        token,
-                        atoms,
-                        nodes,
-                    ),
-                    _ => unreachable!("only message sends use routed VM send admission"),
-                };
-                if let Some(token) = token {
-                    token.with_read(|read, root| {
-                        let root = root.raw();
-                        encode(Some((read, root)))
-                    })
-                } else {
-                    encode(None)
-                }
-            })
-        })?;
-        Ok((from.map_or(0, |pid| pid.0), frames))
     }
 
     /// Sends a term from `src` (`TurnRead` / `&HeapMut`) to a remote PID (`DOP_SEND`).
@@ -3954,13 +4086,13 @@ impl CoreDreamNode {
         remote_id_serial: u64,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => self.shared.enqueue_uncounted_or_close(
+                &handle,
                 CorePeerCmd::Link {
                     from_local_pid,
                     to_slot,
                     remote_id_serial,
                 },
-                false,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let atoms = &self.shared.atoms;
@@ -3990,14 +4122,14 @@ impl CoreDreamNode {
         remote_id_serial: u64,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => self.shared.enqueue_uncounted_or_close(
+                &handle,
                 CorePeerCmd::UnlinkId {
                     unlink_id,
                     from_local_pid,
                     to_slot,
                     remote_id_serial,
                 },
-                false,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let atoms = &self.shared.atoms;
@@ -4040,14 +4172,14 @@ impl CoreDreamNode {
         tag: Option<DetachedTerm>,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => self.shared.enqueue_uncounted_or_close(
+                &handle,
                 CorePeerCmd::MonitorP {
                     watcher_local_pid,
                     target,
                     mon_ref_id,
                     tag,
                 },
-                false,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let hint_slot = match target {
@@ -4089,13 +4221,13 @@ impl CoreDreamNode {
         mon_ref_id: u64,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => self.shared.enqueue_uncounted_or_close(
+                &handle,
                 CorePeerCmd::DemonitorP {
                     watcher_local_pid,
                     target,
                     mon_ref_id,
                 },
-                false,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let atoms = &self.shared.atoms;
@@ -4127,14 +4259,14 @@ impl CoreDreamNode {
         reason: DetachedTerm,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => self.shared.enqueue_uncounted_or_close(
+                &handle,
                 CorePeerCmd::Exit {
                     from_local_pid,
                     to_slot,
                     remote_id_serial,
                     reason,
                 },
-                false,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let atoms = &self.shared.atoms;
@@ -4177,14 +4309,14 @@ impl CoreDreamNode {
         reason: DetachedTerm,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => self.shared.enqueue_uncounted_or_close(
+                &handle,
                 CorePeerCmd::Exit2 {
                     from_local_pid,
                     to_slot,
                     remote_id_serial,
                     reason,
                 },
-                false,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let atoms = &self.shared.atoms;
@@ -4227,14 +4359,14 @@ impl CoreDreamNode {
         leader: DetachedTerm,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => self.shared.enqueue_uncounted_or_close(
+                &handle,
                 CorePeerCmd::GroupLeader {
                     from_local_pid,
                     to_slot,
                     remote_id_serial,
                     leader,
                 },
-                false,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let atoms = &self.shared.atoms;
@@ -4276,13 +4408,13 @@ impl CoreDreamNode {
         reason: DetachedTerm,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => self.shared.enqueue_uncounted_or_close(
+                &handle,
                 CorePeerCmd::AliasExit {
                     from_local_pid,
                     remote_alias_ref,
                     reason,
                 },
-                false,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let atoms = &self.shared.atoms;
@@ -4358,7 +4490,7 @@ impl CoreDreamNode {
         trace_token: Option<DetachedTerm>,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => handle.enqueue_with(
                 CorePeerCmd::SpawnRequest {
                     req_ref_id,
                     from_local_pid,
@@ -4373,7 +4505,7 @@ impl CoreDreamNode {
                     monitor_tag,
                     trace_token,
                 },
-                true,
+                TxAdmission::Refuse,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let atoms = &self.shared.atoms;
@@ -4460,7 +4592,8 @@ impl CoreDreamNode {
         result: Result<RawWord, u32>,
     ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_cmd(
+            Ok(handle) => self.shared.enqueue_uncounted_or_close(
+                &handle,
                 CorePeerCmd::SpawnReply {
                     remote_req_ref,
                     to_slot,
@@ -4468,15 +4601,15 @@ impl CoreDreamNode {
                     flags,
                     result,
                 },
-                false,
             ),
             Err(_) if self.should_route_via_core(peer) => {
                 let atoms = &self.shared.atoms;
                 let nodes = &self.shared.nodes;
+                let sender_key = result.map_or(0, |pid| pid.0);
                 self.shared.with_routed_peer_tx(
                     peer,
                     Some(to_slot),
-                    0,
+                    sender_key,
                     TxAdmission::Uncounted,
                     |vp| {
                         vp.send_dop_spawn_reply(
@@ -4832,13 +4965,9 @@ fn map_quic_err(err: erly_dist::tokio::quic::QuicDistError) -> DistNodeError {
 
 async fn shutdown_peer_entry(mut entry: PeerPoolEntry, cause: Option<CoreNodeDownCause>) {
     entry.handle.closed.store(true, Ordering::Release);
-    let (done_tx, done_rx) = oneshot::channel();
-    if let Some(tx) = entry.shutdown_tx.take() {
-        let _ = tx.send(PeerShutdownReq {
-            cause,
-            done: Some(done_tx),
-        });
-        if time::timeout(Duration::from_secs(2), done_rx)
+    if let Some(signal) = entry.shutdown.as_ref() {
+        signal.request(cause);
+        if time::timeout(Duration::from_secs(2), signal.wait_finished())
             .await
             .is_err()
             && let Some(ref task) = entry.task
@@ -4855,8 +4984,8 @@ async fn shutdown_peer_entry(mut entry: PeerPoolEntry, cause: Option<CoreNodeDow
 
 fn abort_peer_entry_silent(mut entry: PeerPoolEntry, cause: Option<CoreNodeDownCause>) {
     entry.handle.closed.store(true, Ordering::Release);
-    if let Some(tx) = entry.shutdown_tx.take() {
-        let _ = tx.send(PeerShutdownReq { cause, done: None });
+    if let Some(signal) = entry.shutdown.as_ref() {
+        signal.request(cause);
     } else if let Some(task) = entry.task.take() {
         task.abort();
     }
@@ -5186,6 +5315,11 @@ async fn run_acceptor_handshake(
     let mut handshake = Handshake::accept(local, "", framing).with_deferred_accept_cookie();
     let mut observed_connection_id = None;
     if let Some(ref peer) = parsed_static_peer {
+        if shared.is_peer_blocked(peer) {
+            return Err(DistNodeError::HandshakeFailed(format!(
+                "inbound peer '{peer}' is blocked by network partition"
+            )));
+        }
         observed_connection_id = shared
             .peers
             .lock()
@@ -5238,6 +5372,11 @@ async fn run_acceptor_handshake(
                     stage.advance();
                 }
                 HandshakeEvent::CookieSelection { peer } => {
+                    if shared.is_peer_blocked(&peer) {
+                        return Err(DistNodeError::HandshakeFailed(format!(
+                            "inbound peer '{peer}' is blocked by network partition"
+                        )));
+                    }
                     // The final peer name is known here, before WaitPending can
                     // retire an incumbent or the handshake can acknowledge it.
                     #[cfg(feature = "tls")]
@@ -5409,7 +5548,7 @@ fn admit_connected_peer(
     remainder: Vec<u8>,
     direction: CorePeerDirection,
 ) -> bool {
-    if shared.shutting_down.load(Ordering::Acquire) {
+    if shared.shutting_down.load(Ordering::Acquire) || shared.is_peer_blocked(&peer_info.name) {
         return false;
     }
     let peer_name = peer_info.name.clone();
@@ -5431,11 +5570,11 @@ fn admit_connected_peer(
     let closed = Arc::new(AtomicBool::new(false));
     let busy_senders = Arc::new(Mutex::new(Vec::new()));
     let (cmd_tx, cmd_rx) = mpsc::channel(MAX_PEER_CMD_QUEUE);
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let shutdown = PeerShutdownSignal::new();
 
     let decision = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.shutting_down.load(Ordering::Acquire) {
+        if shared.shutting_down.load(Ordering::Acquire) || shared.is_peer_blocked(&peer_name) {
             drop(stream);
             AdmitDecision::RejectIncoming
         } else if let Some(existing) = peers.get(&peer_name)
@@ -5476,6 +5615,7 @@ fn admit_connected_peer(
             };
             let shared_task = Arc::clone(shared);
             let peer_name_task = peer_name.clone();
+            let shutdown_task = Arc::clone(&shutdown);
             let task = tokio::spawn(async move {
                 run_core_peer_task(
                     shared_task,
@@ -5486,7 +5626,7 @@ fn admit_connected_peer(
                     core_peer,
                     remainder,
                     cmd_rx,
-                    shutdown_rx,
+                    shutdown_task,
                     wire_tx_bytes,
                     pending_cmd_bytes,
                     closed,
@@ -5498,7 +5638,7 @@ fn admit_connected_peer(
                 peer_name.clone(),
                 PeerPoolEntry {
                     handle,
-                    shutdown_tx: Some(shutdown_tx),
+                    shutdown: Some(shutdown),
                     task: Some(task),
                 },
             );
@@ -5556,6 +5696,71 @@ fn admit_connected_peer(
     }
 }
 
+/// Cancellation-safe teardown guard owned by each peer task.
+///
+/// Delivers local `'EXIT'`/`'DOWN'` signals (`on_nodedown`), notifies
+/// `monitor_nodes` watchers (`on_peer_task_exited`), resumes all suspended
+/// `busy_senders`, and signals `shutdown.mark_finished()` synchronously BEFORE
+/// any bounded socket `shutdown()`/`close()`, and still executes on `Drop` if
+/// the peer task is ever aborted mid-flight.
+struct PeerExitGuard<'a> {
+    shared: &'a CoreSharedState,
+    peer_name: &'a NodeName,
+    connection_id: u64,
+    visible: bool,
+    core_peer: Option<CoreDistPeer>,
+    closed: &'a AtomicBool,
+    wire_tx_bytes: &'a AtomicUsize,
+    busy_senders: &'a Mutex<Vec<RawWord>>,
+    shutdown: &'a PeerShutdownSignal,
+    finalized: bool,
+}
+
+impl PeerExitGuard<'_> {
+    #[inline]
+    fn peer_mut(&mut self) -> &mut CoreDistPeer {
+        self.core_peer
+            .as_mut()
+            .expect("core_peer present until finalize_local_state")
+    }
+
+    fn finalize_local_state(&mut self, exit_cause: Option<CoreNodeDownCause>) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        self.closed.store(true, Ordering::Release);
+        self.wire_tx_bytes.store(0, Ordering::Release);
+        let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
+        if let Some(mut core_peer) = self.core_peer.take() {
+            let _ = core_peer.on_nodedown(&self.shared.dir, &self.shared.atoms, nd_reason);
+        }
+        self.shared.on_peer_task_exited(
+            self.peer_name,
+            self.connection_id,
+            self.visible,
+            exit_cause,
+        );
+        {
+            let mut waiters = self.busy_senders.lock().unwrap_or_else(|e| e.into_inner());
+            for pid in waiters.drain(..) {
+                let _ = self.shared.dir.send_signal(pid, SignalEnvelope::PollHome);
+            }
+        }
+        self.shutdown.mark_finished();
+    }
+}
+
+impl Drop for PeerExitGuard<'_> {
+    fn drop(&mut self) {
+        let cause = self
+            .shutdown
+            .requested_cause()
+            .unwrap_or(Some(CoreNodeDownCause::ConnectionClosed));
+        self.finalize_local_state(cause);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_core_peer_task(
     shared: Arc<CoreSharedState>,
@@ -5563,18 +5768,17 @@ async fn run_core_peer_task(
     connection_id: u64,
     visible: bool,
     stream: CoreStream,
-    mut core_peer: CoreDistPeer,
+    core_peer: CoreDistPeer,
     remainder: Vec<u8>,
     mut cmd_rx: mpsc::Receiver<QueuedPeerCmd>,
-    mut shutdown_rx: oneshot::Receiver<PeerShutdownReq>,
+    shutdown: Arc<PeerShutdownSignal>,
     wire_tx_bytes: Arc<AtomicUsize>,
     pending_cmd_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     busy_senders: Arc<Mutex<Vec<RawWord>>>,
 ) {
-    // Resumes the senders suspended on this connection once it is no longer busy,
-    // or when it goes down (`erts_resume_processes` from the dist entry's queue).
-    let resume_senders = |all: bool| {
+    // Resumes the senders suspended on this connection once it is no longer busy.
+    let resume_senders_if_admitting = || {
         let mut waiters = busy_senders.lock().unwrap_or_else(|e| e.into_inner());
         if waiters.is_empty() {
             return;
@@ -5583,12 +5787,25 @@ async fn run_core_peer_task(
             .load(Ordering::Acquire)
             .saturating_add(pending_cmd_bytes.load(Ordering::Acquire));
         let max = shared.max_tx_queue_bytes.load(Ordering::Acquire);
-        if all || core_node_can_admit_tx(queued, max) {
+        if core_node_can_admit_tx(queued, max) {
             for pid in waiters.drain(..) {
                 let _ = shared.dir.send_signal(pid, SignalEnvelope::PollHome);
             }
         }
     };
+    let mut exit_guard = PeerExitGuard {
+        shared: &shared,
+        peer_name: &peer_name,
+        connection_id,
+        visible,
+        core_peer: Some(core_peer),
+        closed: &closed,
+        wire_tx_bytes: &wire_tx_bytes,
+        busy_senders: &busy_senders,
+        shutdown: &shutdown,
+        finalized: false,
+    };
+
     let (mut rd, mut wr) = stream.into_split();
     let mut rx_buf: Vec<u8> = remainder;
     let mut read_scratch = vec![0u8; 64 * 1024];
@@ -5605,38 +5822,30 @@ async fn run_core_peer_task(
     let mut bytes_received_total: u64 = 0;
     let mut bytes_received_at_last_tick: u64 = 0;
 
-    let mut shutdown_done: Option<oneshot::Sender<()>> = None;
-    let mut shutdown_rx_open = true;
-
     // Process any post-handshake remainder pipelined with challenge_ack.
     if !rx_buf.is_empty()
-        && let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, &mut core_peer, &mut rx_buf)
+        && let Err(cause) =
+            process_inbound_rx_buf(&shared, &peer_name, exit_guard.peer_mut(), &mut rx_buf)
     {
         finalize_peer_exit(
-            &shared,
-            &peer_name,
-            connection_id,
-            visible,
-            &mut core_peer,
+            &mut exit_guard,
             Some(cause),
             &closed,
             &mut cmd_rx,
             &wire_tx_bytes,
             &pending_cmd_bytes,
             &mut wr,
-            shutdown_done,
         )
         .await;
-        resume_senders(true);
         return;
     }
 
     let exit_cause: Option<CoreNodeDownCause>;
 
     loop {
-        pending_tx.refill_from(&mut core_peer);
-        update_tx_gauge(&core_peer, pending_tx.bytes, &wire_tx_bytes);
-        resume_senders(false);
+        pending_tx.refill_from(exit_guard.peer_mut());
+        update_tx_gauge(exit_guard.peer_mut(), pending_tx.bytes, &wire_tx_bytes);
+        resume_senders_if_admitting();
 
         // Enforce tick emission, silence timeout, and write-stall timeout at the top of every
         // iteration so continuous read or command traffic cannot starve timer enforcement.
@@ -5656,17 +5865,17 @@ async fn run_core_peer_task(
             let should_tick = if visible {
                 now.saturating_duration_since(last_write_at) >= tick_interval
                     && !has_pending_tx
-                    && core_peer.tx_queue.is_empty()
+                    && exit_guard.peer_mut().tx_queue.is_empty()
             } else {
                 bytes_received_total == bytes_received_at_last_tick
                     || now.saturating_duration_since(last_write_at) >= tick_interval
             };
             if should_tick {
-                core_peer.queue_heartbeat_tick();
+                exit_guard.peer_mut().queue_heartbeat_tick();
                 bytes_received_at_last_tick = bytes_received_total;
-                pending_tx.refill_from(&mut core_peer);
+                pending_tx.refill_from(exit_guard.peer_mut());
                 has_pending_tx = !pending_tx.is_empty();
-                update_tx_gauge(&core_peer, pending_tx.bytes, &wire_tx_bytes);
+                update_tx_gauge(exit_guard.peer_mut(), pending_tx.bytes, &wire_tx_bytes);
             }
             next_tick_at = now + tick_interval;
         }
@@ -5686,17 +5895,9 @@ async fn run_core_peer_task(
         }
 
         tokio::select! {
-            shutdown_res = &mut shutdown_rx, if shutdown_rx_open => {
-                match shutdown_res {
-                    Ok(req) => {
-                        exit_cause = req.cause;
-                        shutdown_done = req.done;
-                        break;
-                    }
-                    Err(_) => {
-                        shutdown_rx_open = false;
-                    }
-                }
+            cause = shutdown.wait_requested() => {
+                exit_cause = cause;
+                break;
             }
 
             Ok(()) = tick_rx.changed() => {
@@ -5716,10 +5917,10 @@ async fn run_core_peer_task(
                     exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
                     break;
                 };
-                let released_est = apply_peer_cmd_quantum(&shared, &mut core_peer, queued_cmd, &mut cmd_rx);
+                let released_est = apply_peer_cmd_quantum(&shared, exit_guard.peer_mut(), queued_cmd, &mut cmd_rx);
                 // Publish framed `wire_tx_bytes` BEFORE releasing `pending_cmd_bytes` so
-                // concurrent `enqueue_cmd` callers never observe an artificial zero-byte dip.
-                update_tx_gauge(&core_peer, pending_tx.bytes, &wire_tx_bytes);
+                // concurrent senders never observe an artificial zero-byte dip.
+                update_tx_gauge(exit_guard.peer_mut(), pending_tx.bytes, &wire_tx_bytes);
                 if released_est > 0 {
                     pending_cmd_bytes.fetch_sub(released_est, Ordering::AcqRel);
                 }
@@ -5736,7 +5937,7 @@ async fn run_core_peer_task(
                         let t_now = Instant::now();
                         last_write_at = t_now;
                         next_tick_at = t_now + tick_interval;
-                        if !pending_tx.is_empty() || !core_peer.tx_queue.is_empty() {
+                        if !pending_tx.is_empty() || !exit_guard.peer_mut().tx_queue.is_empty() {
                             write_stall_deadline = Some(t_now + net_ticktime);
                         } else {
                             write_stall_deadline = None;
@@ -5767,7 +5968,7 @@ async fn run_core_peer_task(
                         if let Some(chunk) = read_scratch.get(..n) {
                             rx_buf.extend_from_slice(chunk);
                         }
-                        if let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, &mut core_peer, &mut rx_buf) {
+                        if let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, exit_guard.peer_mut(), &mut rx_buf) {
                             exit_cause = Some(cause);
                             break;
                         }
@@ -5784,47 +5985,32 @@ async fn run_core_peer_task(
     }
 
     finalize_peer_exit(
-        &shared,
-        &peer_name,
-        connection_id,
-        visible,
-        &mut core_peer,
+        &mut exit_guard,
         exit_cause,
         &closed,
         &mut cmd_rx,
         &wire_tx_bytes,
         &pending_cmd_bytes,
         &mut wr,
-        shutdown_done,
     )
     .await;
-
-    resume_senders(true);
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn finalize_peer_exit(
-    shared: &CoreSharedState,
-    peer_name: &NodeName,
-    connection_id: u64,
-    visible: bool,
-    core_peer: &mut CoreDistPeer,
+    exit_guard: &mut PeerExitGuard<'_>,
     exit_cause: Option<CoreNodeDownCause>,
     closed: &AtomicBool,
     cmd_rx: &mut mpsc::Receiver<QueuedPeerCmd>,
     wire_tx_bytes: &AtomicUsize,
     pending_cmd_bytes: &AtomicUsize,
     wr: &mut CoreWriteHalf,
-    shutdown_done: Option<oneshot::Sender<()>>,
 ) {
     retire_peer_queue(closed, cmd_rx, wire_tx_bytes, pending_cmd_bytes).await;
-    wr.shutdown().await;
-    let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
-    let _ = core_peer.on_nodedown(&shared.dir, &shared.atoms, nd_reason);
-    shared.on_peer_task_exited(peer_name, connection_id, visible, exit_cause);
-    if let Some(tx) = shutdown_done {
-        let _ = tx.send(());
-    }
+    // Deliver local `'EXIT'`/`'DOWN'` signals, wake all `busy_senders`, and
+    // signal shutdown completion BEFORE attempting bounded socket `shutdown()`
+    // so a wedged TCP/TLS peer can never delay or skip local cleanup.
+    exit_guard.finalize_local_state(exit_cause);
+    let _ = time::timeout(Duration::from_millis(500), wr.shutdown()).await;
 }
 
 /// Closes a retiring connection's command queue. Later enqueues fail with
@@ -5852,7 +6038,7 @@ fn admit_quic_peer(
     conn: erly_dist::tokio::quic::QuicDistConnection,
     direction: CorePeerDirection,
 ) -> bool {
-    if shared.shutting_down.load(Ordering::Acquire) {
+    if shared.shutting_down.load(Ordering::Acquire) || shared.is_peer_blocked(&conn.peer().name) {
         return false;
     }
     let peer_name = conn.peer().name.clone();
@@ -5876,11 +6062,11 @@ fn admit_quic_peer(
     let busy_senders = Arc::new(Mutex::new(Vec::new()));
     let quic_stats = Arc::new(RwLock::new(conn.stats()));
     let (cmd_tx, cmd_rx) = mpsc::channel(MAX_PEER_CMD_QUEUE);
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let shutdown = PeerShutdownSignal::new();
 
     let decision = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.shutting_down.load(Ordering::Acquire) {
+        if shared.shutting_down.load(Ordering::Acquire) || shared.is_peer_blocked(&peer_name) {
             drop(conn);
             AdmitDecision::RejectIncoming
         } else if let Some(existing) = peers.get(&peer_name)
@@ -5925,6 +6111,7 @@ fn admit_quic_peer(
             };
             let shared_task = Arc::clone(shared);
             let peer_name_task = peer_name.clone();
+            let shutdown_task = Arc::clone(&shutdown);
             let task = tokio::spawn(async move {
                 run_quic_peer_task(
                     shared_task,
@@ -5934,7 +6121,7 @@ fn admit_quic_peer(
                     conn,
                     core_peer,
                     cmd_rx,
-                    shutdown_rx,
+                    shutdown_task,
                     wire_tx_bytes,
                     pending_cmd_bytes,
                     closed,
@@ -5947,7 +6134,7 @@ fn admit_quic_peer(
                 peer_name.clone(),
                 PeerPoolEntry {
                     handle,
-                    shutdown_tx: Some(shutdown_tx),
+                    shutdown: Some(shutdown),
                     task: Some(task),
                 },
             );
@@ -6013,19 +6200,21 @@ async fn run_quic_peer_task(
     connection_id: u64,
     visible: bool,
     mut conn: erly_dist::tokio::quic::QuicDistConnection,
-    mut core_peer: CoreDistPeer,
+    core_peer: CoreDistPeer,
     mut cmd_rx: mpsc::Receiver<QueuedPeerCmd>,
-    mut shutdown_rx: oneshot::Receiver<PeerShutdownReq>,
+    shutdown: Arc<PeerShutdownSignal>,
     wire_tx_bytes: Arc<AtomicUsize>,
     pending_cmd_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     busy_senders: Arc<Mutex<Vec<RawWord>>>,
     quic_stats: Arc<RwLock<QuicDistStats>>,
 ) {
-    use crate::quic_bridge::QuicWireBridge;
-    use erly_dist::tokio::quic::AsyncAdapter;
+    use crate::quic_bridge::{
+        OutboundRawQuicFrame, QuicInboundFrame, QuicWireBridge, RawEnqueueError,
+        causal_lane_for_sender, to_quic_sender_key,
+    };
 
-    let resume_senders = |all: bool| {
+    let resume_senders_if_admitting = || {
         let mut waiters = busy_senders.lock().unwrap_or_else(|e| e.into_inner());
         if waiters.is_empty() {
             return;
@@ -6034,42 +6223,86 @@ async fn run_quic_peer_task(
             .load(Ordering::Acquire)
             .saturating_add(pending_cmd_bytes.load(Ordering::Acquire));
         let max = shared.max_tx_queue_bytes.load(Ordering::Acquire);
-        if all || core_node_can_admit_tx(queued, max) {
+        if core_node_can_admit_tx(queued, max) {
             for pid in waiters.drain(..) {
                 let _ = shared.dir.send_signal(pid, SignalEnvelope::PollHome);
             }
         }
     };
 
+    let mut exit_guard = PeerExitGuard {
+        shared: &shared,
+        peer_name: &peer_name,
+        connection_id,
+        visible,
+        core_peer: Some(core_peer),
+        closed: &closed,
+        wire_tx_bytes: &wire_tx_bytes,
+        busy_senders: &busy_senders,
+        shutdown: &shutdown,
+        finalized: false,
+    };
+
+    let mut deferred_outbound: VecDeque<OutboundRawQuicFrame> = VecDeque::new();
     let flush_outbound = |conn: &mut erly_dist::tokio::quic::QuicDistConnection,
-                          bridge: &mut QuicWireBridge,
                           core_peer: &mut CoreDistPeer,
+                          deferred: &mut VecDeque<OutboundRawQuicFrame>,
                           wire_tx_bytes: &AtomicUsize,
                           quic_stats: &RwLock<QuicDistStats>|
      -> Result<(), CoreNodeDownCause> {
-        let msgs = bridge
-            .drain_outbound_messages(core_peer)
-            .map_err(|_| CoreNodeDownCause::BadFrame)?;
-        for (msg, _) in msgs {
-            if conn.enqueue(msg).is_err() {
-                return Err(CoreNodeDownCause::ConnectionClosed);
+        for frame in QuicWireBridge::drain_outbound_frames(core_peer) {
+            deferred.push_back(frame);
+        }
+        // Push deferred frames into their QUIC causal lanes while preserving
+        // per-lane FIFO: if one lane hits its per-lane watermark (`BufferFull`),
+        // defer further frames on that lane while allowing unrelated lanes to
+        // keep making progress.
+        let lane_count = conn.lane_count();
+        let mut blocked_lanes = HashSet::new();
+        let mut still_deferred = VecDeque::new();
+        while let Some(frame) = deferred.pop_front() {
+            let sender = frame.sender;
+            let class = frame.class;
+            let quic_sender = to_quic_sender_key(sender);
+            let lane = causal_lane_for_sender(quic_sender, lane_count);
+            if blocked_lanes.contains(&lane) {
+                still_deferred.push_back(frame);
+                continue;
+            }
+            match conn.enqueue_raw_frame(quic_sender, class, frame.body) {
+                Ok(()) => {}
+                Err(RawEnqueueError::BufferFull { body, .. }) => {
+                    blocked_lanes.insert(lane);
+                    still_deferred.push_back(OutboundRawQuicFrame {
+                        sender,
+                        class,
+                        body,
+                    });
+                }
+                Err(RawEnqueueError::Fatal(_)) => {
+                    return Err(CoreNodeDownCause::ConnectionClosed);
+                }
             }
         }
+        *deferred = still_deferred;
         let snap = conn.stats();
-        wire_tx_bytes.store(snap.inner.current_pending_write_bytes, Ordering::Release);
+        let deferred_bytes: usize = deferred.iter().map(|f| 4 + f.body.len()).sum();
+        wire_tx_bytes.store(
+            snap.inner
+                .current_pending_write_bytes
+                .saturating_add(deferred_bytes),
+            Ordering::Release,
+        );
         *quic_stats.write().unwrap_or_else(|e| e.into_inner()) = snap;
         Ok(())
     };
 
     let mut bridge = QuicWireBridge::new(
-        conn.local_node_name(),
         conn.local_creation(),
         conn.peer().creation,
         conn.negotiated_flags(),
     );
     let mut rx_buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut shutdown_done: Option<oneshot::Sender<()>> = None;
-    let mut shutdown_rx_open = true;
     let exit_cause: Option<CoreNodeDownCause>;
     // Apply the live tick configuration once at start, in case it changed
     // after the handshake fixed the connection's timing.
@@ -6077,23 +6310,33 @@ async fn run_quic_peer_task(
     tick_rx.mark_changed();
 
     loop {
+        if !deferred_outbound.is_empty()
+            && let Err(cause) = flush_outbound(
+                &mut conn,
+                exit_guard.peer_mut(),
+                &mut deferred_outbound,
+                &wire_tx_bytes,
+                &quic_stats,
+            )
+        {
+            exit_cause = Some(cause);
+            break;
+        }
         let snap = conn.stats();
-        wire_tx_bytes.store(snap.inner.current_pending_write_bytes, Ordering::Release);
+        let deferred_bytes: usize = deferred_outbound.iter().map(|f| 4 + f.body.len()).sum();
+        wire_tx_bytes.store(
+            snap.inner
+                .current_pending_write_bytes
+                .saturating_add(deferred_bytes),
+            Ordering::Release,
+        );
         *quic_stats.write().unwrap_or_else(|e| e.into_inner()) = snap;
-        resume_senders(false);
+        resume_senders_if_admitting();
 
         tokio::select! {
-            shutdown_res = &mut shutdown_rx, if shutdown_rx_open => {
-                match shutdown_res {
-                    Ok(req) => {
-                        exit_cause = req.cause;
-                        shutdown_done = req.done;
-                        break;
-                    }
-                    Err(_) => {
-                        shutdown_rx_open = false;
-                    }
-                }
+            cause = shutdown.wait_requested() => {
+                exit_cause = cause;
+                break;
             }
 
             Ok(()) = tick_rx.changed() => {
@@ -6108,8 +6351,8 @@ async fn run_quic_peer_task(
                     exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
                     break;
                 };
-                let released_est = apply_peer_cmd_quantum(&shared, &mut core_peer, queued_cmd, &mut cmd_rx);
-                if let Err(cause) = flush_outbound(&mut conn, &mut bridge, &mut core_peer, &wire_tx_bytes, &quic_stats) {
+                let released_est = apply_peer_cmd_quantum(&shared, exit_guard.peer_mut(), queued_cmd, &mut cmd_rx);
+                if let Err(cause) = flush_outbound(&mut conn, exit_guard.peer_mut(), &mut deferred_outbound, &wire_tx_bytes, &quic_stats) {
                     if released_est > 0 {
                         pending_cmd_bytes.fetch_sub(released_est, Ordering::AcqRel);
                     }
@@ -6121,27 +6364,37 @@ async fn run_quic_peer_task(
                 }
             }
 
-            poll_res = conn.poll_with_timeout(Duration::from_millis(50)) => {
+            poll_res = conn.poll_frames_with_timeout(Duration::from_millis(50)) => {
                 match poll_res {
-                    Ok(events) => {
+                    Ok(frames) => {
                         let mut fatal_cause = None;
-                        for ev in events {
-                            match ev {
-                                erly_dist::DistEvent::Message(msg) => {
-                                    if bridge.encode_inbound_message(*msg, &mut rx_buf).is_err() {
+                        for frame in frames {
+                            match frame {
+                                QuicInboundFrame::Raw { class, body, .. } => {
+                                    if QuicWireBridge::append_inbound_raw_frame(class, &body, &mut rx_buf).is_err() {
                                         fatal_cause = Some(CoreNodeDownCause::BadFrame);
                                         break;
                                     }
-                                    if let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, &mut core_peer, &mut rx_buf) {
+                                    if let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, exit_guard.peer_mut(), &mut rx_buf) {
                                         fatal_cause = Some(cause);
                                         break;
                                     }
                                 }
-                                erly_dist::DistEvent::BadFrame { .. } => {
+                                QuicInboundFrame::Dist(erly_dist::DistEvent::Message(msg)) => {
+                                    if bridge.encode_inbound_compat_message(*msg, &mut rx_buf).is_err() {
+                                        fatal_cause = Some(CoreNodeDownCause::BadFrame);
+                                        break;
+                                    }
+                                    if let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, exit_guard.peer_mut(), &mut rx_buf) {
+                                        fatal_cause = Some(cause);
+                                        break;
+                                    }
+                                }
+                                QuicInboundFrame::Dist(erly_dist::DistEvent::BadFrame { .. }) => {
                                     fatal_cause = Some(CoreNodeDownCause::BadFrame);
                                     break;
                                 }
-                                erly_dist::DistEvent::Closed { reason } => {
+                                QuicInboundFrame::Dist(erly_dist::DistEvent::Closed { reason }) => {
                                     fatal_cause = Some(match reason {
                                         NodeDownReason::NetTickTimeout => CoreNodeDownCause::NetTickTimeout,
                                         NodeDownReason::SendNetTickFailed { .. } => CoreNodeDownCause::SendNetTickFailed,
@@ -6149,12 +6402,14 @@ async fn run_quic_peer_task(
                                     });
                                     break;
                                 }
-                                erly_dist::DistEvent::Tick
-                                | erly_dist::DistEvent::FragmentFrame { .. } => {}
+                                QuicInboundFrame::Dist(
+                                    erly_dist::DistEvent::Tick
+                                    | erly_dist::DistEvent::FragmentFrame { .. },
+                                ) => {}
                             }
                         }
                         if fatal_cause.is_none()
-                            && let Err(cause) = flush_outbound(&mut conn, &mut bridge, &mut core_peer, &wire_tx_bytes, &quic_stats)
+                            && let Err(cause) = flush_outbound(&mut conn, exit_guard.peer_mut(), &mut deferred_outbound, &wire_tx_bytes, &quic_stats)
                         {
                             fatal_cause = Some(cause);
                         }
@@ -6174,14 +6429,10 @@ async fn run_quic_peer_task(
 
     retire_peer_queue(&closed, &mut cmd_rx, &wire_tx_bytes, &pending_cmd_bytes).await;
     *quic_stats.write().unwrap_or_else(|e| e.into_inner()) = conn.stats();
+    // Deliver local `'EXIT'`/`'DOWN'` and resume `busy_senders` BEFORE bounded
+    // `conn.close()` so a wedged transport can never delay or skip local cleanup.
+    exit_guard.finalize_local_state(exit_cause);
     let _ = time::timeout(Duration::from_millis(500), conn.close()).await;
-    let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
-    let _ = core_peer.on_nodedown(&shared.dir, &shared.atoms, nd_reason);
-    shared.on_peer_task_exited(&peer_name, connection_id, visible, exit_cause);
-    if let Some(tx) = shutdown_done {
-        let _ = tx.send(());
-    }
-    resume_senders(true);
 }
 
 /// Live keepalive timing: `net_ticktime` and the ticks sent per `net_ticktime`.
@@ -6959,6 +7210,12 @@ fn process_inbound_hub_routed_frame(
     let Ok(src_name) = NodeName::parse(env.src_node) else {
         return Err(CoreNodeDownCause::BadFrame);
     };
+    if shared.is_peer_blocked(from_peer)
+        || shared.is_peer_blocked(&src_name)
+        || shared.is_relay_pair_blocked(&src_name, &local)
+    {
+        return Ok(());
+    }
     let Ok(inner_len) = u32::try_from(env.inner_frame.len()) else {
         return Err(CoreNodeDownCause::BadFrame);
     };
@@ -7036,16 +7293,125 @@ fn process_inbound_hub_routed_frame(
                 | CoreDistEvent::SpawnReply { .. } => {}
             }
         }
-        let mut replies = Vec::new();
-        while let Some((_, reply_body)) = vp.pop_next_wire_parts() {
-            replies.push(reply_body);
+        let mut replies: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+        while let Some((_, reply_body, sender)) = vp.pop_next_wire_parts_with_sender() {
+            let sender_key = match sender {
+                SenderKey::Pid(raw) => raw,
+                _ => 0,
+            };
+            if let Some(last) = replies.last_mut().filter(|(s, _)| *s == sender_key) {
+                last.1.push(reply_body);
+            } else {
+                replies.push((sender_key, vec![reply_body]));
+            }
         }
         replies
     };
-    if !reply_frames.is_empty() {
-        let _ = shared.route_inner_frames(&src_name, 0, reply_frames, TxAdmission::Uncounted);
+    for (sender_key, frames) in reply_frames {
+        let _ = shared.route_inner_frames(&src_name, sender_key, frames, TxAdmission::Uncounted);
     }
     Ok(())
+}
+
+fn routed_vm_send_meta(cmd: &CorePeerCmd) -> (u64, Option<NodeSlot>) {
+    match cmd {
+        CorePeerCmd::SendPid {
+            from_local_pid,
+            to_slot,
+            ..
+        } => (from_local_pid.map_or(0, |pid| pid.0), Some(*to_slot)),
+        CorePeerCmd::RegSend { from_local_pid, .. } => (from_local_pid.0, None),
+        CorePeerCmd::AliasSend {
+            from_local_pid,
+            remote_alias_ref,
+            ..
+        } => (from_local_pid.0, Some(remote_alias_ref.node_slot)),
+        _ => unreachable!("only message sends use routed VM send admission"),
+    }
+}
+
+fn encode_routed_vm_send_into(
+    vp: &mut CoreDistPeer,
+    cmd: &CorePeerCmd,
+    atoms: &AtomTable,
+    nodes: &NodeIdentityTable,
+) -> Result<(), CoreDistErr> {
+    let (from, payload, token) = match cmd {
+        CorePeerCmd::SendPid {
+            from_local_pid,
+            payload,
+            trace_token,
+            ..
+        } => (*from_local_pid, payload, trace_token),
+        CorePeerCmd::RegSend {
+            from_local_pid,
+            payload,
+            trace_token,
+            ..
+        } => (Some(*from_local_pid), payload, trace_token),
+        CorePeerCmd::AliasSend {
+            from_local_pid,
+            payload,
+            trace_token,
+            ..
+        } => (Some(*from_local_pid), payload, trace_token),
+        _ => unreachable!("only message sends use routed VM send admission"),
+    };
+    let sender = from.map_or(SenderKey::Anonymous, |pid| SenderKey::Pid(pid.0));
+    payload.with_read(|read, root| {
+        let root = root.raw();
+        let mut encode = |token: Option<(&TurnRead<'_, '_>, RawWord)>| match *cmd {
+            CorePeerCmd::SendPid {
+                to_slot,
+                remote_id_serial,
+                ..
+            } => vp.send_dop_send_ext_pid_detached_from(
+                sender,
+                read,
+                to_slot,
+                remote_id_serial,
+                root,
+                token,
+                atoms,
+                nodes,
+            ),
+            CorePeerCmd::RegSend {
+                from_local_pid,
+                to_name_atom,
+                ..
+            } => vp.send_dop_reg_send_turn_read(
+                read,
+                from_local_pid,
+                to_name_atom,
+                root,
+                token,
+                atoms,
+                nodes,
+            ),
+            CorePeerCmd::AliasSend {
+                from_local_pid,
+                remote_alias_ref,
+                ..
+            } => vp.send_dop_alias_send_turn_read(
+                read,
+                from_local_pid,
+                remote_alias_ref,
+                root,
+                token,
+                atoms,
+                nodes,
+            ),
+            _ => unreachable!("only message sends use routed VM send admission"),
+        };
+        if let Some(token) = token {
+            token.with_read(|read, root| {
+                let root = root.raw();
+                encode(Some((read, root)))
+            })
+        } else {
+            encode(None)
+        }
+    })
 }
 
 fn apply_peer_cmd(
@@ -7848,7 +8214,7 @@ mod tests {
             relay,
             PeerPoolEntry {
                 handle: handle.clone(),
-                shutdown_tx: None,
+                shutdown: None,
                 task: None,
             },
         );
@@ -7907,7 +8273,7 @@ mod tests {
                 #[cfg(feature = "quic")]
                 quic_stats: None,
             },
-            shutdown_tx: None,
+            shutdown: None,
             task: None,
         };
         node.shared
@@ -8781,19 +9147,30 @@ mod tests {
             relay,
             PeerPoolEntry {
                 handle: handle.clone(),
-                shutdown_tx: None,
+                shutdown: None,
                 task: None,
             },
         );
         let atoms = &node.shared.atoms;
-        let frames = || vec![b"one".to_vec(), b"two".to_vec()];
+        let nodes = &node.shared.nodes;
+        let (_, from_pid, _) = node.shared.dir.reserve_pid_on(0);
+        let target_slot = nodes.intern(target.as_str(), 1);
+        let emit_two_frames = |vp: &mut CoreDistPeer| {
+            vp.send_dop_link(from_pid, target_slot, 1, atoms, nodes)?;
+            vp.send_dop_link(from_pid, target_slot, 2, atoms, nodes)
+        };
         let whole_batch = |queued: QueuedPeerCmd| matches!(queued.cmd, CorePeerCmd::RawRoutedFrames { ref bodies, .. } if bodies.len() == 2);
 
         // One free slot takes a whole waiting batch at once.
         handle
             .enqueue_with(reg_send(atoms), TxAdmission::Admit)
             .unwrap();
-        let pending = node.shared.route_pending_frames(&target, 1, frames());
+        let pending = node.shared.with_routed_peer_tx_pending(
+            &target,
+            Some(target_slot),
+            from_pid.0,
+            emit_two_frames,
+        );
         tokio::pin!(pending);
         tokio::select! {
             biased;
@@ -8806,26 +9183,53 @@ mod tests {
         ));
         assert!(whole_batch(cmd_rx.try_recv().unwrap()));
 
-        // A full queue refuses a batch, and a cancelled wait leaves none of it.
+        // A full queue refuses a batch without mutating CoreDistPeer, and a
+        // cancelled pending wait never invokes the encoder closure at all.
         handle
             .enqueue_with(reg_send(atoms), TxAdmission::Admit)
             .unwrap();
         handle
             .enqueue_with(reg_send(atoms), TxAdmission::Admit)
             .unwrap();
+        let mut invoked = false;
         assert!(matches!(
-            node.shared
-                .route_inner_frames(&target, 1, frames(), TxAdmission::Admit),
+            node.shared.with_routed_peer_tx(
+                &target,
+                Some(target_slot),
+                from_pid.0,
+                TxAdmission::Admit,
+                |vp| {
+                    invoked = true;
+                    emit_two_frames(vp)
+                }
+            ),
             Err(DistNodeError::TxQueueFull { .. })
         ));
+        assert!(
+            !invoked,
+            "full hop cmd_tx must refuse before invoking encoder on CoreDistPeer"
+        );
         {
-            let pending = node.shared.route_pending_frames(&target, 1, frames());
+            let pending_invoked = std::sync::atomic::AtomicBool::new(false);
+            let pending = node.shared.with_routed_peer_tx_pending(
+                &target,
+                Some(target_slot),
+                from_pid.0,
+                |vp| {
+                    pending_invoked.store(true, Ordering::Relaxed);
+                    emit_two_frames(vp)
+                },
+            );
             tokio::pin!(pending);
             tokio::select! {
                 biased;
                 _ = &mut pending => panic!("a full queue cannot take the batch"),
                 () = std::future::ready(()) => {}
             }
+            assert!(
+                !pending_invoked.load(Ordering::Relaxed),
+                "cancelled pending wait must not mutate CoreDistPeer"
+            );
         }
         for _ in 0..2 {
             assert!(matches!(
@@ -8839,7 +9243,13 @@ mod tests {
         );
 
         node.shared
-            .route_inner_frames(&target, 1, frames(), TxAdmission::Admit)
+            .with_routed_peer_tx(
+                &target,
+                Some(target_slot),
+                from_pid.0,
+                TxAdmission::Admit,
+                emit_two_frames,
+            )
             .unwrap();
         assert!(whole_batch(cmd_rx.try_recv().unwrap()));
     }
@@ -8870,7 +9280,7 @@ mod tests {
             relay.clone(),
             PeerPoolEntry {
                 handle: test_handle(relay.clone(), cmd_tx),
-                shutdown_tx: None,
+                shutdown: None,
                 task: None,
             },
         );
@@ -8909,7 +9319,7 @@ mod tests {
             peer.clone(),
             PeerPoolEntry {
                 handle: incumbent,
-                shutdown_tx: None,
+                shutdown: None,
                 task: None,
             },
         );
@@ -9243,5 +9653,355 @@ mod tests {
         for node in [&dialer, &v4, &v6] {
             node.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn direct_peer_uncounted_control_signals_close_on_full_queue() {
+        let peer_name = NodeName::parse("full_peer@localhost").unwrap();
+        let make_full_node = || {
+            let node = test_node("sender@localhost");
+            let (cmd_tx, cmd_rx) = mpsc::channel(1);
+            let handle = test_handle(peer_name.clone(), cmd_tx);
+            let atoms = &node.shared.atoms;
+            handle
+                .enqueue_with(reg_send(atoms), TxAdmission::Admit)
+                .unwrap();
+            node.shared.peers.lock().unwrap().insert(
+                peer_name.clone(),
+                PeerPoolEntry {
+                    handle: handle.clone(),
+                    shutdown: None,
+                    task: None,
+                },
+            );
+            (node, handle, cmd_rx)
+        };
+
+        // 1. link
+        {
+            let (node, handle, _rx) = make_full_node();
+            let slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+            let (_, local_pid, _) = node.shared.dir.reserve_pid_on(0);
+            let err = node.link(&peer_name, local_pid, slot, 42).unwrap_err();
+            assert!(matches!(err, DistNodeError::PeerChannelUnavailable { .. }));
+            assert!(handle.is_closed(), "full link must close peer connection");
+        }
+        // 2. unlink_id
+        {
+            let (node, handle, _rx) = make_full_node();
+            let slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+            let (_, local_pid, _) = node.shared.dir.reserve_pid_on(0);
+            let err = node
+                .unlink_id(&peer_name, 99, local_pid, slot, 42)
+                .unwrap_err();
+            assert!(matches!(err, DistNodeError::PeerChannelUnavailable { .. }));
+            assert!(
+                handle.is_closed(),
+                "full unlink_id must close peer connection"
+            );
+        }
+        // 3. monitor_p
+        {
+            let (node, handle, _rx) = make_full_node();
+            let slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+            let (_, local_pid, _) = node.shared.dir.reserve_pid_on(0);
+            let target = CoreMonitorTarget::Pid {
+                node_slot: slot,
+                packed_id_serial: 42,
+            };
+            let err = node
+                .monitor_p(&peer_name, local_pid, target, 7, None)
+                .unwrap_err();
+            assert!(matches!(err, DistNodeError::PeerChannelUnavailable { .. }));
+            assert!(
+                handle.is_closed(),
+                "full monitor_p must close peer connection"
+            );
+        }
+        // 4. demonitor_p
+        {
+            let (node, handle, _rx) = make_full_node();
+            let slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+            let (_, local_pid, _) = node.shared.dir.reserve_pid_on(0);
+            let target = CoreMonitorTarget::Pid {
+                node_slot: slot,
+                packed_id_serial: 42,
+            };
+            let err = node
+                .demonitor_p(&peer_name, local_pid, target, 7)
+                .unwrap_err();
+            assert!(matches!(err, DistNodeError::PeerChannelUnavailable { .. }));
+            assert!(
+                handle.is_closed(),
+                "full demonitor_p must close peer connection"
+            );
+        }
+        // 5. exit
+        {
+            let (node, handle, _rx) = make_full_node();
+            let slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+            let (_, local_pid, _) = node.shared.dir.reserve_pid_on(0);
+            let reason = DetachedTerm::Immediate(RawWord::atom(node.shared.atoms.intern("boom")));
+            let err = node
+                .exit(&peer_name, local_pid, slot, 42, reason)
+                .unwrap_err();
+            assert!(matches!(err, DistNodeError::PeerChannelUnavailable { .. }));
+            assert!(handle.is_closed(), "full exit must close peer connection");
+        }
+        // 6. exit2
+        {
+            let (node, handle, _rx) = make_full_node();
+            let slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+            let (_, local_pid, _) = node.shared.dir.reserve_pid_on(0);
+            let reason = DetachedTerm::Immediate(RawWord::atom(node.shared.atoms.intern("kill")));
+            let err = node
+                .exit2(&peer_name, local_pid, slot, 42, reason)
+                .unwrap_err();
+            assert!(matches!(err, DistNodeError::PeerChannelUnavailable { .. }));
+            assert!(handle.is_closed(), "full exit2 must close peer connection");
+        }
+        // 7. group_leader
+        {
+            let (node, handle, _rx) = make_full_node();
+            let slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+            let (_, local_pid, _) = node.shared.dir.reserve_pid_on(0);
+            let leader = DetachedTerm::Immediate(local_pid);
+            let err = node
+                .group_leader(&peer_name, local_pid, slot, 42, leader)
+                .unwrap_err();
+            assert!(matches!(err, DistNodeError::PeerChannelUnavailable { .. }));
+            assert!(
+                handle.is_closed(),
+                "full group_leader must close peer connection"
+            );
+        }
+        // 8. alias_exit
+        {
+            let (node, handle, _rx) = make_full_node();
+            let slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+            let (_, local_pid, _) = node.shared.dir.reserve_pid_on(0);
+            let reason = DetachedTerm::Immediate(RawWord::atom(node.shared.atoms.intern("boom")));
+            let alias = RemoteWireRef {
+                node_slot: slot,
+                ids: [1, 2, 3, 0, 0],
+                len: 3,
+            };
+            let err = node
+                .alias_exit(&peer_name, local_pid, alias, reason)
+                .unwrap_err();
+            assert!(matches!(err, DistNodeError::PeerChannelUnavailable { .. }));
+            assert!(
+                handle.is_closed(),
+                "full alias_exit must close peer connection"
+            );
+        }
+        // 9. spawn_reply
+        {
+            let (node, handle, _rx) = make_full_node();
+            let slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+            let (_, local_pid, _) = node.shared.dir.reserve_pid_on(0);
+            let req_ref = RemoteWireRef {
+                node_slot: slot,
+                ids: [4, 5, 6, 0, 0],
+                len: 3,
+            };
+            let err = node
+                .spawn_reply(&peer_name, req_ref, slot, 42, 0, Ok(local_pid))
+                .unwrap_err();
+            assert!(matches!(err, DistNodeError::PeerChannelUnavailable { .. }));
+            assert!(
+                handle.is_closed(),
+                "full spawn_reply must close peer connection"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn begin_disconnect_and_peer_exit_guard_are_cancellation_safe() {
+        let node = test_node("teardown@localhost");
+        let peer_name = NodeName::parse("wedged@localhost").unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let handle = test_handle(peer_name.clone(), cmd_tx);
+        let (_, waiter_pid, _) = node.shared.dir.reserve_pid_on(0);
+        let (_, watcher_pid, _) = node.shared.dir.reserve_pid_on(0);
+        let peer_slot = node.shared.nodes.intern(peer_name.as_str(), 1);
+
+        let mut core_peer = CoreDistPeer::new(
+            node.shared.vm_identity(),
+            peer_name.as_str(),
+            1,
+            core_default_dflags(true),
+            &node.shared.atoms,
+            &node.shared.nodes,
+        );
+        core_peer
+            .send_dop_link(
+                watcher_pid,
+                peer_slot,
+                77,
+                &node.shared.atoms,
+                &node.shared.nodes,
+            )
+            .unwrap();
+        handle.busy_senders.lock().unwrap().push(waiter_pid);
+
+        let shutdown = PeerShutdownSignal::new();
+        let shared_task = Arc::clone(&node.shared);
+        let peer_name_task = peer_name.clone();
+        let shutdown_task = Arc::clone(&shutdown);
+        let closed_task = Arc::clone(&handle.closed);
+        let wire_task = Arc::clone(&handle.wire_tx_bytes);
+        let busy_task = Arc::clone(&handle.busy_senders);
+
+        // Simulate a peer task that gets aborted mid-flight; its PeerExitGuard
+        // Drop must still deliver nodedown `'EXIT'` and resume `busy_senders`.
+        let task = tokio::spawn(async move {
+            let _guard = PeerExitGuard {
+                shared: &shared_task,
+                peer_name: &peer_name_task,
+                connection_id: 1,
+                visible: true,
+                core_peer: Some(core_peer),
+                closed: &closed_task,
+                wire_tx_bytes: &wire_task,
+                busy_senders: &busy_task,
+                shutdown: &shutdown_task,
+                finalized: false,
+            };
+            std::future::pending::<()>().await;
+        });
+
+        node.shared.peers.lock().unwrap().insert(
+            peer_name.clone(),
+            PeerPoolEntry {
+                handle: handle.clone(),
+                shutdown: Some(Arc::clone(&shutdown)),
+                task: Some(task),
+            },
+        );
+
+        // `begin_disconnect` must mark `handle.is_closed()` synchronously before returning.
+        assert!(
+            node.begin_disconnect(&peer_name, &tokio::runtime::Handle::current())
+                .is_some()
+        );
+        assert!(
+            handle.is_closed(),
+            "begin_disconnect must mark handle closed synchronously"
+        );
+        assert!(
+            shutdown.requested_cause().is_some(),
+            "begin_disconnect must signal shutdown synchronously"
+        );
+
+        // Wait for the spawned teardown timeout / abort to complete and verify
+        // PeerExitGuard delivered both local `'EXIT'` and `PollHome` wakeups.
+        let cleaned = time::timeout(Duration::from_secs(5), shutdown.wait_finished()).await;
+        assert!(cleaned.is_ok(), "PeerExitGuard must mark shutdown finished");
+
+        let drain_for = |pid: RawWord| {
+            let (sched, _, slot_idx) = pid.as_pid().unwrap();
+            let slot = node.shared.dir.shards[sched as usize]
+                .slot_arc(slot_idx)
+                .unwrap();
+            let mut drained = Vec::new_in(OriginAlloc::new());
+            slot.drain_into(&mut drained);
+            drained
+        };
+        let waiter_sigs = drain_for(waiter_pid);
+        assert!(
+            waiter_sigs
+                .iter()
+                .any(|sig| matches!(sig, SignalEnvelope::PollHome)),
+            "busy sender must be resumed even on aborted teardown: {waiter_sigs:?}"
+        );
+        let watcher_sigs = drain_for(watcher_pid);
+        assert!(
+            watcher_sigs
+                .iter()
+                .any(|sig| matches!(sig, SignalEnvelope::RemoteExit { .. })),
+            "linked local process must receive nodedown EXIT even on aborted teardown: {watcher_sigs:?}"
+        );
+    }
+
+    #[cfg(feature = "quic")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_reg_send_to_old_hub_name_cannot_inject_raw_hub_frame() {
+        use erly_dist::AsyncAdapter;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tls = quic_test_tls(tmp.path());
+        let server = test_node("quic_victim@127.0.0.1")
+            .with_erl_dist_port(0)
+            .with_quic(NodeQuicConfig::new(tls.clone()));
+        let addr = server
+            .listen((Ipv4Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let server_name = server.shared.local_name();
+        let client_name = NodeName::parse("quic_attacker@127.0.0.1").unwrap();
+        let identity = dreamvm_test_support::epmd::initiator_identity(client_name.as_str());
+        let opts =
+            erly_dist::tokio::quic::QuicConnectOptions::from_dist_tls(tls.as_dist_tls()).unwrap();
+
+        let (accepted, connected) = tokio::join!(
+            server.accept_one(),
+            erly_dist::tokio::quic::connect_at(addr, &identity, &server_name, "test_cookie", &opts)
+        );
+        assert_eq!(accepted.unwrap(), client_name);
+        let mut attacker = connected.unwrap();
+
+        // Register a process under the retired hub tunnel name so we observe
+        // that the message is delivered as a plain RegSend instead of hijacked.
+        let (_, receiver_pid, _) = server.shared.dir.reserve_pid_on(0);
+        let spoof_atom = server.shared.atoms.intern("__dreamvm_quic_hub__");
+        assert!(server.shared.dir.register_name(spoof_atom, receiver_pid));
+
+        let forged_hub_meta =
+            encode_hub_membership_body(999, &[NodeName::parse("forged@127.0.0.1").unwrap()], &[])
+                .unwrap();
+        attacker
+            .send(erly_dist::DistMessage::RegSend {
+                from: erly_symbols::Pid::new(
+                    erly_symbols::Atom::from_static("quic_attacker@127.0.0.1"),
+                    1,
+                    0,
+                    1,
+                ),
+                to_name: erly_symbols::Atom::from_static("__dreamvm_quic_hub__"),
+                message: erly_etf::Term::Binary(forged_hub_meta),
+                trace_token: None,
+            })
+            .await
+            .unwrap();
+
+        let (sched, _, slot_idx) = receiver_pid.as_pid().unwrap();
+        let slot = server.shared.dir.shards[sched as usize]
+            .slot_arc(slot_idx)
+            .unwrap();
+        let delivered = time::timeout(Duration::from_secs(3), async {
+            loop {
+                let mut sigs = Vec::new_in(OriginAlloc::new());
+                slot.drain_into(&mut sigs);
+                if !sigs.is_empty() {
+                    return sigs;
+                }
+                time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("spoofed RegSend must arrive as ordinary process message");
+        assert!(
+            delivered
+                .iter()
+                .any(|sig| matches!(sig, SignalEnvelope::Message { .. })),
+            "expected plain Message delivery, got {delivered:?}"
+        );
+        assert!(
+            server.is_connected(&client_name),
+            "ordinary RegSend to '__dreamvm_quic_hub__' must not inject hub frames or break peer"
+        );
+        attacker.close().await.unwrap();
+        server.shutdown().await;
     }
 }

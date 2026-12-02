@@ -131,11 +131,9 @@ impl Default for TlsAcceptOptions {
                 server_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
                     rustls::pki_types::PrivatePkcs8KeyDer::from(vec![]),
                 ),
-                // Default to TLS 1.2 only, matching OTP `inet_tls_dist`
-                // `dist_defaults/1` (OTP >= 26: `[tlsv1.2]` only) and the
-                // blocking sibling. Callers wanting TLS 1.3 build their own
-                // `TlsServerConfig` and set `allowed_versions` explicitly.
-                allowed_versions: vec![&rustls::version::TLS12],
+                // Default to TLS 1.3 with TLS 1.2 fallback, matching OTP's
+                // `inet_tls_dist` default and the blocking sibling.
+                allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
                 ocsp_response: None,
             },
             check_ip: false,
@@ -267,8 +265,12 @@ impl TlsDistListener {
         tcp: ::tokio::net::TcpStream,
     ) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError> {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.server_config));
+        let deadline = crate::tokio::options::saturating_tokio_deadline(
+            time::Instant::now(),
+            self.options.handshake_timeout,
+        );
 
-        let tls_stream = time::timeout(self.options.handshake_timeout, acceptor.accept(tcp))
+        let tls_stream = time::timeout_at(deadline, acceptor.accept(tcp))
             .await
             .map_err(|_| TlsDistTokioError::Timeout {
                 stage: TimeoutStage::AcceptHandshakeRead,
@@ -288,6 +290,7 @@ impl TlsDistListener {
             &self.cookie,
             &self.options,
             client_cert_verifier(&self.options.tls),
+            deadline,
         )
         .await
     }
@@ -392,8 +395,12 @@ impl TlsDistListenerNoEpmd {
         tcp: ::tokio::net::TcpStream,
     ) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError> {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.server_config));
+        let deadline = crate::tokio::options::saturating_tokio_deadline(
+            time::Instant::now(),
+            self.options.handshake_timeout,
+        );
 
-        let tls_stream = time::timeout(self.options.handshake_timeout, acceptor.accept(tcp))
+        let tls_stream = time::timeout_at(deadline, acceptor.accept(tcp))
             .await
             .map_err(|_| TlsDistTokioError::Timeout {
                 stage: TimeoutStage::AcceptHandshakeRead,
@@ -413,6 +420,7 @@ impl TlsDistListenerNoEpmd {
             &self.cookie,
             &self.options,
             client_cert_verifier(&self.options.tls),
+            deadline,
         )
         .await
     }

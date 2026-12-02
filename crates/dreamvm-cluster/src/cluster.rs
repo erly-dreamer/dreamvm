@@ -634,6 +634,19 @@ impl LocalCluster {
             })?;
         let restarted_pair = (boot_name.clone(), runtime.node_arc(), base_config.visible);
 
+        // Re-apply active partition blocklists to the restarted member before
+        // dialing non-severed peers so it cannot reconnect across a partition.
+        for (x, y) in &self.severed {
+            if x == &boot_name {
+                restarted_pair.1.block_peer(y);
+            } else if y == &boot_name {
+                restarted_pair.1.block_peer(x);
+            }
+            if self.hub_tier.is_some() {
+                restarted_pair.1.block_relay_pair(x, y);
+            }
+        }
+
         for (peer_name, _, _) in &peers {
             if should_connect_pair(&boot_name, peer_name, self.hub_tier.as_ref())
                 && !self.severed.contains(&link_key(&boot_name, peer_name))
@@ -685,13 +698,35 @@ impl LocalCluster {
         b: &NodeName,
     ) -> Result<(), LocalClusterMemberError> {
         let node_a = self.require_running_arc(a)?;
-        let _node_b = self.require_running_arc(b)?;
-        self.sever_running(a, &node_a, b).await;
+        let node_b = self.require_running_arc(b)?;
+        if a == b {
+            return Ok(());
+        }
+        self.sever_running(a, &node_a, b, &node_b).await;
         Ok(())
     }
 
-    async fn sever_running(&mut self, a: &NodeName, node: &CoreDreamNode, b: &NodeName) {
-        let _ = node.disconnect_node(b).await;
+    async fn sever_running(
+        &mut self,
+        a: &NodeName,
+        node_a: &CoreDreamNode,
+        b: &NodeName,
+        node_b: &CoreDreamNode,
+    ) {
+        if a == b {
+            return;
+        }
+        // Install symmetric peer blocks BEFORE disconnecting so neither side
+        // can race to redial or re-admit while the partition is active.
+        node_a.block_peer(b);
+        node_b.block_peer(a);
+        if self.hub_tier.is_some() {
+            for (_, member_node, _) in self.running_nodes() {
+                member_node.block_relay_pair(a, b);
+            }
+        }
+        let _ = node_a.disconnect_node(b).await;
+        let _ = node_b.disconnect_node(a).await;
         self.severed.insert(link_key(a, b));
     }
 
@@ -711,12 +746,16 @@ impl LocalCluster {
             .iter()
             .map(|name| self.require_running_arc(name))
             .collect::<Result<Vec<_>, _>>()?;
-        for name in group_b {
-            self.require_running_arc(name)?;
-        }
-        for (a, node) in group_a.iter().zip(sources) {
-            for b in group_b {
-                self.sever_running(a, &node, b).await;
+        let targets = group_b
+            .iter()
+            .map(|name| self.require_running_arc(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (a, node_a) in group_a.iter().zip(sources) {
+            for (b, node_b) in group_b.iter().zip(&targets) {
+                if a == b {
+                    continue;
+                }
+                self.sever_running(a, &node_a, b, node_b).await;
             }
         }
         Ok(())
@@ -728,25 +767,48 @@ impl LocalCluster {
     ///
     /// Returns [`LocalClusterMemberError::Heal`] on dial or convergence failure.
     pub async fn heal(&mut self) -> Result<(), LocalClusterMemberError> {
-        let pairs: Vec<(NodeName, NodeName)> = self.severed.iter().cloned().collect();
-        for (a, b) in &pairs {
-            if should_connect_pair(a, b, self.hub_tier.as_ref())
-                && let (Some(node_a), true) = (self.node_arc(a), self.is_member_running(b))
-            {
-                connect_edge(a, &node_a, b).await.map_err(|source| {
-                    LocalClusterMemberError::Heal {
-                        source: Box::new(source),
-                    }
-                })?;
+        let mut pairs: Vec<(NodeName, NodeName)> = self.severed.iter().cloned().collect();
+        pairs.sort();
+        for (a, b) in pairs {
+            let node_a = self.node_arc(&a);
+            let node_b = self.node_arc(&b);
+            if let Some(ref na) = node_a {
+                na.unblock_peer(&b);
             }
+            if let Some(ref nb) = node_b {
+                nb.unblock_peer(&a);
+            }
+            if self.hub_tier.is_some() {
+                for (_, member_node, _) in self.running_nodes() {
+                    member_node.unblock_relay_pair(&a, &b);
+                }
+            }
+            if should_connect_pair(&a, &b, self.hub_tier.as_ref())
+                && let (Some(na), Some(_)) = (&node_a, &node_b)
+                && let Err(source) = connect_edge(&a, na, &b).await
+            {
+                // Keep live blocklists consistent with `self.severed` if this edge failed to heal.
+                na.block_peer(&b);
+                if let Some(ref nb) = node_b {
+                    nb.block_peer(&a);
+                }
+                if self.hub_tier.is_some() {
+                    for (_, member_node, _) in self.running_nodes() {
+                        member_node.block_relay_pair(&a, &b);
+                    }
+                }
+                return Err(LocalClusterMemberError::Heal {
+                    source: Box::new(source),
+                });
+            }
+            self.severed.remove(&link_key(&a, &b));
         }
         let snapshot = self.running_nodes();
-        await_cluster_topology(&snapshot, &HashSet::new(), self.hub_tier.as_ref())
+        await_cluster_topology(&snapshot, &self.severed, self.hub_tier.as_ref())
             .await
             .map_err(|source| LocalClusterMemberError::Heal {
                 source: Box::new(source),
             })?;
-        self.severed.clear();
         Ok(())
     }
 
@@ -1213,5 +1275,104 @@ mod tests {
         let debug = format!("{cfg:?}");
         assert!(!debug.contains("super-secret-cookie"));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sever_and_partition_skip_self_block_symmetric_reconnect_and_hub_relay() {
+        use dreamvm_core_heap::origin_alloc::OriginAlloc;
+
+        let core = NodeName::parse("core_p@localhost").unwrap();
+        let w1 = NodeName::parse("w1_p@localhost").unwrap();
+        let w2 = NodeName::parse("w2_p@localhost").unwrap();
+
+        let cfg = LocalClusterConfig::new("part-cookie")
+            .hub_tier(vec![core.clone()], 1)
+            .node(core.clone())
+            .node(w1.clone())
+            .node(w2.clone());
+        let mut cluster = LocalCluster::start(cfg).await.expect("start hub cluster");
+
+        // Self-sever and overlapping self-partition must skip `a == b`.
+        cluster.sever(&w1, &w1).await.expect("self sever is no-op");
+        assert!(cluster.severed_links().is_empty());
+
+        // Partition `[w1]` from `[w1, w2]` must only record `(w1, w2)` and block
+        // both direct reconnection from either side and Core-relayed messages.
+        cluster
+            .partition(std::slice::from_ref(&w1), &[w1.clone(), w2.clone()])
+            .await
+            .expect("partition w1 from w2");
+        assert_eq!(cluster.severed_links(), vec![link_key(&w1, &w2)]);
+
+        let node_w1 = cluster.node_arc(&w1).unwrap();
+        let node_w2 = cluster.node_arc(&w2).unwrap();
+        assert!(
+            node_w1.connect_node(&w2).await.is_err(),
+            "w1 must not be able to redial partitioned w2"
+        );
+        assert!(
+            node_w2.connect_node(&w1).await.is_err(),
+            "w2 must not be able to redial partitioned w1"
+        );
+
+        let (_, rx_pid, _) = node_w2.dir().reserve_pid_on(0);
+        let rx_name = node_w2.atoms().intern("part_inbox");
+        assert!(node_w2.dir().register_name(rx_name, rx_pid));
+        let (rx_sched, _, rx_slot_idx) = rx_pid.as_pid().unwrap();
+        let rx_slot = node_w2.dir().shards[rx_sched as usize]
+            .slot_arc(rx_slot_idx)
+            .unwrap();
+        let (_, tx_pid, _) = node_w1.dir().reserve_pid_on(0);
+        let tx_inbox_atom = node_w1.atoms().intern("part_inbox");
+        let slab = dreamvm_core_heap::etf_wire::DetachedEtfSlab::new();
+        let msg_blocked = dreamvm_core_word::RawWord::atom(node_w1.atoms().intern("blocked_msg"));
+        let _ = node_w1.reg_send(
+            &w2,
+            tx_pid,
+            tx_inbox_atom,
+            &slab.as_turn_read(),
+            msg_blocked,
+            None,
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        rx_slot.drain_into(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "Core relay must drop HubTier frames between partitioned workers"
+        );
+
+        // Healing clears `severed_links` and restores HubTier relayed delivery.
+        cluster.heal().await.expect("heal hub partition");
+        assert!(cluster.severed_links().is_empty());
+
+        let msg_healed = dreamvm_core_word::RawWord::atom(node_w1.atoms().intern("healed_msg"));
+        node_w1
+            .reg_send(
+                &w2,
+                tx_pid,
+                tx_inbox_atom,
+                &slab.as_turn_read(),
+                msg_healed,
+                None,
+            )
+            .expect("reg_send after heal");
+        let delivered = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let mut sigs = Vec::new_in(OriginAlloc::new());
+                rx_slot.drain_into(&mut sigs);
+                if !sigs.is_empty() {
+                    return sigs;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            delivered.is_ok(),
+            "HubTier relayed message must arrive after heal()"
+        );
+
+        cluster.stop().await;
     }
 }

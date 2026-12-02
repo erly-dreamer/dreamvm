@@ -540,6 +540,7 @@ pub type PeerTxQueue = FairPeerTxQueue;
 struct WireFrame {
     hdr: [u8; 4],
     body: Vec<u8>,
+    sender: SenderKey,
 }
 
 impl WireFrame {
@@ -563,8 +564,10 @@ struct ActiveFragStream {
 }
 
 /// 3-lane fair outbound scheduler for one peer connection:
-/// - **Lane 0 (`lane0_urgent`)**: `0x00000000` keepalive ticks and `DOP_UNLINK_ID_ACK`.
-/// - **Lane 1 (`lane1_small`)**: `<= 64 KiB` control/RPC frames and the initial `'E'`
+/// - **Lane 0 (`lane0_urgent`)**: `0x00000000` keepalive ticks.
+/// - **Lane 1 (`lane1_small`)**: `<= 64 KiB` control/RPC frames (including `DOP_UNLINK_ID_ACK`,
+///   queued on the unlinked process's [`SenderKey::Pid`] so it never overtakes an in-flight
+///   multi-fragment `DOP_PAYLOAD_EXIT` from the same sender) and the initial `'E'`
 ///   (`DIST_FRAG_HEADER`) frame of newly admitted multi-fragment streams, emitted in exact
 ///   `OutAtomCache` commit order so small frames from other senders interleave ahead of
 ///   `'F'` continuation fragments (`<= 64 KiB` max head-of-line delay).
@@ -614,6 +617,7 @@ impl FairPeerTxQueue {
         let frame = WireFrame {
             hdr: (raw_frame_body.len() as u32).to_be_bytes(),
             body: raw_frame_body.to_vec(),
+            sender: SenderKey::Anonymous,
         };
         self.total_queued_bytes = self.total_queued_bytes.saturating_add(frame.wire_len());
         self.lane0_urgent.push_back(frame);
@@ -625,6 +629,7 @@ impl FairPeerTxQueue {
         self.lane0_urgent.push_back(WireFrame {
             hdr: FragmentFramer::encode_heartbeat_tick(),
             body: Vec::new(),
+            sender: SenderKey::Anonymous,
         });
     }
 
@@ -680,6 +685,7 @@ impl FairPeerTxQueue {
             let wire = WireFrame {
                 hdr: len32.to_be_bytes(),
                 body,
+                sender,
             };
             added_bytes = added_bytes.saturating_add(wire.wire_len());
             wire_frames.push(wire);
@@ -757,11 +763,17 @@ impl FairPeerTxQueue {
         Some(frame)
     }
 
-    /// Pops the next frame as `(be_len_header, body)` without copying the body.
-    pub fn pop_next_wire_parts(&mut self) -> Option<([u8; 4], Vec<u8>)> {
+    /// Pops the next frame as `(be_len_header, body, sender)` without copying the body.
+    pub fn pop_next_wire_parts_with_sender(&mut self) -> Option<([u8; 4], Vec<u8>, SenderKey)> {
         let frame = self.pop_next_internal()?;
         self.total_queued_bytes = self.total_queued_bytes.saturating_sub(frame.wire_len());
-        Some((frame.hdr, frame.body))
+        Some((frame.hdr, frame.body, frame.sender))
+    }
+
+    /// Pops the next frame as `(be_len_header, body)` without copying the body.
+    pub fn pop_next_wire_parts(&mut self) -> Option<([u8; 4], Vec<u8>)> {
+        let (hdr, body, _) = self.pop_next_wire_parts_with_sender()?;
+        Some((hdr, body))
     }
 
     /// Pops the next length-prefixed wire frame (`Lane 0 -> Lane 1 -> Lane 2 RR`).
@@ -987,6 +999,11 @@ impl CoreDistPeer {
         self.tx_queue.push_tick();
     }
 
+    /// Pops the next frame as `(be_len_header, body, sender)` without copying the body.
+    pub fn pop_next_wire_parts_with_sender(&mut self) -> Option<([u8; 4], Vec<u8>, SenderKey)> {
+        self.tx_queue.pop_next_wire_parts_with_sender()
+    }
+
     /// Pops the next frame as `(be_len_header, body)` without copying the body.
     pub fn pop_next_wire_parts(&mut self) -> Option<([u8; 4], Vec<u8>)> {
         self.tx_queue.pop_next_wire_parts()
@@ -1146,7 +1163,7 @@ impl CoreDistPeer {
         Ok(())
     }
 
-    /// Queues `DOP_UNLINK_ID_ACK (36)` into Lane 0 (urgent).
+    /// Queues `DOP_UNLINK_ID_ACK (36)` on `SenderKey::Pid(from_local_pid.0)`.
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if encoding fails.
@@ -1171,7 +1188,14 @@ impl CoreDistPeer {
                 remote_w,
             ],
         );
-        self.encode_ctrl_only(&slab, ctrl, true, atoms, nodes)
+        self.encode_ctrl_only_for_sender(
+            &slab,
+            ctrl,
+            false,
+            SenderKey::Pid(from_local_pid.0),
+            atoms,
+            nodes,
+        )
     }
 
     /// Queues `DOP_SEND (2)` or `DOP_SEND_TT (12)` directly from `payload_src` (zero AST,
@@ -1957,7 +1981,11 @@ impl CoreDistPeer {
             fields.push(tok_w);
         }
         let ctrl = alloc_slab_tuple(&mut ctrl_slab, &fields);
-        self.encode_ctrl_only(&ctrl_slab, ctrl, false, atoms, nodes)
+        let sender = match result {
+            Ok(pid) => SenderKey::Pid(pid.0),
+            Err(_) => SenderKey::Anonymous,
+        };
+        self.encode_ctrl_only_for_sender(&ctrl_slab, ctrl, false, sender, atoms, nodes)
     }
 
     /// Queues an exit signal to a remote process alias: `DOP_ALTACT_SIG_SEND (37)`
@@ -2252,7 +2280,7 @@ impl CoreDistPeer {
     /// Encodes `ctrl` (+ optional `payload`) as `'D'` or `'E'`/`'F'` frames with
     /// `NumberOfAtomCacheRefs = 0`, leaving `self.framer.out_cache` untouched.
     ///
-    /// Used for Lane 0 urgent frames (`DOP_UNLINK_ID_ACK`), same-sender follow-ups queued
+    /// Used for Lane 0 urgent frames, same-sender follow-ups queued
     /// behind an active Lane 2 stream, and `hub_tier` routed `Worker -> Core -> Worker` frames.
     ///
     /// # Errors
@@ -2374,24 +2402,6 @@ impl CoreDistPeer {
         };
         self.tx_queue
             .push_dist_frames_for_sender(frames, urgent, sender)
-    }
-
-    fn encode_ctrl_only(
-        &mut self,
-        ctrl_slab: &DetachedEtfSlab,
-        ctrl: RawWord,
-        urgent: bool,
-        atoms: &AtomTable,
-        nodes: &NodeIdentityTable,
-    ) -> Result<(), CoreDistErr> {
-        self.encode_ctrl_only_for_sender(
-            ctrl_slab,
-            ctrl,
-            urgent,
-            SenderKey::Anonymous,
-            atoms,
-            nodes,
-        )
     }
 
     fn encode_ctrl_only_for_sender(
@@ -3255,7 +3265,9 @@ impl CoreDistPeer {
                         },
                     );
                 }
-                // Always send `DOP_UNLINK_ID_ACK` in Lane 0!
+                // Queue `DOP_UNLINK_ID_ACK` on `SenderKey::Pid(to_pid.0)` (`urgent = false`)
+                // so it stays causally ordered behind any in-flight `DOP_PAYLOAD_EXIT` stream
+                // already queued by `to_pid`.
                 let mut ack_slab = DetachedEtfSlab::new();
                 let id_w = alloc_u64_into_slab(&mut ack_slab, unlink_id);
                 let ack_to = alloc_external_pid_into_slab(&mut ack_slab, from_slot, from_id_serial);
@@ -3268,7 +3280,14 @@ impl CoreDistPeer {
                         ack_to,
                     ],
                 );
-                self.encode_ctrl_only(&ack_slab, ack_ctrl, true, atoms, nodes)?;
+                self.encode_ctrl_only_for_sender(
+                    &ack_slab,
+                    ack_ctrl,
+                    false,
+                    SenderKey::Pid(to_pid.0),
+                    atoms,
+                    nodes,
+                )?;
                 Ok(Some(CoreDistEvent::Delivered {
                     opcode,
                     target_pid: Some(to_pid),
@@ -3414,6 +3433,13 @@ impl CoreDistPeer {
                 let [_, leader_w, member_w] = *elems.as_slice() else {
                     return Err(CoreDistErr::InvalidControlTuple("DOP_GROUP_LEADER arity"));
                 };
+                if leader_w.as_pid().is_none()
+                    && read_external_pid_parts(&slab.as_turn_read(), leader_w).is_err()
+                {
+                    return Err(CoreDistErr::InvalidControlTuple(
+                        "DOP_GROUP_LEADER leader must be a pid",
+                    ));
+                }
                 if self.is_previous_incarnation_pid(&slab, member_w, nodes) {
                     // An old incarnation of this node: `dist.c` discards the signal and
                     // keeps the connection.
@@ -5087,4 +5113,131 @@ fn copy_word_into_slab(
     }
 
     Ok(dst.words.get(root_slot).copied().unwrap_or(RawWord::nil()))
+}
+
+#[cfg(test)]
+mod dop_validation_tests {
+    use super::*;
+
+    fn encode_dist_ctrl(ctrl_term: &erly_etf::Term) -> Vec<u8> {
+        let mut body = Vec::new();
+        erly_etf::encode_term(ctrl_term, &mut body);
+        let mut frame = Vec::with_capacity(4 + 3 + body.len());
+        let len = (3 + body.len()) as u32;
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.push(131);
+        frame.push(b'D');
+        frame.push(0);
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    #[test]
+    fn dop_group_leader_validates_leader_is_local_or_external_pid() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let nodes = Arc::new(NodeIdentityTable::new());
+        nodes.set_local("b@localhost", 1);
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let (_, member_pid, _) = dir.reserve_pid_on(0);
+        let (m_sched, m_gen, m_local_id) = member_pid.as_pid().unwrap();
+        let m_serial = ((u32::from(m_sched) & 0x3FF) << 14) | (u32::from(m_gen) & 0x3FFF);
+        let (_, leader_local_pid, _) = dir.reserve_pid_on(0);
+        let (l_sched, l_gen, l_local_id) = leader_local_pid.as_pid().unwrap();
+        let l_serial = ((u32::from(l_sched) & 0x3FF) << 14) | (u32::from(l_gen) & 0x3FFF);
+
+        let mut peer = CoreDistPeer::new(
+            VmIdentity::new(&atoms, "b@localhost", 1),
+            "a@localhost",
+            1,
+            DFlags::from_bits(0),
+            &atoms,
+            &nodes,
+        );
+
+        let member_etf = erly_etf::Term::Pid(erly_symbols::Pid::new(
+            erly_symbols::Atom::from_static("b@localhost"),
+            m_local_id,
+            m_serial,
+            1,
+        ));
+
+        // 1. Non-PID leader (atom) must be rejected with InvalidControlTuple.
+        let bad_ctrl = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Integer(7),
+            erly_etf::Term::Atom(erly_symbols::Atom::from_static("not_a_pid")),
+            member_etf.clone(),
+        ]);
+        let bad_wire = encode_dist_ctrl(&bad_ctrl);
+        let err = peer
+            .feed_wire_bytes(&bad_wire, &atoms, &nodes, &dir)
+            .expect_err("non-PID DOP_GROUP_LEADER must fail");
+        assert!(
+            matches!(err, CoreDistErr::InvalidControlTuple(_)),
+            "expected InvalidControlTuple, got {err:?}"
+        );
+
+        // 2. Local PID leader must be accepted and delivered.
+        let local_leader_etf = erly_etf::Term::Pid(erly_symbols::Pid::new(
+            erly_symbols::Atom::from_static("b@localhost"),
+            l_local_id,
+            l_serial,
+            1,
+        ));
+        let ok_local_ctrl = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Integer(7),
+            local_leader_etf,
+            member_etf.clone(),
+        ]);
+        let ok_local_wire = encode_dist_ctrl(&ok_local_ctrl);
+        let out_local = peer
+            .feed_wire_bytes(&ok_local_wire, &atoms, &nodes, &dir)
+            .expect("local PID leader must be accepted");
+        assert!(matches!(
+            out_local.events.as_slice(),
+            [CoreDistEvent::Delivered { opcode: 7, .. }]
+        ));
+
+        // 3. External PID leader must also be accepted and delivered.
+        let ext_leader_etf = erly_etf::Term::Pid(erly_symbols::Pid::new(
+            erly_symbols::Atom::from_static("a@localhost"),
+            42,
+            0,
+            1,
+        ));
+        let ok_ext_ctrl =
+            erly_etf::Term::Tuple(vec![erly_etf::Term::Integer(7), ext_leader_etf, member_etf]);
+        let ok_ext_wire = encode_dist_ctrl(&ok_ext_ctrl);
+        let out_ext = peer
+            .feed_wire_bytes(&ok_ext_wire, &atoms, &nodes, &dir)
+            .expect("external PID leader must be accepted");
+        assert!(matches!(
+            out_ext.events.as_slice(),
+            [CoreDistEvent::Delivered { opcode: 7, .. }]
+        ));
+    }
+
+    #[test]
+    fn unlink_id_ack_queues_behind_active_sender_stream() {
+        let mut q = FairPeerTxQueue::new();
+        let sender = SenderKey::Pid(42);
+        // Admit a 2-fragment stream (e.g. a fragmented `DOP_PAYLOAD_EXIT`) for `sender`.
+        q.push_dist_frames_for_sender(vec![vec![131, b'E', 1], vec![131, b'F', 2]], false, sender)
+            .unwrap();
+        // Queue a non-urgent follow-up (such as `DOP_UNLINK_ID_ACK`) for the same `sender`.
+        q.push_dist_frames_for_sender(vec![vec![131, b'D', 0, 36]], false, sender)
+            .unwrap();
+
+        let (_, first, s1) = q.pop_next_wire_parts_with_sender().unwrap();
+        let (_, second, s2) = q.pop_next_wire_parts_with_sender().unwrap();
+        let (_, third, s3) = q.pop_next_wire_parts_with_sender().unwrap();
+        assert_eq!((first[1], s1), (b'E', sender));
+        assert_eq!((second[1], s2), (b'F', sender));
+        assert_eq!((third[1], s3), (b'D', sender));
+        assert!(q.pop_next_wire_parts_with_sender().is_none());
+    }
 }

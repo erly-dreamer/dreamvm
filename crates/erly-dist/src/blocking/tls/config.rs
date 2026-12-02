@@ -205,11 +205,10 @@ pub struct TlsConfig {
     pub server_name_override: Option<ServerName<'static>>,
     /// Allowed TLS protocol versions.
     ///
-    /// Default for the config helpers: `[TLSv1.2]` (TLS 1.3 is opt-in; OTP's
-    /// own `inet_tls_dist` default is TLS 1.3 then 1.2). Set explicitly to include
-    /// `&rustls::version::TLS13` to opt in. An empty list selects no
-    /// protocols and is rejected by the config builders with
-    /// [`ConfigError::InvalidPolicy`] rather than silently substituted.
+    /// Default for the config helpers: `[TLSv1.3, TLSv1.2]` (matching OTP's
+    /// `inet_tls_dist` default). An empty list selects no protocols and is
+    /// rejected by the config builders with [`ConfigError::InvalidPolicy`]
+    /// rather than silently substituted.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
     /// Require the server to staple an OCSP response during the TLS handshake.
     ///
@@ -256,9 +255,8 @@ pub struct TlsServerConfig {
     pub server_private_key: PrivateKeyDer<'static>,
     /// Allowed TLS protocol versions.
     ///
-    /// Default for the config helpers: `[TLSv1.2]` (TLS 1.3 is opt-in; OTP's
-    /// own `inet_tls_dist` default is TLS 1.3 then 1.2). Set explicitly to include
-    /// `&rustls::version::TLS13` to opt in.
+    /// Default for the config helpers: `[TLSv1.3, TLSv1.2]` (matching OTP's
+    /// `inet_tls_dist` default).
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
     /// DER-encoded OCSP response to staple to the server's certificate.
     ///
@@ -362,7 +360,7 @@ pub struct TlsAcceptOptions {
 /// Build a [`TlsConfig`] for `ServerAuth` from a CA PEM file.
 ///
 /// Loads the CA bundle from `ca_pem` and builds a `TlsConfig` with
-/// `allowed_versions = [TLSv1.2]` and `server_name_override = None`.
+/// `allowed_versions = [TLSv1.3, TLSv1.2]` and `server_name_override = None`.
 /// Callers wanting different defaults build `TlsConfig` by hand.
 pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig, ConfigError> {
     let root_store = load_ca_store(ca_pem)?;
@@ -372,7 +370,7 @@ pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig,
             additional_verifier: None,
         },
         server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         require_ocsp_staple: false,
     })
 }
@@ -381,7 +379,7 @@ pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig,
 ///
 /// Loads the CA bundle from `ca_pem`, the client cert chain from `cert_pem`,
 /// and the private key from `key_pem`. Sets
-/// `allowed_versions = [TLSv1.2]` and `server_name_override = None`.
+/// `allowed_versions = [TLSv1.3, TLSv1.2]` and `server_name_override = None`.
 pub fn tls_config_mutual_auth_from_pem_files(
     ca_pem: &Path,
     cert_pem: &Path,
@@ -398,7 +396,7 @@ pub fn tls_config_mutual_auth_from_pem_files(
             additional_verifier: None,
         },
         server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         require_ocsp_staple: false,
     })
 }
@@ -406,7 +404,7 @@ pub fn tls_config_mutual_auth_from_pem_files(
 /// Build a [`TlsServerConfig`] for `ServerAuth` from PEM files.
 ///
 /// Loads the server cert chain from `cert_pem` and the private key from
-/// `key_pem`. Sets `allowed_versions = [TLSv1.2]`. No client cert
+/// `key_pem`. Sets `allowed_versions = [TLSv1.3, TLSv1.2]`. No client cert
 /// verification.
 pub fn tls_server_config_server_auth_from_pem_files(
     cert_pem: &Path,
@@ -418,7 +416,7 @@ pub fn tls_server_config_server_auth_from_pem_files(
         mode: TlsServerMode::ServerAuth,
         server_cert_chain: chain,
         server_private_key: key,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         ocsp_response: None,
     })
 }
@@ -445,7 +443,7 @@ pub fn tls_server_config_mutual_auth_from_pem_files(
         },
         server_cert_chain: chain,
         server_private_key: key,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         ocsp_response: None,
     })
 }
@@ -465,7 +463,7 @@ pub fn tls_server_config_mutual_auth_from_pem_files(
 /// Accepts a DER-encoded or PEM-encoded CA bundle supplied as raw bytes --
 /// for example from an environment variable or a secrets manager.  Produces
 /// the same `TlsConfig` as [`tls_config_server_auth_from_pem_files`] with
-/// `allowed_versions = [TLSv1.2]`, `server_name_override = None`,
+/// `allowed_versions = [TLSv1.3, TLSv1.2]`, `server_name_override = None`,
 /// and `require_ocsp_staple = false`.
 pub fn tls_config_server_auth_from_pem_bytes(ca_pem: &[u8]) -> Result<TlsConfig, ConfigError> {
     let root_store = parse_ca_store_from_bytes(ca_pem, "ca")?;
@@ -475,7 +473,7 @@ pub fn tls_config_server_auth_from_pem_bytes(ca_pem: &[u8]) -> Result<TlsConfig,
             additional_verifier: None,
         },
         server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         require_ocsp_staple: false,
     })
 }
@@ -484,7 +482,7 @@ pub fn tls_config_server_auth_from_pem_bytes(ca_pem: &[u8]) -> Result<TlsConfig,
 ///
 /// `ca_pem`, `cert_pem`, and `key_pem` are caller-supplied PEM bytes.
 /// Produces the same `TlsConfig` as [`tls_config_mutual_auth_from_pem_files`]
-/// with `allowed_versions = [TLSv1.2]`, `server_name_override = None`,
+/// with `allowed_versions = [TLSv1.3, TLSv1.2]`, `server_name_override = None`,
 /// and `require_ocsp_staple = false`.
 pub fn tls_config_mutual_auth_from_pem_bytes(
     ca_pem: &[u8],
@@ -502,7 +500,7 @@ pub fn tls_config_mutual_auth_from_pem_bytes(
             additional_verifier: None,
         },
         server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         require_ocsp_staple: false,
     })
 }
@@ -512,7 +510,7 @@ pub fn tls_config_mutual_auth_from_pem_bytes(
 /// `cert_pem` and `key_pem` are caller-supplied PEM bytes.
 /// Produces the same `TlsServerConfig` as
 /// [`tls_server_config_server_auth_from_pem_files`] with
-/// `allowed_versions = [TLSv1.2]` and `ocsp_response = None`.
+/// `allowed_versions = [TLSv1.3, TLSv1.2]` and `ocsp_response = None`.
 pub fn tls_server_config_server_auth_from_pem_bytes(
     cert_pem: &[u8],
     key_pem: &[u8],
@@ -523,7 +521,7 @@ pub fn tls_server_config_server_auth_from_pem_bytes(
         mode: TlsServerMode::ServerAuth,
         server_cert_chain: chain,
         server_private_key: key,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         ocsp_response: None,
     })
 }
@@ -534,7 +532,7 @@ pub fn tls_server_config_server_auth_from_pem_bytes(
 /// `client_cert_verifier` is required; see the `TlsServerMode` docs.
 /// Produces the same `TlsServerConfig` as
 /// [`tls_server_config_mutual_auth_from_pem_files`] with
-/// `allowed_versions = [TLSv1.2]` and `ocsp_response = None`.
+/// `allowed_versions = [TLSv1.3, TLSv1.2]` and `ocsp_response = None`.
 pub fn tls_server_config_mutual_auth_from_pem_bytes(
     ca_pem: &[u8],
     cert_pem: &[u8],
@@ -551,7 +549,7 @@ pub fn tls_server_config_mutual_auth_from_pem_bytes(
         },
         server_cert_chain: chain,
         server_private_key: key,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         ocsp_response: None,
     })
 }

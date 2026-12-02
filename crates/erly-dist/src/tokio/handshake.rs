@@ -279,7 +279,10 @@ async fn run_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let hs_timeout = options.handshake_timeout;
+    let deadline = crate::tokio::options::saturating_tokio_deadline(
+        time::Instant::now(),
+        options.handshake_timeout,
+    );
 
     let (mut handshake, initial_bytes) = Handshake::initiate(
         local.clone(),
@@ -290,7 +293,7 @@ where
     );
 
     // Write the initial send_name frame.
-    time::timeout(hs_timeout, stream.write_all(&initial_bytes))
+    time::timeout_at(deadline, stream.write_all(&initial_bytes))
         .await
         .map_err(|_| DistTokioError::Timeout {
             stage: TimeoutStage::HandshakeWrite,
@@ -307,7 +310,7 @@ where
     let mut missing_flags = DFlags::from_bits(0);
 
     let (peer_info, negotiated_flags) = 'hs: loop {
-        let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
+        let n = time::timeout_at(deadline, stream.read(&mut read_buf))
             .await
             .map_err(|_| DistTokioError::Timeout {
                 stage: TimeoutStage::HandshakeRead,
@@ -324,7 +327,7 @@ where
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
-                    time::timeout(hs_timeout, stream.write_all(&bytes))
+                    time::timeout_at(deadline, stream.write_all(&bytes))
                         .await
                         .map_err(|_| DistTokioError::Timeout {
                             stage: TimeoutStage::HandshakeWrite,
@@ -353,7 +356,7 @@ where
                     for rev in resolve_events {
                         match rev {
                             HandshakeEvent::WriteBytes(bytes) => {
-                                time::timeout(hs_timeout, stream.write_all(&bytes))
+                                time::timeout_at(deadline, stream.write_all(&bytes))
                                     .await
                                     .map_err(|_| DistTokioError::Timeout {
                                         stage: TimeoutStage::HandshakeWrite,
@@ -447,11 +450,14 @@ pub(crate) async fn run_acceptor_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let hs_timeout = options.handshake_timeout;
+    let deadline = crate::tokio::options::saturating_tokio_deadline(
+        time::Instant::now(),
+        options.handshake_timeout,
+    );
 
     // Read the send_name frame: 2-byte length prefix + body.
     let mut len_buf = [0u8; 2];
-    time::timeout(hs_timeout, stream.read_exact(&mut len_buf))
+    time::timeout_at(deadline, stream.read_exact(&mut len_buf))
         .await
         .map_err(|_| DistTokioError::Timeout {
             stage: TimeoutStage::AcceptHandshakeRead,
@@ -460,7 +466,7 @@ where
 
     let frame_len = u16::from_be_bytes(len_buf) as usize;
     let mut frame_body = vec![0u8; frame_len];
-    time::timeout(hs_timeout, stream.read_exact(&mut frame_body))
+    time::timeout_at(deadline, stream.read_exact(&mut frame_body))
         .await
         .map_err(|_| DistTokioError::Timeout {
             stage: TimeoutStage::AcceptHandshakeRead,
@@ -487,6 +493,7 @@ where
                 &full_frame,
                 AcceptorMode::Normal,
                 accept_predicate,
+                deadline,
             )
             .await
         }
@@ -502,12 +509,13 @@ where
                 &full_frame,
                 AcceptorMode::AllowSimultaneous,
                 accept_predicate,
+                deadline,
             )
             .await
         }
         AcceptDecision::Refuse => {
             let status_frame = encode_status_frame(b"nok");
-            write_refusal_bounded(&mut stream, &status_frame, hs_timeout).await;
+            write_refusal_bounded(&mut stream, &status_frame, deadline).await;
             Err(DistTokioError::AcceptRefused {
                 peer: peer_name_parsed,
                 decision: AcceptDecision::Refuse,
@@ -515,7 +523,7 @@ where
         }
         AcceptDecision::NotAllowed => {
             let status_frame = encode_status_frame(b"not_allowed");
-            write_refusal_bounded(&mut stream, &status_frame, hs_timeout).await;
+            write_refusal_bounded(&mut stream, &status_frame, deadline).await;
             Err(DistTokioError::AcceptRefused {
                 peer: peer_name_parsed,
                 decision: AcceptDecision::NotAllowed,
@@ -533,12 +541,14 @@ where
                 &full_frame,
                 AcceptorMode::UpPending,
                 accept_predicate,
+                deadline,
             )
             .await
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_acceptor_state_machine<S>(
     mut stream: S,
     local: &HandshakeIdentity,
@@ -547,11 +557,11 @@ async fn run_acceptor_state_machine<S>(
     initial_bytes: &[u8],
     mode: AcceptorMode,
     accept_predicate: &(dyn Fn(&NodeName) -> AcceptDecision + Send + Sync),
+    deadline: time::Instant,
 ) -> Result<DistConnection<S>, DistTokioError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let hs_timeout = options.handshake_timeout;
     let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
     if options.cookie_resolver.is_some() {
         handshake = handshake.with_deferred_accept_cookie();
@@ -573,6 +583,7 @@ where
         accept_predicate,
         events,
         &mut missing_flags,
+        deadline,
     )
     .await?
     {
@@ -584,7 +595,7 @@ where
     // terminal FlagNegotiationFailed event signals when the full set is known.
     let mut missing_flags = DFlags::from_bits(0);
     let (peer_info, negotiated_flags) = 'hs: loop {
-        let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
+        let n = time::timeout_at(deadline, stream.read(&mut read_buf))
             .await
             .map_err(|_| DistTokioError::Timeout {
                 stage: TimeoutStage::AcceptHandshakeRead,
@@ -605,6 +616,7 @@ where
             accept_predicate,
             events,
             &mut missing_flags,
+            deadline,
         )
         .await?
         {
@@ -623,20 +635,17 @@ where
 }
 
 /// Write a best-effort refusal status frame, bounded by the handshake
-/// timeout.
+/// deadline.
 ///
 /// A refused connection is being torn down; the write must never hold the
 /// acceptor hostage on a transport that never completes it, so unlike the
 /// ordinary handshake writes above there is no typed failure to report --
 /// past the bound the refusal simply proceeds without the notification.
-async fn write_refusal_bounded<S>(
-    stream: &mut S,
-    status_frame: &[u8],
-    hs_timeout: std::time::Duration,
-) where
+async fn write_refusal_bounded<S>(stream: &mut S, status_frame: &[u8], deadline: time::Instant)
+where
     S: AsyncWrite + Unpin,
 {
-    let _ = time::timeout(hs_timeout, stream.write_all(status_frame)).await;
+    let _ = time::timeout_at(deadline, stream.write_all(status_frame)).await;
 }
 
 async fn dispatch_acceptor_events<S>(
@@ -646,16 +655,16 @@ async fn dispatch_acceptor_events<S>(
     accept_predicate: &(dyn Fn(&NodeName) -> AcceptDecision + Send + Sync),
     events: Vec<HandshakeEvent>,
     missing_flags: &mut DFlags,
+    deadline: time::Instant,
 ) -> Result<Option<(PeerInfo, DFlags)>, DistTokioError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let hs_timeout = options.handshake_timeout;
     let mut pending = VecDeque::from(events);
     while let Some(event) = pending.pop_front() {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
-                time::timeout(hs_timeout, stream.write_all(&bytes))
+                time::timeout_at(deadline, stream.write_all(&bytes))
                     .await
                     .map_err(|_| DistTokioError::Timeout {
                         stage: TimeoutStage::AcceptHandshakeWrite,
@@ -681,7 +690,7 @@ where
                     .cookie_resolver
                     .as_ref()
                     .expect("deferred cookie selection requires its admitted resolver");
-                let result = time::timeout(hs_timeout, resolver(peer))
+                let result = time::timeout_at(deadline, resolver(peer))
                     .await
                     .map_err(|_| DistTokioError::Timeout {
                         stage: TimeoutStage::CookieResolution,
@@ -695,18 +704,18 @@ where
             HandshakeEvent::DynamicPeerName { host, .. } => {
                 let Some(assigner) = options.dynamic_name_assigner.as_ref() else {
                     let status_frame = encode_status_frame(b"not_allowed");
-                    write_refusal_bounded(stream, &status_frame, hs_timeout).await;
+                    write_refusal_bounded(stream, &status_frame, deadline).await;
                     return Err(DistTokioError::PeerStatusNotAllowed);
                 };
                 let Some((name, creation)) = assigner(&host) else {
                     let status_frame = encode_status_frame(b"not_allowed");
-                    write_refusal_bounded(stream, &status_frame, hs_timeout).await;
+                    write_refusal_bounded(stream, &status_frame, deadline).await;
                     return Err(DistTokioError::PeerStatusNotAllowed);
                 };
                 let decision = accept_predicate(&name);
                 if !matches!(decision, AcceptDecision::Accept) {
                     let status_frame = encode_status_frame(b"not_allowed");
-                    write_refusal_bounded(stream, &status_frame, hs_timeout).await;
+                    write_refusal_bounded(stream, &status_frame, deadline).await;
                     return Err(DistTokioError::AcceptRefused {
                         peer: Some(name),
                         decision,
@@ -716,7 +725,7 @@ where
             }
             HandshakeEvent::WaitPending { peer_name } => {
                 if let Some(resolver) = options.wait_pending_resolver.as_ref() {
-                    time::timeout(hs_timeout, resolver(peer_name))
+                    time::timeout_at(deadline, resolver(peer_name))
                         .await
                         .map_err(|_| DistTokioError::Timeout {
                             stage: TimeoutStage::AcceptHandshakeWrite,
@@ -909,7 +918,7 @@ mod refusal_write_tests {
         write_refusal_bounded(
             &mut StalledWriter,
             &frame,
-            std::time::Duration::from_millis(50),
+            time::Instant::now() + std::time::Duration::from_millis(50),
         )
         .await;
         assert!(
@@ -935,6 +944,10 @@ mod refusal_write_tests {
         let mut missing = DFlags::from_bits(0);
         let peer_name = NodeName::parse("init@127.0.0.1").unwrap();
         let started = Instant::now();
+        let deadline = crate::tokio::options::saturating_tokio_deadline(
+            time::Instant::now(),
+            options.handshake_timeout,
+        );
         let err = dispatch_acceptor_events(
             &mut StalledWriter,
             &mut hs,
@@ -942,6 +955,7 @@ mod refusal_write_tests {
             &|_| AcceptDecision::Accept,
             vec![HandshakeEvent::WaitPending { peer_name }],
             &mut missing,
+            deadline,
         )
         .await
         .expect_err("stalled wait_pending_resolver must time out");
@@ -955,5 +969,54 @@ mod refusal_write_tests {
             "expected Timeout(AcceptHandshakeWrite), got {err:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn slow_drip_peer_hits_whole_handshake_deadline() {
+        let (client_io, mut server_io) = ::tokio::io::duplex(256);
+        let local = HandshakeIdentity::new(
+            NodeName::parse("init@127.0.0.1").unwrap(),
+            1,
+            HandshakeRole::Initiator,
+            DFlags::default(),
+        );
+        let peer = NodeName::parse("acc@127.0.0.1").unwrap();
+        let opts = ConnectOptions {
+            handshake_timeout: Duration::from_millis(80),
+            ..Default::default()
+        };
+        // Drip 1 byte every 25 ms (below the 80 ms per-read budget, so a
+        // per-read reset would never time out) across an incomplete frame.
+        let drip = ::tokio::spawn(async move {
+            let mut sink = [0u8; 256];
+            let _ = server_io.read(&mut sink).await;
+            // Send a 2-byte length declaring 20 bytes, then drip 1 byte every 25ms.
+            let _ = server_io.write_all(&[0x00, 0x14]).await;
+            for _ in 0..10 {
+                time::sleep(Duration::from_millis(25)).await;
+                if server_io.write_all(b"x").await.is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let err = connect_with_stream(client_io, &local, &peer, "cookie", &opts)
+            .await
+            .expect_err("slow-drip peer must hit the whole-handshake deadline");
+        assert!(
+            matches!(
+                err,
+                DistTokioError::Timeout {
+                    stage: TimeoutStage::HandshakeRead
+                }
+            ),
+            "expected HandshakeRead timeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(220),
+            "whole-handshake deadline exceeded: {:?}",
+            started.elapsed()
+        );
+        drip.abort();
     }
 }

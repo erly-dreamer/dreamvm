@@ -118,10 +118,10 @@ pub trait ServerCertVerifier: Send + Sync {
 
 /// Additional client cert verification hook for the acceptor side.
 ///
-/// Invoked after rustls's built-in X.509 chain validation and the
-/// distribution handshake both pass. Deferring the hook until then lets it
-/// bind the authenticated certificate to the node name from the peer's
-/// `send_name` frame.
+/// Invoked after rustls's built-in X.509 chain validation passes, as soon as
+/// the distribution handshake reveals the peer's node name (and before any
+/// `challenge_ack` is sent). This binds the authenticated certificate to the
+/// peer's claimed or assigned node name without acknowledging a rejected peer.
 ///
 /// An `Err` return or a `panic!` inside the implementation both surface as
 /// [`TlsDistTokioError::TlsCertVerification`](crate::tokio::tls::TlsDistTokioError::TlsCertVerification);
@@ -245,9 +245,8 @@ pub struct TlsConfig {
     pub server_name_override: Option<ServerName<'static>>,
     /// Allowed TLS protocol versions.
     ///
-    /// Default for the config helpers: `[TLSv1.2]` (TLS 1.3 is opt-in; OTP's
-    /// own `inet_tls_dist` default is TLS 1.3 then 1.2). Set explicitly to include
-    /// `&rustls::version::TLS13` to opt in. An empty list selects no
+    /// Default for the config helpers and option defaults: `[TLSv1.3, TLSv1.2]`
+    /// (matching OTP's `inet_tls_dist` default). An empty list selects no
     /// protocols and is rejected by the config builders with
     /// [`ConfigError::InvalidPolicy`] rather than silently substituted.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
@@ -287,9 +286,8 @@ pub struct TlsServerConfig {
     pub server_private_key: PrivateKeyDer<'static>,
     /// Allowed TLS protocol versions.
     ///
-    /// Default for the config helpers: `[TLSv1.2]` (TLS 1.3 is opt-in; OTP's
-    /// own `inet_tls_dist` default is TLS 1.3 then 1.2). Set explicitly to include
-    /// `&rustls::version::TLS13` to opt in. An empty list selects no
+    /// Default for the config helpers and option defaults: `[TLSv1.3, TLSv1.2]`
+    /// (matching OTP's `inet_tls_dist` default). An empty list selects no
     /// protocols and is rejected by the config builders with
     /// [`ConfigError::InvalidPolicy`] rather than silently substituted.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
@@ -371,7 +369,7 @@ impl Default for TlsConnectOptions {
             tls: TlsConfig {
                 mode: TlsClientMode::Insecure,
                 server_name_override: None,
-                allowed_versions: vec![&rustls::version::TLS12],
+                allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
                 require_ocsp_staple: false,
             },
             alive_resolution: AliveResolution::Decline,
@@ -769,7 +767,7 @@ pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig,
             additional_verifier: None,
         },
         server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         require_ocsp_staple: false,
     })
 }
@@ -791,7 +789,7 @@ pub fn tls_config_mutual_auth_from_pem_files(
             additional_verifier: None,
         },
         server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         require_ocsp_staple: false,
     })
 }
@@ -807,7 +805,7 @@ pub fn tls_server_config_server_auth_from_pem_files(
         mode: TlsServerMode::ServerAuth,
         server_cert_chain: chain,
         server_private_key: key,
-        allowed_versions: vec![&rustls::version::TLS12],
+        allowed_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
         ocsp_response: None,
     })
 }

@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 
@@ -127,12 +127,11 @@ fn connect_over_tcp(
     cookie: &str,
     options: &TlsConnectOptions,
 ) -> Result<TlsDistConnection, TlsDistBlockingError> {
-    // Set handshake-phase timeout; we use connect_timeout as a reasonable bound.
-    let hs_timeout = options.connect_timeout;
-    tcp.set_read_timeout(Some(hs_timeout))
-        .map_err(|source| TlsDistBlockingError::Read { source })?;
-    tcp.set_write_timeout(Some(hs_timeout))
-        .map_err(|source| TlsDistBlockingError::Write { source })?;
+    // Enforce a single whole-handshake deadline across both TLS negotiation
+    // and the distribution handshake so a slow-drip peer cannot keep resetting
+    // a per-read socket timeout.
+    let deadline = deadline_after(options.connect_timeout);
+    apply_remaining_deadline(&tcp, deadline, TimeoutStage::Connect)?;
 
     // Step 3: TLS handshake.
     // OTP's do_setup calls ssl:connect/4 and only after that builds the
@@ -160,7 +159,7 @@ fn connect_over_tcp(
     // Drive the TLS handshake to completion. rustls defers the handshake until
     // the first I/O operation; complete_tls_handshake_client loops on
     // complete_io until is_handshaking() is false.
-    complete_tls_handshake_client(&mut tls_stream)?;
+    complete_tls_handshake_client(&mut tls_stream, deadline)?;
 
     // Step 4: additional cert verifier hook.
     // The CatchUnwindServerVerifier shim (wired during build_client_config)
@@ -170,7 +169,7 @@ fn connect_over_tcp(
 
     // Step 5: dist initiator handshake over the TLS stream.
     let stream = TlsStream::Client(tls_stream);
-    run_initiator_dist_handshake(stream, local, peer, cookie, options)
+    run_initiator_dist_handshake(stream, local, peer, cookie, options, deadline)
 }
 
 /// Attempt to recover a typed [`VerifyError`] from an `io::Error` produced by
@@ -203,10 +202,12 @@ fn try_extract_verify_error(e: &std::io::Error) -> Option<TlsDistBlockingError> 
 /// on a real read/write.
 fn complete_tls_handshake_client(
     stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    deadline: Instant,
 ) -> Result<(), TlsDistBlockingError> {
     // Loop until the full TLS handshake is complete.
     // complete_io drives both write and read halves of the handshake.
     while stream.conn.is_handshaking() {
+        apply_remaining_deadline(&stream.sock, deadline, TimeoutStage::Connect)?;
         match stream.conn.complete_io(&mut stream.sock) {
             Ok(_) => {}
             Err(e) if is_timeout_error(&e) => {
@@ -228,8 +229,10 @@ fn complete_tls_handshake_client(
 /// Drive the TLS handshake to completion on the server side.
 fn complete_tls_handshake_server(
     stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+    deadline: Instant,
 ) -> Result<(), TlsDistBlockingError> {
     while stream.conn.is_handshaking() {
+        apply_remaining_deadline(&stream.sock, deadline, TimeoutStage::AcceptHandshakeRead)?;
         match stream.conn.complete_io(&mut stream.sock) {
             Ok(_) => {}
             Err(e) if is_timeout_error(&e) => {
@@ -255,10 +258,12 @@ fn run_initiator_dist_handshake(
     peer: &NodeName,
     cookie: &str,
     options: &TlsConnectOptions,
+    deadline: Instant,
 ) -> Result<TlsDistConnection, TlsDistBlockingError> {
     let (mut handshake, initial_bytes) =
         Handshake::initiate(local.clone(), peer.clone(), cookie, 0, Framing::Packet4);
 
+    apply_remaining_deadline(stream.get_ref_tcp(), deadline, TimeoutStage::HandshakeWrite)?;
     stream
         .write_all(&initial_bytes)
         .map_err(|e| hs_write_err(e, TimeoutStage::HandshakeWrite))?;
@@ -270,6 +275,7 @@ fn run_initiator_dist_handshake(
     let mut assigned_identity: Option<(NodeName, u32)> = None;
 
     let (peer_info, negotiated_flags) = 'hs: loop {
+        apply_remaining_deadline(stream.get_ref_tcp(), deadline, TimeoutStage::HandshakeRead)?;
         let n = match stream.read(&mut read_buf) {
             Ok(0) => {
                 return Err(TlsDistBlockingError::ClosedDuringHandshake {
@@ -291,6 +297,11 @@ fn run_initiator_dist_handshake(
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
+                    apply_remaining_deadline(
+                        stream.get_ref_tcp(),
+                        deadline,
+                        TimeoutStage::HandshakeWrite,
+                    )?;
                     stream
                         .write_all(&bytes)
                         .map_err(|e| hs_write_err(e, TimeoutStage::HandshakeWrite))?;
@@ -337,6 +348,11 @@ fn run_initiator_dist_handshake(
                     for rev in resolve_events {
                         match rev {
                             HandshakeEvent::WriteBytes(bytes) => {
+                                apply_remaining_deadline(
+                                    stream.get_ref_tcp(),
+                                    deadline,
+                                    TimeoutStage::HandshakeWrite,
+                                )?;
                                 stream
                                     .write_all(&bytes)
                                     .map_err(|e| hs_write_err(e, TimeoutStage::HandshakeWrite))?;
@@ -565,25 +581,23 @@ impl TlsListener {
         &self,
         tcp: std::net::TcpStream,
     ) -> Result<TlsDistConnection, TlsDistBlockingError> {
+        let deadline = deadline_after(self.options.accept_timeout);
         tcp.set_nodelay(true)
             .map_err(|source| TlsDistBlockingError::SocketOption {
                 option: "nodelay",
                 source,
             })?;
-        tcp.set_read_timeout(Some(self.options.accept_timeout))
-            .map_err(|source| TlsDistBlockingError::Accept { source })?;
-        tcp.set_write_timeout(Some(self.options.accept_timeout))
-            .map_err(|source| TlsDistBlockingError::Accept { source })?;
+        apply_remaining_deadline(&tcp, deadline, TimeoutStage::AcceptHandshakeRead)?;
 
         let server_conn = rustls::ServerConnection::new(Arc::clone(&self.server_config))
             .map_err(|source| TlsDistBlockingError::TlsHandshake { source })?;
 
         let mut tls_stream = rustls::StreamOwned::new(server_conn, tcp);
 
-        complete_tls_handshake_server(&mut tls_stream)?;
+        complete_tls_handshake_server(&mut tls_stream, deadline)?;
 
         let stream = TlsStream::Server(tls_stream);
-        run_acceptor_dist_handshake(stream, &self.local, &self.cookie, &self.options)
+        run_acceptor_dist_handshake(stream, &self.local, &self.cookie, &self.options, deadline)
     }
 }
 
@@ -596,6 +610,7 @@ fn run_acceptor_dist_handshake(
     local: &crate::HandshakeIdentity,
     cookie: &str,
     options: &TlsAcceptOptions,
+    deadline: Instant,
 ) -> Result<TlsDistConnection, TlsDistBlockingError> {
     // Read the send_name frame using the Framing-aware prefix size.
     // TLS dist uses {packet, 4} per inet_tls_dist.erl:367 (acceptor) and
@@ -605,7 +620,7 @@ fn run_acceptor_dist_handshake(
     let framing = Framing::Packet4;
     let prefix_len = framing.prefix_len();
     let mut len_buf = vec![0u8; prefix_len];
-    stream.read_exact(&mut len_buf).map_err(map_pre_read_err)?;
+    read_exact_before_deadline(&mut stream, &mut len_buf, deadline)?;
     let frame_len = framing
         .decode_len(&len_buf)
         .expect("read_exact filled prefix bytes; decode_len cannot fail here");
@@ -622,9 +637,7 @@ fn run_acceptor_dist_handshake(
         });
     }
     let mut frame_body = vec![0u8; frame_len];
-    stream
-        .read_exact(&mut frame_body)
-        .map_err(map_pre_read_err)?;
+    read_exact_before_deadline(&mut stream, &mut frame_body, deadline)?;
 
     // Reconstitute the full framed bytes for Handshake::accept.
     let mut full_frame = Vec::with_capacity(prefix_len + frame_len);
@@ -637,6 +650,11 @@ fn run_acceptor_dist_handshake(
     for event in events {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
+                apply_remaining_deadline(
+                    stream.get_ref_tcp(),
+                    deadline,
+                    TimeoutStage::AcceptHandshakeWrite,
+                )?;
                 stream
                     .write_all(&bytes)
                     .map_err(|e| hs_write_err(e, TimeoutStage::AcceptHandshakeWrite))?;
@@ -705,7 +723,7 @@ fn run_acceptor_dist_handshake(
                 unreachable!("blocking adapter does not defer accept-cookie selection")
             }
             HandshakeEvent::DynamicPeerName { host, .. } => {
-                handle_dynamic_peer_name_tls(&mut stream, &mut handshake, options, host)?;
+                handle_dynamic_peer_name_tls(&mut stream, &mut handshake, options, host, deadline)?;
             }
         }
     }
@@ -713,6 +731,11 @@ fn run_acceptor_dist_handshake(
     let mut read_buf = vec![0u8; 4096];
 
     let (peer_info, negotiated_flags) = 'hs: loop {
+        apply_remaining_deadline(
+            stream.get_ref_tcp(),
+            deadline,
+            TimeoutStage::AcceptHandshakeRead,
+        )?;
         let n = match stream.read(&mut read_buf) {
             Ok(0) => {
                 return Err(TlsDistBlockingError::ClosedDuringHandshake {
@@ -732,6 +755,11 @@ fn run_acceptor_dist_handshake(
         for event in events {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
+                    apply_remaining_deadline(
+                        stream.get_ref_tcp(),
+                        deadline,
+                        TimeoutStage::AcceptHandshakeWrite,
+                    )?;
                     stream
                         .write_all(&bytes)
                         .map_err(|e| hs_write_err(e, TimeoutStage::AcceptHandshakeWrite))?;
@@ -785,7 +813,13 @@ fn run_acceptor_dist_handshake(
                     unreachable!("blocking adapter does not defer accept-cookie selection")
                 }
                 HandshakeEvent::DynamicPeerName { host, .. } => {
-                    handle_dynamic_peer_name_tls(&mut stream, &mut handshake, options, host)?;
+                    handle_dynamic_peer_name_tls(
+                        &mut stream,
+                        &mut handshake,
+                        options,
+                        host,
+                        deadline,
+                    )?;
                 }
             }
         }
@@ -866,16 +900,33 @@ fn handle_dynamic_peer_name_tls(
     handshake: &mut Handshake,
     options: &TlsAcceptOptions,
     host: String,
+    deadline: Instant,
 ) -> Result<(), TlsDistBlockingError> {
     let Some(assigner) = options.dynamic_name_assigner.as_ref() else {
         // No assigner: reject with not_allowed status (Packet4 framing).
-        let status_frame = encode_status_frame_packet4(b"not_allowed");
-        stream.write_all(&status_frame).ok();
+        if apply_remaining_deadline(
+            stream.get_ref_tcp(),
+            deadline,
+            TimeoutStage::AcceptHandshakeWrite,
+        )
+        .is_ok()
+        {
+            let status_frame = encode_status_frame_packet4(b"not_allowed");
+            stream.write_all(&status_frame).ok();
+        }
         return Err(TlsDistBlockingError::DynamicPeerNameNotAllowed);
     };
     let Some((name, creation)) = assigner(&host) else {
-        let status_frame = encode_status_frame_packet4(b"not_allowed");
-        stream.write_all(&status_frame).ok();
+        if apply_remaining_deadline(
+            stream.get_ref_tcp(),
+            deadline,
+            TimeoutStage::AcceptHandshakeWrite,
+        )
+        .is_ok()
+        {
+            let status_frame = encode_status_frame_packet4(b"not_allowed");
+            stream.write_all(&status_frame).ok();
+        }
         return Err(TlsDistBlockingError::DynamicPeerNameNotAllowed);
     };
 
@@ -885,6 +936,11 @@ fn handle_dynamic_peer_name_tls(
     for event in handshake.assign_dynamic_peer(name, creation) {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
+                apply_remaining_deadline(
+                    stream.get_ref_tcp(),
+                    deadline,
+                    TimeoutStage::AcceptHandshakeWrite,
+                )?;
                 stream
                     .write_all(&bytes)
                     .map_err(|e| hs_write_err(e, TimeoutStage::AcceptHandshakeWrite))?;
@@ -1005,6 +1061,54 @@ fn resolve_peer(
             host: host.to_owned(),
             family: options.address_family,
         })
+}
+
+fn apply_remaining_deadline(
+    tcp: &TcpStream,
+    deadline: Instant,
+    stage: TimeoutStage,
+) -> Result<(), TlsDistBlockingError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(TlsDistBlockingError::Timeout { stage });
+    }
+    tcp.set_read_timeout(Some(remaining))
+        .map_err(|source| TlsDistBlockingError::Read { source })?;
+    tcp.set_write_timeout(Some(remaining))
+        .map_err(|source| TlsDistBlockingError::Write { source })?;
+    Ok(())
+}
+
+/// Fill `buf` completely before `deadline`, refreshing the socket read timeout
+/// before each `read` syscall so a peer dripping 1 byte at a time cannot extend
+/// the handshake past `deadline`.
+fn read_exact_before_deadline(
+    stream: &mut TlsStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), TlsDistBlockingError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        apply_remaining_deadline(
+            stream.get_ref_tcp(),
+            deadline,
+            TimeoutStage::AcceptHandshakeRead,
+        )?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(TlsDistBlockingError::Read {
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ),
+                });
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(map_pre_read_err(e)),
+        }
+    }
+    Ok(())
 }
 
 fn set_tcp_timeouts(stream: &TlsStream, dur: Duration) -> Result<(), TlsDistBlockingError> {
