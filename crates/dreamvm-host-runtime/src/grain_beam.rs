@@ -591,6 +591,7 @@ impl BeamGrainActor {
 }
 
 type BeamWorkerPoolEntry = Vec<Arc<BeamGrainActor>>;
+type BeamActorPidShard = CachePadded<Mutex<HashMap<u64, Arc<BeamGrainActor>>>>;
 
 #[inline]
 fn pid_shard_idx(pid_raw: u64) -> usize {
@@ -603,7 +604,7 @@ pub(crate) struct BeamGrainState {
     pub(crate) types: Mutex<HashMap<Atom, BeamGrainType>>,
     filesystem_stores: Mutex<HashMap<PathBuf, Weak<FsWalGrainStore>>>,
     worker_pools: Mutex<HashMap<GrainKey, BeamWorkerPoolEntry>>,
-    actors_by_pid: Box<[CachePadded<Mutex<HashMap<u64, Arc<BeamGrainActor>>>>; SLOT_SHARDS]>,
+    actors_by_pid: Box<[BeamActorPidShard; SLOT_SHARDS]>,
     live_beam_grain_pids: AtomicUsize,
     actors_by_token: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
     pending_call_cancels: Mutex<HashMap<u64, PendingCallCancel>>,
@@ -611,12 +612,10 @@ pub(crate) struct BeamGrainState {
 
 impl BeamGrainState {
     pub(crate) fn new() -> Self {
-        let shards: Vec<_> = (0..SLOT_SHARDS)
+        let shards: Vec<BeamActorPidShard> = (0..SLOT_SHARDS)
             .map(|_| CachePadded(Mutex::new(HashMap::new())))
             .collect();
-        let actors_by_pid: Box<
-            [CachePadded<Mutex<HashMap<u64, Arc<BeamGrainActor>>>>; SLOT_SHARDS],
-        > = shards
+        let actors_by_pid: Box<[BeamActorPidShard; SLOT_SHARDS]> = shards
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!("SLOT_SHARDS matches exact length"));
@@ -2759,9 +2758,8 @@ fn settle_stopped_beam_actor(
     {
         let turn_err = turn_err.clone();
         let queued_err = queued_err.clone();
-        let th = host_arc.tokio_handle_opt();
         let host_bg = Arc::clone(&host_arc);
-        host_arc.storage_exec.spawn_blocking(th.as_ref(), move || {
+        host_arc.spawn_blocking_io(move || {
             for frame in drained_frames {
                 if let Some(caller) = frame.caller {
                     caller.resolve_bytes(
@@ -3457,8 +3455,7 @@ fn impl_bif_dispatch_call<'call>(
         let key_spawn = key.clone();
         let ref_spawn = Arc::clone(&reply_ref_arc);
         let cancelled_spawn = Arc::clone(&cancelled);
-        let th = host.tokio_handle_opt();
-        host.storage_exec.spawn_blocking(th.as_ref(), move || {
+        host.spawn_blocking_io(move || {
             let _guard = CancelTokenGuard {
                 host: Arc::clone(&host_spawn),
                 token: cancel_token,
@@ -3582,8 +3579,7 @@ fn impl_bif_dispatch_call<'call>(
         let key_spawn = key.clone();
         let ref_spawn = Arc::clone(&reply_ref_arc);
         let cancelled_spawn = Arc::clone(&cancelled);
-        let th = host.tokio_handle_opt();
-        host.storage_exec.spawn_blocking(th.as_ref(), move || {
+        host.spawn_blocking_io(move || {
             let caller_entry = PendingCaller::Beam {
                 caller_pid,
                 reply_ref: Arc::clone(&ref_spawn),
@@ -3801,8 +3797,7 @@ fn impl_bif_dispatch_cast<'call>(
         let caller_pid = env.self_pid;
         let host_spawn = Arc::clone(&host);
         let key_spawn = key.clone();
-        let th = host.tokio_handle_opt();
-        host.storage_exec.spawn_blocking(th.as_ref(), move || {
+        host.spawn_blocking_io(move || {
             let Some((at, d, _, _)) = host_spawn.beam.vm_handles() else {
                 return;
             };
@@ -4280,8 +4275,7 @@ fn impl_bif_persist<'call>(
                 let caller_pid = env.self_pid;
                 let host_spawn = Arc::clone(&host);
                 let actor_spawn = Arc::clone(&actor);
-                let th = host.tokio_handle_opt();
-                host.storage_exec.spawn_blocking(th.as_ref(), move || {
+                host.spawn_blocking_io(move || {
                     let res = actor_spawn.store.put_snapshot(
                         &actor_spawn.key,
                         actor_spawn.epoch.as_u64(),
@@ -4916,8 +4910,7 @@ fn impl_bif_rewrite_page<'call>(
             let host_spawn = Arc::clone(&host);
             let gt_spawn = gt_atom.clone();
             let cursor_u64 = cursor_i64 as u64;
-            let th = host.tokio_handle_opt();
-            host.storage_exec.spawn_blocking(th.as_ref(), move || {
+            host.spawn_blocking_io(move || {
                 let res = host_spawn.rewrite_rust_grain_type_page(&gt_spawn, cursor_u64, 64);
                 let Some((at, d, _, _)) = host_spawn.beam.vm_handles() else {
                     return;
@@ -5230,8 +5223,7 @@ fn impl_bif_rewrite_commit_item<'call>(
         let caller_pid = env.self_pid;
         let host_spawn = Arc::clone(&host);
         let store_spawn = Arc::clone(&beam_type.store);
-        let th = host.tokio_handle_opt();
-        host.storage_exec.spawn_blocking(th.as_ref(), move || {
+        host.spawn_blocking_io(move || {
             let res = store_spawn
                 .replace_snapshot_and_journal(&key, epoch, snapshot.as_ref(), &journal)
                 .map_err(GrainError::from);
@@ -8327,8 +8319,7 @@ fn impl_actor_finalize_passivate<'call>(
         let caller_pid = env.self_pid;
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
-        let th = host.tokio_handle_opt();
-        host.storage_exec.spawn_blocking(th.as_ref(), move || {
+        host.spawn_blocking_io(move || {
             let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                 return;
             };

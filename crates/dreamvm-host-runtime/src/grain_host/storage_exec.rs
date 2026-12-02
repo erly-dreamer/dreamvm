@@ -9,6 +9,7 @@
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
+#[cfg(feature = "tokio")]
 use dreamvm_core_actor::grain::{GrainError, GrainStorageAdapter};
 
 type BlockingJob = Box<dyn FnOnce() + Send + 'static>;

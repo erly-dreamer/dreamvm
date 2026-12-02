@@ -64,9 +64,9 @@ use self::kernel::{
     LocalPayload, LocalReply, record_reminder_committed, reminder_already_committed,
     reminder_dedup_key, should_auto_compact_journal,
 };
-use self::slot_table::{
-    GrainSlotTable, PurgeProbe, ResidentHandle, SlotActivationClaim, SlotProbe, SlotWaiter,
-};
+#[cfg(feature = "tokio")]
+use self::slot_table::SlotActivationClaim;
+use self::slot_table::{GrainSlotTable, PurgeProbe, ResidentHandle, SlotProbe, SlotWaiter};
 use self::storage_exec::StorageExecutor;
 use crate::CoreNode;
 use crate::core_host::homes::CoreNodeInner;
@@ -1091,9 +1091,12 @@ type HandoffFreezeResult = (
 );
 
 #[cfg(feature = "tokio")]
+type LocalReplySender = tokio::sync::oneshot::Sender<Result<LocalReply, GrainError>>;
+
+#[cfg(feature = "tokio")]
 #[derive(Clone)]
 pub(crate) struct LocalReplyResponder {
-    inner: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<LocalReply, GrainError>>>>>,
+    inner: Arc<Mutex<Option<LocalReplySender>>>,
 }
 
 #[cfg(feature = "tokio")]
@@ -10754,10 +10757,24 @@ impl GrainHost {
         count
     }
 
+    pub(crate) fn spawn_blocking_io(&self, f: impl FnOnce() + Send + 'static) {
+        #[cfg(feature = "tokio")]
+        {
+            let th = self.tokio_handle_opt();
+            self.storage_exec.spawn_blocking(th.as_ref(), f);
+        }
+        #[cfg(not(feature = "tokio"))]
+        {
+            self.storage_exec.spawn_blocking(f);
+        }
+    }
+
     /// Sweep all resident grains whose `idle_timeout` has elapsed as of `now_mono_ms`.
     pub fn sweep_idle_grains(self: &Arc<Self>, now_mono_ms: u64) {
         let residents = self.slots.snapshot_residents();
         for (key, _, handle) in residents {
+            #[cfg(not(feature = "tokio"))]
+            let _ = &key;
             match handle {
                 ResidentHandle::Sync { driver, .. } => {
                     driver.handle_envelope(GrainEnvelope::PassivateIfIdle {
@@ -15362,16 +15379,17 @@ mod merge_order_tests {
         // The old branch's last sender goes away, so it stops.
         let finished = Arc::clone(&old.finished);
         drop(old);
-        let (done, cvar) = &*finished;
-        let guard = done.lock().unwrap();
-        let (guard, timeout) = cvar
-            .wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
-            .unwrap();
-        assert!(
-            *guard && !timeout.timed_out(),
-            "the old branch never stopped"
-        );
-        drop(guard);
+        {
+            let (done, cvar) = &*finished;
+            let guard = done.lock().unwrap();
+            let (guard, timeout) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+                .unwrap();
+            assert!(
+                *guard && !timeout.timed_out(),
+                "the old branch never stopped"
+            );
+        }
 
         let resident = host
             .resolve_or_activate_async(&key)

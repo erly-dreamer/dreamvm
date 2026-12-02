@@ -5909,7 +5909,7 @@ run() ->
     vm.configure_code_path(CodePath::from_dirs(dirs));
     vm.preload_boot_support_modules()
         .expect("preload boot support modules");
-    vm.load_file(&ebin.join("single_sched_offload_probe.beam"))
+    vm.load_file(ebin.join("single_sched_offload_probe.beam"))
         .expect("load probe");
     let host = GrainHost::get_or_init_for_atoms(vm.atoms());
     host.register_sync_grain::<GatedSyncGrain>(Arc::new(InMemoryGrainStore::new()))

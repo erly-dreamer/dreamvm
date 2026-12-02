@@ -600,39 +600,47 @@ impl GrainSlotTable {
 
     /// Count active passivation/migration forwarding stubs whose window has not expired.
     pub(crate) fn forwarder_stubs_len(&self, now_epoch_ms: u64) -> usize {
-        #[cfg(not(feature = "beam-core"))]
-        let _ = now_epoch_ms;
-        let mut count = 0usize;
-        for stripe in &self.shards {
-            let mut shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
-            #[cfg(feature = "beam-core")]
-            let mut expired = Vec::new();
-            for (_k, entry) in &mut shard.entries {
-                match &entry.state {
-                    #[cfg(feature = "beam-core")]
-                    GrainSlotState::Passivating { expires_at_ms } => {
-                        if *expires_at_ms > now_epoch_ms {
-                            count += 1;
-                        } else {
-                            entry.state = GrainSlotState::Cold;
-                            if entry.is_empty() {
-                                expired.push(_k.clone());
+        #[cfg(not(any(feature = "beam-core", all(feature = "cluster", feature = "tokio"))))]
+        {
+            let _ = now_epoch_ms;
+            0
+        }
+        #[cfg(any(feature = "beam-core", all(feature = "cluster", feature = "tokio")))]
+        {
+            #[cfg(not(feature = "beam-core"))]
+            let _ = now_epoch_ms;
+            let mut count = 0usize;
+            for stripe in &self.shards {
+                let mut shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
+                #[cfg(feature = "beam-core")]
+                let mut expired = Vec::new();
+                for (_k, entry) in &mut shard.entries {
+                    match &entry.state {
+                        #[cfg(feature = "beam-core")]
+                        GrainSlotState::Passivating { expires_at_ms } => {
+                            if *expires_at_ms > now_epoch_ms {
+                                count += 1;
+                            } else {
+                                entry.state = GrainSlotState::Cold;
+                                if entry.is_empty() {
+                                    expired.push(_k.clone());
+                                }
                             }
                         }
+                        #[cfg(all(feature = "cluster", feature = "tokio"))]
+                        GrainSlotState::MigratingOut { .. } => {
+                            count += 1;
+                        }
+                        _ => {}
                     }
-                    #[cfg(all(feature = "cluster", feature = "tokio"))]
-                    GrainSlotState::MigratingOut { .. } => {
-                        count += 1;
-                    }
-                    _ => {}
+                }
+                #[cfg(feature = "beam-core")]
+                for k in expired {
+                    shard.entries.remove(&k);
                 }
             }
-            #[cfg(feature = "beam-core")]
-            for k in expired {
-                shard.entries.remove(&k);
-            }
+            count
         }
-        count
     }
 
     /// Enter `MigratingOut` for `key` while late arrivals are buffered and drained in FIFO order.

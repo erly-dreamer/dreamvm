@@ -3253,7 +3253,20 @@ mod cluster_sdk_tests {
         }
 
         let on_a = cluster.member(&a).unwrap();
-        let grain = on_a.node().grain::<SnapshotHitCounter>("pf-1");
+        let ring = on_a
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let id = (0..200)
+            .map(|i| format!("pf-{i}"))
+            .find(|id| {
+                let k = on_a.node().grain::<SnapshotHitCounter>(id).key().clone();
+                ring.owner_for(&k).unwrap().node == a
+            })
+            .expect("key owned by node A");
+        let grain = on_a.node().grain::<SnapshotHitCounter>(&id);
         assert_eq!(grain.call(10).await, Ok(10));
         let epoch_before = store.current_epoch(grain.key());
         let kills_before = on_a.node().grain_info().stale_epoch_kills;
