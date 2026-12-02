@@ -921,12 +921,19 @@ impl<T: ResourceState> CoreResourceInner<T> {
         }
     }
 
+    fn take_for_close(&self) -> Option<T> {
+        self.unregister_owner();
+        match self.value.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => {
+                self.poisoned.store(true, Ordering::Release);
+                poisoned.into_inner().take()
+            }
+        }
+    }
+
     fn force_close(&self) {
-        drop_caught_with_dispatch(
-            self.take_for_retirement(),
-            self.leaked_count,
-            self.type_name,
-        );
+        drop_caught_with_dispatch(self.take_for_close(), self.leaked_count, self.type_name);
     }
 }
 
@@ -939,13 +946,9 @@ impl<T: ResourceState> Drop for CoreResourceInner<T> {
         if let Some(prev) = reg {
             prev.unregister();
         }
-        let taken = if self.poisoned.load(Ordering::Acquire) {
-            None
-        } else {
-            match self.value.get_mut() {
-                Ok(slot) => slot.take(),
-                Err(_) => None,
-            }
+        let taken = match self.value.get_mut() {
+            Ok(slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
         };
         drop_caught_with_dispatch(taken, self.leaked_count, self.type_name);
         if let Some(count) = self.count {

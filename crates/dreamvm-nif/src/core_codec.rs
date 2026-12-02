@@ -2473,7 +2473,26 @@ pub fn encode_to_detached_slab<T: BeamEncode>(
     atoms: Arc<AtomTable>,
     resources: Option<Arc<SharedColdResourceTable>>,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
-    encode_to_detached_slab_with_node(value, atoms, resources, None, default_local_node_atom(), 0)
+    let nodes = atoms.node_table();
+    let local_info = nodes
+        .and_then(NodeIdentityTable::local)
+        .and_then(|(name, creation)| {
+            Atom::from_utf8(name.as_bytes())
+                .ok()
+                .map(|atom| (atom, creation))
+        });
+    let (local_node, creation) = match local_info {
+        Some((ref atom, creation)) => (atom, creation),
+        None => (default_local_node_atom(), 0),
+    };
+    encode_to_detached_slab_with_node(
+        value,
+        Arc::clone(&atoms),
+        resources,
+        nodes,
+        local_node,
+        creation,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -6066,9 +6085,10 @@ pub fn beam_encode_tuple_probe<'call>(
 /// (`SPACE_DETACHED` `HDR_FLATMAP` on demand for `dreamvm_native:get_state/1,2`,
 /// interactive debugging, and crashdumps).
 ///
-/// Derive with `#[derive(Inspect)]` and annotate secret fields with
-/// `#[inspect(redact)]` (emits `'$redacted'`) or transient buffers with
-/// `#[inspect(skip)]`.
+/// Derive with `#[derive(Inspect)]` and annotate secret fields or enum variants
+/// with `#[inspect(redact)]` (emits `'$redacted'` for fields and unit variants,
+/// or `{tag, '$redacted'}` for payload variants without reading their fields),
+/// or transient fields with `#[inspect(skip)]`.
 pub trait Inspect {
     /// Render a diagnostic BEAM term representation of `self` into `sink`.
     ///

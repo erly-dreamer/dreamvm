@@ -1,0 +1,5 @@
+error: `#[inspect(redact)]` and `#[inspect(skip)]` cannot be combined
+ --> tests/ui-selected/inspect_field_skip_redact_removed.rs:5:5
+  |
+5 |     #[inspect(skip, redact)]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^

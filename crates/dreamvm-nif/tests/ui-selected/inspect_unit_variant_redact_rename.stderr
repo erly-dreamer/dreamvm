@@ -1,0 +1,5 @@
+error: `#[inspect(rename = "...")]` cannot be combined with `#[inspect(redact)]` on a unit variant because no variant tag is emitted
+ --> tests/ui-selected/inspect_unit_variant_redact_rename.rs:5:5
+  |
+5 |     #[inspect(redact, rename = "hidden")]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

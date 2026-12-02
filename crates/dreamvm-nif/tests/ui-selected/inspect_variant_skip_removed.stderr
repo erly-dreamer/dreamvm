@@ -1,0 +1,5 @@
+error: `#[inspect(skip)]` is not supported on enum variants; use `#[inspect(redact)]` on the variant or `#[inspect(skip)]` on individual fields
+ --> tests/ui-selected/inspect_variant_skip_removed.rs:5:5
+  |
+5 |     #[inspect(skip)]
+  |     ^^^^^^^^^^^^^^^^

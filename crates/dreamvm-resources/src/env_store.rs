@@ -15,9 +15,22 @@ use std::ffi::{OsStr, OsString};
 use std::sync::RwLock;
 
 /// Ordered environment variables owned by one VM.
-#[derive(Debug)]
 pub struct EnvStore {
     values: RwLock<BTreeMap<OsString, OsString>>,
+}
+
+impl core::fmt::Debug for EnvStore {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let len = self
+            .values
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        f.debug_struct("EnvStore")
+            .field("len", &len)
+            .field("values", &"<redacted>")
+            .finish()
+    }
 }
 
 impl EnvStore {
@@ -210,5 +223,49 @@ mod tests {
         assert_eq!(store.snapshot().len(), 1);
         store.unset("A");
         assert_eq!(store.get("A"), None);
+    }
+
+    #[test]
+    fn debug_redacts_keys_and_values_including_when_poisoned() {
+        let store = std::sync::Arc::new(EnvStore::from_pairs([
+            ("SECRET_API_KEY", "super-secret-token-value"),
+            ("DATABASE_PASSWORD", "hunter2-password"),
+        ]));
+
+        let rendered = format!("{store:?}");
+        assert!(rendered.contains("EnvStore"), "got: {rendered}");
+        assert!(rendered.contains("len: 2"), "got: {rendered}");
+        assert!(rendered.contains("<redacted>"), "got: {rendered}");
+        assert!(
+            !rendered.contains("SECRET_API_KEY"),
+            "leaked key: {rendered}"
+        );
+        assert!(
+            !rendered.contains("super-secret-token-value"),
+            "leaked value: {rendered}"
+        );
+        assert!(
+            !rendered.contains("DATABASE_PASSWORD"),
+            "leaked key: {rendered}"
+        );
+        assert!(
+            !rendered.contains("hunter2-password"),
+            "leaked value: {rendered}"
+        );
+
+        let owner = std::sync::Arc::clone(&store);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.values.write().expect("write lock");
+                panic!("poison env store lock before debug");
+            })
+            .join()
+            .is_err()
+        );
+
+        let poisoned_rendered = format!("{store:?}");
+        assert!(poisoned_rendered.contains("len: 2"));
+        assert!(poisoned_rendered.contains("<redacted>"));
+        assert!(!poisoned_rendered.contains("super-secret-token-value"));
     }
 }

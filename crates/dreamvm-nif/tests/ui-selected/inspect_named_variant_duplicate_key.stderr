@@ -1,0 +1,6 @@
+error: duplicate inspected map key `key`
+ --> tests/ui-selected/inspect_named_variant_duplicate_key.rs:7:9
+  |
+7 | /         #[inspect(rename = "key")]
+8 | |         other: u64,
+  | |__________________^

@@ -482,6 +482,119 @@ fn panicking_drop_is_caught_on_natural_drop() {
     );
 }
 
+struct PoisonedPanicOnDrop {
+    dropped: Arc<AtomicUsize>,
+    saw_caught_dispatch: Arc<AtomicUsize>,
+}
+
+static POISONED_DROP_LIVE: AtomicUsize = AtomicUsize::new(0);
+static POISONED_DROP_LEAKED: AtomicUsize = AtomicUsize::new(0);
+
+impl crate::NifResource for PoisonedPanicOnDrop {
+    const RESOURCE_NAME: &'static str = "poisoned_panic_on_drop";
+
+    fn live_count() -> &'static AtomicUsize {
+        &POISONED_DROP_LIVE
+    }
+
+    fn leaked_destructors() -> &'static AtomicUsize {
+        &POISONED_DROP_LEAKED
+    }
+}
+
+impl Drop for PoisonedPanicOnDrop {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        if crate::in_caught_dispatch() {
+            self.saw_caught_dispatch.fetch_add(1, Ordering::SeqCst);
+        }
+        panic!("PoisonedPanicOnDrop::drop blew up");
+    }
+}
+
+#[test]
+fn poisoned_resource_drop_contains_panicking_destructor_and_updates_accounting() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let saw_caught = Arc::new(AtomicUsize::new(0));
+    let leaked_before = POISONED_DROP_LEAKED.load(Ordering::SeqCst);
+    let global_leaked_before = crate::total_leaked_destructors();
+    let live_before = POISONED_DROP_LIVE.load(Ordering::SeqCst);
+
+    let resource = Resource::new(PoisonedPanicOnDrop {
+        dropped: Arc::clone(&dropped),
+        saw_caught_dispatch: Arc::clone(&saw_caught),
+    });
+    assert_eq!(POISONED_DROP_LIVE.load(Ordering::SeqCst), live_before + 1);
+
+    let poison_handle = resource.clone();
+    let join = std::thread::spawn(move || {
+        let _ = poison_handle.with_value(|_| panic!("poison shared value mutex"));
+    })
+    .join();
+    assert!(join.is_err(), "worker thread must panic to poison mutex");
+
+    assert_eq!(
+        resource.with_value(|_| ()).unwrap_err(),
+        ResourceError::Poisoned
+    );
+    assert!(resource.take_for_retirement().is_none());
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        0,
+        "payload still awaits retirement until final drop"
+    );
+
+    // Dropping the last handle must extract the poisoned payload inside
+    // `drop_caught_with_dispatch`, containing the panicking `Drop` and
+    // updating both leaked-destructor and live-instance accounting.
+    drop(resource);
+
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        saw_caught.load(Ordering::SeqCst),
+        1,
+        "poisoned payload destructor must run inside CaughtDispatch"
+    );
+    assert!(POISONED_DROP_LEAKED.load(Ordering::SeqCst) > leaked_before);
+    assert!(crate::total_leaked_destructors() > global_leaked_before);
+    assert_eq!(POISONED_DROP_LIVE.load(Ordering::SeqCst), live_before);
+}
+
+#[test]
+fn poisoned_resource_explicit_close_contains_panicking_destructor_once() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let saw_caught = Arc::new(AtomicUsize::new(0));
+    let leaked_before = POISONED_DROP_LEAKED.load(Ordering::SeqCst);
+
+    let resource = Resource::new(PoisonedPanicOnDrop {
+        dropped: Arc::clone(&dropped),
+        saw_caught_dispatch: Arc::clone(&saw_caught),
+    });
+
+    let poison_handle = resource.clone();
+    let join = std::thread::spawn(move || {
+        let _ = poison_handle.with_value(|_| panic!("poison before explicit close"));
+    })
+    .join();
+    assert!(join.is_err());
+
+    resource.close();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(saw_caught.load(Ordering::SeqCst), 1);
+    assert!(POISONED_DROP_LEAKED.load(Ordering::SeqCst) > leaked_before);
+    assert_eq!(
+        resource.with_value(|_| ()).unwrap_err(),
+        ResourceError::Poisoned
+    );
+
+    drop(resource);
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "destructor must not run twice when final handle drops"
+    );
+}
+
 /// P4: a message that already fits passes through unchanged, and truncation
 /// never splits a multi-byte UTF-8 codepoint.
 #[test]

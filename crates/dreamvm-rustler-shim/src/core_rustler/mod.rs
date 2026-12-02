@@ -2848,17 +2848,30 @@ impl OwnedBinary {
         self.0.realloc(size)
     }
 
-    /// Resize, panicking only if `MAX_NIF_BINARY_BYTES` is exceeded.
+    /// Resize in place, or allocate a fresh binary and copy the overlapping
+    /// prefix when in-place reallocation fails.
     ///
     /// # Panics
     ///
-    /// Panics if `size` exceeds the `256 MiB` NIF binary ceiling.
+    /// Panics if a fresh allocation of `size` bytes fails (for example, when
+    /// `size` exceeds the `256 MiB` NIF binary ceiling).
     #[inline]
     pub fn realloc_or_copy(&mut self, size: usize) {
-        assert!(
-            self.0.realloc(size),
-            "OwnedBinary::realloc_or_copy exceeded limit"
-        );
+        self.realloc_or_copy_with(size, Self::realloc);
+    }
+
+    fn realloc_or_copy_with(
+        &mut self,
+        size: usize,
+        try_realloc: impl FnOnce(&mut Self, usize) -> bool,
+    ) {
+        if !try_realloc(self, size) {
+            let mut new_bin =
+                Self::new(size).expect("OwnedBinary::realloc_or_copy allocation failed");
+            let copy_len = self.as_slice().len().min(size);
+            new_bin.as_mut_slice()[..copy_len].copy_from_slice(&self.as_slice()[..copy_len]);
+            *self = new_bin;
+        }
     }
 
     /// Release ownership directly into `env` (`0` byte copies for `> 64 B` `RefcBin`s).
@@ -4702,5 +4715,50 @@ pub mod types {
     /// Elixir truthiness module.
     pub mod truthy {
         pub use super::super::Truthy;
+    }
+}
+
+#[cfg(test)]
+mod owned_binary_tests {
+    use super::OwnedBinary;
+    use dreamvm_core_bif::nif_rustler_bridge::MAX_NIF_BINARY_BYTES;
+
+    #[test]
+    fn realloc_or_copy_grows_and_shrinks() {
+        let mut bin = OwnedBinary::new(4).expect("alloc 4 bytes");
+        bin.as_mut_slice().copy_from_slice(b"abcd");
+
+        bin.realloc_or_copy(8);
+        assert_eq!(bin.as_slice(), b"abcd\0\0\0\0");
+
+        bin.realloc_or_copy(2);
+        assert_eq!(bin.as_slice(), b"ab");
+    }
+
+    #[test]
+    fn realloc_or_copy_falls_back_to_fresh_copy_when_realloc_returns_false() {
+        let mut bin = OwnedBinary::new(4).expect("alloc 4 bytes");
+        bin.as_mut_slice().copy_from_slice(b"wxyz");
+        let old_ptr = bin.as_slice().as_ptr();
+
+        // Simulate in-place realloc refusal on growth.
+        bin.realloc_or_copy_with(6, |_, _| false);
+        assert_eq!(bin.as_slice(), b"wxyz\0\0");
+        let grown_ptr = bin.as_slice().as_ptr();
+        assert_ne!(
+            grown_ptr, old_ptr,
+            "fallback copy should replace the backing buffer"
+        );
+
+        // Simulate in-place realloc refusal on shrink.
+        bin.realloc_or_copy_with(3, |_, _| false);
+        assert_eq!(bin.as_slice(), b"wxy");
+    }
+
+    #[test]
+    #[should_panic(expected = "OwnedBinary::realloc_or_copy allocation failed")]
+    fn realloc_or_copy_panics_when_size_exceeds_nif_ceiling() {
+        let mut bin = OwnedBinary::new(4).expect("alloc 4 bytes");
+        bin.realloc_or_copy(MAX_NIF_BINARY_BYTES + 1);
     }
 }

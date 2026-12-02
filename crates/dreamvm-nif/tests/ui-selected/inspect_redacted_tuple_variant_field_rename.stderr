@@ -1,0 +1,5 @@
+error: `#[inspect(rename = "...")]` has no effect on unnamed fields; it applies to named struct fields and enum variants
+ --> tests/ui-selected/inspect_redacted_tuple_variant_field_rename.rs:6:12
+  |
+6 |     Secret(#[inspect(rename = "first")] String),
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

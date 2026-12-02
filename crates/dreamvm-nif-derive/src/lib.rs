@@ -705,10 +705,12 @@ pub fn derive_native_request(input: TokenStream) -> TokenStream {
 // ===========================================================================
 
 /// Derive `Inspect`: render diagnostic state into a `SPACE_DETACHED` `HDR_FLATMAP`
-/// on demand, honoring `#[inspect(redact)]` and `#[inspect(skip)]` on fields and
-/// `#[inspect(rename = "...")]` on named fields and enum variants.
-/// `rename` only changes a rendered name, never a positional tuple element,
-/// and container-level `#[inspect(...)]` settings are rejected.
+/// on demand, honoring `#[inspect(skip)]` on fields, `#[inspect(redact)]` on
+/// fields and enum variants (rendering `{tag, '$redacted'}` for payload
+/// variants and `'$redacted'` for unit variants), and `#[inspect(rename = "...")]`
+/// on named fields and tagged enum variants. `rename` only changes a rendered
+/// name—never a positional tuple element or a redacted unit variant—and
+/// container-level `#[inspect(...)]` settings are rejected.
 #[proc_macro_derive(Inspect, attributes(inspect))]
 pub fn derive_inspect(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

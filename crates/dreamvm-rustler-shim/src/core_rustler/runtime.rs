@@ -751,10 +751,14 @@ impl CoreResourceDomain {
 
     /// Install an optional custom delivery sink for `Env::send` inside resource callbacks.
     pub fn set_callback_send_hook(&self, hook: Option<CallbackSendHook>) {
-        *self
-            .callback_send_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = hook;
+        let prev = {
+            let mut guard = self
+                .callback_send_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            core::mem::replace(&mut *guard, hook)
+        };
+        drop(prev);
     }
 
     /// Install VM-wide liveness and registered-name lookup hooks for dirty NIFs and callbacks.
@@ -763,14 +767,22 @@ impl CoreResourceDomain {
         is_alive: Option<VmIsAliveHook>,
         whereis: Option<VmWhereisHook>,
     ) {
-        *self
-            .vm_is_alive_hook
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = is_alive;
-        *self
-            .vm_whereis_hook
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = whereis;
+        let prev_is_alive = {
+            let mut guard = self
+                .vm_is_alive_hook
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            core::mem::replace(&mut *guard, is_alive)
+        };
+        let prev_whereis = {
+            let mut guard = self
+                .vm_whereis_hook
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            core::mem::replace(&mut *guard, whereis)
+        };
+        drop(prev_is_alive);
+        drop(prev_whereis);
     }
 
     /// Return `true` when any resource callbacks or table finalizers are queued.
@@ -2448,4 +2460,51 @@ pub fn core_rustler_add_i64_probe<'call>(
         let sum = x.checked_add(y).ok_or(Error::BadArg)?;
         Ok(sum.encode(env))
     })
+}
+
+#[cfg(test)]
+mod runtime_hook_tests {
+    use super::CoreResourceDomain;
+    use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+    use dreamvm_core_word::AtomTable;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn set_callback_send_hook_drops_previous_hook_outside_lock() {
+        struct ReentrantDrop {
+            domain: Arc<CoreResourceDomain>,
+            ran: Arc<AtomicBool>,
+        }
+
+        impl Drop for ReentrantDrop {
+            fn drop(&mut self) {
+                // Re-acquiring `callback_send_hook` during replacement must not deadlock.
+                self.domain.set_callback_send_hook(None);
+                self.ran.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let domain = Arc::new(CoreResourceDomain::new(
+            Arc::new(AtomTable::with_bootstrap()),
+            Arc::new(SharedColdResourceTable::new()),
+        ));
+        let ran = Arc::new(AtomicBool::new(false));
+        let guard = ReentrantDrop {
+            domain: Arc::clone(&domain),
+            ran: Arc::clone(&ran),
+        };
+
+        domain.set_callback_send_hook(Some(Box::new(move |_pid, _slab| {
+            let _ = &guard;
+            true
+        })));
+        // Replacing the hook drops the previous closure after releasing the mutex.
+        domain.set_callback_send_hook(Some(Box::new(|_pid, _slab| false)));
+
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "previous callback send hook must drop cleanly outside the mutex"
+        );
+    }
 }
