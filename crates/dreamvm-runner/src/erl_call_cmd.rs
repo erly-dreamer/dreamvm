@@ -58,7 +58,8 @@ use std::time::{Duration, Instant};
 
 use erly_dist::rpc::{GenServerTarget, LocalCaller, Rpc, Status};
 use erly_dist::tokio::{
-    ConnectOptions, DFlag, DFlags, DistConnection, HandshakeIdentity, HandshakeRole,
+    AliveResolution, ConnectOptions, DFlag, DFlags, DistConnection, HandshakeIdentity,
+    HandshakeRole,
 };
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName};
@@ -792,8 +793,21 @@ async fn dial(
     cookie: &str,
 ) -> Result<Session, ()> {
     let local = NodeName::parse(self_name).map_err(|_| ())?;
-    let identity = HandshakeIdentity::new(local, 1, HandshakeRole::Initiator, DFlags::default());
-    let options = ConnectOptions::default();
+    let creation = ((seconds_since_epoch() % 3) + 1) as u32;
+    let identity =
+        HandshakeIdentity::new(local, creation, HandshakeRole::Initiator, DFlags::default());
+    let epmd_port = std::env::var("ERL_EPMD_PORT")
+        .ok()
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .filter(|&port| port > 0)
+        .unwrap_or(4369);
+    let epmd_address = resolve_address(peer_host, epmd_port)
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], epmd_port)));
+    let options = ConnectOptions {
+        epmd_address,
+        alive_resolution: AliveResolution::Replace,
+        ..ConnectOptions::default()
+    };
 
     let connection = match flags.port {
         // `-address` names a distribution port, not a node, so there is no

@@ -38,7 +38,9 @@
 
 #[allow(unused_imports)]
 use crate::support;
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -99,15 +101,26 @@ fn erl_call_surface_matches_otp() {
     let home = work.join("home");
     std::fs::create_dir_all(&home).expect("create the probe HOME");
     write_cookie(&home);
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private EPMD");
 
     let dream_erl_call = dream_entry(&work);
-    let node = Node::start(&otp_root, "dreamecdiff", &home);
-    let port = node.dist_port(&otp_root);
+    let node = Node::start(&otp_root, epmd_port, "dreamecdiff", &home);
+    let port = node.dist_port(&otp_root, epmd_port);
 
-    let otp = probe_matrix(&otp_erl_call, &otp_root, &home, &node.name, port, "otpmod");
+    let otp = probe_matrix(
+        &otp_erl_call,
+        &otp_root,
+        epmd_port,
+        &home,
+        &node.name,
+        port,
+        "otpmod",
+    );
     let dream = probe_matrix(
         &dream_erl_call,
         &otp_root,
+        epmd_port,
         &home,
         &node.name,
         port,
@@ -132,32 +145,53 @@ fn erl_call_surface_matches_otp() {
 fn probe_matrix(
     erl_call: &Path,
     otp_root: &Path,
+    epmd_port: u16,
     home: &Path,
     node: &str,
     port: u16,
     module: &str,
 ) -> BTreeMap<String, Observed> {
     let mut seen = BTreeMap::new();
-    let run = |args: &[&str]| Probe::new(erl_call, otp_root, home).args(args).run();
+    let seq = Cell::new(0u32);
+    let next_client = || {
+        let id = seq.get().wrapping_add(1);
+        seq.set(id);
+        format!("dreamecc{module}{id}")
+    };
+    let run = |args: &[&str]| {
+        Probe::new(erl_call, otp_root, epmd_port, home)
+            .args(args)
+            .run()
+    };
     let run_stdin = |args: &[&str], stdin: &str| {
-        Probe::new(erl_call, otp_root, home)
+        Probe::new(erl_call, otp_root, epmd_port, home)
             .args(args)
             .stdin(stdin)
             .run()
     };
 
     let target = ["-sname", node, "-c", COOKIE];
-    let with = |extra: &[&str]| -> Vec<String> {
+    // Give shared-node probes distinct `-h` client names unless the probe
+    // explicitly exercises client-name selection (`apply/node` tests default
+    // `c17`, `client/hidden-name` tests `-h`, and `client/random-name` tests
+    // `-r`), so back-to-back probes within one wall-clock second cannot race
+    // TCP EOF teardown of a prior `c17@host` connection on the target node.
+    let with_unique_client = |extra: &[&str]| -> Vec<String> {
+        let client = next_client();
         target
             .iter()
-            .chain(extra.iter())
-            .map(|s| (*s).to_owned())
+            .copied()
+            .chain(["-h", client.as_str()])
+            .chain(extra.iter().copied())
+            .map(str::to_owned)
             .collect()
     };
     let run_with = |extra: &[&str]| {
-        let owned = with(extra);
+        let owned = with_unique_client(extra);
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        Probe::new(erl_call, otp_root, home).args(&refs).run()
+        Probe::new(erl_call, otp_root, epmd_port, home)
+            .args(&refs)
+            .run()
     };
 
     // --- argument handling, no connection needed -------------------------
@@ -220,7 +254,13 @@ fn probe_matrix(
     );
 
     // --- applying functions ----------------------------------------------
-    seen.insert("apply/node".into(), run_with(&["-a", "erlang node []"]));
+    // Exercise bare default `c17@host` client naming once here; all other
+    // shared-node probes use unique `-h` names or `-r` so back-to-back sockets
+    // never race `c17` teardown on the target node.
+    seen.insert(
+        "apply/node".into(),
+        run(&["-sname", node, "-c", COOKIE, "-a", "erlang node []"]),
+    );
     seen.insert("apply/seq".into(), run_with(&["-a", "lists seq [1,5]"]));
     seen.insert("apply/float".into(), run_with(&["-a", "erlang float [1]"]));
     seen.insert(
@@ -273,11 +313,20 @@ fn probe_matrix(
     // --- client node naming and diagnostics -------------------------------
     seen.insert(
         "client/hidden-name".into(),
-        run_with(&["-h", "dreamecclient", "-a", "erlang node []"]),
+        run(&[
+            "-sname",
+            node,
+            "-c",
+            COOKIE,
+            "-h",
+            "dreamecclient",
+            "-a",
+            "erlang node []",
+        ]),
     );
     seen.insert(
         "client/random-name".into(),
-        run_with(&["-r", "-a", "erlang node []"]),
+        run(&["-sname", node, "-c", COOKIE, "-r", "-a", "erlang node []"]),
     );
     seen.insert(
         "diag/verbose".into(),
@@ -288,38 +337,90 @@ fn probe_matrix(
         run_with(&["-d", "-a", "erlang node []"]),
     );
     // The cookie fallback: no -c, so ~/.erlang.cookie in the probe HOME is read.
+    let c_home = next_client();
     seen.insert(
         "client/cookie-from-home".into(),
-        run(&["-sname", node, "-a", "erlang node []"]),
+        run(&["-sname", node, "-h", &c_home, "-a", "erlang node []"]),
     );
 
     // --- long names -------------------------------------------------------
     let host = short_hostname(otp_root);
     let long_target = format!("{node}@{host}");
+    let c_n = next_client();
     seen.insert(
         "target/dash-n".into(),
-        run(&["-n", &long_target, "-c", COOKIE, "-a", "erlang node []"]),
+        run(&[
+            "-n",
+            &long_target,
+            "-c",
+            COOKIE,
+            "-h",
+            &c_n,
+            "-a",
+            "erlang node []",
+        ]),
     );
+    let c_name = next_client();
     seen.insert(
         "target/dash-name".into(),
-        run(&["-name", &long_target, "-c", COOKIE, "-a", "erlang node []"]),
+        run(&[
+            "-name",
+            &long_target,
+            "-c",
+            COOKIE,
+            "-h",
+            &c_name,
+            "-a",
+            "erlang node []",
+        ]),
     );
+    let c_shost = next_client();
     seen.insert(
         "target/sname-with-host".into(),
-        run(&["-sname", &long_target, "-c", COOKIE, "-a", "erlang node []"]),
+        run(&[
+            "-sname",
+            &long_target,
+            "-c",
+            COOKIE,
+            "-h",
+            &c_shost,
+            "-a",
+            "erlang node []",
+        ]),
     );
 
     // --- -address ---------------------------------------------------------
     let port_text = port.to_string();
     let host_port = format!("{host}:{port}");
+    let c_ap = next_client();
     seen.insert(
         "address/port-only".into(),
-        run(&["-address", &port_text, "-c", COOKIE, "-a", "erlang node []"]),
+        run(&[
+            "-address",
+            &port_text,
+            "-c",
+            COOKIE,
+            "-h",
+            &c_ap,
+            "-a",
+            "erlang node []",
+        ]),
     );
+    let c_ahp = next_client();
     seen.insert(
         "address/host-and-port".into(),
-        run(&["-address", &host_port, "-c", COOKIE, "-a", "erlang node []"]),
+        run(&[
+            "-address",
+            &host_port,
+            "-c",
+            COOKIE,
+            "-h",
+            &c_ahp,
+            "-a",
+            "erlang node []",
+        ]),
     );
+    let c_av = next_client();
     seen.insert(
         "address/verbose".into(),
         run(&[
@@ -327,6 +428,8 @@ fn probe_matrix(
             &port_text,
             "-c",
             COOKIE,
+            "-h",
+            &c_av,
             "-v",
             "-a",
             "erlang node []",
@@ -356,9 +459,9 @@ fn probe_matrix(
 
     // --- -e ----------------------------------------------------------------
     let eval = |extra: &[&str], source: &str| {
-        let owned = with(extra);
+        let owned = with_unique_client(extra);
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        Probe::new(erl_call, otp_root, home)
+        Probe::new(erl_call, otp_root, epmd_port, home)
             .args(&refs)
             .stdin(source)
             .run()
@@ -385,7 +488,8 @@ fn probe_matrix(
     // follow-up call's output is identical when both engines worked.
     let source =
         format!("-module({module}).\n-export([answer/0]).\nanswer() -> compiled_and_loaded.\n");
-    let upload_args: Vec<&str> = target.iter().copied().chain(["-m"]).collect();
+    let upload_owned = with_unique_client(&["-m"]);
+    let upload_args: Vec<&str> = upload_owned.iter().map(String::as_str).collect();
     seen.insert("module/upload".into(), run_stdin(&upload_args, &source));
     seen.insert(
         "module/call-after-upload".into(),
@@ -423,10 +527,12 @@ fn erl_call_node_lifecycle_matches_otp() {
     let home = work.join("home");
     std::fs::create_dir_all(&home).expect("create the probe HOME");
     write_cookie(&home);
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private EPMD");
     let dream_erl_call = dream_entry(&work);
 
-    let otp = probe_lifecycle(&otp_erl_call, &otp_root, &home, "otp");
-    let dream = probe_lifecycle(&dream_erl_call, &otp_root, &home, "drm");
+    let otp = probe_lifecycle(&otp_erl_call, &otp_root, epmd_port, &home, "otp");
+    let dream = probe_lifecycle(&dream_erl_call, &otp_root, epmd_port, &home, "drm");
 
     assert!(
         otp.len() >= 6,
@@ -444,11 +550,16 @@ fn erl_call_node_lifecycle_matches_otp() {
 fn probe_lifecycle(
     erl_call: &Path,
     otp_root: &Path,
+    epmd_port: u16,
     home: &Path,
     tag: &str,
 ) -> BTreeMap<String, Observed> {
     let mut seen = BTreeMap::new();
-    let run = |args: &[&str]| Probe::new(erl_call, otp_root, home).args(args).run();
+    let run = |args: &[&str]| {
+        Probe::new(erl_call, otp_root, epmd_port, home)
+            .args(args)
+            .run()
+    };
     // Names of the nodes this probe may create: the only text the engine tag is
     // folded out of afterwards.
     let absent = format!("dreamecq{tag}absent");
@@ -457,8 +568,8 @@ fn probe_lifecycle(
     let via_script = format!("dreamecx{tag}");
     // Nodes `-s` starts are not children of this process; quit them on every
     // exit path, including a failed assertion above.
-    let _started_guard = QuitOnDrop::new(erl_call, otp_root, home, &started);
-    let _script_guard = QuitOnDrop::new(erl_call, otp_root, home, &via_script);
+    let _started_guard = QuitOnDrop::new(erl_call, otp_root, epmd_port, home, &started);
+    let _script_guard = QuitOnDrop::new(erl_call, otp_root, epmd_port, home, &via_script);
 
     // `-q` against a node that was never there is a success: the node is gone,
     // which is what was asked for.
@@ -468,21 +579,21 @@ fn probe_lifecycle(
     );
 
     // `-q` against a live node halts it.
-    let node = Node::start(otp_root, &live, home);
+    let node = Node::start(otp_root, epmd_port, &live, home);
     seen.insert(
         "halt/live-node".into(),
         run(&["-sname", &live, "-c", COOKIE, "-q"]),
     );
     seen.insert(
         "halt/node-is-gone".into(),
-        format!("registered={}", node_registered(otp_root, &live)).into(),
+        format!("registered={}", node_registered(otp_root, epmd_port, &live)).into(),
     );
     drop(node);
 
     // `-s` starts a node that is not running, then the call succeeds on it.
     // `erl_call -s` starts `erl` in its own process group, so that group is kept
     // (not killed at client exit) until this probe ends.
-    let (start_result, _started_group) = Probe::new(erl_call, otp_root, home)
+    let (start_result, _started_group) = Probe::new(erl_call, otp_root, epmd_port, home)
         .args(&[
             "-sname",
             &started,
@@ -495,7 +606,7 @@ fn probe_lifecycle(
         .run_owning_group();
     assert_started("-s", &start_result);
     seen.insert("start/creates-node".into(), start_result);
-    let registered = node_registered(otp_root, &started);
+    let registered = node_registered(otp_root, epmd_port, &started);
     assert!(registered, "-s left no registered node {started}");
     seen.insert(
         "start/node-is-registered".into(),
@@ -505,10 +616,14 @@ fn probe_lifecycle(
     let halted = run(&["-sname", &started, "-c", COOKIE, "-s", "-q"]);
     assert_started("-s -q", &halted);
     seen.insert("start/halt-overrides-start".into(), halted);
-    wait_deregistered(otp_root, &started);
+    wait_deregistered(otp_root, epmd_port, &started);
     seen.insert(
         "start/gone-after-halt".into(),
-        format!("registered={}", node_registered(otp_root, &started)).into(),
+        format!(
+            "registered={}",
+            node_registered(otp_root, epmd_port, &started)
+        )
+        .into(),
     );
 
     // `-x` runs a named program instead of `erl`. The wrapper records the
@@ -527,7 +642,7 @@ fn probe_lifecycle(
     )
     .expect("write the -x wrapper");
     make_executable(&script);
-    let (via_start, _script_group) = Probe::new(erl_call, otp_root, home)
+    let (via_start, _script_group) = Probe::new(erl_call, otp_root, epmd_port, home)
         .args(&[
             "-sname",
             &via_script,
@@ -543,7 +658,7 @@ fn probe_lifecycle(
     assert_started("-x", &via_start);
     seen.insert("script/starts-through-x".into(), via_start);
     assert!(
-        node_registered(otp_root, &via_script),
+        node_registered(otp_root, epmd_port, &via_script),
         "-s -x left no registered node {via_script}"
     );
     // The wrapper's arguments are normalised: the reply address and the nonce
@@ -562,10 +677,14 @@ fn probe_lifecycle(
         "script/halt".into(),
         run(&["-sname", &via_script, "-c", COOKIE, "-q"]),
     );
-    wait_deregistered(otp_root, &via_script);
+    wait_deregistered(otp_root, epmd_port, &via_script);
     seen.insert(
         "script/gone-after-halt".into(),
-        format!("registered={}", node_registered(otp_root, &via_script)).into(),
+        format!(
+            "registered={}",
+            node_registered(otp_root, epmd_port, &via_script)
+        )
+        .into(),
     );
 
     // Each engine has to own the nodes it starts and halts, so the names carry
@@ -596,15 +715,23 @@ fn sh_quote(path: &Path) -> String {
 struct QuitOnDrop<'a> {
     erl_call: &'a Path,
     otp_root: &'a Path,
+    epmd_port: u16,
     home: &'a Path,
     name: &'a str,
 }
 
 impl<'a> QuitOnDrop<'a> {
-    fn new(erl_call: &'a Path, otp_root: &'a Path, home: &'a Path, name: &'a str) -> Self {
+    fn new(
+        erl_call: &'a Path,
+        otp_root: &'a Path,
+        epmd_port: u16,
+        home: &'a Path,
+        name: &'a str,
+    ) -> Self {
         Self {
             erl_call,
             otp_root,
+            epmd_port,
             home,
             name,
         }
@@ -613,12 +740,12 @@ impl<'a> QuitOnDrop<'a> {
 
 impl Drop for QuitOnDrop<'_> {
     fn drop(&mut self) {
-        let _ = Probe::new(self.erl_call, self.otp_root, self.home)
+        let _ = Probe::new(self.erl_call, self.otp_root, self.epmd_port, self.home)
             .args(&["-sname", self.name, "-c", COOKIE, "-q"])
             .run_within(CLEANUP_WALL);
         if !std::thread::panicking() {
             assert!(
-                !node_registered(self.otp_root, self.name),
+                !node_registered(self.otp_root, self.epmd_port, self.name),
                 "node {} is still registered after -q",
                 self.name
             );
@@ -676,16 +803,18 @@ fn assert_no_hangs(label: &str, observations: &BTreeMap<String, Observed>) {
 struct Probe<'a> {
     erl_call: &'a Path,
     otp_root: &'a Path,
+    epmd_port: u16,
     home: &'a Path,
     args: Vec<String>,
     stdin: Option<String>,
 }
 
 impl<'a> Probe<'a> {
-    fn new(erl_call: &'a Path, otp_root: &'a Path, home: &'a Path) -> Self {
+    fn new(erl_call: &'a Path, otp_root: &'a Path, epmd_port: u16, home: &'a Path) -> Self {
         Self {
             erl_call,
             otp_root,
+            epmd_port,
             home,
             args: Vec::new(),
             stdin: None,
@@ -708,6 +837,8 @@ impl<'a> Probe<'a> {
         command
             .args(&self.args)
             .env("HOME", self.home)
+            .env("ERL_EPMD_PORT", self.epmd_port.to_string())
+            .env("ERL_CRASH_DUMP", "/dev/null")
             // `-s` finds `erl` through PATH, so the pinned installation leads.
             .env("PATH", support::toolchain_path(self.otp_root));
         command
@@ -819,9 +950,9 @@ fn assert_started(what: &str, observed: &Observed) {
 }
 
 /// Wait for EPMD to drop `name`, after a halt that returns before the node is gone.
-fn wait_deregistered(otp_root: &Path, name: &str) {
+fn wait_deregistered(otp_root: &Path, epmd_port: u16, name: &str) {
     let deadline = Instant::now() + NODE_SETTLE;
-    while node_registered(otp_root, name) {
+    while node_registered(otp_root, epmd_port, name) {
         assert!(
             Instant::now() < deadline,
             "node {name} is still registered after a halt"
@@ -842,10 +973,12 @@ impl Node {
     // panics. Clippy cannot follow ownership into `Drop`, so the lint is
     // silenced rather than satisfied by an extra wait.
     #[allow(clippy::zombie_processes)]
-    fn start(otp_root: &Path, name: &str, home: &Path) -> Self {
+    fn start(otp_root: &Path, epmd_port: u16, name: &str, home: &Path) -> Self {
         let mut child = Command::new(support::tool_bin(otp_root, "erl"))
             .args(["-sname", name, "-setcookie", COOKIE, "-noinput"])
             .env("HOME", home)
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("ERL_CRASH_DUMP", "/dev/null")
             .env("PATH", support::toolchain_path(otp_root))
             // `-m` makes the node write and compile the uploaded module in its
             // own working directory. Keep that inside the probe area rather
@@ -859,7 +992,9 @@ impl Node {
 
         let deadline = Instant::now() + NODE_SETTLE;
         while Instant::now() < deadline {
-            if epmd_names_if_up(otp_root).is_ok_and(|names| names_list_node(&names, name)) {
+            if epmd_names_if_up(otp_root, epmd_port)
+                .is_ok_and(|names| names_list_node(&names, name))
+            {
                 return Self {
                     name: name.to_owned(),
                     child,
@@ -874,8 +1009,8 @@ impl Node {
     }
 
     /// The distribution port EPMD holds for this node, which `-address` needs.
-    fn dist_port(&self, otp_root: &Path) -> u16 {
-        for line in epmd_names(otp_root).lines() {
+    fn dist_port(&self, otp_root: &Path, epmd_port: u16) -> u16 {
+        for line in epmd_names(otp_root, epmd_port).lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
             if let ["name", name, "at", "port", port] = fields.as_slice()
                 && *name == self.name
@@ -896,8 +1031,8 @@ impl Drop for Node {
 
 /// Whether EPMD currently lists `name`. An EPMD that cannot be queried is a
 /// harness failure, not an absent node.
-fn node_registered(otp_root: &Path, name: &str) -> bool {
-    names_list_node(&epmd_names(otp_root), name)
+fn node_registered(otp_root: &Path, epmd_port: u16, name: &str) -> bool {
+    names_list_node(&epmd_names(otp_root, epmd_port), name)
 }
 
 fn names_list_node(names: &str, name: &str) -> bool {
@@ -907,14 +1042,15 @@ fn names_list_node(names: &str, name: &str) -> bool {
 }
 
 /// `epmd -names`; panics when EPMD cannot be asked.
-fn epmd_names(otp_root: &Path) -> String {
-    epmd_names_if_up(otp_root).unwrap_or_else(|e| panic!("cannot query EPMD: {e}"))
+fn epmd_names(otp_root: &Path, epmd_port: u16) -> String {
+    epmd_names_if_up(otp_root, epmd_port).unwrap_or_else(|e| panic!("cannot query EPMD: {e}"))
 }
 
 /// `epmd -names`, or why it could not be read (EPMD not started yet, for one).
-fn epmd_names_if_up(otp_root: &Path) -> Result<String, String> {
+fn epmd_names_if_up(otp_root: &Path, epmd_port: u16) -> Result<String, String> {
     let out = Command::new(support::tool_bin(otp_root, "epmd"))
-        .arg("-names")
+        .args(["-port", &epmd_port.to_string(), "-names"])
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
         .output()
         .map_err(|e| format!("spawn epmd: {e}"))?;
     if out.status.success() {

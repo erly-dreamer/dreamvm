@@ -13074,12 +13074,28 @@ impl SchedulerShard {
         // Liveness ends and the process's timers go now; signals still queued for
         // it are answered once its links and monitors have heard of the exit.
         let queued = self.dir.begin_exit(pid);
-        // Tables pass to their heirs and owner-tracked Rust resources run `on_owner_down`
-        // BEFORE `drop(actor)` / GC `force_close` (`on_exit_release_tables` + `on_exit_owner_resources`).
+        // Tables pass to their heirs and owner-tracked Rust resources run `on_owner_down`,
+        // then drop `actor` (destroying its heap and any heap-held `ColdResource` handles)
+        // BEFORE propagating linked `Exit` or monitor `Down` signals so an observer on
+        // another scheduler waking on `DOWN` never observes the exited process's resources
+        // still live.
         if let Some(subs) = self.dir.subsystems() {
             subs.on_exit_release_tables(pid);
             subs.on_exit_owner_resources(pid, &reason);
         }
+        let out_exited_traces = if sched_traced {
+            sched_traces(
+                &actor,
+                &self.code_server,
+                &self.atoms,
+                "out_exited",
+                dreamvm_core_actor::actor_trace_flags::TF_EXITING,
+                true,
+            )
+        } else {
+            Vec::new()
+        };
+        drop(actor);
         for linked_pid in links {
             let _ = self.dir.send_signal(
                 linked_pid,
@@ -13138,27 +13154,17 @@ impl SchedulerShard {
         }
 
         // `erts_continue_exit_process` reports the finished exit last.
-        if sched_traced {
-            for (tracer, payload, has_sched) in sched_traces(
-                &actor,
+        for (tracer, payload, has_sched) in out_exited_traces {
+            send_trace_with_sched(
+                &self.dir,
                 &self.code_server,
                 &self.atoms,
-                "out_exited",
-                dreamvm_core_actor::actor_trace_flags::TF_EXITING,
-                true,
-            ) {
-                send_trace_with_sched(
-                    &self.dir,
-                    &self.code_server,
-                    &self.atoms,
-                    tracer,
-                    pid,
-                    payload,
-                    Some(has_sched),
-                );
-            }
+                tracer,
+                pid,
+                payload,
+                Some(has_sched),
+            );
         }
-        drop(actor);
         self.dir.release_pid(pid);
         if let Some(generation) = self.guests.remove(&slot_idx) {
             self.dir.shards[self.sched_id as usize].release_guest_slot(slot_idx, generation);
