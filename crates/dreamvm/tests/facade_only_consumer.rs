@@ -17,6 +17,11 @@ const BOUND: Duration = Duration::from_secs(150);
 fn write_consumer(dir: &Path, dreamvm_path: &Path) {
     let src = dir.join("src");
     fs::create_dir_all(&src).expect("src dir");
+    fs::copy(
+        dreamvm_path.join("../../Cargo.lock"),
+        dir.join("Cargo.lock"),
+    )
+    .expect("seed consumer Cargo.lock from workspace");
     fs::write(
         dir.join("Cargo.toml"),
         format!(
