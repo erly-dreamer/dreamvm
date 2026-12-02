@@ -372,3 +372,118 @@ fn schedulers_online_evacuation_and_pinned_offline_resume_match_otp29() {
 
     let _ = std::fs::remove_dir_all(&scratch_dir);
 }
+
+const UNBOUND_SPREAD_SRC: &str = r#"-module(unbound_spread_suite).
+-export([run/0, report_sched/1]).
+
+run() ->
+    process_flag(trap_exit, true),
+    Self = self(),
+    %% Sequential synchronous spawns (waiting for each child before spawning the next,
+    %% so the spawner's own run queue is empty at every spawn) must still spread across
+    %% all 4 online schedulers rather than piling onto the spawner's scheduler.
+    SeqScheds = spawn_seq(12, Self, []),
+    UniqueScheds = lists:usort(SeqScheds),
+
+    %% Explicit {scheduler, N} options must pin strictly to N (1..4).
+    PinnedScheds = [spawn_pinned(N, Self) || N <- [1, 2, 3, 4, 2, 4, 1, 3]],
+    {UniqueScheds, PinnedScheds}.
+
+spawn_seq(0, _Self, Acc) ->
+    lists:reverse(Acc);
+spawn_seq(N, Self, Acc) when N rem 2 =:= 0 ->
+    {Pid, Ref} = erlang:spawn_monitor(?MODULE, report_sched, [Self]),
+    S = receive {child_sched, Pid, Sched} -> Sched end,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok end,
+    spawn_seq(N - 1, Self, [S | Acc]);
+spawn_seq(N, Self, Acc) ->
+    Pid = erlang:spawn_link(?MODULE, report_sched, [Self]),
+    S = receive {child_sched, Pid, Sched} -> Sched end,
+    receive {'EXIT', Pid, normal} -> ok end,
+    spawn_seq(N - 1, Self, [S | Acc]).
+
+spawn_pinned(SchedNo, Self) ->
+    {Pid, Ref} = erlang:spawn_opt(?MODULE, report_sched, [Self], [monitor, {scheduler, SchedNo}]),
+    S = receive {child_sched, Pid, Sched} -> Sched end,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok end,
+    S.
+
+report_sched(Parent) ->
+    Parent ! {child_sched, self(), erlang:system_info(scheduler_id)}.
+"#;
+
+#[test]
+fn sequential_unbound_spawns_spread_across_online_schedulers_and_preserve_pinning() {
+    let _serial = ORIGIN_LOCK.lock().unwrap();
+    let scratch_dir =
+        std::env::temp_dir().join(format!("dreamvm_unbound_spread_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+
+    let erl_path = scratch_dir.join("unbound_spread_suite.erl");
+    std::fs::write(&erl_path, UNBOUND_SPREAD_SRC).unwrap();
+
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let erlc_out = Command::new(erlc)
+        .arg("-o")
+        .arg(&scratch_dir)
+        .arg(&erl_path)
+        .output()
+        .expect("erlc unbound_spread_suite.erl");
+    assert!(
+        erlc_out.status.success(),
+        "erlc failed: {}",
+        String::from_utf8_lossy(&erlc_out.stderr)
+    );
+
+    let beam_bytes = std::fs::read(scratch_dir.join("unbound_spread_suite.beam")).unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut cs = CodeServer::new();
+    let lists_beam = otp
+        .root()
+        .join("lib")
+        .read_dir()
+        .unwrap()
+        .filter_map(Result::ok)
+        .find_map(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy()
+                .starts_with("stdlib-")
+                .then(|| entry.path().join("ebin").join("lists.beam"))
+        })
+        .expect("stdlib lists.beam");
+    cs.register_module(load_beam_module(&std::fs::read(lists_beam).unwrap(), &atoms).unwrap());
+    cs.register_module(load_beam_module(&beam_bytes, &atoms).unwrap());
+    let cs = Arc::new(cs);
+
+    let expected = "{[1,2,3,4],[1,2,3,4,2,4,1,3]}";
+
+    {
+        let mut sim =
+            SimCluster::with_code_and_atoms(4, 0x59a0_2026, Arc::clone(&cs), Arc::clone(&atoms));
+        let root_pid = sim.spawn_beam_mfa("unbound_spread_suite", "run", &[]);
+        let _ = sim.run_until_quiescent(64, 100_000);
+        let rec = sim
+            .completed_record(root_pid)
+            .expect("SimCluster root completed");
+        let ret = rec.normal_return.expect("normal return");
+        assert_eq!(render_completed_term(&atoms, &ret), expected);
+    }
+
+    {
+        let pool = MultiSchedulerPool::new(4, Arc::clone(&cs), Arc::clone(&atoms), 64);
+        let root_pid = pool.spawn_beam_mfa("unbound_spread_suite", "run", &[]);
+        assert!(
+            pool.wait_for_target_or_halt(root_pid, Duration::from_secs(10)),
+            "4-thread MultiSchedulerPool timed out"
+        );
+        let rec = pool
+            .completed_record(root_pid)
+            .expect("pool root completed");
+        let ret = rec.normal_return.expect("normal return");
+        assert_eq!(render_completed_term(&atoms, &ret), expected);
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+}

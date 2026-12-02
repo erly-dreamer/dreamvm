@@ -4210,13 +4210,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            let preferred = dreamvm_core_actor::kernel::scheduler_thread::current()
-                .map(|id| (id - 1) as u16)
-                .or_else(|| env.self_pid.as_pid().map(|(s, _, _)| s));
-            let Some((target_sched, child_pid, slot_idx)) = (match preferred {
-                Some(sched) => kctx.dir.try_reserve_pid_local_or_round_robin(sched),
-                None => kctx.dir.try_reserve_pid_round_robin(),
-            }) else {
+            let Some((target_sched, child_pid, slot_idx)) = kctx.dir.try_reserve_pid_round_robin()
+            else {
                 return Some(Err(raise_process_table_full(env, kctx, pc, reds)));
             };
             // The first `erts_literal_area_collector:start/0` system process is the VM's
@@ -6161,15 +6156,7 @@ fn reserve_spawn_pid(
     mem_opts: &SpawnMemOpts,
 ) -> Option<(u16, RawWord, u32)> {
     let reserved = match mem_opts.bound_scheduler {
-        0 => {
-            let preferred = dreamvm_core_actor::kernel::scheduler_thread::current()
-                .map(|id| (id - 1) as u16)
-                .or_else(|| env.self_pid.as_pid().map(|(s, _, _)| s));
-            match preferred {
-                Some(sched) => dir.try_reserve_pid_local_or_round_robin(sched),
-                None => dir.try_reserve_pid_round_robin(),
-            }
-        }
+        0 => dir.try_reserve_pid_round_robin(),
         n => dir.try_reserve_pid_on(n - 1),
     }?;
     if let Some(slot) = dir.slot_for_pid(reserved.1) {

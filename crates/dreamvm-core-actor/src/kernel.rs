@@ -5253,32 +5253,6 @@ impl PidSlotDirectory {
         self.try_reserve_pid(None)
     }
 
-    /// [`Self::try_reserve_pid_round_robin`] with locality preference: places the
-    /// child on `preferred_sched` when its run queue is shallow (`<= 2` runnable
-    /// actors), spilling across online peer schedulers when busy.
-    #[inline]
-    pub fn try_reserve_pid_local_or_round_robin(
-        &self,
-        preferred_sched: u16,
-    ) -> Option<(u16, RawWord, u32)> {
-        let online = self.online_schedulers();
-        let target = if (preferred_sched as usize) < online
-            && self.shards[preferred_sched as usize]
-                .stats
-                .run_queue_length()
-                <= 2
-        {
-            preferred_sched
-        } else {
-            let mut pick = self.next_round_robin_scheduler();
-            if online > 1 && pick == preferred_sched {
-                pick = ((pick as usize + 1) % online) as u16;
-            }
-            pick
-        };
-        self.try_reserve_pid_on(target)
-    }
-
     /// [`Self::try_reserve_pid_round_robin`] for a process bound to scheduler
     /// `sched_id` (0-based) by `{scheduler, N}`.
     #[inline]
