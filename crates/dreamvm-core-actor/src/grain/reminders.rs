@@ -281,6 +281,33 @@ impl ReminderScheduler {
         Ok(existed_in_store)
     }
 
+    /// Snapshot all locally tracked reminder records belonging to `key` (for live handoff transfer).
+    #[must_use]
+    pub fn reminders_for_key(&self, key: &GrainKey) -> Vec<ReminderRecord> {
+        self.entries
+            .values()
+            .filter(|e| &e.key == key)
+            .map(|e| e.record.clone())
+            .collect()
+    }
+
+    /// Retain only locally scheduled reminders whose key satisfies `keep`, returning how many
+    /// were dropped.
+    pub fn retain_keys(&mut self, mut keep: impl FnMut(&GrainKey) -> bool) -> usize {
+        let to_remove: Vec<(u64, ReminderId)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !keep(&e.key))
+            .map(|(&id, e)| (e.record.schedule.next_due_epoch_ms(), id))
+            .collect();
+        let count = to_remove.len();
+        for (due, id) in to_remove {
+            self.deadlines.remove(&(due, id));
+            self.entries.remove(&id);
+        }
+        count
+    }
+
     /// Remove all locally scheduled reminders belonging to `key` (used when purging a grain).
     pub fn clear_for_key(&mut self, key: &GrainKey) -> usize {
         let to_remove: Vec<(u64, ReminderId)> = self

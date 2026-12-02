@@ -704,6 +704,16 @@ impl BeamGrainState {
     }
 
     #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn registered_type_stores(&self) -> Vec<(Atom, Arc<dyn GrainStorageAdapter>)> {
+        self.types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(gt, t)| (gt.clone(), Arc::clone(&t.store)))
+            .collect()
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
     pub(crate) fn min_lease_ttl(&self) -> Option<Duration> {
         let map = self.types.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out: Option<Duration> = None;

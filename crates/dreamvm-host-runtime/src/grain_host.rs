@@ -6913,6 +6913,11 @@ enum ClusterGrainRpcReq {
         chain_id: Option<u128>,
         payload: Bytes,
     },
+    PreflightHandoff {
+        grain_type: String,
+        grain_id: Bytes,
+        from_epoch: u64,
+    },
 }
 
 /// What a request routed to a grain's main copy asks of it.
@@ -7012,6 +7017,20 @@ impl ClusterGrainRpcReq {
                 *chain_id,
                 payload.clone(),
             ),
+            Self::PreflightHandoff {
+                grain_type,
+                grain_id,
+                from_epoch,
+            } => (
+                5,
+                false,
+                grain_type.clone(),
+                grain_id.clone(),
+                *from_epoch,
+                0,
+                None,
+                Bytes::default(),
+            ),
         };
         encode_grain_bytes(&tup)
     }
@@ -7049,6 +7068,11 @@ impl ClusterGrainRpcReq {
                     activate: chain_id != 0,
                 },
             }),
+            5 => Ok(Self::PreflightHandoff {
+                grain_type,
+                grain_id,
+                from_epoch: expected_epoch,
+            }),
             other => Err(GrainError::HandoffFailed(format!(
                 "unknown ClusterGrainRpcReq tag {other}"
             ))),
@@ -7084,6 +7108,7 @@ enum ClusterGrainRpcResp {
     Hint(Bytes),
     CastOk,
     Err(GrainError),
+    PreflightOk,
 }
 
 #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -7137,6 +7162,7 @@ impl ClusterGrainRpcResp {
                 effect_error::encode(err, &mut bytes);
                 (6, 0, 0, 0, 0, 0, String::new(), Some(Bytes::from(bytes)))
             }
+            Self::PreflightOk => (7, 0, 0, 0, 0, 0, String::new(), None),
         };
         encode_grain_bytes(&tup)
     }
@@ -7179,6 +7205,7 @@ impl ClusterGrainRpcResp {
                     .and_then(|bytes| effect_error::decode(bytes.as_slice()))
                     .ok_or_else(|| malformed("has no readable error"))?,
             )),
+            7 => Ok(Self::PreflightOk),
             other => Err(GrainError::HandoffFailed(format!(
                 "unknown ClusterGrainRpcResp tag {other}"
             ))),
@@ -7189,7 +7216,63 @@ impl ClusterGrainRpcResp {
 /// Layout version of a teleported grain's state bundle. It changes whenever the bundle's
 /// contents do, so a node never reads a bundle laid out by a different version.
 #[cfg(all(feature = "cluster", feature = "tokio"))]
-const TELEPORT_BUNDLE_VERSION: u32 = 2;
+const TELEPORT_BUNDLE_VERSION: u32 = 3;
+
+/// Reminders carried in a teleport bundle: `(id, name, sched_kind, due_ms, interval_ms, payload)`.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+type TeleportReminders = Vec<(u128, String, u8, u64, u64, Bytes)>;
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+fn reminders_for_teleport(reminders: &[ReminderRecord]) -> TeleportReminders {
+    reminders
+        .iter()
+        .map(|r| {
+            let (kind, due_ms, interval_ms) = match r.schedule {
+                ReminderSchedule::OneShot { due_epoch_ms } => (0_u8, due_epoch_ms, 0_u64),
+                ReminderSchedule::Repeating {
+                    next_due_epoch_ms,
+                    interval_ms,
+                } => (1_u8, next_due_epoch_ms, interval_ms),
+            };
+            (
+                r.reminder_id.as_u128(),
+                r.name.clone(),
+                kind,
+                due_ms,
+                interval_ms,
+                Bytes::from(r.payload.clone()),
+            )
+        })
+        .collect()
+}
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+fn reminders_from_teleport(raw: TeleportReminders) -> Result<Vec<ReminderRecord>, GrainError> {
+    raw.into_iter()
+        .map(|(id, name, kind, due_ms, interval_ms, payload)| {
+            let schedule = match kind {
+                0 => ReminderSchedule::OneShot {
+                    due_epoch_ms: due_ms,
+                },
+                1 => ReminderSchedule::Repeating {
+                    next_due_epoch_ms: due_ms,
+                    interval_ms: interval_ms.max(1),
+                },
+                other => {
+                    return Err(GrainError::HandoffFailed(format!(
+                        "unknown teleported reminder schedule tag {other}"
+                    )));
+                }
+            };
+            Ok(ReminderRecord {
+                reminder_id: ReminderId(id),
+                name,
+                schedule,
+                payload: payload.into_vec(),
+            })
+        })
+        .collect()
+}
 
 /// A teleport state bundle: `{Version, Body}`, with `Body` the encoded `bundle`.
 #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -8916,13 +8999,103 @@ impl GrainHost {
         Ok(items)
     }
 
+    /// Returns `true` when this node should own durable reminder timers for `key`.
+    ///
+    /// Standalone hosts own all reminders locally. Clustered hosts own a key's reminder timers
+    /// only when the grain is currently resident on this node or this node is the current
+    /// consistent-hash ring primary for `key` (preventing N-node simultaneous wake/fence wars).
+    pub(crate) fn should_host_reminder_locally(&self, key: &GrainKey) -> bool {
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        if let Some(cs) = self.cluster_host_state() {
+            if self.slots.is_live_resident(key) {
+                return true;
+            }
+            let local_node = &cs.coord.local_member().node;
+            return cs
+                .coord
+                .current_ring()
+                .owner_for(key)
+                .is_some_and(|member| &member.node == local_node);
+        }
+        #[cfg(not(all(feature = "cluster", feature = "tokio")))]
+        let _ = key;
+        true
+    }
+
     pub(crate) fn schedule_stored_reminders(&self, reminders: Vec<(GrainKey, ReminderRecord)>) {
+        let filtered: Vec<(GrainKey, ReminderRecord)> = reminders
+            .into_iter()
+            .filter(|(key, _)| self.should_host_reminder_locally(key))
+            .collect();
         let mut sched = self
             .reminders
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for (key, rem) in reminders {
+        for (key, rem) in filtered {
             sched.schedule_local(key, GrainEpoch(1), rem);
+        }
+    }
+
+    /// Reconcile local reminder timers against current cluster ring ownership:
+    /// drop timers for keys this node no longer owns, and arm stored reminders for keys
+    /// whose ownership moved to this node.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn reconcile_clustered_reminders(&self) {
+        let keys_to_drop: Vec<GrainKey> = {
+            let mut sched = self
+                .reminders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut kept_check = Vec::new();
+            // Collect keys via retain_keys without holding reminders lock while checking slots/cluster
+            sched.retain_keys(|k| {
+                kept_check.push(k.clone());
+                true
+            });
+            kept_check
+                .into_iter()
+                .filter(|k| !self.should_host_reminder_locally(k))
+                .collect()
+        };
+        if !keys_to_drop.is_empty() {
+            let mut sched = self
+                .reminders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for key in &keys_to_drop {
+                sched.clear_for_key(key);
+            }
+        }
+
+        let mut stores: Vec<(Atom, Arc<dyn GrainStorageAdapter>)> = Vec::new();
+        {
+            let map = self
+                .sync_types
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (gt, f) in map.iter() {
+                stores.push((gt.clone(), Arc::clone(f.store())));
+            }
+        }
+        {
+            let map = self
+                .async_types
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (gt, f) in map.iter() {
+                stores.push((gt.clone(), Arc::clone(f.store())));
+            }
+        }
+        #[cfg(feature = "beam-core")]
+        {
+            for (gt, store) in self.beam.registered_type_stores() {
+                stores.push((gt, store));
+            }
+        }
+        for (gt, store) in stores {
+            if let Ok(reminders) = Self::stored_reminders(&gt, store.as_ref()) {
+                self.schedule_stored_reminders(reminders);
+            }
         }
     }
 
@@ -10364,6 +10537,9 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner)
             .poll_due(now_epoch_ms);
         for due in acknowledgements {
+            if !self.should_host_reminder_locally(&due.key) {
+                continue;
+            }
             if let Some((_, store)) = self.lookup_type_and_store(&due.key.grain_type) {
                 let _ = self.ack_reminder(
                     store.as_ref(),
@@ -10374,7 +10550,7 @@ impl GrainHost {
             }
         }
 
-        let count = due_list.len();
+        let mut count = 0usize;
         for DueReminder {
             key,
             reminder,
@@ -10382,6 +10558,14 @@ impl GrainHost {
             ..
         } in due_list
         {
+            if !self.should_host_reminder_locally(&key) {
+                self.reminders
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear_for_key(&key);
+                continue;
+            }
+            count += 1;
             let reminder_id = reminder.reminder_id;
             let delivery = ReminderDelivery {
                 reminder_id,
@@ -10464,6 +10648,9 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner)
             .poll_due(now_epoch_ms);
         for due in acknowledgements {
+            if !self.should_host_reminder_locally(&due.key) {
+                continue;
+            }
             if let Some((_, store)) = self.lookup_type_and_store(&due.key.grain_type) {
                 let host_ack = Arc::clone(self);
                 let key = due.key;
@@ -10478,7 +10665,7 @@ impl GrainHost {
             }
         }
 
-        let count = due_list.len();
+        let mut count = 0usize;
         for DueReminder {
             key,
             reminder,
@@ -10486,6 +10673,14 @@ impl GrainHost {
             ..
         } in due_list
         {
+            if !self.should_host_reminder_locally(&key) {
+                self.reminders
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear_for_key(&key);
+                continue;
+            }
+            count += 1;
             let reminder_id = reminder.reminder_id;
             let delivery = ReminderDelivery {
                 reminder_id,
@@ -11183,6 +11378,14 @@ impl GrainHost {
                                         slot: m.node_slot,
                                     })
                                 }
+                                Ok(ClusterGrainRpcReq::PreflightHandoff {
+                                    grain_type,
+                                    grain_id,
+                                    from_epoch: _,
+                                }) => Some(host_for_proc.handle_preflight_handoff(
+                                    &grain_type,
+                                    grain_id.as_slice(),
+                                )),
                                 Ok(ClusterGrainRpcReq::Wire(wire_bytes)) => {
                                     match host_for_proc.handle_inbound_wire_message(
                                         &cs_for_proc,
@@ -11637,7 +11840,48 @@ impl GrainHost {
         let view = cs.coord.update_membership(live_members, current_epoch_ms());
         self.arbiter.set_ring_view_epoch(view);
         self.renew_cluster_lease_once(&cs).await;
+        self.reconcile_clustered_reminders();
         view
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn handle_preflight_handoff(&self, grain_type: &str, grain_id: &[u8]) -> ClusterGrainRpcResp {
+        let key = match GrainKey::from_type_str(grain_type, grain_id) {
+            Ok(k) => k,
+            Err(e) => return ClusterGrainRpcResp::Err(GrainError::InvalidKey(e.to_string())),
+        };
+        if self.hosted_options(&key.grain_type).is_none() {
+            return ClusterGrainRpcResp::Err(GrainError::GrainNotFound);
+        }
+        if let Err(err) = self.check_shared_store_for_move(&key) {
+            return ClusterGrainRpcResp::Err(err);
+        }
+        ClusterGrainRpcResp::PreflightOk
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    async fn preflight_handoff(
+        &self,
+        cs: &Arc<ClusterHostState>,
+        target_node: &NodeName,
+        key: &GrainKey,
+        from_epoch: GrainEpoch,
+    ) -> Result<(), GrainError> {
+        let req = ClusterGrainRpcReq::PreflightHandoff {
+            grain_type: key.grain_type.as_str().to_owned(),
+            grain_id: Bytes::from(key.grain_id.to_vec()),
+            from_epoch: from_epoch.as_u64(),
+        };
+        match self
+            .send_cluster_rpc(cs, target_node, &req, HANDOFF_FRAME_TIMEOUT)
+            .await?
+        {
+            ClusterGrainRpcResp::PreflightOk => Ok(()),
+            ClusterGrainRpcResp::Err(e) => Err(e),
+            other => Err(GrainError::HandoffFailed(format!(
+                "target refused preflight handoff, got {other:?}"
+            ))),
+        }
     }
 
     #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -11874,6 +12118,11 @@ impl GrainHost {
                     slot: m.node_slot,
                 }
             }
+            ClusterGrainRpcReq::PreflightHandoff {
+                grain_type,
+                grain_id,
+                from_epoch: _,
+            } => self.handle_preflight_handoff(&grain_type, grain_id.as_slice()),
             ClusterGrainRpcReq::Wire(wire_bytes) => {
                 match self.handle_inbound_wire_message(cs, wire_bytes.as_slice()) {
                     WireReply::Now(resp) => resp,
@@ -11994,6 +12243,39 @@ impl GrainHost {
                         _ => None,
                     });
                     let Some(handle) = local_handle else {
+                        let (reply, rx) = ReplyResponder::new_async();
+                        let env = GrainEnvelope::Call {
+                            chain_id: cid,
+                            request_id: req_id,
+                            payload,
+                            reply,
+                        };
+                        if self.slots.buffer_if_migrating_out(&key, env).is_ok() {
+                            return match rx.await {
+                                Ok(Ok(rep)) => {
+                                    let schema = self
+                                        .lookup_type_options(&key.grain_type)
+                                        .map_or(1, |o| o.schema);
+                                    let res = self.local_cluster_residence(
+                                        cs,
+                                        &key,
+                                        GrainEpoch(expected_epoch.max(1)),
+                                        schema,
+                                    );
+                                    ClusterGrainRpcResp::CallOk {
+                                        reply: Bytes::from(rep),
+                                        node: res.node.as_str().to_owned(),
+                                        node_slot: res.node_slot,
+                                        creation: res.creation,
+                                        pid_raw: res.pid.0,
+                                        epoch: res.epoch.as_u64(),
+                                        schema: res.schema,
+                                    }
+                                }
+                                Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
+                                Err(_) => ClusterGrainRpcResp::Err(GrainError::GrainNotFound),
+                            };
+                        }
                         return self.no_local_activation_hint(cs, key, expected_epoch);
                     };
                     let schema = self
@@ -12082,6 +12364,19 @@ impl GrainHost {
                     {
                         return ClusterGrainRpcResp::CastOk;
                     }
+                    if self
+                        .slots
+                        .buffer_if_migrating_out(
+                            &key,
+                            GrainEnvelope::Cast {
+                                chain_id: chain_id.map(ChainId),
+                                payload: payload.clone().into_vec(),
+                            },
+                        )
+                        .is_ok()
+                    {
+                        return ClusterGrainRpcResp::CastOk;
+                    }
                 }
                 let _ = self.dispatch_async_cast(&key, chain_id.map(ChainId), payload.into_vec());
                 ClusterGrainRpcResp::CastOk
@@ -12154,17 +12449,24 @@ impl GrainHost {
 
         #[cfg(feature = "beam-core")]
         if self.beam.get_type(&reassembled.key.grain_type).is_some() {
-            let (last_turn_seq, dedup_entries, inner_kind, raw_state_bytes) =
+            let (last_turn_seq, dedup_entries, transferred_reminders, inner_kind, raw_state_bytes) =
                 if reassembled.payload_kind == SnapshotPayloadKind::OpaqueBytes {
-                    let (seq, raw_dedup, kind_u8, raw_bytes): (u64, TeleportDedup, u8, Bytes) =
-                        decode_teleport_bundle(&reassembled.state_bytes)?;
+                    let (seq, raw_dedup, raw_rems, kind_u8, raw_bytes): (
+                        u64,
+                        TeleportDedup,
+                        TeleportReminders,
+                        u8,
+                        Bytes,
+                    ) = decode_teleport_bundle(&reassembled.state_bytes)?;
                     let entries = dedup_from_teleport(raw_dedup)?;
+                    let rems = reminders_from_teleport(raw_rems)?;
                     let k = SnapshotPayloadKind::from_u8(kind_u8)
                         .unwrap_or(SnapshotPayloadKind::PortableEtf);
-                    (seq, entries, k, raw_bytes.into_vec())
+                    (seq, entries, rems, k, raw_bytes.into_vec())
                 } else {
                     (
                         0,
+                        Vec::new(),
                         Vec::new(),
                         reassembled.payload_kind,
                         reassembled.state_bytes,
@@ -12187,6 +12489,9 @@ impl GrainHost {
             let pid = actor.pid;
             let schema = reassembled.schema;
             let new_ep = reassembled.new_epoch;
+            for rem in transferred_reminders {
+                self.schedule_reminder_local(reassembled.key.clone(), new_ep, rem);
+            }
 
             for env_bytes in ordered_envelopes {
                 if let Ok(fwd) = ForwardedGrainEnv::decode_bytes(&env_bytes) {
@@ -12284,14 +12589,19 @@ impl GrainHost {
             .cloned()
             .ok_or(GrainError::GrainNotFound)?;
 
-        let (last_turn_seq, dedup_entries, raw_state_bytes) =
+        let (last_turn_seq, dedup_entries, transferred_reminders, raw_state_bytes) =
             if reassembled.payload_kind == SnapshotPayloadKind::OpaqueBytes {
-                let (seq, raw_dedup, raw_bytes): (u64, TeleportDedup, Bytes) =
-                    decode_teleport_bundle(&reassembled.state_bytes)?;
+                let (seq, raw_dedup, raw_rems, raw_bytes): (
+                    u64,
+                    TeleportDedup,
+                    TeleportReminders,
+                    Bytes,
+                ) = decode_teleport_bundle(&reassembled.state_bytes)?;
                 let entries = dedup_from_teleport(raw_dedup)?;
-                (seq, entries, raw_bytes.into_vec())
+                let rems = reminders_from_teleport(raw_rems)?;
+                (seq, entries, rems, raw_bytes.into_vec())
             } else {
-                (0, Vec::new(), reassembled.state_bytes)
+                (0, Vec::new(), Vec::new(), reassembled.state_bytes)
             };
 
         let snap = SnapshotRecord {
@@ -12306,8 +12616,11 @@ impl GrainHost {
             epoch: reassembled.new_epoch.as_u64(),
             snapshot: Some(snap),
             journal: Vec::new(),
-            reminders: Vec::new(),
+            reminders: transferred_reminders.clone(),
         };
+        for rem in transferred_reminders {
+            self.schedule_reminder_local(reassembled.key.clone(), reassembled.new_epoch, rem);
+        }
         let (activated, activation_outcome) = tokio::sync::oneshot::channel();
         let handle = factory.spawn_async_actor(
             Arc::clone(self),
@@ -12818,6 +13131,19 @@ impl GrainHost {
         {
             return Ok(());
         }
+        if self
+            .slots
+            .buffer_if_migrating_out(
+                key,
+                GrainEnvelope::Cast {
+                    chain_id,
+                    payload: payload.clone(),
+                },
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
 
         let admission =
             cs.coord
@@ -12926,6 +13252,21 @@ impl GrainHost {
                         reply,
                     };
                     if handle.tx.send(env).is_ok()
+                        && let Ok(res) = rx.await
+                    {
+                        return res;
+                    }
+                }
+
+                {
+                    let (reply, rx) = ReplyResponder::new_async();
+                    let env = GrainEnvelope::Call {
+                        chain_id: *chain_id,
+                        request_id: *request_id,
+                        payload: payload.clone(),
+                        reply,
+                    };
+                    if self.slots.buffer_if_migrating_out(key, env).is_ok()
                         && let Ok(res) = rx.await
                     {
                         return res;
@@ -13165,6 +13506,112 @@ impl GrainHost {
 
     /// The move [`Self::migrate_grain_to`] runs to its outcome.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn collect_handoff_reminders(
+        &self,
+        key: &GrainKey,
+        stored_reminders: &[ReminderRecord],
+    ) -> Vec<ReminderRecord> {
+        let mut out = self
+            .reminders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reminders_for_key(key);
+        for rem in stored_reminders {
+            if !out.iter().any(|r| r.reminder_id == rem.reminder_id) {
+                out.push(rem.clone());
+            }
+        }
+        out
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    async fn forward_migrating_envelope(
+        self: &Arc<Self>,
+        cs: &Arc<ClusterHostState>,
+        key: &GrainKey,
+        final_res: &ClusterGrainResidence,
+        env: GrainEnvelope,
+    ) {
+        match env {
+            GrainEnvelope::Call {
+                chain_id,
+                request_id,
+                payload,
+                reply,
+            } => {
+                let op = RoutedOp::Call {
+                    chain_id,
+                    request_id,
+                    payload,
+                };
+                let res = match self
+                    .forward_direct_call_to_peer(cs, &final_res.node, key, final_res.epoch, &op)
+                    .await
+                {
+                    Ok(Some((rep, _))) => Ok(rep),
+                    Ok(None) => {
+                        let rpc = ClusterGrainRpcReq::Call {
+                            via_arbiter: true,
+                            grain_type: key.grain_type.as_str().to_owned(),
+                            grain_id: Bytes::from(key.grain_id.to_vec()),
+                            expected_epoch: final_res.epoch.as_u64(),
+                            op,
+                        };
+                        match self
+                            .send_cluster_rpc(cs, &final_res.node, &rpc, Duration::from_secs(5))
+                            .await
+                        {
+                            Ok(ClusterGrainRpcResp::CallOk { reply: rep, .. }) => {
+                                Ok(rep.into_vec())
+                            }
+                            Ok(ClusterGrainRpcResp::Err(e)) => Err(e),
+                            Ok(_) => Err(GrainError::GrainNotFound),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                reply.resolve(res);
+            }
+            GrainEnvelope::Cast { chain_id, payload } => {
+                let rpc = ClusterGrainRpcReq::Cast {
+                    via_arbiter: false,
+                    grain_type: key.grain_type.as_str().to_owned(),
+                    grain_id: Bytes::from(key.grain_id.to_vec()),
+                    chain_id: chain_id.map(ChainId::as_u128),
+                    payload: Bytes::from(payload),
+                };
+                let _ = self
+                    .send_cluster_rpc(cs, &final_res.node, &rpc, Duration::from_secs(5))
+                    .await;
+            }
+            GrainEnvelope::PassivateIfIdle { done, .. } => {
+                if let Some(d) = done {
+                    d.resolve(Ok(Vec::new()));
+                }
+            }
+            GrainEnvelope::MergeBranches { done, activate, .. } => {
+                let op = RoutedOp::Merge { activate };
+                let res = match self
+                    .forward_direct_call_to_peer(cs, &final_res.node, key, final_res.epoch, &op)
+                    .await
+                {
+                    Ok(Some((rep, _))) => Ok(rep),
+                    Ok(None) => Err(GrainError::GrainNotFound),
+                    Err(e) => Err(e),
+                };
+                done.resolve(res);
+            }
+            other => {
+                abort_envelope(
+                    other,
+                    &GrainError::HandoffFailed("grain migrated to peer".into()),
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
     #[allow(clippy::too_many_lines)]
     async fn migrate_grain_now(
         self: &Arc<Self>,
@@ -13216,6 +13663,12 @@ impl GrainHost {
             return Err(branch_handoff_refused());
         }
 
+        // Preflight the target BEFORE freezing the source or bumping the epoch in storage!
+        // If the target lacks the type, has a store mismatch, or is unreachable, the source
+        // stays alive and unfenced.
+        self.preflight_handoff(&cs, target_node, key, handle.epoch)
+            .await?;
+
         let (freeze_tx, freeze_rx) = tokio::sync::oneshot::channel();
         handle
             .tx
@@ -13244,8 +13697,11 @@ impl GrainHost {
                 .ok_or(GrainError::GrainNotFound)?;
             let options = factory.options();
 
-            let new_epoch = match options.durability {
-                DurabilityMode::None => GrainEpoch(frozen.from_epoch.as_u64().saturating_add(1)),
+            let (new_epoch, stored_reminders) = match options.durability {
+                DurabilityMode::None => (
+                    GrainEpoch(frozen.from_epoch.as_u64().saturating_add(1)),
+                    Vec::new(),
+                ),
                 DurabilityMode::Snapshot | DurabilityMode::Journal => {
                     let bumped = factory
                         .store()
@@ -13261,14 +13717,17 @@ impl GrainHost {
                     factory
                         .store()
                         .put_snapshot(key, bumped.epoch, &snap, frozen.last_turn_seq)?;
-                    GrainEpoch(bumped.epoch)
+                    (GrainEpoch(bumped.epoch), bumped.reminders)
                 }
             };
 
             let dedup_pairs = dedup_for_teleport(&frozen.dedup_entries);
+            let active_reminders = self.collect_handoff_reminders(key, &stored_reminders);
+            let rem_tuples = reminders_for_teleport(&active_reminders);
             let bundle_bytes = encode_teleport_bundle(&(
                 frozen.last_turn_seq,
                 dedup_pairs,
+                rem_tuples,
                 Bytes::from(frozen.state_bytes.clone()),
             ))?;
 
@@ -13503,8 +13962,12 @@ impl GrainHost {
             }
         };
 
-        // 4. Atomically install `GrainMoved` in `directory` & `handoff_hints` BEFORE removing
-        //    `handle` from `async_residents` and closing `rx` so zero local re-activation is possible!
+        // 4. Clear source timers, enter `MigratingOut` so any late arrivals on this node
+        //    buffer strictly behind `rx`, close `rx`, and update `directory`.
+        self.reminders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_for_key(key);
         let move_hint = GrainCacheHint::GrainMoved {
             key: key.clone(),
             new_node: final_res.node.clone(),
@@ -13515,66 +13978,49 @@ impl GrainHost {
             schema: final_res.schema,
         };
         {
-            self.publish_handoff_hint(&cs, key, move_hint);
+            let _ = self.slots.enter_migrating_out(
+                key,
+                frozen.from_epoch,
+                final_res.node.as_str().to_owned(),
+            );
             rx.close();
-            let _ = self
-                .slots
-                .remove_resident_if(key, |ep, _| ep <= frozen.from_epoch);
+            self.directory
+                .insert_or_adopt(key.clone(), final_res.to_local_residence());
         }
 
+        // 5. Drain held merges, `rx` tail, and `MigratingOut` buffer sequentially in ONE
+        //    strict FIFO loop directly to `final_res.node` (never spawning per-envelope tasks!).
         for (done, activate) in held_merges {
-            self.reroute_merge(key, done, activate);
+            self.forward_migrating_envelope(
+                &cs,
+                key,
+                &final_res,
+                GrainEnvelope::MergeBranches {
+                    branches: Vec::new(),
+                    done,
+                    activate,
+                },
+            )
+            .await;
         }
-
-        // 5. Forward any ultra-late envelopes that entered `rx` during the `HandoffFlushed` RTT
-        //    in FIFO order directly to `final_res` on `target_node`!
         while let Some(late_env) = rx.recv().await {
-            match late_env {
-                GrainEnvelope::Call {
-                    chain_id,
-                    request_id,
-                    payload,
-                    reply,
-                } => {
-                    if let Some(th) = self.tokio_handle_opt() {
-                        let host_fwd = Arc::clone(self);
-                        let cs_fwd = Arc::clone(&cs);
-                        let key_fwd = key.clone();
-                        th.spawn(async move {
-                            let out = host_fwd
-                                .dispatch_clustered_async_call(
-                                    &cs_fwd,
-                                    &key_fwd,
-                                    RoutedOp::Call {
-                                        chain_id,
-                                        request_id,
-                                        payload,
-                                    },
-                                )
-                                .await;
-                            reply.resolve(out);
-                        });
-                    }
-                }
-                GrainEnvelope::Cast { chain_id, payload } => {
-                    let _ = self.dispatch_clustered_async_cast(&cs, key, chain_id, payload);
-                }
-                GrainEnvelope::PassivateIfIdle { done, .. } => {
-                    if let Some(d) = done {
-                        d.resolve(Ok(Vec::new()));
-                    }
-                }
-                GrainEnvelope::MergeBranches { done, activate, .. } => {
-                    self.reroute_merge(key, done, activate);
-                }
-                other => {
-                    abort_envelope(
-                        other,
-                        &GrainError::HandoffFailed("grain migrated to peer".into()),
-                    );
-                }
+            self.forward_migrating_envelope(&cs, key, &final_res, late_env)
+                .await;
+        }
+        loop {
+            while let Some(buffered_env) = self.slots.pop_migrating_out_envelope(key) {
+                self.forward_migrating_envelope(&cs, key, &final_res, buffered_env)
+                    .await;
+            }
+            if self.slots.try_finish_migrating_out_to_moved(
+                key,
+                final_res.node.as_str().to_owned(),
+                final_res.epoch,
+            ) {
+                break;
             }
         }
+        self.publish_handoff_hint(&cs, key, move_hint);
 
         Ok(final_res)
     }
@@ -13589,6 +14035,10 @@ impl GrainHost {
         target_node: &NodeName,
         target_member: &RingMember,
     ) -> Result<ClusterGrainResidence, GrainError> {
+        // Preflight the target BEFORE freezing the BEAM actor or bumping storage epoch!
+        self.preflight_handoff(cs, target_node, key, beam_actor.epoch)
+            .await?;
+
         let freeze_rx = self.start_beam_handoff_freeze(beam_actor)?;
         let frozen = match tokio::time::timeout(Duration::from_secs(5), freeze_rx).await {
             Ok(Ok(frozen)) => frozen?,
@@ -13616,8 +14066,11 @@ impl GrainHost {
             // sees it. When the move fails, the next activation that reads this store fences
             // that epoch and loads the state, which also fences out a target that did install
             // the grain. A node with a store of its own cannot see this state.
-            let new_epoch = match beam_actor.options.durability {
-                DurabilityMode::None => GrainEpoch(frozen.from_epoch.as_u64().saturating_add(1)),
+            let (new_epoch, stored_reminders) = match beam_actor.options.durability {
+                DurabilityMode::None => (
+                    GrainEpoch(frozen.from_epoch.as_u64().saturating_add(1)),
+                    Vec::new(),
+                ),
                 DurabilityMode::Snapshot | DurabilityMode::Journal => {
                     let bumped = beam_actor
                         .store
@@ -13636,14 +14089,17 @@ impl GrainHost {
                         &snap,
                         frozen.last_turn_seq,
                     )?;
-                    GrainEpoch(bumped.epoch)
+                    (GrainEpoch(bumped.epoch), bumped.reminders)
                 }
             };
 
             let dedup_pairs = dedup_for_teleport(&frozen.dedup_entries);
+            let active_reminders = self.collect_handoff_reminders(key, &stored_reminders);
+            let rem_tuples = reminders_for_teleport(&active_reminders);
             let bundle_bytes = encode_teleport_bundle(&(
                 frozen.last_turn_seq,
                 dedup_pairs,
+                rem_tuples,
                 frozen.payload_kind as u8,
                 Bytes::from(frozen.state_bytes.clone()),
             ))?;
@@ -13863,6 +14319,10 @@ impl GrainHost {
             }
         };
 
+        self.reminders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_for_key(key);
         let move_hint = GrainCacheHint::GrainMoved {
             key: key.clone(),
             new_node: final_res.node.clone(),
