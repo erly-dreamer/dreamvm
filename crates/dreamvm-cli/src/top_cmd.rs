@@ -69,9 +69,14 @@ pub struct TopArgs {
         default_value = "dreamvm_top@127.0.0.1"
     )]
     pub name: String,
-    /// Distribution cookie used with `--node`.
+    /// Distribution cookie used with `--node`. Visible to other local users in the process
+    /// list; prefer `--cookie-file`.
     #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
     pub cookie: String,
+    /// File holding the distribution cookie used with `--node`; trailing line endings are
+    /// ignored.
+    #[arg(long = "cookie-file", value_name = "FILE", conflicts_with = "cookie")]
+    pub cookie_file: Option<PathBuf>,
     /// EPMD `host:port` used with `--node` (defaults to `127.0.0.1:4369`).
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
@@ -607,6 +612,32 @@ impl<E: std::error::Error + Send + Sync + 'static> From<DriveError<E>> for TopRp
     }
 }
 
+/// The distribution cookie from `--cookie-file`, or else `--cookie`.
+///
+/// Matches OTP's `.erlang.cookie` reader: strips trailing `\r` and `\n` only,
+/// preserves any interior or leading characters, and rejects an empty file.
+fn cookie_for(args: &TopArgs) -> Result<String, (u8, String)> {
+    match &args.cookie_file {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path).map_err(|e| {
+                (
+                    EXIT_USAGE,
+                    format!("can't read --cookie-file {}: {e}", path.display()),
+                )
+            })?;
+            let cookie = raw.trim_end_matches(['\r', '\n']);
+            if cookie.is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    format!("--cookie-file {} is empty", path.display()),
+                ));
+            }
+            Ok(cookie.to_owned())
+        }
+        None => Ok(args.cookie.clone()),
+    }
+}
+
 fn report_from_node(peer: &str, args: &TopArgs) -> Result<TopReport, (u8, String)> {
     let epmd_addr: SocketAddr = match args.epmd_address.as_deref() {
         Some(raw) => raw.parse().map_err(|e| {
@@ -621,6 +652,7 @@ fn report_from_node(peer: &str, args: &TopArgs) -> Result<TopReport, (u8, String
         .map_err(|e| (EXIT_USAGE, format!("invalid --name {:?}: {e}", args.name)))?;
     let peer_name =
         NodeName::parse(peer).map_err(|e| (EXIT_USAGE, format!("invalid --node {peer:?}: {e}")))?;
+    let cookie = cookie_for(args)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -628,7 +660,6 @@ fn report_from_node(peer: &str, args: &TopArgs) -> Result<TopReport, (u8, String
         .map_err(|e| (EXIT_USAGE, format!("failed to build tokio runtime: {e}")))?;
 
     let opts_term = build_top_opts_term(args);
-    let cookie = args.cookie.clone();
     let timeout_ms = args.timeout_ms;
 
     let reply = rt.block_on(async move {
@@ -1003,5 +1034,55 @@ fn as_u64(term: &Term) -> Option<u64> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        top: TopArgs,
+    }
+
+    fn parse(args: &[&str]) -> Result<TopArgs, clap::Error> {
+        Cli::try_parse_from(std::iter::once("top").chain(args.iter().copied())).map(|cli| cli.top)
+    }
+
+    #[test]
+    fn cookie_file_trims_only_trailing_line_endings_and_rejects_empty_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("vm.cookie");
+        let path_str = path.to_str().expect("utf-8 path");
+
+        std::fs::write(&path, "secret-cookie\r\n").expect("write cookie");
+        let args = parse(&["--cookie-file", path_str]).expect("parse");
+        assert_eq!(cookie_for(&args).expect("cookie"), "secret-cookie");
+
+        std::fs::write(&path, " leading-kept \n").expect("write cookie with spaces");
+        assert_eq!(cookie_for(&args).expect("cookie"), " leading-kept ");
+
+        for empty in ["", "\n", "\r\n"] {
+            std::fs::write(&path, empty).expect("write empty cookie");
+            assert_eq!(
+                cookie_for(&args).expect_err("empty cookie rejected").0,
+                EXIT_USAGE
+            );
+        }
+
+        assert_eq!(
+            cookie_for(&parse(&["--cookie", "c"]).expect("parse")).expect("cookie"),
+            "c"
+        );
+        assert!(parse(&["--cookie", "c", "--cookie-file", "f"]).is_err());
+
+        let missing = parse(&["--cookie-file", "/nonexistent/vm.cookie"]).expect("parse");
+        assert_eq!(
+            cookie_for(&missing).expect_err("missing file").0,
+            EXIT_USAGE
+        );
     }
 }

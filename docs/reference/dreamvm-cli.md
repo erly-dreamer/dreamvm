@@ -750,8 +750,10 @@ are not sampled, so each row reports `executing_us`, the microseconds the
 process has spent executing on a scheduler, instead.
 Pass `--native` for native Rust processes only, `--grains` on a live local or
 `--node` VM for virtual-actor residency, forwarders, activations/passivations,
-snapshot/ETF restore counts, durable reminders, and fencing kills, `--node` for
-live distribution RPC, or `--dump FILE` for an offline CBOR snapshot.
+snapshot/ETF restore counts, durable reminders, and fencing kills, `--node`
+(with `--cookie COOKIE` or `--cookie-file FILE` so the cookie stays out of the
+process list) for live distribution RPC, or `--dump FILE` for an offline CBOR
+snapshot.
 
 ## Probe a cluster (`dreamvm cluster`)
 
