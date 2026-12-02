@@ -2115,6 +2115,7 @@ fn put_empty_branch(store: &InMemoryGrainStore, key: &dreamvm_core_actor::grain:
             key,
             &BranchRecord {
                 branch_id,
+                origin_epoch: 0,
                 schema: 1,
                 snapshot: None,
                 journal_entries: Vec::new(),
@@ -2463,6 +2464,7 @@ mod reconcile_commit {
         let branch_id = BranchId(11);
         BranchRecord {
             branch_id,
+            origin_epoch: 0,
             schema: 1,
             snapshot: Some(SnapshotRecord {
                 epoch: 0,

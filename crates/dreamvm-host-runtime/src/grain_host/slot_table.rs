@@ -1,0 +1,920 @@
+//! 64-way cache-padded sharded [`GrainSlotTable`]: single authority for grain residence,
+//! activation/purge reservations, minority branch state, passivation stubs, migration state,
+//! and O(1) per-type active resident counts.
+//!
+//! Async callers wait on `Activating`/`Purging`/`MigratingIn` slots via `tokio::sync::oneshot`
+//! and BEAM BIF callers wait via non-blocking mailbox callbacks, eliminating `Condvar::wait` on
+//! Tokio workers and BEAM scheduler threads.
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+
+use dreamvm_core_actor::grain::{
+    BranchId, BranchMeta, BranchRecord, GrainEpoch, GrainKey,
+};
+use erly_symbols::Atom;
+
+#[cfg(feature = "tokio")]
+use super::AsyncGrainHandle;
+use super::{GrainEnvelope, SyncInstanceDriver};
+
+/// Number of cache-line-padded shards in [`GrainSlotTable`].
+pub(crate) const SLOT_SHARDS: usize = 64;
+
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+/// Live local activation handle stored inside [`GrainSlotState::Resident`].
+#[derive(Clone)]
+pub(crate) enum ResidentHandle {
+    Sync {
+        epoch: GrainEpoch,
+        driver: Arc<dyn SyncInstanceDriver>,
+    },
+    #[cfg(feature = "tokio")]
+    Async(AsyncGrainHandle),
+    #[cfg(feature = "beam-core")]
+    Beam(Arc<crate::grain_beam::BeamGrainActor>),
+}
+
+impl ResidentHandle {
+    pub(crate) fn is_live(&self) -> bool {
+        match self {
+            Self::Sync { .. } => true,
+            #[cfg(feature = "tokio")]
+            Self::Async(h) => !h.tx.is_closed(),
+            #[cfg(feature = "beam-core")]
+            Self::Beam(_) => true,
+        }
+    }
+
+    pub(crate) fn branch(&self) -> Option<BranchId> {
+        match self {
+            Self::Sync { driver, .. } => driver.branch(),
+            #[cfg(feature = "tokio")]
+            Self::Async(h) => h.branch,
+            #[cfg(feature = "beam-core")]
+            Self::Beam(a) => a.branch,
+        }
+    }
+}
+
+/// Non-blocking or blocking waiter registered on an in-progress slot transition.
+pub(crate) enum SlotWaiter {
+    #[cfg(feature = "tokio")]
+    Async(tokio::sync::oneshot::Sender<()>),
+    Beam(Box<dyn FnOnce() + Send>),
+    Sync(Arc<(Mutex<bool>, Condvar)>),
+}
+
+impl SlotWaiter {
+    fn wake(self) {
+        match self {
+            #[cfg(feature = "tokio")]
+            Self::Async(tx) => {
+                let _ = tx.send(());
+            }
+            Self::Beam(cb) => cb(),
+            Self::Sync(pair) => {
+                let (lock, cvar) = &*pair;
+                let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                *done = true;
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+/// Minority-partition branch state owned per key inside [`GrainSlotTable`].
+pub(crate) struct SlotBranchState {
+    pub(crate) partition_gen: u64,
+    pub(crate) record: BranchRecord,
+    pub(crate) writes: Arc<Mutex<()>>,
+}
+
+/// Explicit per-key slot lifecycle state machine.
+pub(crate) enum GrainSlotState {
+    Cold,
+    Activating {
+        claim_id: u64,
+        waiters: Vec<SlotWaiter>,
+    },
+    Resident {
+        epoch: GrainEpoch,
+        handle: ResidentHandle,
+    },
+    Passivating {
+        epoch: GrainEpoch,
+        expires_at_ms: u64,
+        forward_buf: VecDeque<GrainEnvelope>,
+    },
+    MigratingOut {
+        from_epoch: GrainEpoch,
+        target: String,
+        forward_buf: VecDeque<GrainEnvelope>,
+    },
+    MigratingIn {
+        to_epoch: GrainEpoch,
+        waiters: Vec<SlotWaiter>,
+    },
+    Moved {
+        to_node: String,
+        min_epoch: GrainEpoch,
+    },
+    Purging {
+        holders: usize,
+        waiters: Vec<SlotWaiter>,
+    },
+}
+
+struct GrainSlotEntry {
+    state: GrainSlotState,
+    branch: Option<SlotBranchState>,
+}
+
+impl GrainSlotEntry {
+    fn is_empty(&self) -> bool {
+        matches!(self.state, GrainSlotState::Cold) && self.branch.is_none()
+    }
+}
+
+struct SlotShard {
+    entries: HashMap<GrainKey, GrainSlotEntry>,
+}
+
+impl SlotShard {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+/// Outcome of inspecting or claiming a slot for activation without blocking the caller thread.
+pub(crate) enum SlotProbe {
+    /// Already resident locally.
+    Resident(ResidentHandle),
+    /// Caller now owns the exclusive `Activating` claim for this key.
+    Claimed(SlotActivationClaim),
+    /// Key is currently `Activating`, `Purging`, or `MigratingIn`; caller registered a waiter.
+    Waiting,
+    /// Key is actively `MigratingOut`; caller should buffer or route via handoff target.
+    MigratingOut(String),
+}
+
+/// Outcome of attempting to start a purge on a key without blocking.
+pub(crate) enum PurgeProbe {
+    /// Purge reservation acquired; contains the removed local resident (if any).
+    Acquired(Option<ResidentHandle>),
+    /// An activation or inbound migration is in flight; waiter registered.
+    Waiting,
+}
+
+/// RAII claim on `GrainSlotState::Activating`. Dropping without calling [`Self::publish`]
+/// transitions the slot back to `Cold` and wakes all waiting callers.
+pub(crate) struct SlotActivationClaim {
+    table: Arc<GrainSlotTable>,
+    key: GrainKey,
+    claim_id: u64,
+    published: bool,
+}
+
+impl SlotActivationClaim {
+    /// Publish `handle` at `epoch` as the slot's `Resident` and wake all waiters.
+    pub(crate) fn publish(mut self, epoch: GrainEpoch, handle: ResidentHandle) {
+        self.published = true;
+        self.table
+            .finish_activation_claim(&self.key, self.claim_id, Some((epoch, handle)));
+    }
+}
+
+impl Drop for SlotActivationClaim {
+    fn drop(&mut self) {
+        if !self.published {
+            self.table
+                .finish_activation_claim(&self.key, self.claim_id, None);
+        }
+    }
+}
+
+/// 64-way cache-padded sharded table unifying grain residence, reservations, stubs,
+/// migration state, branch records, and atomic per-type active counts.
+pub(crate) struct GrainSlotTable {
+    shards: Box<[CachePadded<Mutex<SlotShard>>]>,
+    next_claim_id: AtomicU64,
+    active_total: AtomicUsize,
+    active_by_type: RwLock<HashMap<Atom, Arc<AtomicUsize>>>,
+}
+
+impl GrainSlotTable {
+    pub(crate) fn new() -> Arc<Self> {
+        let shards: Vec<_> = (0..SLOT_SHARDS)
+            .map(|_| CachePadded(Mutex::new(SlotShard::new())))
+            .collect();
+        Arc::new(Self {
+            shards: shards.into_boxed_slice(),
+            next_claim_id: AtomicU64::new(1),
+            active_total: AtomicUsize::new(0),
+            active_by_type: RwLock::new(HashMap::new()),
+        })
+    }
+
+    fn shard_for(&self, key: &GrainKey) -> &Mutex<SlotShard> {
+        &self.shards[key.shard_index(SLOT_SHARDS)].0
+    }
+
+    fn type_counter(&self, grain_type: &Atom) -> Arc<AtomicUsize> {
+        if let Some(c) = self
+            .active_by_type
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(grain_type)
+        {
+            return Arc::clone(c);
+        }
+        let mut map = self
+            .active_by_type
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry(grain_type.clone())
+                .or_insert_with(|| Arc::new(AtomicUsize::new(0))),
+        )
+    }
+
+    fn inc_active(&self, grain_type: &Atom) {
+        self.active_total.fetch_add(1, Ordering::Relaxed);
+        self.type_counter(grain_type)
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn dec_active(&self, grain_type: &Atom) {
+        self.active_total.fetch_sub(1, Ordering::Relaxed);
+        if let Some(c) = self
+            .active_by_type
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(grain_type)
+        {
+            c.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// O(1) total active single-activation grain instances across all types.
+    pub(crate) fn active_total(&self) -> usize {
+        self.active_total.load(Ordering::Relaxed)
+    }
+
+    /// O(1) active single-activation grain instances for `grain_type`.
+    pub(crate) fn active_count_for_type(&self, grain_type: &Atom) -> usize {
+        self.active_by_type
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(grain_type)
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    /// Probe `key` for an existing resident or claim it for activation.
+    ///
+    /// If an existing resident satisfies `should_retire(&handle)`, it is atomically retired
+    /// (e.g., closed channel or outdated minority branch after partition heal) and the caller
+    /// claims the slot directly.
+    ///
+    /// If the slot is busy (`Activating`, `Purging`, `MigratingIn`), invokes `make_waiter()`
+    /// under the shard lock, enqueues it, and returns [`SlotProbe::Waiting`].
+    pub(crate) fn probe_or_claim<F, W>(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        should_retire: F,
+        make_waiter: W,
+    ) -> (SlotProbe, Option<ResidentHandle>)
+    where
+        F: FnOnce(&ResidentHandle) -> bool,
+        W: FnOnce() -> SlotWaiter,
+    {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = shard
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| GrainSlotEntry {
+                state: GrainSlotState::Cold,
+                branch: None,
+            });
+        let mut retired = None;
+        match &mut entry.state {
+            GrainSlotState::Resident { handle, .. } => {
+                if handle.is_live() && !should_retire(handle) {
+                    return (SlotProbe::Resident(handle.clone()), None);
+                }
+                let old = core::mem::replace(&mut entry.state, GrainSlotState::Cold);
+                if let GrainSlotState::Resident { handle, .. } = old {
+                    self.dec_active(&key.grain_type);
+                    retired = Some(handle);
+                }
+            }
+            GrainSlotState::Activating { waiters, .. }
+            | GrainSlotState::Purging { waiters, .. }
+            | GrainSlotState::MigratingIn { waiters, .. } => {
+                waiters.push(make_waiter());
+                return (SlotProbe::Waiting, None);
+            }
+            GrainSlotState::MigratingOut { target, .. } => {
+                return (SlotProbe::MigratingOut(target.clone()), None);
+            }
+            GrainSlotState::Cold | GrainSlotState::Passivating { .. } | GrainSlotState::Moved { .. } => {}
+        }
+
+        let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
+        entry.state = GrainSlotState::Activating {
+            claim_id,
+            waiters: Vec::new(),
+        };
+        (
+            SlotProbe::Claimed(SlotActivationClaim {
+                table: Arc::clone(self),
+                key: key.clone(),
+                claim_id,
+                published: false,
+            }),
+            retired,
+        )
+    }
+
+    fn finish_activation_claim(
+        &self,
+        key: &GrainKey,
+        claim_id: u64,
+        published: Option<(GrainEpoch, ResidentHandle)>,
+    ) {
+        let waiters = {
+            let mut shard = self
+                .shard_for(key)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = shard.entries.get_mut(key) else {
+                return;
+            };
+            let matches_claim = matches!(
+                entry.state,
+                GrainSlotState::Activating { claim_id: id, .. } if id == claim_id
+            );
+            if !matches_claim {
+                return;
+            }
+            let next_state = match published {
+                Some((epoch, handle)) => {
+                    self.inc_active(&key.grain_type);
+                    GrainSlotState::Resident { epoch, handle }
+                }
+                None => GrainSlotState::Cold,
+            };
+            let prev = core::mem::replace(&mut entry.state, next_state);
+            if entry.is_empty() {
+                shard.entries.remove(key);
+            }
+            match prev {
+                GrainSlotState::Activating { waiters, .. } => waiters,
+                _ => Vec::new(),
+            }
+        };
+        for w in waiters {
+            w.wake();
+        }
+    }
+
+    /// Look up the current resident handle for `key` without claiming or waiting.
+    pub(crate) fn lookup_resident(&self, key: &GrainKey) -> Option<(GrainEpoch, ResidentHandle)> {
+        let shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match shard.entries.get(key).map(|e| &e.state) {
+            Some(GrainSlotState::Resident { epoch, handle }) => Some((*epoch, handle.clone())),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `key` currently has a live local resident activation.
+    pub(crate) fn is_live_resident(&self, key: &GrainKey) -> bool {
+        let shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        matches!(
+            shard.entries.get(key).map(|e| &e.state),
+            Some(GrainSlotState::Resident { handle, .. }) if handle.is_live()
+        )
+    }
+
+    /// Returns `true` when `key` is currently reserved by an active purge.
+    pub(crate) fn is_purging(&self, key: &GrainKey) -> bool {
+        let shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        matches!(
+            shard.entries.get(key).map(|e| &e.state),
+            Some(GrainSlotState::Purging { .. })
+        )
+    }
+
+    /// Try to acquire a purge reservation on `key` (removing any current resident).
+    ///
+    /// Multiple concurrent purges increment `Purging.holders` without blocking each other;
+    /// if an activation or inbound migration is in flight, registers `make_waiter()` and returns
+    /// [`PurgeProbe::Waiting`].
+    pub(crate) fn try_begin_purge<W>(&self, key: &GrainKey, make_waiter: W) -> PurgeProbe
+    where
+        W: FnOnce() -> SlotWaiter,
+    {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = shard
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| GrainSlotEntry {
+                state: GrainSlotState::Cold,
+                branch: None,
+            });
+        match &mut entry.state {
+            GrainSlotState::Activating { waiters, .. }
+            | GrainSlotState::MigratingIn { waiters, .. } => {
+                waiters.push(make_waiter());
+                PurgeProbe::Waiting
+            }
+            GrainSlotState::Purging { holders, .. } => {
+                *holders += 1;
+                PurgeProbe::Acquired(None)
+            }
+            _ => {
+                let prev = core::mem::replace(
+                    &mut entry.state,
+                    GrainSlotState::Purging {
+                        holders: 1,
+                        waiters: Vec::new(),
+                    },
+                );
+                let removed = match prev {
+                    GrainSlotState::Resident { handle, .. } => {
+                        self.dec_active(&key.grain_type);
+                        Some(handle)
+                    }
+                    _ => None,
+                };
+                PurgeProbe::Acquired(removed)
+            }
+        }
+    }
+
+    /// Release one purge holder on `key`. When the last holder finishes, transitions `Purging`
+    /// back to `Cold` and wakes all waiting callers.
+    pub(crate) fn end_purge(&self, key: &GrainKey) {
+        let waiters = {
+            let mut shard = self
+                .shard_for(key)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = shard.entries.get_mut(key) else {
+                return;
+            };
+            let finished = match &mut entry.state {
+                GrainSlotState::Purging { holders, .. } => {
+                    *holders = holders.saturating_sub(1);
+                    *holders == 0
+                }
+                _ => false,
+            };
+            if !finished {
+                return;
+            }
+            let prev = core::mem::replace(&mut entry.state, GrainSlotState::Cold);
+            if entry.is_empty() {
+                shard.entries.remove(key);
+            }
+            match prev {
+                GrainSlotState::Purging { waiters, .. } => waiters,
+                _ => Vec::new(),
+            }
+        };
+        for w in waiters {
+            w.wake();
+        }
+    }
+
+    /// Install a resident directly (used by inbound handoff completion after `HandoffFlushed`).
+    pub(crate) fn install_resident(
+        &self,
+        key: &GrainKey,
+        epoch: GrainEpoch,
+        handle: ResidentHandle,
+    ) -> Option<ResidentHandle> {
+        let waiters = {
+            let mut shard = self
+                .shard_for(key)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = shard
+                .entries
+                .entry(key.clone())
+                .or_insert_with(|| GrainSlotEntry {
+                    state: GrainSlotState::Cold,
+                    branch: None,
+                });
+            let prev = core::mem::replace(
+                &mut entry.state,
+                GrainSlotState::Resident { epoch, handle },
+            );
+            let (old_resident, waiters) = match prev {
+                GrainSlotState::Resident { handle: old, .. } => {
+                    self.dec_active(&key.grain_type);
+                    (Some(old), Vec::new())
+                }
+                GrainSlotState::MigratingIn { waiters, .. }
+                | GrainSlotState::Activating { waiters, .. } => (None, waiters),
+                _ => (None, Vec::new()),
+            };
+            self.inc_active(&key.grain_type);
+            (old_resident, waiters)
+        };
+        for w in waiters.1 {
+            w.wake();
+        }
+        waiters.0
+    }
+
+    /// Remove the resident for `key` if `predicate(epoch, &handle)` returns `true`.
+    pub(crate) fn remove_resident_if<F>(
+        &self,
+        key: &GrainKey,
+        predicate: F,
+    ) -> Option<ResidentHandle>
+    where
+        F: FnOnce(GrainEpoch, &ResidentHandle) -> bool,
+    {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = shard.entries.get_mut(key)?;
+        let should_remove = matches!(
+            &entry.state,
+            GrainSlotState::Resident { epoch, handle } if predicate(*epoch, handle)
+        );
+        if !should_remove {
+            return None;
+        }
+        let prev = core::mem::replace(&mut entry.state, GrainSlotState::Cold);
+        if entry.is_empty() {
+            shard.entries.remove(key);
+        }
+        match prev {
+            GrainSlotState::Resident { handle, .. } => {
+                self.dec_active(&key.grain_type);
+                Some(handle)
+            }
+            _ => None,
+        }
+    }
+
+    /// Record a short-lived post-passivation stub window for observability (`forwarder_stubs`).
+    pub(crate) fn mark_passivated_stub(&self, key: &GrainKey, epoch: GrainEpoch, expires_at_ms: u64) {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = shard
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| GrainSlotEntry {
+                state: GrainSlotState::Cold,
+                branch: None,
+            });
+        if matches!(entry.state, GrainSlotState::Cold | GrainSlotState::Passivating { .. }) {
+            entry.state = GrainSlotState::Passivating {
+                epoch,
+                expires_at_ms,
+                forward_buf: VecDeque::new(),
+            };
+        }
+    }
+
+    /// Count active passivation/migration forwarding stubs whose window has not expired.
+    pub(crate) fn forwarder_stubs_len(&self, now_epoch_ms: u64) -> usize {
+        let mut count = 0usize;
+        for stripe in &self.shards {
+            let mut shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut expired = Vec::new();
+            for (k, entry) in &mut shard.entries {
+                match &entry.state {
+                    GrainSlotState::Passivating { expires_at_ms, .. } => {
+                        if *expires_at_ms > now_epoch_ms {
+                            count += 1;
+                        } else {
+                            entry.state = GrainSlotState::Cold;
+                            if entry.is_empty() {
+                                expired.push(k.clone());
+                            }
+                        }
+                    }
+                    GrainSlotState::MigratingOut { .. } => {
+                        count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            for k in expired {
+                shard.entries.remove(&k);
+            }
+        }
+        count
+    }
+
+    /// Enter `MigratingOut` for `key` while late arrivals are buffered and drained in FIFO order.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn enter_migrating_out(
+        &self,
+        key: &GrainKey,
+        from_epoch: GrainEpoch,
+        target: String,
+    ) -> Option<ResidentHandle> {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = shard
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| GrainSlotEntry {
+                state: GrainSlotState::Cold,
+                branch: None,
+            });
+        let prev = core::mem::replace(
+            &mut entry.state,
+            GrainSlotState::MigratingOut {
+                from_epoch,
+                target,
+                forward_buf: VecDeque::new(),
+            },
+        );
+        match prev {
+            GrainSlotState::Resident { handle, .. } => {
+                self.dec_active(&key.grain_type);
+                Some(handle)
+            }
+            _ => None,
+        }
+    }
+
+    /// Buffer an envelope while `key` is in `MigratingOut`; returns `Err(env)` if not migrating.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn buffer_if_migrating_out(
+        &self,
+        key: &GrainKey,
+        env: GrainEnvelope,
+    ) -> Result<(), GrainEnvelope> {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = shard.entries.get_mut(key)
+            && let GrainSlotState::MigratingOut { forward_buf, .. } = &mut entry.state
+        {
+            forward_buf.push_back(env);
+            return Ok(());
+        }
+        Err(env)
+    }
+
+    /// Pop the next buffered envelope from `MigratingOut` without leaving `MigratingOut`.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn pop_migrating_out_envelope(&self, key: &GrainKey) -> Option<GrainEnvelope> {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = shard.entries.get_mut(key)
+            && let GrainSlotState::MigratingOut { forward_buf, .. } = &mut entry.state
+        {
+            return forward_buf.pop_front();
+        }
+        None
+    }
+
+    /// Transition `MigratingOut` to `Moved` ONLY if `forward_buf` is empty; returns `true`
+    /// when transitioned, or `false` if more envelopes arrived and must be drained first.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn try_finish_migrating_out_to_moved(
+        &self,
+        key: &GrainKey,
+        to_node: String,
+        min_epoch: GrainEpoch,
+    ) -> bool {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = shard.entries.get_mut(key) else {
+            return true;
+        };
+        match &entry.state {
+            GrainSlotState::MigratingOut { forward_buf, .. } if !forward_buf.is_empty() => false,
+            GrainSlotState::MigratingOut { .. } => {
+                entry.state = GrainSlotState::Moved { to_node, min_epoch };
+                true
+            }
+            _ => true,
+        }
+    }
+
+    // ========================================================================
+    // Unified Minority Branch Authority (Standalone + Clustered)
+    // ========================================================================
+
+    /// Ensure an active minority branch exists for `key` in `partition_gen`, creating one
+    /// seeded with `origin_epoch` if absent or from an older `partition_gen`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_branch(
+        &self,
+        key: &GrainKey,
+        partition_gen: u64,
+        origin_epoch: u64,
+        schema: u32,
+        now_ms: u64,
+        node_name: String,
+        creation: u32,
+        mint_seq: impl FnOnce() -> u64,
+    ) -> BranchId {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = shard
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| GrainSlotEntry {
+                state: GrainSlotState::Cold,
+                branch: None,
+            });
+        if let Some(existing) = &entry.branch
+            && existing.partition_gen == partition_gen
+        {
+            return existing.record.branch_id;
+        }
+        let branch_id = BranchId::mint(&node_name, creation, mint_seq());
+        entry.branch = Some(SlotBranchState {
+            partition_gen,
+            record: BranchRecord {
+                branch_id,
+                origin_epoch,
+                schema,
+                snapshot: None,
+                journal_entries: Vec::new(),
+                meta: BranchMeta {
+                    branch_id,
+                    created_epoch_ms: now_ms,
+                    node_name,
+                    creation,
+                },
+            },
+            writes: Arc::new(Mutex::new(())),
+        });
+        branch_id
+    }
+
+    /// Return the per-key branch write serialization lock and cloned cached record if
+    /// `branch_id` is still `key`'s active branch.
+    pub(crate) fn get_branch_write_context(
+        &self,
+        key: &GrainKey,
+        branch_id: BranchId,
+    ) -> Option<(Arc<Mutex<()>>, BranchRecord)> {
+        let shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let b = shard.entries.get(key)?.branch.as_ref()?;
+        (b.record.branch_id == branch_id).then(|| (Arc::clone(&b.writes), b.record.clone()))
+    }
+
+    /// Update the cached `BranchRecord` after a successful `store.put_branch`.
+    pub(crate) fn update_cached_branch(&self, key: &GrainKey, record: BranchRecord) {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = shard.entries.get_mut(key)
+            && let Some(b) = &mut entry.branch
+            && b.record.branch_id == record.branch_id
+        {
+            b.record = record;
+        }
+    }
+
+    /// Clear `key`'s active branch if it matches `branch_id`.
+    pub(crate) fn clear_branch(&self, key: &GrainKey, branch_id: BranchId) {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = shard.entries.get_mut(key) else {
+            return;
+        };
+        if entry
+            .branch
+            .as_ref()
+            .is_some_and(|b| b.record.branch_id == branch_id)
+        {
+            entry.branch = None;
+            if entry.is_empty() {
+                shard.entries.remove(key);
+            }
+        }
+    }
+
+    /// Forget any branch tracked for `key` (used on purge).
+    pub(crate) fn forget_branch(&self, key: &GrainKey) {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = shard.entries.get_mut(key) else {
+            return;
+        };
+        entry.branch = None;
+        if entry.is_empty() {
+            shard.entries.remove(key);
+        }
+    }
+
+    // ========================================================================
+    // Snapshotting & Shutdown Drain
+    // ========================================================================
+
+    /// Snapshot all currently resident `(GrainKey, GrainEpoch, ResidentHandle)` tuples.
+    pub(crate) fn snapshot_residents(&self) -> Vec<(GrainKey, GrainEpoch, ResidentHandle)> {
+        let mut out = Vec::new();
+        for stripe in &self.shards {
+            let shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
+            for (k, entry) in &shard.entries {
+                if let GrainSlotState::Resident { epoch, handle } = &entry.state {
+                    out.push((k.clone(), *epoch, handle.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Drain all currently resident handles across all 64 shards (used on VM shutdown).
+    pub(crate) fn drain_all_residents(&self) -> Vec<(GrainKey, ResidentHandle)> {
+        let mut drained = Vec::new();
+        for stripe in &self.shards {
+            let mut shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut to_remove = Vec::new();
+            for (k, entry) in &mut shard.entries {
+                if matches!(entry.state, GrainSlotState::Resident { .. }) {
+                    let prev = core::mem::replace(&mut entry.state, GrainSlotState::Cold);
+                    if let GrainSlotState::Resident { handle, .. } = prev {
+                        self.dec_active(&k.grain_type);
+                        drained.push((k.clone(), handle));
+                    }
+                    if entry.is_empty() {
+                        to_remove.push(k.clone());
+                    }
+                }
+            }
+            for k in to_remove {
+                shard.entries.remove(&k);
+            }
+        }
+        drained
+    }
+
+    /// Clear all slots, branches, stubs, and counters (used on shutdown teardown).
+    pub(crate) fn clear_all(&self) {
+        for stripe in &self.shards {
+            let mut shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
+            for (_, entry) in shard.entries.drain() {
+                let waiters = match entry.state {
+                    GrainSlotState::Activating { waiters, .. }
+                    | GrainSlotState::Purging { waiters, .. }
+                    | GrainSlotState::MigratingIn { waiters, .. } => waiters,
+                    _ => Vec::new(),
+                };
+                for w in waiters {
+                    w.wake();
+                }
+            }
+        }
+        self.active_total.store(0, Ordering::Relaxed);
+        self.active_by_type
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}

@@ -1414,6 +1414,7 @@ mod async_sdk_tests {
                 &key,
                 &BranchRecord {
                     branch_id,
+                    origin_epoch: 0,
                     schema: 2,
                     snapshot: Some(SnapshotRecord {
                         epoch: 0,
@@ -1461,6 +1462,7 @@ mod async_sdk_tests {
                 &fresh_key,
                 &BranchRecord {
                     branch_id: BranchId(77),
+                    origin_epoch: 0,
                     schema: 3,
                     snapshot: None,
                     journal_entries: vec![JournalRecord::TurnStart {
@@ -2748,6 +2750,7 @@ mod cluster_sdk_tests {
                 grain.key(),
                 &BranchRecord {
                     branch_id,
+                    origin_epoch: 0,
                     schema: 1,
                     snapshot: None,
                     journal_entries: vec![JournalRecord::TurnStart {

@@ -16,11 +16,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use dreamvm_bif_macro::bif;
-#[cfg(all(feature = "cluster", feature = "tokio"))]
 use dreamvm_core_actor::grain::DedupEntry;
 use dreamvm_core_actor::grain::{
     ActivationMode, BranchId, BranchRecord, ChainId, DEFAULT_DEDUP_CAPACITY, DEFAULT_DRAIN_WINDOW,
@@ -29,7 +28,7 @@ use dreamvm_core_actor::grain::{
     GrainOptions, GrainStorageAdapter, InFlightDedup, JournalFilter, JournalRecord,
     JournalReplayCursor, JournalTurnKind, LoadedGrainRecord, PartitionPolicy, ReconcileRefusal,
     ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, ReplayTurn, RequestDedupRing,
-    RequestId, SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError,
+    RequestId, SnapshotPayloadKind, SnapshotRecord, StatelessWorkerPool, StorageError,
     build_snapshot_record, filter_should_journal,
 };
 use dreamvm_core_actor::{
@@ -53,10 +52,11 @@ use erly_symbols::Atom;
 use erly_symbols::NodeName;
 use sha2::{Digest as _, Sha256};
 
+use crate::grain_host::slot_table::{ResidentHandle, SlotProbe, SlotWaiter};
 use crate::grain_host::{
     GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ReminderDelivery,
     ReplyResponder, activation_turn_mode, current_epoch_ms, current_monotonic_ms,
-    defer_failed_snapshot, encode_grain_bytes, is_fence_error, mint_128_token,
+    defer_failed_snapshot, encode_grain_bytes, is_fence_error, mint_128_token, wait_sync_slot,
 };
 
 const NON_UTF8_ID_MAGIC: [u8; 2] = [0x00, 131];
@@ -520,11 +520,9 @@ pub(crate) struct BeamGrainState {
     atoms_weak: Mutex<Option<Weak<AtomTable>>>,
     pub(crate) types: Mutex<HashMap<Atom, BeamGrainType>>,
     filesystem_stores: Mutex<HashMap<PathBuf, Weak<FsWalGrainStore>>>,
-    pub(crate) residents: Mutex<HashMap<GrainKey, Arc<BeamGrainActor>>>,
     worker_pools: Mutex<HashMap<GrainKey, BeamWorkerPoolEntry>>,
     actors_by_pid: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
     actors_by_token: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
-    stubs: Mutex<HashMap<GrainKey, u64>>,
 }
 
 impl BeamGrainState {
@@ -533,11 +531,9 @@ impl BeamGrainState {
             atoms_weak: Mutex::new(None),
             types: Mutex::new(HashMap::new()),
             filesystem_stores: Mutex::new(HashMap::new()),
-            residents: Mutex::new(HashMap::new()),
             worker_pools: Mutex::new(HashMap::new()),
             actors_by_pid: Mutex::new(HashMap::new()),
             actors_by_token: Mutex::new(HashMap::new()),
-            stubs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -589,12 +585,14 @@ impl BeamGrainState {
     ) {
         let deadline = std::time::Instant::now() + timeout;
         if graceful {
-            let resident_keys: Vec<GrainKey> = self
-                .residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .keys()
-                .cloned()
+            let resident_keys: Vec<GrainKey> = host
+                .slots
+                .snapshot_residents()
+                .into_iter()
+                .filter_map(|(k, _, h)| match h {
+                    ResidentHandle::Beam(_) => Some(k),
+                    _ => None,
+                })
                 .collect();
             for key in resident_keys {
                 let rem = deadline
@@ -622,10 +620,6 @@ impl BeamGrainState {
                 pids.push(w.pid);
             }
         }
-        self.residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         self.actors_by_pid
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -656,10 +650,6 @@ impl BeamGrainState {
     }
 
     pub(crate) fn clear_all_registrations(&self) {
-        self.residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         self.worker_pools
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -673,10 +663,6 @@ impl BeamGrainState {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.types
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.stubs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -717,19 +703,6 @@ impl BeamGrainState {
             .len()
     }
 
-    pub(crate) fn residents_len(&self) -> usize {
-        self.residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
-    }
-
-    pub(crate) fn stubs_len(&self, now_epoch_ms: u64) -> usize {
-        let mut stubs = self.stubs.lock().unwrap_or_else(PoisonError::into_inner);
-        stubs.retain(|_, exp| *exp > now_epoch_ms);
-        stubs.len()
-    }
-
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     pub(crate) fn min_lease_ttl(&self) -> Option<Duration> {
         let map = self.types.lock().unwrap_or_else(PoisonError::into_inner);
@@ -758,7 +731,7 @@ impl BeamGrainState {
             .cloned()
     }
 
-    fn unregister_actor(&self, actor: &BeamGrainActor) {
+    fn unregister_actor(&self, host: &GrainHost, actor: &BeamGrainActor) {
         self.actors_by_pid
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -767,59 +740,45 @@ impl BeamGrainState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&actor.init_token);
-        let mut res = self
-            .residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if res
-            .get(&actor.key)
-            .is_some_and(|cur| cur.init_token == actor.init_token)
-        {
-            res.remove(&actor.key);
-        }
+        let _ = host.slots.remove_resident_if(&actor.key, |_, h| match h {
+            ResidentHandle::Beam(cur) => cur.init_token == actor.init_token,
+            _ => false,
+        });
     }
 
-    pub(crate) fn collect_hot_grains(
+    pub(crate) fn push_hot_grain_snapshot(
         &self,
+        actor: &BeamGrainActor,
         dir_opt: Option<&PidSlotDirectory>,
         out: &mut Vec<HotGrainSnapshot>,
     ) {
-        let list: Vec<Arc<BeamGrainActor>> = self
-            .residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
-        for actor in list {
-            let (mbox, reds, mem) = if let Some(dir) = dir_opt
-                && let Some(slot) = dir.slot_for_pid(actor.pid)
-            {
-                let m = u64::from(
-                    slot.msg_queue_len
-                        .load(Ordering::Acquire)
-                        .saturating_add(slot.pending_signal_len()),
-                );
-                let r = slot.wait_profile_snapshot(0).executing_ns / 1_000;
-                let mem_b = slot
-                    .total_heap_words
+        let (mbox, reds, mem) = if let Some(dir) = dir_opt
+            && let Some(slot) = dir.slot_for_pid(actor.pid)
+        {
+            let m = u64::from(
+                slot.msg_queue_len
                     .load(Ordering::Acquire)
-                    .saturating_mul(8);
-                (m, r, mem_b)
-            } else {
-                (0, 0, 0)
-            };
-            out.push(HotGrainSnapshot {
-                key: actor.key.clone(),
-                kind: "beam",
-                pid: Some(actor.pid),
-                epoch: actor.epoch.as_u64(),
-                mailbox_len: mbox,
-                turns: actor.turns_completed.load(Ordering::Acquire),
-                reductions: reds,
-                memory_bytes: mem,
-            });
-        }
+                    .saturating_add(slot.pending_signal_len()),
+            );
+            let r = slot.wait_profile_snapshot(0).executing_ns / 1_000;
+            let mem_b = slot
+                .total_heap_words
+                .load(Ordering::Acquire)
+                .saturating_mul(8);
+            (m, r, mem_b)
+        } else {
+            (0, 0, 0)
+        };
+        out.push(HotGrainSnapshot {
+            key: actor.key.clone(),
+            kind: "beam",
+            pid: Some(actor.pid),
+            epoch: actor.epoch.as_u64(),
+            mailbox_len: mbox,
+            turns: actor.turns_completed.load(Ordering::Acquire),
+            reductions: reds,
+            memory_bytes: mem,
+        });
     }
 }
 
@@ -1737,7 +1696,7 @@ impl GrainHost {
                 &GrainError::GrainNotFound,
             );
         } else {
-            self.beam.unregister_actor(actor);
+            self.beam.unregister_actor(self, actor);
         }
         if actor.is_stateless_worker
             && let Some((_, workers)) = self
@@ -1755,19 +1714,10 @@ impl GrainHost {
     /// work goes to the main copy, while the activation finishes the turns it accepted and
     /// then passivates.
     pub(crate) fn retire_healed_beam_branch(self: &Arc<Self>, branch: &Arc<BeamGrainActor>) {
-        {
-            let mut residents = self
-                .beam
-                .residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if residents
-                .get(&branch.key)
-                .is_some_and(|cur| cur.init_token == branch.init_token)
-            {
-                residents.remove(&branch.key);
-            }
-        }
+        let _ = self.slots.remove_resident_if(&branch.key, |_, h| match h {
+            ResidentHandle::Beam(cur) => cur.init_token == branch.init_token,
+            _ => false,
+        });
         if let Some(branch_id) = branch.branch {
             self.clear_local_branch_pub(&branch.key, branch_id);
         }
@@ -1830,80 +1780,70 @@ impl GrainHost {
             return Ok(Arc::clone(&actors[rr]));
         }
 
-        // A branch activation retires once its node is back in the majority or a later
-        // partition started a new branch: its turns are already in the stored branch, which
-        // the main copy merges when it activates.
-        let outdated_branch = self
-            .beam
-            .residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .filter(|a| {
-                a.branch
-                    .is_some_and(|id| self.branch_outdated(key, beam_type.options, id))
-            })
-            .cloned();
-        if let Some(branch) = outdated_branch {
-            self.retire_healed_beam_branch(&branch);
-        }
-
-        // The live resident, after dropping one that can no longer take turns. One whose
-        // process exited is returned as `Err` to retire once the registry is unlocked.
-        let live_resident = |residents: &mut HashMap<GrainKey, Arc<BeamGrainActor>>| {
-            let Some(existing) = residents.get(key) else {
-                return Ok(None);
-            };
-            if existing.hands_off_now() {
-                return Ok(Some(Arc::clone(existing)));
-            }
-            if !dir.is_alive(existing.pid) {
-                return Err(Arc::clone(existing));
-            }
-            if existing.owns_grain() {
-                return Ok(Some(Arc::clone(existing)));
-            }
-            residents.remove(key);
-            self.directory().invalidate(key);
-            Ok(None)
-        };
-        {
-            let mut residents = self.lock_for_activation(&self.beam.residents, key);
+        let claim = loop {
             if self.is_stopped() {
                 return Err(GrainError::GrainNotFound);
             }
-            match live_resident(&mut residents) {
-                Ok(Some(existing)) => return Ok(existing),
-                Ok(None) => {}
-                Err(exited) => {
-                    drop(residents);
-                    self.retire_exited_beam_actor(&exited);
+            let mut wait_pair: Option<Arc<(Mutex<bool>, Condvar)>> = None;
+            let (probe, _retired) = self.slots.probe_or_claim(
+                key,
+                |_| false,
+                || {
+                    let p = Arc::new((Mutex::new(false), Condvar::new()));
+                    wait_pair = Some(Arc::clone(&p));
+                    SlotWaiter::Sync(p)
+                },
+            );
+            match probe {
+                SlotProbe::Resident(ResidentHandle::Beam(existing)) => {
+                    if existing
+                        .branch
+                        .is_some_and(|id| self.branch_outdated(key, beam_type.options, id))
+                    {
+                        self.retire_healed_beam_branch(&existing);
+                        continue;
+                    }
+                    if existing.hands_off_now() {
+                        return Ok(existing);
+                    }
+                    if !dir.is_alive(existing.pid) {
+                        self.retire_exited_beam_actor(&existing);
+                        continue;
+                    }
+                    if existing.owns_grain() {
+                        return Ok(existing);
+                    }
+                    let _ = self.slots.remove_resident_if(key, |_, h| match h {
+                        ResidentHandle::Beam(cur) => cur.init_token == existing.init_token,
+                        _ => false,
+                    });
+                    self.directory().invalidate(key);
+                    continue;
                 }
+                SlotProbe::Resident(_) => return Err(GrainError::GrainNotFound),
+                SlotProbe::Claimed(claim) => {
+                    if self.is_stopped() {
+                        drop(claim);
+                        return Err(GrainError::GrainNotFound);
+                    }
+                    break claim;
+                }
+                SlotProbe::Waiting => {
+                    if let Some(pair) = wait_pair {
+                        wait_sync_slot(&pair);
+                    }
+                }
+                SlotProbe::MigratingOut(_) => return Err(GrainError::GrainNotFound),
             }
-        }
+        };
 
         // Stored branches come from the grain's storage adapter, which may call back into
-        // this host, so they are read while the resident map is unlocked. Activation itself
-        // happens under the lock, after checking that no other caller activated the grain.
+        // this host; no slot shard lock is held while `claim` owns `Activating`.
         let mut stored_branches = if beam_type.options.partition == PartitionPolicy::Availability {
             beam_type.store.list_branches(key)?
         } else {
             Vec::new()
         };
-        let mut residents = self.lock_for_activation(&self.beam.residents, key);
-        if self.is_stopped() {
-            return Err(GrainError::GrainNotFound);
-        }
-        match live_resident(&mut residents) {
-            Ok(Some(existing)) => return Ok(existing),
-            Ok(None) => {}
-            // It exited while the registry was unlocked: retire it and resolve again.
-            Err(exited) => {
-                drop(residents);
-                self.retire_exited_beam_actor(&exited);
-                return self.resolve_or_activate_beam(key);
-            }
-        }
 
         // Enforce per-type activation concurrency cap (`max_concurrent_activations`).
         if let ActivationMode::Single {
@@ -1945,12 +1885,7 @@ impl GrainHost {
                 Some(branch_id),
             )?;
             self.bump_total_activations();
-            self.beam
-                .stubs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(key);
-            residents.insert(key.clone(), Arc::clone(&actor));
+            claim.publish(GrainEpoch(1), ResidentHandle::Beam(Arc::clone(&actor)));
             return Ok(actor);
         }
 
@@ -2013,12 +1948,7 @@ impl GrainHost {
             self.schedule_reminder_local_pub(key.clone(), epoch, rem);
         }
         self.bump_total_activations();
-        self.beam
-            .stubs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
-        residents.insert(key.clone(), Arc::clone(&actor));
+        claim.publish(epoch, ResidentHandle::Beam(Arc::clone(&actor)));
         Ok(actor)
     }
 
@@ -2191,12 +2121,8 @@ impl GrainHost {
                 let det = DetachedTerm::from_owner(&mut owner, tup);
                 send_ctrl_to_actor(&atoms, &dir, actor.pid, det);
             }
-            GrainEnvelope::EvictWithoutPassivate { done } => {
-                let evict_err = GrainError::StaleEpoch(StaleEpoch {
-                    attempted_epoch: actor.epoch.as_u64(),
-                    current_epoch: actor.epoch.as_u64().saturating_add(1),
-                });
-                abort_beam_actor_as_zombie(self, actor, &atoms, &dir, &nodes, &evict_err);
+            GrainEnvelope::EvictWithoutPassivate { reason, done } => {
+                abort_beam_actor_as_zombie(self, actor, &atoms, &dir, &nodes, &reason);
                 if let Some(d) = done {
                     d.resolve(Ok(Vec::new()));
                 }
@@ -2254,6 +2180,10 @@ impl GrainHost {
                 } else {
                     cell.pre_ready_env_ids.push((cid, env_id));
                 }
+            }
+            #[cfg(feature = "tokio")]
+            GrainEnvelope::LocalCall { reply, .. } => {
+                reply.resolve(Err(GrainError::GrainNotFound));
             }
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             GrainEnvelope::FreezeForHandoff { .. } => {}
@@ -2396,7 +2326,7 @@ impl GrainHost {
                 core::mem::take(&mut cell.freeze_done_tokens),
             )
         };
-        self.beam.unregister_actor(actor);
+        self.beam.unregister_actor(self, actor);
         // The grain no longer runs here.
         for done in waiting_passivations.into_values() {
             done.resolve(Ok(Vec::new()));
@@ -2512,7 +2442,14 @@ fn abort_beam_actor_as_zombie(
     nodes: &NodeIdentityTable,
     err: &GrainError,
 ) {
-    if !actor.zombie_killed.swap(true, Ordering::AcqRel) {
+    if !actor.zombie_killed.swap(true, Ordering::AcqRel)
+        && matches!(
+            err,
+            GrainError::StaleEpoch(_)
+                | GrainError::MinorityPartition
+                | GrainError::LeaseExpired
+        )
+    {
         host.record_stale_epoch_kill_pub(&actor.key, actor.epoch);
     }
     settle_stopped_beam_actor(host, actor, atoms, dir, nodes, err, err);
@@ -2532,7 +2469,7 @@ fn settle_stopped_beam_actor(
     turn_err: &GrainError,
     queued_err: &GrainError,
 ) {
-    host.beam.unregister_actor(actor);
+    host.beam.unregister_actor(host, actor);
 
     let (drained_frames, drained_envs, drained_forwarding, live_merge) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3637,6 +3574,11 @@ fn impl_bif_persist<'call>(
                 &node_name,
                 creation,
             );
+            let dedup_entries = actor
+                .dedup_ring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .snapshot_entries();
             return match packed.and_then(|(kind, bytes)| {
                 host.persist_minority_branch_snapshot_with_kind(
                     actor.store.as_ref(),
@@ -3645,6 +3587,7 @@ fn impl_bif_persist<'call>(
                     actor.options.schema,
                     kind,
                     bytes,
+                    dedup_entries,
                     current_epoch_ms(),
                 )
             }) {
@@ -4278,7 +4221,7 @@ fn impl_bif_rewrite_page<'call>(
 
     let Some(beam_type) = host.beam.get_type(&gt_atom) else {
         // Check if registered as a Rust grain type.
-        return match host.rewrite_rust_grain_type(&gt_atom) {
+        return match host.rewrite_grain_type(gt_atom.as_str()) {
             Ok(cnt) => {
                 let res = (|| -> Result<RawWord, BifErr> {
                     let done_a = env.intern_atom("done")?;
@@ -4332,12 +4275,7 @@ fn impl_bif_rewrite_page<'call>(
         let mut batch_items = Vec::new();
         for key in &page.keys {
             // Skip actively resident grains so rewrite never steals their live epoch!
-            let is_live = host
-                .beam
-                .residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(key);
+            let is_live = host.slots.is_live_resident(key);
             if is_live {
                 continue;
             }
@@ -4770,14 +4708,11 @@ fn impl_bif_info_1<'call>(
         return BifRet::err(BifErr::BadArg);
     };
 
-    // Bound first so the resident index is unlocked before the status reply is built.
-    let resident = host
-        .beam
-        .residents
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-        .cloned();
+    // Bound first so the slot shard is unlocked before the status reply is built.
+    let resident = host.slots.lookup_resident(&key).and_then(|(_, h)| match h {
+        ResidentHandle::Beam(actor) => Some(actor),
+        _ => None,
+    });
     if let Some(beam_actor) = resident {
         let rev = beam_actor
             .cell
@@ -5081,7 +5016,7 @@ fn abort_beam_actor_on_boot_error(
     // A later activation's residence stays: only this epoch's entry is cleared.
     host.directory()
         .invalidate_if_epoch_at_most(&actor.key, actor.epoch);
-    host.beam.unregister_actor(actor);
+    host.beam.unregister_actor(host, actor);
     let drained_envs = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.stopped_with = Some(err.clone());
@@ -7116,6 +7051,19 @@ fn impl_actor_commit_turn<'call>(
                             reply_bytes.clone(),
                         )
                     });
+                    let mut dedup_entries = actor
+                        .dedup_ring
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .snapshot_entries();
+                    if let Some(req_id) = frame.journal_req_id
+                        && let Some(dk) = DedupKey::for_turn(frame.kind, req_id)
+                    {
+                        dedup_entries.push(DedupEntry {
+                            key: dk,
+                            reply_bytes: Arc::from(reply_bytes.as_slice()),
+                        });
+                    }
                     host.commit_minority_branch_turn_with_kind(
                         actor.store.as_ref(),
                         &actor.key,
@@ -7123,6 +7071,7 @@ fn impl_actor_commit_turn<'call>(
                         actor.options.schema,
                         kind,
                         bytes,
+                        dedup_entries,
                         j_turn,
                         current_epoch_ms(),
                     )?;
@@ -7692,7 +7641,7 @@ fn impl_actor_finalize_passivate<'call>(
         (pre, expires_at_ms, done)
     };
 
-    host.beam.unregister_actor(&actor);
+    host.beam.unregister_actor(&host, &actor);
 
     // Mail that arrived while the grain passivated goes to its next activation; when that
     // activation fails, the mail and the passivation request get its error.
@@ -7722,11 +7671,8 @@ fn impl_actor_finalize_passivate<'call>(
         hand_on(pre_envs, done_resp);
         return env.ret_atom_str("reactivated");
     }
-    host.beam
-        .stubs
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(actor.key.clone(), expires_at_ms);
+    host.slots
+        .mark_passivated_stub(&actor.key, actor.epoch, expires_at_ms);
     if let Some(d) = done_resp {
         d.resolve(Ok(Vec::new()));
     }
@@ -8031,14 +7977,10 @@ run() ->
         let vm = super::test_vm::boot_probe("boot_abort_probe", PROBE);
         let host = GrainHost::get_or_init_for_atoms(vm.atoms());
         let key = GrainKey::from_static("boot_abort_probe", "k");
-        let actor = host
-            .beam
-            .residents
-            .lock()
-            .expect("residents")
-            .get(&key)
-            .cloned()
-            .expect("the grain is resident");
+        let actor = match host.slots.lookup_resident(&key) {
+            Some((_, crate::grain_host::slot_table::ResidentHandle::Beam(a))) => a,
+            _ => panic!("the grain is resident"),
+        };
         let newer = GrainResidence {
             pid: RawWord::pid(1, 0),
             node_slot: 0,
@@ -8096,14 +8038,10 @@ kill() ->
         let mut vm = super::test_vm::boot_probe("undeliverable_probe", PROBE);
         let host = GrainHost::get_or_init_for_atoms(vm.atoms());
         let key = GrainKey::from_static("undeliverable_probe", "k");
-        let actor = host
-            .beam
-            .residents
-            .lock()
-            .expect("residents")
-            .get(&key)
-            .cloned()
-            .expect("the grain is resident");
+        let actor = match host.slots.lookup_resident(&key) {
+            Some((_, crate::grain_host::slot_table::ResidentHandle::Beam(a))) => a,
+            _ => panic!("the grain is resident"),
+        };
         match vm.run_scheduled_etf("undeliverable_probe", "kill", &[]) {
             Ok(ExecOutcome::Value(Term::Atom(ref a))) if a.as_str() == "ok" => {}
             other => panic!("kill returned {other:?}"),
@@ -8285,17 +8223,14 @@ run() ->
         let vm = super::test_vm::boot_probe("fence_merge_probe", PROBE);
         let host = GrainHost::get_or_init_for_atoms(vm.atoms());
         let key = GrainKey::from_static("fence_merge_probe", "k");
-        let actor = host
-            .beam
-            .residents
-            .lock()
-            .expect("residents")
-            .get(&key)
-            .cloned()
-            .expect("running main copy");
+        let actor = match host.slots.lookup_resident(&key) {
+            Some((_, crate::grain_host::slot_table::ResidentHandle::Beam(a))) => a,
+            _ => panic!("running main copy"),
+        };
         let branch_id = BranchId(9);
         let branch = BranchRecord {
             branch_id,
+            origin_epoch: 0,
             schema: 1,
             snapshot: None,
             journal_entries: Vec::new(),

@@ -2115,6 +2115,7 @@ release() -> held_turn ! go, ok.
                 &key,
                 &BranchRecord {
                     branch_id,
+                    origin_epoch: 0,
                     schema: 1,
                     snapshot: None,
                     journal_entries: vec![
