@@ -4615,6 +4615,27 @@ pub(crate) struct AsyncGrainHandle {
     /// Turns this activation has completed, for [`GrainHost::top_hot_grains`].
     pub(crate) turns_completed: Arc<AtomicU64>,
     pub(crate) finished: Arc<(Mutex<bool>, Condvar)>,
+    /// Why the activation failed to wake, set before its mailbox closes, so a call that finds
+    /// the mailbox closed reports that error rather than a missing grain.
+    pub(crate) wake_error: Arc<Mutex<Option<GrainError>>>,
+}
+
+/// What an async grain actor shares with its handle.
+#[cfg(feature = "tokio")]
+struct ActorShared {
+    last_active_mono_ms: Arc<AtomicU64>,
+    turns_completed: Arc<AtomicU64>,
+    wake_error: Arc<Mutex<Option<GrainError>>>,
+}
+
+#[cfg(feature = "tokio")]
+impl AsyncGrainHandle {
+    pub(crate) fn wake_error(&self) -> Option<GrainError> {
+        self.wake_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 #[cfg(feature = "tokio")]
@@ -4893,7 +4914,10 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
             done,
             activate,
         });
-        match merged.await.unwrap_or(Err(GrainError::GrainNotFound)) {
+        match merged
+            .await
+            .unwrap_or_else(|_| Err(handle.wake_error().unwrap_or(GrainError::GrainNotFound)))
+        {
             // The activation stopped before merging: resolve the grain again, or leave it
             // to the caller's routing when this host may not activate it.
             Err(GrainError::GrainNotFound) if !activate => return Ok(None),
@@ -4977,6 +5001,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
         let turns_completed = Arc::new(AtomicU64::new(0));
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let finished_task = Arc::clone(&finished);
+        let wake_error = Arc::new(Mutex::new(None));
         let activation = host.bump_seq();
         let handle = AsyncGrainHandle {
             epoch,
@@ -4986,6 +5011,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
             last_active_mono_ms: Arc::clone(&last_active_mono_ms),
             turns_completed: Arc::clone(&turns_completed),
             finished,
+            wake_error: Arc::clone(&wake_error),
         };
         let store = Arc::clone(&self.store);
         let tokio_handle = host
@@ -5004,18 +5030,13 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
                 }
             }
             let _guard = FinishGuard(finished_task);
-            run_async_grain_actor::<G>(
-                host,
-                store,
-                key,
-                epoch,
-                loaded,
-                branch,
-                activation,
-                activated,
-                rx,
+            let shared = ActorShared {
                 last_active_mono_ms,
                 turns_completed,
+                wake_error,
+            };
+            run_async_grain_actor::<G>(
+                host, store, key, epoch, loaded, branch, activation, activated, rx, shared,
             )
             .await;
         });
@@ -5412,9 +5433,13 @@ async fn run_async_grain_actor<G: GrainSpec>(
     activation: u64,
     activated: Option<ActivationSignal>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
-    last_active_mono_ms: Arc<AtomicU64>,
-    turns_completed: Arc<AtomicU64>,
+    shared: ActorShared,
 ) {
+    let ActorShared {
+        last_active_mono_ms,
+        turns_completed,
+        wake_error,
+    } = shared;
     let options = G::options();
     let gate = Arc::new(Mutex::new(ReentrancyGate::<AdmittedTurn>::new(
         options.reentrancy,
@@ -5479,11 +5504,12 @@ async fn run_async_grain_actor<G: GrainSpec>(
             parts
         }
         Err(wake_err) => {
+            *wake_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake_err.clone());
+            rx.close();
             if let Some(signal) = activated {
                 let _ = signal.send(Err(wake_err.clone()));
             }
             host.remove_async_resident(&key, epoch, activation);
-            rx.close();
             while let Some(env) = rx.recv().await {
                 abort_envelope(env, &wake_err);
             }
@@ -10447,16 +10473,28 @@ impl GrainHost {
                     if let Ok(res) = rx.await {
                         return res;
                     }
+                    if let Some(err) = handle.wake_error() {
+                        return Err(err);
+                    }
                     return Err(GrainError::GrainNotFound);
                 }
                 Err(tokio::sync::mpsc::error::SendError(GrainEnvelope::LocalCall {
                     payload: unsent,
                     ..
                 })) => {
+                    // An activation that failed to wake closed its mailbox: report why.
+                    if let Some(err) = handle.wake_error() {
+                        return Err(err);
+                    }
                     payload_opt = Some(unsent);
                     tokio::task::yield_now().await;
                 }
-                Err(_) => return Err(GrainError::GrainNotFound),
+                Err(_) => {
+                    if let Some(err) = handle.wake_error() {
+                        return Err(err);
+                    }
+                    return Err(GrainError::GrainNotFound);
+                }
             }
         }
         Err(GrainError::GrainNotFound)
@@ -10510,6 +10548,10 @@ impl GrainHost {
                     && let Ok(res) = rx.await
                 {
                     return res;
+                }
+                // An activation that failed to wake closed its mailbox: report why.
+                if let Some(err) = handle.wake_error() {
+                    return Err(err);
                 }
                 tokio::task::yield_now().await;
             }
@@ -10585,7 +10627,7 @@ impl GrainHost {
                 return handle
                     .tx
                     .send(GrainEnvelope::Cast { chain_id, payload })
-                    .map_err(|_| GrainError::GrainNotFound);
+                    .map_err(|_| handle.wake_error().unwrap_or(GrainError::GrainNotFound));
             }
 
             let mut cast = GrainEnvelope::Cast { chain_id, payload };
@@ -10618,6 +10660,9 @@ impl GrainHost {
                         match handle.tx.send(cast) {
                             Ok(()) => return Ok(()),
                             Err(unsent) => {
+                                if let Some(err) = handle.wake_error() {
+                                    return Err(err);
+                                }
                                 cast = unsent.0;
                                 continue;
                             }
@@ -10814,6 +10859,10 @@ impl GrainHost {
                 }
                 return wait_sync_reply(&slot, rem);
             }
+            // An activation that failed to wake closed its mailbox: report why.
+            if let Some(err) = handle.wake_error() {
+                return Err(err);
+            }
         }
         Err(GrainError::GrainNotFound)
     }
@@ -10844,7 +10893,10 @@ impl GrainHost {
         match self.resolve_or_activate_async(key).await {
             Ok(handle) => {
                 if let Err(unsent) = handle.tx.send(env) {
-                    abort_envelope(unsent.0, &GrainError::GrainNotFound);
+                    abort_envelope(
+                        unsent.0,
+                        &handle.wake_error().unwrap_or(GrainError::GrainNotFound),
+                    );
                 }
             }
             Err(err) => abort_envelope(env, &err),
@@ -10934,7 +10986,10 @@ impl GrainHost {
                         match host_spawn.resolve_or_activate_async(&key_spawn).await {
                             Ok(handle) => {
                                 if let Err(unsent) = handle.tx.send(env) {
-                                    abort_envelope(unsent.0, &GrainError::GrainNotFound);
+                                    abort_envelope(
+                                        unsent.0,
+                                        &handle.wake_error().unwrap_or(GrainError::GrainNotFound),
+                                    );
                                 }
                             }
                             Err(err) => abort_envelope(env, &err),
@@ -11048,7 +11103,10 @@ impl GrainHost {
                     match host_spawn.resolve_or_activate_async(&key_spawn).await {
                         Ok(handle) => {
                             if let Err(unsent) = handle.tx.send(envelope) {
-                                abort_envelope(unsent.0, &GrainError::GrainNotFound);
+                                abort_envelope(
+                                    unsent.0,
+                                    &handle.wake_error().unwrap_or(GrainError::GrainNotFound),
+                                );
                             }
                         }
                         Err(err) => abort_envelope(envelope, &err),
@@ -12657,6 +12715,9 @@ impl GrainHost {
                         reply,
                     };
                     if handle.tx.send(env).is_err() {
+                        if let Some(err) = handle.wake_error() {
+                            return ClusterGrainRpcResp::Err(err);
+                        }
                         return self.no_local_activation_hint(cs, key, expected_epoch);
                     }
                     return match rx.await {
@@ -12678,7 +12739,9 @@ impl GrainHost {
                             }
                         }
                         Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
-                        Err(_) => ClusterGrainRpcResp::Err(GrainError::GrainNotFound),
+                        Err(_) => ClusterGrainRpcResp::Err(
+                            handle.wake_error().unwrap_or(GrainError::GrainNotFound),
+                        ),
                     };
                 }
 
@@ -13545,16 +13608,20 @@ impl GrainHost {
             }
         }
 
-        if let Some(handle) = self.local_async_resident(key, options)
-            && handle
+        if let Some(handle) = self.local_async_resident(key, options) {
+            if handle
                 .tx
                 .send(GrainEnvelope::Cast {
                     chain_id,
                     payload: payload.clone(),
                 })
                 .is_ok()
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
+            if let Some(err) = handle.wake_error() {
+                return Err(err);
+            }
         }
         if self
             .slots
@@ -13647,16 +13714,20 @@ impl GrainHost {
             }
         }
 
-        if let Some(handle) = self.local_async_resident(key, options)
-            && handle
+        if let Some(handle) = self.local_async_resident(key, options) {
+            if handle
                 .tx
                 .send(GrainEnvelope::Cast {
                     chain_id,
                     payload: payload.clone(),
                 })
                 .is_ok()
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
+            if let Some(err) = handle.wake_error() {
+                return Err(err);
+            }
         }
         if self
             .slots
@@ -13776,6 +13847,9 @@ impl GrainHost {
                         && let Ok(res) = rx.await
                     {
                         return res;
+                    }
+                    if let Some(err) = handle.wake_error() {
+                        return Err(err);
                     }
                 }
 

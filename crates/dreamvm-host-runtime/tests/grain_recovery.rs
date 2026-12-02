@@ -4727,3 +4727,267 @@ mod async_deferred_snapshot {
         );
     }
 }
+
+/// A grain of `$schema`, as one build or another of the same program declares it.
+#[cfg(feature = "tokio")]
+macro_rules! counter_of_schema {
+    ($name:ident, $schema:expr) => {
+        struct $name;
+
+        impl dreamvm_host_runtime::grain_host::GrainSpec for $name {
+            const GRAIN_TYPE: &'static str = "counter_across_builds";
+            const OPTIONS: GrainOptions = GrainOptions::single()
+                .durability(DurabilityMode::Journal)
+                .idle_timeout(None)
+                .schema($schema);
+
+            type Key = String;
+            type State = u64;
+            type Call = u64;
+            type Reply = u64;
+            type Cast = ();
+
+            fn initial_state(_key: &String) -> u64 {
+                0
+            }
+
+            async fn handle_call(
+                delta: u64,
+                ctx: &dreamvm_host_runtime::grain_host::GrainCtx<Self>,
+            ) -> Result<u64, GrainError> {
+                let n = ctx.update(|n| {
+                    *n += delta;
+                    *n
+                });
+                ctx.persist()?;
+                Ok(n)
+            }
+        }
+    };
+}
+
+#[cfg(feature = "tokio")]
+counter_of_schema!(OlderCounter, 1);
+#[cfg(feature = "tokio")]
+counter_of_schema!(NewerCounter, 2);
+
+/// Every call to a grain that fails to wake gets the reason, including calls that reach its
+/// mailbox only after the failed activation closed it, and a transient wake failure leaves
+/// no resident entry blocking recovery once the store succeeds again.
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_call_to_a_grain_that_cannot_wake_gets_the_reason() {
+    use dreamvm_core_actor::grain::FsWalGrainStore;
+    use dreamvm_host_runtime::sdk::{Vm, VmConfig};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let open = || -> Arc<dyn GrainStorageAdapter> {
+            Arc::new(FsWalGrainStore::open(tmp.path()).expect("open the store"))
+        };
+        let newer = Vm::start(VmConfig::new().native_only())
+            .await
+            .expect("start vm");
+        newer
+            .node()
+            .register_grain::<NewerCounter>(open())
+            .expect("register");
+        assert_eq!(
+            newer
+                .node()
+                .grain::<NewerCounter>("shared")
+                .call(1)
+                .await
+                .expect("write"),
+            1
+        );
+        newer.stop().await.expect("stop vm");
+
+        let older = Vm::start(VmConfig::new().native_only())
+            .await
+            .expect("start vm");
+        older
+            .node()
+            .register_grain::<OlderCounter>(open())
+            .expect("register");
+        let grain = older.node().grain::<OlderCounter>("shared");
+        for round in 0..20u128 {
+            let calls: Vec<_> = (0..16u128)
+                .map(|idx| {
+                    let grain = grain.clone();
+                    tokio::spawn(async move {
+                        if idx % 2 == 0 {
+                            grain.call(1).await
+                        } else {
+                            grain
+                                .call_with_id(RequestId((round << 8) | (idx + 1)), 1)
+                                .await
+                        }
+                    })
+                })
+                .collect();
+            for call in calls {
+                let reply = call.await.expect("join");
+                assert!(
+                    matches!(reply, Err(GrainError::NewerSchema { .. })),
+                    "{reply:?}"
+                );
+            }
+            while older.node().grain_info().active_grains != 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        older.stop().await.expect("stop vm");
+
+        // Exercise the same concurrent wake failure against an in-memory store so the spawned
+        // actor fails synchronously before its first `.await` and races `claim.publish`.
+        let mem_store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+        let newer_mem = Vm::start(VmConfig::new().native_only())
+            .await
+            .expect("start vm");
+        newer_mem
+            .node()
+            .register_grain::<NewerCounter>(Arc::clone(&mem_store))
+            .expect("register");
+        assert_eq!(
+            newer_mem
+                .node()
+                .grain::<NewerCounter>("shared")
+                .call(1)
+                .await
+                .expect("write"),
+            1
+        );
+        newer_mem.stop().await.expect("stop vm");
+
+        let older_mem = Vm::start(VmConfig::new().native_only())
+            .await
+            .expect("start vm");
+        older_mem
+            .node()
+            .register_grain::<OlderCounter>(mem_store)
+            .expect("register");
+        let mem_grain = older_mem.node().grain::<OlderCounter>("shared");
+        for round in 0..20u128 {
+            let calls: Vec<_> = (0..16u128)
+                .map(|idx| {
+                    let grain = mem_grain.clone();
+                    tokio::spawn(async move {
+                        if idx % 2 == 0 {
+                            grain.call(1).await
+                        } else {
+                            grain
+                                .call_with_id(RequestId((round << 8) | (idx + 1)), 1)
+                                .await
+                        }
+                    })
+                })
+                .collect();
+            for call in calls {
+                let reply = call.await.expect("join");
+                assert!(
+                    matches!(reply, Err(GrainError::NewerSchema { .. })),
+                    "{reply:?}"
+                );
+            }
+            while older_mem.node().grain_info().active_grains != 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        older_mem.stop().await.expect("stop vm");
+    })
+    .await
+    .expect("every_call_to_a_grain_that_cannot_wake_gets_the_reason timed out");
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_grain_recovers_after_transient_wake_failure() {
+    struct FailOnceActivateGrain;
+
+    static FAIL_ACTIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    impl dreamvm_host_runtime::grain_host::GrainSpec for FailOnceActivateGrain {
+        const GRAIN_TYPE: &'static str = "fail_once_activate";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Journal)
+            .idle_timeout(None);
+
+        type Key = String;
+        type State = u64;
+        type Call = u64;
+        type Reply = u64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> u64 {
+            10
+        }
+
+        async fn on_activate(
+            _ctx: &dreamvm_host_runtime::grain_host::GrainCtx<Self>,
+            _restored: bool,
+        ) -> Result<(), GrainError> {
+            if FAIL_ACTIVATE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                return Err(GrainError::Storage(
+                    dreamvm_core_actor::grain::StorageError::Io("transient wake failure".into()),
+                ));
+            }
+            Ok(())
+        }
+
+        async fn handle_call(
+            delta: u64,
+            ctx: &dreamvm_host_runtime::grain_host::GrainCtx<Self>,
+        ) -> Result<u64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        FAIL_ACTIVATE.store(true, std::sync::atomic::Ordering::Release);
+        let vm = dreamvm_host_runtime::sdk::Vm::start(
+            dreamvm_host_runtime::sdk::VmConfig::new().native_only(),
+        )
+        .await
+        .expect("start vm");
+        let mem_store = Arc::new(InMemoryGrainStore::new());
+        let store: Arc<dyn GrainStorageAdapter> = Arc::clone(&mem_store) as _;
+        vm.node()
+            .register_grain::<FailOnceActivateGrain>(store)
+            .expect("register");
+        let grain = vm.node().grain::<FailOnceActivateGrain>("k1");
+
+        assert!(matches!(
+            grain.call(5).await,
+            Err(GrainError::Storage(dreamvm_core_actor::grain::StorageError::Io(msg)))
+                if msg == "transient wake failure"
+        ));
+        while vm.node().grain_info().active_grains != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(grain.call(5).await.expect("recover on next call"), 15);
+        assert_eq!(vm.node().grain_info().active_grains, 1);
+
+        let grain2 = vm.node().grain::<FailOnceActivateGrain>("k2");
+        mem_store.faults().inject(
+            Some(FaultOp::FenceBumpAndLoad),
+            Some(grain2.key().clone()),
+            1,
+            FaultAction::FailIo("transient store load failure".into()),
+        );
+        assert!(matches!(
+            grain2.call(7).await,
+            Err(GrainError::Storage(dreamvm_core_actor::grain::StorageError::InjectedFault(msg)))
+                if msg == "transient store load failure"
+        ));
+        assert_eq!(vm.node().grain_info().active_grains, 1);
+        assert_eq!(grain2.call(7).await.expect("recover after store fault"), 17);
+        assert_eq!(vm.node().grain_info().active_grains, 2);
+        vm.stop().await.expect("stop vm");
+    })
+    .await
+    .expect("async_grain_recovers_after_transient_wake_failure timed out");
+}

@@ -173,7 +173,7 @@ pub(crate) struct SlotActivationClaim {
 }
 
 impl SlotActivationClaim {
-    /// Publish `handle` at `epoch` as the slot's `Resident` and wake all waiters.
+    /// Publish `handle` at `epoch` as the slot's `Resident` if still live, and wake all waiters.
     pub(crate) fn publish(mut self, epoch: GrainEpoch, handle: ResidentHandle) {
         self.published = true;
         self.table
@@ -363,11 +363,11 @@ impl GrainSlotTable {
                 return;
             }
             let next_state = match published {
-                Some((epoch, handle)) => {
+                Some((epoch, handle)) if handle.is_live() => {
                     self.inc_active(&key.grain_type);
                     GrainSlotState::Resident { epoch, handle }
                 }
-                None => GrainSlotState::Cold,
+                _ => GrainSlotState::Cold,
             };
             let prev = core::mem::replace(&mut entry.state, next_state);
             if entry.is_empty() {
@@ -924,5 +924,79 @@ impl GrainSlotTable {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests {
+    use core::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use dreamvm_core_actor::grain::{GrainEpoch, GrainKey};
+
+    use super::{GrainSlotTable, ResidentHandle, SlotProbe, SlotWaiter};
+    use crate::grain_host::{AsyncGrainHandle, GrainError};
+
+    #[test]
+    fn publishing_closed_async_handle_leaves_slot_cold_and_count_zero() {
+        let table = GrainSlotTable::new();
+        let key = GrainKey::from_static("test_grain", "k1");
+
+        let (probe, retired) = table.probe_or_claim(
+            &key,
+            |_| false,
+            || panic!("unclaimed slot must not register a waiter"),
+        );
+        assert!(retired.is_none());
+        let SlotProbe::Claimed(claim) = probe else {
+            panic!("expected Claimed slot");
+        };
+
+        let mut wait_rx = None;
+        let (waiting_probe, _) = table.probe_or_claim(
+            &key,
+            |_| false,
+            || {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                wait_rx = Some(rx);
+                SlotWaiter::Async(tx)
+            },
+        );
+        assert!(matches!(waiting_probe, SlotProbe::Waiting));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rx.close();
+        let handle = AsyncGrainHandle {
+            epoch: GrainEpoch(1),
+            branch: None,
+            activation: 1,
+            tx,
+            last_active_mono_ms: Arc::new(AtomicU64::new(0)),
+            turns_completed: Arc::new(AtomicU64::new(0)),
+            finished: Arc::new((Mutex::new(true), Condvar::new())),
+            wake_error: Arc::new(Mutex::new(Some(GrainError::NewerSchema {
+                stored: 2,
+                code: 1,
+            }))),
+        };
+
+        claim.publish(GrainEpoch(1), ResidentHandle::Async(handle));
+
+        assert_eq!(table.active_total(), 0);
+        #[cfg(feature = "beam-core")]
+        assert_eq!(table.active_count_for_type(&key.grain_type), 0);
+        assert!(!table.is_live_resident(&key));
+        assert!(table.lookup_resident(&key).is_none());
+        assert!(
+            wait_rx.expect("waiter receiver").try_recv().is_ok(),
+            "finishing an activation claim with a closed handle must still wake waiters"
+        );
+
+        let (next_probe, _) = table.probe_or_claim(
+            &key,
+            |_| false,
+            || panic!("cold slot must be claimable immediately"),
+        );
+        assert!(matches!(next_probe, SlotProbe::Claimed(_)));
     }
 }
