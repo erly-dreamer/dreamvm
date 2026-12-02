@@ -4767,3 +4767,345 @@ fn boot_snapshot_preserves_initial_private_backend_and_active_fixations() {
         "restore_boot_snapshot must reject non-PID fixation words"
     );
 }
+
+#[test]
+fn select_replace_is_atomic_with_concurrent_point_ops_and_reads() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let owner = pid(70);
+    let worker_a = pid(71);
+    let worker_b = pid(72);
+
+    // Part 1: `set` table — concurrent `select_replace` (+1 on all keys) and
+    // `update_counter` (+1 on all keys) must never lose an increment.
+    let mut setup_region = RegionOwner::with_capacity(8192, 1024);
+    let set_tbl = setup_region
+        .with_heap_mut(|h| {
+            let (tbl, _) = reg
+                .create_table(
+                    h,
+                    &atoms,
+                    owner,
+                    atoms.intern("sr_conc_set"),
+                    dreamvm_ets::CoreEtsCreateOptions {
+                        table_type: TableType::Set,
+                        access: AccessMode::Public,
+                        write_concurrency: dreamvm_ets::WriteConcurrency::On,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            for k in 1..=8i64 {
+                let row = h.alloc_tuple2(RawWord::small(k), RawWord::small(0));
+                tbl.insert_in_heap(h, owner, row).unwrap();
+            }
+            tbl
+        })
+        .unwrap()
+        .0;
+
+    const REPLACE_ITERS: i64 = 80;
+    const COUNTER_ITERS: i64 = 200;
+    let barrier = Arc::new(Barrier::new(2));
+
+    let t1 = {
+        let tbl = Arc::clone(&set_tbl);
+        let atoms = Arc::clone(&atoms);
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let mut region = RegionOwner::with_capacity(16384, 2048);
+            barrier.wait();
+            for _ in 0..REPLACE_ITERS {
+                region
+                    .with_heap_mut(|h| {
+                        // `[{{'$1', '$2'}, [], [{{'$1', {'+', '$2', 1}}}]}]`
+                        let v1 = atom(&atoms, "$1");
+                        let v2 = atom(&atoms, "$2");
+                        let head = h.alloc_tuple2(v1, v2);
+                        let add = h.alloc_tuple(&[atom(&atoms, "+"), v2, RawWord::small(1)]);
+                        let new_row = h.alloc_tuple2(v1, add);
+                        let wrapped = h.alloc_tuple(&[new_row]);
+                        let body = list(h, &[wrapped]);
+                        let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
+                        let ms = list(h, &[clause]);
+                        let replaced = tbl.select_replace_in_heap(h, &atoms, worker_a, ms).unwrap();
+                        assert_eq!(replaced, 8);
+                    })
+                    .unwrap();
+                region.young_top = 0;
+            }
+        })
+    };
+
+    let t2 = {
+        let tbl = Arc::clone(&set_tbl);
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let mut region = RegionOwner::with_capacity(4096, 512);
+            barrier.wait();
+            for _ in 0..COUNTER_ITERS {
+                region
+                    .with_heap_mut(|h| {
+                        for k in 1..=8i64 {
+                            let _ = tbl
+                                .update_counter_in_heap(
+                                    h,
+                                    worker_b,
+                                    RawWord::small(k),
+                                    RawWord::small(1),
+                                    None,
+                                )
+                                .unwrap();
+                        }
+                    })
+                    .unwrap();
+                region.young_top = 0;
+            }
+        })
+    };
+
+    t1.join().expect("select_replace thread");
+    t2.join().expect("update_counter thread");
+
+    setup_region
+        .with_heap_mut(|h| {
+            for k in 1..=8i64 {
+                let val = set_tbl
+                    .lookup_element_in_heap(h, owner, RawWord::small(k), 2)
+                    .unwrap();
+                assert_eq!(
+                    val.as_small(),
+                    Some(REPLACE_ITERS + COUNTER_ITERS),
+                    "key {k} lost an increment during concurrent select_replace"
+                );
+            }
+        })
+        .unwrap();
+
+    // Part 2: `duplicate_bag` — concurrent `lookup` must never observe a torn
+    // key with the anchor row temporarily missing while `select_replace` runs.
+    let key_atom = atom(&atoms, "bag_k");
+    let anchor_atom = atom(&atoms, "anchor");
+    let bag_tbl = setup_region
+        .with_heap_mut(|h| {
+            let (tbl, _) = reg
+                .create_table(
+                    h,
+                    &atoms,
+                    owner,
+                    atoms.intern("sr_conc_dup_bag"),
+                    dreamvm_ets::CoreEtsCreateOptions {
+                        table_type: TableType::DuplicateBag,
+                        access: AccessMode::Public,
+                        write_concurrency: dreamvm_ets::WriteConcurrency::On,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let anchor = h.alloc_tuple2(key_atom, anchor_atom);
+            tbl.insert_in_heap(h, owner, anchor).unwrap();
+            for i in 0..4i64 {
+                let row = h.alloc_tuple2(key_atom, RawWord::small(i));
+                tbl.insert_in_heap(h, owner, row).unwrap();
+            }
+            tbl
+        })
+        .unwrap()
+        .0;
+
+    let done = Arc::new(AtomicBool::new(false));
+    let bag_barrier = Arc::new(Barrier::new(2));
+
+    let reader = {
+        let tbl = Arc::clone(&bag_tbl);
+        let atoms = Arc::clone(&atoms);
+        let done = Arc::clone(&done);
+        let barrier = Arc::clone(&bag_barrier);
+        std::thread::spawn(move || {
+            let mut region = RegionOwner::with_capacity(8192, 1024);
+            barrier.wait();
+            let mut reads = 0usize;
+            while !done.load(Ordering::Acquire) || reads < 64 {
+                region
+                    .with_heap_mut(|h| {
+                        assert_eq!(tbl.len(), 5, "duplicate_bag len observed torn count");
+                        assert!(
+                            !tbl.is_empty(),
+                            "duplicate_bag is_empty observed torn state"
+                        );
+                        assert_eq!(
+                            tbl.info_item_in_heap(h, &atoms, "size")
+                                .and_then(|w| w.as_small()),
+                            Some(5),
+                            "duplicate_bag info(size) observed torn count"
+                        );
+                        let rows = tbl.lookup_in_heap(h, worker_b, key_atom).unwrap();
+                        let mut cur = rows;
+                        let mut count = 0usize;
+                        let mut saw_anchor = false;
+                        while cur.tag() == dreamvm_core_word::TAG_CONS {
+                            let pair = h.object_tail(cur, dreamvm_core_word::TAG_CONS).unwrap();
+                            let elem = pair[0];
+                            let tup = h.object_tail(elem, TAG_TUPLE).unwrap();
+                            if tup[2] == anchor_atom {
+                                saw_anchor = true;
+                            }
+                            count += 1;
+                            cur = pair[1];
+                        }
+                        assert!(
+                            saw_anchor,
+                            "duplicate_bag reader observed torn state without anchor row"
+                        );
+                        assert_eq!(count, 5, "duplicate_bag reader observed partial row count");
+                    })
+                    .unwrap();
+                region.young_top = 0;
+                reads += 1;
+            }
+        })
+    };
+
+    let replacer = {
+        let tbl = Arc::clone(&bag_tbl);
+        let atoms = Arc::clone(&atoms);
+        let done = Arc::clone(&done);
+        let barrier = Arc::clone(&bag_barrier);
+        std::thread::spawn(move || {
+            let mut region = RegionOwner::with_capacity(16384, 2048);
+            barrier.wait();
+            for _ in 0..100 {
+                region
+                    .with_heap_mut(|h| {
+                        // `[{{bag_k, '$1'}, [{is_integer, '$1'}], [{{bag_k, {'+', '$1', 1}}}]}]`
+                        let v1 = atom(&atoms, "$1");
+                        let head = h.alloc_tuple2(key_atom, v1);
+                        let guard = h.alloc_tuple2(atom(&atoms, "is_integer"), v1);
+                        let guards = list(h, &[guard]);
+                        let add = h.alloc_tuple(&[atom(&atoms, "+"), v1, RawWord::small(1)]);
+                        let new_row = h.alloc_tuple2(key_atom, add);
+                        let wrapped = h.alloc_tuple(&[new_row]);
+                        let body = list(h, &[wrapped]);
+                        let clause = h.alloc_tuple(&[head, guards, body]);
+                        let ms = list(h, &[clause]);
+                        let replaced = tbl.select_replace_in_heap(h, &atoms, worker_a, ms).unwrap();
+                        assert_eq!(replaced, 4);
+                    })
+                    .unwrap();
+                region.young_top = 0;
+            }
+            done.store(true, Ordering::Release);
+        })
+    };
+
+    replacer.join().expect("duplicate_bag replacer thread");
+    reader.join().expect("duplicate_bag reader thread");
+}
+
+#[test]
+fn update_element_and_update_counter_quota_audit_hook_does_not_deadlock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dreamvm_core_heap::HeapErr;
+    use dreamvm_core_heap::binary::alloc_binary_raw;
+    use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let owner = pid(80);
+    let mut region = RegionOwner::with_capacity(16384, 2048);
+
+    let tbl = region
+        .with_heap_mut(|h| {
+            let (tbl, _) = reg
+                .create_table(
+                    h,
+                    &atoms,
+                    owner,
+                    atoms.intern("quota_audit_reentrant"),
+                    dreamvm_ets::CoreEtsCreateOptions {
+                        table_type: TableType::Set,
+                        access: AccessMode::Public,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            tbl
+        })
+        .unwrap()
+        .0;
+
+    // Install a quota whose synchronous audit hook takes `CoreEtsRegistry::inner`
+    // (`table_count`) AND `CoreEtsTable::mutation_write()` (`delete_all_objects`).
+    // If `update_element_in_heap` or `update_counter_in_heap` held `mutation_read()`
+    // across `enforce_ets_bytes` / `try_reserve_ets_bytes`, `delete_all_objects` would
+    // self-deadlock on the same thread immediately.
+    let audit_hits = Arc::new(AtomicUsize::new(0));
+    let acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+        max_ets_bytes: 1,
+        ..IsolateMemoryQuota::unlimited()
+    });
+    acct.set_audit_hook(Some(Arc::new({
+        let reg = Arc::clone(&reg);
+        let tbl = Arc::clone(&tbl);
+        let audit_hits = Arc::clone(&audit_hits);
+        move |_ev| {
+            assert_eq!(reg.table_count(), 1);
+            let _ = tbl.len();
+            tbl.delete_all_objects(owner).unwrap();
+            audit_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    })));
+
+    region
+        .with_heap_mut(|h| {
+            let key = atom(&atoms, "k");
+            let big = alloc_binary_raw(h, &[0x42u8; 256]);
+            let seed = h.alloc_tuple2(key, RawWord::small(0));
+
+            // 1. `update_element/3` single-pair `{Pos, Val}` fast path.
+            tbl.insert_in_heap(h, owner, seed).unwrap();
+            let pair_spec = h.alloc_tuple2(RawWord::small(2), big);
+            let r1 = with_isolate_quota(Some(&acct), || {
+                tbl.update_element_in_heap(h, owner, key, pair_spec, None)
+            });
+            assert_eq!(r1, Err(HeapErr::SystemLimit));
+
+            // 2. `update_element/3` list-spec path.
+            tbl.insert_in_heap(h, owner, seed).unwrap();
+            let list_spec = list(h, &[pair_spec]);
+            let r2 = with_isolate_quota(Some(&acct), || {
+                tbl.update_element_in_heap(h, owner, key, list_spec, None)
+            });
+            assert_eq!(r2, Err(HeapErr::SystemLimit));
+
+            // 3. `update_element/4` default-tuple path.
+            let def_row = h.alloc_tuple2(key, big);
+            let r3 = with_isolate_quota(Some(&acct), || {
+                tbl.update_element_in_heap(h, owner, key, list_spec, Some(def_row))
+            });
+            assert_eq!(r3, Err(HeapErr::SystemLimit));
+
+            // 4. `update_counter/4` default-tuple path.
+            let counter_def = h.alloc_tuple(&[key, RawWord::small(0), big]);
+            let r4 = with_isolate_quota(Some(&acct), || {
+                tbl.update_counter_in_heap(h, owner, key, RawWord::small(1), Some(counter_def))
+            });
+            assert_eq!(r4, Err(HeapErr::SystemLimit));
+        })
+        .unwrap();
+
+    assert_eq!(
+        audit_hits.load(Ordering::Relaxed),
+        4,
+        "all four quota refusal paths must invoke the reentrant audit hook cleanly"
+    );
+}

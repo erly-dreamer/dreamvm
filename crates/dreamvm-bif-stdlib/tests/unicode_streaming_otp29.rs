@@ -940,3 +940,144 @@ fn utf16_remainders_keep_unicode_erl_parts_across_steps() {
         }
     }
 }
+
+#[test]
+fn utf8_incomplete_vs_error_classification_and_chunk_splits_match_otp29() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(8192, 512);
+
+    let utf8 = RawWord::atom(atoms.intern("utf8"));
+    let utf16 = RawWord::atom(atoms.intern("utf16"));
+    let inc_atom = RawWord::atom(atoms.intern("incomplete"));
+    let err_atom = RawWord::atom(atoms.intern("error"));
+
+    // Pinned OTP 29 (`erl_unicode.c::check_leftovers` and `unicode.erl::cbv/2`)
+    // classifies truncated UTF-8 prefixes by lead and continuation bit patterns:
+    // 1-byte leads 0xC0..=0xF7 are `incomplete`; 0x80..=0xBF and 0xF8..=0xFF are `error`.
+    for b in 0xC0u8..=0xF7 {
+        let bin = alloc_bin(&mut owner, &[b]);
+        for (bif, args) in [
+            ("characters_to_binary", vec![bin]),
+            ("characters_to_list", vec![bin]),
+            ("characters_to_binary", vec![bin, utf8, utf16]),
+        ] {
+            let res = call_uni(&mut owner, &atoms, &ets, bif, &args);
+            let (tag, _, rest) = read_tuple3(&owner, res);
+            assert_eq!(tag, inc_atom, "{bif}({b:#04x}) must be incomplete in OTP");
+            assert_eq!(read_bin(&owner, rest), Some(vec![b]));
+        }
+    }
+    for b in (0x80u8..=0xBF).chain(0xF8u8..=0xFF) {
+        let bin = alloc_bin(&mut owner, &[b]);
+        for (bif, args) in [
+            ("characters_to_binary", vec![bin]),
+            ("characters_to_list", vec![bin]),
+            ("characters_to_binary", vec![bin, utf8, utf16]),
+        ] {
+            let res = call_uni(&mut owner, &atoms, &ets, bif, &args);
+            let (tag, _, rest) = read_tuple3(&owner, res);
+            assert_eq!(tag, err_atom, "{bif}({b:#04x}) must be error in OTP");
+            assert_eq!(read_bin(&owner, rest), Some(vec![b]));
+        }
+    }
+
+    // 2-byte and 3-byte truncated prefixes: valid continuation bytes are `incomplete`;
+    // non-continuation bytes are immediately `error`.
+    let incomplete_prefixes: &[&[u8]] = &[
+        &[0xE0, 0x80],
+        &[0xE0, 0x9F],
+        &[0xE0, 0xA0],
+        &[0xED, 0x80],
+        &[0xED, 0x9F],
+        &[0xED, 0xA0],
+        &[0xF0, 0x80],
+        &[0xF0, 0x90],
+        &[0xF0, 0x90, 0x80],
+        &[0xF4, 0x80],
+        &[0xF4, 0x8F],
+        &[0xF4, 0x90],
+        &[0xF4, 0x90, 0x80],
+        &[0xF5, 0x80, 0x80],
+    ];
+    for &seq in incomplete_prefixes {
+        let bin = alloc_bin(&mut owner, seq);
+        for (bif, args) in [
+            ("characters_to_binary", vec![bin]),
+            ("characters_to_list", vec![bin]),
+            ("characters_to_binary", vec![bin, utf8, utf16]),
+        ] {
+            let res = call_uni(&mut owner, &atoms, &ets, bif, &args);
+            let (tag, _, rest) = read_tuple3(&owner, res);
+            assert_eq!(tag, inc_atom, "{bif}({seq:02x?}) must be incomplete");
+            assert_eq!(read_bin(&owner, rest), Some(seq.to_vec()));
+        }
+    }
+
+    let error_prefixes: &[&[u8]] = &[
+        &[0xC0, 0x00],
+        &[0xC0, 0x80],
+        &[0xE0, 0x00],
+        &[0xE0, 0x80, 0x80],
+        &[0xED, 0xA0, 0x80],
+        &[0xF0, 0x00, 0x80],
+        &[0xF0, 0x80, 0xC0],
+        &[0xF0, 0x80, 0x80, 0x80],
+        &[0xF4, 0x90, 0x80, 0x80],
+        &[0xF5, 0x80, 0x80, 0x80],
+    ];
+    for &seq in error_prefixes {
+        let bin = alloc_bin(&mut owner, seq);
+        for (bif, args) in [
+            ("characters_to_binary", vec![bin]),
+            ("characters_to_list", vec![bin]),
+            ("characters_to_binary", vec![bin, utf8, utf16]),
+        ] {
+            let res = call_uni(&mut owner, &atoms, &ets, bif, &args);
+            let (tag, _, rest) = read_tuple3(&owner, res);
+            assert_eq!(tag, err_atom, "{bif}({seq:02x?}) must be error");
+            assert_eq!(read_bin(&owner, rest), Some(seq.to_vec()));
+        }
+    }
+
+    // Mid-iolist split chunks: invalid completed sequences fail with `error`,
+    // while valid split sequences succeed.
+    let split_errors: &[(&[u8], &[u8])] = &[
+        (&[0xED, 0xA0], &[0x80]),
+        (&[0xE0, 0x80], &[0x80]),
+        (&[0xF0, 0x80], &[0x80, 0x80]),
+        (&[0xF4, 0x90], &[0x80, 0x80]),
+        (&[0xC0], &[0x80]),
+    ];
+    for &(head, tail) in split_errors {
+        let b1 = alloc_bin(&mut owner, head);
+        let b2 = alloc_bin(&mut owner, tail);
+        let list = alloc_list(&mut owner, &[b1, b2]);
+        for bif in ["characters_to_binary", "characters_to_list"] {
+            let res = call_uni(&mut owner, &atoms, &ets, bif, &[list]);
+            let (tag, _, _) = read_tuple3(&owner, res);
+            assert_eq!(tag, err_atom, "{bif}([{head:02x?}, {tail:02x?}]) -> error");
+        }
+    }
+
+    // Valid split Euro sign `[<<0xE2, 0x82>>, <<0xAC>>]` decodes cleanly.
+    let e1 = alloc_bin(&mut owner, &[0xE2, 0x82]);
+    let e2 = alloc_bin(&mut owner, &[0xAC]);
+    let euro_list = alloc_list(&mut owner, &[e1, e2]);
+    let euro_bin = call_uni(
+        &mut owner,
+        &atoms,
+        &ets,
+        "characters_to_binary",
+        &[euro_list],
+    );
+    assert_eq!(read_bin(&owner, euro_bin), Some(vec![0xE2, 0x82, 0xAC]));
+    let euro_cps = call_uni(&mut owner, &atoms, &ets, "characters_to_list", &[euro_list]);
+    assert_eq!(
+        read_list(&owner, euro_cps)
+            .into_iter()
+            .map(|w| w.as_small().unwrap())
+            .collect::<Vec<_>>(),
+        vec![0x20AC]
+    );
+}

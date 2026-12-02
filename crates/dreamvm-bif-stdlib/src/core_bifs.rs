@@ -1178,16 +1178,16 @@ fn impl_erlang_is_builtin_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    // OTP `bif.c::is_builtin_3` requires atoms for M/F and a small integer for
+    // Arity (`badarg` on non-atoms or bignums); negative or out-of-range small
+    // arities return `false`.
     let (Some(m), Some(f), Some(a)) = (
         args.first().and_then(|v| env.atom_str(v.raw())),
         args.get(1).and_then(|v| env.atom_str(v.raw())),
-        args.get(2).and_then(|v| env.as_i64(v.raw())),
+        args.get(2).and_then(|v| v.as_small()),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
-    if a < 0 {
-        return BifRet::err(BifErr::BadArg);
-    }
     let yes = u32::try_from(a).ok().is_some_and(|arity| {
         if !crate::is_canonical_bif(&m, &f, arity) {
             return false;
@@ -6815,6 +6815,34 @@ mod counters_striped_tls_tests {
                     env.tuple_element(res_mlr0, 1).unwrap(),
                     "match_limit_recursion"
                 ));
+
+                // Inline `(*LIMIT_DEPTH=2)` without any `{match_limit_recursion, _}`
+                // option must disable PCRE2 JIT and return `{error, match_limit_recursion}`
+                // when `report_errors` is passed.
+                #[cfg(feature = "c-pcre2")]
+                {
+                    let depth_subj = env.alloc_bytes(b"aaaaaaaaaa").unwrap();
+                    let depth_pat = env
+                        .alloc_bytes(b"(*LIMIT_DEPTH=2)(((((((((a)))))))))")
+                        .unwrap();
+                    let opts_rep_only = env.alloc_proper_list(&[rep_a]).unwrap();
+                    let res_inline = impl_re_run_3(
+                        &mut env,
+                        &[
+                            BifVal::from_raw_unchecked_call(depth_subj),
+                            BifVal::from_raw_unchecked_call(depth_pat),
+                            BifVal::from_raw_unchecked_call(opts_rep_only),
+                        ],
+                    )
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                    assert!(env.is_atom_str(env.tuple_element(res_inline, 0).unwrap(), "error"));
+                    assert!(env.is_atom_str(
+                        env.tuple_element(res_inline, 1).unwrap(),
+                        "match_limit_recursion"
+                    ));
+                }
             })
             .unwrap();
     }
@@ -7090,5 +7118,83 @@ mod boot_cold_restore_tests {
             let restored = decode_regex_boot_spec(&spec).expect("decodes");
             assert_eq!(encode_regex_boot_spec(&restored), spec, "bit {bit}");
         }
+    }
+
+    #[test]
+    fn is_builtin_3_matches_otp_on_negative_large_and_bignum_arities() {
+        use dreamvm_core_bif::RegionOwnerBifExt;
+        use dreamvm_core_heap::bigint::from_sign_and_limbs;
+        use dreamvm_core_heap::ets::EtsRegistry;
+        use dreamvm_core_heap::region::RegionOwner;
+        use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, AtomTable};
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(2048, 0);
+        let erlang_id = atoms.intern("erlang");
+        let hd_id = atoms.intern("hd");
+        let foo_id = atoms.intern("foo");
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                let m_erlang = BifVal::atom(erlang_id);
+                let f_hd = BifVal::atom(hd_id);
+                let a_foo = BifVal::atom(foo_id);
+                let pos_big = BifVal::from_raw_unchecked_call(from_sign_and_limbs(
+                    &mut env.ctx.heap,
+                    false,
+                    &[0, 1 << 36],
+                ));
+                let neg_big = BifVal::from_raw_unchecked_call(from_sign_and_limbs(
+                    &mut env.ctx.heap,
+                    true,
+                    &[0, 1 << 36],
+                ));
+                let flt = BifVal::from_raw_unchecked_call(env.ctx.heap.alloc_float(1.0));
+
+                assert_eq!(
+                    impl_erlang_is_builtin_3(&mut env, &[m_erlang, f_hd, BifVal::small(1)]),
+                    BifRet::ok(BifVal::atom(ATOM_TRUE))
+                );
+                assert_eq!(
+                    impl_erlang_is_builtin_3(&mut env, &[m_erlang, f_hd, BifVal::small(-1)]),
+                    BifRet::ok(BifVal::atom(ATOM_FALSE))
+                );
+                assert_eq!(
+                    impl_erlang_is_builtin_3(&mut env, &[m_erlang, f_hd, BifVal::small(256)]),
+                    BifRet::ok(BifVal::atom(ATOM_FALSE))
+                );
+                assert_eq!(
+                    impl_erlang_is_builtin_3(
+                        &mut env,
+                        &[m_erlang, f_hd, BifVal::small((1i64 << 59) - 1)]
+                    ),
+                    BifRet::ok(BifVal::atom(ATOM_FALSE))
+                );
+                assert_eq!(
+                    impl_erlang_is_builtin_3(
+                        &mut env,
+                        &[m_erlang, f_hd, BifVal::small(-(1i64 << 59))]
+                    ),
+                    BifRet::ok(BifVal::atom(ATOM_FALSE))
+                );
+
+                // Bignum and non-integer arities, or non-atom M/F, raise badarg as in OTP.
+                for bad_args in [
+                    [m_erlang, f_hd, pos_big],
+                    [m_erlang, f_hd, neg_big],
+                    [m_erlang, f_hd, flt],
+                    [m_erlang, f_hd, a_foo],
+                    [BifVal::small(1), f_hd, BifVal::small(1)],
+                    [m_erlang, BifVal::small(1), BifVal::small(1)],
+                ] {
+                    assert_eq!(
+                        impl_erlang_is_builtin_3(&mut env, &bad_args),
+                        BifRet::err(BifErr::BadArg)
+                    );
+                }
+            })
+            .unwrap();
     }
 }

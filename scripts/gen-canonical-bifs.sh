@@ -130,13 +130,13 @@ header = '''//! Canonical OTP C-BIF set for `erlang:is_builtin/3`.
 /// instruction-implemented special cases (`erlang:apply/2`, `erlang:apply/3`,
 /// `erlang:yield/0`). Do not edit by hand; regenerate via
 /// `scripts/gen-canonical-bifs.sh`.
-pub(crate) static CANONICAL_BIFS: &[(&str, &str, u32)] = &['''
+pub static CANONICAL_BIFS: &[(&str, &str, u32)] = &['''
 footer = '''];
 
 /// Returns `true` iff `module:function/arity` is a canonical OTP C-BIF, i.e.
 /// what `erlang:is_builtin/3` reports `true` for. Binary search over
 /// [`CANONICAL_BIFS`].
-pub(crate) fn is_canonical_bif(module: &str, function: &str, arity: u32) -> bool {
+pub fn is_canonical_bif(module: &str, function: &str, arity: u32) -> bool {
     CANONICAL_BIFS
         .binary_search_by(|&(m, f, a)| {
             m.cmp(module)

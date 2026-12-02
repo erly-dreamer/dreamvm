@@ -413,7 +413,7 @@ pub struct CoreEtsTable {
     access_raw: AtomicU8,
     metadata: RwLock<CoreEtsTableMetadata>,
     fixation: Mutex<CoreEtsFixationState>,
-    mutation_lock: Mutex<()>,
+    mutation_lock: RwLock<()>,
     literal_ms_cache: RwLock<LiteralMsCache>,
     table: Arc<EtsTable>,
     super_users: Arc<EtsSuperUsers>,
@@ -421,6 +421,26 @@ pub struct CoreEtsTable {
 }
 
 impl CoreEtsTable {
+    /// Shared guard for point operations and scans: allows concurrent readers
+    /// and shard-level writers while serializing against multi-step exclusive
+    /// operations (`select_replace`, multi-row `insert`/`insert_new`, and
+    /// `delete_all_objects`).
+    #[inline(always)]
+    fn mutation_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.mutation_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Exclusive guard for multi-step table mutations (`select_replace/2`,
+    /// multi-row `insert/2`/`insert_new/2`, and `delete_all_objects/1`).
+    #[inline(always)]
+    fn mutation_write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.mutation_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The calling process, for the `{self}` and `node()` of a match spec.
     #[inline(always)]
     fn process(&self, caller: RawWord, atoms: &AtomTable) -> LocalProcess {
@@ -611,6 +631,7 @@ impl CoreEtsTable {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
+        let _lock = self.mutation_read();
         self.table.len()
     }
 
@@ -618,6 +639,7 @@ impl CoreEtsTable {
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
+        let _lock = self.mutation_read();
         self.table.is_empty()
     }
 
@@ -639,9 +661,13 @@ impl CoreEtsTable {
             .as_ref()
             .and_then(|(_, d)| d.as_ref())
             .map_or(0_u64, |r| r.words.len() as u64);
-        let tracked_words = self.base_ets_words.saturating_add(self.table.word_count());
+        let (word_count, obj_count) = {
+            let _lock = self.mutation_read();
+            (self.table.word_count(), self.table.len() as u64)
+        };
+        let tracked_words = self.base_ets_words.saturating_add(word_count);
         let vm_live_words = (Ets::live_bytes() / core::mem::size_of::<RawWord>()) as u64;
-        let floor = 32_u64.saturating_add((self.table.len() as u64).saturating_mul(6));
+        let floor = 32_u64.saturating_add(obj_count.saturating_mul(6));
         tracked_words
             .saturating_add(heir_words)
             .min(vm_live_words.max(floor))
@@ -734,6 +760,7 @@ impl CoreEtsTable {
         if !self.can_read(caller) {
             return None;
         }
+        let _lock = self.mutation_read();
         self.table.lookup_small_or_atom_probe(key, pos_1based)
     }
 
@@ -758,6 +785,7 @@ impl CoreEtsTable {
             let _quota_res = reserve_ets_quota_bytes(
                 dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, obj_or_list),
             )?;
+            let _lock = self.mutation_read();
             return self.table.insert_in_heap(heap, obj_or_list);
         }
         if obj_or_list.is_nil() {
@@ -775,10 +803,7 @@ impl CoreEtsTable {
             } else {
                 None
             };
-            let _lock = self
-                .mutation_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _lock = self.mutation_write();
             return self.table.insert_many_in_heap(heap, &rows);
         }
         Err(HeapErr::BadArg)
@@ -807,6 +832,7 @@ impl CoreEtsTable {
             let _quota_res = reserve_ets_quota_bytes(
                 dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, obj_or_list),
             )?;
+            let _lock = self.mutation_read();
             return self.table.insert_new_in_heap(heap, obj_or_list);
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
@@ -821,10 +847,7 @@ impl CoreEtsTable {
             } else {
                 None
             };
-            let _lock = self
-                .mutation_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _lock = self.mutation_write();
             return self.table.insert_new_many_in_heap(heap, &rows);
         }
         Err(HeapErr::BadArg)
@@ -845,6 +868,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         Ok(self.table.lookup_in_heap(heap, key))
     }
 
@@ -867,6 +891,7 @@ impl CoreEtsTable {
         if pos_1based == 0 {
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         let val =
             self.table
                 .lookup_element_default_in_heap(heap, key, pos_1based, RawWord::NON_VALUE)?;
@@ -895,6 +920,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         self.table
             .lookup_element_default_in_heap(heap, key, pos_1based, default_val)
     }
@@ -914,6 +940,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         Ok(self.table.member_in_heap(heap, key))
     }
 
@@ -932,6 +959,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         Ok(self.table.take_in_heap(heap, key))
     }
 
@@ -950,6 +978,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         let _ = self.table.delete_key_in_heap(heap, key);
         Ok(())
     }
@@ -969,6 +998,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         let _ = self.table.delete_object_in_heap(heap, obj)?;
         Ok(())
     }
@@ -993,10 +1023,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
-        let _lock = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = self.mutation_write();
         Ok(self.table.delete_all_objects_counted())
     }
 
@@ -1028,13 +1055,18 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         if let Some(def_row) = default_tuple {
-            let existing = lookup_first_row_in_heap(&self.table, heap, key);
+            let existing = {
+                let _lock = self.mutation_read();
+                lookup_first_row_in_heap(&self.table, heap, key)
+            };
             let target_row = existing.unwrap_or(def_row);
             let target_arity = tuple_arity_in_heap(heap, target_row)?;
             let updates =
                 parse_element_updates_against_arity(heap, spec, self.keypos_1based, target_arity)?;
             let mut default_quota_checked = false;
             let exists = existing.is_some();
+            // Run isolate quota enforcement outside `mutation_read()` so synchronous
+            // audit hooks may inspect or mutate ETS tables without deadlocking.
             if dreamvm_core_heap::quota::has_active_isolate_quota() {
                 let mut est = updates.iter().fold(0usize, |acc, &(_, v)| {
                     acc.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
@@ -1062,14 +1094,17 @@ impl CoreEtsTable {
             // avoiding any window where an un-updated default row is visible or clobbers a
             // concurrent insert.
             loop {
-                match self.table.update_element_in_heap(heap, key, &updates) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
-                    Err(HeapErr::BadArg) => {
-                        set_ets_cause("position");
-                        return Err(HeapErr::BadArg);
+                {
+                    let _lock = self.mutation_read();
+                    match self.table.update_element_in_heap(heap, key, &updates) {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {}
+                        Err(HeapErr::BadArg) => {
+                            set_ets_cause("position");
+                            return Err(HeapErr::BadArg);
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
                 if !default_quota_checked && dreamvm_core_heap::quota::has_active_isolate_quota() {
                     let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, def_row)
@@ -1092,6 +1127,7 @@ impl CoreEtsTable {
                     key,
                     &updates,
                 )?;
+                let _lock = self.mutation_read();
                 if self.table.insert_new_in_heap(heap, final_tuple)? {
                     return Ok(true);
                 }
@@ -1103,18 +1139,23 @@ impl CoreEtsTable {
             && pair.0 != 0
             && pair.0 != self.keypos_1based
         {
-            if dreamvm_core_heap::quota::has_active_isolate_quota()
-                && self.table.member_in_heap(heap, key)
-            {
-                let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, pair.1);
-                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.enforce_ets_bytes(est)
-                })
-                .unwrap_or(true);
-                if !ok {
-                    return Err(HeapErr::SystemLimit);
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let exists = {
+                    let _lock = self.mutation_read();
+                    self.table.member_in_heap(heap, key)
+                };
+                if exists {
+                    let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, pair.1);
+                    let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        acct.enforce_ets_bytes(est)
+                    })
+                    .unwrap_or(true);
+                    if !ok {
+                        return Err(HeapErr::SystemLimit);
+                    }
                 }
             }
+            let _lock = self.mutation_read();
             return match self.table.update_element_in_heap(heap, key, &[pair]) {
                 Ok(found) => Ok(found),
                 Err(HeapErr::BadArg) => {
@@ -1126,7 +1167,10 @@ impl CoreEtsTable {
         }
 
         // OTP `ets:update_element/3` returns `false` immediately if `key` is absent.
-        let Some(existing_row) = lookup_first_row_in_heap(&self.table, heap, key) else {
+        let Some(existing_row) = ({
+            let _lock = self.mutation_read();
+            lookup_first_row_in_heap(&self.table, heap, key)
+        }) else {
             return Ok(false);
         };
         let target_arity = tuple_arity_in_heap(heap, existing_row)?;
@@ -1146,6 +1190,7 @@ impl CoreEtsTable {
                 return Err(HeapErr::SystemLimit);
             }
         }
+        let _lock = self.mutation_read();
         match self.table.update_element_in_heap(heap, key, &updates) {
             Ok(found) => Ok(found),
             Err(HeapErr::BadArg) => {
@@ -1191,6 +1236,7 @@ impl CoreEtsTable {
             && let Some(op) =
                 try_parse_fast_counter_op(heap, op_arg, self.keypos_1based, default_pos)
         {
+            let _lock = self.mutation_read();
             return match self.table.update_counter_in_heap(heap, key, op) {
                 Ok(val) => Ok(val),
                 Err(HeapErr::BadArg) => {
@@ -1205,20 +1251,29 @@ impl CoreEtsTable {
             let (ops, is_list) =
                 parse_counter_ops_syntax(heap, op_arg, self.keypos_1based, default_pos)?;
             let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
-            let _quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota()
-                && !self.table.member_in_heap(heap, key)
-            {
-                let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, patched);
-                let res = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.try_reserve_ets_bytes(est)
-                });
-                if let Some(None) = res {
-                    return Err(HeapErr::SystemLimit);
+            // Run isolate quota reservation outside `mutation_read()` so synchronous
+            // audit hooks may inspect or mutate ETS tables without deadlocking.
+            let _quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let exists = {
+                    let _lock = self.mutation_read();
+                    self.table.member_in_heap(heap, key)
+                };
+                if !exists {
+                    let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, patched);
+                    let res = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        acct.try_reserve_ets_bytes(est)
+                    });
+                    if let Some(None) = res {
+                        return Err(HeapErr::SystemLimit);
+                    }
+                    res.flatten()
+                } else {
+                    None
                 }
-                res.flatten()
             } else {
                 None
             };
+            let _lock = self.mutation_read();
             let vals = match self
                 .table
                 .update_counter_with_default_in_heap(heap, key, &ops, patched)
@@ -1249,6 +1304,7 @@ impl CoreEtsTable {
             };
         }
 
+        let _lock = self.mutation_read();
         let Some(existing_row) = lookup_first_row_in_heap(&self.table, heap, key) else {
             set_ets_cause("badkey");
             return Err(HeapErr::BadArg);
@@ -1410,6 +1466,7 @@ impl CoreEtsTable {
             }
         };
         let host = self.process(caller, atoms);
+        let _lock = self.mutation_read();
         let mut got = 0;
         if self.ordered_select_by_key(heap, atoms, &host, &ms, heads, false, None, &mut got)? {
             return Ok(got);
@@ -1434,6 +1491,7 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let (ms, _) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
+        let _lock = self.mutation_read();
         Ok(self.table.select_delete(&ms, &self.process(caller, atoms)))
     }
 
@@ -1464,10 +1522,7 @@ impl CoreEtsTable {
         validate_select_replace_keeps_key(heap, atoms, self.keypos_1based, ms_word)?;
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
 
-        let _lock = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = self.mutation_write();
         if self.table.is_empty() {
             return Ok(0);
         }
@@ -1588,6 +1643,7 @@ impl CoreEtsTable {
         reverse: bool,
     ) -> Result<RawWord, HeapErr> {
         let host = self.process(caller, atoms);
+        let _lock = self.mutation_read();
         let mut found = Vec::new();
         let mut got = 0;
         if self.ordered_select_by_key(
@@ -1676,6 +1732,7 @@ impl CoreEtsTable {
             heap.alloc_cons(clause, RawWord::nil())
         };
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
+        let _lock = self.mutation_read();
         let _ = self.table.select_delete(&ms, &self.process(caller, atoms));
         Ok(())
     }
@@ -1695,6 +1752,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         Ok(self
             .table
             .first_in_heap(heap)
@@ -1716,6 +1774,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         Ok(self
             .table
             .last_in_heap(heap)
@@ -1738,6 +1797,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         match self.table.next_in_heap(heap, key)? {
             Some(k) => Ok(k),
             None => Ok(end_of_table_word(atoms)),
@@ -1760,6 +1820,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         match self.table.prev_in_heap(heap, key)? {
             Some(k) => Ok(k),
             None => Ok(end_of_table_word(atoms)),
@@ -1781,6 +1842,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         match self.table.first_in_heap(heap) {
             Some(key_w) => {
                 let objs = self.table.lookup_in_heap(heap, key_w);
@@ -1805,6 +1867,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         match self.table.last_in_heap(heap) {
             Some(key_w) => {
                 let objs = self.table.lookup_in_heap(heap, key_w);
@@ -1830,6 +1893,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         match self.table.next_in_heap(heap, key)? {
             Some(key_w) => {
                 let objs = self.table.lookup_in_heap(heap, key_w);
@@ -1855,6 +1919,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         match self.table.prev_in_heap(heap, key)? {
             Some(key_w) => {
                 let objs = self.table.lookup_in_heap(heap, key_w);
@@ -1881,6 +1946,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         if let Some(rows) = self.table.slot_in_heap(heap, pos_0based) {
             return Ok(rows);
         }
@@ -1906,6 +1972,7 @@ impl CoreEtsTable {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
+        let _lock = self.mutation_read();
         Ok(self.table.tab2list_in_heap(heap))
     }
 
@@ -1974,7 +2041,7 @@ impl CoreEtsTable {
                 None => RawWord::atom(atoms.intern("none")),
             }),
             "node" => Some(RawWord::atom(resolve_local_node_atom(atoms))),
-            "size" => Some(from_u64(heap, self.table.len() as u64)),
+            "size" => Some(from_u64(heap, self.len() as u64)),
             "memory" => Some(from_u64(heap, self.memory_words())),
             "compressed" => Some(bool_atom(self.compressed)),
             "read_concurrency" => Some(bool_atom(self.read_concurrency)),
@@ -2032,14 +2099,23 @@ impl CoreEtsTable {
                     Some(heap.alloc_tuple2(mono_w, list))
                 }
             }
-            "binary" => Some(binary_info_list(heap, self.table.binary_infos())),
+            "binary" => {
+                let infos = {
+                    let _lock = self.mutation_read();
+                    self.table.binary_infos()
+                };
+                Some(binary_info_list(heap, infos))
+            }
             "stats" => {
                 if self.table_type == TableType::OrderedSet {
                     Some(RawWord::atom(ATOM_FALSE))
                 } else {
                     // Chains hold the objects kept by a fixation as well.
-                    let kept = self.table.kept();
-                    let count = self.table.len() + kept;
+                    let (kept, len, lock_count) = {
+                        let _lock = self.mutation_read();
+                        (self.table.kept(), self.table.len(), self.table.lock_count())
+                    };
+                    let count = len + kept;
                     let active_slots = from_u64(heap, 256);
                     let avg = heap.alloc_float(count as f64 / 256.0);
                     let real_dev = heap.alloc_float(0.0);
@@ -2047,7 +2123,7 @@ impl CoreEtsTable {
                     let min_w = from_u64(heap, if count == 0 { 0 } else { 1 });
                     let max_w = from_u64(heap, if count == 0 { 0 } else { 1 });
                     let kept_w = from_u64(heap, kept as u64);
-                    let locks_w = from_u64(heap, self.table.lock_count() as u64);
+                    let locks_w = from_u64(heap, lock_count as u64);
                     Some(heap.alloc_tuple(&[
                         active_slots,
                         avg,
@@ -2475,7 +2551,7 @@ impl CoreEtsRegistry {
                 heir: resolved_heir,
             }),
             fixation: Mutex::new(CoreEtsFixationState::default()),
-            mutation_lock: Mutex::new(()),
+            mutation_lock: RwLock::new(()),
             literal_ms_cache: RwLock::new(LiteralMsCache::default()),
             table: inner_table,
             super_users: Arc::clone(&self.super_users),
@@ -3267,32 +3343,35 @@ impl CoreEtsRegistry {
         if table.table_type != TableType::OrderedSet {
             let mut matches = VecDeque::new();
             let mut got = 0usize;
-            let slot = match hash_key_plan(heap, atoms, heads, keypos) {
-                HashKeyPlan::NothingCanMatch => return Ok(eot),
-                HashKeyPlan::Keys(keys) => {
-                    table.table.hash_select_keys(
-                        heap,
-                        &ms,
-                        &host,
-                        &keys,
-                        &mut matches,
-                        &mut got,
-                    )?;
-                    None
-                }
-                HashKeyPlan::Scan => {
-                    if table.table.is_empty() {
-                        return Ok(eot);
+            let slot = {
+                let _lock = table.mutation_read();
+                match hash_key_plan(heap, atoms, heads, keypos) {
+                    HashKeyPlan::NothingCanMatch => return Ok(eot),
+                    HashKeyPlan::Keys(keys) => {
+                        table.table.hash_select_keys(
+                            heap,
+                            &ms,
+                            &host,
+                            &keys,
+                            &mut matches,
+                            &mut got,
+                        )?;
+                        None
                     }
-                    table.table.hash_select_walk(
-                        heap,
-                        &ms,
-                        &host,
-                        0,
-                        chunk,
-                        &mut matches,
-                        &mut got,
-                    )?
+                    HashKeyPlan::Scan => {
+                        if table.table.is_empty() {
+                            return Ok(eot);
+                        }
+                        table.table.hash_select_walk(
+                            heap,
+                            &ms,
+                            &host,
+                            0,
+                            chunk,
+                            &mut matches,
+                            &mut got,
+                        )?
+                    }
                 }
             };
             // `select_chunk_on_loop_ended`: the newest surplus results are the rest.
@@ -3311,14 +3390,17 @@ impl CoreEtsRegistry {
         let (from, end) = match bounds {
             KeyBounds::Impossible => return Ok(eot),
             KeyBounds::Bound(key) => {
-                table.table.ordered_select_key(
-                    heap,
-                    &ms,
-                    &host,
-                    key,
-                    Some(&mut found),
-                    &mut got,
-                )?;
+                {
+                    let _lock = table.mutation_read();
+                    table.table.ordered_select_key(
+                        heap,
+                        &ms,
+                        &host,
+                        key,
+                        Some(&mut found),
+                        &mut got,
+                    )?;
+                }
                 if found.is_empty() {
                     return Ok(eot);
                 }
@@ -3332,18 +3414,21 @@ impl CoreEtsRegistry {
             KeyBounds::Unbound => (WalkFrom::End, None),
         };
         const SELECT_ROUND: usize = 1_000;
-        let walk = table.table.ordered_select_walk(
-            heap,
-            &ms,
-            &host,
-            from,
-            reverse,
-            end,
-            chunk,
-            SELECT_ROUND,
-            Some(&mut found),
-            &mut got,
-        )?;
+        let walk = {
+            let _lock = table.mutation_read();
+            table.table.ordered_select_walk(
+                heap,
+                &ms,
+                &host,
+                from,
+                reverse,
+                end,
+                chunk,
+                SELECT_ROUND,
+                Some(&mut found),
+                &mut got,
+            )?
+        };
         if walk.exhausted
             && got < chunk
             && let Some(last) = walk.last
@@ -3403,18 +3488,21 @@ impl CoreEtsRegistry {
         let backward = fixed.reverse == (chunk > 0);
         loop {
             let mut found = Vec::new();
-            let walk = table.table.ordered_select_walk(
-                heap,
-                ms,
-                host,
-                WalkFrom::After(last_key),
-                backward,
-                None,
-                chunk,
-                SELECT_ROUND,
-                Some(&mut found),
-                &mut got,
-            )?;
+            let walk = {
+                let _lock = table.mutation_read();
+                table.table.ordered_select_walk(
+                    heap,
+                    ms,
+                    host,
+                    WalkFrom::After(last_key),
+                    backward,
+                    None,
+                    chunk,
+                    SELECT_ROUND,
+                    Some(&mut found),
+                    &mut got,
+                )?
+            };
             found.reverse();
             found.append(&mut accum);
             accum = found;
@@ -3589,6 +3677,7 @@ impl CoreEtsRegistry {
         if let Some(from) = next
             && (chunk == 0 || got < chunk)
         {
+            let _lock = table.mutation_read();
             next = table.table.hash_select_walk(
                 heap,
                 &ms,
@@ -3674,7 +3763,10 @@ impl CoreEtsRegistry {
                 decentralized_counters: tbl.decentralized_counters,
                 heir: meta.heir.clone(),
                 fixation,
-                rows: tbl.table.export_rows(),
+                rows: {
+                    let _lock = tbl.mutation_read();
+                    tbl.table.export_rows()
+                },
             });
         }
         (guard.next_id, out)
@@ -3842,7 +3934,7 @@ impl CoreEtsRegistry {
                     heir: snap.heir,
                 }),
                 fixation: Mutex::new(fixation_state),
-                mutation_lock: Mutex::new(()),
+                mutation_lock: RwLock::new(()),
                 literal_ms_cache: RwLock::new(LiteralMsCache::default()),
                 table: inner_table,
                 super_users: Arc::clone(&self.super_users),
@@ -6264,9 +6356,12 @@ pub fn ets_bif_lookup_binary_info<'call>(
     if table.table_type == TableType::OrderedSet {
         env.ets.sync_atoms(env.atoms);
     }
-    let infos = table
-        .table
-        .binary_infos_for_key(&env.ctx.heap, key_arg.raw());
+    let infos = {
+        let _lock = table.mutation_read();
+        table
+            .table
+            .binary_infos_for_key(&env.ctx.heap, key_arg.raw())
+    };
     let list = binary_info_list(&mut env.ctx.heap, infos);
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
 }

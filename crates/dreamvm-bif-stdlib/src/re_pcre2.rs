@@ -157,7 +157,6 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
     };
     let prepared = prepare_pattern(&native_pattern, flags);
     let (unicode, newline, _) = leading_metadata(&prepared.source, flags);
-    let has_run_limits = flags.match_limit.is_some() || flags.match_limit_recursion.is_some();
     let mut builder = RegexBuilder::new();
     builder
         .caseless(flags.case_insensitive)
@@ -168,7 +167,7 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         // the `regex`-crate flag diverges.
         .extended(flags.ignore_whitespace)
         .utf(flags.unicode)
-        .jit_if_available(!has_run_limits);
+        .jit_if_available(!prepared.has_run_limits);
     let build = |prepared: &Prepared| {
         builder
             .build(&prepared.source)
@@ -345,6 +344,53 @@ fn leading_metadata<'source>(
     (unicode, newline, source)
 }
 
+/// Parsed leading inline `(*LIMIT_MATCH=...)`, `(*LIMIT_DEPTH=...)`,
+/// `(*LIMIT_RECURSION=...)`, and `(*LIMIT_HEAP=...)` directives.
+struct InlineLimits {
+    match_limit: Option<u32>,
+    depth_limit: Option<u32>,
+    any_limit: bool,
+}
+
+/// Scans leading `(*LIMIT_MATCH=...)`, `(*LIMIT_DEPTH=...)`,
+/// `(*LIMIT_RECURSION=...)`, and `(*LIMIT_HEAP=...)` directives already
+/// isolated by [`leading_metadata`]. Within PCRE2's `pso_list`, a later
+/// directive of the same kind overrides an earlier one; non-`u32` values are
+/// left for PCRE2 to reject at compile time.
+fn leading_inline_limits(mut directives: &str) -> InlineLimits {
+    let mut match_limit = None;
+    let mut depth_limit = None;
+    let mut any_limit = false;
+    while let Some(rest) = directives.strip_prefix("(*") {
+        let Some(end) = rest.find(')') else {
+            break;
+        };
+        let directive = &rest[..end];
+        if let Some(val) = directive.strip_prefix("LIMIT_MATCH=") {
+            any_limit = true;
+            if let Ok(n) = val.parse::<u32>() {
+                match_limit = Some(n);
+            }
+        } else if let Some(val) = directive
+            .strip_prefix("LIMIT_DEPTH=")
+            .or_else(|| directive.strip_prefix("LIMIT_RECURSION="))
+        {
+            any_limit = true;
+            if let Ok(n) = val.parse::<u32>() {
+                depth_limit = Some(n);
+            }
+        } else if directive.starts_with("LIMIT_HEAP=") {
+            any_limit = true;
+        }
+        directives = &rest[end + 1..];
+    }
+    InlineLimits {
+        match_limit,
+        depth_limit,
+        any_limit,
+    }
+}
+
 /// A PCRE2 source string with the text DREAM inserted around the caller's
 /// native pattern recorded, so a compile error offset maps back to it.
 struct Prepared {
@@ -357,6 +403,8 @@ struct Prepared {
     options: usize,
     /// Byte length of the caller's native pattern.
     native_len: usize,
+    /// Whether any option or inline `(*LIMIT_...)` run limit applies (disables PCRE2 JIT).
+    has_run_limits: bool,
 }
 
 impl Prepared {
@@ -406,25 +454,41 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> Prepared {
     if flags.ucp {
         out.push_str("(*UCP)");
     }
+    // Identify the caller's leading directives first so any inline
+    // `(*LIMIT_MATCH=...)`, `(*LIMIT_DEPTH=...)`, `(*LIMIT_RECURSION=...)`, or
+    // `(*LIMIT_HEAP=...)` also disables PCRE2 JIT (PCRE2's JIT ignores
+    // `limit_depth` and `limit_heap`).
+    let (_, newline, body) = leading_metadata(pattern_str, flags);
+    let directives = pattern_str.len() - body.len();
+    let user_directives = &pattern_str[..directives];
+    let inline_limits = leading_inline_limits(user_directives);
+    let has_run_limits = flags.match_limit.is_some()
+        || flags.match_limit_recursion.is_some()
+        || inline_limits.any_limit;
     // A zero limit goes to PCRE2 like any other: it still reports `nomatch`
     // when no candidate start exists and checks the subject first.
-    if flags.match_limit.is_some() || flags.match_limit_recursion.is_some() {
+    if has_run_limits {
         out.push_str("(*NO_JIT)");
-        if let Some(n) = flags.match_limit {
-            let _ = write!(out, "(*LIMIT_MATCH={n})");
-        }
-        if let Some(n) = flags.match_limit_recursion {
-            let _ = write!(out, "(*LIMIT_DEPTH={n})");
-        }
     }
     let head = out.len();
     // Keep the original start directives ahead of inline flags and the
     // candidate-start assertion. The metadata parser also identifies their
     // exact extent without reinterpreting ordinary control verbs.
-    let (_, newline, body) = leading_metadata(pattern_str, flags);
-    let directives = pattern_str.len() - body.len();
-    out.push_str(&pattern_str[..directives]);
+    out.push_str(user_directives);
     let options_start = out.len();
+    // Emit effective run limits AFTER the caller's own leading directives so
+    // an inline `(*LIMIT_MATCH=...)` or `(*LIMIT_DEPTH=...)` / `(*LIMIT_RECURSION=...)`
+    // can lower the option limit but never raise it above `{match_limit, N}` or
+    // `{match_limit_recursion, N}` (matching OTP's `pcre2_set_match_limit` /
+    // `pcre2_set_depth_limit` minimum semantics).
+    if let Some(opt) = flags.match_limit {
+        let eff = inline_limits.match_limit.map_or(opt, |inl| opt.min(inl));
+        let _ = write!(out, "(*LIMIT_MATCH={eff})");
+    }
+    if let Some(opt) = flags.match_limit_recursion {
+        let eff = inline_limits.depth_limit.map_or(opt, |inl| opt.min(inl));
+        let _ = write!(out, "(*LIMIT_DEPTH={eff})");
+    }
     // The `pcre2` crate's builder exposes none of PCRE2_DUPNAMES,
     // PCRE2_UNGREEDY or PCRE2_NO_AUTO_CAPTURE, so each becomes its inline
     // option at the pattern start: `(?J)` accepts duplicate named groups and
@@ -487,6 +551,7 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> Prepared {
         directives,
         options,
         native_len: pattern_str.len(),
+        has_run_limits,
     }
 }
 
@@ -1096,6 +1161,123 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn pcre2_option_limits_clamp_inline_limit_directives_to_minimum() {
+        // Pattern can lower the effective match_limit, never raise it above `{match_limit, N}`.
+        check(
+            "(*LIMIT_MATCH=100000)(a+)+b",
+            b"aaaaaaaaaab",
+            CompileFlags {
+                match_limit: Some(5),
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                match_limit: Some(5),
+                ..RunOptions::default()
+            },
+            "{error,match_limit}",
+        );
+        check(
+            "(*LIMIT_MATCH=5)(a+)+b",
+            b"aaaaaaaaaab",
+            CompileFlags {
+                match_limit: Some(100_000),
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                match_limit: Some(100_000),
+                ..RunOptions::default()
+            },
+            "{error,match_limit}",
+        );
+        check(
+            "(*LIMIT_MATCH=5)(*LIMIT_MATCH=100000)(a+)+b",
+            b"aaaaaaaaaab",
+            CompileFlags {
+                match_limit: Some(100_000),
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                match_limit: Some(100_000),
+                ..RunOptions::default()
+            },
+            "{match,[{0,11},{0,10}]}",
+        );
+
+        // Same minimum rule for `{match_limit_recursion, N}` vs inline
+        // `(*LIMIT_DEPTH=...)` and `(*LIMIT_RECURSION=...)`.
+        for prefix in ["(*LIMIT_DEPTH=100)", "(*LIMIT_RECURSION=100)"] {
+            let pat = format!("{prefix}(((((((((a)))))))))");
+            check(
+                &pat,
+                b"aaaaaaaaaa",
+                CompileFlags {
+                    match_limit_recursion: Some(2),
+                    ..CompileFlags::default()
+                },
+                RunOptions {
+                    match_limit_recursion: Some(2),
+                    ..RunOptions::default()
+                },
+                "{error,match_limit_recursion}",
+            );
+        }
+        for prefix in ["(*LIMIT_DEPTH=2)", "(*LIMIT_RECURSION=2)"] {
+            let pat = format!("{prefix}(((((((((a)))))))))");
+            check(
+                &pat,
+                b"aaaaaaaaaa",
+                CompileFlags {
+                    match_limit_recursion: Some(100),
+                    ..CompileFlags::default()
+                },
+                RunOptions {
+                    match_limit_recursion: Some(100),
+                    ..RunOptions::default()
+                },
+                "{error,match_limit_recursion}",
+            );
+        }
+
+        // Inline-only limit directives (without Erlang `{match_limit, _}` or
+        // `{match_limit_recursion, _}` options) must also disable PCRE2 JIT so
+        // `limit_depth`, `limit_recursion`, `limit_match`, and `limit_heap` are
+        // actually enforced by PCRE2's interpreter.
+        for prefix in ["(*LIMIT_DEPTH=2)", "(*LIMIT_RECURSION=2)"] {
+            let pat = format!("{prefix}(((((((((a)))))))))");
+            let prepared = prepare_pattern(&pat, &CompileFlags::default());
+            assert!(prepared.has_run_limits);
+            assert!(prepared.source.contains("(*NO_JIT)"));
+            check(
+                &pat,
+                b"aaaaaaaaaa",
+                CompileFlags::default(),
+                RunOptions::default(),
+                "{error,match_limit_recursion}",
+            );
+        }
+        let prepared_match = prepare_pattern("(*LIMIT_MATCH=5)(a+)+b", &CompileFlags::default());
+        assert!(prepared_match.has_run_limits);
+        assert!(prepared_match.source.contains("(*NO_JIT)"));
+        check(
+            "(*LIMIT_MATCH=5)(a+)+b",
+            b"aaaaaaaaaab",
+            CompileFlags::default(),
+            RunOptions::default(),
+            "{error,match_limit}",
+        );
+        let prepared_heap = prepare_pattern("(*LIMIT_HEAP=0)(a+)+b", &CompileFlags::default());
+        assert!(prepared_heap.has_run_limits);
+        assert!(prepared_heap.source.contains("(*NO_JIT)"));
+        check(
+            "(*LIMIT_HEAP=0)(a+)+b",
+            b"aaaaaaaaaab",
+            CompileFlags::default(),
+            RunOptions::default(),
+            "nomatch",
+        );
     }
 
     #[test]

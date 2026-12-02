@@ -343,6 +343,14 @@ pub(crate) fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     let mut s1 = (adler & 0xffff) as u64;
     let mut s2 = ((adler >> 16) & 0xffff) as u64;
 
+    if data.is_empty() {
+        // Match bundled zlib's `len < 16` branch (`adler32.c`): even on zero
+        // bytes, both 16-bit halves are reduced modulo `ADLER32_BASE` (`65521`).
+        s1 %= ADLER32_BASE;
+        s2 %= ADLER32_BASE;
+        return ((s2 << 16) | s1) as u32;
+    }
+
     if let [b] = *data {
         // Match bundled zlib's single-byte branch (`adler32.c`): conditional
         // single subtraction keeps both halves consistent across the full
@@ -504,10 +512,24 @@ mod tests {
 
     #[test]
     fn adler32_single_byte_noncanonical_seed_matches_otp() {
-        // Pinned OTP 29.1.2: `erlang:adler32(16#ffffffef, <<1>>)` -> 4294901744,
-        // `erlang:adler32(16#ffffffef, <<1,2>>)` -> 917505.
+        // Verified against pinned OTP 29: `erlang:adler32(Seed, Data)` matches
+        // bundled zlib across empty, single-byte, and multi-byte inputs.
+        assert_eq!(adler32_update(0, &[]), 0);
+        assert_eq!(adler32_update(0xffff_ffff, &[]), 917_518);
+        assert_eq!(adler32_update(0xffff_0000, &[]), 917_504);
+        assert_eq!(adler32_update(0x0000_ffff, &[]), 14);
+        assert_eq!(adler32_update(65_521, &[]), 0);
+        assert_eq!(adler32_update(0xffff_fff0, &[]), 983_024);
+
+        assert_eq!(adler32_update(0xffff_ffff, &[255]), 18_546_957);
+        assert_eq!(adler32_update(0xffff_0000, &[255]), 17_629_439);
+        assert_eq!(adler32_update(0x0000_ffff, &[255]), 17_629_453);
+        assert_eq!(adler32_update(0xffff_fff0, &[0]), 4_294_901_744);
+        assert_eq!(adler32_update(0xffff_fff0, &[1]), 917_504);
         assert_eq!(adler32_update(0xffff_ffef, &[1]), 4_294_901_744);
         assert_eq!(adler32_update(0xffff_ffef, &[1, 2]), 917_505);
+        assert_eq!(adler32_update(0xffff_fff0, &[0, 0]), 851_952);
         assert_eq!(adler32_update(0xffff_ffff, &[1]), 1_900_559);
+        assert_eq!(adler32_update(0xffff_ffff, b"abc"), 42_074_420);
     }
 }

@@ -2162,47 +2162,104 @@ fn cbif_erlang_iolist_to_binary<'call>(
         )));
     }
     let read = env.turn_read();
-    if read_binary(&read, read.brand(root)).is_some() {
+    if read_binary(&read, read.brand(root)).is_some()
+        || read_binary_bytes_any_offset(&read, read.brand(root)).is_some()
+    {
         return BifRet::ok(args[0]);
     }
-    if root.tag() != TAG_CONS {
+    if read.as_cons(read.brand(root)).is_none() {
         return BifRet::err(BifErr::BadArg);
     }
+    let quota_cap = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            acct.quota()
+                .max_binary_bytes
+                .min(acct.quota().max_total_bytes)
+        })
+        .unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
     let mut out = Vec::new();
+    let mut overflow_len: Option<usize> = None;
+    let mut post_overflow_steps = 0usize;
+    const MAX_POST_OVERFLOW_STEPS: usize = 65_536;
+    let try_append = |out: &mut Vec<u8>, overflow_len: &mut Option<usize>, bytes: &[u8]| {
+        if overflow_len.is_some() {
+            return;
+        }
+        let add_len = bytes.len();
+        let Some(next_len) = out.len().checked_add(add_len) else {
+            *overflow_len = Some(usize::MAX);
+            return;
+        };
+        if next_len > crate::term_ops::MAX_BINARY_BYTES
+            || (next_len > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT && next_len > quota_cap)
+            || out.try_reserve(add_len).is_err()
+        {
+            *overflow_len = Some(next_len);
+            return;
+        }
+        out.extend_from_slice(bytes);
+    };
     let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
+    'outer: while let Some(mut cur) = stack.pop() {
+        while let Some((h, t)) = read.as_cons(read.brand(cur)) {
+            if overflow_len.is_some() {
+                post_overflow_steps += 1;
+                if post_overflow_steps > MAX_POST_OVERFLOW_STEPS {
+                    break 'outer;
+                }
+            }
+            let hr = h.raw();
+            let tr = t.raw();
+            if let Some(b) = hr.as_small().and_then(|v| u8::try_from(v).ok()) {
+                try_append(&mut out, &mut overflow_len, &[b]);
+                cur = tr;
+            } else if let Some(bv) = read_binary(&read, read.brand(hr)) {
+                try_append(&mut out, &mut overflow_len, bv.as_slice());
+                cur = tr;
+            } else if let Some(bytes) = read_binary_bytes_any_offset(&read, read.brand(hr)) {
+                try_append(&mut out, &mut overflow_len, &bytes);
+                cur = tr;
+            } else if hr.is_nil() {
+                cur = tr;
+            } else if read.as_cons(read.brand(hr)).is_some() {
+                if !tr.is_nil() {
+                    stack.push(tr);
+                }
+                cur = hr;
+            } else {
+                return BifRet::err(BifErr::BadArg);
+            }
+        }
         if cur.is_nil() {
             continue;
         }
-        if let Some(b) = cur.as_small().and_then(|v| u8::try_from(v).ok()) {
-            out.push(b);
-            continue;
+        if overflow_len.is_some() {
+            post_overflow_steps += 1;
+            if post_overflow_steps > MAX_POST_OVERFLOW_STEPS {
+                break;
+            }
         }
         if let Some(bv) = read_binary(&read, read.brand(cur)) {
-            out.extend_from_slice(bv.as_slice());
-            continue;
+            try_append(&mut out, &mut overflow_len, bv.as_slice());
+        } else if let Some(bytes) = read_binary_bytes_any_offset(&read, read.brand(cur)) {
+            try_append(&mut out, &mut overflow_len, &bytes);
+        } else {
+            return BifRet::err(BifErr::BadArg);
         }
-        if cur.tag() == TAG_CONS
-            && let Some((h, t)) = read.as_cons(read.brand(cur))
-        {
-            let hr = h.raw();
-            let tr = t.raw();
-            if !tr.is_nil() {
-                stack.push(tr);
-            }
-            if let Some(b) = hr.as_small().and_then(|v| u8::try_from(v).ok()) {
-                out.push(b);
-            } else {
-                stack.push(hr);
-            }
-            continue;
-        }
-        return BifRet::err(BifErr::BadArg);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_binary_raw(
-        &mut env.ctx.heap,
-        &out,
-    )))
+    if let Some(attempted) = overflow_len {
+        if attempted > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT && attempted > quota_cap {
+            let _ = dreamvm_core_heap::binary::check_offheap_binary_quota(attempted);
+        }
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    match dreamvm_core_heap::binary::try_alloc_binary_raw(&mut env.ctx.heap, &out) {
+        Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(raw)),
+        Err(_) => BifRet::err(BifErr::SystemLimit),
+    }
 }
 
 // ============================================================================
@@ -3010,11 +3067,45 @@ fn alloc_ascii_charlist(heap: &mut dreamvm_core_heap::HeapMut<'_>, s: &str) -> R
     list
 }
 
+fn format_external_identity_kind(
+    env: &CoreBifEnv<'_, '_, '_>,
+    word: RawWord,
+    expected_kind: u8,
+) -> Option<String> {
+    let tail = env.ctx.heap.object_tail(word, TAG_BOXED)?;
+    let hdr = dreamvm_core_word::HeaderWord(tail.first()?.0);
+    if hdr.subtag_raw() != dreamvm_core_word::HDR_EXTERNAL_ID {
+        return None;
+    }
+    let kind_ok = if expected_kind == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
+        (hdr.flags() & 0b11) == expected_kind
+    } else {
+        hdr.flags() == expected_kind
+    };
+    if !kind_ok {
+        return None;
+    }
+    if let Some(nodes) = env.atoms.node_table()
+        && let Some(text) =
+            dreamvm_core_heap::term_printer::external_identity_text(nodes, env.atoms, tail)
+    {
+        return Some(text);
+    }
+    dreamvm_core_heap::term_printer::external_identity_text(&env.ets.nodes, env.atoms, tail)
+}
+
 fn cbif_erlang_pid_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(formatted) = dreamvm_core_heap::term_printer::local_pid_text(args[0].raw()) else {
+    let w = args[0].raw();
+    let formatted = if let Some(local) = dreamvm_core_heap::term_printer::local_pid_text(w) {
+        local
+    } else if let Some(ext) =
+        format_external_identity_kind(env, w, dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID)
+    {
+        ext
+    } else {
         return BifRet::err(BifErr::BadArg);
     };
     let list = alloc_ascii_charlist(&mut env.ctx.heap, &formatted);
@@ -3108,8 +3199,10 @@ fn cbif_erlang_ref_to_list_1<'call>(
     let sub = tail[0].0 & HDR_SUBTAG_MASK;
     let formatted = if sub == HDR_LOCAL_REF || sub == dreamvm_core_word::HDR_COLD_HANDLE {
         dreamvm_core_heap::term_printer::local_ref_text(tail[0].0, tail[1].0)
-    } else if let Some((_, ids, _)) = dreamvm_core_word::erly_bridge::external_ref_parts(tail) {
-        format!("#Ref<0.{}.{}.{}>", ids[2], ids[1], ids[0])
+    } else if let Some(ext) =
+        format_external_identity_kind(env, w, dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF)
+    {
+        ext
     } else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -3121,7 +3214,14 @@ fn cbif_erlang_port_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(formatted) = dreamvm_core_heap::term_printer::local_port_text(args[0].raw()) else {
+    let w = args[0].raw();
+    let formatted = if let Some(local) = dreamvm_core_heap::term_printer::local_port_text(w) {
+        local
+    } else if let Some(ext) =
+        format_external_identity_kind(env, w, dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT)
+    {
+        ext
+    } else {
         return BifRet::err(BifErr::BadArg);
     };
     let list = alloc_ascii_charlist(&mut env.ctx.heap, &formatted);
@@ -3888,5 +3988,313 @@ mod binary_copy_tests {
                 "atomic bitset mismatch at slot {slot}"
             );
         }
+    }
+
+    fn read_ascii_list(env: &CoreBifEnv<'_, '_, '_>, mut w: RawWord) -> String {
+        let read = env.turn_read();
+        let mut bytes = Vec::new();
+        while let Some((h, t)) = read.as_cons(read.brand(w)) {
+            bytes.push(h.raw().as_small().unwrap() as u8);
+            w = t.raw();
+        }
+        assert!(w.is_nil(), "expected proper charlist");
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn pid_port_ref_to_list_format_external_identities_with_node_channel() {
+        use dreamvm_core_word::NodeIdentityTable;
+        use dreamvm_core_word::erly_bridge::{
+            erly_pid_to_external_words, erly_port_to_external_words, erly_ref_to_external_identity,
+        };
+        use erly_symbols::{Atom, Pid, Port, Ref};
+
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = Arc::new(NodeIdentityTable::new());
+        atoms.attach_node_table(Arc::clone(&nodes));
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 0);
+
+        let remote_name = "other@example";
+        let remote_atom = Atom::from_static(remote_name);
+        let expected_channel = atoms.intern(remote_name);
+
+        let ext_pid = Pid::new(remote_atom.clone(), 42, 7, 3);
+        let ext_port = Port::new(remote_atom.clone(), 99, 3);
+        let ext_ref3 = Ref::new(remote_atom.clone(), 3, &[11, 22, 33]).unwrap();
+        let ext_ref5 = Ref::new(remote_atom, 3, &[11, 22, 33, 44, 55]).unwrap();
+
+        let alloc_boxed = |heap: &mut dreamvm_core_heap::HeapMut<'_>, words: &[RawWord]| {
+            let top = heap.young_top;
+            heap.young[top..top + words.len()].copy_from_slice(words);
+            heap.young_top = top + words.len();
+            RawWord::direct(TAG_BOXED, dreamvm_core_word::SPACE_YOUNG, top)
+        };
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+
+                let pid_w = alloc_boxed(
+                    &mut env.ctx.heap,
+                    &erly_pid_to_external_words(&nodes, &ext_pid),
+                );
+                let port_w = alloc_boxed(
+                    &mut env.ctx.heap,
+                    &erly_port_to_external_words(&nodes, &ext_port),
+                );
+                let ref3_enc = erly_ref_to_external_identity(&nodes, &ext_ref3).unwrap();
+                let ref3_w = alloc_boxed(&mut env.ctx.heap, ref3_enc.as_words());
+                let ref5_enc = erly_ref_to_external_identity(&nodes, &ext_ref5).unwrap();
+                let ref5_w = alloc_boxed(&mut env.ctx.heap, ref5_enc.as_words());
+
+                let pid_out =
+                    cbif_erlang_pid_to_list_1(&mut env, &[BifVal::from_raw_unchecked_call(pid_w)])
+                        .into_result()
+                        .unwrap();
+                assert_eq!(
+                    read_ascii_list(&env, pid_out.raw()),
+                    format!("<{expected_channel}.42.7>")
+                );
+
+                let port_out = cbif_erlang_port_to_list_1(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(port_w)],
+                )
+                .into_result()
+                .unwrap();
+                assert_eq!(
+                    read_ascii_list(&env, port_out.raw()),
+                    format!("#Port<{expected_channel}.99>")
+                );
+
+                let ref3_out =
+                    cbif_erlang_ref_to_list_1(&mut env, &[BifVal::from_raw_unchecked_call(ref3_w)])
+                        .into_result()
+                        .unwrap();
+                assert_eq!(
+                    read_ascii_list(&env, ref3_out.raw()),
+                    format!("#Ref<{expected_channel}.33.22.11>")
+                );
+
+                let ref5_out =
+                    cbif_erlang_ref_to_list_1(&mut env, &[BifVal::from_raw_unchecked_call(ref5_w)])
+                        .into_result()
+                        .unwrap();
+                assert_eq!(
+                    read_ascii_list(&env, ref5_out.raw()),
+                    format!("#Ref<{expected_channel}.55.44.33.22.11>")
+                );
+
+                // Cross-kind rejection: each BIF must reject other external identity kinds.
+                assert_eq!(
+                    cbif_erlang_pid_to_list_1(&mut env, &[BifVal::from_raw_unchecked_call(port_w)]),
+                    BifRet::err(BifErr::BadArg)
+                );
+                assert_eq!(
+                    cbif_erlang_pid_to_list_1(&mut env, &[BifVal::from_raw_unchecked_call(ref3_w)]),
+                    BifRet::err(BifErr::BadArg)
+                );
+                assert_eq!(
+                    cbif_erlang_port_to_list_1(&mut env, &[BifVal::from_raw_unchecked_call(pid_w)]),
+                    BifRet::err(BifErr::BadArg)
+                );
+                assert_eq!(
+                    cbif_erlang_ref_to_list_1(&mut env, &[BifVal::from_raw_unchecked_call(pid_w)]),
+                    BifRet::err(BifErr::BadArg)
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn standalone_iolist_to_binary_handles_unaligned_subbins_and_rejects_bad_tails() {
+        use dreamvm_core_heap::binary::sub_bitstring_slice_raw;
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                // <<_:3, Sub:2/binary, _:5>> = <<0xAB, 0xCD, 0xEF>> -> Sub = <<0x5E, 0x6F>>.
+                let orig = alloc_binary_raw(&mut env.ctx.heap, &[0xAB, 0xCD, 0xEF]);
+                let unaligned = sub_bitstring_slice_raw(&mut env.ctx.heap, orig, 3, 16).unwrap();
+                let partial = sub_bitstring_slice_raw(&mut env.ctx.heap, orig, 3, 5).unwrap();
+
+                // Whole-byte unaligned sub-binary at root returns itself.
+                let root_ret = cbif_erlang_iolist_to_binary(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(unaligned)],
+                )
+                .into_result()
+                .unwrap();
+                assert_eq!(root_ret.raw(), unaligned);
+
+                // Inside a proper list and as an improper tail.
+                let list = env.ctx.heap.alloc_cons(unaligned, RawWord::nil());
+                let list_ret = cbif_erlang_iolist_to_binary(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(list)],
+                )
+                .into_result()
+                .unwrap();
+                let read = env.turn_read();
+                assert_eq!(
+                    read_binary(&read, read.brand(list_ret.raw()))
+                        .unwrap()
+                        .as_slice(),
+                    &[0x5E, 0x6F]
+                );
+
+                let improper = env.ctx.heap.alloc_cons(RawWord::small(1), unaligned);
+                let imp_ret = cbif_erlang_iolist_to_binary(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(improper)],
+                )
+                .into_result()
+                .unwrap();
+                let read = env.turn_read();
+                assert_eq!(
+                    read_binary(&read, read.brand(imp_ret.raw()))
+                        .unwrap()
+                        .as_slice(),
+                    &[1, 0x5E, 0x6F]
+                );
+
+                // Partial-byte bitstring rejected at root, as head, and as improper tail.
+                assert_eq!(
+                    cbif_erlang_iolist_to_binary(
+                        &mut env,
+                        &[BifVal::from_raw_unchecked_call(partial)]
+                    ),
+                    BifRet::err(BifErr::BadArg)
+                );
+                let partial_head = env.ctx.heap.alloc_cons(partial, RawWord::nil());
+                assert_eq!(
+                    cbif_erlang_iolist_to_binary(
+                        &mut env,
+                        &[BifVal::from_raw_unchecked_call(partial_head)]
+                    ),
+                    BifRet::err(BifErr::BadArg)
+                );
+                let partial_tail = env.ctx.heap.alloc_cons(RawWord::small(1), partial);
+                assert_eq!(
+                    cbif_erlang_iolist_to_binary(
+                        &mut env,
+                        &[BifVal::from_raw_unchecked_call(partial_tail)]
+                    ),
+                    BifRet::err(BifErr::BadArg)
+                );
+
+                // Non-iodata improper byte tail `[1 | 2]` must raise BadArg.
+                let bad_byte_tail = env
+                    .ctx
+                    .heap
+                    .alloc_cons(RawWord::small(1), RawWord::small(2));
+                assert_eq!(
+                    cbif_erlang_iolist_to_binary(
+                        &mut env,
+                        &[BifVal::from_raw_unchecked_call(bad_byte_tail)]
+                    ),
+                    BifRet::err(BifErr::BadArg)
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn standalone_iolist_to_binary_bounds_exponential_dag_and_isolate_quota() {
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+
+        // Part 1: 30-level shared DAG `[B, B]` exceeding `MAX_BINARY_BYTES` (256 MiB)
+        // in <= 128 heap words must fail with `SystemLimit` immediately without OOM.
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                // Leaf binary is 16 MiB + 1 byte (2 heap words as RefcBin).
+                // 30 levels of `[cur | cur]` add 60 heap words and expand to
+                // `2^30 * (16 MiB + 1) > 16 PiB` without the ceiling.
+                let leaf = vec![0x5Au8; 16 * 1024 * 1024 + 1];
+                let mut dag = alloc_binary_raw(&mut env.ctx.heap, &leaf);
+                for _ in 0..30 {
+                    dag = env.ctx.heap.alloc_cons(dag, dag);
+                }
+                assert!(env.ctx.heap.young_top <= 64);
+                assert_eq!(
+                    cbif_erlang_iolist_to_binary(&mut env, &[BifVal::from_raw_unchecked_call(dag)]),
+                    BifRet::err(BifErr::SystemLimit)
+                );
+            })
+            .unwrap();
+
+        // Part 2: active `IsolateMemoryQuota` bounds both incremental expansion and
+        // final `try_alloc_binary_raw` allocation.
+        let mut q_owner = RegionOwner::with_capacity(256, 0);
+        q_owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                let leaf = alloc_binary_raw(&mut env.ctx.heap, &[0xAB; 128]);
+                let mut dag = leaf;
+                for _ in 0..30 {
+                    dag = env.ctx.heap.alloc_cons(dag, dag);
+                }
+                let tight = IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_binary_bytes: 512,
+                    ..IsolateMemoryQuota::unlimited()
+                });
+                let ret = with_isolate_quota(Some(&tight), || {
+                    cbif_erlang_iolist_to_binary(&mut env, &[BifVal::from_raw_unchecked_call(dag)])
+                });
+                assert_eq!(ret, BifRet::err(BifErr::SystemLimit));
+
+                // Also verify a smaller list that stays within `max_binary_bytes` itself
+                // fails via `try_alloc_binary_raw` when live binary bytes leave no headroom.
+                let pair = env.ctx.heap.alloc_cons(leaf, leaf);
+                let tight_existing = IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_binary_bytes: 300,
+                    ..IsolateMemoryQuota::unlimited()
+                });
+                let ret2 = with_isolate_quota(Some(&tight_existing), || {
+                    // Pre-charge 200 live binary bytes by allocating a 200-byte RefcBin inside
+                    // the quota scope so the 256-byte iolist passes `quota_cap` (300) during
+                    // collection and is caught by `try_alloc_binary_raw`.
+                    let _pre = dreamvm_core_heap::binary::try_alloc_binary_raw(
+                        &mut env.ctx.heap,
+                        &[0x11; 200],
+                    )
+                    .unwrap();
+                    cbif_erlang_iolist_to_binary(&mut env, &[BifVal::from_raw_unchecked_call(pair)])
+                });
+                assert_eq!(ret2, BifRet::err(BifErr::SystemLimit));
+
+                // Part 3: `[>quota prefix, bad_atom]` must raise `BadArg` without recording a
+                // false quota refusal or tripping `TerminateIsolate`.
+                let big_prefix = alloc_binary_raw(&mut env.ctx.heap, &[0x22; 600]);
+                let inner_bad = env
+                    .ctx
+                    .heap
+                    .alloc_cons(RawWord::atom(atoms.intern("bad")), RawWord::nil());
+                let bad_tail_list = env.ctx.heap.alloc_cons(big_prefix, inner_bad);
+                let bad_quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_binary_bytes: 512,
+                    ..IsolateMemoryQuota::unlimited()
+                });
+                let ret3 = with_isolate_quota(Some(&bad_quota), || {
+                    cbif_erlang_iolist_to_binary(
+                        &mut env,
+                        &[BifVal::from_raw_unchecked_call(bad_tail_list)],
+                    )
+                });
+                assert_eq!(ret3, BifRet::err(BifErr::BadArg));
+                assert_eq!(bad_quota.last_refusal_kind(), None);
+            })
+            .unwrap();
     }
 }

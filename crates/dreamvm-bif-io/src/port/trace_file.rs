@@ -115,6 +115,9 @@ struct Inner {
     buf: Vec<u8>,
     wrap: Option<Wrap>,
     closed: bool,
+    /// Deferred POSIX failure reason atom recorded when async port-close handoff
+    /// cannot spawn a helper thread.
+    failed_reason: Option<u32>,
 }
 
 impl Inner {
@@ -231,23 +234,51 @@ impl Shared {
             .intern(err.raw_os_error().and_then(errno_name).unwrap_or("eio"))
     }
 
+    fn mark_failed(&self, reason: u32) {
+        let mut inner = lock(&self.inner);
+        inner.closed = true;
+        inner.file = None;
+        inner.failed_reason = Some(reason);
+        drop(inner);
+        self.stop.notify_all();
+    }
+
     /// Ends the port with `err`'s POSIX name, off the current call stack: the
     /// table may hold the port's lock while it calls the driver.
     fn fail(self: &Arc<Self>, err: &io::Error) {
+        self.fail_with_spawn(err, |task| {
+            std::thread::Builder::new()
+                .name("dreamvm-trace-file-fail".into())
+                .spawn(task)
+                .map(|_| ())
+        });
+    }
+
+    fn fail_with_spawn<S>(self: &Arc<Self>, err: &io::Error, spawn: S)
+    where
+        S: FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    {
         let reason = self.reason(err);
         let Some(failer) = self.failer.get() else {
+            self.mark_failed(reason);
             return;
         };
         let (port, table, host) = (failer.port, failer.table.clone(), failer.host.clone());
-        std::thread::spawn(move || {
+        let shared = Arc::clone(self);
+        let spawn_result = spawn(Box::new(move || {
             if let (Some(table), Some(host)) = (table.upgrade(), host.upgrade()) {
                 let _ = table.close_port_now(
                     port,
                     &DetachedTerm::immediate(RawWord::atom(reason)),
                     host.as_ref(),
                 );
+            } else {
+                shared.mark_failed(reason);
             }
-        });
+        }));
+        if spawn_result.is_err() {
+            self.mark_failed(reason);
+        }
     }
 }
 
@@ -371,6 +402,7 @@ impl TraceFileDriver {
                 buf: Vec::with_capacity(BUFFER_SIZE),
                 wrap,
                 closed: false,
+                failed_reason: None,
             }),
             stop: Condvar::new(),
             atoms,
@@ -430,13 +462,18 @@ impl PortDriver for TraceFileDriver {
     fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
         let mut inner = lock(&self.shared.inner);
         if inner.closed {
-            return SyncWriteOutcome::Closed(0);
+            return SyncWriteOutcome::Closed(inner.failed_reason.unwrap_or(0));
         }
         match inner.output(data) {
             Ok(()) => SyncWriteOutcome::Completed,
             Err(err) => {
+                let reason = self.shared.reason(&err);
                 inner.closed = true;
-                SyncWriteOutcome::Closed(self.shared.reason(&err))
+                inner.file = None;
+                inner.failed_reason = Some(reason);
+                drop(inner);
+                self.shared.stop.notify_all();
+                SyncWriteOutcome::Closed(reason)
             }
         }
     }
@@ -550,5 +587,70 @@ mod tests {
         assert_eq!(seen[10], "/t/log10.trace");
         assert_eq!(seen[11], "/t/log0.trace");
         assert_eq!(seen[12], "/t/log1.trace");
+    }
+
+    #[test]
+    fn fail_handoff_records_deferred_failure_when_thread_spawn_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "dream-trace-file-fail-spawn-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.log");
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let command = format!("trace_file_drv n {}", path.display());
+        let driver = TraceFileDriver::start(command.as_bytes(), Arc::clone(&atoms)).unwrap();
+        let _ = driver.shared.failer.set(Failer {
+            port: RawWord::port(1, 0),
+            table: Weak::new(),
+            host: Weak::<dreamvm_core_actor::io_port_driver::DirectoryIoTrapHost>::new(),
+        });
+
+        let err = io::Error::from_raw_os_error(libc::ENOSPC);
+        let expected_reason = driver.shared.reason(&err);
+        driver
+            .shared
+            .fail_with_spawn(&err, |_| Err(io::Error::other("thread limit")));
+
+        {
+            let inner = lock(&driver.shared.inner);
+            assert!(inner.closed);
+            assert!(inner.file.is_none());
+            assert_eq!(inner.failed_reason, Some(expected_reason));
+        }
+        assert!(matches!(
+            driver.try_write_now(b"hello"),
+            SyncWriteOutcome::Closed(r) if r == expected_reason
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fail_without_attached_failer_marks_driver_failed_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "dream-trace-file-fail-unattached-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.log");
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let command = format!("trace_file_drv n {}", path.display());
+        let driver = TraceFileDriver::start(command.as_bytes(), Arc::clone(&atoms)).unwrap();
+
+        let err = io::Error::from_raw_os_error(libc::EIO);
+        let expected_reason = driver.shared.reason(&err);
+        driver.shared.fail(&err);
+
+        {
+            let inner = lock(&driver.shared.inner);
+            assert!(inner.closed);
+            assert!(inner.file.is_none());
+            assert_eq!(inner.failed_reason, Some(expected_reason));
+        }
+        assert!(matches!(
+            driver.try_write_now(b"after-fail"),
+            SyncWriteOutcome::Closed(r) if r == expected_reason
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
