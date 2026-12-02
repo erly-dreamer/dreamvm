@@ -65,9 +65,13 @@ defmodule DreamVM.Grain do
 
   @doc """
   Configures the calling module as a `DreamVM.Grain` virtual actor.
+
+  Compile-time options passed to `use DreamVM.Grain, ...` (such as `durability:`,
+  `idle_ttl_ms:`, `reentrancy:`, `partition:`, `schema:`, or `store:`) become the
+  module's defaults returned by `__grain_options__/0` and merged by `register_type/0,1`.
   """
   defmacro __using__(opts) do
-    quote file: "crates/dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex",
+    quote location: :keep,
           bind_quoted: [opts: opts] do
       @behaviour DreamVM.Grain
 
@@ -79,9 +83,16 @@ defmodule DreamVM.Grain do
       @doc """
       Registers this grain module with the local DREAM grain host.
       """
-      def register_grain(extra_opts \\ %{}) do
+      def register_type(extra_opts \\ %{}) do
         merged = Map.merge(@__dreamvm_grain_opts__, Map.new(extra_opts))
         :dreamvm_grain.register_type(__MODULE__, Map.put_new(merged, :module, __MODULE__))
+      end
+
+      @doc """
+      Alias for `register_type/1` registering this grain module with the local DREAM grain host.
+      """
+      def register_grain(extra_opts \\ %{}) do
+        register_type(extra_opts)
       end
     end
   end

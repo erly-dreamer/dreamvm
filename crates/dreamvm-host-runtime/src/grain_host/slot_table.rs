@@ -7,7 +7,9 @@
 //! Tokio workers and BEAM scheduler threads.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 use dreamvm_core_actor::grain::{
@@ -17,19 +19,20 @@ use erly_symbols::Atom;
 
 #[cfg(feature = "tokio")]
 use super::AsyncGrainHandle;
-use super::{GrainEnvelope, SyncInstanceDriver};
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+use super::GrainEnvelope;
+use super::SyncInstanceDriver;
 
 /// Number of cache-line-padded shards in [`GrainSlotTable`].
 pub(crate) const SLOT_SHARDS: usize = 64;
 
 #[repr(align(128))]
-struct CachePadded<T>(T);
+pub(crate) struct CachePadded<T>(pub(crate) T);
 
 /// Live local activation handle stored inside [`GrainSlotState::Resident`].
 #[derive(Clone)]
 pub(crate) enum ResidentHandle {
     Sync {
-        epoch: GrainEpoch,
         driver: Arc<dyn SyncInstanceDriver>,
     },
     #[cfg(feature = "tokio")]
@@ -51,7 +54,7 @@ impl ResidentHandle {
 
     pub(crate) fn branch(&self) -> Option<BranchId> {
         match self {
-            Self::Sync { driver, .. } => driver.branch(),
+            Self::Sync { driver } => driver.branch(),
             #[cfg(feature = "tokio")]
             Self::Async(h) => h.branch,
             #[cfg(feature = "beam-core")]
@@ -64,7 +67,6 @@ impl ResidentHandle {
 pub(crate) enum SlotWaiter {
     #[cfg(feature = "tokio")]
     Async(tokio::sync::oneshot::Sender<()>),
-    Beam(Box<dyn FnOnce() + Send>),
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
 
@@ -75,7 +77,6 @@ impl SlotWaiter {
             Self::Async(tx) => {
                 let _ = tx.send(());
             }
-            Self::Beam(cb) => cb(),
             Self::Sync(pair) => {
                 let (lock, cvar) = &*pair;
                 let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -105,23 +106,14 @@ pub(crate) enum GrainSlotState {
         handle: ResidentHandle,
     },
     Passivating {
-        epoch: GrainEpoch,
         expires_at_ms: u64,
-        forward_buf: VecDeque<GrainEnvelope>,
     },
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
     MigratingOut {
-        from_epoch: GrainEpoch,
-        target: String,
         forward_buf: VecDeque<GrainEnvelope>,
     },
-    MigratingIn {
-        to_epoch: GrainEpoch,
-        waiters: Vec<SlotWaiter>,
-    },
-    Moved {
-        to_node: String,
-        min_epoch: GrainEpoch,
-    },
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    Moved,
     Purging {
         holders: usize,
         waiters: Vec<SlotWaiter>,
@@ -157,10 +149,11 @@ pub(crate) enum SlotProbe {
     Resident(ResidentHandle),
     /// Caller now owns the exclusive `Activating` claim for this key.
     Claimed(SlotActivationClaim),
-    /// Key is currently `Activating`, `Purging`, or `MigratingIn`; caller registered a waiter.
+    /// Key is currently `Activating` or `Purging`; caller registered a waiter.
     Waiting,
     /// Key is actively `MigratingOut`; caller should buffer or route via handoff target.
-    MigratingOut(String),
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    MigratingOut,
 }
 
 /// Outcome of attempting to start a purge on a key without blocking.
@@ -317,15 +310,17 @@ impl GrainSlotTable {
                 }
             }
             GrainSlotState::Activating { waiters, .. }
-            | GrainSlotState::Purging { waiters, .. }
-            | GrainSlotState::MigratingIn { waiters, .. } => {
+            | GrainSlotState::Purging { waiters, .. } => {
                 waiters.push(make_waiter());
                 return (SlotProbe::Waiting, None);
             }
-            GrainSlotState::MigratingOut { target, .. } => {
-                return (SlotProbe::MigratingOut(target.clone()), None);
+            #[cfg(all(feature = "cluster", feature = "tokio"))]
+            GrainSlotState::MigratingOut { .. } => {
+                return (SlotProbe::MigratingOut, None);
             }
-            GrainSlotState::Cold | GrainSlotState::Passivating { .. } | GrainSlotState::Moved { .. } => {}
+            GrainSlotState::Cold | GrainSlotState::Passivating { .. } => {}
+            #[cfg(all(feature = "cluster", feature = "tokio"))]
+            GrainSlotState::Moved => {}
         }
 
         let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
@@ -411,6 +406,7 @@ impl GrainSlotTable {
     }
 
     /// Returns `true` when `key` is currently reserved by an active purge.
+    #[cfg(test)]
     pub(crate) fn is_purging(&self, key: &GrainKey) -> bool {
         let shard = self
             .shard_for(key)
@@ -425,8 +421,7 @@ impl GrainSlotTable {
     /// Try to acquire a purge reservation on `key` (removing any current resident).
     ///
     /// Multiple concurrent purges increment `Purging.holders` without blocking each other;
-    /// if an activation or inbound migration is in flight, registers `make_waiter()` and returns
-    /// [`PurgeProbe::Waiting`].
+    /// if an activation is in flight, registers `make_waiter()` and returns [`PurgeProbe::Waiting`].
     pub(crate) fn try_begin_purge<W>(&self, key: &GrainKey, make_waiter: W) -> PurgeProbe
     where
         W: FnOnce() -> SlotWaiter,
@@ -443,8 +438,7 @@ impl GrainSlotTable {
                 branch: None,
             });
         match &mut entry.state {
-            GrainSlotState::Activating { waiters, .. }
-            | GrainSlotState::MigratingIn { waiters, .. } => {
+            GrainSlotState::Activating { waiters, .. } => {
                 waiters.push(make_waiter());
                 PurgeProbe::Waiting
             }
@@ -535,8 +529,7 @@ impl GrainSlotTable {
                     self.dec_active(&key.grain_type);
                     (Some(old), Vec::new())
                 }
-                GrainSlotState::MigratingIn { waiters, .. }
-                | GrainSlotState::Activating { waiters, .. } => (None, waiters),
+                GrainSlotState::Activating { waiters, .. } => (None, waiters),
                 _ => (None, Vec::new()),
             };
             self.inc_active(&key.grain_type);
@@ -583,7 +576,7 @@ impl GrainSlotTable {
     }
 
     /// Record a short-lived post-passivation stub window for observability (`forwarder_stubs`).
-    pub(crate) fn mark_passivated_stub(&self, key: &GrainKey, epoch: GrainEpoch, expires_at_ms: u64) {
+    pub(crate) fn mark_passivated_stub(&self, key: &GrainKey, expires_at_ms: u64) {
         let mut shard = self
             .shard_for(key)
             .lock()
@@ -596,11 +589,7 @@ impl GrainSlotTable {
                 branch: None,
             });
         if matches!(entry.state, GrainSlotState::Cold | GrainSlotState::Passivating { .. }) {
-            entry.state = GrainSlotState::Passivating {
-                epoch,
-                expires_at_ms,
-                forward_buf: VecDeque::new(),
-            };
+            entry.state = GrainSlotState::Passivating { expires_at_ms };
         }
     }
 
@@ -612,7 +601,7 @@ impl GrainSlotTable {
             let mut expired = Vec::new();
             for (k, entry) in &mut shard.entries {
                 match &entry.state {
-                    GrainSlotState::Passivating { expires_at_ms, .. } => {
+                    GrainSlotState::Passivating { expires_at_ms } => {
                         if *expires_at_ms > now_epoch_ms {
                             count += 1;
                         } else {
@@ -622,6 +611,7 @@ impl GrainSlotTable {
                             }
                         }
                     }
+                    #[cfg(all(feature = "cluster", feature = "tokio"))]
                     GrainSlotState::MigratingOut { .. } => {
                         count += 1;
                     }
@@ -637,12 +627,7 @@ impl GrainSlotTable {
 
     /// Enter `MigratingOut` for `key` while late arrivals are buffered and drained in FIFO order.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn enter_migrating_out(
-        &self,
-        key: &GrainKey,
-        from_epoch: GrainEpoch,
-        target: String,
-    ) -> Option<ResidentHandle> {
+    pub(crate) fn enter_migrating_out(&self, key: &GrainKey) -> Option<ResidentHandle> {
         let mut shard = self
             .shard_for(key)
             .lock()
@@ -657,8 +642,6 @@ impl GrainSlotTable {
         let prev = core::mem::replace(
             &mut entry.state,
             GrainSlotState::MigratingOut {
-                from_epoch,
-                target,
                 forward_buf: VecDeque::new(),
             },
         );
@@ -683,7 +666,7 @@ impl GrainSlotTable {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = shard.entries.get_mut(key)
-            && let GrainSlotState::MigratingOut { forward_buf, .. } = &mut entry.state
+            && let GrainSlotState::MigratingOut { forward_buf } = &mut entry.state
         {
             forward_buf.push_back(env);
             return Ok(());
@@ -699,7 +682,7 @@ impl GrainSlotTable {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = shard.entries.get_mut(key)
-            && let GrainSlotState::MigratingOut { forward_buf, .. } = &mut entry.state
+            && let GrainSlotState::MigratingOut { forward_buf } = &mut entry.state
         {
             return forward_buf.pop_front();
         }
@@ -709,12 +692,7 @@ impl GrainSlotTable {
     /// Transition `MigratingOut` to `Moved` ONLY if `forward_buf` is empty; returns `true`
     /// when transitioned, or `false` if more envelopes arrived and must be drained first.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn try_finish_migrating_out_to_moved(
-        &self,
-        key: &GrainKey,
-        to_node: String,
-        min_epoch: GrainEpoch,
-    ) -> bool {
+    pub(crate) fn try_finish_migrating_out_to_moved(&self, key: &GrainKey) -> bool {
         let mut shard = self
             .shard_for(key)
             .lock()
@@ -723,9 +701,9 @@ impl GrainSlotTable {
             return true;
         };
         match &entry.state {
-            GrainSlotState::MigratingOut { forward_buf, .. } if !forward_buf.is_empty() => false,
+            GrainSlotState::MigratingOut { forward_buf } if !forward_buf.is_empty() => false,
             GrainSlotState::MigratingOut { .. } => {
-                entry.state = GrainSlotState::Moved { to_node, min_epoch };
+                entry.state = GrainSlotState::Moved;
                 true
             }
             _ => true,
@@ -902,8 +880,7 @@ impl GrainSlotTable {
             for (_, entry) in shard.entries.drain() {
                 let waiters = match entry.state {
                     GrainSlotState::Activating { waiters, .. }
-                    | GrainSlotState::Purging { waiters, .. }
-                    | GrainSlotState::MigratingIn { waiters, .. } => waiters,
+                    | GrainSlotState::Purging { waiters, .. } => waiters,
                     _ => Vec::new(),
                 };
                 for w in waiters {

@@ -3394,7 +3394,7 @@ run() ->
     ok = dreamvm_grain:register_type(ready_probe, #{durability => none}),
     0 = dreamvm_grain:call({ready_probe, <<"k">>}, get),
     %% No activation holds this token, as after an abort unregistered it.
-    stop = dreamvm_grain:'__actor_mark_ready__'(987654321),
+    stop = '__dreamvm_host':'__actor_mark_ready__'(987654321),
     ok.
 "#;
     let tmp = tempfile::tempdir().expect("tempdir");

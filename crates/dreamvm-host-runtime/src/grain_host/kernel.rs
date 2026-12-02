@@ -20,9 +20,6 @@ use dreamvm_core_actor::grain::{
 /// Rust calls pass `Typed(Box<dyn Any + Send>)` directly to the local activation without any
 /// ETF serialization or deserialization hop.
 pub(crate) enum LocalPayload {
-    /// Canonical ETF v131 bytes (used for journaled turns, `RequestId` dedup, polyglot BEAM
-    /// calls, and distributed cluster RPCs).
-    Bytes(Vec<u8>),
     /// Zero-copy typed Rust value for unjournaled local calls/casts.
     Typed(Box<dyn Any + Send>),
 }
@@ -30,24 +27,13 @@ pub(crate) enum LocalPayload {
 impl core::fmt::Debug for LocalPayload {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Bytes(b) => write!(f, "LocalPayload::Bytes({} B)", b.len()),
             Self::Typed(_) => f.write_str("LocalPayload::Typed(..)"),
-        }
-    }
-}
-
-impl LocalPayload {
-    pub(crate) fn into_bytes(self) -> Option<Vec<u8>> {
-        match self {
-            Self::Bytes(b) => Some(b),
-            Self::Typed(_) => None,
         }
     }
 }
 
 /// Reply payload delivered locally for zero-copy Rust calls.
 pub(crate) enum LocalReply {
-    Bytes(Vec<u8>),
     Typed(Box<dyn Any + Send>),
 }
 
@@ -58,9 +44,6 @@ impl LocalReply {
                 .downcast::<T>()
                 .map(|b| *b)
                 .map_err(|_| GrainError::CorruptSnapshot("typed grain reply type mismatch".into())),
-            Self::Bytes(_) => Err(GrainError::CorruptSnapshot(
-                "expected typed local grain reply, received raw bytes".into(),
-            )),
         }
     }
 }

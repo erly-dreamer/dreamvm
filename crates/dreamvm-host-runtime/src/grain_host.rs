@@ -2739,12 +2739,10 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
             .unwrap_or_else(PoisonError::into_inner) = chain_id;
         self.last_active_mono_ms
             .store(current_monotonic_ms(), Ordering::Release);
-        let req = match payload {
-            LocalPayload::Typed(boxed) => *boxed
-                .downcast::<G::Call>()
-                .map_err(|_| GrainError::CorruptSnapshot("local call type mismatch".into()))?,
-            LocalPayload::Bytes(bytes) => decode_grain_bytes(&bytes)?,
-        };
+        let LocalPayload::Typed(boxed) = payload;
+        let req = *boxed
+            .downcast::<G::Call>()
+            .map_err(|_| GrainError::CorruptSnapshot("local call type mismatch".into()))?;
         let res = self.execute_sync_local_call(req);
         if res.is_ok() {
             self.turns_completed.fetch_add(1, Ordering::Relaxed);
@@ -2777,12 +2775,10 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
         }
         self.last_active_mono_ms
             .store(current_monotonic_ms(), Ordering::Release);
-        let msg = match payload {
-            LocalPayload::Typed(boxed) => *boxed
-                .downcast::<G::Cast>()
-                .map_err(|_| GrainError::CorruptSnapshot("local cast type mismatch".into()))?,
-            LocalPayload::Bytes(bytes) => decode_grain_bytes(&bytes)?,
-        };
+        let LocalPayload::Typed(boxed) = payload;
+        let msg = *boxed
+            .downcast::<G::Cast>()
+            .map_err(|_| GrainError::CorruptSnapshot("local cast type mismatch".into()))?;
         if self.execute_sync_local_cast(msg).is_ok() {
             self.turns_completed.fetch_add(1, Ordering::Relaxed);
         }
@@ -2865,16 +2861,12 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                     .unwrap_or_else(PoisonError::into_inner) = chain_id;
                 self.last_active_mono_ms
                     .store(current_monotonic_ms(), Ordering::Release);
-                let res = match payload {
-                    LocalPayload::Typed(boxed) => boxed
-                        .downcast::<G::Call>()
-                        .map_err(|_| GrainError::CorruptSnapshot("local call type mismatch".into()))
-                        .and_then(|req| self.execute_sync_local_call(*req))
-                        .map(|rep| LocalReply::Typed(Box::new(rep))),
-                    LocalPayload::Bytes(bytes) => self
-                        .execute_sync_call(None, &bytes)
-                        .map(LocalReply::Bytes),
-                };
+                let LocalPayload::Typed(boxed) = payload;
+                let res = boxed
+                    .downcast::<G::Call>()
+                    .map_err(|_| GrainError::CorruptSnapshot("local call type mismatch".into()))
+                    .and_then(|req| self.execute_sync_local_call(*req))
+                    .map(|rep| LocalReply::Typed(Box::new(rep)));
                 if res.is_ok() {
                     self.turns_completed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -5968,16 +5960,10 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 .begin_live_turn(false);
                         }
                         let handled: Result<G::Reply, GrainError> = async {
-                            let req = match payload {
-                                LocalPayload::Typed(boxed) => *boxed
-                                    .downcast::<G::Call>()
-                                    .map_err(|_| {
-                                        GrainError::CorruptSnapshot(
-                                            "local call type mismatch".into(),
-                                        )
-                                    })?,
-                                LocalPayload::Bytes(bytes) => decode_grain_bytes(&bytes)?,
-                            };
+                            let LocalPayload::Typed(boxed) = payload;
+                            let req = *boxed.downcast::<G::Call>().map_err(|_| {
+                                GrainError::CorruptSnapshot("local call type mismatch".into())
+                            })?;
                             G::handle_call(req, &ctx).await
                         }
                         .await;
@@ -9391,7 +9377,8 @@ impl GrainHost {
                         wait_sync_slot(&pair);
                     }
                 }
-                SlotProbe::MigratingOut(_) => return Err(GrainError::GrainNotFound),
+                #[cfg(all(feature = "cluster", feature = "tokio"))]
+                SlotProbe::MigratingOut => return Err(GrainError::GrainNotFound),
             }
         };
 
@@ -9458,7 +9445,6 @@ impl GrainHost {
         claim.publish(
             epoch,
             ResidentHandle::Sync {
-                epoch,
                 driver: Arc::clone(&driver),
             },
         );
@@ -9789,7 +9775,8 @@ impl GrainHost {
                         let _ = rx.await;
                     }
                 }
-                SlotProbe::MigratingOut(_) => return Err(GrainError::GrainNotFound),
+                #[cfg(all(feature = "cluster", feature = "tokio"))]
+                SlotProbe::MigratingOut => return Err(GrainError::GrainNotFound),
             }
         };
 
@@ -9870,7 +9857,8 @@ impl GrainHost {
                         }
                     }
                 }
-                SlotProbe::MigratingOut(_) => return Err(GrainError::GrainNotFound),
+                #[cfg(all(feature = "cluster", feature = "tokio"))]
+                SlotProbe::MigratingOut => return Err(GrainError::GrainNotFound),
             }
         };
 
@@ -10389,7 +10377,8 @@ impl GrainHost {
                         }
                         return Err(GrainError::GrainNotFound);
                     }
-                    SlotProbe::MigratingOut(_) => return Err(GrainError::GrainNotFound),
+                    #[cfg(all(feature = "cluster", feature = "tokio"))]
+                SlotProbe::MigratingOut => return Err(GrainError::GrainNotFound),
                 }
             }
             return Err(GrainError::GrainNotFound);
@@ -12770,7 +12759,7 @@ impl GrainHost {
         });
     }
 
-    fn lookup_type_and_store(
+    pub(crate) fn lookup_type_and_store(
         &self,
         grain_type: &Atom,
     ) -> Option<(GrainOptions, Arc<dyn GrainStorageAdapter>)> {
@@ -13978,11 +13967,7 @@ impl GrainHost {
             schema: final_res.schema,
         };
         {
-            let _ = self.slots.enter_migrating_out(
-                key,
-                frozen.from_epoch,
-                final_res.node.as_str().to_owned(),
-            );
+            let _ = self.slots.enter_migrating_out(key);
             rx.close();
             self.directory
                 .insert_or_adopt(key.clone(), final_res.to_local_residence());
@@ -14012,11 +13997,7 @@ impl GrainHost {
                 self.forward_migrating_envelope(&cs, key, &final_res, buffered_env)
                     .await;
             }
-            if self.slots.try_finish_migrating_out_to_moved(
-                key,
-                final_res.node.as_str().to_owned(),
-                final_res.epoch,
-            ) {
+            if self.slots.try_finish_migrating_out_to_moved(key) {
                 break;
             }
         }
