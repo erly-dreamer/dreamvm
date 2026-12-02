@@ -11370,7 +11370,7 @@ impl GrainHost {
     ///
     /// Awaits slot transitions and eviction asynchronously without blocking any Tokio worker
     /// (safe on both `current_thread` and `multi_thread` runtimes), offloads blocking storage
-    /// purge I/O onto [`StorageExecutor`], and finishes releasing the purge reservation even if
+    /// purge I/O off-scheduler, and finishes releasing the purge reservation even if
     /// the returned future is dropped.
     ///
     /// # Errors

@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (145 verbs)
+## The BEAM-visible surface (146 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -69,6 +69,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `DreamVM.Grain.rewrite/1` | `experimental` | `dreamvm-host-runtime` |
 | `DreamVM.Grain.schedule_reminder/3` | `experimental` | `dreamvm-host-runtime` |
 | `DreamVM.Grain.state/0` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.LiveView.__using__/1` | `experimental` | `dreamvm-liveview` |
 | `DreamVM.LiveView.Adapter.handle_event/3` | `experimental` | `dreamvm-liveview` |
 | `DreamVM.LiveView.Adapter.handle_info/2` | `experimental` | `dreamvm-liveview` |
 | `DreamVM.LiveView.Adapter.handle_params/3` | `experimental` | `dreamvm-liveview` |
@@ -171,7 +172,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (372 items, 15 modules)
+## The Rust SDK surface: `dreamvm` (343 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -232,40 +233,19 @@ The named modules below remain the complete facade.
 - `calls`
 - `mfa`
 
-### `dreamvm::grain` (tier `experimental`, 83 items)
+### `dreamvm::grain` (tier `experimental`, 34 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `ActivationMode` | `dreamvm-host-runtime` |
-| `ActivationSemaphore` | `dreamvm-host-runtime` |
-| `ArbiterShard` | `dreamvm-host-runtime` |
-| `BranchId` | `dreamvm-host-runtime` |
-| `BranchMeta` | `dreamvm-host-runtime` |
-| `BranchRecord` | `dreamvm-host-runtime` |
-| `ChainId` | `dreamvm-host-runtime` |
 | `ClusterGrainCoordinator` | `dreamvm-cluster` |
 | `ClusterGrainResidence` | `dreamvm-cluster` |
-| `ConsistentHashRing` | `dreamvm-cluster` |
-| `DEFAULT_DEDUP_CAPACITY` | `dreamvm-host-runtime` |
-| `DEFAULT_DRAIN_WINDOW` | `dreamvm-host-runtime` |
-| `DEFAULT_LEASE_TTL` | `dreamvm-host-runtime` |
-| `DEFAULT_MAX_CONCURRENT_ACTIVATIONS` | `dreamvm-host-runtime` |
-| `DedupAdmission` | `dreamvm-host-runtime` |
-| `DedupEntry` | `dreamvm-host-runtime` |
-| `DedupKey` | `dreamvm-host-runtime` |
-| `DueReminder` | `dreamvm-host-runtime` |
 | `DurabilityMode` | `dreamvm-host-runtime` |
-| `FaultAction` | `dreamvm-host-runtime` |
-| `FaultOp` | `dreamvm-host-runtime` |
-| `ForwarderReply` | `dreamvm-host-runtime` |
-| `ForwardingBuffer` | `dreamvm-host-runtime` |
 | `FsWalConfig` | `dreamvm-host-runtime` |
 | `FsWalGrainStore` | `dreamvm-host-runtime` |
-| `GrainCacheHint` | `dreamvm-cluster` |
 | `GrainCall` | `dreamvm-host-runtime` |
 | `GrainCodec` | `dreamvm-host-runtime` |
 | `GrainCtx` | `dreamvm-host-runtime` |
-| `GrainDirectory` | `dreamvm-host-runtime` |
 | `GrainEpoch` | `dreamvm-host-runtime` |
 | `GrainError` | `dreamvm-host-runtime` |
 | `GrainHost` | `dreamvm-host-runtime` |
@@ -274,51 +254,48 @@ The named modules below remain the complete facade.
 | `GrainKey` | `dreamvm-host-runtime` |
 | `GrainOptions` | `dreamvm-host-runtime` |
 | `GrainRef` | `dreamvm-host-runtime` |
-| `GrainResidence` | `dreamvm-host-runtime` |
 | `GrainSpec` | `dreamvm-host-runtime` |
-| `GrainStorageAdapter` | `dreamvm-host-runtime` |
-| `HandoffTargetBuffer` | `dreamvm-host-runtime` |
 | `HotGrainSnapshot` | `dreamvm-host-runtime` |
-| `InFlightDedup` | `dreamvm-host-runtime` |
 | `InMemoryGrainStore` | `dreamvm-host-runtime` |
 | `JournalFilter` | `dreamvm-host-runtime` |
-| `JournalRecord` | `dreamvm-host-runtime` |
-| `JournalReplayCursor` | `dreamvm-host-runtime` |
-| `JournalTurnKind` | `dreamvm-host-runtime` |
-| `LoadedGrainRecord` | `dreamvm-host-runtime` |
-| `MemFaultInjector` | `dreamvm-host-runtime` |
 | `MergeFn` | `dreamvm-host-runtime` |
 | `PartitionPolicy` | `dreamvm-host-runtime` |
-| `PassivationOutcome` | `dreamvm-host-runtime` |
-| `QuorumLease` | `dreamvm-host-runtime` |
 | `ReconcileRefusal` | `dreamvm-host-runtime` |
-| `ReentrancyGate` | `dreamvm-host-runtime` |
 | `ReentrancyPolicy` | `dreamvm-host-runtime` |
 | `ReminderDelivery` | `dreamvm-host-runtime` |
 | `ReminderId` | `dreamvm-host-runtime` |
-| `ReminderRecord` | `dreamvm-host-runtime` |
 | `ReminderSchedule` | `dreamvm-host-runtime` |
-| `ReminderScheduler` | `dreamvm-host-runtime` |
-| `RequestDedupRing` | `dreamvm-host-runtime` |
 | `RequestId` | `dreamvm-host-runtime` |
-| `RingMember` | `dreamvm-cluster` |
-| `SnapshotPayloadKind` | `dreamvm-host-runtime` |
-| `SnapshotRecord` | `dreamvm-host-runtime` |
-| `StaleEpoch` | `dreamvm-host-runtime` |
-| `StatelessWorkerPool` | `dreamvm-host-runtime` |
 | `StorageError` | `dreamvm-host-runtime` |
-| `StoreId` | `dreamvm-host-runtime` |
 | `SyncGrainCtx` | `dreamvm-host-runtime` |
 | `SyncGrainRef` | `dreamvm-host-runtime` |
 | `SyncGrainSpec` | `dreamvm-host-runtime` |
-| `TurnExecutionMode` | `dreamvm-cluster` |
-| `build_snapshot_record` | `dreamvm-host-runtime` |
-| `cluster_node_slot` | `dreamvm-host-runtime` |
-| `decode_grain_bytes` | `dreamvm-host-runtime` |
 | `enable_cluster_grains` | `dreamvm` |
+
+### `dreamvm::grain::storage` (tier `experimental`, 20 items)
+
+| Item | Owning subsystem |
+| --- | --- |
+| `BranchId` | `dreamvm-host-runtime` |
+| `BranchMeta` | `dreamvm-host-runtime` |
+| `BranchRecord` | `dreamvm-host-runtime` |
+| `ChainId` | `dreamvm-host-runtime` |
+| `DedupEntry` | `dreamvm-host-runtime` |
+| `DedupKey` | `dreamvm-host-runtime` |
+| `FaultAction` | `dreamvm-host-runtime` |
+| `FaultOp` | `dreamvm-host-runtime` |
+| `GrainStorageAdapter` | `dreamvm-host-runtime` |
+| `JournalRecord` | `dreamvm-host-runtime` |
+| `JournalTurnKind` | `dreamvm-host-runtime` |
+| `LoadedGrainRecord` | `dreamvm-host-runtime` |
+| `MemFaultInjector` | `dreamvm-host-runtime` |
+| `ReminderRecord` | `dreamvm-host-runtime` |
+| `SnapshotPayloadKind` | `dreamvm-host-runtime` |
+| `SnapshotRecord` | `dreamvm-host-runtime` |
+| `StaleEpoch` | `dreamvm-host-runtime` |
+| `StoreId` | `dreamvm-host-runtime` |
+| `decode_grain_bytes` | `dreamvm-host-runtime` |
 | `encode_grain_bytes` | `dreamvm-host-runtime` |
-| `filter_should_journal` | `dreamvm-host-runtime` |
-| `wake_with_schema_upcast` | `dreamvm-host-runtime` |
 
 ### `dreamvm::codec` (tier `candidate`, 12 items)
 

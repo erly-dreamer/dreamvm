@@ -63,6 +63,10 @@ const PATH_CHUNK_IDS: &[[u8; 4]] = &[*b"Dbgi", *b"Docs", *b"CInf", *b"Attr"];
 
 const KNOWN_FIXTURES: &[(&str, &str)] = &[
     (
+        "crates/dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.beam",
+        "crates/dreamvm-liveview/sources/dreamvm_liveview_adapter.ex",
+    ),
+    (
         "crates/dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.Adapter.beam",
         "crates/dreamvm-liveview/sources/dreamvm_liveview_adapter.ex",
     ),

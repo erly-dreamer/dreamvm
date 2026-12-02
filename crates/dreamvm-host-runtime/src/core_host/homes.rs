@@ -44,7 +44,7 @@ use dreamvm_core_bif::nif_rustler_bridge::{
 #[cfg(feature = "beam-core")]
 use dreamvm_core_code::{
     CodeModule, CodePath, CodeServer, EmbeddedFileType,
-    beam_loader::{BeamLoadError, load_beam_module},
+    beam_loader::{BeamLoadError, load_beam_module, load_beam_module_with},
 };
 #[cfg(feature = "beam-core")]
 use dreamvm_core_exec::cluster::{MultiSchedulerPool, SimCluster};
@@ -8541,6 +8541,7 @@ impl CoreVm {
                 cs.add_dynamic_code_path(d, false);
             }
 
+            let load_opts = cs.load_options();
             for support_beam in [
                 crate::support_modules::DREAMVM_HOST_BEAM,
                 #[cfg(feature = "logging")]
@@ -8549,7 +8550,7 @@ impl CoreVm {
             .into_iter()
             .chain(crate::support_modules::SUPPORT_MODULES.iter().copied())
             {
-                if let Ok(m) = load_beam_module(support_beam, &atoms) {
+                if let Ok(m) = load_beam_module_with(support_beam, &atoms, load_opts) {
                     let _ = cs.register_module(m);
                 }
             }
@@ -8565,14 +8566,14 @@ impl CoreVm {
                     continue;
                 }
                 if let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, name) {
-                    let code_mod =
-                        load_beam_module(&bytes, &atoms).map_err(CoreBootError::BeamLoad)?;
+                    let code_mod = load_beam_module_with(&bytes, &atoms, load_opts)
+                        .map_err(CoreBootError::BeamLoad)?;
                     let _ = cs.register_module(code_mod);
                 }
             }
             for beam_bytes in &config.beam_modules {
-                let code_mod =
-                    load_beam_module(beam_bytes, &atoms).map_err(CoreBootError::BeamLoad)?;
+                let code_mod = load_beam_module_with(beam_bytes, &atoms, load_opts)
+                    .map_err(CoreBootError::BeamLoad)?;
                 let _ = cs.register_module(code_mod);
             }
 

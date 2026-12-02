@@ -18,7 +18,7 @@
 //! and [`SyncGrainRef`](crate::grain::SyncGrainRef) remain available with zero `tokio`
 //! dependencies.
 //!
-//! Custom storage backends and fault-injection hooks live under [`storage`].
+//! Custom storage backends and fault-injection hooks live under [`storage`](crate::grain::storage).
 //!
 //! Stability: experimental; may change before 1.0.
 

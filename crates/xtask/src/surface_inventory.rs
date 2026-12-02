@@ -175,8 +175,8 @@ fn deduplicate_beam_verbs(verbs: &mut Vec<BeamVerb>) -> Result<(), String> {
 
 /// Include public Erlang-visible `dreamvm*` and Elixir `DreamVM.*` support-module exports
 /// (`dreamvm`, `dreamvm_native`, `dreamvm_debug`, `dreamvm_sim`, `dreamvm_grain`,
-/// `DreamVM`, `DreamVM.Native`, `DreamVM.Grain`, `DreamVM.Sim`, `DreamVM.Debug`, and
-/// `DreamVM.LiveView.Adapter`).
+/// `DreamVM`, `DreamVM.Native`, `DreamVM.Grain`, `DreamVM.Sim`, `DreamVM.Debug`,
+/// `DreamVM.LiveView`, and `DreamVM.LiveView.Adapter`).
 fn extend_with_support_module_exports(
     root: &Path,
     verbs: &mut Vec<BeamVerb>,
@@ -211,6 +211,11 @@ fn extend_with_support_module_exports(
             "DreamVM.Grain",
             "crates/dreamvm-host-runtime/fixtures/Elixir.DreamVM.Grain.beam",
             "dreamvm-host-runtime",
+        ),
+        (
+            "DreamVM.LiveView",
+            "crates/dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.beam",
+            "dreamvm-liveview",
         ),
         (
             "DreamVM.LiveView.Adapter",

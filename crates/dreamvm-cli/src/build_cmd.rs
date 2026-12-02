@@ -3276,6 +3276,13 @@ fn stage_companion_ebin(
         BuildError::BadApplication(format!("cannot synthesize companion stubs: {error}"))
     })?;
     if liveview {
+        let liveview_macro = ebin.join("Elixir.DreamVM.LiveView.beam");
+        std::fs::write(&liveview_macro, crate::project::LIVEVIEW_BEAM).map_err(|error| {
+            BuildError::BadApplication(format!(
+                "cannot write {}: {error}",
+                liveview_macro.display()
+            ))
+        })?;
         let adapter = ebin.join("Elixir.DreamVM.LiveView.Adapter.beam");
         std::fs::write(&adapter, crate::project::LIVEVIEW_ADAPTER_BEAM).map_err(|error| {
             BuildError::BadApplication(format!("cannot write {}: {error}", adapter.display()))

@@ -9972,13 +9972,20 @@ run() ->
         let tmp = tempfile::tempdir().expect("tempdir");
         let p_erl = tmp.path().join("chain128_partner.erl");
         std::fs::write(&p_erl, partner).expect("write partner");
-        let status = std::process::Command::new("erlc")
-            .arg("-o")
-            .arg(tmp.path())
-            .arg(&p_erl)
-            .status()
-            .expect("erlc partner");
-        assert!(status.success());
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let erlc = otp.executable("erlc").expect("erlc");
+        let out = dreamvm_test_toolchain::output_bounded(
+            std::process::Command::new(&erlc)
+                .arg("-o")
+                .arg(tmp.path())
+                .arg(&p_erl),
+            Duration::from_secs(15),
+        );
+        assert!(
+            out.status.success(),
+            "erlc partner failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let p_beam = tmp.path().join("chain128_partner.beam");
         vm.load_file(&p_beam).expect("load partner");
         let _ = vm.run_scheduled_etf("chain128_partner", "run", &[]);

@@ -755,9 +755,9 @@ pub trait Assigns: Field + 'static {
 
     /// Encode explicit fields. Optional removal always writes the nil atom.
     ///
-    /// Manual implementations must charge `budget` for each emitted field's
-    /// key metadata and value before encoding it, as [`write_named_field`]
-    /// and [`Field::write`] do for the derived implementation.
+    /// Manual implementations must charge `budget.nodes(1)` for each emitted
+    /// field's key metadata and encode its value via [`Field::write`], matching
+    /// the derived implementation.
     ///
     /// # Errors
     /// Returns an output field or admission error before publication.

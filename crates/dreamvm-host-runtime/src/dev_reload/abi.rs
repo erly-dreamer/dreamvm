@@ -1013,11 +1013,11 @@ impl Default for DevHostProxyAlloc {
     }
 }
 
-/// Borrows `&'a T` from a type-erased resource payload using safe [`Any::downcast_ref`].
+/// Borrows `&'a T` from a type-erased resource payload using safe `<dyn Any>::downcast_ref`.
 ///
-/// Cross-`cdylib` reloads mint a distinct `TypeId` per `dlopen` generation, so downcast returns
-/// `None` and callers surface a structured `{stale_dev_resource, Type, OldGen, NewGen}` quarantine
-/// instead of performing an unsound pointer cast across `#[repr(Rust)]` layouts.
+/// Cross-`cdylib` reloads fence on `dylib_gen` before downcasting, surfacing a structured
+/// `{stale_dev_resource, Type, OldGen, NewGen}` quarantine instead of casting across incompatible
+/// `#[repr(Rust)]` layouts.
 #[must_use]
 pub fn borrow_verified_dev_resource<'a, T: Any + Send + Sync + 'static>(
     any: &'a (dyn Any + Send + Sync),

@@ -27,6 +27,10 @@ use dreamvm_host_runtime::dev_reload::{
 /// Process-list variable naming leaf `cdylib`s a child `dreamvm` loads at startup.
 pub(crate) const PRELOAD_CDYLIBS_ENV: &str = "DREAMVM_PRELOAD_CDYLIBS";
 
+/// The `.beam` for the `DreamVM.LiveView` macro module (`use DreamVM.LiveView`).
+pub(crate) const LIVEVIEW_BEAM: &[u8] =
+    include_bytes!("../../dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.beam");
+
 /// The `.beam` for the `DreamVM.LiveView.Adapter` module that
 /// `dreamvm-liveview` leaf crates call into.
 pub(crate) const LIVEVIEW_ADAPTER_BEAM: &[u8] =
@@ -396,6 +400,9 @@ impl Project {
         }
         if leaves.iter().any(uses_liveview) {
             std::fs::create_dir_all(&ebin)
+                .and_then(|()| {
+                    std::fs::write(ebin.join("Elixir.DreamVM.LiveView.beam"), LIVEVIEW_BEAM)
+                })
                 .and_then(|()| {
                     std::fs::write(
                         ebin.join("Elixir.DreamVM.LiveView.Adapter.beam"),
