@@ -959,6 +959,74 @@ mod init_gate_tests {
         ));
         let _ = vm.stop_blocking();
     }
+
+    #[test]
+    fn unpolled_invoke_process_import_future_does_not_mark_init_ready() {
+        use dreamvm_nif::imports::{AsyncProcessImportHost, ImportArgPack};
+
+        static PROBE_IMPORT: BeamModuleImportDeclaration = BeamModuleImportDeclaration {
+            module: "erlang",
+            function: "node",
+            arity: 0,
+        };
+
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let node = vm.node();
+
+        // Constructing `invoke_process_import` without polling it must NOT mark
+        // `init_gate` ready; returning an init failure must surface `InitFailed`.
+        let unpolled = node.spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            let fut = ctx.invoke_process_import(&PROBE_IMPORT, ImportArgPack::empty());
+            drop(fut);
+            Err(ProcessExit::stop(Atom::known("init_aborted")))
+        }));
+        assert!(
+            matches!(
+                unpolled,
+                Err(SpawnError::InitFailed { ref reason })
+                    if reason.as_atom() == Some(Atom::known("init_aborted"))
+            ),
+            "unpolled invoke_process_import must not prematurely satisfy init_gate, got: {unpolled:?}"
+        );
+
+        // Polling the future DOES mark `init_gate` ready before awaiting completion.
+        let polled = node.spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            let _ = ctx
+                .invoke_process_import(&PROBE_IMPORT, ImportArgPack::empty())
+                .await;
+            Err(ProcessExit::stop(Atom::known("post_ready_exit")))
+        }));
+        assert!(
+            polled.is_ok(),
+            "polling invoke_process_import marks init_gate ready, got: {polled:?}"
+        );
+
+        let _ = vm.stop_blocking();
+    }
+
+    #[test]
+    fn unpolled_apply_typed_caught_future_does_not_mark_init_ready() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let node = vm.node();
+        let target = Mfa::new(Atom::known("erlang"), Atom::known("node"), 0);
+
+        let unpolled =
+            node.spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
+                let fut = ctx.apply_typed_caught::<OwnedTerm, ()>(&target, ());
+                drop(fut);
+                Err(ProcessExit::stop(Atom::known("init_aborted")))
+            }));
+        assert!(
+            matches!(
+                unpolled,
+                Err(SpawnError::InitFailed { ref reason })
+                    if reason.as_atom() == Some(Atom::known("init_aborted"))
+            ),
+            "unpolled apply_typed_caught must not prematurely satisfy init_gate, got: {unpolled:?}"
+        );
+
+        let _ = vm.stop_blocking();
+    }
 }
 
 /// Async process execution context passed to [`ProcessSpec::async_task`].
@@ -1338,8 +1406,11 @@ impl AsyncCtx {
         Args: dreamvm_nif::BeamCohortEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
-        self.init_gate.mark_ready();
-        self.inner.apply_typed_caught(target, cohort)
+        let fut = self.inner.apply_typed_caught(target, cohort);
+        async move {
+            self.init_gate.mark_ready();
+            fut.await
+        }
     }
 }
 
@@ -5109,36 +5180,14 @@ impl ServiceSpec {
             registered_name: None,
             spawner: Arc::new(
                 move |node: Node, placement: Placement, wait: &mut ReadyWait<'_, '_>| {
-                    let tokio = node.core.inner.tokio.clone();
-                    spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
-                        // The deadline starts before the factory runs, so its
-                        // synchronous work counts too.
-                        let deadline = timeout.map(dreamvm_core_actor::instant_after);
-                        // The shared factory is locked only while it builds the
-                        // future; the caller then drives it without the lock and
-                        // without blocking a scheduler.
-                        let future = (lock_init(&init))(ctx);
-                        let output = match (timeout, deadline) {
-                            (Some(timeout), Some(deadline)) => {
-                                let left = deadline.saturating_duration_since(Instant::now());
-                                let output = wait
-                                    .block_on(&tokio, async {
-                                        tokio::time::timeout(left, future).await
-                                    })
-                                    .map_err(|_| SpawnError::InitTimeout { timeout })?;
-                                // A future that was ready at once wins its race with
-                                // the timer, so the deadline is checked here too.
-                                if Instant::now() > deadline {
-                                    return Err(SpawnError::InitTimeout { timeout });
-                                }
-                                output
-                            }
-                            _ => wait.block_on(&tokio, future),
-                        };
-                        output
-                            .into_service_init(ctx.node)
-                            .map_err(|reason| SpawnError::InitFailed { reason })
-                    })
+                    spawn_async_typed_service::<S, O, F>(
+                        &node,
+                        placement,
+                        hibernation,
+                        timeout,
+                        wait,
+                        &init,
+                    )
                 },
             ),
         }
@@ -5237,6 +5286,255 @@ impl ServiceSpec {
         }
         (self.spawner)(node, placement, wait)
     }
+}
+
+/// Wraps an async service initializer future so thread-local origin-slot
+/// accounting and [`CoreResourceOwner`] scoping are entered only for each
+/// synchronous `poll` and dropped before any fiber yield between polls.
+#[cfg(feature = "tokio")]
+struct ScopedInitFuture<F> {
+    future: F,
+    origin_slot: u16,
+    owner: CoreResourceOwner,
+}
+
+#[cfg(feature = "tokio")]
+impl<F: Future + Unpin> Future for ScopedInitFuture<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let _acct = dreamvm_alloc::enter_origin_slot(this.origin_slot);
+        dreamvm_resources::core_resource::with_core_resource_owner(this.owner.clone(), || {
+            Pin::new(&mut this.future).poll(cx)
+        })
+    }
+}
+
+#[cfg(feature = "tokio")]
+#[allow(clippy::too_many_lines)]
+fn spawn_async_typed_service<S, O, F>(
+    node: &Node,
+    placement: Placement,
+    hibernation: Option<TypedHibernation<S>>,
+    timeout: Option<Duration>,
+    wait: &mut ReadyWait<'_, '_>,
+    init: &Mutex<F>,
+) -> Result<ProcessHandle, SpawnError>
+where
+    S: TypedGenServer,
+    O: IntoServiceInit<S>,
+    F: for<'a> FnMut(
+            &'a mut ServiceInitContext<'_>,
+        ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
+        + Send
+        + 'static,
+{
+    let inner = &node.core.inner;
+    if inner.stopped.load(Ordering::Acquire) {
+        return Err(SpawnError::VmStopped);
+    }
+    let Placement {
+        name: reg_name,
+        link: initial_link,
+        initial_monitor,
+        native_type,
+        parentage,
+    } = placement;
+    let parent = initial_link;
+    let (group_leader, dictionary) =
+        parentage.map_or((None, Vec::new()), |p| (Some(p.group_leader), p.dictionary));
+    let (sched_id, raw_pid, slot_idx) = inner
+        .dir
+        .try_reserve_pid_round_robin()
+        .ok_or(SpawnError::ProcessLimitReached)?;
+    let cohort_atom = native_type.unwrap_or_else(|| inner.atoms.intern(NATIVE_SERVICE_MODULE));
+    let (origin_slot, account) = inner.lease_native_account(raw_pid, cohort_atom);
+    if let Some(type_atom) = native_type {
+        inner.dir.set_native_type_name(raw_pid, type_atom);
+        if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
+            slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 1);
+        }
+    } else if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
+        slot.set_initial_call(
+            inner.atoms.intern(NATIVE_SERVICE_MODULE),
+            inner.atoms.intern("init"),
+            1,
+        );
+    }
+    if let Some(ref name) = reg_name
+        && let Err(conflict) = node.register_reserved(name, raw_pid)
+    {
+        inner.dir.release_pid(raw_pid);
+        return Err(conflict);
+    }
+    let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
+    let owner = inner.owners.owner_for(cpid);
+    let owner_down = SharedOwnerDownGuard {
+        owners: Arc::clone(&inner.owners),
+        pid: cpid,
+        _account: account,
+    };
+    let tokio = inner.tokio.clone();
+
+    // Never hold `OriginSlotGuard` or `CoreResourceOwner` across `wait.block_on`,
+    // which suspends a supervisor fiber on `ReadyWait::Fiber`. Enter thread-local
+    // scopes only around each synchronous step (factory call, each `poll`, and
+    // service assembly).
+    let built: Result<(dreamvm_core_actor::SpawnTarget, bool), SpawnError> =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The deadline starts before the factory runs, so its synchronous work counts too.
+            let deadline = timeout.map(dreamvm_core_actor::instant_after);
+            let output = {
+                let mut init_ctx = ServiceInitContext {
+                    raw_pid,
+                    owner: &owner,
+                    node,
+                };
+                // The shared factory is locked only while it builds the future;
+                // the caller then drives it without the lock and without holding
+                // thread-local guards across fiber yields.
+                let future = {
+                    let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+                    dreamvm_resources::core_resource::with_core_resource_owner(
+                        owner.clone(),
+                        || (lock_init(init))(&mut init_ctx),
+                    )
+                };
+                let scoped = ScopedInitFuture {
+                    future,
+                    origin_slot,
+                    owner: owner.clone(),
+                };
+                match (timeout, deadline) {
+                    (Some(timeout), Some(deadline)) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        let output = wait
+                            .block_on(&tokio, async { tokio::time::timeout(left, scoped).await })
+                            .map_err(|_| SpawnError::InitTimeout { timeout })?;
+                        // A future that was ready at once wins its race with
+                        // the timer, so the deadline is checked here too.
+                        if Instant::now() > deadline {
+                            return Err(SpawnError::InitTimeout { timeout });
+                        }
+                        output
+                    }
+                    _ => wait.block_on(&tokio, scoped),
+                }
+            };
+
+            let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+            let (service, trap_exit) =
+                dreamvm_resources::core_resource::with_core_resource_owner(owner.clone(), || {
+                    output
+                        .into_service_init(node)
+                        .map(|service| (service, S::trap_exit()))
+                        .map_err(|reason| SpawnError::InitFailed { reason })
+                })?;
+
+            if <S::Calls as DispatchTypedCalls<S>>::HAS_ASYNC_CALLS {
+                let node_clone = node.clone();
+                let home = CoreAsyncCtx::build_serialized_service_future_home(
+                    Arc::clone(inner),
+                    raw_pid,
+                    Arc::clone(&inner.dir),
+                    origin_slot,
+                    owner,
+                    owner_down,
+                    move |core_ctx| {
+                        run_serialized_service_loop::<S>(
+                            core_ctx,
+                            node_clone,
+                            raw_pid,
+                            parent,
+                            trap_exit,
+                            service,
+                            hibernation,
+                            None,
+                        )
+                    },
+                );
+                Ok((dreamvm_core_actor::SpawnTarget::RustFuture(home), trap_exit))
+            } else {
+                let mut home = TypedGenServerHome {
+                    owner,
+                    _owner_down: owner_down,
+                    state: TypedSlot::Active(service),
+                    hibernation,
+                    last_activity: Instant::now(),
+                    raw_pid,
+                    node: node.clone(),
+                    monitors: crate::process_effects::ServiceMonitors::default(),
+                    timeout_generation: 0,
+                    timeout_arms: 0,
+                    pending_import: None,
+                    import_handled: None,
+                    timeout_after: None,
+                    timeout_timer: None,
+                    hibernate_timer: None,
+                    parent,
+                    suspended: false,
+                    trap_exit,
+                    deferred: VecDeque::new(),
+                    wake: crate::raw_gen_server::WakeMarker::new(),
+                    sent: crate::raw_gen_server::TurnSends::default(),
+                    sensitive_hint: false,
+                    inspect_fn: None,
+                };
+                home.arm_hibernate_check();
+                Ok((
+                    dreamvm_core_actor::SpawnTarget::RustService(Box::new(home)),
+                    false,
+                ))
+            }
+        })) {
+            Ok(res) => res,
+            Err(incident) => {
+                inner.dir.release_pid(raw_pid);
+                return Err(SpawnError::FactoryPanicked {
+                    message: panic_message(incident),
+                });
+            }
+        };
+
+    let (target, spawn_trap_exit) = match built {
+        Ok(parts) => parts,
+        Err(error) => {
+            inner.dir.release_pid(raw_pid);
+            return Err(error);
+        }
+    };
+
+    let initial_link = initial_link
+        .and_then(|p| crate::core_host::homes::link_at_spawn(&inner.dir, p, raw_pid).then_some(p));
+    inner.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
+        pid: raw_pid,
+        slot_idx,
+        target,
+        initial_link,
+        initial_remote_link: None,
+        initial_monitor,
+        young_cap: 256,
+        old_cap: 256,
+        mem_opts: dreamvm_core_actor::SpawnMemOpts {
+            trap_exit: spawn_trap_exit,
+            ..dreamvm_core_actor::SpawnMemOpts::default()
+        },
+        group_leader,
+        dictionary,
+        trace: Vec::new(),
+        seq_token: None,
+    });
+    if initial_link.is_none() {
+        node.shutdown_track.record_standalone(raw_pid);
+    }
+    Ok(ProcessHandle {
+        core: node.core.handle_for_raw(raw_pid),
+        node: node.clone(),
+    })
 }
 
 fn spawn_typed_service_inner<S, F>(
@@ -6445,8 +6743,10 @@ pub(crate) struct Parentage {
 /// Reserves a pid, registers `reg_name` before `build` runs (as OTP's
 /// `gen:start` does), and starts the service home `build` returns.
 ///
-/// A failed or panicking `build` releases the pid and its name; dropping the
-/// unused seat fires its owner's down notification.
+/// `build` must be synchronous (never yield a fiber) because `enter_origin_slot`
+/// wraps its execution on the calling thread. A failed or panicking `build`
+/// releases the pid and its name; dropping the unused seat fires its owner's
+/// down notification.
 pub(crate) fn spawn_service_home<F>(
     node: &Node,
     placement: Placement,
@@ -6804,15 +7104,14 @@ pub enum SupervisorOperationError {
 }
 
 type ChildStarterClosure = Arc<
-    Mutex<
-        dyn FnMut(
-                Node,
-                RawWord,
-                &mut ReadyWait<'_, '_>,
-            ) -> Result<StartedChildInstance, SupervisorChildStartError>
-            + Send
-            + 'static,
-    >,
+    dyn Fn(
+            Node,
+            RawWord,
+            &mut ReadyWait<'_, '_>,
+        ) -> Result<StartedChildInstance, SupervisorChildStartError>
+        + Send
+        + Sync
+        + 'static,
 >;
 
 /// Supervised child specification for [`SupervisorSpec`] and [`SupervisorHandle::start_child`].
@@ -6830,11 +7129,12 @@ pub struct Child {
 
 impl Child {
     /// Supervise a repeatable [`ProcessSpec`] factory.
-    pub fn process<H, F>(id: Atom, mut factory: F) -> Self
+    pub fn process<H, F>(id: Atom, factory: F) -> Self
     where
         H: ProcessHome,
         F: FnMut() -> ProcessSpec<H> + Send + 'static,
     {
+        let factory = Mutex::new(factory);
         Self {
             id,
             restart: RestartType::Permanent,
@@ -6842,9 +7142,16 @@ impl Child {
             child_type: ChildType::Worker,
             modules: Modules::Dynamic,
             significant: false,
-            starter: Arc::new(Mutex::new(
+            starter: Arc::new(
                 move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
-                    let mut spec = factory();
+                    // Hold the factory mutex only for the synchronous spec construction,
+                    // never across the readiness wait inside `spawn_process_waiting`.
+                    let mut spec = {
+                        let mut guard = factory
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (*guard)()
+                    };
                     let also_link_sup = if spec.initial_link.is_none() {
                         spec.initial_link = Some(ProcessLink::Raw(sup_raw_pid));
                         false
@@ -6863,7 +7170,7 @@ impl Child {
                         nested_tracker: None,
                     })
                 },
-            )),
+            ),
         }
     }
 
@@ -6876,7 +7183,7 @@ impl Child {
             child_type: ChildType::Worker,
             modules: Modules::Dynamic,
             significant: false,
-            starter: Arc::new(Mutex::new(
+            starter: Arc::new(
                 move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
                     let handle = spec
                         .spawn_placed(
@@ -6899,7 +7206,7 @@ impl Child {
                         nested_tracker: None,
                     })
                 },
-            )),
+            ),
         }
     }
 
@@ -6912,7 +7219,7 @@ impl Child {
             child_type: ChildType::Supervisor,
             modules: Modules::Dynamic,
             significant: false,
-            starter: Arc::new(Mutex::new(
+            starter: Arc::new(
                 move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
                     let sup_handle = node
                         .spawn_supervisor_waiting(spec.clone(), Some(sup_raw_pid), wait)
@@ -6922,7 +7229,7 @@ impl Child {
                         nested_tracker: Some(sup_handle.tracker),
                     })
                 },
-            )),
+            ),
         }
     }
 
@@ -7627,14 +7934,10 @@ fn start_sup_entry(
     child: &Child,
     wait: &mut ReadyWait<'_, '_>,
 ) -> Result<StartedChildInstance, SupervisorChildStartError> {
-    let mut guard = child
-        .starter
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // supervisor.erl's `do_start_child_i/3` reports a crashing start function
     // as a failed start, so a panicking factory must not take the supervisor down.
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (*guard)(node.clone(), sup_raw_pid, wait)
+        (child.starter)(node.clone(), sup_raw_pid, wait)
     }));
     let inst = started.unwrap_or_else(|incident| {
         Err(SupervisorChildStartError::Spawn {
@@ -12627,25 +12930,27 @@ impl Vm {
         // Only the BEAM build takes the runtime bundle out of the config.
         #[cfg(feature = "beam-core")]
         let mut config = config;
-        let max_threads = config.core.max_threads_limit();
-        let drain_timeout = config.core.drain_timeout_limit();
-        let mut child_cleanup = None;
-        if let Some(ref policy) = config.child_commands {
-            child_cleanup = install_child_commands(config.core.env_store(), policy, false)
-                .map_err(|e| BootError::Beam(Box::new(BeamBootError::child_commands(e))))?;
-        }
-
         #[cfg(feature = "beam-core")]
         if config.force_native_only
             && (!config.start_applications.is_empty()
                 || !config.library_dirs.is_empty()
                 || config.runtime_bundle.is_some()
                 || config.app_bundle.is_some()
-                || !config.embedded_archives.is_empty())
+                || !config.embedded_archives.is_empty()
+                || config.core.has_beam_modules())
         {
-            return Err(BootError::Beam(Box::new(BeamBootError::application_boot(
-                crate::boot_error::BootExecError::Script(Box::new(EvalError::Unavailable)),
+            return Err(BootError::Beam(Box::new(BeamBootError::new(
+                BeamBootStage::ApplicationBoot,
+                "cannot start OTP applications or load BEAM code when VmConfig::native_only() is enabled",
             ))));
+        }
+
+        let max_threads = config.core.max_threads_limit();
+        let drain_timeout = config.core.drain_timeout_limit();
+        let mut child_cleanup = None;
+        if let Some(ref policy) = config.child_commands {
+            child_cleanup = install_child_commands(config.core.env_store(), policy, false)
+                .map_err(|e| BootError::Beam(Box::new(BeamBootError::child_commands(e))))?;
         }
 
         #[cfg(feature = "beam-core")]
@@ -13418,6 +13723,266 @@ mod serialized_custody_tests {
             .spawn_service_blocking(ServiceSpec::typed(|| Serialized))
             .expect("unlinked service starts");
         assert!(standalone(node).contains(&lone.raw_pid()));
+        let _ = vm.stop_blocking();
+    }
+}
+
+#[cfg(test)]
+mod supervisor_init_scoping_tests {
+    use super::*;
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    struct ReadyPing;
+
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    impl BeamEncode for ReadyPing {
+        fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+            &self,
+            sink: &mut S,
+        ) -> Result<RawWord, dreamvm_nif::core_codec::CoreEncodeError> {
+            Atom::known("ready_ping").encode_beam(sink)
+        }
+    }
+
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    impl<'a> BeamDecode<'a> for ReadyPing {
+        fn decode_beam<'turn>(
+            dec: &dreamvm_nif::core_codec::TurnDecoder<'a, 'turn>,
+            word: dreamvm_core_word::BrandWord<'turn>,
+        ) -> Result<Self, dreamvm_nif::core_codec::CoreDecodeError> {
+            Atom::decode_beam(dec, word).map(|_| Self)
+        }
+    }
+
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    impl Request for ReadyPing {
+        type Reply = Atom;
+    }
+
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    struct ReadyService;
+
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    impl TypedGenServer for ReadyService {
+        type Calls = crate::calls!(ReadyPing);
+        type Cast = NoMessage;
+        type Info = NoMessage;
+    }
+
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    impl HandleCall<ReadyPing> for ReadyService {
+        fn handle_call(
+            &mut self,
+            _: ReadyPing,
+            _: &mut ServiceContext<'_>,
+        ) -> TypedCallReply<Atom, Self> {
+            TypedCallReply::Reply(Atom::known("pong"))
+        }
+    }
+
+    /// Cloning a `Child` across two supervisors must not hold `child.starter`
+    /// locked across a child's init readiness wait; otherwise starting the
+    /// second instance would deadlock waiting for the first to finish init.
+    #[test]
+    fn supervisor_shared_child_releases_starter_lock_before_readiness_wait() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only().schedulers(2)).expect("VM boots");
+        let node = vm.node().clone();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let (first_waiting_tx, first_waiting_rx) = mpsc::channel::<()>();
+        let first_waiting_tx = Arc::new(Mutex::new(Some(first_waiting_tx)));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let release_tx_clone = release_tx.clone();
+
+        let shared_child = Child::process(Atom::known("shared_worker"), move || {
+            let idx = starts.fetch_add(1, Ordering::SeqCst);
+            let rx_holder = Arc::clone(&release_rx);
+            let first_tx_holder = Arc::clone(&first_waiting_tx);
+            let rel_tx = release_tx_clone.clone();
+            ProcessSpec::thread(move |mut ctx| {
+                if idx == 0 {
+                    if let Some(tx) = first_tx_holder.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = rx_holder.lock().unwrap().take().expect("release rx");
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                } else {
+                    let _ = rel_tx.send(());
+                }
+                ctx.ready();
+                let _ = ctx.recv::<OwnedTerm>();
+                Ok(())
+            })
+        });
+
+        let sup1_spec = SupervisorSpec::new().child(shared_child.clone());
+        let sup2_spec = SupervisorSpec::new().child(shared_child);
+
+        let node1 = node.clone();
+        let t1 = std::thread::spawn(move || node1.spawn_supervisor_blocking(sup1_spec));
+        first_waiting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first child reached init wait");
+
+        // Starting the second supervisor uses the same cloned `Child` while
+        // the first supervisor is still waiting for child 0's readiness.
+        let sup2 = node
+            .spawn_supervisor_blocking(sup2_spec)
+            .expect("second supervisor must not deadlock on child.starter");
+        let sup1 = t1
+            .join()
+            .expect("sup1 join")
+            .expect("first supervisor finishes once unblocked");
+
+        assert_eq!(sup1.children_blocking().expect("sup1 children").len(), 1);
+        assert_eq!(sup2.children_blocking().expect("sup2 children").len(), 1);
+        let _ = vm.stop_blocking();
+    }
+
+    /// On a 1-scheduler VM, a fiber-hosted supervisor starting an async
+    /// `ServiceSpec::typed_async` child yields across `ReadyWait::Fiber::block_on`.
+    /// Thread-local `OriginSlotGuard` and `CoreResourceOwner` must not remain
+    /// installed across the yield and leak to sibling processes on the same scheduler.
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    #[test]
+    fn fiber_supervisor_async_service_init_does_not_leak_owner_across_yield() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only().schedulers(1)).expect("VM boots");
+        let node = vm.node().clone();
+        let (yielded_tx, yielded_rx) = mpsc::channel::<CorePid>();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let resume_rx = Arc::new(Mutex::new(Some(resume_rx)));
+        let yielded_tx = Arc::new(Mutex::new(Some(yielded_tx)));
+
+        let service_spec = ServiceSpec::typed_async(move |ctx| {
+            let child_cpid = ctx.resource_owner().pid();
+            let yielded_tx = Arc::clone(&yielded_tx);
+            let resume_rx = Arc::clone(&resume_rx);
+            Box::pin(async move {
+                assert_eq!(
+                    CoreResourceOwner::current().map(|o| o.pid()),
+                    Some(child_cpid),
+                    "child owner is active during first poll"
+                );
+                if let Some(tx) = yielded_tx.lock().unwrap().take() {
+                    let _ = tx.send(child_cpid);
+                }
+                let rx = resume_rx.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                assert_eq!(
+                    CoreResourceOwner::current().map(|o| o.pid()),
+                    Some(child_cpid),
+                    "child owner is re-entered during resumed poll"
+                );
+                ReadyService
+            })
+        })
+        .named("async_scoped_svc");
+
+        let sup_spec =
+            SupervisorSpec::new().child(Child::service(Atom::known("async_scoped"), service_spec));
+        let node_sup = node.clone();
+        let sup_thread = std::thread::spawn(move || node_sup.spawn_supervisor_blocking(sup_spec));
+
+        let child_cpid = yielded_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("async service init yielded");
+
+        // While the supervisor fiber is yielded waiting on `resume_rx`, run a
+        // sibling fiber on the SAME single scheduler thread and verify it does
+        // NOT observe the half-initialized child's `CoreResourceOwner`.
+        let observed_clean = Arc::new(AtomicBool::new(false));
+        let observed_cb = Arc::clone(&observed_clean);
+        let (sibling_done_tx, sibling_done_rx) = mpsc::channel::<Option<CorePid>>();
+        let _sibling = node
+            .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                let current_owner = CoreResourceOwner::current().map(|o| o.pid());
+                let self_cpid = CorePid::from_raw(fiber.raw_pid());
+                observed_cb.store(current_owner != Some(child_cpid), Ordering::Release);
+                let _ = sibling_done_tx.send(current_owner.filter(|p| Some(*p) != self_cpid));
+                Ok(())
+            }))
+            .expect("sibling fiber runs on same scheduler");
+
+        let leaked = sibling_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sibling fiber completed");
+        assert_eq!(
+            leaked, None,
+            "sibling process on same scheduler must not inherit yielded child's CoreResourceOwner"
+        );
+        assert!(observed_clean.load(Ordering::Acquire));
+
+        let _ = resume_tx.send(());
+        let sup = sup_thread
+            .join()
+            .expect("supervisor thread")
+            .expect("supervisor booted");
+        let svc = node
+            .whereis("async_scoped_svc")
+            .expect("async service registered");
+        let reply = svc
+            .call_blocking(ReadyPing, Duration::from_secs(5))
+            .expect("call ready service");
+        assert_eq!(reply, Atom::known("pong"));
+        assert_eq!(sup.children_blocking().expect("children").len(), 1);
+        let _ = vm.stop_blocking();
+    }
+
+    /// A panicking `ServiceSpec::typed_async` initializer is contained as
+    /// `SpawnError::FactoryPanicked`, releases its registered name, and leaves
+    /// the supervisor alive.
+    #[cfg(all(feature = "fiber", feature = "tokio"))]
+    #[test]
+    fn fiber_supervisor_async_service_init_panic_is_contained() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only().schedulers(1)).expect("VM boots");
+        let node = vm.node();
+        let sup = node
+            .spawn_supervisor_blocking(SupervisorSpec::new())
+            .expect("empty supervisor starts");
+
+        let panicking_child = Child::service(
+            Atom::known("panicking_async_svc"),
+            ServiceSpec::typed_async(|_ctx| {
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    panic!("deliberate async init panic");
+                    #[allow(unreachable_code)]
+                    ReadyService
+                })
+            })
+            .named("panicking_async_svc_name"),
+        );
+
+        let err = sup
+            .start_child_blocking(panicking_child)
+            .expect_err("panicking async init must fail child start");
+        assert!(
+            matches!(
+                err,
+                SupervisorOperationError::StartFailed {
+                    source: SupervisorChildStartError::Spawn {
+                        source: SpawnError::FactoryPanicked { .. }
+                    },
+                    ..
+                }
+            ),
+            "expected FactoryPanicked, got: {err:?}"
+        );
+        assert!(
+            node.whereis("panicking_async_svc_name").is_none(),
+            "registered name must be released after panicking async init"
+        );
+        assert!(
+            sup.children_blocking()
+                .expect("supervisor still alive")
+                .is_empty(),
+            "supervisor must remain alive after contained child init panic"
+        );
         let _ = vm.stop_blocking();
     }
 }

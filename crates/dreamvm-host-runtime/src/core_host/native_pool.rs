@@ -187,10 +187,13 @@ impl NativeShardState {
             if self.drained_signals.is_empty() && !killed_flag {
                 continue;
             }
-            let signals =
+            let mut signals =
                 core::mem::replace(&mut self.drained_signals, Vec::new_in(OriginAlloc::new()));
+            signals.reverse();
             let mut term_reason: Option<DetachedTerm> = None;
-            for sig in signals {
+            let mut unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>> =
+                Vec::new_in(OriginAlloc::new());
+            while let Some(sig) = signals.pop() {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx) {
                     if matches!(sig, SignalEnvelope::PollHome) {
                         actor.wake_from_park();
@@ -214,11 +217,22 @@ impl NativeShardState {
                     }
                 }
             }
+            // Signals queued behind the one that ended the process are answered
+            // as signals to an exited process (`erts_proc_sig_handle_exit`).
+            if term_reason.is_some() {
+                while let Some(sig) = signals.pop() {
+                    unfolded.push(sig);
+                }
+            }
+            signals.clear();
+            if self.drained_signals.capacity() < signals.capacity() {
+                self.drained_signals = signals;
+            }
             if term_reason.is_none() && killed_flag {
                 term_reason = Some(DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
             }
             if let Some(reason) = term_reason {
-                self.terminate_slot(slot_idx, actor_pid, false, reason);
+                self.terminate_slot_with_unfolded(slot_idx, actor_pid, false, reason, unfolded);
             }
         }
     }
@@ -532,8 +546,28 @@ impl NativeShardState {
         normal: bool,
         value_or_reason: DetachedTerm,
     ) {
+        self.terminate_slot_with_unfolded(
+            slot_idx,
+            actor_pid,
+            normal,
+            value_or_reason,
+            Vec::new_in(OriginAlloc::new()),
+        );
+    }
+
+    fn terminate_slot_with_unfolded(
+        &mut self,
+        slot_idx: usize,
+        actor_pid: RawWord,
+        normal: bool,
+        value_or_reason: DetachedTerm,
+        unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>>,
+    ) {
         let Some(mut actor) = self.slots.get_mut(slot_idx).and_then(Option::take) else {
             self.dir.release_pid(actor_pid);
+            if !unfolded.is_empty() {
+                self.dir.answer_signals_after_exit(actor_pid, unfolded);
+            }
             return;
         };
         // As a BEAM process does, end liveness and cancel the timers addressed
@@ -618,6 +652,9 @@ impl NativeShardState {
                     reason: exit_signal_reason.clone(),
                 },
             );
+        }
+        if !unfolded.is_empty() {
+            self.dir.answer_signals_after_exit(actor_pid, unfolded);
         }
         if let Some(queued) = queued {
             self.dir.answer_signals_after_exit(actor_pid, queued);
@@ -1846,5 +1883,139 @@ mod tests {
             .expect("deferred reply");
         assert!(seen_reply, "the other process ran");
         let _ = service.exit("kill");
+    }
+}
+
+#[cfg(test)]
+mod signal_settlement_tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use dreamvm_core_actor::{
+        Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm, PidSlotDirectory,
+        SignalEnvelope,
+    };
+    use dreamvm_core_heap::{OriginAlloc, Processes};
+    use dreamvm_core_word::{ATOM_UNDEFINED, AtomTable, RawWord};
+    use dreamvm_resources::core_resource::CoreResourceOwnerRegistry;
+
+    use super::NativeShardState;
+
+    struct IdleBody;
+    impl AsyncActorBody for IdleBody {
+        fn poll_turn(&mut self, _ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
+            AsyncPoll::WaitRecv
+        }
+    }
+
+    /// Signals already drained behind a terminating exit signal in the same
+    /// batch (`Monitor`, `Link`, `ProcessInfoRequest`) must be settled as
+    /// post-exit responses (`DOWN(noproc)`, `EXIT(noproc)`, `undefined`)
+    /// rather than dropped on the floor.
+    #[test]
+    fn termination_settles_remaining_signals_in_drained_batch() {
+        let atoms = Arc::new(AtomTable::new());
+        let atom_kill = atoms.intern("kill");
+        let atom_killed = atoms.intern("killed");
+        let atom_noproc = atoms.intern("noproc");
+        let atom_boom = atoms.intern("boom");
+        let dir = PidSlotDirectory::new(1, atom_kill, atom_killed, atom_noproc);
+        let owners = Arc::new(CoreResourceOwnerRegistry::new());
+        let results = Arc::new(Mutex::new(HashMap::new()));
+        let mut shard =
+            NativeShardState::new(0, Arc::clone(&dir), Arc::clone(&atoms), owners, results);
+
+        let (_s0, victim_pid, victim_slot) = dir.try_reserve_pid_round_robin().expect("victim");
+        let (_s1, mon_pid, mon_slot) = dir.try_reserve_pid_round_robin().expect("monitor observer");
+        let (_s2, link_pid, link_slot) = dir.try_reserve_pid_round_robin().expect("link peer");
+        let (_s3, info_pid, info_slot) = dir.try_reserve_pid_round_robin().expect("info requester");
+
+        shard.ensure_slot(victim_slot);
+        shard.slots[victim_slot as usize] = Some(Actor::new_rust_async(
+            victim_pid,
+            Box::new(IdleBody),
+            64,
+            64,
+        ));
+
+        // Queue a terminating exit signal followed by Monitor, Link, and
+        // ProcessInfoRequest in one drain batch before the shard drains them.
+        assert!(dir.send_signal(
+            victim_pid,
+            SignalEnvelope::Exit {
+                from: mon_pid,
+                reason: DetachedTerm::immediate(RawWord::atom(atom_boom)),
+                linked: false,
+                direct_kill: false,
+                seq_token: None,
+            },
+        ));
+        assert!(dir.send_signal(
+            victim_pid,
+            SignalEnvelope::Monitor {
+                observer: mon_pid,
+                monitor_ref: 42,
+                named_target_atom: 0,
+            },
+        ));
+        assert!(dir.send_signal(victim_pid, SignalEnvelope::Link { from: link_pid }));
+        assert!(dir.send_signal(
+            victim_pid,
+            SignalEnvelope::ProcessInfoRequest {
+                requester: info_pid,
+                items: DetachedTerm::immediate(RawWord::nil()),
+                arity: 1,
+            },
+        ));
+
+        shard.drain_spawns_and_signals();
+
+        assert!(!dir.is_alive(victim_pid), "victim terminated");
+
+        let drain_slot = |slot_idx: u32| {
+            let ps = dir.shards[0].slot_arc(slot_idx).expect("slot");
+            let mut out: Vec<SignalEnvelope, OriginAlloc<Processes>> =
+                Vec::new_in(OriginAlloc::new());
+            ps.drain_into(&mut out);
+            out
+        };
+
+        let mon_sigs = drain_slot(mon_slot);
+        assert!(
+            mon_sigs.iter().any(|s| matches!(
+                s,
+                SignalEnvelope::Down {
+                    monitor_ref: 42,
+                    dead_pid,
+                    reason,
+                    ..
+                } if *dead_pid == victim_pid && reason.as_atom() == Some(atom_noproc)
+            )),
+            "queued Monitor must receive DOWN with noproc, got: {mon_sigs:?}"
+        );
+
+        let link_sigs = drain_slot(link_slot);
+        assert!(
+            link_sigs.iter().any(|s| matches!(
+                s,
+                SignalEnvelope::Exit {
+                    from,
+                    reason,
+                    linked: true,
+                    ..
+                } if *from == victim_pid && reason.as_atom() == Some(atom_noproc)
+            )),
+            "queued Link must receive EXIT with noproc, got: {link_sigs:?}"
+        );
+
+        let info_sigs = drain_slot(info_slot);
+        assert!(
+            info_sigs.iter().any(|s| matches!(
+                s,
+                SignalEnvelope::ProcessInfoReply { result }
+                    if result.as_atom() == Some(ATOM_UNDEFINED)
+            )),
+            "queued ProcessInfoRequest must receive undefined, got: {info_sigs:?}"
+        );
     }
 }

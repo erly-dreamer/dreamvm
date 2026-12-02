@@ -1930,11 +1930,39 @@ pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
                     }
                 }
                 Ok(Err(Error::BadArg)) => BifRet::err(BifErr::BadArg),
-                Ok(Err(err)) => lower_core_nif_err(env, &direct, raised_out, err),
-                Err(_) => lower_core_nif_panic(&domain.atoms, raised_out),
+                Ok(Err(err)) => lower_core_nif_err(env, &direct, &domain.atoms, raised_out, err),
+                Err(payload) => {
+                    dispose_panic_payload(payload);
+                    lower_core_nif_panic(&domain.atoms, raised_out)
+                }
             }
         })
     })
+}
+
+fn dispose_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload)))
+        && let Err(tertiary) = catch_unwind(AssertUnwindSafe(move || drop(secondary)))
+    {
+        std::mem::forget(tertiary);
+    }
+}
+
+fn encode_error_term_contained(env: Env<'_>, enc: Box<dyn Encoder>) -> Result<RawWord, ()> {
+    let encoded = catch_unwind(AssertUnwindSafe(|| enc.encode(env).raw));
+    let dropped = catch_unwind(AssertUnwindSafe(move || drop(enc)));
+    match (encoded, dropped) {
+        (Ok(raw), Ok(())) => Ok(raw),
+        (encoded_res, dropped_res) => {
+            if let Err(payload) = encoded_res {
+                dispose_panic_payload(payload);
+            }
+            if let Err(payload) = dropped_res {
+                dispose_panic_payload(payload);
+            }
+            Err(())
+        }
+    }
 }
 
 #[cold]
@@ -1942,6 +1970,7 @@ pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
 fn lower_core_nif_err<'call>(
     env: Env<'_>,
     bridge: &dyn ErasedBridge,
+    atoms: &AtomTable,
     raised_out: &mut Option<RawWord>,
     err: Error,
 ) -> BifRet<'call> {
@@ -1957,15 +1986,17 @@ fn lower_core_nif_err<'call>(
                 }
             }
         }
-        Error::Term(enc) => {
-            let payload = enc.encode(env);
-            if bridge.is_badarg_marked() {
-                BifRet::err(BifErr::BadArg)
-            } else {
-                let tup = bridge.tuple2_raw(RawWord::atom(ATOM_ERROR), payload.raw);
-                BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        Error::Term(enc) => match encode_error_term_contained(env, enc) {
+            Ok(payload_raw) => {
+                if bridge.is_badarg_marked() {
+                    BifRet::err(BifErr::BadArg)
+                } else {
+                    let tup = bridge.tuple2_raw(RawWord::atom(ATOM_ERROR), payload_raw);
+                    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+                }
             }
-        }
+            Err(()) => lower_core_nif_panic(atoms, raised_out),
+        },
         Error::RaiseAtom(name) => match bridge.intern_atom(name) {
             Ok(id) => {
                 *raised_out = Some(RawWord::atom(id));
@@ -1976,15 +2007,17 @@ fn lower_core_nif_err<'call>(
                 BifRet::err(BifErr::BadArg)
             }
         },
-        Error::RaiseTerm(enc) => {
-            let payload = enc.encode(env);
-            if bridge.is_badarg_marked() {
-                *raised_out = Some(RawWord::atom(ATOM_BADARG));
-            } else {
-                *raised_out = Some(payload.raw);
+        Error::RaiseTerm(enc) => match encode_error_term_contained(env, enc) {
+            Ok(payload_raw) => {
+                if bridge.is_badarg_marked() {
+                    *raised_out = Some(RawWord::atom(ATOM_BADARG));
+                } else {
+                    *raised_out = Some(payload_raw);
+                }
+                BifRet::err(BifErr::BadArg)
             }
-            BifRet::err(BifErr::BadArg)
-        }
+            Err(()) => lower_core_nif_panic(atoms, raised_out),
+        },
     }
 }
 
@@ -2246,18 +2279,21 @@ where
                                 }
                             }
                         }
-                        Ok(Err(Error::Term(enc))) => {
-                            let payload = enc.encode(env);
-                            if bridge_env.is_badarg_marked() {
-                                StagedDirtyResult::BadArg
-                            } else {
-                                let tup = holder.tuple2_raw(RawWord::atom(ATOM_ERROR), payload.raw);
-                                match bridge_env.save(bridge_env.brand_raw(tup)) {
-                                    Ok(s) => StagedDirtyResult::Return(s),
-                                    Err(_) => StagedDirtyResult::BadArg,
+                        Ok(Err(Error::Term(enc))) => match encode_error_term_contained(env, enc) {
+                            Ok(payload_raw) => {
+                                if bridge_env.is_badarg_marked() {
+                                    StagedDirtyResult::BadArg
+                                } else {
+                                    let tup =
+                                        holder.tuple2_raw(RawWord::atom(ATOM_ERROR), payload_raw);
+                                    match bridge_env.save(bridge_env.brand_raw(tup)) {
+                                        Ok(s) => StagedDirtyResult::Return(s),
+                                        Err(_) => StagedDirtyResult::BadArg,
+                                    }
                                 }
                             }
-                        }
+                            Err(()) => StagedDirtyResult::Panicked,
+                        },
                         Ok(Err(Error::RaiseAtom(name))) => match bridge_env.intern_atom(name) {
                             Ok(a) => StagedDirtyResult::RaiseAtom(
                                 a.as_u32(),
@@ -2266,17 +2302,24 @@ where
                             Err(_) => StagedDirtyResult::BadArg,
                         },
                         Ok(Err(Error::RaiseTerm(enc))) => {
-                            let payload = enc.encode(env);
-                            if bridge_env.is_badarg_marked() {
-                                StagedDirtyResult::BadArg
-                            } else {
-                                match bridge_env.save(bridge_env.brand_raw(payload.raw)) {
-                                    Ok(s) => StagedDirtyResult::RaiseTerm(s),
-                                    Err(_) => StagedDirtyResult::BadArg,
+                            match encode_error_term_contained(env, enc) {
+                                Ok(payload_raw) => {
+                                    if bridge_env.is_badarg_marked() {
+                                        StagedDirtyResult::BadArg
+                                    } else {
+                                        match bridge_env.save(bridge_env.brand_raw(payload_raw)) {
+                                            Ok(s) => StagedDirtyResult::RaiseTerm(s),
+                                            Err(_) => StagedDirtyResult::BadArg,
+                                        }
+                                    }
                                 }
+                                Err(()) => StagedDirtyResult::Panicked,
                             }
                         }
-                        Err(_) => StagedDirtyResult::Panicked,
+                        Err(payload) => {
+                            dispose_panic_payload(payload);
+                            StagedDirtyResult::Panicked
+                        }
                     }
                 });
                 drop(arg_slabs);

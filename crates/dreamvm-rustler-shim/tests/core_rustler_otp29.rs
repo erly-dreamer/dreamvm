@@ -906,6 +906,183 @@ fn error_return_vs_raise_and_panic_semantics_match_rustler_0_37_4() {
         .expect("with_bif_ctx");
 }
 
+#[test]
+fn panicking_error_term_and_raise_term_encoders_are_contained() {
+    use rustler::core_rustler::runtime::{DirtyCoreNifOutcome, spawn_dirty_core_nif};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct PanickingEncoder;
+    impl Encoder for PanickingEncoder {
+        fn encode<'a>(&self, _env: Env<'a>) -> Term<'a> {
+            panic!("deliberate encoder panic");
+        }
+    }
+
+    struct DropPanickingEncoder;
+    impl Encoder for DropPanickingEncoder {
+        fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+            42i32.encode(env)
+        }
+    }
+    impl Drop for DropPanickingEncoder {
+        fn drop(&mut self) {
+            panic!("deliberate encoder drop panic");
+        }
+    }
+
+    struct BothEncodeAndDropPanickingEncoder;
+    impl Encoder for BothEncodeAndDropPanickingEncoder {
+        fn encode<'a>(&self, _env: Env<'a>) -> Term<'a> {
+            panic!("deliberate encoder panic before drop panic");
+        }
+    }
+    impl Drop for BothEncodeAndDropPanickingEncoder {
+        fn drop(&mut self) {
+            panic!("deliberate encoder drop panic after encode panic");
+        }
+    }
+
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    let nif_panicked = RawWord::atom(domain.atoms.intern("nif_panicked"));
+    let mut owner = RegionOwner::with_capacity(256, 32);
+
+    owner
+        .with_bif_ctx(|ctx| {
+            let mut raised = None;
+
+            // `Error::Term` whose `Encoder::encode` panics must be contained as `:nif_panicked`.
+            let r_term =
+                run_core_nif_with_exception(ctx, &domain, None, &[], &mut raised, |_, _| {
+                    Err(Error::Term(Box::new(PanickingEncoder)))
+                });
+            assert!(r_term.is_err());
+            assert_eq!(raised, Some(nif_panicked));
+
+            // `Error::RaiseTerm` whose `Encoder::encode` panics must be contained as `:nif_panicked`.
+            raised = None;
+            let r_raise =
+                run_core_nif_with_exception(ctx, &domain, None, &[], &mut raised, |_, _| {
+                    Err(Error::RaiseTerm(Box::new(PanickingEncoder)))
+                });
+            assert!(r_raise.is_err());
+            assert_eq!(raised, Some(nif_panicked));
+
+            // Panicking `Drop` on custom `Error::Term` / `Error::RaiseTerm` encoder is also contained.
+            raised = None;
+            let r_term_drop =
+                run_core_nif_with_exception(ctx, &domain, None, &[], &mut raised, |_, _| {
+                    Err(Error::Term(Box::new(DropPanickingEncoder)))
+                });
+            assert!(r_term_drop.is_err());
+            assert_eq!(raised, Some(nif_panicked));
+
+            raised = None;
+            let r_raise_drop =
+                run_core_nif_with_exception(ctx, &domain, None, &[], &mut raised, |_, _| {
+                    Err(Error::RaiseTerm(Box::new(DropPanickingEncoder)))
+                });
+            assert!(r_raise_drop.is_err());
+            assert_eq!(raised, Some(nif_panicked));
+
+            // Panicking in BOTH `encode` and `Drop` must not double-panic abort the process.
+            raised = None;
+            let r_term_both =
+                run_core_nif_with_exception(ctx, &domain, None, &[], &mut raised, |_, _| {
+                    Err(Error::Term(Box::new(BothEncodeAndDropPanickingEncoder)))
+                });
+            assert!(r_term_both.is_err());
+            assert_eq!(raised, Some(nif_panicked));
+
+            raised = None;
+            let r_raise_both =
+                run_core_nif_with_exception(ctx, &domain, None, &[], &mut raised, |_, _| {
+                    Err(Error::RaiseTerm(Box::new(
+                        BothEncodeAndDropPanickingEncoder,
+                    )))
+                });
+            assert!(r_raise_both.is_err());
+            assert_eq!(raised, Some(nif_panicked));
+
+            // Dirty NIFs returning panicking `Error::Term` / `Error::RaiseTerm` also complete
+            // cleanly with `DirtyCoreNifOutcome::Panicked`.
+            let (tx1, rx1) = mpsc::channel();
+            assert!(spawn_dirty_core_nif(
+                SchedulerFlags::DirtyCpu,
+                ctx,
+                &domain,
+                None,
+                &[],
+                |_, _| Err(Error::Term(Box::new(PanickingEncoder))),
+                move |outcome| {
+                    let _ = tx1.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
+                },
+            ));
+            assert_eq!(
+                rx1.recv_timeout(Duration::from_secs(5)),
+                Ok(true),
+                "dirty Error::Term encoder panic must yield DirtyCoreNifOutcome::Panicked"
+            );
+
+            let (tx2, rx2) = mpsc::channel();
+            assert!(spawn_dirty_core_nif(
+                SchedulerFlags::DirtyCpu,
+                ctx,
+                &domain,
+                None,
+                &[],
+                |_, _| Err(Error::RaiseTerm(Box::new(PanickingEncoder))),
+                move |outcome| {
+                    let _ = tx2.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
+                },
+            ));
+            assert_eq!(
+                rx2.recv_timeout(Duration::from_secs(5)),
+                Ok(true),
+                "dirty Error::RaiseTerm encoder panic must yield DirtyCoreNifOutcome::Panicked"
+            );
+
+            let (tx3, rx3) = mpsc::channel();
+            assert!(spawn_dirty_core_nif(
+                SchedulerFlags::DirtyCpu,
+                ctx,
+                &domain,
+                None,
+                &[],
+                |_, _| Err(Error::Term(Box::new(BothEncodeAndDropPanickingEncoder))),
+                move |outcome| {
+                    let _ = tx3.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
+                },
+            ));
+            assert_eq!(
+                rx3.recv_timeout(Duration::from_secs(5)),
+                Ok(true),
+                "dirty Error::Term encode+drop panic must not abort and must yield Panicked"
+            );
+
+            let (tx4, rx4) = mpsc::channel();
+            assert!(spawn_dirty_core_nif(
+                SchedulerFlags::DirtyCpu,
+                ctx,
+                &domain,
+                None,
+                &[],
+                |_, _| Err(Error::RaiseTerm(Box::new(
+                    BothEncodeAndDropPanickingEncoder
+                ))),
+                move |outcome| {
+                    let _ = tx4.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
+                },
+            ));
+            assert_eq!(
+                rx4.recv_timeout(Duration::from_secs(5)),
+                Ok(true),
+                "dirty Error::RaiseTerm encode+drop panic must not abort and must yield Panicked"
+            );
+        })
+        .expect("with_bif_ctx");
+}
+
 // ============================================================================
 // Differential Oracle vs Pinned OTP `29.0.5` (`Term::to_binary`, `binary_to_term`,
 // `hash_phash2`, and `core_rustler::serde` Zero-AST Round-Trips)

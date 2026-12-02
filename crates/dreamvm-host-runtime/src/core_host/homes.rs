@@ -7738,6 +7738,11 @@ impl CoreVmConfig {
         self
     }
 
+    #[cfg(feature = "beam-core")]
+    pub(crate) fn has_beam_modules(&self) -> bool {
+        !self.beam_modules.is_empty()
+    }
+
     /// Configures a [`CodePath`] for lazy `.beam` autoloading and virtual archive reads (`feature = "beam-core"`).
     #[cfg(feature = "beam-core")]
     #[must_use]
@@ -7947,44 +7952,93 @@ fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
     }
 }
 
-/// Delivers `prim_tty` read readiness to the waiting process as
-/// `{select, Tty, Ref, ready_input}`, as `enif_select` does. The sink is
-/// process-global, so the most recently started VM receives it.
 #[cfg(feature = "beam-core")]
-fn install_tty_select_sink(dir: &Arc<PidSlotDirectory>, atoms: &Arc<AtomTable>) {
+struct TtySelectTarget {
+    table_id: usize,
+    dir: std::sync::Weak<PidSlotDirectory>,
+    atoms: std::sync::Weak<AtomTable>,
+}
+
+#[cfg(feature = "beam-core")]
+static TTY_SELECT_TARGETS: Mutex<Vec<TtySelectTarget>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "beam-core")]
+static TTY_SELECT_DISPATCHER_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+#[cfg(feature = "beam-core")]
+fn dispatch_tty_select(ready: dreamvm_bif_stdlib::prim_tty_nif::TtySelect) {
     use dreamvm_core_bif::RegionOwnerBifExt as _;
 
-    let dir = Arc::downgrade(dir);
-    let atoms = Arc::clone(atoms);
-    dreamvm_bif_stdlib::prim_tty_nif::set_select_sink(Some(Arc::new(move |ready| {
-        let Some(dir) = dir.upgrade() else {
-            return;
-        };
-        let mut owner = RegionOwner::with_capacity(16, 0);
-        let Some((tty, _)) = owner.with_bif_ctx(|ctx| {
-            dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(&mut ctx.heap, &ready.tty)
-        }) else {
-            return;
-        };
-        let select_ref =
-            dreamvm_core_actor::alloc_local_ref_parts_on_owner(&mut owner, ready.select_ref);
-        let Some(message) = owner.try_alloc_tuple(&[
-            RawWord::atom(atoms.intern("select")),
-            tty,
-            select_ref,
-            RawWord::atom(atoms.intern("ready_input")),
-        ]) else {
-            return;
-        };
-        let payload = DetachedTerm::from_owner(&mut owner, message);
-        let _ = dir.send_signal(
-            ready.target_pid,
-            dreamvm_core_actor::SignalEnvelope::Message {
-                from: RawWord::nil(),
-                payload,
-            },
-        );
-    })));
+    if ready.tty.table_dropped() {
+        return;
+    }
+    let table_id = ready.tty.table_id();
+    let target = {
+        let mut targets = TTY_SELECT_TARGETS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets.retain(|entry| entry.dir.strong_count() > 0 && entry.atoms.strong_count() > 0);
+        targets
+            .iter()
+            .find(|entry| entry.table_id == table_id)
+            .map(|entry| (entry.dir.upgrade(), entry.atoms.upgrade()))
+    };
+    let Some((Some(dir), Some(atoms))) = target else {
+        return;
+    };
+    let mut owner = RegionOwner::with_capacity(16, 0);
+    let Some((tty, _)) = owner.with_bif_ctx(|ctx| {
+        dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(&mut ctx.heap, &ready.tty)
+    }) else {
+        return;
+    };
+    let select_ref =
+        dreamvm_core_actor::alloc_local_ref_parts_on_owner(&mut owner, ready.select_ref);
+    let Some(message) = owner.try_alloc_tuple(&[
+        RawWord::atom(atoms.intern("select")),
+        tty,
+        select_ref,
+        RawWord::atom(atoms.intern("ready_input")),
+    ]) else {
+        return;
+    };
+    let payload = DetachedTerm::from_owner(&mut owner, message);
+    let _ = dir.send_signal(
+        ready.target_pid,
+        dreamvm_core_actor::SignalEnvelope::Message {
+            from: RawWord::nil(),
+            payload,
+        },
+    );
+}
+
+/// Registers a VM in the process-wide `prim_tty` read-readiness dispatcher so
+/// `{select, Tty, Ref, ready_input}` is routed to the VM whose
+/// `SharedColdResourceTable` owns `Tty`, without clobbering sibling VMs.
+#[cfg(feature = "beam-core")]
+pub(crate) fn install_tty_select_sink(
+    dir: &Arc<PidSlotDirectory>,
+    atoms: &Arc<AtomTable>,
+    table_id: usize,
+) {
+    {
+        let mut targets = TTY_SELECT_TARGETS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets.retain(|entry| {
+            entry.dir.strong_count() > 0
+                && entry.atoms.strong_count() > 0
+                && entry.table_id != table_id
+        });
+        targets.push(TtySelectTarget {
+            table_id,
+            dir: Arc::downgrade(dir),
+            atoms: Arc::downgrade(atoms),
+        });
+    }
+    TTY_SELECT_DISPATCHER_INSTALLED.get_or_init(|| {
+        dreamvm_bif_stdlib::prim_tty_nif::set_select_sink(Some(Arc::new(dispatch_tty_select)));
+    });
 }
 
 #[cfg(feature = "beam-core")]
@@ -9192,7 +9246,7 @@ impl CoreVm {
             dir.set_subsystems(Some(
                 Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
             ));
-            install_tty_select_sink(&dir, &atoms);
+            install_tty_select_sink(&dir, &atoms, shared_resources.table_id());
 
             (
                 dir,
@@ -12370,5 +12424,101 @@ mod custody_unit_tests {
             hook_finished.load(Ordering::Acquire),
             "explicit Vm::stop_blocking() must wait until halt's stop hooks finish"
         );
+    }
+
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn tty_select_sink_routes_to_owning_vm_after_sibling_vm_starts_and_stops() {
+        use crate::{Delivery, ProcessSpec, Vm, VmConfig};
+        use dreamvm_bif_stdlib::prim_tty_nif::TtySelect;
+
+        type SelectMsg = (Atom, OwnedTerm, OwnedTerm, Atom);
+
+        let vm_a = Vm::start_blocking(VmConfig::new().schedulers(1)).expect("VM A boots");
+        let (a_tx, a_rx) = std::sync::mpsc::channel::<SelectMsg>();
+        let proc_a = vm_a
+            .node()
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                while let Some(Delivery::Info(msg)) = ctx.recv::<SelectMsg>() {
+                    let _ = a_tx.send(msg);
+                }
+                Ok(())
+            }))
+            .expect("receiver A spawns");
+
+        let (tty_a, _custody_a) =
+            vm_a.node()
+                .core()
+                .inner
+                .resources
+                .alloc_resource_arc_sized(Arc::new(1_u32), None, 0);
+
+        // Start a second VM B; this must NOT clobber VM A's tty select routing.
+        let vm_b = Vm::start_blocking(VmConfig::new().schedulers(1)).expect("VM B boots");
+        let (b_tx, b_rx) = std::sync::mpsc::channel::<SelectMsg>();
+        let proc_b = vm_b
+            .node()
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                while let Some(Delivery::Info(msg)) = ctx.recv::<SelectMsg>() {
+                    let _ = b_tx.send(msg);
+                }
+                Ok(())
+            }))
+            .expect("receiver B spawns");
+
+        let (tty_b, _custody_b) =
+            vm_b.node()
+                .core()
+                .inner
+                .resources
+                .alloc_resource_arc_sized(Arc::new(2_u32), None, 0);
+
+        // While both VMs are live, VM A's TtySelect routes exclusively to VM A.
+        dispatch_tty_select(TtySelect {
+            target_pid: proc_a.raw_pid(),
+            tty: tty_a.clone(),
+            select_ref: (0, 101),
+        });
+        let (tag1, _tty1, _ref1, event1) = a_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("VM A receives first ready_input while VM B is live");
+        assert_eq!(tag1, Atom::known("select"));
+        assert_eq!(event1, Atom::known("ready_input"));
+        assert!(
+            b_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "VM B must not receive VM A's tty readiness message"
+        );
+
+        // Stop and drop VM B completely (including handles holding its node);
+        // VM A must STILL receive its notifications.
+        let proc_b_raw = proc_b.raw_pid();
+        drop(proc_b);
+        let _ = vm_b.stop_blocking();
+
+        dispatch_tty_select(TtySelect {
+            target_pid: proc_a.raw_pid(),
+            tty: tty_a,
+            select_ref: (0, 102),
+        });
+        let (tag2, _tty2, _ref2, event2) = a_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("VM A still receives ready_input after VM B stopped and dropped");
+        assert_eq!(tag2, Atom::known("select"));
+        assert_eq!(event2, Atom::known("ready_input"));
+
+        // Late notification for dropped VM B is discarded rather than misrouted to VM A.
+        dispatch_tty_select(TtySelect {
+            target_pid: proc_b_raw,
+            tty: tty_b,
+            select_ref: (0, 103),
+        });
+        assert!(
+            a_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "dropped VM B's late tty readiness must not misroute to VM A"
+        );
+
+        let _ = vm_a.stop_blocking();
     }
 }

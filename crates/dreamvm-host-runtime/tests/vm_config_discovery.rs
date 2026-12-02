@@ -450,6 +450,64 @@ fn vm_config_from_project_dir_applies_runtime_limits_schedulers_and_max_memory()
 }
 
 #[test]
+fn native_only_rejects_start_application_and_beam_inputs_at_boot() {
+    let app_err =
+        match Vm::start_blocking(VmConfig::new().native_only().start_application("stdlib")) {
+            Ok(unexpected_vm) => {
+                let _ = unexpected_vm.stop_blocking();
+                panic!("native_only() with start_application() must fail fast");
+            }
+            Err(err) => err,
+        };
+    assert!(
+        matches!(
+            &app_err,
+            dreamvm_host_runtime::BootError::Beam(beam)
+                if beam.stage() == dreamvm_host_runtime::BeamBootStage::ApplicationBoot
+        ),
+        "expected BootError::Beam(ApplicationBoot), got: {app_err:?}"
+    );
+    assert!(
+        app_err.to_string().contains("native_only"),
+        "expected diagnostic mentioning native_only, got: {app_err}"
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lib_err = match Vm::start_blocking(VmConfig::new().native_only().library_dir(tmp.path())) {
+        Ok(unexpected_vm) => {
+            let _ = unexpected_vm.stop_blocking();
+            panic!("native_only() with library_dir() must fail fast");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &lib_err,
+            dreamvm_host_runtime::BootError::Beam(beam)
+                if beam.stage() == dreamvm_host_runtime::BeamBootStage::ApplicationBoot
+        ),
+        "expected BootError::Beam(ApplicationBoot) for library_dir, got: {lib_err:?}"
+    );
+
+    let bytes_err = match Vm::start_blocking(VmConfig::new().native_only().with_beam_bytes(vec![1]))
+    {
+        Ok(unexpected_vm) => {
+            let _ = unexpected_vm.stop_blocking();
+            panic!("native_only() with with_beam_bytes() must fail fast");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            &bytes_err,
+            dreamvm_host_runtime::BootError::Beam(beam)
+                if beam.stage() == dreamvm_host_runtime::BeamBootStage::ApplicationBoot
+        ),
+        "expected BootError::Beam(ApplicationBoot) for with_beam_bytes, got: {bytes_err:?}"
+    );
+}
+
+#[test]
 fn vm_config_from_project_dir_finds_a_managed_mix_subprojects_compiled_beam() {
     let otp =
         dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
