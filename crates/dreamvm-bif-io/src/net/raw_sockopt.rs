@@ -1135,39 +1135,6 @@ pub(crate) fn peer_sockaddr_ordinal(fd: i32) -> io::Result<socket2::SockAddr> {
     }
 }
 
-/// Kernel `sendfile(2)` onto a raw socket descriptor ordinal without forming
-/// `BorrowedFd` over an unowned output descriptor.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn sendfile_ordinal(
-    out_fd: i32,
-    in_fd: i32,
-    offset: &mut u64,
-    count: usize,
-) -> io::Result<usize> {
-    let mut off =
-        libc::off_t::try_from(*offset).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    // SAFETY: `off` is a valid initialized `off_t`; the kernel validates both
-    // descriptor ordinals and updates `off` before returning.
-    let ret = unsafe { libc::sendfile(out_fd, in_fd, &mut off, count) };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if let Ok(next) = u64::try_from(off) {
-        *offset = next;
-    }
-    Ok(ret as usize)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub(crate) fn sendfile_ordinal(
-    _out_fd: i32,
-    _in_fd: i32,
-    _offset: &mut u64,
-    _count: usize,
-) -> io::Result<usize> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
-}
-
 /// Return the `(st_dev, st_ino)` open-file-description identity of `fd` via
 /// `fstat(2)` without forming `BorrowedFd` over a caller-owned descriptor.
 #[cfg(unix)]
@@ -1342,6 +1309,84 @@ impl Drop for ScopedSoftNofileClamp {
         // SAFETY: restores the original `RLIMIT_NOFILE` captured in `zero()`.
         let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.orig) };
     }
+}
+
+/// Nonblocking zero-timeout readiness check for a pending `connect(2)` on a raw
+/// descriptor ordinal (`POLLOUT | POLLERR | POLLHUP`), without forming `BorrowedFd`.
+#[cfg(unix)]
+pub(crate) fn poll_connect_ready_ordinal(fd: i32) -> io::Result<bool> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` is a valid initialized `pollfd` for the duration of `poll`.
+        let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        return Ok((pfd.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0);
+    }
+}
+
+/// Construct an `AF_INET6` `SockAddr` storing `sin6_flowinfo` verbatim without
+/// host/network byte-swapping, matching OTP `socket_util.c` (`esock_decode_sockaddr_in6`).
+pub(crate) fn sockaddr_v6_raw(
+    ip: std::net::Ipv6Addr,
+    port: u16,
+    flowinfo: u32,
+    scope_id: u32,
+) -> socket2::SockAddr {
+    // SAFETY: `SockAddr::try_init` supplies zeroed `sockaddr_storage` with at least
+    // `size_of::<libc::sockaddr_in6>()` bytes.
+    unsafe {
+        let (_, sa) = socket2::SockAddr::try_init(|storage, length| {
+            let sin6 = &mut *storage.cast::<libc::sockaddr_in6>();
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = port.to_be();
+            sin6.sin6_flowinfo = flowinfo;
+            sin6.sin6_addr.s6_addr = ip.octets();
+            sin6.sin6_scope_id = scope_id;
+            *length = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+            Ok(())
+        })
+        .expect("sockaddr_in6 fits in sockaddr_storage");
+        sa
+    }
+}
+
+/// Read `(segments, host_port, raw_flowinfo, scope_id)` from an `AF_INET6` `SockAddr`
+/// without byte-swapping `sin6_flowinfo`, matching OTP `socket_util.c`
+/// (`esock_encode_sockaddr_in6`) and `net_nif::read_sockaddr`.
+pub(crate) fn sockaddr_v6_raw_fields(sa: &socket2::SockAddr) -> Option<([u16; 8], u16, u32, u32)> {
+    if i32::from(sa.family()) != libc::AF_INET6
+        || (sa.len() as usize) < std::mem::size_of::<libc::sockaddr_in6>()
+    {
+        return None;
+    }
+    // SAFETY: `sa` has family `AF_INET6` and at least `size_of::<sockaddr_in6>()` initialized bytes.
+    let sin6 = unsafe { &*(sa.as_ptr().cast::<libc::sockaddr_in6>()) };
+    let segs = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr).segments();
+    Some((
+        segs,
+        u16::from_be(sin6.sin6_port),
+        sin6.sin6_flowinfo,
+        sin6.sin6_scope_id,
+    ))
 }
 
 /// Poll raw file descriptor ordinals (`poll(2)`) on non-Linux Unix targets

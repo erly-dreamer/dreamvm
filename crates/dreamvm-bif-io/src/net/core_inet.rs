@@ -20,7 +20,7 @@ use std::ffi::CString;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsFd, AsRawFd};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
@@ -50,9 +50,7 @@ use crate::net::net_nif::{
     selected_getifaddrs_host, selected_hatype_name, selected_if_names_host, selected_pkttype_name,
 };
 use crate::net::raw_sockopt::{raw_getsockopt_into, raw_setsockopt, write_linger_ordinal};
-use crate::net::socket_nif::capability::{
-    host_protocols, host_supports_sctp_for_core, selected_nif_option_number,
-};
+use crate::net::socket_nif::capability::{host_protocols, host_supports_sctp_for_core};
 use crate::net::socket_nif::errno::{MSG_FLAG_TABLE, io_reason};
 use crate::net::socket_nif::option_tables::{
     IP_MTU_DISCOVER_MODES, IP_TOS_DSCP_CODES, IP_TOS_LEGACY_CODES, IP_TOS_PRECEDENCE_CODES,
@@ -863,20 +861,6 @@ impl CoreSocketBacking {
             Self::Unowned(fd) => crate::net::raw_sockopt::duplicate_descriptor(*fd),
         }
     }
-
-    fn sendfile_chunk(
-        &self,
-        input: &std::os::fd::OwnedFd,
-        offset: &mut u64,
-        count: usize,
-    ) -> io::Result<usize> {
-        match self {
-            Self::Owned(sock) => sendfile_chunk(sock.as_fd(), input.as_fd(), offset, count),
-            Self::Unowned(fd) => {
-                crate::net::raw_sockopt::sendfile_ordinal(*fd, input.as_raw_fd(), offset, count)
-            }
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -924,28 +908,72 @@ struct CoreSocketInit {
     connected: bool,
 }
 
+#[derive(Default)]
+struct ArmedSocketsInner {
+    armed: HashSet<ColdHandleId>,
+    /// Sockets whose select interest or lifecycle changed since the reactor last
+    /// drained updates, letting the Linux `epoll` reactor update in `O(changed)`.
+    dirty: HashSet<ColdHandleId>,
+}
+
 /// The sockets with a pending select, the only ones the reactor polls, as
 /// OTP's `check_io` knows only selected descriptors. The reactor therefore
 /// never holds an idle socket, so its lifetime does not depend on the
 /// reactor's timing.
 #[derive(Clone, Default)]
-struct ArmedSockets(Arc<Mutex<HashSet<ColdHandleId>>>);
+struct ArmedSockets(Arc<Mutex<ArmedSocketsInner>>);
 
 impl ArmedSockets {
     fn ids(&self) -> Vec<ColdHandleId> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .armed
             .iter()
             .copied()
             .collect()
     }
 
+    fn set_armed(&self, id: ColdHandleId, is_armed: bool) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_armed {
+            guard.armed.insert(id);
+        } else {
+            guard.armed.remove(&id);
+        }
+        guard.dirty.insert(id);
+    }
+
     fn remove(&self, id: ColdHandleId) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_armed = guard.armed.remove(&id);
+        if was_armed {
+            guard.dirty.insert(id);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_dirty(&self, id: ColdHandleId) {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
+            .dirty
+            .insert(id);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_dirty(&self) -> Vec<ColdHandleId> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.dirty.drain().collect()
     }
 }
 
@@ -964,9 +992,210 @@ thread_local! {
         );
 }
 
-/// Live-socket index shared between [`CoreSocketRegistry`] and [`CoreSocketResource`] so
-/// unclosed sockets swept by GC also remove their `(slot_idx, generation)` entry.
-type LiveSocketMap = Arc<Mutex<HashMap<(u32, u32), (ColdHandleId, RawWord)>>>;
+/// Compact inline set of up to 4 socket handles per PID before spilling to a `Vec`.
+#[derive(Debug)]
+enum PidSocketHandles {
+    Inline { len: u8, items: [ColdHandleId; 4] },
+    Heap(Vec<ColdHandleId>),
+}
+
+impl PidSocketHandles {
+    fn new(id: ColdHandleId) -> Self {
+        Self::Inline {
+            len: 1,
+            items: [id, id, id, id],
+        }
+    }
+
+    fn insert(&mut self, id: ColdHandleId) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = usize::from(*len);
+                if items[..n].contains(&id) {
+                    return;
+                }
+                if n < 4 {
+                    items[n] = id;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    v.extend_from_slice(items);
+                    v.push(id);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => {
+                if !v.contains(&id) {
+                    v.push(id);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, id: ColdHandleId) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = usize::from(*len);
+                if let Some(pos) = items[..n].iter().position(|&x| x == id) {
+                    let last = n - 1;
+                    items[pos] = items[last];
+                    *len = last as u8;
+                }
+            }
+            Self::Heap(v) => {
+                if let Some(pos) = v.iter().position(|&x| x == id) {
+                    v.swap_remove(pos);
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len == 0,
+            Self::Heap(v) => v.is_empty(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<ColdHandleId> {
+        match self {
+            Self::Inline { len, items } => items[..usize::from(len)].to_vec(),
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SocketRegistryIndexInner {
+    live_ids: HashMap<(u32, u32), (ColdHandleId, RawWord)>,
+    /// Reverse index `pid -> sockets` where `pid` is owner, waiter, monitor, or connector.
+    pid_index: HashMap<RawWord, PidSocketHandles>,
+}
+
+impl SocketRegistryIndexInner {
+    fn link_pid(&mut self, pid: RawWord, id: ColdHandleId) {
+        if pid == RawWord::NIL {
+            return;
+        }
+        match self.pid_index.entry(pid) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(PidSocketHandles::new(id));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().insert(id);
+            }
+        }
+    }
+
+    fn unlink_pid(&mut self, pid: RawWord, id: ColdHandleId) {
+        if pid == RawWord::NIL {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut slot) = self.pid_index.entry(pid) {
+            slot.get_mut().remove(id);
+            if slot.get().is_empty() {
+                slot.remove();
+            }
+        }
+    }
+
+    fn insert_live(&mut self, id: ColdHandleId, owner: RawWord) {
+        self.live_ids
+            .insert((id.slot_idx, id.generation), (id, owner));
+        self.link_pid(owner, id);
+    }
+
+    fn remove_live(&mut self, id: ColdHandleId) -> Option<RawWord> {
+        let (_, owner) = self.live_ids.remove(&(id.slot_idx, id.generation))?;
+        self.unlink_pid(owner, id);
+        Some(owner)
+    }
+
+    fn take_pid_sockets(
+        &mut self,
+        dead_pid: RawWord,
+    ) -> Option<(Vec<ColdHandleId>, Vec<ColdHandleId>)> {
+        let handles = self.pid_index.remove(&dead_pid)?;
+        let mut owned = Vec::new();
+        let mut other = Vec::new();
+        for id in handles.into_vec() {
+            let key = (id.slot_idx, id.generation);
+            if let Some(&(_, owner)) = self.live_ids.get(&key) {
+                if owner == dead_pid {
+                    self.live_ids.remove(&key);
+                    owned.push(id);
+                } else {
+                    other.push(id);
+                }
+            }
+        }
+        Some((owned, other))
+    }
+}
+
+/// Live-socket and PID reverse index shared between [`CoreSocketRegistry`] and
+/// [`CoreSocketResource`] so unclosed sockets swept by GC also remove their entries.
+type SocketRegistryIndex = Arc<Mutex<SocketRegistryIndexInner>>;
+
+/// Nonblocking `connect(2)` lifecycle tracked inside [`SocketControlState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ConnectState {
+    #[default]
+    Idle,
+    /// A `connect(2)` initiated by `pid` is in progress (`select_ref` armed,
+    /// `ready` flips `true` once the reactor observes writability/error).
+    Connecting {
+        pid: RawWord,
+        select_ref: u64,
+        ready: bool,
+    },
+    Connected,
+}
+
+/// Single-mutex control state for [`CoreSocketResource`].
+///
+/// Keeps all socket lifecycle, queue, select, monitor, connect, sendfile-source,
+/// and OTP option state synchronized under one lock while keeping OS fd syscalls
+/// (`inner`) and reactor reads (`interest_bits`/`arm_seq`) lock-independent.
+struct SocketControlState {
+    requests: CoreRequestQueues,
+    selects: Vec<CorePendingSelect>,
+    monitors: Vec<(RawWord, u64)>,
+    connect_state: ConnectState,
+    sendfile_source: Option<dreamvm_resources::SendfileSource>,
+    otp_opts: CoreSocketOtpOpts,
+    closed: bool,
+    /// OTP `readState` / `writeState` bits (`prim_socket_int.h` `ESOCK_STATE_*`).
+    read_state: u16,
+    write_state: u16,
+}
+
+/// Strips Linux/BSD `SOCK_NONBLOCK | SOCK_CLOEXEC` modifier bits from a raw socket type.
+#[inline]
+fn mask_socktype(socktype: i32) -> i32 {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        socktype & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    {
+        socktype
+    }
+}
 
 /// Safe nonblocking socket wrapper stored in [`SharedColdResourceTable`].
 pub struct CoreSocketResource {
@@ -975,7 +1204,7 @@ pub struct CoreSocketResource {
     /// ordinal for `dup => false` (`0` extra descriptors in `/proc/self/fd`).
     #[cfg(unix)]
     poll_fd: Mutex<Option<PollTargetFd>>,
-    /// Active reactor interest mask (`INTEREST_READ | INTEREST_WRITE`); avoids `selects` mutex on poll.
+    /// Active reactor interest mask (`INTEREST_READ | INTEREST_WRITE`); avoids `control` mutex on poll.
     interest_bits: std::sync::atomic::AtomicU8,
     /// Monotonic sequence bumped each time `sync_armed` installs non-empty interest.
     arm_seq: AtomicU64,
@@ -983,7 +1212,7 @@ pub struct CoreSocketResource {
     select_order: AtomicU64,
     /// This socket's handle, set once the registry allocates it.
     id: std::sync::OnceLock<ColdHandleId>,
-    live_ids: LiveSocketMap,
+    registry_index: SocketRegistryIndex,
     armed: ArmedSockets,
     domain: i32,
     socktype: i32,
@@ -991,22 +1220,11 @@ pub struct CoreSocketResource {
     raw_fd: i32,
     owner_pid: AtomicU64,
     open_count: Arc<AtomicU64>,
-    closed: AtomicBool,
-    /// OTP `readState` / `writeState` bits (`prim_socket_int.h` `ESOCK_STATE_*`).
-    read_state: AtomicU16,
-    write_state: AtomicU16,
-    selects: Mutex<Vec<CorePendingSelect>>,
-    /// The current and waiting readers, writers, and acceptors.
-    requests: Mutex<CoreRequestQueues>,
-    monitors: Mutex<Vec<(RawWord, u64)>>,
-    otp_opts: Mutex<CoreSocketOtpOpts>,
+    /// Lock-free mirror of `control.closed` for reactor and fast-path checks.
+    closed_flag: AtomicBool,
     /// Set before publication for `socket:open(FD, Opts)`: OTP's `origFD` and `closeOnClose`.
     from_fd: Option<CoreSocketFromFd>,
-    /// The selected source of an ongoing `sendfile`, kept across selects.
-    sendfile_source: Mutex<Option<dreamvm_resources::SendfileSource>>,
-    /// The process and select handle of a `connect` waiting to complete,
-    /// which only that process can cancel (OTP's `connector`).
-    connector: Mutex<Option<(RawWord, u64)>>,
+    control: Mutex<SocketControlState>,
     counters: CoreSocketCounters,
 }
 
@@ -1022,7 +1240,7 @@ impl CoreSocketResource {
         backing: CoreSocketBacking,
         init: CoreSocketInit,
         open_count: Arc<AtomicU64>,
-        live_ids: LiveSocketMap,
+        registry_index: SocketRegistryIndex,
         armed: ArmedSockets,
     ) -> io::Result<Self> {
         let raw_fd = backing.as_raw_fd();
@@ -1039,10 +1257,10 @@ impl CoreSocketResource {
         if let CoreSocketBacking::Owned(ref sock) = backing {
             sock.set_nonblocking(true)?;
         }
-        let write_state = if init.connected {
-            ESOCK_STATE_CONNECTED
+        let (write_state, connect_state) = if init.connected {
+            (ESOCK_STATE_CONNECTED, ConnectState::Connected)
         } else {
-            0
+            (0, ConnectState::Idle)
         };
         Ok(Self {
             inner: Mutex::new(Some(backing)),
@@ -1052,7 +1270,7 @@ impl CoreSocketResource {
             arm_seq: AtomicU64::new(0),
             select_order: AtomicU64::new(0),
             id: std::sync::OnceLock::new(),
-            live_ids,
+            registry_index,
             armed,
             domain: init.domain,
             socktype: init.socktype,
@@ -1060,16 +1278,19 @@ impl CoreSocketResource {
             raw_fd,
             owner_pid: AtomicU64::new(init.owner_pid.0),
             open_count,
-            closed: AtomicBool::new(false),
-            read_state: AtomicU16::new(0),
-            write_state: AtomicU16::new(write_state),
-            selects: Mutex::new(Vec::new()),
-            requests: Mutex::new(CoreRequestQueues::default()),
-            monitors: Mutex::new(Vec::new()),
-            otp_opts: Mutex::new(init.otp_opts),
+            closed_flag: AtomicBool::new(false),
             from_fd: init.from_fd,
-            sendfile_source: Mutex::new(None),
-            connector: Mutex::new(None),
+            control: Mutex::new(SocketControlState {
+                requests: CoreRequestQueues::default(),
+                selects: Vec::new(),
+                monitors: Vec::new(),
+                connect_state,
+                sendfile_source: None,
+                otp_opts: init.otp_opts,
+                closed: false,
+                read_state: 0,
+                write_state,
+            }),
             counters: CoreSocketCounters::default(),
         })
     }
@@ -1078,6 +1299,13 @@ impl CoreSocketResource {
     #[must_use]
     pub fn raw_fd(&self) -> i32 {
         self.raw_fd
+    }
+
+    /// Base socket type (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`, ...) with
+    /// Linux/BSD `SOCK_NONBLOCK | SOCK_CLOEXEC` modifier bits masked off.
+    #[inline]
+    fn base_socktype(&self) -> i32 {
+        mask_socktype(self.socktype)
     }
 
     /// Returns the current controlling/owning process PID.
@@ -1089,7 +1317,7 @@ impl CoreSocketResource {
     /// Returns whether this socket has been closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed_flag.load(Ordering::Acquire)
     }
 
     /// Returns a snapshot of this socket's counters.
@@ -1098,8 +1326,45 @@ impl CoreSocketResource {
         self.counters.snapshot()
     }
 
+    fn control(&self) -> std::sync::MutexGuard<'_, SocketControlState> {
+        self.control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn link_pid(&self, pid: RawWord) {
+        if pid == RawWord::NIL || self.owner_pid() == pid {
+            return;
+        }
+        if let Some(&id) = self.id.get() {
+            self.registry_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .link_pid(pid, id);
+        }
+    }
+
+    fn unlink_if_unreferenced(&self, ctrl: &SocketControlState, pid: RawWord) {
+        if pid == RawWord::NIL || self.owner_pid() == pid {
+            return;
+        }
+        let still_used = ctrl.requests.references_pid(pid)
+            || ctrl.selects.iter().any(|w| w.caller_pid == pid)
+            || ctrl.monitors.iter().any(|&(p, _)| p == pid)
+            || matches!(
+                ctrl.connect_state,
+                ConnectState::Connecting { pid: p, .. } if p == pid
+            );
+        if !still_used && let Some(&id) = self.id.get() {
+            self.registry_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unlink_pid(pid, id);
+        }
+    }
+
     fn decrement_open_once(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
+        if !self.closed_flag.swap(true, Ordering::AcqRel) {
             let _ = self
                 .open_count
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
@@ -1109,52 +1374,60 @@ impl CoreSocketResource {
     }
 
     fn set_read_state(&self, bits: u16) {
-        self.read_state.fetch_or(bits, Ordering::AcqRel);
+        self.control().read_state |= bits;
     }
 
-    fn set_write_state(&self, bits: u16) {
-        self.write_state.fetch_or(bits, Ordering::AcqRel);
-    }
-
-    fn clear_write_state(&self, bits: u16) {
-        self.write_state.fetch_and(!bits, Ordering::AcqRel);
-    }
-
-    fn requests(&self) -> std::sync::MutexGuard<'_, CoreRequestQueues> {
-        self.requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn enter_request(
+        &self,
+        kind: CoreRequestKind,
+        pid: RawWord,
+        select_ref: u64,
+    ) -> requests::CoreRequestEntry {
+        let mut ctrl = self.control();
+        let entry = ctrl.requests.enter(kind, pid, select_ref);
+        // Only queued waiters need eager reverse-index linking here; immediate
+        // `Proceed` callers run on their own scheduler thread and link inside
+        // `push_select_locked` only if the operation actually blocks.
+        if matches!(entry, requests::CoreRequestEntry::Queued) {
+            self.link_pid(pid);
+        }
+        entry
     }
 
     /// Applies `change` to the request queues and arms the select it
-    /// activates before releasing them, so no cancel or close can see a turn
-    /// passed without its select. Returns `(result, armed, invalid_waiter)`
+    /// activates under the single `control` lock, so no cancel or close can see
+    /// a turn passed without its select. Returns `(result, armed, invalid_waiter)`
     /// where `invalid_waiter` is returned if an unowned poll target became
     /// invalid before `activated` could arm, so the caller wakes it cleanly.
     fn update_requests<R>(
         &self,
         change: impl FnOnce(&mut CoreRequestQueues) -> requests::CoreRequestChange<R>,
+        unlinked_candidates: impl FnOnce(&R) -> Vec<RawWord>,
     ) -> (R, bool, Option<CorePendingSelect>) {
-        let mut requests = self.requests();
-        let (result, activated) = change(&mut requests);
-        match activated {
+        let mut ctrl = self.control();
+        let (result, activated) = change(&mut ctrl.requests);
+        let out = match activated {
             Some(next) => {
-                if self.push_select(next) {
+                if self.push_select_locked(&mut ctrl, next, None) {
                     (result, true, None)
-                } else if !self.is_closed() {
+                } else if !ctrl.closed {
                     (result, false, Some(next))
                 } else {
                     (result, false, None)
                 }
             }
             None => (result, false, None),
+        };
+        for pid in unlinked_candidates(&out.0) {
+            self.unlink_if_unreferenced(&ctrl, pid);
         }
+        out
     }
 
     /// Marks the active request armed and pushes its select waiter under the
-    /// canonical `requests -> selects -> armed` lock order. Returns `false` if
-    /// the socket closed or its unowned descriptor invalidated concurrently so
-    /// callers do not arm a dead descriptor.
+    /// single `control` lock. Returns `false` if the socket closed or its
+    /// unowned descriptor invalidated concurrently so callers do not arm a
+    /// dead descriptor.
     fn register_select(&self, waiter: CorePendingSelect) -> bool {
         self.register_operation_select(waiter, None)
     }
@@ -1163,11 +1436,11 @@ impl CoreSocketResource {
     /// wait means for the socket (`accepting`, or `connecting` and its
     /// connector) together with the select, before the reactor can see it.
     fn register_operation_select(&self, waiter: CorePendingSelect, op: Option<CoreIoOp>) -> bool {
-        let mut requests = self.requests();
-        if self.is_closed() || !self.push_select_for(waiter, op) {
+        let mut ctrl = self.control();
+        if !self.push_select_locked(&mut ctrl, waiter, op) {
             return false;
         }
-        requests.mark_armed(waiter.select_ref);
+        ctrl.requests.mark_armed(waiter.select_ref);
         true
     }
 
@@ -1191,51 +1464,58 @@ impl CoreSocketResource {
         true
     }
 
-    fn push_select(&self, waiter: CorePendingSelect) -> bool {
-        self.push_select_for(waiter, None)
-    }
-
-    fn push_select_for(&self, waiter: CorePendingSelect, op: Option<CoreIoOp>) -> bool {
-        let mut guard = self
-            .selects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.is_closed() || self.raw_fd < 0 || !self.has_valid_poll_target() {
+    fn push_select_locked(
+        &self,
+        ctrl: &mut SocketControlState,
+        waiter: CorePendingSelect,
+        op: Option<CoreIoOp>,
+    ) -> bool {
+        if ctrl.closed || self.raw_fd < 0 {
+            return false;
+        }
+        if !self.has_valid_poll_target() {
+            #[cfg(target_os = "linux")]
+            if let Some(&id) = self.id.get()
+                && !ctrl.selects.is_empty()
+            {
+                self.armed.mark_dirty(id);
+            }
             return false;
         }
         match op {
-            Some(CoreIoOp::Accept) => self.set_read_state(ESOCK_STATE_ACCEPTING),
+            Some(CoreIoOp::Accept) => ctrl.read_state |= ESOCK_STATE_ACCEPTING,
             Some(CoreIoOp::Connect) => {
-                self.set_write_state(ESOCK_STATE_CONNECTING);
-                *self
-                    .connector
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((waiter.caller_pid, waiter.select_ref));
+                ctrl.write_state |= ESOCK_STATE_CONNECTING;
+                ctrl.connect_state = ConnectState::Connecting {
+                    pid: waiter.caller_pid,
+                    select_ref: waiter.select_ref,
+                    ready: false,
+                };
             }
             _ => {}
         }
         // OTP keeps SELECTED in the descriptor state once a select was issued.
         match waiter.interest {
-            CoreIoInterest::Read => self.set_read_state(ESOCK_STATE_SELECTED),
-            CoreIoInterest::Write => self.set_write_state(ESOCK_STATE_SELECTED),
+            CoreIoInterest::Read => ctrl.read_state |= ESOCK_STATE_SELECTED,
+            CoreIoInterest::Write => ctrl.write_state |= ESOCK_STATE_SELECTED,
             CoreIoInterest::ReadWrite => {
-                self.set_read_state(ESOCK_STATE_SELECTED);
-                self.set_write_state(ESOCK_STATE_SELECTED);
+                ctrl.read_state |= ESOCK_STATE_SELECTED;
+                ctrl.write_state |= ESOCK_STATE_SELECTED;
             }
         }
-        guard.retain(|w| w.select_ref != waiter.select_ref);
-        guard.push(waiter);
+        self.link_pid(waiter.caller_pid);
+        ctrl.selects.retain(|w| w.select_ref != waiter.select_ref);
+        ctrl.selects.push(waiter);
         self.select_order.store(
             CORE_SELECT_ORDER.fetch_add(1, Ordering::Relaxed),
             Ordering::Release,
         );
-        self.sync_armed(&guard);
+        self.sync_armed(&ctrl.selects);
         true
     }
 
     /// Records whether this socket has a pending select, for the reactor.
-    /// Called with the `selects` lock held, after each change to `selects`.
+    /// Called with `control` held, after each change to `control.selects`.
     fn sync_armed(&self, selects: &[CorePendingSelect]) {
         let mut bits = 0u8;
         for w in selects {
@@ -1252,23 +1532,62 @@ impl CoreSocketResource {
         let Some(&id) = self.id.get() else {
             return;
         };
-        let mut armed = self
-            .armed
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if selects.is_empty() {
-            armed.remove(&id);
-        } else {
-            armed.insert(id);
-        }
+        self.armed.set_armed(id, !selects.is_empty());
     }
 
-    fn close_and_take_waiters(&self) -> (bool, Vec<CorePendingSelect>, Vec<(RawWord, u64)>) {
-        // Mark closed before taking `requests` and `selects` so any concurrent
-        // `register_select` / `push_select` either lands before our drain (and
-        // gets aborted below) or observes `is_closed()` and refuses to arm.
-        self.decrement_open_once();
+    fn close_and_take_waiters(&self) -> CloseWaiters {
+        // Mark closed under `control` first so any concurrent `register_select`,
+        // `monitor_socket`, or `nif_connect` either lands before our drain (and
+        // gets aborted below) or observes `ctrl.closed` and refuses to arm.
+        let (use_reg, states, pending_selects, pending_monitors, taken_sendfile, participant_pids) = {
+            let mut ctrl = self.control();
+            ctrl.closed = true;
+            self.decrement_open_once();
+            let use_reg = ctrl.otp_opts.use_registry;
+            let closed_bits = ESOCK_STATE_CLOSING | ESOCK_STATE_CLOSED;
+            let states = (
+                ctrl.read_state | closed_bits,
+                ctrl.write_state | closed_bits,
+            );
+            let mut participant_pids = Vec::new();
+            ctrl.requests.participant_pids(&mut participant_pids);
+            for w in &ctrl.selects {
+                if w.caller_pid != RawWord::NIL {
+                    participant_pids.push(w.caller_pid);
+                }
+            }
+            for &(obs, _) in &ctrl.monitors {
+                if obs != RawWord::NIL {
+                    participant_pids.push(obs);
+                }
+            }
+            if let ConnectState::Connecting { pid, .. } = ctrl.connect_state
+                && pid != RawWord::NIL
+            {
+                participant_pids.push(pid);
+            }
+            ctrl.connect_state = ConnectState::Idle;
+            let mut taken_selects = core::mem::take(&mut ctrl.selects);
+            self.sync_armed(&ctrl.selects);
+            for requestor in ctrl.requests.take_waiting() {
+                if !taken_selects
+                    .iter()
+                    .any(|s| s.select_ref == requestor.select_ref)
+                {
+                    taken_selects.push(requestor);
+                }
+            }
+            let taken_monitors = core::mem::take(&mut ctrl.monitors);
+            let taken_sendfile = ctrl.sendfile_source.take();
+            (
+                use_reg,
+                states,
+                taken_selects,
+                taken_monitors,
+                taken_sendfile,
+                participant_pids,
+            )
+        };
         #[cfg(unix)]
         let taken_poll_fd = {
             let mut p_guard = self
@@ -1284,42 +1603,29 @@ impl CoreSocketResource {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.take()
         };
-        let pending_selects = self.take_all_waiters();
-        let pending_monitors = {
-            let mut m_guard = self
-                .monitors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            core::mem::take(&mut *m_guard)
-        };
-        let taken_sendfile = self
-            .sendfile_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
         let was_open = taken.is_some();
         #[cfg(unix)]
         drop(taken_poll_fd);
         drop(taken_sendfile);
         drop(taken);
-        (was_open, pending_selects, pending_monitors)
+        CloseWaiters {
+            was_open,
+            use_reg,
+            states,
+            selects: pending_selects,
+            monitors: pending_monitors,
+            participant_pids,
+        }
     }
 
     /// Empties the select list and every request queue, returning each
     /// waiter to abort: armed selects, requestors whose select already fired,
     /// and requestors waiting their turn.
     fn take_all_waiters(&self) -> Vec<CorePendingSelect> {
-        let mut req_guard = self.requests();
-        let mut taken_selects = {
-            let mut s_guard = self
-                .selects
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let taken = core::mem::take(&mut *s_guard);
-            self.sync_armed(&s_guard);
-            taken
-        };
-        for requestor in req_guard.take_waiting() {
+        let mut ctrl = self.control();
+        let mut taken_selects = core::mem::take(&mut ctrl.selects);
+        self.sync_armed(&ctrl.selects);
+        for requestor in ctrl.requests.take_waiting() {
             if !taken_selects
                 .iter()
                 .any(|s| s.select_ref == requestor.select_ref)
@@ -1332,22 +1638,59 @@ impl CoreSocketResource {
 
     /// Closes and drops the underlying socket backing strictly outside the mutex guard (Guardrail #11).
     pub fn close_socket(&self) -> bool {
-        let (was_open, _selects, _monitors) = self.close_and_take_waiters();
-        was_open
+        self.close_and_take_waiters().was_open
     }
+}
+
+struct CloseWaiters {
+    was_open: bool,
+    use_reg: bool,
+    states: (u16, u16),
+    selects: Vec<CorePendingSelect>,
+    monitors: Vec<(RawWord, u64)>,
+    participant_pids: Vec<RawWord>,
 }
 
 impl Drop for CoreSocketResource {
     fn drop(&mut self) {
         self.interest_bits.store(0, Ordering::Release);
+        let ctrl = self
+            .control
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ctrl.closed = true;
+        let mut pids = Vec::new();
+        ctrl.requests.participant_pids(&mut pids);
+        for w in &ctrl.selects {
+            if w.caller_pid != RawWord::NIL {
+                pids.push(w.caller_pid);
+            }
+        }
+        for &(obs, _) in &ctrl.monitors {
+            if obs != RawWord::NIL {
+                pids.push(obs);
+            }
+        }
+        if let ConnectState::Connecting { pid, .. } = ctrl.connect_state
+            && pid != RawWord::NIL
+        {
+            pids.push(pid);
+        }
+        let taken_sendfile = ctrl.sendfile_source.take();
         if let Some(&id) = self.id.get() {
-            self.live_ids
+            let mut idx = self
+                .registry_index
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(id.slot_idx, id.generation));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = idx.remove_live(id);
+            for pid in pids {
+                idx.unlink_pid(pid, id);
+            }
+            drop(idx);
             self.armed.remove(id);
         }
         self.decrement_open_once();
+        drop(taken_sendfile);
         #[cfg(unix)]
         {
             let _ = self
@@ -1389,18 +1732,14 @@ struct ClosedCoreSocketInfo {
 }
 
 impl ClosedCoreSocketInfo {
-    fn of(res: &CoreSocketResource, use_registry: bool) -> Self {
-        let closed = ESOCK_STATE_CLOSING | ESOCK_STATE_CLOSED;
+    fn of(res: &CoreSocketResource, use_registry: bool, states: (u16, u16)) -> Self {
         Self {
             domain: res.domain,
             socktype: res.socktype,
             protocol: res.protocol,
             use_registry,
             counters: res.snapshot_counters(),
-            states: (
-                res.read_state.load(Ordering::Acquire) | closed,
-                res.write_state.load(Ordering::Acquire) | closed,
-            ),
+            states,
             from_fd: res.from_fd,
         }
     }
@@ -1657,7 +1996,7 @@ pub struct CoreSocketRegistry {
     debug: AtomicBool,
     socket_debug: AtomicBool,
     net_debug: AtomicBool,
-    live_ids: LiveSocketMap,
+    registry_index: SocketRegistryIndex,
     armed: ArmedSockets,
     sink: RwLock<Option<CoreSocketSignalSink>>,
     liveness: RwLock<Option<CoreProcessLiveness>>,
@@ -1687,7 +2026,7 @@ impl CoreSocketRegistry {
             debug: AtomicBool::new(false),
             socket_debug: AtomicBool::new(false),
             net_debug: AtomicBool::new(false),
-            live_ids: Arc::new(Mutex::new(HashMap::new())),
+            registry_index: Arc::new(Mutex::new(SocketRegistryIndexInner::default())),
             armed: ArmedSockets::default(),
             sink: RwLock::new(None),
             liveness: RwLock::new(None),
@@ -2108,7 +2447,7 @@ impl CoreSocketRegistry {
             backing,
             init,
             Arc::clone(&self.open_count),
-            Arc::clone(&self.live_ids),
+            Arc::clone(&self.registry_index),
             self.armed.clone(),
         )?);
         self.open_count.fetch_add(1, Ordering::Relaxed);
@@ -2120,11 +2459,11 @@ impl CoreSocketRegistry {
         let cold = self.table.alloc_resource_immediate_drop(slot);
         let id = cold.id();
         let _ = res.id.set(id);
-        let mut guard = self
-            .live_ids
+        let mut idx = self
+            .registry_index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert((id.slot_idx, id.generation), (id, owner_pid));
+        idx.insert_live(id, owner_pid);
         Ok(cold)
     }
 
@@ -2190,37 +2529,98 @@ impl CoreSocketRegistry {
         transitioned
     }
 
-    fn update_owner(&self, id: ColdHandleId, new_owner: RawWord) {
-        if let Some(arc) = self.get_socket(id) {
-            arc.owner_pid.store(new_owner.0, Ordering::Release);
-            let mut guard = self
-                .live_ids
+    /// Transfers socket ownership under the socket control and reverse-index
+    /// locks and re-checks `is_process_alive(new_owner)` *after* registration
+    /// so a concurrent exit of `new_owner` cannot orphan the socket.
+    ///
+    /// Returns `Err("closed")` if the socket is closed or `Err("not_owner")`
+    /// if `caller_pid` is not the current controller.
+    fn transfer_owner(
+        &self,
+        id: ColdHandleId,
+        caller_pid: RawWord,
+        new_owner: RawWord,
+    ) -> Result<(), &'static str> {
+        let Some(arc) = self.get_socket(id) else {
+            return Err("closed");
+        };
+        let registered = {
+            let ctrl = arc.control();
+            if ctrl.closed {
+                return Err("closed");
+            }
+            let old_owner = arc.owner_pid();
+            if old_owner != RawWord::NIL && caller_pid != old_owner {
+                return Err("not_owner");
+            }
+            let mut old_referenced = false;
+            if old_owner != RawWord::NIL && old_owner != new_owner {
+                let mut pids = Vec::new();
+                ctrl.requests.participant_pids(&mut pids);
+                old_referenced = pids.contains(&old_owner)
+                    || ctrl.selects.iter().any(|w| w.caller_pid == old_owner)
+                    || ctrl.monitors.iter().any(|&(obs, _)| obs == old_owner)
+                    || matches!(
+                        ctrl.connect_state,
+                        ConnectState::Connecting { pid, .. } if pid == old_owner
+                    );
+            }
+            let mut idx = self
+                .registry_index
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((_, slot)) = guard.get_mut(&(id.slot_idx, id.generation)) {
+            if let Some((_, slot)) = idx.live_ids.get_mut(&(id.slot_idx, id.generation)) {
                 *slot = new_owner;
+                arc.owner_pid.store(new_owner.0, Ordering::Release);
+                idx.link_pid(new_owner, id);
+                if old_owner != new_owner && !old_referenced {
+                    idx.unlink_pid(old_owner, id);
+                }
+                true
+            } else {
+                false
             }
+        };
+        drop(arc);
+        if registered && !self.is_process_alive(new_owner) {
+            // OTP: `esock_setopt_otp_ctrl_proc` fails to monitor a dead
+            // controller and closes the descriptor, as on controller exit.
+            let _ = self.retire_socket(id);
         }
+        Ok(())
     }
 
     fn retire_socket_with_reason(&self, id: ColdHandleId, down_reason: &'static str) -> bool {
         {
-            let mut guard = self
-                .live_ids
+            let mut idx = self
+                .registry_index
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.remove(&(id.slot_idx, id.generation));
+            let _ = idx.remove_live(id);
         }
         let mut notes = Vec::new();
         let mut retired = false;
+        let mut had_selects = false;
         if let Some(arc) = self.get_socket(id) {
-            let use_reg = arc
-                .otp_opts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .use_registry;
-            let (was_open, selects, monitors) = arc.close_and_take_waiters();
-            let info = ClosedCoreSocketInfo::of(&arc, use_reg);
+            let CloseWaiters {
+                was_open,
+                use_reg,
+                states,
+                selects,
+                monitors,
+                participant_pids,
+            } = arc.close_and_take_waiters();
+            had_selects = !selects.is_empty();
+            if !participant_pids.is_empty() {
+                let mut idx = self
+                    .registry_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for pid in participant_pids {
+                    idx.unlink_pid(pid, id);
+                }
+            }
+            let info = ClosedCoreSocketInfo::of(&arc, use_reg, states);
             drop(arc);
             retired = self.transition_slot_to_closed(id, info) || was_open;
             if was_open && use_reg {
@@ -2247,7 +2647,9 @@ impl CoreSocketRegistry {
                 });
             }
         }
-        self.wake_reactor();
+        if retired || had_selects {
+            self.wake_reactor();
+        }
         self.emit_notifications(&notes);
         retired
     }
@@ -2261,14 +2663,12 @@ impl CoreSocketRegistry {
     pub fn monitor_socket(&self, id: ColdHandleId, observer_pid: RawWord, mon_ref: u64) -> bool {
         if let Some(arc) = self.get_socket(id) {
             let registered = {
-                let mut m_guard = arc
-                    .monitors
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if arc.is_closed() {
+                let mut ctrl = arc.control();
+                if ctrl.closed {
                     false
                 } else {
-                    m_guard.push((observer_pid, mon_ref));
+                    ctrl.monitors.push((observer_pid, mon_ref));
+                    arc.link_pid(observer_pid);
                     true
                 }
             };
@@ -2290,13 +2690,22 @@ impl CoreSocketRegistry {
         let Some(arc) = self.get_socket(id) else {
             return false;
         };
-        let mut m_guard = arc
-            .monitors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = m_guard.len();
-        m_guard.retain(|&(_, r)| r != mon_ref);
-        m_guard.len() != before
+        let mut ctrl = arc.control();
+        let mut removed_pid = None;
+        ctrl.monitors.retain(|&(obs, r)| {
+            if r == mon_ref {
+                removed_pid = Some(obs);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(obs) = removed_pid {
+            arc.unlink_if_unreferenced(&ctrl, obs);
+            true
+        } else {
+            false
+        }
     }
 
     /// Fires `{'$socket', {'$socket', Sock}, select, SelectRef}` notifications for pending
@@ -2306,13 +2715,10 @@ impl CoreSocketRegistry {
             return 0;
         };
         let ready = {
-            let mut s_guard = arc
-                .selects
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ctrl = arc.control();
             let mut matched = Vec::new();
             let mut kept = Vec::new();
-            for w in s_guard.drain(..) {
+            for w in ctrl.selects.drain(..) {
                 let matches = matches!(
                     (interest, w.interest),
                     (CoreIoInterest::ReadWrite, _)
@@ -2326,8 +2732,17 @@ impl CoreSocketRegistry {
                     kept.push(w);
                 }
             }
-            *s_guard = kept;
-            arc.sync_armed(&s_guard);
+            ctrl.selects = kept;
+            if let ConnectState::Connecting {
+                select_ref,
+                ref mut ready,
+                ..
+            } = ctrl.connect_state
+                && matched.iter().any(|w| w.select_ref == select_ref)
+            {
+                *ready = true;
+            }
+            arc.sync_armed(&ctrl.selects);
             matched
         };
         let notes: Vec<CoreSocketNotification> = ready
@@ -2362,57 +2777,62 @@ impl CoreSocketRegistry {
         let Some(arc) = self.get_socket(id) else {
             return CoreCancel::NotFound;
         };
-        // Acquire `requests` before `selects` (canonical `requests -> selects -> armed` order)
-        // so no concurrent `register_select` can interleave between removing `select_ref` and
-        // cancelling or promoting the next queued requestor.
-        let (outcome, changed, invalid_waiter) = {
-            let mut req_guard = arc.requests();
-            let (outcome, activated) = req_guard.cancel(scope, select_ref);
-            let mut s_guard = arc
-                .selects
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let before = s_guard.len();
+        let (outcome, changed, activated_armed, invalid_waiter) = {
+            let mut ctrl = arc.control();
+            let (outcome, activated) = ctrl.requests.cancel(scope, select_ref);
+            let before = ctrl.selects.len();
+            let mut removed_select_pid = None;
             // A scoped cancel stops an armed select only when it is the
             // caller's current request of the stated class.
-            if scope.is_none() || matches!(outcome, CoreRequestCancel::Current) {
-                s_guard.retain(|w| w.select_ref != select_ref);
-            }
-            let changed = s_guard.len() != before;
-            let mut invalid_waiter = None;
-            if let Some(next) = activated
-                && !arc.is_closed()
-            {
-                if arc.has_valid_poll_target() {
-                    match next.interest {
-                        CoreIoInterest::Read => arc.set_read_state(ESOCK_STATE_SELECTED),
-                        CoreIoInterest::Write => arc.set_write_state(ESOCK_STATE_SELECTED),
-                        CoreIoInterest::ReadWrite => {
-                            arc.set_read_state(ESOCK_STATE_SELECTED);
-                            arc.set_write_state(ESOCK_STATE_SELECTED);
-                        }
+            if scope.is_none() || matches!(outcome, CoreRequestCancel::Current(_)) {
+                ctrl.selects.retain(|w| {
+                    if w.select_ref == select_ref {
+                        removed_select_pid = Some(w.caller_pid);
+                        false
+                    } else {
+                        true
                     }
-                    s_guard.retain(|w| w.select_ref != next.select_ref);
-                    s_guard.push(next);
-                    arc.select_order.store(
-                        CORE_SELECT_ORDER.fetch_add(1, Ordering::Relaxed),
-                        Ordering::Release,
-                    );
-                } else {
+                });
+            }
+            let changed = ctrl.selects.len() != before;
+            let mut activated_armed = false;
+            let mut invalid_waiter = None;
+            if let Some(next) = activated {
+                if arc.push_select_locked(&mut ctrl, next, None) {
+                    activated_armed = true;
+                } else if !ctrl.closed {
                     invalid_waiter = Some(next);
                 }
             }
-            arc.sync_armed(&s_guard);
-            (outcome, changed, invalid_waiter)
+            if !activated_armed {
+                arc.sync_armed(&ctrl.selects);
+            }
+            // OTP `essio_cancel_accept_current`: the socket stops accepting once no
+            // acceptor is left.
+            if scope.is_some_and(|(kind, _)| kind == CoreRequestKind::Acceptor)
+                && ctrl.requests.counts().2 == 0
+            {
+                ctrl.read_state &= !ESOCK_STATE_ACCEPTING;
+            }
+            let outcome_pid = match outcome {
+                CoreRequestCancel::Current(p) | CoreRequestCancel::Unqueued(p) => Some(p),
+                CoreRequestCancel::NotFound => None,
+            };
+            for candidate in [outcome_pid, removed_select_pid].into_iter().flatten() {
+                arc.unlink_if_unreferenced(&ctrl, candidate);
+            }
+            (outcome, changed, activated_armed, invalid_waiter)
         };
         drop(arc);
         let cancelled = match outcome {
-            CoreRequestCancel::Unqueued => CoreCancel::Cancelled,
+            CoreRequestCancel::Unqueued(_) => CoreCancel::Cancelled,
             _ if changed => CoreCancel::Cancelled,
-            CoreRequestCancel::Current => CoreCancel::SelectSent,
+            CoreRequestCancel::Current(_) => CoreCancel::SelectSent,
             CoreRequestCancel::NotFound => CoreCancel::NotFound,
         };
-        self.wake_reactor();
+        if changed || activated_armed {
+            self.wake_reactor();
+        }
         if let Some(w) = invalid_waiter {
             self.emit_notifications(&[CoreSocketNotification::Select {
                 target_pid: w.caller_pid,
@@ -2425,114 +2845,93 @@ impl CoreSocketRegistry {
 
     /// Closes all sockets owned by `dead_pid` and scrubs dead select/monitor registrations,
     /// releasing internal locks before closing OS fds or emitting notifications (`Guardrail #11`).
+    ///
+    /// Returns in `O(1)` with `0` socket locks and `0` reactor wakeups when `dead_pid` holds
+    /// no socket ownership, waits, monitors, or pending connects.
     pub fn on_process_exit(&self, dead_pid: RawWord) -> usize {
         if dead_pid == RawWord::NIL {
             return 0;
         }
-        let (owned_ids, other_ids) = {
-            let mut guard = self
-                .live_ids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut owned = Vec::new();
-            let mut other = Vec::new();
-            for &(id, owner) in guard.values() {
-                if owner == dead_pid {
-                    owned.push(id);
-                } else {
-                    other.push(id);
-                }
-            }
-            for id in &owned {
-                guard.remove(&(id.slot_idx, id.generation));
-            }
-            (owned, other)
+        let Some((owned_ids, other_ids)) = self
+            .registry_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_pid_sockets(dead_pid)
+        else {
+            return 0;
         };
+        if owned_ids.is_empty() && other_ids.is_empty() {
+            return 0;
+        }
 
         let mut notes = Vec::new();
+        let mut wake_needed = false;
         for id in other_ids {
             if let Some(arc) = self.get_socket(id) {
-                {
-                    let mut requests = arc.requests();
-                    let activated = requests.drop_pid(dead_pid);
-                    // OTP `essio_down`: with no acceptor left the socket stops
-                    // accepting.
-                    if requests.counts().2 == 0 {
-                        arc.read_state
-                            .fetch_and(!ESOCK_STATE_ACCEPTING, Ordering::AcqRel);
-                    }
-                    let mut s_guard = arc
-                        .selects
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    s_guard.retain(|w| w.caller_pid != dead_pid);
-                    if !arc.is_closed() {
-                        if arc.has_valid_poll_target() {
-                            let mut any_activated = false;
-                            for next in activated {
-                                any_activated = true;
-                                match next.interest {
-                                    CoreIoInterest::Read => {
-                                        arc.set_read_state(ESOCK_STATE_SELECTED);
-                                    }
-                                    CoreIoInterest::Write => {
-                                        arc.set_write_state(ESOCK_STATE_SELECTED);
-                                    }
-                                    CoreIoInterest::ReadWrite => {
-                                        arc.set_read_state(ESOCK_STATE_SELECTED);
-                                        arc.set_write_state(ESOCK_STATE_SELECTED);
-                                    }
-                                }
-                                s_guard.retain(|w| w.select_ref != next.select_ref);
-                                s_guard.push(next);
-                            }
-                            if any_activated {
-                                arc.select_order.store(
-                                    CORE_SELECT_ORDER.fetch_add(1, Ordering::Relaxed),
-                                    Ordering::Release,
-                                );
-                            }
+                let mut ctrl = arc.control();
+                let activated = ctrl.requests.drop_pid(dead_pid);
+                // OTP `essio_down`: with no acceptor left the socket stops accepting.
+                if ctrl.requests.counts().2 == 0 {
+                    ctrl.read_state &= !ESOCK_STATE_ACCEPTING;
+                }
+                let before_selects = ctrl.selects.len();
+                ctrl.selects.retain(|w| w.caller_pid != dead_pid);
+                let mut any_activated = false;
+                if !ctrl.closed {
+                    for next in activated {
+                        if arc.push_select_locked(&mut ctrl, next, None) {
+                            any_activated = true;
                         } else {
-                            for next in activated {
-                                notes.push(CoreSocketNotification::Select {
-                                    target_pid: next.caller_pid,
-                                    sock: id,
-                                    select_ref: next.select_ref,
-                                });
-                            }
+                            notes.push(CoreSocketNotification::Select {
+                                target_pid: next.caller_pid,
+                                sock: id,
+                                select_ref: next.select_ref,
+                            });
                         }
                     }
-                    arc.sync_armed(&s_guard);
                 }
-                {
-                    let mut m_guard = arc
-                        .monitors
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    m_guard.retain(|&(obs, _)| obs != dead_pid);
+                let selects_changed = ctrl.selects.len() != before_selects || any_activated;
+                if selects_changed {
+                    arc.sync_armed(&ctrl.selects);
+                    wake_needed = true;
                 }
+                ctrl.monitors.retain(|&(obs, _)| obs != dead_pid);
                 // OTP `essio_down`: a dead connector's connect is forgotten.
-                if arc
-                    .connector
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take_if(|(pid, _)| *pid == dead_pid)
-                    .is_some()
-                {
-                    arc.clear_write_state(ESOCK_STATE_CONNECTING);
+                if matches!(
+                    ctrl.connect_state,
+                    ConnectState::Connecting { pid, .. } if pid == dead_pid
+                ) {
+                    ctrl.connect_state = ConnectState::Idle;
+                    ctrl.write_state &= !ESOCK_STATE_CONNECTING;
                 }
             }
         }
         let mut closed_count = 0usize;
         for id in owned_ids {
             if let Some(arc) = self.get_socket(id) {
-                let use_reg = arc
-                    .otp_opts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .use_registry;
-                let (was_open, selects, monitors) = arc.close_and_take_waiters();
-                let info = ClosedCoreSocketInfo::of(&arc, use_reg);
+                let CloseWaiters {
+                    was_open,
+                    use_reg,
+                    states,
+                    selects,
+                    monitors,
+                    participant_pids,
+                } = arc.close_and_take_waiters();
+                if !selects.is_empty() || was_open {
+                    wake_needed = true;
+                }
+                if !participant_pids.is_empty() {
+                    let mut idx = self
+                        .registry_index
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for pid in participant_pids {
+                        if pid != dead_pid {
+                            idx.unlink_pid(pid, id);
+                        }
+                    }
+                }
+                let info = ClosedCoreSocketInfo::of(&arc, use_reg, states);
                 drop(arc);
                 // Later calls on any live handle answer `{error, closed}`, and GC sweeps
                 // `ClosedCoreSocketInfo` when the last `ColdRef` drops.
@@ -2568,25 +2967,24 @@ impl CoreSocketRegistry {
                 }
             }
         }
-        self.wake_reactor();
+        if wake_needed {
+            self.wake_reactor();
+        }
         self.emit_notifications(&notes);
         closed_count
     }
+
     #[cfg(unix)]
     fn disarm_stolen_poll(&self, id: ColdHandleId, observed_seq: u64) {
         let Some(arc) = self.get_socket(id) else {
             self.armed.remove(id);
             return;
         };
-        let guard = arc
-            .selects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ctrl = arc.control();
         if arc.arm_seq.load(Ordering::Acquire) == observed_seq {
             arc.interest_bits.store(0, Ordering::Release);
             arc.armed.remove(id);
         }
-        drop(guard);
     }
 
     #[cfg(unix)]
@@ -2617,16 +3015,16 @@ impl CoreSocketRegistry {
             self.armed.remove(id);
             return;
         };
-        *arc.poll_fd
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let drained = {
-            let mut guard = arc
-                .selects
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let taken = core::mem::take(&mut *guard);
-            arc.sync_armed(&guard);
+            let mut ctrl = arc.control();
+            #[cfg(unix)]
+            {
+                *arc.poll_fd
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+            let taken = core::mem::take(&mut ctrl.selects);
+            arc.sync_armed(&ctrl.selects);
             taken
         };
         let notes: Vec<CoreSocketNotification> = drained
@@ -2704,29 +3102,45 @@ fn run_core_socket_reactor(
 ) {
     const WAKE_TOKEN: u64 = CORE_REACTOR_WAKE_TOKEN;
 
-    struct DesiredWatch {
-        id: ColdHandleId,
-        seq: u64,
-        select_order: u64,
-        epoll_fd: i32,
-        fd: PollTargetFd,
-        events: u32,
-    }
-
     struct RegisteredWatch {
         id: ColdHandleId,
+        logical_fd: i32,
+        seq: u64,
+        select_order: u64,
         fd: PollTargetFd,
         events: u32,
         token: u64,
     }
 
+    let unregister_epoll_fd = |epoll_fd: i32,
+                               poller: &crate::net::raw_sockopt::EpollPoller,
+                               registered: &mut HashMap<i32, RegisteredWatch>,
+                               id_to_epoll: &mut HashMap<ColdHandleId, i32>,
+                               logical_to_id: &mut HashMap<i32, ColdHandleId>,
+                               token_to_fd: &mut HashMap<u64, i32>,
+                               need_rebuild_poller: &mut bool| {
+        if let Some(watch) = registered.remove(&epoll_fd) {
+            if id_to_epoll.get(&watch.id) == Some(&epoll_fd) {
+                id_to_epoll.remove(&watch.id);
+            }
+            if logical_to_id.get(&watch.logical_fd) == Some(&watch.id) {
+                logical_to_id.remove(&watch.logical_fd);
+            }
+            token_to_fd.remove(&watch.token);
+            if poller.delete(epoll_fd).is_err() {
+                *need_rebuild_poller = true;
+            }
+            drop(watch.fd);
+        }
+    };
+
     let mut drain_buf = [0u8; 64];
-    let mut desired_by_logical: HashMap<i32, DesiredWatch> = HashMap::new();
-    let mut desired_by_epoll: HashMap<i32, DesiredWatch> = HashMap::new();
     let mut superseded: Vec<(ColdHandleId, u64)> = Vec::new();
     let mut stale_fds: Vec<i32> = Vec::new();
     let mut invalid_disarms: Vec<ColdHandleId> = Vec::new();
     let mut registered: HashMap<i32, RegisteredWatch> = HashMap::new();
+    let mut id_to_epoll: HashMap<ColdHandleId, i32> = HashMap::new();
+    let mut logical_to_id: HashMap<i32, ColdHandleId> = HashMap::new();
     let mut token_to_fd: HashMap<u64, i32> = HashMap::new();
     let mut ready_events: Vec<crate::net::raw_sockopt::EpollReadyEvent> = Vec::new();
     let mut next_token: u64 = 1;
@@ -2739,23 +3153,34 @@ fn run_core_socket_reactor(
         }
         while matches!(rustix::io::read(&rx_fd, &mut drain_buf), Ok(n) if n > 0) {}
         // Dekker ordering: clear `wake_pending` with `SeqCst` AFTER draining `rx_fd` and
-        // BEFORE snapshotting `reg.armed.ids()`, paired with `swap(true, SeqCst)` in
-        // `wake_reactor` AFTER `armed.insert(id)`, so no newly-armed socket can be missed.
+        // BEFORE draining `reg.armed.take_dirty()`, paired with `swap(true, SeqCst)` in
+        // `wake_reactor` AFTER `armed.set_armed(...)`, so no newly-armed socket can be missed.
         wake_pending.store(false, Ordering::SeqCst);
         if stop.load(Ordering::Acquire) {
             break;
         }
 
-        desired_by_logical.clear();
-        desired_by_epoll.clear();
+        let mut need_rebuild_poller = core::mem::take(&mut force_rebuild_poller);
         superseded.clear();
         invalid_disarms.clear();
         {
             let Some(reg) = weak_reg.upgrade() else {
                 break;
             };
-            for id in reg.armed.ids() {
+            let dirty_ids = reg.armed.take_dirty();
+            for id in dirty_ids {
                 let Some(arc) = reg.get_socket(id) else {
+                    if let Some(old_fd) = id_to_epoll.get(&id).copied() {
+                        unregister_epoll_fd(
+                            old_fd,
+                            &poller,
+                            &mut registered,
+                            &mut id_to_epoll,
+                            &mut logical_to_id,
+                            &mut token_to_fd,
+                            &mut need_rebuild_poller,
+                        );
+                    }
                     reg.armed.remove(id);
                     continue;
                 };
@@ -2763,6 +3188,17 @@ fn run_core_socket_reactor(
                 let select_order = arc.select_order.load(Ordering::Acquire);
                 let bits = arc.interest_bits.load(Ordering::Acquire);
                 if bits == 0 || arc.is_closed() {
+                    if let Some(old_fd) = id_to_epoll.get(&id).copied() {
+                        unregister_epoll_fd(
+                            old_fd,
+                            &poller,
+                            &mut registered,
+                            &mut id_to_epoll,
+                            &mut logical_to_id,
+                            &mut token_to_fd,
+                            &mut need_rebuild_poller,
+                        );
+                    }
                     continue;
                 }
                 let mut events: u32 = 0;
@@ -2772,6 +3208,35 @@ fn run_core_socket_reactor(
                 if (bits & INTEREST_WRITE) != 0 {
                     events |= libc::EPOLLOUT as u32;
                 }
+
+                // Fast path: socket is already registered in `epoll`; only call `EPOLL_CTL_MOD`
+                // if its interest mask actually changed.
+                if let Some(&existing_fd) = id_to_epoll.get(&id)
+                    && let Some(watch) = registered.get_mut(&existing_fd)
+                    && watch.id == id
+                {
+                    watch.seq = seq;
+                    watch.select_order = select_order;
+                    if watch.events != events {
+                        if poller.modify(existing_fd, events, watch.token).is_ok() {
+                            watch.events = events;
+                        } else {
+                            unregister_epoll_fd(
+                                existing_fd,
+                                &poller,
+                                &mut registered,
+                                &mut id_to_epoll,
+                                &mut logical_to_id,
+                                &mut token_to_fd,
+                                &mut need_rebuild_poller,
+                            );
+                            need_rebuild_poller = true;
+                            invalid_disarms.push(id);
+                        }
+                    }
+                    continue;
+                }
+
                 let poll_fd = arc
                     .poll_fd
                     .lock()
@@ -2788,101 +3253,57 @@ fn run_core_socket_reactor(
                 // `erl_check_io.c:1312` does.
                 let logical_fd = arc.raw_fd;
                 let epoll_fd = fd.raw_fd();
-                let cand = DesiredWatch {
-                    id,
-                    seq,
-                    select_order,
-                    epoll_fd,
-                    fd,
-                    events,
-                };
-                match desired_by_logical.entry(logical_fd) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(cand);
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        if cand.select_order >= slot.get().select_order {
-                            let old = slot.insert(cand);
-                            superseded.push((old.id, old.seq));
-                        } else {
-                            superseded.push((cand.id, cand.seq));
-                        }
-                    }
-                }
-            }
-            for (_, want) in desired_by_logical.drain() {
-                match desired_by_epoll.entry(want.epoll_fd) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(want);
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        // A collision across distinct `logical_fd`s can only occur when a
-                        // closed unowned ordinal was reused by another socket's `Owned`
-                        // polling duplicate; keep the `Owned` (or newer) watch and fail the
-                        // dead unowned handle.
-                        let replace = match (want.fd.is_owned(), slot.get().fd.is_owned()) {
-                            (true, false) => true,
-                            (false, true) => false,
-                            _ => want.select_order >= slot.get().select_order,
-                        };
-                        if replace {
-                            let old = slot.insert(want);
-                            invalid_disarms.push(old.id);
-                        } else {
-                            invalid_disarms.push(want.id);
-                        }
-                    }
-                }
-            }
-            for (old_id, old_seq) in superseded.drain(..) {
-                reg.disarm_stolen_poll(old_id, old_seq);
-            }
-            for bad_id in invalid_disarms.drain(..) {
-                reg.fail_and_wake_invalid_poll(bad_id);
-            }
-        }
 
-        let mut need_rebuild_poller = core::mem::take(&mut force_rebuild_poller);
-
-        // Pass A: delete disarmed or replaced `ColdHandleId` entries from `epfd` BEFORE
-        // dropping `PollTargetFd::Owned(Arc<OwnedFd>)` or adding a replacement `epoll_fd`.
-        stale_fds.clear();
-        for (&epoll_fd, watch) in &registered {
-            if !desired_by_epoll.get(&epoll_fd).is_some_and(|w| {
-                w.id == watch.id && w.fd.expected_inode() == watch.fd.expected_inode()
-            }) {
-                stale_fds.push(epoll_fd);
-            }
-        }
-        for epoll_fd in stale_fds.drain(..) {
-            if let Some(watch) = registered.remove(&epoll_fd) {
-                token_to_fd.remove(&watch.token);
-                if poller.delete(epoll_fd).is_err() {
-                    need_rebuild_poller = true;
-                }
-                drop(watch.fd);
-            }
-        }
-
-        // Pass B: update changed interest masks with `EPOLL_CTL_MOD` (never falling back
-        // to `EPOLL_CTL_ADD` on `ENOENT`/`EBADF` so recycled fds are never attached) and
-        // register newly armed `ColdHandleId` handles once via `add_core_watch_checked`.
-        for (epoll_fd, want) in desired_by_epoll.drain() {
-            if let Some(watch) = registered.get_mut(&epoll_fd) {
-                if watch.events != want.events {
-                    if poller.modify(epoll_fd, want.events, watch.token).is_ok() {
-                        watch.events = want.events;
+                if let Some(&other_id) = logical_to_id.get(&logical_fd)
+                    && other_id != id
+                    && let Some(&other_epoll) = id_to_epoll.get(&other_id)
+                    && let Some(other_watch) = registered.get(&other_epoll)
+                {
+                    if select_order >= other_watch.select_order {
+                        let old_seq = other_watch.seq;
+                        unregister_epoll_fd(
+                            other_epoll,
+                            &poller,
+                            &mut registered,
+                            &mut id_to_epoll,
+                            &mut logical_to_id,
+                            &mut token_to_fd,
+                            &mut need_rebuild_poller,
+                        );
+                        superseded.push((other_id, old_seq));
                     } else {
-                        let tok = watch.token;
-                        if let Some(removed) = registered.remove(&epoll_fd) {
-                            drop(removed.fd);
-                        }
-                        token_to_fd.remove(&tok);
-                        need_rebuild_poller = true;
-                        invalid_disarms.push(want.id);
+                        superseded.push((id, seq));
+                        continue;
                     }
                 }
-            } else {
+
+                // A collision across distinct `logical_fd`s can only occur when a closed
+                // unowned ordinal was reused by another socket's `Owned` polling duplicate;
+                // keep the `Owned` (or newer) watch and fail the dead unowned handle.
+                if let Some(existing) = registered.get(&epoll_fd) {
+                    let replace = match (fd.is_owned(), existing.fd.is_owned()) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        _ => select_order >= existing.select_order,
+                    };
+                    if replace {
+                        let old_id = existing.id;
+                        unregister_epoll_fd(
+                            epoll_fd,
+                            &poller,
+                            &mut registered,
+                            &mut id_to_epoll,
+                            &mut logical_to_id,
+                            &mut token_to_fd,
+                            &mut need_rebuild_poller,
+                        );
+                        invalid_disarms.push(old_id);
+                    } else {
+                        invalid_disarms.push(id);
+                        continue;
+                    }
+                }
+
                 let token = next_token;
                 next_token = next_token.wrapping_add(1);
                 if next_token == WAKE_TOKEN {
@@ -2891,24 +3312,35 @@ fn run_core_socket_reactor(
                 if add_core_watch_checked(
                     &poller,
                     epoll_fd,
-                    &want.fd,
-                    want.events,
+                    &fd,
+                    events,
                     token,
                     &mut need_rebuild_poller,
                 ) {
                     token_to_fd.insert(token, epoll_fd);
+                    id_to_epoll.insert(id, epoll_fd);
+                    logical_to_id.insert(logical_fd, id);
                     registered.insert(
                         epoll_fd,
                         RegisteredWatch {
-                            id: want.id,
-                            fd: want.fd,
-                            events: want.events,
+                            id,
+                            logical_fd,
+                            seq,
+                            select_order,
+                            fd,
+                            events,
                             token,
                         },
                     );
                 } else {
-                    invalid_disarms.push(want.id);
+                    invalid_disarms.push(id);
                 }
+            }
+            for (old_id, old_seq) in superseded.drain(..) {
+                reg.disarm_stolen_poll(old_id, old_seq);
+            }
+            for bad_id in invalid_disarms.drain(..) {
+                reg.fail_and_wake_invalid_poll(bad_id);
             }
         }
 
@@ -2946,6 +3378,12 @@ fn run_core_socket_reactor(
             }
             for epoll_fd in stale_fds.drain(..) {
                 if let Some(removed) = registered.remove(&epoll_fd) {
+                    if id_to_epoll.get(&removed.id) == Some(&epoll_fd) {
+                        id_to_epoll.remove(&removed.id);
+                    }
+                    if logical_to_id.get(&removed.logical_fd) == Some(&removed.id) {
+                        logical_to_id.remove(&removed.logical_fd);
+                    }
                     token_to_fd.remove(&removed.token);
                     invalid_disarms.push(removed.id);
                     drop(removed.fd);
@@ -3022,7 +3460,9 @@ fn run_core_socket_reactor(
                 (false, false) => None,
             };
             if let Some(i) = interest {
-                let _ = reg.notify_select_ready(watch.id, i);
+                let watch_id = watch.id;
+                let _ = reg.notify_select_ready(watch_id, i);
+                reg.armed.mark_dirty(watch_id);
             }
         }
     }
@@ -3761,9 +4201,11 @@ fn decode_sockaddr(ctx: &BifCtx<'_>, atoms: &AtomTable, w: RawWord) -> Result<So
                 Some(_) => return Err(BifErr::BadArg),
                 None => decode_ipv6_tuple(heap, addr)?,
             };
-            Ok(SockAddr::from(SocketAddrV6::new(
+            // OTP `socket_util.c` (`esock_decode_sockaddr_in6`): `sin6_flowinfo` is
+            // passed verbatim without `htonl` byte-swapping.
+            Ok(crate::net::raw_sockopt::sockaddr_v6_raw(
                 ip, port, flowinfo, scope_id,
-            )))
+            ))
         }
         // `esock_decode_sockaddr_un`: `path` is iodata that fits `sun_path`.
         Some("local") => {
@@ -3797,35 +4239,10 @@ fn encode_sockaddr(ctx: &mut BifCtx<'_>, atoms: &AtomTable, sa: &SockAddr) -> Ra
         ];
         return alloc_map_from_raw_pairs(ctx, &pairs);
     }
-    if let Some(SocketAddr::V6(v6)) = sa.as_socket() {
-        let segs = v6.ip().segments();
-        let seg_words = [
-            ctx.brand_raw(RawWord::small(i64::from(segs[0]))),
-            ctx.brand_raw(RawWord::small(i64::from(segs[1]))),
-            ctx.brand_raw(RawWord::small(i64::from(segs[2]))),
-            ctx.brand_raw(RawWord::small(i64::from(segs[3]))),
-            ctx.brand_raw(RawWord::small(i64::from(segs[4]))),
-            ctx.brand_raw(RawWord::small(i64::from(segs[5]))),
-            ctx.brand_raw(RawWord::small(i64::from(segs[6]))),
-            ctx.brand_raw(RawWord::small(i64::from(segs[7]))),
-        ];
-        let ip_t = ctx.tuple(&seg_words).raw();
-        let flow = alloc_u64_word(&mut ctx.heap, u64::from(v6.flowinfo()));
-        let scope = alloc_u64_word(&mut ctx.heap, u64::from(v6.scope_id()));
-        let pairs = [
-            (RawWord::atom(atoms.intern("addr")), ip_t),
-            (
-                RawWord::atom(atoms.intern("family")),
-                RawWord::atom(atoms.intern("inet6")),
-            ),
-            (RawWord::atom(atoms.intern("flowinfo")), flow),
-            (
-                RawWord::atom(atoms.intern("port")),
-                RawWord::small(i64::from(v6.port())),
-            ),
-            (RawWord::atom(atoms.intern("scope_id")), scope),
-        ];
-        return alloc_map_from_raw_pairs(ctx, &pairs);
+    if let Some((segs, port, flowinfo, scope_id)) =
+        crate::net::raw_sockopt::sockaddr_v6_raw_fields(sa)
+    {
+        return encode_ipv6_sockaddr(ctx, atoms, segs, port, flowinfo, scope_id);
     }
     #[cfg(unix)]
     if i32::from(sa.family()) == libc::AF_UNIX {
@@ -3864,9 +4281,81 @@ fn encode_local_sockaddr(ctx: &mut BifCtx<'_>, atoms: &AtomTable, sun_path: &[u8
     alloc_map_from_raw_pairs(ctx, &pairs)
 }
 
+fn encode_ipv4_sockaddr(
+    ctx: &mut BifCtx<'_>,
+    atoms: &AtomTable,
+    octets: [u8; 4],
+    port: u16,
+) -> RawWord {
+    let ip_t = alloc_tuple4_raw(
+        ctx,
+        RawWord::small(i64::from(octets[0])),
+        RawWord::small(i64::from(octets[1])),
+        RawWord::small(i64::from(octets[2])),
+        RawWord::small(i64::from(octets[3])),
+    );
+    let pairs = [
+        (RawWord::atom(atoms.intern("addr")), ip_t),
+        (
+            RawWord::atom(atoms.intern("family")),
+            RawWord::atom(atoms.intern("inet")),
+        ),
+        (
+            RawWord::atom(atoms.intern("port")),
+            RawWord::small(i64::from(port)),
+        ),
+    ];
+    alloc_map_from_raw_pairs(ctx, &pairs)
+}
+
+fn encode_ipv6_sockaddr(
+    ctx: &mut BifCtx<'_>,
+    atoms: &AtomTable,
+    segs: [u16; 8],
+    port: u16,
+    flowinfo: u32,
+    scope_id: u32,
+) -> RawWord {
+    let seg_words = [
+        ctx.brand_raw(RawWord::small(i64::from(segs[0]))),
+        ctx.brand_raw(RawWord::small(i64::from(segs[1]))),
+        ctx.brand_raw(RawWord::small(i64::from(segs[2]))),
+        ctx.brand_raw(RawWord::small(i64::from(segs[3]))),
+        ctx.brand_raw(RawWord::small(i64::from(segs[4]))),
+        ctx.brand_raw(RawWord::small(i64::from(segs[5]))),
+        ctx.brand_raw(RawWord::small(i64::from(segs[6]))),
+        ctx.brand_raw(RawWord::small(i64::from(segs[7]))),
+    ];
+    let ip_t = ctx.tuple(&seg_words).raw();
+    let flow = alloc_u64_word(&mut ctx.heap, u64::from(flowinfo));
+    let scope = alloc_u64_word(&mut ctx.heap, u64::from(scope_id));
+    let pairs = [
+        (RawWord::atom(atoms.intern("addr")), ip_t),
+        (
+            RawWord::atom(atoms.intern("family")),
+            RawWord::atom(atoms.intern("inet6")),
+        ),
+        (RawWord::atom(atoms.intern("flowinfo")), flow),
+        (
+            RawWord::atom(atoms.intern("port")),
+            RawWord::small(i64::from(port)),
+        ),
+        (RawWord::atom(atoms.intern("scope_id")), scope),
+    ];
+    alloc_map_from_raw_pairs(ctx, &pairs)
+}
+
 fn encode_sockaddr_owned(ctx: &mut BifCtx<'_>, atoms: &AtomTable, sa: &SockAddrOwned) -> RawWord {
-    dreamvm_nif::encode_to_bif_ctx(&name_lookup::sockaddr_term(sa), ctx, atoms)
-        .map_or(RawWord::atom(atoms.intern("undefined")), |w| w.raw())
+    match sa {
+        SockAddrOwned::V4 { port, octets } => encode_ipv4_sockaddr(ctx, atoms, *octets, *port),
+        SockAddrOwned::V6 {
+            port,
+            segs,
+            flowinfo,
+            scope_id,
+        } => encode_ipv6_sockaddr(ctx, atoms, *segs, *port, *flowinfo, *scope_id),
+        SockAddrOwned::Other => RawWord::atom(atoms.intern("undefined")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4505,11 +4994,7 @@ fn alloc_received<'call>(
     select_ref: Option<u64>,
     value: RawWord,
 ) -> BifRet<'call> {
-    let select_read = res
-        .otp_opts
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .select_read;
+    let select_read = res.control().otp_opts.select_read;
     let Some(ref_id) = select_ref.filter(|_| select_read) else {
         return alloc_ok_tuple(env.ctx, value);
     };
@@ -4570,13 +5055,10 @@ fn cbif_prim_socket_nif_accept_2_now<'ctx, 'call, 'vm>(
     });
     match accepted {
         Ok(conn_sock) => {
-            res.read_state
-                .fetch_and(!ESOCK_STATE_ACCEPTING, Ordering::AcqRel);
             let (debug, iow, rcvbuf, rcvctrlbuf, sndctrlbuf, use_reg, select_read) = {
-                let p = res
-                    .otp_opts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut ctrl = res.control();
+                ctrl.read_state &= !ESOCK_STATE_ACCEPTING;
+                let p = &ctrl.otp_opts;
                 (
                     p.debug,
                     p.iow,
@@ -4625,7 +5107,7 @@ fn cbif_prim_socket_nif_accept_2_now<'ctx, 'call, 'vm>(
             alloc_ok_tuple(env.ctx, h)
         }
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            if res.read_state.load(Ordering::Acquire) & ESOCK_STATE_ACCEPTING != 0 {
+            if res.control().read_state & ESOCK_STATE_ACCEPTING != 0 {
                 res.counters.accept_rewaited();
             }
             handle_socket_would_block(
@@ -4666,63 +5148,138 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
         return alloc_error_atom(env.ctx, env.atoms, "eacces");
     }
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_raw);
-    match pending_connector(&res, env.self_pid) {
-        Some(true) => return finish_connect(env, &res),
-        Some(false) => return alloc_error_atom(env.ctx, env.atoms, "already"),
-        None => {}
-    }
+    let prev_connect_state = {
+        let mut ctrl = res.control();
+        if ctrl.closed {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        }
+        match ctrl.connect_state {
+            ConnectState::Connecting { pid, .. } if pid == env.self_pid => {
+                drop(ctrl);
+                return finish_connect(env, &res);
+            }
+            ConnectState::Connecting { .. } => {
+                return alloc_error_atom(env.ctx, env.atoms, "already");
+            }
+            prev @ (ConnectState::Idle | ConnectState::Connected) => {
+                // Claim the connecting slot atomically before releasing `control`
+                // so a concurrent `connect/3` from another process observes `already`.
+                ctrl.connect_state = ConnectState::Connecting {
+                    pid: env.self_pid,
+                    select_ref: select_ref.unwrap_or(0),
+                    ready: false,
+                };
+                prev
+            }
+        }
+    };
     let conn_res = {
         let guard = res
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(sock) = guard.as_ref() else {
+            drop(guard);
+            let mut ctrl = res.control();
+            ctrl.connect_state = ConnectState::Idle;
             return alloc_error_atom(env.ctx, env.atoms, "closed");
         };
         sock.connect(&sa)
     };
     match conn_res {
         Ok(()) => {
-            res.set_write_state(ESOCK_STATE_CONNECTED);
+            let mut ctrl = res.control();
+            ctrl.connect_state = ConnectState::Connected;
+            ctrl.write_state &= !ESOCK_STATE_CONNECTING;
+            ctrl.write_state |= ESOCK_STATE_CONNECTED;
             BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
         }
         Err(e)
             if e.kind() == io::ErrorKind::WouldBlock
                 || e.raw_os_error() == Some(libc::EINPROGRESS) =>
         {
-            handle_socket_would_block(
+            let ret = handle_socket_would_block(
                 env,
                 &res,
                 CoreIoOp::Connect,
                 CoreIoInterest::Write,
                 select_ref,
-            )
+            );
+            let armed = ret
+                .into_result()
+                .is_ok_and(|v| atom_eq(env.atoms, v.raw(), "select"));
+            if !armed {
+                let mut ctrl = res.control();
+                if matches!(
+                    ctrl.connect_state,
+                    ConnectState::Connecting { pid, .. } if pid == env.self_pid
+                ) {
+                    ctrl.connect_state = prev_connect_state;
+                    ctrl.write_state &= !ESOCK_STATE_CONNECTING;
+                }
+            }
+            ret
         }
-        Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+        Err(e) => {
+            let mut ctrl = res.control();
+            if matches!(
+                ctrl.connect_state,
+                ConnectState::Connecting { pid, .. } if pid == env.self_pid
+            ) {
+                ctrl.connect_state = prev_connect_state;
+                ctrl.write_state &= !ESOCK_STATE_CONNECTING;
+            }
+            alloc_io_error(env.ctx, env.atoms, &e)
+        }
     }
 }
 
 /// Whether a connect is pending on `res`, and if so whether `pid` started
 /// it (OTP's `connectorP`).
 fn pending_connector(res: &CoreSocketResource, pid: RawWord) -> Option<bool> {
-    res.connector
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .map(|(connector, _)| connector == pid)
+    match res.control().connect_state {
+        ConnectState::Connecting { pid: connector, .. } => Some(connector == pid),
+        ConnectState::Idle | ConnectState::Connected => None,
+    }
 }
 
-/// Completes the caller's pending connect once its select has fired, as
-/// OTP's `essio_connect` finalize step does.
+/// Completes the caller's pending connect once readiness is verified (`ready`
+/// from the reactor or a nonblocking writability poll + `SO_ERROR == 0` +
+/// `getpeername(2)`), instead of prematurely reporting `ok` while SYN is still
+/// `EINPROGRESS`.
 fn finish_connect<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     res: &CoreSocketResource,
 ) -> BifRet<'call> {
-    res.connector
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    res.clear_write_state(ESOCK_STATE_CONNECTING);
-    let checked = {
+    let (conn_select_ref, was_ready) = {
+        let ctrl = res.control();
+        if ctrl.closed {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        }
+        match ctrl.connect_state {
+            ConnectState::Connecting {
+                pid,
+                select_ref,
+                ready,
+            } if pid == env.self_pid => (select_ref, ready),
+            _ => return raise_invalid_state(env),
+        }
+    };
+    let disarm_connect_select = |res: &CoreSocketResource, ctrl: &mut SocketControlState| {
+        let before = ctrl.selects.len();
+        ctrl.selects.retain(|w| w.select_ref != conn_select_ref);
+        if ctrl.selects.len() != before {
+            res.sync_armed(&ctrl.selects);
+        }
+        res.unlink_if_unreferenced(ctrl, env.self_pid);
+    };
+    enum ConnectProbe {
+        Connected,
+        StillInProgress,
+        Failed(io::Error),
+        Closed,
+    }
+    let probe = {
         let guard = res
             .inner
             .lock()
@@ -4730,14 +5287,55 @@ fn finish_connect<'call>(
         let Some(sock) = guard.as_ref() else {
             return alloc_error_atom(env.ctx, env.atoms, "closed");
         };
-        sock.take_error()
+        #[cfg(unix)]
+        if !was_ready {
+            match crate::net::raw_sockopt::poll_connect_ready_ordinal(sock.as_raw_fd()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return alloc_error_atom(env.ctx, env.atoms, "einprogress");
+                }
+                Err(e) => {
+                    drop(guard);
+                    let mut ctrl = res.control();
+                    ctrl.connect_state = ConnectState::Idle;
+                    ctrl.write_state &= !ESOCK_STATE_CONNECTING;
+                    disarm_connect_select(res, &mut ctrl);
+                    return alloc_io_error(env.ctx, env.atoms, &e);
+                }
+            }
+        }
+        match sock.take_error() {
+            Ok(Some(e)) | Err(e) => ConnectProbe::Failed(e),
+            Ok(None) => match sock.peer_addr() {
+                Ok(_) => ConnectProbe::Connected,
+                Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => match sock.take_error() {
+                    Ok(Some(err)) | Err(err) => ConnectProbe::Failed(err),
+                    Ok(None) if !was_ready => ConnectProbe::StillInProgress,
+                    Ok(None) => ConnectProbe::Failed(e),
+                },
+                Err(e) => ConnectProbe::Failed(e),
+            },
+        }
     };
-    match checked {
-        Ok(None) => {
-            res.set_write_state(ESOCK_STATE_CONNECTED);
+    let _ = ConnectProbe::Closed;
+    match probe {
+        ConnectProbe::StillInProgress => alloc_error_atom(env.ctx, env.atoms, "einprogress"),
+        ConnectProbe::Connected => {
+            let mut ctrl = res.control();
+            ctrl.connect_state = ConnectState::Connected;
+            ctrl.write_state &= !ESOCK_STATE_CONNECTING;
+            ctrl.write_state |= ESOCK_STATE_CONNECTED;
+            disarm_connect_select(res, &mut ctrl);
             BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
         }
-        Ok(Some(e)) | Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+        ConnectProbe::Failed(e) => {
+            let mut ctrl = res.control();
+            ctrl.connect_state = ConnectState::Idle;
+            ctrl.write_state &= !ESOCK_STATE_CONNECTING;
+            disarm_connect_select(res, &mut ctrl);
+            alloc_io_error(env.ctx, env.atoms, &e)
+        }
+        ConnectProbe::Closed => alloc_error_atom(env.ctx, env.atoms, "closed"),
     }
 }
 
@@ -5145,11 +5743,7 @@ fn send_message_with_control_now<'call>(
         Ok(p) => p,
         Err(ret) => return ret,
     };
-    let capacity = res
-        .otp_opts
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .sndctrlbuf;
+    let capacity = res.control().otp_opts.sndctrlbuf;
     let Some(control) =
         ancillary::encode_send_controls(env, ctrl_w, usize::try_from(capacity).unwrap_or(0))
     else {
@@ -5210,7 +5804,7 @@ fn send_message_with_control_now<'call>(
             // OTP `send_check_retry`: a stream's short write waits to send
             // the rest as part of the same packet, answering `{select, N}`;
             // a datagram's is a finished packet, answering `{ok, N}`.
-            let waits = res.socktype == libc::SOCK_STREAM
+            let waits = res.base_socktype() == libc::SOCK_STREAM
                 && select_ref.is_some_and(|ref_id| {
                     res.register_select(CorePendingSelect {
                         caller_pid: env.self_pid,
@@ -5274,24 +5868,23 @@ fn cbif_prim_socket_nif_sendmmsg_4_now<'ctx, 'call, 'vm>(
         Ok(flags) => flags,
         Err(ret) => return ret,
     };
-    let capacity = usize::try_from(
-        res.otp_opts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sndctrlbuf,
-    )
-    .unwrap_or(0);
+    let capacity = usize::try_from(res.control().otp_opts.sndctrlbuf).unwrap_or(0);
     // OTP's `essio_sendmmsg` checks that every entry is a map, then decodes
     // and submits only the first `SENDMMSG_BATCH_MAX` of them.
     let mut entries = Vec::new();
+    let mut total_msgs = 0usize;
     let mut cur = msgs_v.raw();
     while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
+        if total_msgs >= MAX_INET_LIST_ELEMS {
+            return BifRet::err(BifErr::SystemLimit);
+        }
         if !is_map_word(env, hd.raw()) {
             return BifRet::err(BifErr::BadArg);
         }
         if entries.len() < SENDMMSG_BATCH_MAX {
             entries.push(hd.raw());
         }
+        total_msgs += 1;
         cur = tl.raw();
     }
     if cur != RawWord::NIL {
@@ -5383,6 +5976,16 @@ fn cbif_prim_socket_nif_sendmmsg_4_now<'ctx, 'call, 'vm>(
                     ));
                 }
             }
+            // Preserve the unsent tail `messages[written.len()..]` (and any entries
+            // beyond `SENDMMSG_BATCH_MAX`) as `{Index, 0}` so `socket:sendmmsg`
+            // returns the untouched remaining messages instead of dropping them.
+            for index in written.len()..total_msgs {
+                partial.push(alloc_tuple2_raw(
+                    env.ctx,
+                    RawWord::small(index as i64),
+                    RawWord::small(0),
+                ));
+            }
             if partial.is_empty() {
                 return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
             }
@@ -5433,12 +6036,7 @@ fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
         Ok(l) => l,
         Err(e) => return BifRet::err(e),
     };
-    let zero_plan = res
-        .otp_opts
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .rcvbuf
-        .plan();
+    let zero_plan = res.control().otp_opts.rcvbuf.plan();
     let flags_i32 = match decode_msg_flags(env, *flags_v) {
         Ok(flags) => flags,
         Err(ret) => return ret,
@@ -5459,7 +6057,7 @@ fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
             let Some(sock) = guard.as_ref() else {
                 return alloc_error_atom(env.ctx, env.atoms, "closed");
             };
-            if res.socktype == libc::SOCK_STREAM {
+            if res.base_socktype() == libc::SOCK_STREAM {
                 read_stream_now(
                     sock.as_raw_fd(),
                     req_len,
@@ -5893,12 +6491,7 @@ fn cbif_prim_socket_nif_recvfrom_safe_4_now<'ctx, 'call, 'vm>(
     };
     // A zero length reads one `{otp, rcvbuf}` buffer, as OTP does.
     let cap = if req_len == 0 {
-        res.otp_opts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rcvbuf
-            .plan()
-            .1
+        res.control().otp_opts.rcvbuf.plan().1
     } else {
         req_len
     };
@@ -5915,7 +6508,7 @@ fn cbif_prim_socket_nif_recvfrom_safe_4_now<'ctx, 'call, 'vm>(
             match recv_res {
                 // OTP `recv_check_result`: a stream's zero-byte read is the
                 // peer's end of stream; an empty datagram is data.
-                Ok(message) if res.socktype == libc::SOCK_STREAM && message.count == 0 => {
+                Ok(message) if res.base_socktype() == libc::SOCK_STREAM && message.count == 0 => {
                     res.counters.read_failed();
                     alloc_error_atom(env.ctx, env.atoms, "closed")
                 }
@@ -6061,10 +6654,8 @@ fn receive_messages_now<'call>(
         Err(ret) => return ret,
     };
     let (buf_sz, ctrl_sz) = {
-        let opts = res
-            .otp_opts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctrl = res.control();
+        let opts = &ctrl.otp_opts;
         (
             if buf_sz == 0 {
                 opts.rcvbuf.plan().1
@@ -6112,7 +6703,7 @@ fn receive_messages_now<'call>(
                 )
             };
             match single {
-                Ok(message) if res.socktype == libc::SOCK_STREAM && message.count == 0 => {
+                Ok(message) if res.base_socktype() == libc::SOCK_STREAM && message.count == 0 => {
                     res.counters.read_failed();
                     alloc_error_atom(env.ctx, env.atoms, "closed")
                 }
@@ -6167,7 +6758,7 @@ fn receive_messages_now<'call>(
     };
     match received {
         Ok(messages)
-            if res.socktype == libc::SOCK_STREAM
+            if res.base_socktype() == libc::SOCK_STREAM
                 && messages.first().is_none_or(|m| m.message.count == 0) =>
         {
             res.counters.read_failed();
@@ -6409,11 +7000,9 @@ fn structured_target_by_numbers(level_num: i32, opt: i32) -> Option<ResolvedOptT
         if structured_level(level)? != level_num {
             return None;
         }
-        let name = options
-            .iter()
-            .find(|name| selected_nif_option_number(level, name) == Some(opt))?;
+        let entry = options.iter().find(|entry| entry.sys_opt == Some(opt))?;
         Some(ResolvedOptTarget::Structured {
-            kind: (level, name),
+            kind: (level, entry.name),
             level: level_num,
             opt,
         })
@@ -6852,19 +7441,13 @@ fn execute_setopt_target<'call>(
                     let Some(b) = read_bool(val_w) else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
-                    res.otp_opts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .debug = b;
+                    res.control().otp_opts.debug = b;
                 }
                 1002 => {
                     let Some(b) = read_bool(val_w) else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
-                    res.otp_opts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .iow = b;
+                    res.control().otp_opts.iow = b;
                 }
                 1003 => {
                     // OTP `esock_setopt_otp_ctrl_proc` checks the caller first.
@@ -6876,12 +7459,10 @@ fn execute_setopt_target<'call>(
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     }
                     let reg = socket_registry_from_env(env);
-                    if reg.is_process_alive(val_w) {
-                        reg.update_owner(id, val_w);
-                    } else {
-                        // OTP: `esock_setopt_otp_ctrl_proc` fails to monitor a dead
-                        // controller and closes the descriptor, as on controller exit.
-                        reg.retire_socket(id);
+                    match reg.transfer_owner(id, env.self_pid, val_w) {
+                        Ok(()) => {}
+                        Err("not_owner") => return alloc_error_invalid(env, "not_owner"),
+                        Err(reason) => return alloc_error_atom(env.ctx, env.atoms, reason),
                     }
                 }
                 1004 => {
@@ -6904,10 +7485,7 @@ fn execute_setopt_target<'call>(
                     let Some(cfg) = parsed else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
-                    res.otp_opts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .rcvbuf = cfg;
+                    res.control().otp_opts.rcvbuf = cfg;
                 }
                 1006 => {
                     let parsed = if atom_eq(env.atoms, val_w, "default") {
@@ -6918,10 +7496,7 @@ fn execute_setopt_target<'call>(
                     let Some(n) = parsed else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
-                    res.otp_opts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .rcvctrlbuf = n;
+                    res.control().otp_opts.rcvctrlbuf = n;
                 }
                 1007 => {
                     let parsed = if atom_eq(env.atoms, val_w, "default") {
@@ -6932,22 +7507,16 @@ fn execute_setopt_target<'call>(
                     let Some(n) = parsed else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
-                    res.otp_opts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .sndctrlbuf = n;
+                    res.control().otp_opts.sndctrlbuf = n;
                 }
                 1010 => {
                     let Some(b) = read_bool(val_w) else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
                     let notify_add = {
-                        let mut guard = res
-                            .otp_opts
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let prev = guard.use_registry;
-                        guard.use_registry = prev || b;
+                        let mut ctrl = res.control();
+                        let prev = ctrl.otp_opts.use_registry;
+                        ctrl.otp_opts.use_registry = prev || b;
                         b && !prev
                     };
                     if notify_add {
@@ -6964,10 +7533,7 @@ fn execute_setopt_target<'call>(
                     let Some(b) = read_bool(val_w) else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
-                    res.otp_opts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .select_read = b;
+                    res.control().otp_opts.select_read = b;
                 }
                 1009 => {
                     // OTP `esock_setopt_otp_meta`: only the controller sets meta.
@@ -6981,10 +7547,7 @@ fn execute_setopt_target<'call>(
                     ) else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
-                    res.otp_opts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .meta = Some(row);
+                    res.control().otp_opts.meta = Some(row);
                 }
                 _ => {
                     let inv = RawWord::atom(env.atoms.intern("invalid"));
@@ -7091,11 +7654,7 @@ fn execute_getopt_target<'call>(
             opt,
         } => {
             // `esock_getopt_pktoptions` reads into a `{otp, rcvctrlbuf}` buffer.
-            let size = res
-                .otp_opts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .rcvctrlbuf;
+            let size = res.control().otp_opts.rcvctrlbuf;
             // Only the returned bytes are decoded, so the crate's I/O cap
             // bounds the buffer without changing the answer.
             let mut buf = vec![0u8; usize::try_from(size).unwrap_or(1024).min(MAX_INET_IO_BYTES)];
@@ -7259,10 +7818,8 @@ fn execute_getopt_target<'call>(
             alloc_ok_tuple(env.ctx, bin)
         }
         ResolvedOptTarget::Otp(code) => {
-            let opts = res
-                .otp_opts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ctrl = res.control();
+            let opts = &ctrl.otp_opts;
             let val_w = match code {
                 1001 => RawWord::atom(if opts.debug { ATOM_TRUE } else { ATOM_FALSE }),
                 1002 => RawWord::atom(if opts.iow { ATOM_TRUE } else { ATOM_FALSE }),
@@ -7295,7 +7852,7 @@ fn execute_getopt_target<'call>(
                 1999 => domain_term(env.atoms, res.domain),
                 _ => return alloc_error_atom(env.ctx, env.atoms, "einval"),
             };
-            drop(opts);
+            drop(ctrl);
             alloc_ok_tuple(env.ctx, val_w)
         }
     }
@@ -7404,10 +7961,10 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
     let reg = socket_registry_from_env(env);
     let live_ids: Vec<ColdHandleId> = {
         let guard = reg
-            .live_ids
+            .registry_index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.values().map(|&(id, _)| id).collect()
+        guard.live_ids.values().map(|&(id, _)| id).collect()
     };
     let mut num_sockets = 0u64;
     let mut num_dinet = 0u64;
@@ -7431,7 +7988,7 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
                 libc::AF_INET6 | libc::AF_UNIX => num_dinet6 += 1,
                 _ => {}
             }
-            match res.socktype {
+            match res.base_socktype() {
                 libc::SOCK_STREAM => num_tstreams += 1,
                 libc::SOCK_DGRAM => num_tdgrams += 1,
                 libc::SOCK_SEQPACKET => num_tseqpkgs += 1,
@@ -7567,22 +8124,27 @@ pub fn cbif_prim_socket_nif_info_1<'ctx, 'call, 'vm>(
     let (domain, socktype, protocol, owner_p, snap, readers, writers, acceptors, states, from_fd) =
         if let Some(res) = reg.get_socket(id) {
             let snap = res.snapshot_counters();
-            let (readers, writers, acceptors) = res.requests().counts();
-            let closed = res.is_closed();
+            let (readers, writers, acceptors, closed, states) = {
+                let ctrl = res.control();
+                let (r, w, a) = ctrl.requests.counts();
+                let closing = if ctrl.closed {
+                    ESOCK_STATE_CLOSING | ESOCK_STATE_CLOSED
+                } else {
+                    0
+                };
+                (
+                    r,
+                    w,
+                    a,
+                    ctrl.closed,
+                    (ctrl.read_state | closing, ctrl.write_state | closing),
+                )
+            };
             let owner = if closed {
                 RawWord::NIL
             } else {
                 res.owner_pid()
             };
-            let closing = if closed {
-                ESOCK_STATE_CLOSING | ESOCK_STATE_CLOSED
-            } else {
-                0
-            };
-            let states = (
-                res.read_state.load(Ordering::Acquire) | closing,
-                res.write_state.load(Ordering::Acquire) | closing,
-            );
             (
                 res.domain,
                 res.socktype,
@@ -7720,19 +8282,39 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
         "accept" => CoreRequestKind::Acceptor,
         "connect" => {
             // Only the process whose connect is pending can cancel it, and
-            // only then does the socket stop connecting.
-            let pending = res
-                .connector
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_if(|connector| Some(*connector) == ref_id.map(|r| (env.self_pid, r)));
-            let Some((_, ref_id)) = pending else {
-                return alloc_error_atom(env.ctx, env.atoms, "not_found");
+            // only then does the socket stop connecting. Verified against OTP
+            // 29.1.2 `essio_cancel_connect`: unknown/unmatched connect cancel
+            // returns `{error, not_found}`.
+            let (matched, select_cancelled) = {
+                let mut ctrl = res.control();
+                match ctrl.connect_state {
+                    ConnectState::Connecting {
+                        pid, select_ref, ..
+                    } if Some((pid, select_ref)) == ref_id.map(|r| (env.self_pid, r)) => {
+                        ctrl.connect_state = ConnectState::Idle;
+                        ctrl.write_state &= !ESOCK_STATE_CONNECTING;
+                        let before = ctrl.selects.len();
+                        ctrl.selects.retain(|w| w.select_ref != select_ref);
+                        let changed = ctrl.selects.len() != before;
+                        if changed {
+                            res.sync_armed(&ctrl.selects);
+                        }
+                        res.unlink_if_unreferenced(&ctrl, pid);
+                        (true, changed)
+                    }
+                    _ => (false, false),
+                }
             };
-            res.clear_write_state(ESOCK_STATE_CONNECTING);
-            let answer = match reg.cancel_scoped(id, ref_id, None) {
-                CoreCancel::Cancelled => ATOM_OK,
-                CoreCancel::SelectSent | CoreCancel::NotFound => env.atoms.intern("select_sent"),
+            if !matched {
+                return alloc_error_atom(env.ctx, env.atoms, "not_found");
+            }
+            if select_cancelled {
+                reg.wake_reactor();
+            }
+            let answer = if select_cancelled {
+                ATOM_OK
+            } else {
+                env.atoms.intern("select_sent")
             };
             return BifRet::ok(env.ctx.brand_raw(RawWord::atom(answer)));
         }
@@ -7741,12 +8323,6 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
     let outcome = ref_id.map_or(CoreCancel::NotFound, |ref_id| {
         reg.cancel_scoped(id, ref_id, Some((kind, env.self_pid)))
     });
-    // OTP `essio_cancel_accept_current`: the socket stops accepting once no
-    // acceptor is left.
-    if kind == CoreRequestKind::Acceptor && res.requests().counts().2 == 0 {
-        res.read_state
-            .fetch_and(!ESOCK_STATE_ACCEPTING, Ordering::AcqRel);
-    }
     let answer = match outcome {
         CoreCancel::Cancelled => ATOM_OK,
         CoreCancel::SelectSent => env.atoms.intern("select_sent"),
@@ -7852,24 +8428,24 @@ pub fn cbif_prim_socket_nif_supports_1<'ctx, 'call, 'vm>(
         "options" => {
             let mut out = Vec::with_capacity(OPTION_LEVELS.len());
             for (level, plain) in OPTION_LEVELS {
-                let mut names: Vec<&str> = plain
+                let mut entries: Vec<(&str, Option<i32>)> = plain
                     .iter()
                     .filter(|opt| opt.hosted)
-                    .map(|opt| opt.name)
+                    .map(|opt| (opt.name, Some(opt.sys_opt)))
                     .collect();
                 if let Some((_, structured)) =
                     STRUCTURED_OPTIONS.iter().find(|(cand, _)| cand == level)
                 {
-                    names.extend_from_slice(structured);
+                    entries.extend(structured.iter().map(|opt| (opt.name, opt.sys_opt)));
                 }
                 if *level == "sctp" {
-                    names.extend_from_slice(UNIMPLEMENTED_SCTP_OPTIONS);
+                    entries.extend(UNIMPLEMENTED_SCTP_OPTIONS.iter().map(|&name| (name, None)));
                 }
-                names.sort_unstable();
-                let mut opt_words = Vec::with_capacity(names.len());
-                for name in names {
+                entries.sort_unstable_by_key(|&(name, _)| name);
+                let mut opt_words = Vec::with_capacity(entries.len());
+                for (name, num) in entries {
                     let name_w = RawWord::atom(env.atoms.intern(name));
-                    let entry_w = if let Some(num) = selected_nif_option_number(level, name) {
+                    let entry_w = if let Some(num) = num {
                         let num_w = alloc_i64_word(&mut env.ctx.heap, i64::from(num));
                         alloc_tuple2_raw(env.ctx, name_w, num_w)
                     } else {
@@ -7935,15 +8511,16 @@ fn cbif_prim_socket_nif_sendfile_5_now<'call>(
     let Some((offset, count)) = sendfile_range(env, *offset_v, *count_v) else {
         return RequestBody::Finished(BifRet::err(BifErr::BadArg));
     };
-    if res.is_closed() {
+    let (closed, busy) = {
+        let ctrl = res.control();
+        (
+            ctrl.closed,
+            ctrl.write_state & ESOCK_STATE_CONNECTING != 0 || ctrl.sendfile_source.is_some(),
+        )
+    };
+    if closed {
         return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
     }
-    let busy = res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0
-        || res
-            .sendfile_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
     if busy {
         return RequestBody::Finished(alloc_error_invalid(env, "state"));
     }
@@ -7955,9 +8532,20 @@ fn cbif_prim_socket_nif_sendfile_5_now<'call>(
         res.counters.sendfile_failed();
         return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "einval"));
     };
-    *res.sendfile_source
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+    {
+        let mut ctrl = res.control();
+        if ctrl.closed {
+            drop(ctrl);
+            drop(source);
+            return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
+        }
+        if ctrl.write_state & ESOCK_STATE_CONNECTING != 0 || ctrl.sendfile_source.is_some() {
+            drop(ctrl);
+            drop(source);
+            return RequestBody::Finished(alloc_error_invalid(env, "state"));
+        }
+        ctrl.sendfile_source = Some(source);
+    }
     res.counters.sendfile().started();
     send_file_now(env, args, id, &res, offset, count)
 }
@@ -7991,14 +8579,13 @@ fn cbif_prim_socket_nif_sendfile_4_now<'call>(
     let Some((offset, count)) = sendfile_range(env, *offset_v, *count_v) else {
         return RequestBody::Finished(BifRet::err(BifErr::BadArg));
     };
-    if res.is_closed() {
+    let (closed, active) = {
+        let ctrl = res.control();
+        (ctrl.closed, ctrl.sendfile_source.is_some())
+    };
+    if closed {
         return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
     }
-    let active = res
-        .sendfile_source
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some();
     if !active {
         let inv = RawWord::atom(env.atoms.intern("invalid"));
         let state = RawWord::atom(env.atoms.intern("state"));
@@ -8023,11 +8610,7 @@ pub fn cbif_prim_socket_nif_sendfile_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(ret) => return ret,
     };
-    let source = res
-        .sendfile_source
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let source = res.control().sendfile_source.take();
     match source {
         Some(source) => {
             drop(source);
@@ -8176,7 +8759,7 @@ impl SendfileHold {
         id: ColdHandleId,
         pid: RawWord,
     ) -> Self {
-        socket.requests().hold(CoreRequestKind::Writer, pid);
+        socket.control().requests.hold(CoreRequestKind::Writer, pid);
         Self {
             registry,
             socket: Arc::clone(socket),
@@ -8197,14 +8780,28 @@ impl Drop for SendfileHold {
         if !self.abandoned {
             return;
         }
-        self.socket
-            .sendfile_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let ((), activated, invalid_waiter) = self
-            .socket
-            .update_requests(|requests| requests.release_held(CoreRequestKind::Writer, self.pid));
+        let (taken_source, activated, invalid_waiter) = {
+            let mut ctrl = self.socket.control();
+            let taken_source = ctrl.sendfile_source.take();
+            let ((), next) = ctrl
+                .requests
+                .release_held(CoreRequestKind::Writer, self.pid);
+            let (activated, invalid_waiter) = match next {
+                Some(waiter) => {
+                    if self.socket.push_select_locked(&mut ctrl, waiter, None) {
+                        (true, None)
+                    } else if !ctrl.closed {
+                        (false, Some(waiter))
+                    } else {
+                        (false, None)
+                    }
+                }
+                None => (false, None),
+            };
+            self.socket.unlink_if_unreferenced(&ctrl, self.pid);
+            (taken_source, activated, invalid_waiter)
+        };
+        drop(taken_source);
         if activated {
             self.registry.wake_reactor();
         }
@@ -8222,7 +8819,10 @@ impl Drop for SendfileHold {
 /// Transfers from the selected source. A transfer from an OS descriptor can
 /// wait on the file's filesystem, so it runs on the dirty I/O pool over
 /// duplicates of the socket and file descriptors, holding the caller's
-/// writer turn until it stops. Immutable bytes are sent inline.
+/// writer turn until it stops. If duplicating either descriptor fails (e.g.
+/// `EMFILE`), the I/O error is returned immediately rather than running
+/// blocking `sendfile(2)` synchronously on a scheduler thread. Immutable bytes
+/// are sent inline in bounded quanta.
 fn send_file_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -8239,38 +8839,59 @@ fn send_file_now<'call>(
         };
         return RequestBody::Finished(sendfile_reply(env, res, args[1], run));
     };
-    let job = {
-        let guard = res
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(sock) = guard.as_ref() else {
+    enum PreparedSource {
+        OsFd(std::os::fd::OwnedFd),
+        ImmutableBytes(Arc<[u8]>),
+    }
+    let prepared = {
+        let ctrl = res.control();
+        if ctrl.closed {
             return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
-        };
-        let source = res
-            .sendfile_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(input) = source.as_ref() else {
+        }
+        let Some(input) = ctrl.sendfile_source.as_ref() else {
             return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
         };
         match input {
-            dreamvm_resources::SendfileSource::OsFd(fd) => {
-                match (sock.duplicate(), fd.try_clone()) {
-                    (Ok(out), Ok(input)) => Ok((out, input)),
-                    // Without duplicates the transfer runs inline.
-                    _ => Err(sendfile_loop(offset, remaining, |offset, count| {
-                        sock.sendfile_chunk(fd, offset, count)
-                    })),
-                }
-            }
+            dreamvm_resources::SendfileSource::OsFd(fd) => match fd.try_clone() {
+                Ok(cloned) => Ok(PreparedSource::OsFd(cloned)),
+                Err(e) => Err(e),
+            },
             dreamvm_resources::SendfileSource::ImmutableBytes(bytes) => {
-                Err(send_immutable(sock, bytes, offset, remaining))
+                Ok(PreparedSource::ImmutableBytes(Arc::clone(bytes)))
             }
         }
     };
-    match job {
-        Ok((out, input)) => {
+    let prepared = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            let taken = res.control().sendfile_source.take();
+            drop(taken);
+            res.counters.sendfile_failed();
+            return RequestBody::Finished(alloc_io_error(env.ctx, env.atoms, &e));
+        }
+    };
+    match prepared {
+        PreparedSource::OsFd(input) => {
+            let out = {
+                let guard = res
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(sock) = guard.as_ref() else {
+                    return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
+                };
+                sock.duplicate()
+            };
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    drop(input);
+                    let taken = res.control().sendfile_source.take();
+                    drop(taken);
+                    res.counters.sendfile_failed();
+                    return RequestBody::Finished(alloc_io_error(env.ctx, env.atoms, &e));
+                }
+            };
             let hold = SendfileHold::new(socket_registry_from_env(env), res, id, env.self_pid);
             RequestBody::Parked(run_dirty_job(
                 env,
@@ -8285,7 +8906,19 @@ fn send_file_now<'call>(
                 finish_sendfile_job,
             ))
         }
-        Err(run) => RequestBody::Finished(sendfile_reply(env, res, args[1], run)),
+        PreparedSource::ImmutableBytes(bytes) => {
+            let run = {
+                let guard = res
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(sock) = guard.as_ref() else {
+                    return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
+                };
+                send_immutable(sock, &bytes, offset, remaining)
+            };
+            RequestBody::Finished(sendfile_reply(env, res, args[1], run))
+        }
     }
 }
 
@@ -8347,10 +8980,8 @@ fn sendfile_reply<'call>(
             BifRet::ok(env.ctx.brand_raw(tup))
         }
         result => {
-            res.sendfile_source
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let taken = res.control().sendfile_source.take();
+            drop(taken);
             match result {
                 Ok(()) => {
                     // A finished sendfile drops what a cancelled send left of
@@ -8389,11 +9020,21 @@ fn sendfile_chunk(
 }
 
 /// `prim_socket:nif_peeloff/2`: branching an association off into its own
-/// socket is not hosted, so it answers `{error, enotsup}`.
+/// socket is not hosted, so after validating arity and handle it answers
+/// `{error, enotsup}`.
 pub fn cbif_prim_socket_nif_peeloff_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    _args: &[BifVal<'call>],
+    args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    let [sock_v, assoc_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    if let Err(ret) = resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+        return ret;
+    }
+    if read_int_i64(&env.ctx.heap, assoc_v.raw()).is_none() {
+        return BifRet::err(BifErr::BadArg);
+    }
     alloc_error_atom(env.ctx, env.atoms, "enotsup")
 }
 
@@ -8430,7 +9071,7 @@ pub fn cbif_prim_net_nif_info_0<'ctx, 'call, 'vm>(
         ),
         (
             RawWord::atom(env.atoms.intern("netns")),
-            RawWord::atom(ATOM_FALSE),
+            RawWord::atom(flag_atom(cfg!(target_os = "linux"))),
         ),
     ];
     let map_w = alloc_map_from_raw_pairs(env.ctx, &pairs);
@@ -8459,6 +9100,8 @@ pub fn cbif_prim_net_gethostname_0<'ctx, 'call, 'vm>(
 
 /// `prim_net:nif_getservbyname/2`: OTP's `enet_getservbyname`, where a name or
 /// protocol that is not a string of under 256 characters is `einval`.
+/// Runs off the scheduler on the dirty I/O pool because NSS lookups may hit
+/// files or network services.
 ///
 /// OTP 29.1.2 stores the port in a signed `short`, so it reports ports above
 /// 32767 as negative numbers. DREAM reports the port the service has.
@@ -8475,13 +9118,28 @@ pub fn cbif_prim_net_getservbyname_2<'ctx, 'call, 'vm>(
     ) else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    match inet_drv_getservbyname(&name_b, &proto_b) {
+    run_dirty_job(
+        env,
+        args,
+        TypedDirtySchedule::Io,
+        move || inet_drv_getservbyname(&name_b, &proto_b),
+        reply_getservbyname,
+    )
+}
+
+fn reply_getservbyname<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    found: Option<u16>,
+) -> BifRet<'call> {
+    match found {
         Some(port) => alloc_ok_tuple(env.ctx, RawWord::small(i64::from(port))),
         None => alloc_error_atom(env.ctx, env.atoms, "einval"),
     }
 }
 
 /// `prim_net:nif_getservbyport/2`: OTP's `enet_getservbyport`.
+/// Runs off the scheduler on the dirty I/O pool because NSS lookups may block.
 pub fn cbif_prim_net_getservbyport_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -8499,7 +9157,22 @@ pub fn cbif_prim_net_getservbyport_2<'ctx, 'call, 'vm>(
     let Some(proto_b) = latin1_c_string(env.ctx, proto_v.raw(), 256) else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    match inet_drv_getservbyport(port as u16, &proto_b) {
+    let port16 = port as u16;
+    run_dirty_job(
+        env,
+        args,
+        TypedDirtySchedule::Io,
+        move || inet_drv_getservbyport(port16, &proto_b),
+        reply_getservbyport,
+    )
+}
+
+fn reply_getservbyport<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    found: Option<Vec<u8>>,
+) -> BifRet<'call> {
+    match found {
         Some(bytes) => match alloc_charlist(env.ctx, &bytes) {
             Ok(w) => alloc_ok_tuple(env.ctx, w),
             Err(e) => BifRet::err(e),
@@ -8651,10 +9324,13 @@ fn encode_selected_ifaddr(
 }
 
 /// A flat Latin-1 charlist, as `enif_get_string` reads one; `None` for any
-/// other term.
+/// other term or a list exceeding `MAX_INET_LIST_ELEMS`.
 fn read_latin1_charlist(ctx: &BifCtx<'_>, mut w: RawWord) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     while w.0 != NIL_RAW {
+        if out.len() >= MAX_INET_LIST_ELEMS {
+            return None;
+        }
         let (head, tail) = ctx.as_cons(ctx.brand_raw(w))?;
         out.push(u8::try_from(head.raw().as_small()?).ok()?);
         w = tail.raw();
@@ -8666,6 +9342,8 @@ fn read_latin1_charlist(ctx: &BifCtx<'_>, mut w: RawWord) -> Option<Vec<u8>> {
 ///
 /// The options map's `netns` key, when present, names a network namespace
 /// file as a string; the interfaces are listed inside that namespace.
+/// Always runs on the dirty I/O pool (matching OTP's `ERL_NIF_DIRTY_JOB_IO_BOUND`)
+/// because netlink `getifaddrs(3)` and namespace opening can block.
 pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -8683,28 +9361,22 @@ pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
             None => return BifRet::err(BifErr::BadArg),
         },
     };
-    let host = match netns {
-        None => selected_getifaddrs_host(),
-        Some(_) if !socket_registry_from_env(env).is_net_unrestricted() => {
-            SelectedIfaddrsHost::Error(io::Error::from_raw_os_error(libc::EACCES))
-        }
-        // Opening the namespace file can wait (a FIFO's open waits for a
-        // writer), so the listing runs on the dirty I/O pool, as OTP runs
-        // `nif_getifaddrs` on its dirty I/O schedulers.
-        Some(path) => {
-            return run_dirty_job(
-                env,
-                args,
-                TypedDirtySchedule::Io,
-                move || {
-                    crate::net::in_network_namespace(&path, || Ok(selected_getifaddrs_host()))
-                        .unwrap_or_else(SelectedIfaddrsHost::Error)
-                },
-                reply_getifaddrs,
-            );
-        }
-    };
-    reply_getifaddrs(env, args, host)
+    if netns.is_some() && !socket_registry_from_env(env).is_net_unrestricted() {
+        return alloc_error_atom(env.ctx, env.atoms, "eacces");
+    }
+    run_dirty_job(
+        env,
+        args,
+        TypedDirtySchedule::Io,
+        move || match netns {
+            None => selected_getifaddrs_host(),
+            Some(path) => {
+                crate::net::in_network_namespace(&path, || Ok(selected_getifaddrs_host()))
+                    .unwrap_or_else(SelectedIfaddrsHost::Error)
+            }
+        },
+        reply_getifaddrs,
+    )
 }
 
 /// `{ok, [Interface]}` or `{error, Reason}` for `getifaddrs`.
@@ -9318,10 +9990,9 @@ mod tests {
 
     #[test]
     fn a_native_sctp_option_reaches_the_kernel_by_number() {
-        // `getopt_native(S, {sctp, rtoinfo}, Spec)` resolves to the numbers
-        // `{132, 0}` and then takes this route; the numeric form is the same.
+        // Native numeric `getopt_native(S, {132, 0}, Spec)` routes directly to the kernel.
         let level = crate::net::sctp_sys::IPPROTO_SCTP;
-        let number = selected_nif_option_number("sctp", "rtoinfo").unwrap();
+        let number = crate::net::sctp_sys::SCTP_RTOINFO;
         assert!(matches!(
             resolve_host_opt(level, number, true),
             Some(ResolvedOptTarget::Raw { level: l, opt: o }) if l == level && o == number
@@ -9740,7 +10411,7 @@ mod tests {
                 let id = extract_socket_handle(env.ctx, &atoms, tup[1]).expect("handle");
                 let res = reg.get_socket(id).expect("socket");
                 assert!(
-                    res.otp_opts.lock().unwrap().debug,
+                    res.control().otp_opts.debug,
                     "open_4 must store debug => true"
                 );
 
@@ -9939,7 +10610,7 @@ mod tests {
                     "dup => false must report the caller's exact descriptor"
                 );
                 assert!(
-                    adopted_res.otp_opts.lock().unwrap().debug,
+                    adopted_res.control().otp_opts.debug,
                     "open_2 must store debug => true"
                 );
                 assert!(adopted_res.close_socket());
@@ -10029,11 +10700,7 @@ mod tests {
                     other => panic!("expected error:notsup cold exception, got {other:?}"),
                 }
                 assert_eq!(
-                    reg.get_socket(id)
-                        .unwrap()
-                        .read_state
-                        .load(Ordering::Acquire)
-                        & ESOCK_STATE_BOUND,
+                    reg.get_socket(id).unwrap().control().read_state & ESOCK_STATE_BOUND,
                     0,
                     "bind/3 must not bind the socket"
                 );
@@ -10343,7 +11010,7 @@ mod tests {
                 //    registered watch detects `ENOENT`, disarms without attaching the pipe,
                 //    and wakes pending waiter `77` so the caller fails cleanly instead of hanging.
                 assert!(
-                    !sock_res.push_select(CorePendingSelect {
+                    !sock_res.register_select(CorePendingSelect {
                         caller_pid: RawWord::small(1),
                         interest: CoreIoInterest::Write,
                         select_ref: 78,
@@ -10353,6 +11020,8 @@ mod tests {
                 sock_res
                     .interest_bits
                     .store(INTEREST_READ | INTEREST_WRITE, Ordering::Release);
+                #[cfg(target_os = "linux")]
+                reg.armed.mark_dirty(sock_id);
                 reg.wake_reactor();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 while reg.armed.ids().contains(&sock_id) && std::time::Instant::now() < deadline {
@@ -11729,10 +12398,16 @@ mod tests {
             );
             let res = reg.get_socket(cold.id()).unwrap();
             let s = alloc_socket_handle_word(env.ctx, &cold);
-            res.set_write_state(ESOCK_STATE_CONNECTING);
-            *res.connector.lock().unwrap() = Some((env.self_pid, 31));
-            let connecting =
-                || res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0;
+            {
+                let mut ctrl = res.control();
+                ctrl.write_state |= ESOCK_STATE_CONNECTING;
+                ctrl.connect_state = ConnectState::Connecting {
+                    pid: env.self_pid,
+                    select_ref: 31,
+                    ready: false,
+                };
+            }
+            let connecting = || res.control().write_state & ESOCK_STATE_CONNECTING != 0;
 
             let connect = atom(env, "connect");
             let other = env.ctx.heap.alloc_local_ref(32);
@@ -11894,6 +12569,8 @@ mod tests {
                 Ok(RawWord::atom(ATOM_OK))
             );
 
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let listen_port = listener.local_addr().unwrap().port();
             let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
             let cold = reg.insert_socket(
                 sock,
@@ -11905,10 +12582,17 @@ mod tests {
             let res = reg.get_socket(cold.id()).unwrap();
             let c = alloc_socket_handle_word(env.ctx, &cold);
             let connector = RawWord::small(3);
-            res.set_write_state(ESOCK_STATE_CONNECTING);
-            *res.connector.lock().unwrap() = Some((connector, 42));
-            let connecting =
-                || res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0;
+            {
+                let mut ctrl = res.control();
+                ctrl.write_state |= ESOCK_STATE_CONNECTING;
+                ctrl.connect_state = ConnectState::Connecting {
+                    pid: connector,
+                    select_ref: 42,
+                    ready: false,
+                };
+                res.link_pid(connector);
+            }
+            let connecting = || res.control().write_state & ESOCK_STATE_CONNECTING != 0;
             // Only the connector finalizes its connect.
             let _ = dreamvm_core_bif::yielding::take_pending_cold_outcome();
             assert!(cbif_prim_socket_nif_connect_1(env, &[env.ctx.brand_raw(c)]).is_cold_outcome());
@@ -11919,7 +12603,7 @@ mod tests {
                 let pairs = [
                     (atom(env, "addr"), atom(env, "loopback")),
                     (atom(env, "family"), atom(env, "inet")),
-                    (atom(env, "port"), RawWord::small(9)),
+                    (atom(env, "port"), RawWord::small(i64::from(listen_port))),
                 ];
                 alloc_map_from_raw_pairs(env.ctx, &pairs)
             };
@@ -11930,19 +12614,32 @@ mod tests {
             // nothing to finalize.
             reg.on_process_exit(connector);
             assert!(!connecting());
-            assert!(res.connector.lock().unwrap().is_none());
+            assert_eq!(res.control().connect_state, ConnectState::Idle);
             assert!(cbif_prim_socket_nif_connect_1(env, &[env.ctx.brand_raw(c)]).is_cold_outcome());
             assert!(dreamvm_core_bif::yielding::take_pending_cold_outcome().is_some());
-            // The connector's own connect call finalizes its pending connect.
-            res.set_write_state(ESOCK_STATE_CONNECTING);
-            *res.connector.lock().unwrap() = Some((env.self_pid, 44));
+            // The connector's own connect call completes against a live peer
+            // (and if `EINPROGRESS`, finalizes cleanly once ready).
             let r = env.ctx.heap.alloc_local_ref(44);
-            assert_eq!(
-                nif!(env, cbif_prim_socket_nif_connect_3, [c, r, addr]),
-                Ok(RawWord::atom(ATOM_OK))
-            );
+            let first = nif!(env, cbif_prim_socket_nif_connect_3, [c, r, addr]).unwrap();
+            if first == atom(env, "select") {
+                let _accepted = listener.accept().unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    let res_w = nif!(env, cbif_prim_socket_nif_connect_3, [c, r, addr]).unwrap();
+                    if res_w == RawWord::atom(ATOM_OK) {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "connect did not finish"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            } else {
+                assert_eq!(first, RawWord::atom(ATOM_OK));
+            }
             assert!(!connecting());
-            assert!(res.connector.lock().unwrap().is_none());
+            assert_eq!(res.control().connect_state, ConnectState::Connected);
         });
     }
 
@@ -12301,19 +12998,13 @@ mod tests {
                 nif!(env, cbif_prim_socket_nif_accept_2, [l, not_a_ref]),
                 Err(BifErr::BadArg)
             );
-            assert_eq!(
-                res.read_state.load(Ordering::Acquire) & ESOCK_STATE_ACCEPTING,
-                0
-            );
+            assert_eq!(res.control().read_state & ESOCK_STATE_ACCEPTING, 0);
             let r = env.ctx.heap.alloc_local_ref(71);
             assert_eq!(
                 nif!(env, cbif_prim_socket_nif_accept_2, [l, r]),
                 Ok(atom(env, "select"))
             );
-            assert_ne!(
-                res.read_state.load(Ordering::Acquire) & ESOCK_STATE_ACCEPTING,
-                0
-            );
+            assert_ne!(res.control().read_state & ESOCK_STATE_ACCEPTING, 0);
         });
     }
 
@@ -12384,15 +13075,12 @@ mod tests {
                 let got = ret.into_result().unwrap().raw();
                 assert_eq!(elems(env, got)[1], atom(env, "closed"));
             }
-            assert_eq!(
-                res.read_state.load(Ordering::Acquire) & ESOCK_STATE_ACCEPTING,
-                0
-            );
-            assert_eq!(
-                res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING,
-                0
-            );
-            assert!(res.connector.lock().unwrap().is_none());
+            {
+                let ctrl = res.control();
+                assert_eq!(ctrl.read_state & ESOCK_STATE_ACCEPTING, 0);
+                assert_eq!(ctrl.write_state & ESOCK_STATE_CONNECTING, 0);
+                assert_eq!(ctrl.connect_state, ConnectState::Idle);
+            }
 
             // A registered connect wait publishes `connecting` and its connector.
             let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
@@ -12406,11 +13094,18 @@ mod tests {
                 Some(82),
             );
             assert_eq!(ret.into_result().map(|v| v.raw()), Ok(atom(env, "select")));
-            assert_ne!(
-                res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING,
-                0
-            );
-            assert_eq!(*res.connector.lock().unwrap(), Some((env.self_pid, 82)));
+            {
+                let ctrl = res.control();
+                assert_ne!(ctrl.write_state & ESOCK_STATE_CONNECTING, 0);
+                assert_eq!(
+                    ctrl.connect_state,
+                    ConnectState::Connecting {
+                        pid: env.self_pid,
+                        select_ref: 82,
+                        ready: false,
+                    }
+                );
+            }
         });
     }
 
@@ -12644,6 +13339,671 @@ mod tests {
             )
             .unwrap();
             assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK));
+        });
+    }
+
+    #[test]
+    fn unarmed_send_einval_and_dirty_sendfile_einval_never_wedge_writers_queue() {
+        with_socket_env(|env, reg| {
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            let cold = reg.insert_socket(
+                sock,
+                libc::AF_INET,
+                libc::SOCK_DGRAM,
+                libc::IPPROTO_UDP,
+                env.self_pid,
+            );
+            let id = cold.id();
+            let res = reg.get_socket(id).unwrap();
+            let s = alloc_socket_handle_word(env.ctx, &cold);
+
+            // 1. Immediate `sendto` returning `EINVAL` (mismatched IPv6 address on an
+            //    IPv4 UDP socket) with NO armed select must release `writers.current`
+            //    so a subsequent writer is never wedged in `writersQ`.
+            let v6_zero_addr = env.ctx.heap.alloc_tuple(&[RawWord::small(0); 8]);
+            let v6_addr = alloc_map_from_raw_pairs(
+                env.ctx,
+                &[
+                    (atom(env, "family"), atom(env, "inet6")),
+                    (atom(env, "port"), RawWord::small(9999)),
+                    (atom(env, "addr"), v6_zero_addr),
+                    (atom(env, "flowinfo"), RawWord::small(0)),
+                    (atom(env, "scope_id"), RawWord::small(0)),
+                ],
+            );
+            let payload = alloc_binary_raw(&mut env.ctx.heap, b"x");
+            let r1 = env.ctx.heap.alloc_local_ref(301);
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_sendto_5,
+                [s, payload, v6_addr, RawWord::small(0), r1]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got)[0], atom(env, "error"));
+            let waiter_pid = RawWord::pid(202, 0);
+            assert!(
+                !res.control()
+                    .requests
+                    .held_by_other(CoreRequestKind::Writer, waiter_pid),
+                "unarmed error send must clear writers.current"
+            );
+
+            // 2. A `ParkedDirty` sendfile finishing with `{error, einval}` must also
+            //    clear `writers.current` and activate the queued waiter.
+            let notes: Arc<Mutex<Vec<CoreSocketNotification>>> = Arc::new(Mutex::new(Vec::new()));
+            let notes_sink = Arc::clone(&notes);
+            reg.set_notification_sink(Some(Arc::new(move |n| {
+                notes_sink.lock().unwrap().push(n);
+            })));
+            reg.ensure_reactor().unwrap();
+            {
+                let mut ctrl = res.control();
+                assert!(matches!(
+                    ctrl.requests
+                        .enter(CoreRequestKind::Writer, env.self_pid, 302),
+                    requests::CoreRequestEntry::Proceed
+                ));
+                ctrl.requests.hold(CoreRequestKind::Writer, env.self_pid);
+                assert!(matches!(
+                    ctrl.requests
+                        .enter(CoreRequestKind::Writer, waiter_pid, 303),
+                    requests::CoreRequestEntry::Queued
+                ));
+            }
+            let r_sf = env.ctx.heap.alloc_local_ref(302);
+            let sf_args = [env.ctx.brand_raw(s), env.ctx.brand_raw(r_sf)];
+            let run = SendfileRun {
+                calls: Vec::new(),
+                end: Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            };
+            let hold = SendfileHold {
+                registry: Arc::clone(reg),
+                socket: Arc::clone(&res),
+                id,
+                pid: env.self_pid,
+                abandoned: true,
+            };
+            let finished = finish_sendfile_job(env, &sf_args, (run, hold))
+                .into_result()
+                .unwrap()
+                .raw();
+            assert_eq!(
+                elems(env, finished),
+                [atom(env, "error"), atom(env, "einval")]
+            );
+            assert!(
+                !res.control()
+                    .requests
+                    .held_by_other(CoreRequestKind::Writer, waiter_pid),
+                "waiter_pid must now own the writer turn after dirty sendfile EINVAL"
+            );
+            let dl = std::time::Instant::now() + Duration::from_secs(2);
+            while !notes.lock().unwrap().iter().any(|n| {
+                matches!(
+                    n,
+                    CoreSocketNotification::Select {
+                        target_pid,
+                        select_ref: 303,
+                        ..
+                    } if *target_pid == waiter_pid
+                )
+            }) && std::time::Instant::now() < dl
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(notes.lock().unwrap().iter().any(|n| matches!(
+                n,
+                CoreSocketNotification::Select {
+                    target_pid,
+                    select_ref: 303,
+                    ..
+                } if *target_pid == waiter_pid
+            )));
+        });
+    }
+
+    #[test]
+    fn finish_connect_verifies_readiness_and_concurrent_connect_reports_already() {
+        with_socket_env(|env, reg| {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            let cold = reg.insert_socket(
+                sock,
+                libc::AF_INET,
+                libc::SOCK_STREAM,
+                libc::IPPROTO_TCP,
+                env.self_pid,
+            );
+            let res = reg.get_socket(cold.id()).unwrap();
+            let s = alloc_socket_handle_word(env.ctx, &cold);
+
+            // Simulate an in-progress non-blocking connect whose SYN has not completed.
+            res.control().connect_state = ConnectState::Connecting {
+                pid: env.self_pid,
+                select_ref: 401,
+                ready: false,
+            };
+
+            // A concurrent `connect/3` from another process while already connecting
+            // must fail with `{error, already}`.
+            let loop_addr = env.ctx.heap.alloc_tuple(&[
+                RawWord::small(127),
+                RawWord::small(0),
+                RawWord::small(0),
+                RawWord::small(1),
+            ]);
+            let addr = alloc_map_from_raw_pairs(
+                env.ctx,
+                &[
+                    (atom(env, "family"), atom(env, "inet")),
+                    (atom(env, "port"), RawWord::small(1)),
+                    (atom(env, "addr"), loop_addr),
+                ],
+            );
+            let saved_pid = env.self_pid;
+            env.self_pid = RawWord::pid(409, 0);
+            let r2 = env.ctx.heap.alloc_local_ref(402);
+            let concurrent = nif!(env, cbif_prim_socket_nif_connect_3, [s, r2, addr]).unwrap();
+            env.self_pid = saved_pid;
+            assert_eq!(
+                elems(env, concurrent),
+                [atom(env, "error"), atom(env, "already")]
+            );
+
+            // `finish_connect` (`nif_connect/1`) on an unready, unconnected socket must NOT
+            // prematurely return `ok`.
+            let premature = nif!(env, cbif_prim_socket_nif_connect_1, [s]).unwrap();
+            assert_ne!(premature, RawWord::atom(ATOM_OK));
+            assert_eq!(
+                elems(env, premature),
+                [atom(env, "error"), atom(env, "einprogress")]
+            );
+            assert!(matches!(
+                res.control().connect_state,
+                ConnectState::Connecting { .. }
+            ));
+
+            // Unknown ref on `nif_cancel(S, connect, UnknownRef)` returns `{error, not_found}`.
+            let unknown_ref = env.ctx.heap.alloc_local_ref(499);
+            let cancelled = nif!(
+                env,
+                cbif_prim_socket_nif_cancel_3,
+                [s, atom(env, "connect"), unknown_ref]
+            )
+            .unwrap();
+            assert_eq!(
+                elems(env, cancelled),
+                [atom(env, "error"), atom(env, "not_found")]
+            );
+        });
+    }
+
+    #[test]
+    fn controlling_process_transfer_retires_socket_when_new_owner_dies() {
+        with_socket_env(|env, reg| {
+            let dead_pid = RawWord::pid(999, 0);
+            reg.set_process_liveness(Some(Arc::new(move |pid| pid != dead_pid)));
+
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            let cold = reg.insert_socket(
+                sock,
+                libc::AF_INET,
+                libc::SOCK_DGRAM,
+                libc::IPPROTO_UDP,
+                env.self_pid,
+            );
+            let id = cold.id();
+            let s = alloc_socket_handle_word(env.ctx, &cold);
+
+            set_otp_option(env, s, 1003, dead_pid);
+            assert!(
+                reg.get_socket(id).is_none(),
+                "transferring controlling_process to a dead pid must retire the socket"
+            );
+            assert_eq!(
+                reg.on_process_exit(dead_pid),
+                0,
+                "retired socket must not remain indexed under dead_pid"
+            );
+        });
+    }
+
+    #[test]
+    fn numeric_socktype_with_modifier_bits_matches_stream_semantics() {
+        with_socket_env(|env, reg| {
+            let before_info = nif!(env, cbif_prim_socket_nif_info_0, []).unwrap();
+            let before_counters = map_field(env, before_info, "counters").unwrap();
+            let before_streams = map_field(env, before_counters, "num_tstreams")
+                .and_then(RawWord::as_small)
+                .unwrap();
+
+            let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+            let stream_flags = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+            let cold = reg.insert_socket(
+                Socket::from(b),
+                libc::AF_UNIX,
+                stream_flags,
+                0,
+                env.self_pid,
+            );
+            let res = reg.get_socket(cold.id()).unwrap();
+            assert_eq!(res.base_socktype(), libc::SOCK_STREAM);
+
+            let after_info = nif!(env, cbif_prim_socket_nif_info_0, []).unwrap();
+            let after_counters = map_field(env, after_info, "counters").unwrap();
+            let after_streams = map_field(env, after_counters, "num_tstreams")
+                .and_then(RawWord::as_small)
+                .unwrap();
+            assert_eq!(after_streams, before_streams + 1);
+
+            // EOF on a stream socket opened with numeric `SOCK_STREAM | SOCK_NONBLOCK`
+            // must return `{error, closed}`, not an empty datagram `{ok, ...}`.
+            drop(a);
+            let s = alloc_socket_handle_word(env.ctx, &cold);
+            let r = env.ctx.heap.alloc_local_ref(501);
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_recvfrom_safe_4,
+                [s, RawWord::small(0), RawWord::small(0), r]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "closed")]);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sendmmsg_partial_acceptance_preserves_unsent_tail_messages() {
+        with_socket_env(|env, reg| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            let _ = client.set_send_buffer_size(4096);
+            client.connect(&addr.into()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let _ = Socket::from(server).set_recv_buffer_size(4096);
+
+            let s = adopt(
+                env,
+                reg,
+                client,
+                libc::AF_INET,
+                libc::SOCK_STREAM,
+                libc::IPPROTO_TCP,
+            );
+            let payload = alloc_binary_raw(&mut env.ctx.heap, &vec![b'z'; 4096]);
+            let iov = alloc_list_words(env.ctx, &[payload]);
+            let msg = alloc_map_from_raw_pairs(env.ctx, &[(atom(env, "iov"), iov)]);
+            let msg_count = 128usize;
+            let msgs = alloc_list_words(env.ctx, &vec![msg; msg_count]);
+            let r = env.ctx.heap.alloc_local_ref(502);
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_sendmmsg_4,
+                [s, msgs, RawWord::small(0), r]
+            )
+            .unwrap();
+            let [ok_tag, rest_list] = elems(env, got)[..] else {
+                panic!("expected {{ok, PartialList}} under TCP sendmmsg backpressure, got {got:?}");
+            };
+            assert_eq!(ok_tag, RawWord::atom(ATOM_OK));
+            let mut entries = Vec::new();
+            let mut cur = rest_list;
+            while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
+                let [idx, written] = elems(env, hd.raw())[..] else {
+                    panic!("expected {{Index, Written}} tuple");
+                };
+                entries.push((
+                    idx.as_small().expect("index small") as usize,
+                    written.as_small().expect("written small") as usize,
+                ));
+                cur = tl.raw();
+            }
+            assert_eq!(cur, RawWord::NIL);
+            assert!(
+                !entries.is_empty(),
+                "backpressured sendmmsg must report unsent tail"
+            );
+            // Every unsent tail index through `msg_count - 1` must be preserved.
+            let last = entries.last().copied().unwrap();
+            assert_eq!(last, (msg_count - 1, 0));
+            // Indices must be strictly increasing up to `msg_count - 1` with no gaps.
+            for win in entries.windows(2) {
+                assert_eq!(win[0].0 + 1, win[1].0);
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sendfile_dup_failure_returns_emfile_without_running_inline() {
+        if std::env::var_os("DREAMVM_EMFILE_ISOLATED").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                .arg("--exact")
+                .arg("net::core_inet::tests::sendfile_dup_failure_returns_emfile_without_running_inline")
+                .arg("--nocapture")
+                .env("DREAMVM_EMFILE_ISOLATED", "1")
+                .output()
+                .expect("spawn isolated EMFILE subprocess");
+            assert!(
+                out.status.success(),
+                "isolated sendfile EMFILE test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        with_socket_env(|env, reg| {
+            let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+            let cold = reg.insert_socket(
+                Socket::from(a),
+                libc::AF_UNIX,
+                libc::SOCK_STREAM,
+                0,
+                env.self_pid,
+            );
+            let res = reg.get_socket(cold.id()).unwrap();
+            let file = std::fs::File::open("/dev/zero").unwrap();
+            res.control().sendfile_source =
+                Some(dreamvm_resources::SendfileSource::OsFd(file.into()));
+            let s = alloc_socket_handle_word(env.ctx, &cold);
+            let r = env.ctx.heap.alloc_local_ref(503);
+
+            // Exhaust the per-process fd table (`RLIMIT_NOFILE = 256` with all slots
+            // occupied) so `try_clone()` (`fcntl(F_DUPFD_CLOEXEC, 3)`) returns `EMFILE`.
+            let saved_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+            let mut lowered = saved_limit;
+            lowered.current = Some(256);
+            rustix::process::setrlimit(rustix::process::Resource::Nofile, lowered).unwrap();
+            let mut filler = Vec::new();
+            while let Ok(f) = std::fs::File::open("/dev/null") {
+                filler.push(f);
+            }
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_sendfile_4,
+                [s, r, RawWord::small(0), RawWord::small(16)]
+            )
+            .unwrap();
+            drop(filler);
+            rustix::process::setrlimit(rustix::process::Resource::Nofile, saved_limit).unwrap();
+
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "emfile")]);
+            assert!(
+                !res.control()
+                    .requests
+                    .held_by_other(CoreRequestKind::Writer, RawWord::pid(901, 0)),
+                "failed sendfile dup must not leave writers.current held"
+            );
+        });
+    }
+
+    #[test]
+    fn prim_net_info_dirty_dispatch_raw_flowinfo_and_peeloff_validation() {
+        with_socket_env(|env, reg| {
+            // 1. `prim_net:nif_info/0` reports `netns => true` on Linux.
+            let info = nif!(env, cbif_prim_net_nif_info_0, []).unwrap();
+            assert_eq!(
+                map_field(env, info, "netns"),
+                Some(RawWord::atom(if cfg!(target_os = "linux") {
+                    ATOM_TRUE
+                } else {
+                    ATOM_FALSE
+                }))
+            );
+
+            // 2. `getservbyname`, `getservbyport`, and `getifaddrs` dispatch onto dirty I/O.
+            let resources_key = env.resources.table_id();
+            let woke_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let woke_cb = Arc::clone(&woke_count);
+            let _dirty_guard = dreamvm_nif::typed_bif::register_dirty_bif_waker(
+                resources_key,
+                Arc::new(AtomTable::with_bootstrap()),
+                Arc::new(dreamvm_core_heap::cold_resources::SharedColdResourceTable::new()),
+                Arc::new(move |_| {
+                    woke_cb.fetch_add(1, Ordering::AcqRel);
+                    true
+                }),
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            );
+            let saved_pid = env.self_pid;
+            env.self_pid = RawWord::pid(42, 0);
+            let http = alloc_list_words(
+                env.ctx,
+                &[
+                    RawWord::small(b'h' as i64),
+                    RawWord::small(b't' as i64),
+                    RawWord::small(b't' as i64),
+                    RawWord::small(b'p' as i64),
+                ],
+            );
+            let tcp = alloc_list_words(
+                env.ctx,
+                &[
+                    RawWord::small(b't' as i64),
+                    RawWord::small(b'c' as i64),
+                    RawWord::small(b'p' as i64),
+                ],
+            );
+            let empty_map = alloc_map_from_raw_pairs(env.ctx, &[]);
+            let ret1 = cbif_prim_net_getservbyname_2(
+                env,
+                &[env.ctx.brand_raw(http), env.ctx.brand_raw(tcp)],
+            );
+            assert!(ret1.is_cold_outcome());
+            assert!(matches!(
+                *dreamvm_core_bif::yielding::take_pending_cold_outcome()
+                    .expect("getservbyname dirty park trap"),
+                dreamvm_core_bif::yielding::BifColdOutcome::Trap { .. }
+            ));
+
+            let ret2 = cbif_prim_net_getservbyport_2(
+                env,
+                &[
+                    env.ctx.brand_raw(RawWord::small(80)),
+                    env.ctx.brand_raw(tcp),
+                ],
+            );
+            assert!(ret2.is_cold_outcome());
+            assert!(matches!(
+                *dreamvm_core_bif::yielding::take_pending_cold_outcome()
+                    .expect("getservbyport dirty park trap"),
+                dreamvm_core_bif::yielding::BifColdOutcome::Trap { .. }
+            ));
+
+            let ret3 = cbif_prim_net_getifaddrs_1(env, &[env.ctx.brand_raw(empty_map)]);
+            assert!(ret3.is_cold_outcome());
+            assert!(matches!(
+                *dreamvm_core_bif::yielding::take_pending_cold_outcome()
+                    .expect("getifaddrs dirty park trap"),
+                dreamvm_core_bif::yielding::BifColdOutcome::Trap { .. }
+            ));
+            assert_eq!(
+                dreamvm_nif::typed_bif::in_flight_dirty_bif_count(resources_key),
+                3,
+                "all three prim_net lookups must park onto the dirty I/O pool"
+            );
+            dreamvm_nif::typed_bif::on_actor_exit_dirty_bif(resources_key, env.self_pid);
+            env.self_pid = saved_pid;
+            drop(_dirty_guard);
+            let _ = woke_count;
+
+            // 3. Concurrent thread-safe `getservbyname_lookup` / `getservbyport_lookup`.
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    std::thread::spawn(|| {
+                        for _ in 0..8 {
+                            let _ =
+                                crate::net::net_nif::getservbyname_lookup(c"http", Some(c"tcp"));
+                            let _ = crate::net::net_nif::getservbyport_lookup(80, Some(c"tcp"));
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().expect("service lookup thread");
+            }
+
+            // 4. Raw `sin6_flowinfo` round-trip (no `htonl`/`ntohl` byte-swapping).
+            let raw_flow: u32 = 0x0001_2345;
+            let addr_v6 = env.ctx.heap.alloc_tuple(&[
+                RawWord::small(0),
+                RawWord::small(0),
+                RawWord::small(0),
+                RawWord::small(0),
+                RawWord::small(0),
+                RawWord::small(0),
+                RawWord::small(0),
+                RawWord::small(1),
+            ]);
+            let sa_map = alloc_map_from_raw_pairs(
+                env.ctx,
+                &[
+                    (atom(env, "family"), atom(env, "inet6")),
+                    (atom(env, "port"), RawWord::small(443)),
+                    (atom(env, "addr"), addr_v6),
+                    (atom(env, "flowinfo"), RawWord::small(i64::from(raw_flow))),
+                    (atom(env, "scope_id"), RawWord::small(7)),
+                ],
+            );
+            let sock_addr = decode_sockaddr(env.ctx, env.atoms, sa_map).expect("decode v6");
+            let encoded = encode_sockaddr(env.ctx, env.atoms, &sock_addr);
+            assert_eq!(
+                map_field(env, encoded, "flowinfo"),
+                Some(RawWord::small(i64::from(raw_flow)))
+            );
+            let owned_sa = crate::net::net_nif::SockAddrOwned::V6 {
+                port: 443,
+                segs: [0, 0, 0, 0, 0, 0, 0, 1],
+                flowinfo: raw_flow,
+                scope_id: 7,
+            };
+            let encoded_owned = encode_sockaddr_owned(env.ctx, env.atoms, &owned_sa);
+            assert_eq!(
+                map_field(env, encoded_owned, "flowinfo"),
+                Some(RawWord::small(i64::from(raw_flow)))
+            );
+            let (_, _, raw_back, _) =
+                crate::net::raw_sockopt::sockaddr_v6_raw_fields(&sock_addr).expect("raw v6 fields");
+            assert_eq!(raw_back, raw_flow);
+
+            // 5. `nif_peeloff/2` validates arity, handle, assoc_id, and closed state.
+            assert_eq!(
+                cbif_prim_socket_nif_peeloff_2(env, &[]).into_result().err(),
+                Some(BifErr::BadArity)
+            );
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_peeloff_2,
+                    [atom(env, "not_a_sock"), RawWord::small(1)]
+                ),
+                Err(BifErr::BadArg)
+            );
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            let s = adopt(
+                env,
+                reg,
+                sock,
+                libc::AF_INET,
+                libc::SOCK_DGRAM,
+                libc::IPPROTO_UDP,
+            );
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_peeloff_2,
+                    [s, atom(env, "not_an_int")]
+                ),
+                Err(BifErr::BadArg)
+            );
+            let got = nif!(env, cbif_prim_socket_nif_peeloff_2, [s, RawWord::small(1)]).unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "enotsup")]);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_close_1, [s]),
+                Ok(RawWord::atom(ATOM_OK))
+            );
+            let closed = nif!(env, cbif_prim_socket_nif_peeloff_2, [s, RawWord::small(1)]).unwrap();
+            assert_eq!(
+                elems(env, closed),
+                [atom(env, "error"), atom(env, "closed")]
+            );
+        });
+    }
+
+    #[test]
+    fn on_process_exit_for_unrelated_pid_triggers_zero_reactor_wakeups() {
+        with_socket_env(|env, reg| {
+            let notes: Arc<Mutex<Vec<CoreSocketNotification>>> = Arc::new(Mutex::new(Vec::new()));
+            let notes_sink = Arc::clone(&notes);
+            reg.set_notification_sink(Some(Arc::new(move |n| {
+                notes_sink.lock().unwrap().push(n);
+            })));
+            reg.ensure_reactor().unwrap();
+
+            let mut pairs = Vec::new();
+            let mut handles = Vec::new();
+            for i in 0..4u64 {
+                let (peer, local) = std::os::unix::net::UnixDatagram::pair().unwrap();
+                let s = adopt(
+                    env,
+                    reg,
+                    Socket::from(local),
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM,
+                    0,
+                );
+                let r = env.ctx.heap.alloc_local_ref(600 + i);
+                assert_eq!(
+                    nif!(
+                        env,
+                        cbif_prim_socket_nif_recv_4,
+                        [s, RawWord::small(0), RawWord::small(0), r]
+                    ),
+                    Ok(atom(env, "select"))
+                );
+                pairs.push(peer);
+                handles.push(s);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            let wakeups_before = reg.reactor_poll_wakeups.load(Ordering::Acquire);
+            for pid_num in 5000..5100 {
+                assert_eq!(reg.on_process_exit(RawWord::pid(pid_num, 0)), 0);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(
+                reg.reactor_poll_wakeups.load(Ordering::Acquire),
+                wakeups_before,
+                "unrelated process exits must cause zero reactor wakeups"
+            );
+
+            // Trigger readiness on just socket 2 across two cycles to verify incremental epoll.
+            for cycle in 0..2u64 {
+                notes.lock().unwrap().clear();
+                pairs[2].send(b"ping").unwrap();
+                let dl = std::time::Instant::now() + Duration::from_secs(2);
+                while notes.lock().unwrap().is_empty() && std::time::Instant::now() < dl {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(notes.lock().unwrap().len(), 1);
+                let r = env.ctx.heap.alloc_local_ref(700 + cycle);
+                let got = nif!(
+                    env,
+                    cbif_prim_socket_nif_recv_4,
+                    [handles[2], RawWord::small(0), RawWord::small(0), r]
+                )
+                .unwrap();
+                assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK));
+                let r_rearm = env.ctx.heap.alloc_local_ref(750 + cycle);
+                assert_eq!(
+                    nif!(
+                        env,
+                        cbif_prim_socket_nif_recv_4,
+                        [handles[2], RawWord::small(0), RawWord::small(0), r_rearm]
+                    ),
+                    Ok(atom(env, "select"))
+                );
+            }
         });
     }
 }

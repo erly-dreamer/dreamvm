@@ -8,9 +8,11 @@
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use dreamvm_core_actor::io_port_driver::PortError;
 
 use super::InetPort;
 
@@ -60,15 +62,62 @@ pub(crate) struct Reactor {
     /// Counts non-timeout `epoll_wait` / `poll` returns for idle-spin assertions in tests.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) poll_wakeups: AtomicU64,
-    wake_tx: OnceLock<OwnedFd>,
+    /// Published `true` strictly after the reactor thread is spawned and `wake_tx` is stored.
+    started: AtomicBool,
+    /// Dekker-ordered wake coalescing flag paired with `reg_gen`/`interest_gen`.
+    wake_pending: Arc<AtomicBool>,
+    wake_tx: Mutex<Option<OwnedFd>>,
 }
 
 impl Reactor {
-    /// Registers `port` under its port word, starting the thread on first use.
+    /// Ensures the reactor thread is running before a port slot is allocated.
+    ///
+    /// Spawns the thread *before* publishing `wake_tx` / `started` so a transient
+    /// `EAGAIN` / `EMFILE` never permanently poisons `inet_drv`; the next call retries.
+    pub(crate) fn ensure_started(self: &Arc<Self>) -> Result<(), PortError> {
+        if self.started.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = lock(&self.wake_tx);
+        if self.started.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (rx, tx) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .map_err(|_| PortError::SystemLimit)?;
+        #[cfg(target_os = "linux")]
+        let poller = {
+            let poller =
+                crate::net::raw_sockopt::EpollPoller::new().map_err(|_| PortError::SystemLimit)?;
+            poller
+                .add(rx.as_raw_fd(), libc::EPOLLIN as u32, WAKE_TOKEN)
+                .map_err(|_| PortError::SystemLimit)?;
+            poller
+        };
+        let reactor = Arc::downgrade(self);
+        let wake_pending = Arc::clone(&self.wake_pending);
+        #[cfg(target_os = "linux")]
+        std::thread::Builder::new()
+            .name("dreamvm-inet-poll".to_owned())
+            .spawn(move || run(&reactor, &rx, poller, &wake_pending))
+            .map_err(|_| PortError::SystemLimit)?;
+        #[cfg(not(target_os = "linux"))]
+        std::thread::Builder::new()
+            .name("dreamvm-inet-poll".to_owned())
+            .spawn(move || run(&reactor, &rx, &wake_pending))
+            .map_err(|_| PortError::SystemLimit)?;
+        *guard = Some(tx);
+        self.started.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Registers `port` under its port word. Callers invoke [`Self::ensure_started`]
+    /// prior to opening the port slot so registration never fails silently.
     pub(crate) fn register(self: &Arc<Self>, key: u64, port: &Arc<InetPort>) {
         lock(&self.ports).insert(key, Arc::downgrade(port));
-        self.reg_gen.fetch_add(1, Ordering::Release);
-        self.start();
+        self.reg_gen.fetch_add(1, Ordering::SeqCst);
+        let _ = self.ensure_started();
         self.wake();
     }
 
@@ -79,52 +128,34 @@ impl Reactor {
 
     pub(crate) fn deregister(&self, key: u64) {
         lock(&self.ports).remove(&key);
-        self.reg_gen.fetch_add(1, Ordering::Release);
+        self.reg_gen.fetch_add(1, Ordering::SeqCst);
         self.wake();
     }
 
-    /// Makes the thread re-read every port's interest.
+    /// Makes the thread re-read every port's interest, coalescing bursts via Dekker ordering.
     pub(crate) fn wake(&self) {
-        self.interest_gen.fetch_add(1, Ordering::Release);
-        if let Some(tx) = self.wake_tx.get() {
-            let _ = rustix::io::write(tx, &[1]);
-        }
-    }
-
-    fn start(self: &Arc<Self>) {
-        if self.wake_tx.get().is_some() {
+        self.interest_gen.fetch_add(1, Ordering::SeqCst);
+        if !self.started.load(Ordering::Acquire) {
             return;
         }
-        let Ok((rx, tx)) = rustix::pipe::pipe_with(
-            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-        ) else {
+        if self.wake_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let guard = lock(&self.wake_tx);
+        let Some(ref tx) = *guard else {
+            self.wake_pending.store(false, Ordering::SeqCst);
             return;
         };
-        #[cfg(target_os = "linux")]
-        let poller = {
-            let Ok(poller) = crate::net::raw_sockopt::EpollPoller::new() else {
-                return;
-            };
-            if poller
-                .add(rx.as_raw_fd(), libc::EPOLLIN as u32, WAKE_TOKEN)
-                .is_err()
-            {
-                return;
+        loop {
+            match rustix::io::write(tx, &[1]) {
+                Ok(_) | Err(rustix::io::Errno::AGAIN) => return,
+                Err(rustix::io::Errno::INTR) => {}
+                Err(_) => {
+                    self.wake_pending.store(false, Ordering::SeqCst);
+                    return;
+                }
             }
-            poller
-        };
-        if self.wake_tx.set(tx).is_err() {
-            return;
         }
-        let reactor = Arc::downgrade(self);
-        #[cfg(target_os = "linux")]
-        let _ = std::thread::Builder::new()
-            .name("dreamvm-inet-poll".to_owned())
-            .spawn(move || run(&reactor, &rx, poller));
-        #[cfg(not(target_os = "linux"))]
-        let _ = std::thread::Builder::new()
-            .name("dreamvm-inet-poll".to_owned())
-            .spawn(move || run(&reactor, &rx));
     }
 }
 
@@ -231,6 +262,7 @@ fn run(
     reactor: &Weak<Reactor>,
     wake_rx: &OwnedFd,
     mut poller: crate::net::raw_sockopt::EpollPoller,
+    wake_pending: &AtomicBool,
 ) {
     struct EpollSlot {
         port_key: u64,
@@ -266,11 +298,12 @@ fn run(
 
     loop {
         while matches!(rustix::io::read(wake_rx, &mut drain), Ok(n) if n > 0) {}
+        wake_pending.store(false, Ordering::SeqCst);
         let Some(this) = reactor.upgrade() else {
             return;
         };
-        let cur_reg = this.reg_gen.load(Ordering::Acquire);
-        let cached_int = this.interest_gen.load(Ordering::Acquire);
+        let cur_reg = this.reg_gen.load(Ordering::SeqCst);
+        let cached_int = this.interest_gen.load(Ordering::SeqCst);
         if cur_reg != cached_reg {
             ports.clear();
             ports.extend(lock(&this.ports).values().filter_map(Weak::upgrade));
@@ -528,7 +561,13 @@ fn run(
             let n = match poller.wait(&mut ready_events, timeout_ms) {
                 Ok(n) => n,
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                Err(_) => return,
+                Err(_) => {
+                    // Never exit the reactor thread permanently on transient poll errors;
+                    // back off 1 ms and rebuild the poller cleanly on the outer loop.
+                    force_rebuild_poller = true;
+                    std::thread::sleep(Duration::from_millis(1));
+                    break;
+                }
             };
             #[cfg(test)]
             if n > 0
@@ -574,6 +613,7 @@ fn run(
 
             if woke_pipe {
                 while matches!(rustix::io::read(wake_rx, &mut drain), Ok(n) if n > 0) {}
+                wake_pending.store(false, Ordering::SeqCst);
             }
             last_wait_had_orphan = orphan_token;
             if orphan_token {
@@ -583,8 +623,8 @@ fn run(
             let Some(this) = reactor.upgrade() else {
                 return;
             };
-            let reg_changed = this.reg_gen.load(Ordering::Acquire) != cached_reg;
-            let int_changed = this.interest_gen.load(Ordering::Acquire) != cached_int;
+            let reg_changed = this.reg_gen.load(Ordering::SeqCst) != cached_reg;
+            let int_changed = this.interest_gen.load(Ordering::SeqCst) != cached_int;
             drop(this);
 
             let now = Instant::now();
@@ -609,7 +649,7 @@ fn run(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
+fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd, wake_pending: &AtomicBool) {
     let mut drain = [0u8; 64];
     let mut cached_reg = u64::MAX;
     let mut ports: Vec<Arc<InetPort>> = Vec::new();
@@ -623,11 +663,12 @@ fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
 
     loop {
         while matches!(rustix::io::read(wake_rx, &mut drain), Ok(n) if n > 0) {}
+        wake_pending.store(false, Ordering::SeqCst);
         let Some(this) = reactor.upgrade() else {
             return;
         };
-        let cur_reg = this.reg_gen.load(Ordering::Acquire);
-        let cached_int = this.interest_gen.load(Ordering::Acquire);
+        let cur_reg = this.reg_gen.load(Ordering::SeqCst);
+        let cached_int = this.interest_gen.load(Ordering::SeqCst);
         if cur_reg != cached_reg {
             ports.clear();
             ports.extend(lock(&this.ports).values().filter_map(Weak::upgrade));
@@ -744,18 +785,22 @@ fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
             match crate::net::raw_sockopt::poll_ordinals(&mut fds, timeout_ms) {
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                Err(_) => return,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    break;
+                }
             }
 
             if (fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
                 while matches!(rustix::io::read(wake_rx, &mut drain), Ok(n) if n > 0) {}
+                wake_pending.store(false, Ordering::SeqCst);
             }
 
             let Some(this) = reactor.upgrade() else {
                 return;
             };
-            let reg_changed = this.reg_gen.load(Ordering::Acquire) != cached_reg;
-            let int_changed = this.interest_gen.load(Ordering::Acquire) != cached_int;
+            let reg_changed = this.reg_gen.load(Ordering::SeqCst) != cached_reg;
+            let int_changed = this.interest_gen.load(Ordering::SeqCst) != cached_int;
             drop(this);
 
             fired_buf.clear();

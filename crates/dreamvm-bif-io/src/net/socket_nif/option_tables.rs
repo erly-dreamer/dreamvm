@@ -511,22 +511,36 @@ pub(super) const PLAIN_SCTP_OPTIONS: &[PlainOpt] = &[
     ),
 ];
 
-/// Options under `IPPROTO_SCTP` defined in OTP's table without NIF getters/setters (opt=0).
+/// Options under `IPPROTO_SCTP` defined in OTP's table without implemented
+/// structured NIF getters/setters: published as bare atoms so `prim_socket`
+/// reports them unsupported instead of falsely advertising support.
 pub(crate) const UNIMPLEMENTED_SCTP_OPTIONS: &[&str] = &[
+    "adaptation_layer",
+    "associnfo",
     "auth_active_key",
     "auth_chunk",
     "auth_delete_key",
     "auth_key",
     "context",
+    "default_send_param",
     "delayed_ack_time",
+    "events",
     "explicit_eor",
     "fragment_interleave",
+    "get_assoc_stats",
+    "get_peer_addr_info",
     "hmac_ident",
+    "initmsg",
     "local_auth_chunks",
     "maxburst",
     "partial_delivery",
+    "peer_addr_params",
     "peer_auth_chunks",
+    "primary_addr",
     "reset_streams",
+    "rtoinfo",
+    "set_peer_primary_addr",
+    "status",
     "use_ext_recvinfo",
 ];
 
@@ -550,14 +564,41 @@ pub(crate) const OPTION_LEVELS: &[(&str, &[PlainOpt])] = &[
     ("sctp", PLAIN_SCTP_OPTIONS),
 ];
 
+/// One structured socket option served by an explicit `setopt`/`getopt` handler,
+/// paired with its platform kernel option number in this single authoritative table.
+#[derive(Clone, Copy)]
+pub(crate) struct StructuredOpt {
+    pub(crate) name: &'static str,
+    pub(crate) sys_opt: Option<libc::c_int>,
+}
+
+macro_rules! structured_opt {
+    ($name:literal, $linux_opt:expr) => {
+        StructuredOpt {
+            name: $name,
+            #[cfg(target_os = "linux")]
+            sys_opt: Some($linux_opt),
+            #[cfg(not(target_os = "linux"))]
+            sys_opt: None,
+        }
+    };
+}
+
 /// Options this host serves with a handler of its own because their value has
 /// more structure than a boolean, an integer, or a string.
 ///
 /// Kept beside [`OPTION_LEVELS`] rather than inside it so the capability
 /// answer stays derived from the implementation: every name here has a real
-/// `setopt`/`getopt` arm, and every name in the table has a kernel option.
+/// `setopt`/`getopt` arm, and its kernel option number lives once in this table.
 /// `{ip, tos}` decodes OTP's native, legacy-map, and DSCP-atom forms, and its
 /// handler carries the same target guard the constant does.
+pub(super) const STRUCTURED_SOCKET_OPTIONS: &[StructuredOpt] = &[
+    structured_opt!("domain", libc::SO_DOMAIN),
+    structured_opt!("linger", libc::SO_LINGER),
+    structured_opt!("protocol", libc::SO_PROTOCOL),
+    structured_opt!("type", libc::SO_TYPE),
+];
+
 #[cfg(not(any(
     target_os = "fuchsia",
     target_os = "redox",
@@ -565,18 +606,18 @@ pub(crate) const OPTION_LEVELS: &[(&str, &[PlainOpt])] = &[
     target_os = "illumos",
     target_os = "haiku"
 )))]
-pub(super) const STRUCTURED_IP_OPTIONS: &[&str] = &[
-    "add_membership",
-    "add_source_membership",
-    "block_source",
-    "drop_membership",
-    "drop_source_membership",
-    "msfilter",
-    "mtu_discover",
-    "multicast_if",
-    "pktoptions",
-    "tos",
-    "unblock_source",
+pub(super) const STRUCTURED_IP_OPTIONS: &[StructuredOpt] = &[
+    structured_opt!("add_membership", libc::IP_ADD_MEMBERSHIP),
+    structured_opt!("add_source_membership", libc::IP_ADD_SOURCE_MEMBERSHIP),
+    structured_opt!("block_source", libc::IP_BLOCK_SOURCE),
+    structured_opt!("drop_membership", libc::IP_DROP_MEMBERSHIP),
+    structured_opt!("drop_source_membership", libc::IP_DROP_SOURCE_MEMBERSHIP),
+    structured_opt!("msfilter", libc::IP_MSFILTER),
+    structured_opt!("mtu_discover", libc::IP_MTU_DISCOVER),
+    structured_opt!("multicast_if", libc::IP_MULTICAST_IF),
+    structured_opt!("pktoptions", libc::IP_PKTOPTIONS),
+    structured_opt!("tos", libc::IP_TOS),
+    structured_opt!("unblock_source", libc::IP_UNBLOCK_SOURCE),
 ];
 
 #[cfg(any(
@@ -586,52 +627,36 @@ pub(super) const STRUCTURED_IP_OPTIONS: &[&str] = &[
     target_os = "illumos",
     target_os = "haiku"
 ))]
-const STRUCTURED_IP_OPTIONS: &[&str] = &[
-    "add_membership",
-    "add_source_membership",
-    "block_source",
-    "drop_membership",
-    "drop_source_membership",
-    "msfilter",
-    "mtu_discover",
-    "multicast_if",
-    "pktoptions",
-    "unblock_source",
+const STRUCTURED_IP_OPTIONS: &[StructuredOpt] = &[
+    structured_opt!("add_membership", libc::IP_ADD_MEMBERSHIP),
+    structured_opt!("add_source_membership", libc::IP_ADD_SOURCE_MEMBERSHIP),
+    structured_opt!("block_source", libc::IP_BLOCK_SOURCE),
+    structured_opt!("drop_membership", libc::IP_DROP_MEMBERSHIP),
+    structured_opt!("drop_source_membership", libc::IP_DROP_SOURCE_MEMBERSHIP),
+    structured_opt!("msfilter", libc::IP_MSFILTER),
+    structured_opt!("mtu_discover", libc::IP_MTU_DISCOVER),
+    structured_opt!("multicast_if", libc::IP_MULTICAST_IF),
+    structured_opt!("pktoptions", libc::IP_PKTOPTIONS),
+    structured_opt!("unblock_source", libc::IP_UNBLOCK_SOURCE),
 ];
 
-pub(super) const STRUCTURED_SCTP_OPTIONS: &[&str] = &[
-    "adaptation_layer",
-    "associnfo",
-    "default_send_param",
-    "events",
-    "get_assoc_stats",
-    "get_peer_addr_info",
-    "initmsg",
-    "peer_addr_params",
-    "primary_addr",
-    "rtoinfo",
-    "set_peer_primary_addr",
-    "status",
+pub(super) const STRUCTURED_IPV6_OPTIONS: &[StructuredOpt] = &[
+    structured_opt!("add_membership", libc::IPV6_ADD_MEMBERSHIP),
+    structured_opt!("addrform", libc::IPV6_ADDRFORM),
+    structured_opt!("drop_membership", libc::IPV6_DROP_MEMBERSHIP),
+    structured_opt!("mtu_discover", libc::IPV6_MTU_DISCOVER),
+    structured_opt!("multicast_hops", libc::IPV6_MULTICAST_HOPS),
+    structured_opt!("unicast_hops", libc::IPV6_UNICAST_HOPS),
 ];
 
-pub(crate) const STRUCTURED_OPTIONS: &[(&str, &[&str])] = &[
-    ("socket", &["domain", "linger", "protocol", "type"]),
+pub(crate) const STRUCTURED_OPTIONS: &[(&str, &[StructuredOpt])] = &[
+    ("socket", STRUCTURED_SOCKET_OPTIONS),
     ("ip", STRUCTURED_IP_OPTIONS),
-    (
-        "ipv6",
-        &[
-            "add_membership",
-            "addrform",
-            "drop_membership",
-            "mtu_discover",
-            "multicast_hops",
-            "unicast_hops",
-        ],
-    ),
-    ("sctp", STRUCTURED_SCTP_OPTIONS),
+    ("ipv6", STRUCTURED_IPV6_OPTIONS),
 ];
 
 /// Look up a plain kernel option by its public level and name.
+#[cfg(test)]
 pub(crate) fn find_plain_option(level: &str, name: &str) -> Option<&'static PlainOpt> {
     OPTION_LEVELS
         .iter()
@@ -641,6 +666,21 @@ pub(crate) fn find_plain_option(level: &str, name: &str) -> Option<&'static Plai
                 .iter()
                 .find(|option| option.hosted && option.name == name)
         })
+}
+
+/// Look up the host option number for any implemented plain or structured option.
+/// Returns `None` for unimplemented options so `prim_socket:nif_supports(options)`
+/// never advertises an unimplemented option as supported.
+#[cfg(test)]
+pub(crate) fn find_option_number(level: &str, name: &str) -> Option<libc::c_int> {
+    if let Some(option) = find_plain_option(level, name) {
+        return Some(option.sys_opt);
+    }
+    STRUCTURED_OPTIONS
+        .iter()
+        .find(|(candidate, _)| *candidate == level)
+        .and_then(|(_, options)| options.iter().find(|opt| opt.name == name))
+        .and_then(|opt| opt.sys_opt)
 }
 
 /// Look up a plain kernel option by its numeric `(sys_level, sys_opt)` pair.

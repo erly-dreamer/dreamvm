@@ -41,15 +41,21 @@ struct Requestor {
     select_ref: u64,
 }
 
+/// Lifecycle state of the requestor that currently holds a queue's turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CurrentTurnState {
+    /// Actively running on a scheduler thread.
+    Running,
+    /// Armed a readiness select (or already notified) and keeps the turn across calls.
+    ArmedSelect,
+    /// Running an off-scheduler dirty transfer (e.g., `sendfile(2)`). The turn stays
+    /// held past caller exit and cannot be cancelled until the transfer finishes.
+    ParkedDirty,
+}
+
 #[derive(Debug, Default)]
 struct Queue {
-    current: Option<Requestor>,
-    /// Whether the current requestor has a select armed (or already sent)
-    /// for its operation, so it keeps the turn when its call returns.
-    armed: bool,
-    /// Whether the current requestor's transfer runs off the scheduler. The
-    /// turn then stays with it, even past its exit, until the transfer stops.
-    held: bool,
+    current: Option<(Requestor, CurrentTurnState)>,
     waiting: VecDeque<Requestor>,
 }
 
@@ -61,9 +67,9 @@ impl Queue {
     /// Passes the turn to the next waiting requestor, returning the select to
     /// arm for it.
     fn activate_next(&mut self, kind: CoreRequestKind) -> Option<CorePendingSelect> {
-        self.current = self.waiting.pop_front();
-        self.armed = self.current.is_some();
-        self.current.map(|next| CorePendingSelect {
+        let next = self.waiting.pop_front();
+        self.current = next.map(|r| (r, CurrentTurnState::ArmedSelect));
+        next.map(|next| CorePendingSelect {
             caller_pid: next.pid,
             interest: kind.interest(),
             select_ref: next.select_ref,
@@ -93,9 +99,9 @@ pub(super) enum CoreRequestEntry {
 pub(super) enum CoreRequestCancel {
     NotFound,
     /// A waiting request left the queue.
-    Unqueued,
+    Unqueued(RawWord),
     /// The current request ended and the turn passed on.
-    Current,
+    Current(RawWord),
 }
 
 /// A queue change and the select it arms for the requestor that now holds
@@ -122,7 +128,7 @@ impl CoreRequestQueues {
 
     /// Whether a process other than `pid` holds the `kind` turn.
     pub(super) fn held_by_other(&mut self, kind: CoreRequestKind, pid: RawWord) -> bool {
-        self.queue(kind).current.is_some_and(|c| c.pid != pid)
+        self.queue(kind).current.is_some_and(|(c, _)| c.pid != pid)
     }
 
     pub(super) fn enter(
@@ -133,7 +139,7 @@ impl CoreRequestQueues {
     ) -> CoreRequestEntry {
         let queue = self.queue(kind);
         match queue.current {
-            Some(current) if current.pid != pid => {
+            Some((current, _)) if current.pid != pid => {
                 if queue.waiting.iter().any(|w| w.pid == pid) {
                     CoreRequestEntry::AlreadyQueued
                 } else {
@@ -142,8 +148,7 @@ impl CoreRequestQueues {
                 }
             }
             _ => {
-                queue.current = Some(Requestor { pid, select_ref });
-                queue.armed = false;
+                queue.current = Some((Requestor { pid, select_ref }, CurrentTurnState::Running));
                 CoreRequestEntry::Proceed
             }
         }
@@ -152,8 +157,10 @@ impl CoreRequestQueues {
     /// Records that the operation `select_ref` armed a select.
     pub(super) fn mark_armed(&mut self, select_ref: u64) {
         for (_, queue) in self.queues() {
-            if queue.current.is_some_and(|c| c.select_ref == select_ref) {
-                queue.armed = true;
+            if let Some((c, state)) = &mut queue.current
+                && c.select_ref == select_ref
+            {
+                *state = CurrentTurnState::ArmedSelect;
             }
         }
     }
@@ -165,28 +172,28 @@ impl CoreRequestQueues {
 
     /// Ends `pid`'s call made with `select_ref` (`None` for a `zero` poll,
     /// which always gives up the turn). A call that armed a select keeps the
-    /// turn; otherwise it passes on, or on `failed` every waiting requestor is
-    /// returned for an abort.
+    /// turn; otherwise it passes on, or when `abort_waiters` is true every
+    /// waiting requestor is returned for an abort.
     pub(super) fn finish(
         &mut self,
         kind: CoreRequestKind,
         pid: RawWord,
         select_ref: Option<u64>,
-        failed: bool,
+        abort_waiters: bool,
     ) -> CoreRequestChange<Vec<CorePendingSelect>> {
         let queue = self.queue(kind);
-        let holds = queue.current.is_some_and(|c| {
-            c.pid == pid && select_ref.is_none_or(|select_ref| c.select_ref == select_ref)
-        });
-        if holds {
-            queue.held = false;
-        }
-        if !holds || (select_ref.is_some() && queue.armed) {
+        let Some((current, state)) = queue.current else {
+            return (Vec::new(), None);
+        };
+        let holds = current.pid == pid && select_ref.is_none_or(|sr| current.select_ref == sr);
+        if !holds {
             return (Vec::new(), None);
         }
-        if failed {
+        if select_ref.is_some() && state == CurrentTurnState::ArmedSelect {
+            return (Vec::new(), None);
+        }
+        if abort_waiters {
             queue.current = None;
-            queue.armed = false;
             let abort = queue
                 .waiting
                 .drain(..)
@@ -205,6 +212,9 @@ impl CoreRequestQueues {
     /// `_send`, and `_accept` do: the current requestor's own operation ends
     /// its turn; another process's waiting one leaves the queue. Without a
     /// scope, any queue's request with that handle is cancelled.
+    ///
+    /// A `ParkedDirty` operation (an off-scheduler `sendfile(2)` in flight)
+    /// cannot be cancelled early so a second concurrent writer is never promoted.
     pub(super) fn cancel(
         &mut self,
         scope: Option<(CoreRequestKind, RawWord)>,
@@ -215,11 +225,17 @@ impl CoreRequestQueues {
                 continue;
             }
             let caller = scope.map(|(_, pid)| pid);
-            if let Some(current) = queue.current
+            if let Some((current, state)) = queue.current
                 && caller.is_none_or(|pid| pid == current.pid)
             {
                 if current.select_ref == select_ref {
-                    return (CoreRequestCancel::Current, queue.activate_next(kind));
+                    if state == CurrentTurnState::ParkedDirty {
+                        return (CoreRequestCancel::NotFound, None);
+                    }
+                    return (
+                        CoreRequestCancel::Current(current.pid),
+                        queue.activate_next(kind),
+                    );
                 }
                 if caller.is_some() {
                     return (CoreRequestCancel::NotFound, None);
@@ -230,8 +246,11 @@ impl CoreRequestQueues {
                 .iter()
                 .position(|w| w.select_ref == select_ref && caller.is_none_or(|pid| pid == w.pid))
             {
-                queue.waiting.remove(at);
-                return (CoreRequestCancel::Unqueued, None);
+                let removed = queue.waiting.remove(at);
+                return (
+                    CoreRequestCancel::Unqueued(removed.map_or(RawWord::NIL, |r| r.pid)),
+                    None,
+                );
             }
         }
         (CoreRequestCancel::NotFound, None)
@@ -240,8 +259,10 @@ impl CoreRequestQueues {
     /// Keeps `pid`'s `kind` turn while its transfer runs off the scheduler.
     pub(super) fn hold(&mut self, kind: CoreRequestKind, pid: RawWord) {
         let queue = self.queue(kind);
-        if queue.current.is_some_and(|c| c.pid == pid) {
-            queue.held = true;
+        if let Some((c, state)) = &mut queue.current
+            && c.pid == pid
+        {
+            *state = CurrentTurnState::ParkedDirty;
         }
     }
 
@@ -253,10 +274,12 @@ impl CoreRequestQueues {
         pid: RawWord,
     ) -> CoreRequestChange<()> {
         let queue = self.queue(kind);
-        if !queue.held || queue.current.is_none_or(|c| c.pid != pid) {
+        let Some((c, CurrentTurnState::ParkedDirty)) = queue.current else {
+            return ((), None);
+        };
+        if c.pid != pid {
             return ((), None);
         }
-        queue.held = false;
         ((), queue.activate_next(kind))
     }
 
@@ -266,7 +289,10 @@ impl CoreRequestQueues {
         let mut activate = Vec::new();
         for (kind, queue) in self.queues() {
             queue.waiting.retain(|w| w.pid != pid);
-            if !queue.held && queue.current.is_some_and(|c| c.pid == pid) {
+            if let Some((c, state)) = queue.current
+                && state != CurrentTurnState::ParkedDirty
+                && c.pid == pid
+            {
                 activate.extend(queue.activate_next(kind));
             }
         }
@@ -281,8 +307,6 @@ impl CoreRequestQueues {
         let mut waiting = Vec::new();
         for (kind, queue) in self.queues() {
             queue.current = None;
-            queue.armed = false;
-            queue.held = false;
             waiting.extend(queue.waiting.drain(..).map(|w| CorePendingSelect {
                 caller_pid: w.pid,
                 interest: kind.interest(),
@@ -290,6 +314,32 @@ impl CoreRequestQueues {
             }));
         }
         waiting
+    }
+
+    /// Collects every PID currently holding or waiting in any queue.
+    pub(super) fn participant_pids(&self, out: &mut Vec<RawWord>) {
+        for queue in [&self.readers, &self.writers, &self.acceptors] {
+            if let Some((c, _)) = queue.current
+                && c.pid != RawWord::NIL
+            {
+                out.push(c.pid);
+            }
+            for w in &queue.waiting {
+                if w.pid != RawWord::NIL {
+                    out.push(w.pid);
+                }
+            }
+        }
+    }
+
+    /// Whether `pid` currently holds a turn or waits in any request queue.
+    pub(super) fn references_pid(&self, pid: RawWord) -> bool {
+        [&self.readers, &self.writers, &self.acceptors]
+            .into_iter()
+            .any(|q| {
+                q.current.is_some_and(|(c, _)| c.pid == pid)
+                    || q.waiting.iter().any(|w| w.pid == pid)
+            })
     }
 
     /// `num_readers`, `num_writers`, and `num_acceptors`.
@@ -348,10 +398,10 @@ pub(super) fn queued_request_parking<'ctx, 'call, 'vm>(
             return body(env).into_ret();
         }
         let (waiting, held_by_other) = {
-            let mut requests = res.requests();
+            let mut ctrl = res.control();
             (
-                requests.is_waiting(kind, pid),
-                requests.held_by_other(kind, pid),
+                ctrl.requests.is_waiting(kind, pid),
+                ctrl.requests.held_by_other(kind, pid),
             )
         };
         if waiting {
@@ -366,7 +416,7 @@ pub(super) fn queued_request_parking<'ctx, 'call, 'vm>(
         }
     }
     if let Some(select_ref) = select_ref {
-        let entry = res.requests().enter(kind, pid, select_ref);
+        let entry = res.enter_request(kind, pid, select_ref);
         match entry {
             CoreRequestEntry::Proceed => {}
             CoreRequestEntry::Queued => {
@@ -416,12 +466,23 @@ fn finish_request<'call>(
 ) -> BifRet<'call> {
     let pid = env.self_pid;
     let failure = failure_reason(env, ret);
-    // `send_check_fail` keeps the writer and its queue on EINVAL.
-    if kind == CoreRequestKind::Writer && failure == Some("einval") {
-        return ret;
-    }
-    let (abort, activated, invalid_waiter) =
-        res.update_requests(|requests| requests.finish(kind, pid, select_ref, failure.is_some()));
+    // OTP `unix_socket_syncio.c` (`send_check_fail`): a writer `EINVAL` does not
+    // abort queued waiters, but still releases an unarmed or parked-dirty turn
+    // so `writersQ` is never wedged behind an unarmed current writer.
+    let abort_waiters =
+        failure.is_some() && !(kind == CoreRequestKind::Writer && failure == Some("einval"));
+    let (abort, activated, invalid_waiter) = res.update_requests(
+        |requests| requests.finish(kind, pid, select_ref, abort_waiters),
+        |abort| {
+            let mut pids = vec![pid];
+            for w in abort {
+                if !pids.contains(&w.caller_pid) {
+                    pids.push(w.caller_pid);
+                }
+            }
+            pids
+        },
+    );
     let reg = super::socket_registry_from_env(env);
     if activated {
         reg.wake_reactor();
@@ -433,7 +494,7 @@ fn finish_request<'call>(
             select_ref: w.select_ref,
         }]);
     }
-    if let Some(reason) = failure {
+    if abort_waiters && let Some(reason) = failure {
         let notes: Vec<CoreSocketNotification> = abort
             .into_iter()
             .map(|w| CoreSocketNotification::Abort {
@@ -502,5 +563,54 @@ mod tests {
             Some((next, 20))
         );
         assert!(!requests.held_by_other(CoreRequestKind::Writer, next));
+    }
+
+    #[test]
+    fn cancel_never_promotes_second_writer_while_parked_dirty() {
+        let (owner, next) = (RawWord::small(1), RawWord::small(2));
+        let mut requests = CoreRequestQueues::default();
+        assert!(matches!(
+            requests.enter(CoreRequestKind::Writer, owner, 10),
+            CoreRequestEntry::Proceed
+        ));
+        assert!(matches!(
+            requests.enter(CoreRequestKind::Writer, next, 20),
+            CoreRequestEntry::Queued
+        ));
+        requests.hold(CoreRequestKind::Writer, owner);
+
+        // Neither scoped nor unscoped cancel may promote `next` while dirty I/O runs.
+        let (scoped, act1) = requests.cancel(Some((CoreRequestKind::Writer, owner)), 10);
+        assert!(matches!(scoped, CoreRequestCancel::NotFound));
+        assert!(act1.is_none());
+        let (unscoped, act2) = requests.cancel(None, 10);
+        assert!(matches!(unscoped, CoreRequestCancel::NotFound));
+        assert!(act2.is_none());
+        assert!(requests.held_by_other(CoreRequestKind::Writer, next));
+
+        // Finishing the parked dirty job without aborting waiters (e.g., EINVAL)
+        // clears `ParkedDirty` and promotes `next` cleanly.
+        let (aborted, act3) = requests.finish(CoreRequestKind::Writer, owner, Some(10), false);
+        assert!(aborted.is_empty());
+        assert_eq!(act3.map(|s| (s.caller_pid, s.select_ref)), Some((next, 20)));
+        assert!(!requests.held_by_other(CoreRequestKind::Writer, next));
+    }
+
+    #[test]
+    fn unarmed_writer_einval_releases_turn_without_aborting_waiters() {
+        let (w1, w2) = (RawWord::small(1), RawWord::small(2));
+        let mut requests = CoreRequestQueues::default();
+        assert!(matches!(
+            requests.enter(CoreRequestKind::Writer, w1, 10),
+            CoreRequestEntry::Proceed
+        ));
+        assert!(matches!(
+            requests.enter(CoreRequestKind::Writer, w2, 20),
+            CoreRequestEntry::Queued
+        ));
+        let (aborted, act) = requests.finish(CoreRequestKind::Writer, w1, Some(10), false);
+        assert!(aborted.is_empty());
+        assert_eq!(act.map(|s| (s.caller_pid, s.select_ref)), Some((w2, 20)));
+        assert!(!requests.held_by_other(CoreRequestKind::Writer, w2));
     }
 }

@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, CString};
+#[cfg(not(target_os = "linux"))]
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) fn errno_name(errno: i32) -> &'static str {
@@ -224,12 +225,76 @@ pub(crate) fn eai_reason(code: i32) -> &'static str {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn servent_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+#[cfg(target_os = "linux")]
+const SERVENT_MAX_BUF: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn getservbyname_r(
+        name: *const libc::c_char,
+        proto: *const libc::c_char,
+        result_buf: *mut libc::servent,
+        buf: *mut libc::c_char,
+        buflen: libc::size_t,
+        result: *mut *mut libc::servent,
+    ) -> libc::c_int;
+
+    fn getservbyport_r(
+        port: libc::c_int,
+        proto: *const libc::c_char,
+        result_buf: *mut libc::servent,
+        buf: *mut libc::c_char,
+        buflen: libc::size_t,
+        result: *mut *mut libc::servent,
+    ) -> libc::c_int;
+}
+
+/// `getservbyname(3)` (reentrant `getservbyname_r` on Linux); a `None` protocol matches any.
+#[cfg(target_os = "linux")]
+pub(crate) fn getservbyname_lookup(name: &CStr, proto: Option<&CStr>) -> Option<u16> {
+    let proto_ptr = proto.map_or(std::ptr::null(), CStr::as_ptr);
+    let mut buf_len = 1024usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `servent` is plain C data; zeroing initializes all fields.
+        let mut result_buf: libc::servent = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::servent = std::ptr::null_mut();
+        // SAFETY: `name`/`proto_ptr` outlive the call; `result_buf` and `buf` are
+        // writable for `buf.len()` bytes; no pointer into `buf` escapes.
+        let rc = unsafe {
+            getservbyname_r(
+                name.as_ptr(),
+                proto_ptr,
+                &mut result_buf,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf_len >= SERVENT_MAX_BUF {
+                return None;
+            }
+            buf_len = (buf_len * 2).min(SERVENT_MAX_BUF);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: `result` points into `result_buf`, which is still live.
+        let port = unsafe { (*result).s_port };
+        return Some(u16::from_be(port as u16));
+    }
+}
+
 /// `getservbyname(3)`; a `None` protocol matches any.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn getservbyname_lookup(name: &CStr, proto: Option<&CStr>) -> Option<u16> {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `name`/`proto` outlive the call; the lock serializes the shared
@@ -243,7 +308,51 @@ pub(crate) fn getservbyname_lookup(name: &CStr, proto: Option<&CStr>) -> Option<
     Some(u16::from_be(port as u16))
 }
 
+/// `getservbyport(3)` (reentrant `getservbyport_r` on Linux) for a host-order
+/// `port`; a `None` protocol matches any.
+#[cfg(target_os = "linux")]
+pub(crate) fn getservbyport_lookup(port: u16, proto: Option<&CStr>) -> Option<Vec<u8>> {
+    let proto_ptr = proto.map_or(std::ptr::null(), CStr::as_ptr);
+    let net_port = libc::c_int::from(port.to_be());
+    let mut buf_len = 1024usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `servent` is plain C data; zeroing initializes all fields.
+        let mut result_buf: libc::servent = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::servent = std::ptr::null_mut();
+        // SAFETY: `proto_ptr` outlives the call; `result_buf` and `buf` are
+        // writable for `buf.len()` bytes; the returned name is copied out before drop.
+        let rc = unsafe {
+            getservbyport_r(
+                net_port,
+                proto_ptr,
+                &mut result_buf,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf_len >= SERVENT_MAX_BUF {
+                return None;
+            }
+            buf_len = (buf_len * 2).min(SERVENT_MAX_BUF);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: `result` points into `result_buf` and `s_name` points into `buf`.
+        let name = unsafe { std::ffi::CStr::from_ptr((*result).s_name) }.to_bytes();
+        let mut copied = Vec::new();
+        copied.try_reserve_exact(name.len()).ok()?;
+        copied.extend_from_slice(name);
+        return Some(copied);
+    }
+}
+
 /// `getservbyport(3)` for a host-order `port`; a `None` protocol matches any.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn getservbyport_lookup(port: u16, proto: Option<&CStr>) -> Option<Vec<u8>> {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `proto` outlives the call; the lock serializes the shared static

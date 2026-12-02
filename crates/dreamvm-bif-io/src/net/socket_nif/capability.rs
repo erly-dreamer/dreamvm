@@ -2,7 +2,6 @@
 
 use std::sync::OnceLock;
 
-use super::option_tables::find_plain_option;
 use crate::net::sctp_sys::IPPROTO_SCTP;
 
 /// One protocol-database entry: the name followed by its aliases, and the
@@ -93,59 +92,10 @@ fn protocol_table(
     entries
 }
 
-pub(crate) fn selected_nif_option_number(level: &str, name: &str) -> Option<i32> {
-    if let Some(option) = find_plain_option(level, name) {
-        return Some(option.sys_opt);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        match (level, name) {
-            ("socket", "domain") => Some(libc::SO_DOMAIN),
-            ("socket", "linger") => Some(libc::SO_LINGER),
-            ("socket", "protocol") => Some(libc::SO_PROTOCOL),
-            ("socket", "type") => Some(libc::SO_TYPE),
-            ("ip", "add_membership") => Some(libc::IP_ADD_MEMBERSHIP),
-            ("ip", "add_source_membership") => Some(libc::IP_ADD_SOURCE_MEMBERSHIP),
-            ("ip", "block_source") => Some(libc::IP_BLOCK_SOURCE),
-            ("ip", "drop_membership") => Some(libc::IP_DROP_MEMBERSHIP),
-            ("ip", "drop_source_membership") => Some(libc::IP_DROP_SOURCE_MEMBERSHIP),
-            ("ip", "msfilter") => Some(libc::IP_MSFILTER),
-            ("ip", "mtu_discover") => Some(libc::IP_MTU_DISCOVER),
-            ("ip", "multicast_if") => Some(libc::IP_MULTICAST_IF),
-            ("ip", "pktoptions") => Some(libc::IP_PKTOPTIONS),
-            ("ip", "tos") => Some(libc::IP_TOS),
-            ("ip", "unblock_source") => Some(libc::IP_UNBLOCK_SOURCE),
-            ("ipv6", "add_membership") => Some(libc::IPV6_ADD_MEMBERSHIP),
-            ("ipv6", "addrform") => Some(libc::IPV6_ADDRFORM),
-            ("ipv6", "drop_membership") => Some(libc::IPV6_DROP_MEMBERSHIP),
-            ("ipv6", "mtu_discover") => Some(libc::IPV6_MTU_DISCOVER),
-            ("ipv6", "multicast_hops") => Some(libc::IPV6_MULTICAST_HOPS),
-            ("ipv6", "unicast_hops") => Some(libc::IPV6_UNICAST_HOPS),
-            ("sctp", "adaptation_layer") => Some(crate::net::sctp_sys::SCTP_ADAPTATION_LAYER),
-            ("sctp", "associnfo") => Some(crate::net::sctp_sys::SCTP_ASSOCINFO),
-            ("sctp", "default_send_param") => Some(crate::net::sctp_sys::SCTP_DEFAULT_SEND_PARAM),
-            ("sctp", "events") => Some(crate::net::sctp_sys::SCTP_EVENTS),
-            ("sctp", "get_assoc_stats") => Some(crate::net::sctp_sys::SCTP_GET_ASSOC_STATS),
-            ("sctp", "get_peer_addr_info") => Some(crate::net::sctp_sys::SCTP_GET_PEER_ADDR_INFO),
-            ("sctp", "initmsg") => Some(crate::net::sctp_sys::SCTP_INITMSG),
-            ("sctp", "primary_addr") => Some(crate::net::sctp_sys::SCTP_PRIMARY_ADDR),
-            ("sctp", "rtoinfo") => Some(crate::net::sctp_sys::SCTP_RTOINFO),
-            ("sctp", "set_peer_primary_addr") => {
-                Some(crate::net::sctp_sys::SCTP_SET_PEER_PRIMARY_ADDR)
-            }
-            ("sctp", "status") => Some(crate::net::sctp_sys::SCTP_STATUS),
-            _ => None,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
 #[cfg(test)]
 mod protocol_order_tests {
     use super::*;
+    use crate::net::socket_nif::option_tables::find_option_number;
 
     #[test]
     fn only_a_definite_refusal_makes_sctp_unavailable() {
@@ -168,11 +118,13 @@ mod protocol_order_tests {
     }
 
     #[test]
-    fn record_valued_sctp_options_keep_their_native_numbers() {
-        // `prim_socket:getopt_native/3` turns `{sctp, rtoinfo}` into the level
-        // and number the table publishes and passes them to the kernel.
-        assert_eq!(selected_nif_option_number("sctp", "rtoinfo"), Some(0));
-        assert_eq!(selected_nif_option_number("sctp", "status"), Some(14));
+    fn unimplemented_structured_sctp_options_are_not_advertised_as_supported() {
+        assert_eq!(find_option_number("sctp", "rtoinfo"), None);
+        assert_eq!(find_option_number("sctp", "status"), None);
+        assert_eq!(
+            find_option_number("sctp", "nodelay"),
+            Some(crate::net::sctp_sys::SCTP_NODELAY)
+        );
     }
 
     #[test]

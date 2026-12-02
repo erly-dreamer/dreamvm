@@ -343,22 +343,28 @@ impl InetHost {
     /// A process exited: the ports it waited on drop its waits
     /// (`tcp_inet_process_exit`).
     pub fn on_process_exit(&self, pid: RawWord) {
-        let ports = self
+        let Some(ports) = self
             .monitors
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove_pid(pid.0);
-        for port in ports
-            .into_iter()
-            .flatten()
-            .filter_map(|key| self.reactor.port(key))
-        {
+            .remove_pid(pid.0)
+        else {
+            return;
+        };
+        if ports.is_empty() {
+            return;
+        }
+        let mut touched = false;
+        for port in ports.into_iter().filter_map(|key| self.reactor.port(key)) {
+            touched = true;
             port.with(RawWord::NIL, |desc, _| {
                 desc.port_rev = desc.port_rev.wrapping_add(1);
                 desc.process_exit(pid);
             });
         }
-        self.reactor.wake();
+        if touched {
+            self.reactor.wake();
+        }
     }
 
     /// Duplicates this process's descriptor `raw` (`fcntl(F_DUPFD_CLOEXEC, 0)`).
@@ -395,6 +401,7 @@ impl InetHost {
         binary_io: bool,
         config: PortConfig,
     ) -> Result<RawWord, PortError> {
+        self.reactor.ensure_started()?;
         let inet = Arc::new(InetPort {
             proto: desc.proto,
             host: Arc::clone(self),
@@ -1200,6 +1207,17 @@ impl Desc {
         self.deferred_unbusy
     }
 
+    /// Snapshot of all fields that alter what the reactor polls or wakes for.
+    fn reactor_sig(&self) -> (u64, u64, Option<Instant>, bool, bool) {
+        (
+            self.selections_rev,
+            self.mute_rev,
+            self.earliest_deadline(),
+            self.deferred_unbusy,
+            self.flushing,
+        )
+    }
+
     /// Appends what the reactor should wait for into `out` and returns
     /// `(earliest_deadline, has_deferred)`. A port writing out its queue before
     /// it closes takes no more input.
@@ -1650,7 +1668,7 @@ impl InetPort {
 
     /// Runs `f` on the descriptor, then applies the work it collected.
     fn with<R>(&self, caller: RawWord, f: impl FnOnce(&mut Desc, &mut Ctx<'_>) -> R) -> R {
-        let (result, cx) = self.run(caller, None, f);
+        let (result, cx, _wake) = self.run(caller, None, f);
         self.apply(cx);
         result
     }
@@ -1666,7 +1684,7 @@ impl InetPort {
         held: Held<'_>,
         f: impl FnOnce(&mut Desc, &mut Ctx<'_>),
     ) -> SyncWriteOutcome {
-        let ((), mut cx) = self.run(caller, Some(held), f);
+        let ((), mut cx, wake_reactor) = self.run(caller, Some(held), f);
         match cx.exit.take() {
             Some(exit) => {
                 let sends = core::mem::take(&mut cx.sends);
@@ -1678,9 +1696,12 @@ impl InetPort {
             }
             None => {
                 self.apply(cx);
-                // Queued output, a send timeout or the busy state changes what
-                // the reactor waits for.
-                self.host.reactor.wake();
+                // Only wake the reactor when selection, mute, deadline, flushing,
+                // or deferred-unbusy state actually changed (skipping wakes on
+                // immediate fast-path sends).
+                if wake_reactor {
+                    self.host.reactor.wake();
+                }
                 SyncWriteOutcome::Completed
             }
         }
@@ -1691,7 +1712,7 @@ impl InetPort {
         caller: RawWord,
         held: Option<Held<'a>>,
         f: impl FnOnce(&mut Desc, &mut Ctx<'_>) -> R,
-    ) -> (R, Ctx<'a>) {
+    ) -> (R, Ctx<'a>, bool) {
         let mut cx = Ctx {
             host: &self.host,
             port: self.port(),
@@ -1704,6 +1725,7 @@ impl InetPort {
             finish_close: false,
         };
         let mut desc = self.lock();
+        let before_reactor = desc.reactor_sig();
         let result = f(&mut desc, &mut cx);
         if desc.flushing && desc.output_len == 0 {
             desc.flushing = false;
@@ -1718,7 +1740,9 @@ impl InetPort {
         } else {
             cx.unbusy |= core::mem::take(&mut desc.deferred_unbusy);
         }
-        (result, cx)
+        let wake_reactor =
+            desc.reactor_sig() != before_reactor || !desc.superseded_mutes.is_empty();
+        (result, cx, wake_reactor)
     }
 
     /// Sends `sends` as this port. A held command's sends trace from its
@@ -4047,5 +4071,163 @@ mod tests {
             Ok(0),
             "peer must observe immediate EOF upon port close"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inet_host_open_under_emfile_fails_before_port_slot_and_recovers_after_rlimit_restored() {
+        if std::env::var_os("DREAMVM_EMFILE_ISOLATED").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                .arg("--exact")
+                .arg("port::inet::tests::inet_host_open_under_emfile_fails_before_port_slot_and_recovers_after_rlimit_restored")
+                .arg("--nocapture")
+                .env("DREAMVM_EMFILE_ISOLATED", "1")
+                .output()
+                .expect("spawn isolated EMFILE subprocess");
+            assert!(
+                out.status.success(),
+                "isolated inet EMFILE open test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let harness = Harness::new();
+        let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+
+        // Clamp soft RLIMIT_NOFILE to 0 BEFORE the reactor has started: `open`
+        // must fail cleanly with `SystemLimit` BEFORE allocating any port slot,
+        // and must NOT permanently poison the reactor.
+        let clamp = crate::net::raw_sockopt::ScopedSoftNofileClamp::zero().expect("clamp nofile");
+        let err = harness
+            .host
+            .open(
+                InetProto::Tcp,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .unwrap_err();
+        assert_eq!(err, PortError::SystemLimit);
+        assert_eq!(
+            harness.host.table.live_port_count(),
+            0,
+            "failed reactor startup must not allocate or leak a port slot"
+        );
+        drop(clamp);
+
+        // Restoring RLIMIT_NOFILE lets a subsequent `open` start the reactor cleanly.
+        let port_word = harness
+            .host
+            .open(
+                InetProto::Tcp,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .expect("open must recover once RLIMIT_NOFILE is restored");
+        let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
+        InetDriver(inet_port).close();
+    }
+
+    #[test]
+    fn inet_host_unrelated_exit_and_fast_path_send_trigger_zero_reactor_wakeups() {
+        let harness = Harness::new();
+        let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let (_, unrelated_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let port_word = harness
+            .host
+            .open(
+                InetProto::Tcp,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .expect("open tcp_inet port");
+        let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
+        let driver = InetDriver(Arc::clone(&inet_port));
+
+        let (donor, peer) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socketpair");
+        let mut fdopen_buf = Vec::with_capacity(10);
+        fdopen_buf.push(5); // INET_AF_LOCAL
+        fdopen_buf.push(1); // INET_TYPE_STREAM
+        fdopen_buf.extend_from_slice(&donor.as_raw_fd().to_be_bytes());
+        fdopen_buf.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            driver.control(CONTROL_MAGIC + req::FDOPEN, &fdopen_buf),
+            Ok(ok(&[]))
+        );
+        // Set passive mode so no read select churns.
+        assert_eq!(
+            driver.control(CONTROL_MAGIC + req::SETOPTS, &[22, 0, 0, 0, 0]),
+            Ok(ok(&[]))
+        );
+        // Let the reactor process the initial registration and go idle.
+        std::thread::sleep(Duration::from_millis(25));
+
+        let w0 = harness
+            .host
+            .reactor
+            .poll_wakeups
+            .load(std::sync::atomic::Ordering::Acquire);
+
+        // 1. Exiting an unrelated process that owns no inet ports causes 0 reactor wakeups.
+        for _ in 0..32 {
+            harness.host.on_process_exit(unrelated_pid);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            harness
+                .host
+                .reactor
+                .poll_wakeups
+                .load(std::sync::atomic::Ordering::Acquire),
+            w0,
+            "unrelated process exit must not wake the inet reactor"
+        );
+
+        // 2. Fast-path immediate sends (`<<0:16, Payload/binary>>`) that write straight
+        //    to the kernel without queuing or changing reactor state cause 0 reactor wakeups.
+        for _ in 0..8 {
+            assert!(matches!(
+                driver.command_from(
+                    owner_pid,
+                    b"\x00\x00fast-path",
+                    &[],
+                    harness.host.trap.as_ref()
+                ),
+                SyncWriteOutcome::Completed
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            harness
+                .host
+                .reactor
+                .poll_wakeups
+                .load(std::sync::atomic::Ordering::Acquire),
+            w0,
+            "fast-path non-queued sends must not wake the inet reactor"
+        );
+
+        let mut buf = [0u8; 72];
+        let mut got = 0usize;
+        while got < buf.len() {
+            got += rustix::io::read(&peer, &mut buf[got..]).expect("read peer");
+        }
+        assert_eq!(&buf[..9], b"fast-path");
+
+        driver.close();
+        drop((donor, peer));
     }
 }

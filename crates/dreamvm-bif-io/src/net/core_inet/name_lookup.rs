@@ -141,7 +141,7 @@ fn lookup_string(env: &mut CoreBifEnv<'_, '_, '_>, w: RawWord) -> Result<RawWord
     if atom_eq(env.atoms, w, "undefined") {
         return Ok(w);
     }
-    let bytes = latin1_c_string(env.ctx, w, usize::MAX).ok_or(BifErr::BadArg)?;
+    let bytes = latin1_c_string(env.ctx, w, MAX_INET_LIST_ELEMS).ok_or(BifErr::BadArg)?;
     Ok(alloc_binary_raw(&mut env.ctx.heap, &bytes))
 }
 
@@ -233,7 +233,12 @@ fn decode_nameinfo_flags(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<i32
     }
     let mut flags = 0;
     let mut cur = w;
+    let mut count = 0usize;
     while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
+        if count >= MAX_INET_LIST_ELEMS {
+            return None;
+        }
+        count += 1;
         flags |= match atom_name_owned(env.atoms, hd.raw())?.as_str() {
             "namereqd" => libc::NI_NAMEREQD,
             "dgram" => libc::NI_DGRAM,

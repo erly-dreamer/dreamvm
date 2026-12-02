@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
@@ -375,8 +375,8 @@ pub struct CorePortOpenOpts {
     pub read: bool,
     /// Write child stdin (`out`).
     pub write: bool,
-    /// Environment overrides (`None` clears the variable).
-    pub env: Vec<(String, Option<String>)>,
+    /// Environment overrides (`None` clears the variable), as raw OS bytes.
+    pub env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// Working directory (`{cd, Dir}`), as the bytes the OS receives.
     pub cd: Option<Vec<u8>>,
     /// Explicit argv elements (`{args, [...]}` for `spawn_executable`), as bytes.
@@ -1249,6 +1249,68 @@ struct PortRuntimeMeta {
     published: bool,
 }
 
+const PACKET_CHUNK_BITS: u32 = 10;
+const PACKET_CHUNK_LEN: usize = 1 << PACKET_CHUNK_BITS;
+const PACKET_CHUNKS: usize = 256;
+const PACKET_EMPTY: u64 = u64::MAX;
+
+/// Lock-free generational `(generation, packet_width)` table indexed by `PortTable` slot.
+/// Lets [`CorePortHost::port_command`] resolve `{packet, 1|2|4}` framing with zero mutexes.
+struct SlotPacketTable {
+    chunks: Box<[OnceLock<Box<[AtomicU64]>>]>,
+}
+
+impl SlotPacketTable {
+    fn new() -> Self {
+        let mut chunks = Vec::with_capacity(PACKET_CHUNKS);
+        for _ in 0..PACKET_CHUNKS {
+            chunks.push(OnceLock::new());
+        }
+        Self {
+            chunks: chunks.into_boxed_slice(),
+        }
+    }
+
+    fn set(&self, port: RawWord, width: u8) {
+        let Some((local_id, generation)) = port.as_port() else {
+            return;
+        };
+        let chunk_idx = (local_id as usize) >> PACKET_CHUNK_BITS;
+        let Some(cell) = self.chunks.get(chunk_idx) else {
+            return;
+        };
+        let slot_idx = (local_id as usize) & (PACKET_CHUNK_LEN - 1);
+        let chunk = cell.get_or_init(|| {
+            (0..PACKET_CHUNK_LEN)
+                .map(|_| AtomicU64::new(PACKET_EMPTY))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let packed = (u64::from(generation) << 8) | u64::from(width);
+        chunk[slot_idx].store(packed, Ordering::Release);
+    }
+
+    /// Returns `Some(width)` when `port`'s slot index falls inside the lock-free slab.
+    /// Returns `None` only if `local_id` exceeds the lock-free slab capacity (`>= 262_144`).
+    fn get_in_slab(&self, port: RawWord) -> Option<u8> {
+        let Some((local_id, generation)) = port.as_port() else {
+            return Some(0);
+        };
+        let chunk_idx = (local_id as usize) >> PACKET_CHUNK_BITS;
+        let cell = self.chunks.get(chunk_idx)?;
+        let Some(chunk) = cell.get() else {
+            return Some(0);
+        };
+        let slot_idx = (local_id as usize) & (PACKET_CHUNK_LEN - 1);
+        let packed = chunk[slot_idx].load(Ordering::Acquire);
+        if packed != PACKET_EMPTY && (packed >> 8) == u64::from(generation) {
+            Some((packed & 0xff) as u8)
+        } else {
+            Some(0)
+        }
+    }
+}
+
 /// High-level port host bridging OS subprocesses and built-in drivers directly onto
 /// [`PortTable`] and [`DirectoryIoTrapHost`] (`PidSlotDirectory`).
 pub struct CorePortHost {
@@ -1262,6 +1324,8 @@ pub struct CorePortHost {
     max_buffer_bytes: usize,
     /// Per-live-port framing & delivery metadata keyed by `port_word.0`.
     metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>>,
+    /// Lock-free per-slot `{packet, N}` width mirrored from `metas` for `port_command`.
+    slot_packets: SlotPacketTable,
     /// The term each live port holds for `erlang:port_set_data/2`, keyed by
     /// `port_word.0`. A closed port's entry is unreachable (its generation is
     /// retired) and is dropped by the next `set_port_data`.
@@ -1269,6 +1333,8 @@ pub struct CorePortHost {
     /// Live `ram_file_drv` ports keyed by `port_word.0`. The driver owns the state; a dead
     /// port's weak entry is pruned on the next lookup.
     ram_files: Mutex<HashMap<u64, Weak<Mutex<RamFilePort>>>>,
+    /// Count of live `ram_file_drv` drivers; skips `ram_files` lock in `port_command` when `0`.
+    ram_file_count: Arc<AtomicUsize>,
     /// The VM's environment table, which every spawned child starts from.
     environment: Arc<EnvStore>,
     /// The `tcp_inet` / `udp_inet` drivers' shared state.
@@ -1331,8 +1397,10 @@ impl CorePortHost {
             atoms: port_atoms,
             max_buffer_bytes: max_buffer_bytes.max(1),
             metas,
+            slot_packets: SlotPacketTable::new(),
             data: Mutex::new(HashMap::new()),
             ram_files: Mutex::new(HashMap::new()),
+            ram_file_count: Arc::new(AtomicUsize::new(0)),
             environment: Arc::new(EnvStore::from_host()),
             inet,
             atom_table: Arc::clone(atoms),
@@ -1604,12 +1672,12 @@ impl CorePortHost {
         match name {
             CorePortOpenName::RamFile(command) => {
                 let state = Arc::new(Mutex::new(RamFilePort::new(opts.binary_mode)));
+                let driver =
+                    RamFileDriver::new(Arc::clone(&state), Arc::clone(&self.ram_file_count));
                 let port = self.table.open_port(
                     sched_home,
                     owner_pid,
-                    PortDriverKind::Custom(Box::new(RamFileDriver {
-                        state: Arc::clone(&state),
-                    })),
+                    PortDriverKind::Custom(Box::new(driver)),
                     table_cfg,
                     self.trap_host.as_ref(),
                 )?;
@@ -1727,6 +1795,11 @@ impl CorePortHost {
         opts: &CorePortOpenOpts,
         published: bool,
     ) {
+        let packet_width = match opts.framing {
+            CorePortFraming::Packet(width) => width,
+            _ => 0,
+        };
+        self.slot_packets.set(port, packet_width);
         let mut g = lock_poisoned(&self.metas);
         g.insert(
             port.0,
@@ -1984,12 +2057,19 @@ impl CorePortHost {
         // port's `{env, ...}` option sets or (with `false`) removes entries.
         cmd.env_clear().envs(self.environment.snapshot());
         for (k, v) in &opts.env {
+            if k.is_empty() || k.contains(&0) || k.contains(&b'=') {
+                return Err(CorePortErr::BadArg);
+            }
+            let key = os_string(k.clone())?;
             match v {
                 Some(val) => {
-                    cmd.env(k, val);
+                    if val.contains(&0) {
+                        return Err(CorePortErr::BadArg);
+                    }
+                    cmd.env(key, os_string(val.clone())?);
                 }
                 None => {
-                    cmd.env_remove(k);
+                    cmd.env_remove(key);
                 }
             }
         }
@@ -2246,10 +2326,12 @@ impl CorePortHost {
         flags: u32,
         traces: &mut dyn PortTraceSink,
     ) -> Result<PortCmdResult, CorePortErr> {
-        let packet = match lock_poisoned(&self.metas).get(&port.0).map(|m| m.framing) {
-            Some(CorePortFraming::Packet(width)) => width,
-            _ => 0,
-        };
+        let packet = self.slot_packets.get_in_slab(port).unwrap_or_else(|| {
+            match lock_poisoned(&self.metas).get(&port.0).map(|m| m.framing) {
+                Some(CorePortFraming::Packet(width)) => width,
+                _ => 0,
+            }
+        });
         let result = self.in_call(traces, |host| {
             self.table
                 .port_command(port, caller_pid, data, packet, flags, host)
@@ -2260,6 +2342,9 @@ impl CorePortHost {
 
     /// Delivers the replies a `ram_file_drv` command queued as `{Port, {data, Reply}}`.
     fn deliver_ram_file_replies(&self, port: RawWord) {
+        if self.ram_file_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let state = {
             let mut files = lock_poisoned(&self.ram_files);
             match files.get(&port.0).map(Weak::upgrade) {
@@ -2866,10 +2951,89 @@ fn read_nonblocking_with_mode(
     }
 }
 
-/// Polls `child` until it exits naturally or `closed` is signaled. When
-/// `closed` becomes true, returns `None` while keeping `child` intact so the
-/// calling OS worker thread can reap it after port teardown.
-fn wait_for_natural_exit(child: &mut Option<Child>, closed: &AtomicBool) -> Option<ExitStatus> {
+#[cfg(target_os = "linux")]
+fn open_child_pidfd(os_pid: u32) -> Option<std::os::fd::OwnedFd> {
+    let raw = i32::try_from(os_pid).ok()?;
+    let pid = rustix::process::Pid::from_raw(raw)?;
+    rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK).ok()
+}
+
+/// Waits for `child` to exit naturally or for `closed` / `cancel_rx` to signal.
+/// On Linux, blocks in `poll(2)` over `pidfd_open(2)` and `cancel_rx` at 0% CPU
+/// with zero polling latency. When `closed` becomes true, returns `None` while
+/// keeping `child` intact so the caller can hand it to the shared background reaper.
+fn wait_for_natural_exit(
+    child: &mut Option<Child>,
+    closed: &AtomicBool,
+    #[cfg(unix)] cancel_rx: Option<&std::os::fd::OwnedFd>,
+) -> Option<ExitStatus> {
+    if closed.load(Ordering::Acquire) {
+        return None;
+    }
+    {
+        let child_ref = child.as_mut()?;
+        match child_ref.try_wait() {
+            Ok(Some(status)) => {
+                *child = None;
+                return Some(status);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                *child = None;
+                return None;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(pidfd) = child.as_ref().and_then(|c| open_child_pidfd(c.id())) {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let fallback_timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 50_000_000,
+        };
+        loop {
+            if closed.load(Ordering::Acquire) {
+                return None;
+            }
+            let child_ref = child.as_mut()?;
+            match child_ref.try_wait() {
+                Ok(Some(status)) => {
+                    *child = None;
+                    return Some(status);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    *child = None;
+                    return None;
+                }
+            }
+            let poll_res = if let Some(cancel) = cancel_rx {
+                let mut fds = [
+                    PollFd::new(&pidfd, PollFlags::IN),
+                    PollFd::new(cancel, PollFlags::IN),
+                ];
+                let res = poll(&mut fds, None);
+                if res.is_ok()
+                    && fds[1].revents().intersects(
+                        PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL,
+                    )
+                    && closed.load(Ordering::Acquire)
+                {
+                    return None;
+                }
+                res
+            } else {
+                let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+                poll(&mut fds, Some(&fallback_timeout))
+            };
+            match poll_res {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
     let mut backoff_ms = 1u64;
     loop {
         if closed.load(Ordering::Acquire) {
@@ -2890,6 +3054,216 @@ fn wait_for_natural_exit(child: &mut Option<Child>, closed: &AtomicBool) -> Opti
         std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
         backoff_ms = (backoff_ms + 1).min(10);
     }
+}
+
+/// Parks an `input_failed` reader thread on `cancel_rx` until the port closes,
+/// avoiding a busy 10 ms sleep loop while keeping the port open and silent as
+/// OTP's `port_inp_failure` does.
+fn wait_until_closed_or_cancelled(
+    port: RawWord,
+    driver: &OsSpawnPortDriver,
+    table: &PortTable,
+    #[cfg(unix)] cancel_rx: Option<&std::os::fd::OwnedFd>,
+) {
+    #[cfg(unix)]
+    if let Some(cancel) = cancel_rx {
+        use rustix::event::{PollFd, PollFlags, poll};
+        let mut fds = [PollFd::new(cancel, PollFlags::IN)];
+        while !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
+            match poll(&mut fds, None) {
+                Ok(_) => {
+                    if fds[0].revents().intersects(
+                        PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL,
+                    ) {
+                        break;
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+        }
+        return;
+    }
+    while !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Shared single-thread background reaper for post-`port_close` child processes
+/// that outlive their port (e.g. ignore EOF on stdin), preventing one leaked OS
+/// thread per closed port.
+struct BackgroundChildReaper {
+    pending: Arc<Mutex<Vec<Child>>>,
+    #[cfg(target_os = "linux")]
+    wake_tx: Option<std::os::fd::OwnedFd>,
+    #[cfg(not(target_os = "linux"))]
+    cv: Arc<std::sync::Condvar>,
+}
+
+fn shared_child_reaper() -> &'static Mutex<Option<BackgroundChildReaper>> {
+    static REAPER: OnceLock<Mutex<Option<BackgroundChildReaper>>> = OnceLock::new();
+    REAPER.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "linux")]
+const MAX_REAPER_PIDFDS: usize = 64;
+
+#[cfg(target_os = "linux")]
+fn run_background_child_reaper(pending: Arc<Mutex<Vec<Child>>>, wake_rx: std::os::fd::OwnedFd) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut active: Vec<(Child, Option<std::os::fd::OwnedFd>)> = Vec::new();
+    let mut drain = [0u8; 64];
+    let fallback_timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 50_000_000,
+    };
+    loop {
+        while matches!(rustix::io::read(&wake_rx, &mut drain), Ok(n) if n > 0) {}
+        {
+            let mut open_pidfds = active.iter().filter(|(_, p)| p.is_some()).count();
+            let mut incoming = lock_poisoned(&pending);
+            for mut child in incoming.drain(..) {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let pidfd = if open_pidfds < MAX_REAPER_PIDFDS {
+                        let fd = open_child_pidfd(child.id());
+                        if fd.is_some() {
+                            open_pidfds += 1;
+                        }
+                        fd
+                    } else {
+                        None
+                    };
+                    active.push((child, pidfd));
+                }
+            }
+        }
+        let all_have_pidfd = active.iter().all(|(_, p)| p.is_some());
+        let timeout = if active.is_empty() || all_have_pidfd {
+            None
+        } else {
+            Some(&fallback_timeout)
+        };
+        let mut poll_fds: Vec<PollFd<'_>> = Vec::with_capacity(1 + active.len());
+        poll_fds.push(PollFd::new(&wake_rx, PollFlags::IN));
+        let mut fd_slots: Vec<usize> = Vec::with_capacity(active.len());
+        for (idx, (_, pidfd)) in active.iter().enumerate() {
+            if let Some(fd) = pidfd {
+                poll_fds.push(PollFd::new(fd, PollFlags::IN));
+                fd_slots.push(idx);
+            }
+        }
+        match poll(&mut poll_fds, timeout) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let mut check_flags = vec![false; active.len()];
+        for (slot_pos, &active_idx) in fd_slots.iter().enumerate() {
+            if !poll_fds[1 + slot_pos].revents().is_empty() {
+                check_flags[active_idx] = true;
+            }
+        }
+        for (idx, (_, pidfd)) in active.iter().enumerate() {
+            if pidfd.is_none() {
+                check_flags[idx] = true;
+            }
+        }
+        let mut write_idx = 0usize;
+        for read_idx in 0..active.len() {
+            let keep = if check_flags[read_idx] {
+                matches!(active[read_idx].0.try_wait(), Ok(None))
+            } else {
+                true
+            };
+            if keep {
+                if write_idx != read_idx {
+                    active.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            }
+        }
+        active.truncate(write_idx);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_background_child_reaper(pending: Arc<Mutex<Vec<Child>>>, cv: Arc<std::sync::Condvar>) {
+    let mut active: Vec<Child> = Vec::new();
+    loop {
+        {
+            let mut guard = lock_poisoned(&pending);
+            if active.is_empty() {
+                while guard.is_empty() {
+                    guard = cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            } else if guard.is_empty() {
+                let (g, _) = cv
+                    .wait_timeout(guard, std::time::Duration::from_millis(50))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = g;
+            }
+            active.extend(guard.drain(..));
+        }
+        active.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+}
+
+/// Reaps `child` immediately if already exited, or hands it off to the single
+/// shared background reaper thread so the port reader thread exits at once.
+fn reap_child_in_background(mut child: Child) {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    let mut guard = lock_poisoned(shared_child_reaper());
+    if guard.is_none() {
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok((rx, tx)) = rustix::pipe::pipe_with(
+                rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+            ) {
+                let pending_t = Arc::clone(&pending);
+                if std::thread::Builder::new()
+                    .name("dreamvm-port-reaper".to_owned())
+                    .spawn(move || run_background_child_reaper(pending_t, rx))
+                    .is_ok()
+                {
+                    *guard = Some(BackgroundChildReaper {
+                        pending,
+                        wake_tx: Some(tx),
+                    });
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let cv = Arc::new(std::sync::Condvar::new());
+            let pending_t = Arc::clone(&pending);
+            let cv_t = Arc::clone(&cv);
+            if std::thread::Builder::new()
+                .name("dreamvm-port-reaper".to_owned())
+                .spawn(move || run_background_child_reaper(pending_t, cv_t))
+                .is_ok()
+            {
+                *guard = Some(BackgroundChildReaper { pending, cv });
+            }
+        }
+    }
+    if let Some(reaper) = guard.as_ref() {
+        lock_poisoned(&reaper.pending).push(child);
+        #[cfg(target_os = "linux")]
+        if let Some(ref tx) = reaper.wake_tx {
+            let _ = rustix::io::write(tx, &[1]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        reaper.cv.notify_one();
+        return;
+    }
+    drop(guard);
+    let _ = child.wait();
 }
 
 /// Whether `file` became writable (or reports an error) within `timeout`.
@@ -3013,9 +3387,13 @@ fn run_os_port_reader_loop(
             // reports through `erl_drv_init_ack`, which does nothing for a port
             // that is already published: the port stays open, silent, until it
             // is closed.
-            while !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            wait_until_closed_or_cancelled(
+                port,
+                &driver,
+                &table,
+                #[cfg(unix)]
+                cancel_rx.as_ref(),
+            );
             retire_meta_in(&table, &metas, port);
         } else if driver.reader_cancelled.load(Ordering::Acquire)
             || driver.closed.load(Ordering::Acquire)
@@ -3028,9 +3406,14 @@ fn run_os_port_reader_loop(
             // (`sys_drivers.c` `port_inp_failure`, `io.c` `driver_failure_term`).
             let mut last = Vec::new();
             if meta.exit_status {
-                let code = wait_for_natural_exit(&mut child, &driver.closed)
-                    .map(exit_status_code)
-                    .unwrap_or(-1);
+                let code = wait_for_natural_exit(
+                    &mut child,
+                    &driver.closed,
+                    #[cfg(unix)]
+                    cancel_rx.as_ref(),
+                )
+                .map(exit_status_code)
+                .unwrap_or(-1);
                 last.push(exit_status_message(port, code, atoms.exit_status));
             }
             last.extend(
@@ -3062,7 +3445,12 @@ fn run_os_port_reader_loop(
         }
     } else {
         // `[out]`-only port (`opts.read == false`): keep port alive while child runs!
-        let exit_opt = wait_for_natural_exit(&mut child, &driver.closed);
+        let exit_opt = wait_for_natural_exit(
+            &mut child,
+            &driver.closed,
+            #[cfg(unix)]
+            cancel_rx.as_ref(),
+        );
         if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
             retire_meta_in(&table, &metas, port);
         } else {
@@ -3089,15 +3477,15 @@ fn run_os_port_reader_loop(
         }
     }
 
-    // Release VM handles before waiting so an outliving child never pins port
-    // table state, then reap the child on this OS worker thread (never on a
-    // BEAM scheduler thread).
+    // Release VM handles before handing off any still-running child to the
+    // single shared background reaper so closing ports whose children ignore
+    // EOF never leaks one OS thread per closed port.
     drop(driver);
     drop(table);
     drop(trap_host);
     drop(metas);
-    if let Some(mut child) = child {
-        let _ = child.wait();
+    if let Some(child) = child {
+        reap_child_in_background(child);
     }
 }
 
@@ -3190,6 +3578,20 @@ fn exit_status_message(port: RawWord, code: i32, exit_status_atom: u32) -> Inbou
 /// them to the owner right after the command returns.
 struct RamFileDriver {
     state: Arc<Mutex<RamFilePort>>,
+    live_count: Arc<AtomicUsize>,
+}
+
+impl RamFileDriver {
+    fn new(state: Arc<Mutex<RamFilePort>>, live_count: Arc<AtomicUsize>) -> Self {
+        live_count.fetch_add(1, Ordering::AcqRel);
+        Self { state, live_count }
+    }
+}
+
+impl Drop for RamFileDriver {
+    fn drop(&mut self) {
+        self.live_count.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl PortDriver for RamFileDriver {
@@ -3489,7 +3891,7 @@ pub fn parse_core_open_port_args(
                 saw_argv = true;
                 opts.args = read_os_bytes_list(src, val, encoding).ok_or(CorePortErr::BadOpt)?;
             } else if key == port_atoms.env {
-                opts.env = read_raw_env_list(src, val, port_atoms).ok_or(CorePortErr::BadOpt)?;
+                opts.env = read_raw_env_list(src, val, encoding).ok_or(CorePortErr::BadOpt)?;
             } else if key == port_atoms.busy_limits_port {
                 if val.as_atom() == Some(port_atoms.disabled) {
                     opts.high_watermark = usize::MAX / 2;
@@ -3676,22 +4078,19 @@ fn read_os_bytes(
     (cur == RawWord::NIL).then_some(out)
 }
 
-/// An environment entry: a UTF-8 binary or a character list.
-fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String> {
+/// An environment key or value decoded with `NativeNameEncoding` / raw character
+/// lists, rejecting binaries (per OTP `erts_native_filename_need` in `erl_osenv.c`)
+/// and embedded NUL bytes instead of truncating.
+fn read_env_os_bytes(
+    src: &impl RawWordSource,
+    cur: RawWord,
+    encoding: NativeNameEncoding,
+) -> Option<Vec<u8>> {
     if is_boxed_word(cur) {
-        let (bytes, bit_len) = read_bitstring(src, cur)?;
-        if bit_len % 8 != 0 {
-            return None;
-        }
-        return String::from_utf8(bytes.into_owned()).ok();
+        return None;
     }
-    let mut out = String::new();
-    while is_cons_word(cur) {
-        let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
-        out.push(char::from_u32(u32::try_from(pair[0].as_small()?).ok()?)?);
-        cur = pair[1];
-    }
-    (cur == RawWord::NIL).then_some(out)
+    let bytes = read_os_bytes(src, cur, encoding)?;
+    (!bytes.contains(&0)).then_some(bytes)
 }
 
 fn read_os_bytes_list(
@@ -3724,11 +4123,13 @@ fn os_string(bytes: Vec<u8>) -> Result<std::ffi::OsString, CorePortErr> {
     }
 }
 
+type RawEnvPair = (Vec<u8>, Option<Vec<u8>>);
+
 fn read_raw_env_list(
     src: &impl RawWordSource,
     mut cur: RawWord,
-    _atoms: &CorePortAtoms,
-) -> Option<Vec<(String, Option<String>)>> {
+    encoding: NativeNameEncoding,
+) -> Option<Vec<RawEnvPair>> {
     let mut out = Vec::new();
     while is_cons_word(cur) {
         let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
@@ -3736,13 +4137,17 @@ fn read_raw_env_list(
         if elems.len() != 2 {
             return None;
         }
-        let key = read_raw_string(src, elems[0])?;
-        let val = if elems[1].as_atom() == Some(ATOM_FALSE) {
+        let key = read_env_os_bytes(src, elems[0], encoding)?;
+        if key.is_empty() || key.contains(&0) || key.contains(&b'=') {
+            return None;
+        }
+        // OTP `erl_bif_port.c:1195`: both `false` and `""` (`[]`) unset the variable.
+        let val = if elems[1].as_atom() == Some(ATOM_FALSE) || elems[1] == RawWord::NIL {
             None
         } else if elems[1].as_atom().is_some() {
             return None;
         } else {
-            Some(read_raw_string(src, elems[1])?)
+            Some(read_env_os_bytes(src, elems[1], encoding)?)
         };
         out.push((key, val));
         cur = pair[1];
@@ -5124,9 +5529,10 @@ mod tests {
         );
         let published_port = reservation
             .publish(
-                PortDriverKind::Custom(Box::new(RamFileDriver {
-                    state: Arc::new(Mutex::new(RamFilePort::new(true))),
-                })),
+                PortDriverKind::Custom(Box::new(RamFileDriver::new(
+                    Arc::new(Mutex::new(RamFilePort::new(true))),
+                    Arc::clone(&host.ram_file_count),
+                ))),
                 CoreActorPortConfig::default(),
                 host.trap_host.as_ref(),
             )
@@ -5463,5 +5869,260 @@ mod tests {
 
         let owner_slot = dir.shards[0].slot_arc(owner_slot_idx).expect("owner slot");
         await_port_closed_msg(&owner_slot, port, host.atoms.closed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn port_command_uses_slot_packet_table_and_tracks_ram_file_count() {
+        let (host, owner_pid, _dir) = test_host(8);
+        assert_eq!(host.ram_file_count.load(Ordering::Acquire), 0);
+
+        // 1. Open a `{packet, 2}` pipe writer port and verify `port_command` frames
+        //    output using the lock-free `slot_packets` table without touching `metas`.
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let opts = CorePortOpenOpts {
+            framing: CorePortFraming::Packet(2),
+            read: false,
+            write: true,
+            ..CorePortOpenOpts::default()
+        };
+        let fd_port = host
+            .open_fd_port_with_files(
+                "0/1".into(),
+                None,
+                Some(std::fs::File::from(write_fd)),
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &opts,
+            )
+            .expect("open packet 2 fd port");
+        assert_eq!(host.slot_packets.get_in_slab(fd_port), Some(2));
+        assert_eq!(host.ram_file_count.load(Ordering::Acquire), 0);
+
+        assert!(matches!(
+            host.port_command(fd_port, owner_pid, Some(b"hello"), 0, &mut Vec::new())
+                .expect("port_command packet 2"),
+            PortCmdResult::SyncOk
+        ));
+        host.port_close(fd_port, owner_pid, &mut Vec::new())
+            .expect("close fd_port");
+
+        let mut reader = std::fs::File::from(read_fd);
+        let mut framed = Vec::new();
+        reader.read_to_end(&mut framed).expect("read framed");
+        assert_eq!(framed, b"\x00\x05hello");
+
+        // 2. Open a `ram_file` port: `ram_file_count` increments to 1, `port_command`
+        //    routes commands and returns `SyncOk`, and closing drops `ram_file_count` to 0.
+        let ram_port = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::RamFile(b"ram_file_drv".to_vec()),
+                CorePortOpenOpts {
+                    binary_mode: true,
+                    ..CorePortOpenOpts::default()
+                },
+            )
+            .expect("open ram_file_drv");
+        assert_eq!(host.ram_file_count.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            host.port_command(ram_port, owner_pid, Some(&[2]), 0, &mut Vec::new())
+                .expect("ram_file command"),
+            PortCmdResult::SyncOk
+        ));
+        host.port_close(ram_port, owner_pid, &mut Vec::new())
+            .expect("close ram_port");
+        assert_eq!(host.ram_file_count.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_port_env_accepts_raw_bytes_and_rejects_empty_equals_and_nul() {
+        use dreamvm_core_bif::RegionOwnerBifExt;
+        use dreamvm_core_heap::region::RegionOwner;
+
+        let parse_env_pair = |key_bytes: &[u8], val_bytes: Option<&[u8]>| {
+            let mut owner = RegionOwner::with_capacity(2048, 64);
+            let mut result = None;
+            owner
+                .with_bif_ctx(|ctx| {
+                    let k_list = ctx.heap.alloc_byte_list(key_bytes);
+                    let v_w = match val_bytes {
+                        Some(v) => ctx.heap.alloc_byte_list(v),
+                        None => RawWord::atom(ATOM_FALSE),
+                    };
+                    let pair = ctx.heap.alloc_tuple(&[k_list, v_w]);
+                    let env_list = ctx.heap.alloc_cons(pair, RawWord::NIL);
+                    result = Some(read_raw_env_list(
+                        &ctx.heap,
+                        env_list,
+                        NativeNameEncoding::Latin1,
+                    ));
+                })
+                .unwrap();
+            result.unwrap()
+        };
+
+        // Empty key, `=` in key, embedded NUL in key, and embedded NUL in value are rejected.
+        assert!(parse_env_pair(b"", Some(b"v")).is_none());
+        assert!(parse_env_pair(b"A=B", Some(b"v")).is_none());
+        assert!(parse_env_pair(b"A\0B", Some(b"v")).is_none());
+        assert!(parse_env_pair(b"KEY", Some(b"v\0x")).is_none());
+
+        // Non-UTF-8 raw OS bytes in Latin1 mode are preserved losslessly.
+        let parsed = parse_env_pair(b"RAW_KEY", Some(&[0x80, 0xFF, b'x']))
+            .expect("raw non-utf8 env bytes should parse under Latin1");
+        assert_eq!(
+            parsed,
+            vec![(b"RAW_KEY".to_vec(), Some(vec![0x80, 0xFF, b'x']))]
+        );
+
+        // Both `false` (`None`) and `""` (`Some(b"")`) unset the variable (`None`),
+        // and binaries in `{env, ...}` are rejected per OTP `erts_osenv`.
+        assert_eq!(
+            parse_env_pair(b"UNSET_FALSE", None),
+            Some(vec![(b"UNSET_FALSE".to_vec(), None)])
+        );
+        assert_eq!(
+            parse_env_pair(b"UNSET_NIL", Some(b"")),
+            Some(vec![(b"UNSET_NIL".to_vec(), None)])
+        );
+        let mut bin_owner = RegionOwner::with_capacity(512, 16);
+        bin_owner
+            .with_bif_ctx(|ctx| {
+                let k_list = ctx.heap.alloc_byte_list(b"ZZ");
+                let v_bin = dreamvm_core_heap::binary::alloc_binary_raw(&mut ctx.heap, b"val");
+                let pair = ctx.heap.alloc_tuple(&[k_list, v_bin]);
+                let env_list = ctx.heap.alloc_cons(pair, RawWord::NIL);
+                assert!(
+                    read_raw_env_list(&ctx.heap, env_list, NativeNameEncoding::Utf8).is_none(),
+                    "binaries in port env tuples must be rejected with badarg"
+                );
+            })
+            .unwrap();
+
+        // Direct `open_port` with programmatic invalid `env` entries also fails cleanly
+        // with `BadArg` instead of panicking inside `Command::env`.
+        let (host, owner_pid, _dir) = test_host(8);
+        for bad_env in [
+            vec![(b"".to_vec(), Some(b"v".to_vec()))],
+            vec![(b"A=B".to_vec(), Some(b"v".to_vec()))],
+            vec![(b"A\0B".to_vec(), Some(b"v".to_vec()))],
+            vec![(b"KEY".to_vec(), Some(b"v\0".to_vec()))],
+        ] {
+            let err = host
+                .open_port(
+                    0,
+                    owner_pid,
+                    CorePortOpenName::Spawn("/bin/true".into()),
+                    CorePortOpenOpts {
+                        env: bad_env,
+                        ..CorePortOpenOpts::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(err, CorePortErr::BadArg));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_port_exit_status_and_shared_reaper_reap_closed_child() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let code = Arc::new(dreamvm_core_code::CodeServer::new());
+        let host = CorePortHost::new(
+            Arc::clone(&dir),
+            &atoms,
+            Arc::new(move || Arc::clone(&code)),
+            8,
+            1 << 20,
+        );
+        let (_, owner_pid, owner_slot_idx) = dir.reserve_pid_on(0);
+        let owner_slot = dir.shards[0].slot_arc(owner_slot_idx).expect("owner slot");
+
+        // 1. Short-lived spawned port delivers `{exit_status, 7}` promptly via `pidfd_open`.
+        let port = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::Spawn("/bin/sh -c 'exit 7'".into()),
+                CorePortOpenOpts {
+                    exit_status: true,
+                    ..CorePortOpenOpts::default()
+                },
+            )
+            .expect("spawn exit 7");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_exit_7 = false;
+        while !saw_exit_7 && std::time::Instant::now() < deadline {
+            let mut batch = Vec::new_in(OriginAlloc::new());
+            owner_slot.drain_into(&mut batch);
+            for sig in &batch {
+                let SignalEnvelope::Message { from, payload } = sig else {
+                    continue;
+                };
+                if *from != port {
+                    continue;
+                }
+                let words: &[RawWord] = match payload {
+                    DetachedTerm::InlineWords { len, words, .. } => &words[..usize::from(*len)],
+                    DetachedTerm::Slab(slab) => &slab.words,
+                    DetachedTerm::Immediate(_) => continue,
+                };
+                // Outer `{Port, {exit_status, 7}}` contains both atoms/smalls in the slab.
+                if words.contains(&RawWord::atom(host.atoms.exit_status))
+                    && words.contains(&RawWord::small(7))
+                {
+                    saw_exit_7 = true;
+                }
+            }
+            if !saw_exit_7 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(saw_exit_7, "expected {{Port, {{exit_status, 7}}}} promptly");
+
+        // 2. Closing a port whose child stays alive briefly returns immediately and
+        //    the single shared background reaper reaps the child cleanly.
+        let sleeper = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::Spawn("exec sleep 0.15".into()),
+                CorePortOpenOpts::default(),
+            )
+            .expect("spawn sleep");
+        let os_pid = host
+            .port_name_and_os_pid(sleeper)
+            .and_then(|(_, p)| p)
+            .expect("child os_pid");
+        let t0 = std::time::Instant::now();
+        host.port_close(sleeper, owner_pid, &mut Vec::new())
+            .expect("close sleeper");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "port_close must not block waiting for child exit"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let proc_stat = format!("/proc/{os_pid}/stat");
+            let reap_dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::path::Path::new(&proc_stat).exists() && std::time::Instant::now() < reap_dl {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                !std::path::Path::new(&proc_stat).exists(),
+                "shared reaper must reap closed child pid {os_pid} without leaving a zombie"
+            );
+        }
     }
 }

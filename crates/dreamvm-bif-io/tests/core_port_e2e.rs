@@ -294,7 +294,7 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
                 binary_mode: true,
                 stderr_to_stdout: true,
                 eof: true,
-                env: vec![("CORE_PORT_VAR".to_owned(), Some("env_ok".to_owned()))],
+                env: vec![(b"CORE_PORT_VAR".to_vec(), Some(b"env_ok".to_vec()))],
                 cd: Some("/tmp".into()),
                 ..Default::default()
             },
@@ -668,7 +668,7 @@ fn otp_differential_line_bare_cr_crlf_eof_and_list_vs_binary_and_env_false() {
                 binary_mode: false,
                 eof: true,
                 // Remove inherited `HOME` using `None` (`{Key, false}` in OTP `open_port/2`)!
-                env: vec![("HOME".to_owned(), None)],
+                env: vec![(b"HOME".to_vec(), None)],
                 ..Default::default()
             },
         )
