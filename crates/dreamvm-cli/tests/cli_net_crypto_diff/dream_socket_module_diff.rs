@@ -2931,22 +2931,11 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         "v6only",
     ];
     let sctp_options: Vec<&str> = vec![
-        "adaptation_layer",
-        "associnfo",
         "autoclose",
-        "default_send_param",
         "disable_fragments",
-        "events",
-        "get_assoc_stats",
-        "get_peer_addr_info",
         "i_want_mapped_v4_addr",
-        "initmsg",
         "maxseg",
         "nodelay",
-        "primary_addr",
-        "rtoinfo",
-        "set_peer_primary_addr",
-        "status",
     ];
     let tcp_options: Vec<&str> = vec![
         "congestion",

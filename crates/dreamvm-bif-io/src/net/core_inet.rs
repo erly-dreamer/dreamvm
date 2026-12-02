@@ -5976,10 +5976,11 @@ fn cbif_prim_socket_nif_sendmmsg_4_now<'ctx, 'call, 'vm>(
                     ));
                 }
             }
-            // Preserve the unsent tail `messages[written.len()..]` (and any entries
-            // beyond `SENDMMSG_BATCH_MAX`) as `{Index, 0}` so `socket:sendmmsg`
-            // returns the untouched remaining messages instead of dropping them.
-            for index in written.len()..total_msgs {
+            // Preserve any unsent tail within the submitted batch
+            // `messages[written.len()..messages.len()]` as `{Index, 0}` (matching
+            // OTP `essio_sendmmsg`'s `0..vlen` cap so entries past `SENDMMSG_BATCH_MAX`
+            // are only map-checked, not inspected by `socket:sendmmsg_rest`).
+            for index in written.len()..messages.len() {
                 partial.push(alloc_tuple2_raw(
                     env.ctx,
                     RawWord::small(index as i64),
@@ -13767,7 +13768,9 @@ mod tests {
                 Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             );
             let saved_pid = env.self_pid;
-            env.self_pid = RawWord::pid(42, 0);
+            let pid1 = RawWord::pid(42, 0);
+            let pid2 = RawWord::pid(43, 0);
+            let pid3 = RawWord::pid(44, 0);
             let http = alloc_list_words(
                 env.ctx,
                 &[
@@ -13786,6 +13789,7 @@ mod tests {
                 ],
             );
             let empty_map = alloc_map_from_raw_pairs(env.ctx, &[]);
+            env.self_pid = pid1;
             let ret1 = cbif_prim_net_getservbyname_2(
                 env,
                 &[env.ctx.brand_raw(http), env.ctx.brand_raw(tcp)],
@@ -13797,6 +13801,7 @@ mod tests {
                 dreamvm_core_bif::yielding::BifColdOutcome::Trap { .. }
             ));
 
+            env.self_pid = pid2;
             let ret2 = cbif_prim_net_getservbyport_2(
                 env,
                 &[
@@ -13811,6 +13816,7 @@ mod tests {
                 dreamvm_core_bif::yielding::BifColdOutcome::Trap { .. }
             ));
 
+            env.self_pid = pid3;
             let ret3 = cbif_prim_net_getifaddrs_1(env, &[env.ctx.brand_raw(empty_map)]);
             assert!(ret3.is_cold_outcome());
             assert!(matches!(
@@ -13823,7 +13829,13 @@ mod tests {
                 3,
                 "all three prim_net lookups must park onto the dirty I/O pool"
             );
-            dreamvm_nif::typed_bif::on_actor_exit_dirty_bif(resources_key, env.self_pid);
+            for pid in [pid1, pid2, pid3] {
+                dreamvm_nif::typed_bif::on_actor_exit_dirty_bif(resources_key, pid);
+            }
+            assert_eq!(
+                dreamvm_nif::typed_bif::in_flight_dirty_bif_count(resources_key),
+                0
+            );
             env.self_pid = saved_pid;
             drop(_dirty_guard);
             let _ = woke_count;
