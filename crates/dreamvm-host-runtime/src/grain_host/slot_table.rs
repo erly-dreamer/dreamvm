@@ -105,6 +105,7 @@ pub(crate) enum GrainSlotState {
         epoch: GrainEpoch,
         handle: ResidentHandle,
     },
+    #[cfg(feature = "beam-core")]
     Passivating {
         expires_at_ms: u64,
     },
@@ -260,6 +261,7 @@ impl GrainSlotTable {
     }
 
     /// O(1) active single-activation grain instances for `grain_type`.
+    #[cfg(feature = "beam-core")]
     pub(crate) fn active_count_for_type(&self, grain_type: &Atom) -> usize {
         self.active_by_type
             .read()
@@ -318,7 +320,9 @@ impl GrainSlotTable {
             GrainSlotState::MigratingOut { .. } => {
                 return (SlotProbe::MigratingOut, None);
             }
-            GrainSlotState::Cold | GrainSlotState::Passivating { .. } => {}
+            GrainSlotState::Cold => {}
+            #[cfg(feature = "beam-core")]
+            GrainSlotState::Passivating { .. } => {}
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             GrainSlotState::Moved => {}
         }
@@ -502,6 +506,7 @@ impl GrainSlotTable {
     }
 
     /// Install a resident directly (used by inbound handoff completion after `HandoffFlushed`).
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
     pub(crate) fn install_resident(
         &self,
         key: &GrainKey,
@@ -576,6 +581,7 @@ impl GrainSlotTable {
     }
 
     /// Record a short-lived post-passivation stub window for observability (`forwarder_stubs`).
+    #[cfg(feature = "beam-core")]
     pub(crate) fn mark_passivated_stub(&self, key: &GrainKey, expires_at_ms: u64) {
         let mut shard = self
             .shard_for(key)
@@ -595,19 +601,23 @@ impl GrainSlotTable {
 
     /// Count active passivation/migration forwarding stubs whose window has not expired.
     pub(crate) fn forwarder_stubs_len(&self, now_epoch_ms: u64) -> usize {
+        #[cfg(not(feature = "beam-core"))]
+        let _ = now_epoch_ms;
         let mut count = 0usize;
         for stripe in &self.shards {
             let mut shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(feature = "beam-core")]
             let mut expired = Vec::new();
-            for (k, entry) in &mut shard.entries {
+            for (_k, entry) in &mut shard.entries {
                 match &entry.state {
+                    #[cfg(feature = "beam-core")]
                     GrainSlotState::Passivating { expires_at_ms } => {
                         if *expires_at_ms > now_epoch_ms {
                             count += 1;
                         } else {
                             entry.state = GrainSlotState::Cold;
                             if entry.is_empty() {
-                                expired.push(k.clone());
+                                expired.push(_k.clone());
                             }
                         }
                     }
@@ -618,6 +628,7 @@ impl GrainSlotTable {
                     _ => {}
                 }
             }
+            #[cfg(feature = "beam-core")]
             for k in expired {
                 shard.entries.remove(&k);
             }

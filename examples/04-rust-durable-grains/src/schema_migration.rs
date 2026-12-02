@@ -6,10 +6,8 @@
 //! through these functions to turn it into the current version 2 shape.
 
 use dreamvm::codec::{Decode, Encode};
-use dreamvm::grain::{
-    DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec, decode_grain_bytes,
-    encode_grain_bytes,
-};
+use dreamvm::grain::storage::{decode_grain_bytes, encode_grain_bytes};
+use dreamvm::grain::{DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec};
 
 use crate::ledger_grain::{LedgerCall, LedgerState, VIP_BALANCE_CENTS};
 

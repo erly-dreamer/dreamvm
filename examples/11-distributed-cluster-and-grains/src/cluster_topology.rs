@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dreamvm::distribution::{NamedVm, VmCluster, VmClusterConfig};
-use dreamvm::grain::{GrainSpec, GrainStorageAdapter, InMemoryGrainStore, enable_cluster_grains};
+use dreamvm::grain::storage::GrainStorageAdapter;
+use dreamvm::grain::{GrainSpec, InMemoryGrainStore, enable_cluster_grains};
 use dreamvm::prelude::*;
 
 use crate::hit_counter_grain::ApiHitCounter;

@@ -18,9 +18,9 @@ rationale and workload selection, see
 
 | Cargo feature combination | Exposed `dreamvm::grain` surface |
 | --- | --- |
-| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`, `GrainHost`, `GrainHostInfo`, `HotGrainSnapshot`, `GrainOptions`, `GrainKey`, `GrainId`, `GrainCodec`, `GrainStorageAdapter`, `StoreId`, `InMemoryGrainStore`, `FsWalGrainStore`, `FsWalConfig`, `ReminderSchedule`, `GrainError`, `StorageError`, `StaleEpoch`, `Node::register_sync_grain`, `Node::sync_grain`, `Node::grain_host`, `Node::grain_info`, `GrainHost::top_hot_grains`, `GrainHost::rewrite_grain_type` |
+| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `ActivationMode`, `DurabilityMode`, `FsWalConfig`, `FsWalGrainStore`, `GrainCodec`, `GrainEpoch`, `GrainError`, `GrainHost`, `GrainHostInfo`, `GrainId`, `GrainKey`, `GrainOptions`, `HotGrainSnapshot`, `InMemoryGrainStore`, `JournalFilter`, `MergeFn`, `PartitionPolicy`, `ReconcileRefusal`, `ReentrancyPolicy`, `ReminderDelivery`, `ReminderId`, `ReminderSchedule`, `RequestId`, `StorageError`, `SyncGrainCtx`, `SyncGrainRef`, `SyncGrainSpec`; custom storage SPI and fault-injection types live under `dreamvm::grain::storage` (`GrainStorageAdapter`, `StoreId`, `StaleEpoch`, `LoadedGrainRecord`, `SnapshotRecord`, `SnapshotPayloadKind`, `JournalRecord`, `JournalTurnKind`, `ReminderRecord`, `BranchId`, `BranchMeta`, `BranchRecord`, `ChainId`, `DedupEntry`, `DedupKey`, `MemFaultInjector`, `FaultAction`, `FaultOp`, `encode_grain_bytes`, `decode_grain_bytes`) |
 | `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_blocking`, `Node::register_grain_in_memory`, `Node::grain`, `Node::grain_blocking`, `Node::call_dynamic_grain`, `Node::cast_dynamic_grain`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
-| `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `enable_cluster_grains`, `GrainRef::migrate_to`, `ClusterGrainCoordinator`, `ClusterGrainResidence`, `ConsistentHashRing`, `RingMember`, `GrainCacheHint`, `TurnExecutionMode`, `cluster_node_slot` |
+| `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `enable_cluster_grains`, `GrainRef::migrate_to`, `ClusterGrainCoordinator`, `ClusterGrainResidence` |
 
 ## Identity, tokens, and codec traits
 
@@ -53,9 +53,9 @@ Custom key types implement `GrainId` by defining `Ref<'a>`, `from_lookup`,
 implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
 (including types deriving `#[derive(Encode, Decode)]`).
 
-- `encode_grain_bytes<T: Encode>(value: &T) -> Result<Vec<u8>, GrainError>`:
+- `dreamvm::grain::storage::encode_grain_bytes<T: Encode>(value: &T) -> Result<Vec<u8>, GrainError>`:
   encodes `value` as canonical ETF v131 bytes (`131` prefix).
-- `decode_grain_bytes<T: for<'de> Decode<'de>>(bytes: &[u8]) -> Result<T, GrainError>`:
+- `dreamvm::grain::storage::decode_grain_bytes<T: for<'de> Decode<'de>>(bytes: &[u8]) -> Result<T, GrainError>`:
   decodes canonical ETF v131 bytes into `T` (useful inside `upcast` and
   `upcast_entry`), returning `Err(GrainError::CorruptSnapshot(_))` on malformed
   or mismatched payloads.
@@ -88,7 +88,8 @@ implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
 | `idle_timeout` | `Option<Duration>` | `None` (stays resident until explicit `deactivate_on_idle` or `passivate_grain_blocking`) |
 | `drain_window` | `Duration` | `Duration::from_secs(2)` (`DEFAULT_DRAIN_WINDOW`) |
 | `schema` | `u32` | `1` |
-| `dedup_capacity` | `usize` | `256` (`DEFAULT_DEDUP_CAPACITY`) |
+| `dedup_capacity` | `usize` | `256` |
+| `max_journal_entries_before_snapshot` | `usize` | `512` (auto-compacts `DurabilityMode::Journal` logs after this many turns since the last snapshot; `0` disables auto-compaction) |
 
 ### `const` builder methods on `GrainOptions`
 
@@ -104,6 +105,7 @@ implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
 - `.drain_window(Duration)`
 - `.schema(u32)`
 - `.dedup_capacity(usize)`
+- `.max_journal_entries_before_snapshot(usize)`
 - `.max_concurrent_activations(u32)` (updates `ActivationMode::Single` wake cap)
 
 ## Asynchronous SDK (`GrainSpec`, `GrainCtx`, `GrainRef`)
@@ -215,12 +217,15 @@ per-message replies.
   that runtime uses `call`)
 - `cast(&self, msg: G::Cast) -> Result<(), GrainError>`
 - `migrate_to(&self, target_node: &NodeName) -> Result<ClusterGrainResidence, GrainError>` (`async`, `feature = "cluster"`):
-  freezes the source activation, transfers state and `RequestDedupRing` entries
-  to `target_node` at a higher epoch in chunks carrying at most
+  preflights the target node before freezing the source or bumping the storage
+  epoch (so a rejected move leaves the durable source running and unfenced),
+  transfers state, `RequestDedupRing` entries, and active reminders to
+  `target_node` at a higher epoch in chunks carrying at most
   `MAX_TELEPORT_CHUNK_BYTES` (64 KiB) of state data each (using compact
   fast-lane binary snapshots for eligible pure-data BEAM heaps and portable ETF
-  otherwise), forwards concurrent arrivals in strict FIFO order behind
-  `HandoffFlushed`, and installs a `GrainMoved` redirect hint on the source node.
+  otherwise), cancels source reminder timers, forwards concurrent arrivals in
+  strict FIFO order behind `HandoffFlushed`, and installs a `GrainMoved`
+  redirect hint on the source node.
   Until the target installs the grain or the handoff fails, the source keeps
   ownership of the key: no second activation starts there, and calls and casts
   that reach it wait and then go, in arrival order, to wherever the grain runs.

@@ -9,9 +9,9 @@
 use std::collections::BTreeMap;
 
 use dreamvm::codec::{Decode, Encode};
+use dreamvm::grain::storage::BranchMeta;
 use dreamvm::grain::{
-    BranchMeta, DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec, MergeFn,
-    PartitionPolicy,
+    DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec, MergeFn, PartitionPolicy,
 };
 
 /// Hits per ingress node, for example `{"alpha": 3, "beta": 2}`.

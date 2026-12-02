@@ -18,34 +18,32 @@
 //! and [`SyncGrainRef`](crate::grain::SyncGrainRef) remain available with zero `tokio`
 //! dependencies.
 //!
+//! Custom storage backends and fault-injection hooks live under [`storage`].
+//!
 //! Stability: experimental; may change before 1.0.
 
 pub use dreamvm_host_runtime::grain_host::{
-    ActivationMode, ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, ChainId,
-    DEFAULT_DEDUP_CAPACITY, DEFAULT_DRAIN_WINDOW, DEFAULT_LEASE_TTL,
-    DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DedupAdmission, DedupEntry, DedupKey, DueReminder,
-    DurabilityMode, FaultAction, FaultOp, ForwarderReply, ForwardingBuffer, FsWalConfig,
-    FsWalGrainStore, GrainCodec, GrainDirectory, GrainEpoch, GrainError, GrainHost, GrainHostInfo,
-    GrainId, GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
-    HotGrainSnapshot, InFlightDedup, InMemoryGrainStore, JournalFilter, JournalRecord,
-    JournalReplayCursor, JournalTurnKind, LoadedGrainRecord, MemFaultInjector, MergeFn,
-    PartitionPolicy, PassivationOutcome, QuorumLease, ReconcileRefusal, ReentrancyGate,
-    ReentrancyPolicy, ReminderDelivery, ReminderId, ReminderRecord, ReminderSchedule,
-    ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord,
-    StaleEpoch, StatelessWorkerPool, StorageError, StoreId, SyncGrainCtx, SyncGrainRef,
-    SyncGrainSpec, build_snapshot_record, decode_grain_bytes, encode_grain_bytes,
-    filter_should_journal, wake_with_schema_upcast,
+    ActivationMode, DurabilityMode, FsWalConfig, FsWalGrainStore, GrainCodec, GrainEpoch,
+    GrainError, GrainHost, GrainHostInfo, GrainId, GrainKey, GrainOptions, HotGrainSnapshot,
+    InMemoryGrainStore, JournalFilter, MergeFn, PartitionPolicy, ReconcileRefusal,
+    ReentrancyPolicy, ReminderDelivery, ReminderId, ReminderSchedule, RequestId, StorageError,
+    SyncGrainCtx, SyncGrainRef, SyncGrainSpec,
 };
 #[cfg(feature = "tokio")]
 pub use dreamvm_host_runtime::grain_host::{GrainCall, GrainCtx, GrainRef, GrainSpec};
 
 #[cfg(all(feature = "cluster", feature = "tokio"))]
-pub use dreamvm_cluster::grain_dist::{
-    ClusterGrainCoordinator, ClusterGrainResidence, ConsistentHashRing, GrainCacheHint, RingMember,
-    TurnExecutionMode,
-};
-#[cfg(all(feature = "cluster", feature = "tokio"))]
-pub use dreamvm_host_runtime::grain_host::cluster_node_slot;
+pub use dreamvm_cluster::grain_dist::{ClusterGrainCoordinator, ClusterGrainResidence};
+
+/// Custom storage adapter SPI, wire records, codec helpers, and deterministic fault injection.
+pub mod storage {
+    pub use dreamvm_host_runtime::grain_host::{
+        BranchId, BranchMeta, BranchRecord, ChainId, DedupEntry, DedupKey, FaultAction, FaultOp,
+        GrainStorageAdapter, JournalRecord, JournalTurnKind, LoadedGrainRecord, MemFaultInjector,
+        ReminderRecord, SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StoreId,
+        decode_grain_bytes, encode_grain_bytes,
+    };
+}
 
 /// Enable distributed grain routing, consistent-hash arbitration, residence caching, and live
 /// handoffs on a [`NamedVm`](crate::distribution::NamedVm) (`features = ["grains", "cluster"]`).
@@ -54,7 +52,7 @@ pub use dreamvm_host_runtime::grain_host::cluster_node_slot;
 /// Every node that can host a durable grain type must register it with one shared store:
 /// each activation reads the store of the node it starts on, so with a store per node a
 /// grain that later activates on another node reads that node's older state. Lease
-/// heartbeats compare each durable type's [`StoreId`], and a node
+/// heartbeats compare each durable type's [`storage::StoreId`], and a node
 /// that finds a peer storing the type elsewhere refuses to activate or move its grains with
 /// [`GrainError::StoreMismatch`] until that peer reports the same store.
 ///

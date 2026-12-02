@@ -16,9 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
+use dreamvm::grain::storage::GrainStorageAdapter;
 use dreamvm::grain::{
-    DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore, MergeFn,
-    PartitionPolicy, SyncGrainCtx, SyncGrainSpec,
+    DurabilityMode, GrainError, GrainOptions, InMemoryGrainStore, MergeFn, PartitionPolicy,
+    SyncGrainCtx, SyncGrainSpec,
 };
 
 struct TokioFreeSyncAdder;
@@ -202,13 +203,15 @@ mod async_sdk_tests {
 
     use dreamvm::codec::{Decode, Encode};
     use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
-    use dreamvm::grain::{
-        BranchId, BranchMeta, BranchRecord, DurabilityMode, FaultAction, FaultOp, FsWalGrainStore,
-        GrainCtx, GrainError, GrainKey, GrainOptions, GrainSpec, GrainStorageAdapter,
-        InMemoryGrainStore, JournalRecord, JournalTurnKind, MergeFn, PartitionPolicy,
-        ReentrancyPolicy, ReminderDelivery, ReminderId, ReminderSchedule, RequestId,
-        SnapshotPayloadKind, SnapshotRecord, SyncGrainCtx, SyncGrainSpec, decode_grain_bytes,
+    use dreamvm::grain::storage::{
+        BranchId, BranchMeta, BranchRecord, FaultAction, FaultOp, GrainStorageAdapter,
+        JournalRecord, JournalTurnKind, SnapshotPayloadKind, SnapshotRecord, decode_grain_bytes,
         encode_grain_bytes,
+    };
+    use dreamvm::grain::{
+        DurabilityMode, FsWalGrainStore, GrainCtx, GrainError, GrainKey, GrainOptions, GrainSpec,
+        InMemoryGrainStore, MergeFn, PartitionPolicy, ReentrancyPolicy, ReminderDelivery,
+        ReminderId, ReminderSchedule, RequestId, SyncGrainCtx, SyncGrainSpec,
     };
 
     /// Bound on each wait for a held turn or for a caller that must run while it is held.
@@ -1932,11 +1935,13 @@ mod cluster_sdk_tests {
     use dreamvm::codec::{Bytes, Decode, Encode};
     use dreamvm::distribution::{VmCluster, VmClusterConfig};
     use dreamvm::embed::{ShutdownOutcome, VmConfig};
-    use dreamvm::grain::{
-        BranchId, BranchMeta, BranchRecord, DurabilityMode, GrainCtx, GrainError, GrainKey,
-        GrainOptions, GrainSpec, GrainStorageAdapter, InMemoryGrainStore, JournalRecord,
-        JournalTurnKind, PartitionPolicy, ReentrancyPolicy, RequestId, enable_cluster_grains,
+    use dreamvm::grain::storage::{
+        BranchId, BranchMeta, BranchRecord, GrainStorageAdapter, JournalRecord, JournalTurnKind,
         encode_grain_bytes,
+    };
+    use dreamvm::grain::{
+        DurabilityMode, GrainCtx, GrainError, GrainKey, GrainOptions, GrainSpec,
+        InMemoryGrainStore, PartitionPolicy, ReentrancyPolicy, RequestId, enable_cluster_grains,
     };
     use dreamvm::prelude::NodeName;
 

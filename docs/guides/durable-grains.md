@@ -77,10 +77,10 @@ use std::time::Duration;
 
 use dreamvm::codec::{Decode, Encode};
 use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
+use dreamvm::grain::storage::{GrainStorageAdapter, decode_grain_bytes, encode_grain_bytes};
 use dreamvm::grain::{
     DurabilityMode, FsWalGrainStore, GrainCtx, GrainError, GrainOptions, GrainSpec,
-    GrainStorageAdapter, ReentrancyPolicy, ReminderDelivery, ReminderSchedule, RequestId,
-    decode_grain_bytes, encode_grain_bytes,
+    ReentrancyPolicy, ReminderDelivery, ReminderSchedule, RequestId,
 };
 
 #[derive(Clone, Debug, Encode, Decode, PartialEq, Eq)]
@@ -345,7 +345,7 @@ use `DreamVM.Grain` and Erlang modules implement `-behaviour(dreamvm_grain)`.
 ### Elixir (`use DreamVM.Grain`)
 
 Configure `storage_dir` on `use DreamVM.Grain` (or pass it to
-`MyApp.LedgerGrain.register_grain/1`) so snapshots, journals, and recorded
+`MyApp.LedgerGrain.register_type/1` / `register_grain/1`) so snapshots, journals, and recorded
 receipts persist to disk across restarts. Wrap external receipt or payment-ID
 calls in `:dreamvm_grain.effect/2` (`DreamVM.Grain.effect/2`): DREAM records
 the returned receipt in the journal and replays that recorded value across
