@@ -436,10 +436,6 @@ pub fn compile_bundle_aot_objects_with_options(
                 {
                     code_mod.unpatch_unlinked_nif_stubs(|_, _| false);
                 }
-                if !dreamvm_core_jit::admits(&code_mod) {
-                    report.skipped_not_admitted += 1;
-                    continue;
-                }
                 loaded_modules.push((label, code_mod));
             }
             Err(error) => report.load_failures.push(AotLoadFailure {

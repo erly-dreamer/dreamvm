@@ -138,3 +138,81 @@ fn build_script_quotes_object_paths() {
         "{build_rs}"
     );
 }
+
+/// A module containing both a fast-callable function and a non-fast function
+/// (`receive`) still compiles an AOT object, emitting a fast symbol for the
+/// eligible function while leaving the non-fast function on the dispatcher /
+/// interpreter fallback path.
+#[test]
+fn mixed_module_compiles_fast_functions_in_open_and_closed_world() {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("aot_mixed");
+    let ebin = root.join("ebin");
+    std::fs::create_dir_all(&ebin).unwrap();
+    let src = tmp.path().join("aot_mixed_mod.erl");
+    std::fs::write(
+        &src,
+        "-module(aot_mixed_mod).\n\
+         -export([fast_add/2, recv_once/0]).\n\
+         fast_add(A, B) -> A + B.\n\
+         recv_once() -> receive Msg -> Msg end.\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(&erlc);
+    cmd.args(["-o", ebin.to_str().unwrap(), src.to_str().unwrap()])
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .stdin(std::process::Stdio::null());
+    let out = output_bounded(&mut cmd, Duration::from_secs(30));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::write(
+        ebin.join("aot_mixed.app"),
+        "{application, aot_mixed, [{vsn, \"0.1.0\"}, {modules, [aot_mixed_mod]}]}.\n",
+    )
+    .unwrap();
+    let zip_bytes = pack_application("aot_mixed", "0.1.0", &root).unwrap();
+    let app = EmbeddedApplication::from_zip_bytes("aot_mixed", "0.1.0", zip_bytes).unwrap();
+    let bundle = RuntimeBundle::minimal(ApplicationBundle::new([app]).unwrap());
+    let frozen = build_bundle_aot_frozen_atoms(&bundle, None).unwrap();
+
+    for mode in [AotBuildMode::OpenWorld, AotBuildMode::ClosedWorld] {
+        let report = compile_bundle_aot_objects(&bundle, &frozen, None, mode).unwrap();
+        assert!(report.load_failures.is_empty(), "{mode:?}: {report:?}");
+        assert_eq!(report.skipped_not_admitted, 0, "{mode:?}: {report:?}");
+        assert_eq!(report.objects.len(), 1, "{mode:?}: {report:?}");
+        let meta = &report.objects[0].meta;
+        assert_eq!(meta.module_name, "aot_mixed_mod");
+        let fast_count = meta
+            .func_fast_symbols
+            .iter()
+            .filter(|s| s.is_some())
+            .count();
+        let non_fast_count = meta
+            .func_fast_symbols
+            .iter()
+            .filter(|s| s.is_none())
+            .count();
+        assert!(
+            fast_count >= 1,
+            "{mode:?}: expected fast_add/2 to receive a fast AOT symbol: {:?}",
+            meta.func_fast_symbols
+        );
+        assert!(
+            non_fast_count >= 1,
+            "{mode:?}: expected recv_once/0 to stay non-fast: {:?}",
+            meta.func_fast_symbols
+        );
+        if mode == AotBuildMode::ClosedWorld {
+            assert!(
+                report.closed_callees >= 1,
+                "expected fast_add/2 to be indexed in ClosedWorld: {report:?}"
+            );
+        }
+    }
+}

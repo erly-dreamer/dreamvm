@@ -1359,14 +1359,20 @@ where
         // send and the dead-peer deadline (serviced once per call, above) keep
         // their timing.
         let read_timeout = self.state.tick_interval;
-        let deadline = time::Instant::now() + read_timeout;
+        let deadline = time::Instant::now().checked_add(read_timeout);
         let mut window = read_timeout;
         loop {
             self.state.read_buf.clear();
 
-            let n = match time::timeout(window, stream.read_buf(&mut self.state.read_buf)).await {
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
+            let read_result = match deadline {
+                Some(_) => time::timeout(window, stream.read_buf(&mut self.state.read_buf))
+                    .await
+                    .ok(),
+                None => Some(stream.read_buf(&mut self.state.read_buf).await),
+            };
+            let n = match read_result {
+                Some(Ok(n)) => n,
+                Some(Err(e)) => {
                     // A read error here is terminal, never retryable: rustls
                     // reports a clean TLS close (peer close_notify) as
                     // `Ok(0)` -- the arm below -- and an EOF without
@@ -1384,7 +1390,7 @@ where
                         .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
                     return Err(TlsDistTokioError::Read(e));
                 }
-                Err(_elapsed) => {
+                None => {
                     return Ok(vec![]);
                 }
             };
@@ -1402,9 +1408,11 @@ where
                 // Bytes consumed, nothing decoded: the read landed mid-frame or
                 // the codec buffered a fragment for reassembly. Keep reading
                 // instead of reporting a quiet peer.
-                window = deadline.saturating_duration_since(time::Instant::now());
-                if window.is_zero() {
-                    return Ok(vec![]);
+                if let Some(deadline) = deadline {
+                    window = deadline.saturating_duration_since(time::Instant::now());
+                    if window.is_zero() {
+                        return Ok(vec![]);
+                    }
                 }
                 continue;
             }

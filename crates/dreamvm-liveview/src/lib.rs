@@ -1082,7 +1082,12 @@ fn hamt_lookup_atom_budgeted<'a>(
                 subnodes,
                 ..
             } => {
-                let bit = 1u32 << (hash.unbounded_shr(shift) & 31);
+                // 13 five-bit levels (shift = 0, 5, ..., 60) consume all 64 hash bits;
+                // only a `Collision` node is valid once `shift >= 65`.
+                if shift >= 65 {
+                    return Err(ViewError::ProjectionRefused);
+                }
+                let bit = 1u32 << ((hash >> shift) & 31);
                 if (datamap & bit) != 0 {
                     work.admit(1)?;
                     let slot = (datamap & (bit - 1)).count_ones() as usize;
@@ -1100,9 +1105,6 @@ fn hamt_lookup_atom_budgeted<'a>(
                     .get(node_slot)
                     .ok_or(ViewError::ProjectionRefused)?;
                 shift += 5;
-                if shift > 65 {
-                    return Err(ViewError::ProjectionRefused);
-                }
             }
         }
     }
@@ -1144,7 +1146,12 @@ fn hamt_lookup_binary_budgeted<'a>(
                 subnodes,
                 ..
             } => {
-                let bit = 1u32 << (hash.unbounded_shr(shift) & 31);
+                // 13 five-bit levels (shift = 0, 5, ..., 60) consume all 64 hash bits;
+                // only a `Collision` node is valid once `shift >= 65`.
+                if shift >= 65 {
+                    return Err(ViewError::ProjectionRefused);
+                }
+                let bit = 1u32 << ((hash >> shift) & 31);
                 if (datamap & bit) != 0 {
                     work.admit(1)?;
                     let slot = (datamap & (bit - 1)).count_ones() as usize;
@@ -1166,9 +1173,6 @@ fn hamt_lookup_binary_budgeted<'a>(
                     .get(node_slot)
                     .ok_or(ViewError::ProjectionRefused)?;
                 shift += 5;
-                if shift > 65 {
-                    return Err(ViewError::ProjectionRefused);
-                }
             }
         }
     }
@@ -1240,6 +1244,54 @@ mod unit_tests {
         let read_bin = TurnRead::new([&bin_heap, &[], &[], &[]], &bins);
         assert_eq!(
             hamt_lookup_binary_budgeted(&read_bin, &[], &bins, bin_root, b"loop_key", &work),
+            Err(ViewError::ProjectionRefused)
+        );
+    }
+
+    #[test]
+    fn hamt_lookup_rejects_champ_node_at_shift_65_even_with_empty_bitmaps() {
+        let atoms = AtomTable::with_bootstrap();
+        let target_atom = RawWord::atom(atoms.intern("shift65_key"));
+        let atom_hash = immediate_key_hash(target_atom).expect("atom hash");
+        let bin_hash = binary_key_hash(b"shift65_key");
+
+        // 13 valid Champ levels (shift = 0, 5, ..., 60) pointing to a 14th Champ node
+        // at shift = 65 whose datamap and nodemap are both 0. Because all 64 hash bits
+        // are already exhausted at shift = 65, a Champ node there is malformed and must
+        // return `ProjectionRefused`, never `Ok(None)`.
+        let build_shift65_champ = |hash: u64| -> (Vec<RawWord>, RawWord) {
+            let mut heap = Vec::new();
+            for level in 0..13usize {
+                let shift = (level as u32) * 5;
+                let bit = 1u32 << ((hash >> shift) & 31);
+                let next_idx = (level + 1) * 3;
+                let next_ptr =
+                    RawWord(((next_idx as u64) << 5) | ((SPACE_YOUNG as u64) << 3) | TAG_BOXED);
+                heap.push(champ_header(false, 0, bit));
+                heap.push(champ_meta_word(bit));
+                heap.push(next_ptr);
+            }
+            // Level 13 (shift == 65): malformed empty Champ node (2 words).
+            heap.push(champ_header(false, 0, 0));
+            heap.push(champ_meta_word(0));
+            let root = RawWord(((SPACE_YOUNG as u64) << 3) | TAG_BOXED);
+            (heap, root)
+        };
+
+        let bins = OffHeapBinTable::new();
+        let work = MapLookupBudget::new(4096, 262_144);
+
+        let (atom_heap, atom_root) = build_shift65_champ(atom_hash);
+        let read_atom = TurnRead::new([&atom_heap, &[], &[], &[]], &bins);
+        assert_eq!(
+            hamt_lookup_atom_budgeted(&read_atom, &[], atom_root, target_atom, &work),
+            Err(ViewError::ProjectionRefused)
+        );
+
+        let (bin_heap, bin_root) = build_shift65_champ(bin_hash);
+        let read_bin = TurnRead::new([&bin_heap, &[], &[], &[]], &bins);
+        assert_eq!(
+            hamt_lookup_binary_budgeted(&read_bin, &[], &bins, bin_root, b"shift65_key", &work),
             Err(ViewError::ProjectionRefused)
         );
     }

@@ -1032,4 +1032,34 @@ mod tests {
             BifErr::SystemLimit
         );
     }
+
+    #[test]
+    fn encode_value_rejects_overlong_atom_name_as_badarg() {
+        use dreamvm::__private::core_bif::RegionOwnerBifExt;
+        use dreamvm::__private::core_heap::region::RegionOwner;
+        use dreamvm::__private::core_word::AtomTable;
+
+        const OVERLONG_BYTES: [u8; 256] = [b'a'; 256];
+        const OVERLONG_ATOM: &str = match std::str::from_utf8(&OVERLONG_BYTES) {
+            Ok(s) => s,
+            Err(_) => unreachable!(),
+        };
+
+        let atoms = AtomTable::with_bootstrap();
+        let mut owner = RegionOwner::with_capacity(64, 16);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut sink = BifCtxSink::new(ctx, &atoms);
+                let err = encode_value(&mut sink, Value::Atom(OVERLONG_ATOM))
+                    .expect_err("256-character atom name must fail encoding");
+                assert_eq!(err, EncodeError::AtomTooLong);
+                assert_eq!(encode_err_to_bif_err(err), BifErr::BadArg);
+
+                let nan_err = encode_value(&mut sink, Value::Float(f64::NAN))
+                    .expect_err("NaN float must fail encoding");
+                assert_eq!(nan_err, EncodeError::NonFiniteFloat);
+                assert_eq!(encode_err_to_bif_err(nan_err), BifErr::BadArg);
+            })
+            .expect("with_bif_ctx");
+    }
 }

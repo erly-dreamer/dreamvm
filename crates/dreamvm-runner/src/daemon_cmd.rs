@@ -57,7 +57,8 @@ pub(crate) use signals::{
     route_os_signal, sd_notify_ready, sd_notify_stopping, write_crashdump_now, write_halt_crashdump,
 };
 use sys_config::{
-    collect_daemon_env_tuples, load_daemon_sys_configs, load_unprepared_file_sys_configs,
+    ReprovidedConfigFd, collect_daemon_env_tuples, load_daemon_sys_configs,
+    load_unprepared_file_sys_configs,
 };
 
 const BLOCKING_POOL_SIZE: usize = 512;
@@ -132,6 +133,7 @@ pub(crate) struct LoadedSysConfig {
 pub(crate) struct DaemonLaunchState {
     pub(crate) epmd_start_command: Option<String>,
     pub(crate) loaded_sys_config: Option<Vec<LoadedSysConfig>>,
+    pub(crate) reprovided_config_fds: Vec<ReprovidedConfigFd>,
     pub(crate) prepared_env: Option<Vec<EnvTuple>>,
     pub(crate) erlexec_prepared: bool,
     pub(crate) elixir_cli_startup: bool,
@@ -680,11 +682,9 @@ fn run_inner(
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
     args.effective_flags = Some(EffectiveFlags::load(&args, effective_vm_args)?);
 
-    launch_state.loaded_sys_config = Some(load_daemon_sys_configs(
-        &args,
-        release_layout.as_ref(),
-        &bundle,
-    )?);
+    let prepared_sys_configs = load_daemon_sys_configs(&args, release_layout.as_ref(), &bundle)?;
+    launch_state.loaded_sys_config = Some(prepared_sys_configs.configs);
+    launch_state.reprovided_config_fds = prepared_sys_configs.reprovided_fds;
 
     launch_state.prepared_env = Some(collect_daemon_env_tuples(
         &args,

@@ -722,10 +722,16 @@ fn run_core_node_inner(
     #[cfg(feature = "distribution")]
     let node_hooks = Arc::clone(&hooks.node);
     let readiness_flag = health_ready.clone();
+    let mut reprovided_config_fds = std::mem::take(&mut launch_state.reprovided_config_fds);
     let readiness = tokio_handle.spawn(async move {
         while !boot_code_server.boot_started() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // OTP's `application_controller` already read and cached `-configfd`
+        // during boot (via `init:set_configfd/2`), and `prim_file` duplicated
+        // the descriptor via `F_DUPFD_CLOEXEC`. Release the raw pipe read ends
+        // now so they do not stay open for the lifetime of the daemon.
+        reprovided_config_fds.clear();
         if daemon {
             for app in &start_apps {
                 daemon_note!("dreamvm daemon: started application {app}");

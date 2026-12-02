@@ -1056,6 +1056,20 @@ pub fn decode_prepared_to_heap(
     exports: Option<ExportEntries<'_>>,
     local_funs: Option<&dyn LocalFunDecoder>,
 ) -> Result<(CoreDecodedTerm, u64), CoreEtfErr> {
+    // Validate `used_word` bounds before mutating `heap` so a post-decode
+    // `SystemLimit` cannot leave committed heap words, off-heap binaries, or
+    // `ColdRef` custody entries behind on `Err`.
+    let prechecked_span_word = if used {
+        match prepared.span {
+            Some(span) => Some(used_word(span)?),
+            None => {
+                let _ = used_word(prepared.v131.len())?;
+                None
+            }
+        }
+    } else {
+        None
+    };
     let raw = decode_etf_v131_to_heap_checked(
         &prepared.v131,
         heap,
@@ -1069,7 +1083,11 @@ pub fn decode_prepared_to_heap(
     )?;
     let mut decoded = prepared.finish(raw.root, raw.bytes_consumed);
     if used {
-        decoded.root = heap.alloc_tuple2(decoded.root, used_word(decoded.bytes_consumed)?);
+        let used_w = match prechecked_span_word {
+            Some(word) => word,
+            None => used_word(decoded.bytes_consumed)?,
+        };
+        decoded.root = heap.alloc_tuple2(decoded.root, used_w);
     }
     Ok((decoded, prepared.units + raw.units))
 }
@@ -1218,7 +1236,13 @@ pub fn prepare_binary_to_term<'a>(
             decompress_etf_body_bounded(zlib_stream, declared_len, opts.max_decompressed_bytes)?;
         // `[used]` counts the whole compressed frame; the term need not fill
         // the inflated bytes.
-        let span = Some(6usize.saturating_add(compressed_used));
+        let span_bytes = 6usize
+            .checked_add(compressed_used)
+            .ok_or(CoreEtfErr::SystemLimit)?;
+        if opts.used {
+            let _ = used_word(span_bytes)?;
+        }
+        let span = Some(span_bytes);
         let body = inflated_v131.get(1..).ok_or(CoreEtfErr::BadArg)?;
         if body.first() == Some(&TAG_LOCAL_EXT) {
             let local = prepare_local(body, opts.local_hash_seed, decode_opts, safe_atoms)?;
@@ -1348,6 +1372,13 @@ fn prepare_local<'a>(
         None => (term, expected),
     };
     verify_local_ext_hash(seed, hash_slice, hash_expected)?;
+    let span_bytes = 1usize
+        .checked_add(prefix_bytes)
+        .and_then(|n| n.checked_add(term.len()))
+        .ok_or(CoreEtfErr::SystemLimit)?;
+    if opts.used {
+        let _ = used_word(span_bytes)?;
+    }
     let mut v131 = Vec::with_capacity(1 + term.len());
     v131.push(ETF_VERSION_MAGIC);
     v131.extend_from_slice(term);
@@ -1356,7 +1387,7 @@ fn prepare_local<'a>(
         v131: Cow::Owned(v131),
         opts,
         // The version byte, the `LOCAL_EXT` header(s) and the term.
-        span: Some(1 + prefix_bytes + term.len()),
+        span: Some(span_bytes),
     })
 }
 
@@ -2603,5 +2634,113 @@ mod tests {
             binary_to_term_to_detached_with_opts(&local, ctx, under_local).err(),
             Some(CoreEtfErr::SystemLimit)
         );
+    }
+
+    #[test]
+    fn failed_frame_or_used_overflow_leaves_zero_cold_refs_on_heap() {
+        use dreamvm_core_heap::cold_resources::{SharedColdResourceTable, cold_handle_header};
+        use dreamvm_core_heap::etf_wire::local_ref_wire_numbers;
+        use dreamvm_core_heap::region::RegionOwner;
+
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "dream_cold_rollback@localhost", 1);
+        let cold_table = SharedColdResourceTable::new();
+        let cold = cold_table.alloc_resource(0xDEAD_BEEFu64);
+        let id = cold.id();
+        let numbers = local_ref_wire_numbers(
+            cold_handle_header(id.kind, id.generation).0,
+            u64::from(id.slot_idx),
+        );
+        let ctx = EtfContext {
+            atoms: &atoms,
+            nodes: &nodes,
+            local_id: &local_id,
+            cold_table: Some(&cold_table),
+        };
+
+        // Encode a valid local resource reference (NEWER_REFERENCE_EXT) as body bytes.
+        let mut cold_ref_body = vec![TAG_NEWER_REFERENCE_EXT, 0, 3];
+        let node_bytes = local_id.node_name.as_bytes();
+        cold_ref_body.push(TAG_SMALL_ATOM_UTF8_EXT);
+        cold_ref_body.push(u8::try_from(node_bytes.len()).expect("short node name"));
+        cold_ref_body.extend_from_slice(node_bytes);
+        cold_ref_body.extend_from_slice(&local_id.creation.to_be_bytes());
+        for num in numbers {
+            cold_ref_body.extend_from_slice(&num.to_be_bytes());
+        }
+
+        // 1. Corrupted TAG_LOCAL_EXT wrapping the cold resource -> BadArg, zero cold refs.
+        let seed = 0x55AA_1234;
+        let mut hasher = SelectedBlockHash::new(seed, cold_ref_body.len());
+        hasher.push(&cold_ref_body);
+        let mut bad_hash = hasher.finish().expect("hash").to_be_bytes();
+        bad_hash[0] ^= 0xFF;
+        let mut bad_local = vec![ETF_VERSION_MAGIC, TAG_LOCAL_EXT];
+        bad_local.extend_from_slice(&bad_hash);
+        bad_local.extend_from_slice(&cold_ref_body);
+
+        // 2. Compressed frame wrapping `{ColdResource, <invalid tag>}` -> BadArg, zero cold refs.
+        let mut bad_tuple_body = vec![TAG_SMALL_TUPLE_EXT, 2];
+        bad_tuple_body.extend_from_slice(&cold_ref_body);
+        bad_tuple_body.push(255); // invalid ETF tag after cold resource
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&bad_tuple_body).expect("zlib write");
+        let zlib_bytes = enc.finish().expect("zlib finish");
+        let mut bad_compressed = vec![ETF_VERSION_MAGIC, TAG_COMPRESSED];
+        bad_compressed.extend_from_slice(&(bad_tuple_body.len() as u32).to_be_bytes());
+        bad_compressed.extend_from_slice(&zlib_bytes);
+
+        // 3. Valid cold resource term inside a PreparedBinaryToTerm whose outer `span`
+        //    overflows `used_word` -> SystemLimit, zero cold refs or heap words published.
+        let mut valid_cold_v131 = vec![ETF_VERSION_MAGIC];
+        valid_cold_v131.extend_from_slice(&cold_ref_body);
+        let overflow_prepared = PreparedBinaryToTerm {
+            v131: Cow::Borrowed(&valid_cold_v131),
+            opts: EtfDecodeOpts::default(),
+            units: 0,
+            span: Some(usize::MAX),
+        };
+
+        let mut owner = RegionOwner::with_capacity(256, 64);
+        owner
+            .with_heap_mut(|heap| {
+                let top_before = heap.young_top;
+                assert_eq!(
+                    binary_to_term_to_heap_with_opts(
+                        &bad_local,
+                        heap,
+                        ctx,
+                        CoreBinaryToTermOpts {
+                            local_hash_seed: Some(seed),
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .err(),
+                    Some(CoreEtfErr::BadArg)
+                );
+                assert!(heap.cold.is_empty());
+                assert_eq!(heap.young_top, top_before);
+
+                assert_eq!(
+                    binary_to_term_to_heap(&bad_compressed, heap, ctx).err(),
+                    Some(CoreEtfErr::BadArg)
+                );
+                assert!(heap.cold.is_empty());
+                assert_eq!(heap.young_top, top_before);
+
+                assert_eq!(
+                    decode_prepared_to_heap(&overflow_prepared, heap, ctx, true, None, None).err(),
+                    Some(CoreEtfErr::SystemLimit)
+                );
+                assert!(
+                    heap.cold.is_empty(),
+                    "failed decode_prepared_to_heap must not leave orphan ColdRef entries"
+                );
+                assert_eq!(heap.young_top, top_before);
+            })
+            .expect("heap_mut");
     }
 }

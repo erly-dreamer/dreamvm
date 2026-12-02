@@ -683,19 +683,37 @@ where
         //   or a `Closed` all return on the first pass as they used to, so the
         //   tick send and the dead-peer deadline (both serviced once per call,
         //   above) keep their timing.
-        let deadline = time::Instant::now() + read_timeout;
+        let deadline = time::Instant::now().checked_add(read_timeout);
         // The first pass always attempts a read, even for a zero-length window:
         // callers that pass `Duration::ZERO` want an opportunistic non-blocking
         // drain, and that is what `time::timeout` gives them (it polls the read
-        // before the timer).
+        // before the timer). When `Instant::now() + read_timeout` would
+        // overflow the platform `Instant` ceiling (e.g. `Duration::MAX`), fall
+        // back to an unbounded read rather than panicking.
         let mut window = read_timeout;
         loop {
             self.state.read_buf.clear();
 
-            let n = match time::timeout(window, stream.read_buf(&mut self.state.read_buf)).await {
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => return Err(DistTokioError::Read(e)),
-                Err(_elapsed) => {
+            let read_result = match deadline {
+                Some(_) => time::timeout(window, stream.read_buf(&mut self.state.read_buf))
+                    .await
+                    .ok(),
+                None => Some(stream.read_buf(&mut self.state.read_buf).await),
+            };
+            let n = match read_result {
+                Some(Ok(n)) => n,
+                Some(Err(e)) => {
+                    // A read error here is terminal, never retryable. Retire
+                    // the connection through `signal_closed` before surfacing
+                    // the typed source, matching the TLS sibling so later
+                    // adapter operations observe `Closed` instead of driving
+                    // a dead socket.
+                    let _ = self
+                        .state
+                        .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+                    return Err(DistTokioError::Read(e));
+                }
+                None => {
                     // Timeout: return empty (no data in this slice).
                     return Ok(vec![]);
                 }
@@ -718,9 +736,11 @@ where
                 // Bytes consumed, nothing decoded: the read landed mid-frame or
                 // the codec buffered a fragment for reassembly. Keep reading
                 // within the caller's window instead of reporting a quiet peer.
-                window = deadline.saturating_duration_since(time::Instant::now());
-                if window.is_zero() {
-                    return Ok(vec![]);
+                if let Some(deadline) = deadline {
+                    window = deadline.saturating_duration_since(time::Instant::now());
+                    if window.is_zero() {
+                        return Ok(vec![]);
+                    }
                 }
                 continue;
             }
@@ -832,12 +852,28 @@ where
         // Encode and queue.
         self.state.enqueue_message(msg)?;
 
-        // Flush to the socket.
+        // Flush to the socket. On flush failure, retire the connection through
+        // `signal_closed` so lifecycle_events() and subsequent calls observe
+        // `Closed`, matching the TLS sibling and OTP's `dist_util.erl`.
         let stream = self.socket.as_mut().ok_or(DistTokioError::Closed)?;
-        flush_write_buf(stream, &mut self.state).await
+        match flush_write_buf(stream, &mut self.state).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = self
+                    .state
+                    .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+                Err(e)
+            }
+        }
     }
 
     fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<DistTokioError>> {
+        // Terminal state resolves before any retryable classification: a
+        // known-closed connection must answer `Fatal(Closed)`, never
+        // backpressure-shaped `BufferFull`.
+        if self.state.closed_signaled {
+            return Err(EnqueueError::Fatal(DistTokioError::Closed));
+        }
         // The watermark is checked here, before the message is handed over,
         // so a refusal can hand it back. `DistConnection::enqueue` applies the
         // identical predicate, so its own `WriteBufferFull` is unreachable
@@ -885,5 +921,260 @@ where
 
     fn negotiated_flags(&self) -> DFlags {
         self.state.negotiated_flags()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use erly_symbols::{Atom, NodeName, Pid};
+
+    use super::*;
+    use crate::tokio::options::ConnectOptions;
+    use crate::{Connection, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
+
+    fn make_connection() -> Connection {
+        let local_name = NodeName::parse("local@127.0.0.1").unwrap();
+        let peer_name = NodeName::parse("peer@127.0.0.1").unwrap();
+        let flags = DFlags::default();
+
+        let (initiator_hs, init_out) = Handshake::initiate(
+            HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, flags),
+            peer_name.clone(),
+            "secret",
+            1,
+            Framing::Packet2,
+        );
+        let acceptor_hs = Handshake::accept(
+            HandshakeIdentity::new(peer_name, 2, HandshakeRole::Acceptor, flags),
+            "secret",
+            Framing::Packet2,
+        );
+
+        let mut to_acceptor = init_out;
+        let mut to_initiator = Vec::new();
+        let mut opt_initiator = Some(initiator_hs);
+        let mut opt_acceptor = Some(acceptor_hs);
+        let mut init_conn: Option<Connection> = None;
+
+        for _ in 0..32 {
+            if let (true, Some(hs)) = (!to_acceptor.is_empty(), opt_acceptor.as_mut()) {
+                let mut done = false;
+                for ev in hs.feed_bytes(&to_acceptor) {
+                    match ev {
+                        HandshakeEvent::WriteBytes(b) => to_initiator.extend_from_slice(&b),
+                        HandshakeEvent::HandshakeComplete { .. } => done = true,
+                        _ => {}
+                    }
+                }
+                to_acceptor.clear();
+                if done {
+                    opt_acceptor.take();
+                }
+            }
+            if let (true, Some(hs)) = (!to_initiator.is_empty(), opt_initiator.as_mut()) {
+                let mut done = false;
+                for ev in hs.feed_bytes(&to_initiator) {
+                    match ev {
+                        HandshakeEvent::WriteBytes(b) => to_acceptor.extend_from_slice(&b),
+                        HandshakeEvent::HandshakeComplete { .. } => done = true,
+                        _ => {}
+                    }
+                }
+                to_initiator.clear();
+                if done {
+                    let hs = opt_initiator.take().unwrap();
+                    let (conn, _) = hs.into_connection_with_remainder().unwrap();
+                    init_conn = Some(conn);
+                }
+            }
+            if init_conn.is_some() {
+                break;
+            }
+        }
+        init_conn.expect("initiator handshake must complete")
+    }
+
+    fn make_dist_conn<S>(socket: S, tick_interval: Duration) -> DistConnection<S>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let conn = make_connection();
+        let local_name = NodeName::parse("local@127.0.0.1").unwrap();
+        let peer_info = PeerInfo {
+            name: NodeName::parse("peer@127.0.0.1").unwrap(),
+            creation: 2,
+        };
+        let options = ConnectOptions::default();
+        let mut state = AsyncDistState::new(
+            conn,
+            peer_info,
+            DFlags::default(),
+            &options,
+            Instant::now(),
+            local_name,
+            1,
+        );
+        state.tick_interval = tick_interval;
+        state.drain_lifecycle_events();
+        DistConnection {
+            socket: Some(socket),
+            state,
+        }
+    }
+
+    fn sample_dist_message() -> DistMessage {
+        let local_node = Atom::from_utf8(b"local@127.0.0.1").unwrap();
+        let peer_node = Atom::from_utf8(b"peer@127.0.0.1").unwrap();
+        DistMessage::Link {
+            from: Pid::new(local_node, 1, 0, 1),
+            to: Pid::new(peer_node, 2, 0, 2),
+        }
+    }
+
+    struct FailingStream {
+        read_err: Option<io::ErrorKind>,
+        write_err: Option<io::ErrorKind>,
+        read_calls: usize,
+    }
+
+    impl AsyncRead for FailingStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.read_calls += 1;
+            if let Some(kind) = self.read_err {
+                Poll::Ready(Err(io::Error::new(kind, "injected read error")))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    impl AsyncWrite for FailingStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(kind) = self.write_err {
+                Poll::Ready(Err(io::Error::new(kind, "injected write error")))
+            } else {
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[::tokio::test]
+    async fn poll_with_duration_max_read_timeout_does_not_panic() {
+        let (client_io, server_io) = ::tokio::io::duplex(4096);
+        let mut conn = make_dist_conn(client_io, Duration::MAX);
+        // Closing the peer immediately yields EOF so the unbounded read returns
+        // without blocking while exercising the `Duration::MAX` deadline path.
+        drop(server_io);
+
+        let events = conn
+            .poll_with_timeout(Duration::MAX)
+            .await
+            .expect("EOF closes cleanly without panicking on Duration::MAX");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [DistEvent::Closed {
+                    reason: NodeDownReason::ConnectionClosed
+                }]
+            ),
+            "unexpected events: {events:?}"
+        );
+    }
+
+    #[::tokio::test]
+    async fn poll_read_error_retires_connection_and_subsequent_ops_report_closed() {
+        let stream = FailingStream {
+            read_err: Some(io::ErrorKind::ConnectionReset),
+            write_err: None,
+            read_calls: 0,
+        };
+        let mut conn = make_dist_conn(stream, Duration::from_secs(15));
+        // Pre-fill write buffer above watermark so we also verify `AsyncAdapter::enqueue`
+        // reports `Fatal(Closed)` rather than retryable `BufferFull` after retirement.
+        conn.state.max_pending_writes_bytes = 4;
+
+        let err = conn
+            .poll()
+            .await
+            .expect_err("injected read error must fail");
+        assert!(
+            matches!(err, DistTokioError::Read(ref io_err) if io_err.kind() == io::ErrorKind::ConnectionReset),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            conn.state.closed_signaled,
+            "read error must retire connection"
+        );
+        let lifecycle = conn.lifecycle_events();
+        assert!(
+            lifecycle
+                .iter()
+                .any(|ev| matches!(ev, DistConnectionEvent::Closed)),
+            "expected Closed lifecycle event, got {lifecycle:?}"
+        );
+
+        // Subsequent poll must short-circuit to Closed without touching the dead socket again.
+        assert!(matches!(conn.poll().await, Err(DistTokioError::Closed)));
+        assert_eq!(conn.socket.as_ref().unwrap().read_calls, 1);
+
+        // Fill write_buf past watermark after retirement; enqueue must still return Fatal(Closed).
+        conn.state.write_buf.extend_from_slice(b"12345678");
+        assert!(matches!(
+            AsyncAdapter::enqueue(&mut conn, sample_dist_message()),
+            Err(EnqueueError::Fatal(DistTokioError::Closed))
+        ));
+        assert!(matches!(
+            AsyncAdapter::send(&mut conn, sample_dist_message()).await,
+            Err(DistTokioError::Closed)
+        ));
+    }
+
+    #[::tokio::test]
+    async fn send_write_error_retires_connection() {
+        let stream = FailingStream {
+            read_err: None,
+            write_err: Some(io::ErrorKind::BrokenPipe),
+            read_calls: 0,
+        };
+        let mut conn = make_dist_conn(stream, Duration::from_secs(15));
+
+        let err = AsyncAdapter::send(&mut conn, sample_dist_message())
+            .await
+            .expect_err("injected write error must fail");
+        assert!(
+            matches!(err, DistTokioError::Write(ref io_err) if io_err.kind() == io::ErrorKind::BrokenPipe),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            conn.state.closed_signaled,
+            "send write error must retire connection"
+        );
+        assert!(matches!(conn.poll().await, Err(DistTokioError::Closed)));
+        assert!(matches!(
+            AsyncAdapter::enqueue(&mut conn, sample_dist_message()),
+            Err(EnqueueError::Fatal(DistTokioError::Closed))
+        ));
     }
 }

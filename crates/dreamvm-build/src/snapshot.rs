@@ -139,23 +139,100 @@ pub fn capture_bundle_snapshot_with_support(
     })
 }
 
+fn is_valid_rust_ident(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_first = first.is_ascii_alphabetic() || first == '_';
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid_first && valid_rest && ident != "_"
+}
+
+fn is_rust_keyword(segment: &str) -> bool {
+    matches!(
+        segment,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "gen"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
+}
+
 fn validate_crate_prefix(crate_prefix: &str) -> Result<(), SnapshotBuildError> {
-    let trimmed = crate_prefix.strip_prefix("::").unwrap_or(crate_prefix);
+    let (has_leading_sep, trimmed) = match crate_prefix.strip_prefix("::") {
+        Some(rest) => (true, rest),
+        None => (false, crate_prefix),
+    };
     if trimmed.is_empty() {
         return Err(SnapshotBuildError::InvalidCratePrefix(
             crate_prefix.to_owned(),
         ));
     }
-    for segment in trimmed.split("::") {
-        let mut chars = segment.chars();
-        let Some(first) = chars.next() else {
-            return Err(SnapshotBuildError::InvalidCratePrefix(
-                crate_prefix.to_owned(),
-            ));
+    let mut allow_super = !has_leading_sep;
+    for (idx, segment) in trimmed.split("::").enumerate() {
+        let valid = if let Some(raw_ident) = segment.strip_prefix("r#") {
+            allow_super = false;
+            is_valid_rust_ident(raw_ident)
+                && !matches!(raw_ident, "crate" | "self" | "super" | "Self")
+        } else if segment == "crate" || segment == "self" {
+            let ok = idx == 0 && !has_leading_sep;
+            allow_super = ok && segment == "self";
+            ok
+        } else if segment == "super" {
+            allow_super
+        } else {
+            allow_super = false;
+            is_valid_rust_ident(segment) && !is_rust_keyword(segment)
         };
-        let valid_first = first.is_ascii_alphabetic() || first == '_';
-        let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid_first || !valid_rest || segment == "_" {
+        if !valid {
             return Err(SnapshotBuildError::InvalidCratePrefix(
                 crate_prefix.to_owned(),
             ));
@@ -384,4 +461,75 @@ fn code_path_has_otp_kernel_io(code_path: &CodePath) -> Result<bool, SnapshotBui
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_code::ApplicationBundle;
+
+    #[test]
+    fn validate_crate_prefix_accepts_valid_rust_paths() {
+        for valid in [
+            "dreamvm",
+            "::dreamvm",
+            "crate::runtime",
+            "self::runtime",
+            "super::runtime",
+            "super::super::rt",
+            "self::super::rt",
+            "r#my_crate::sub",
+            "r#match::r#type::__snapshot_rt",
+            "dreamvm_cli::__snapshot_rt",
+        ] {
+            assert!(
+                validate_crate_prefix(valid).is_ok(),
+                "expected valid crate_prefix {valid:?} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_crate_prefix_rejects_invalid_paths_before_capture() {
+        let empty_bundle = RuntimeBundle::minimal(ApplicationBundle::empty());
+        for invalid in [
+            "",
+            "::",
+            "bad-crate",
+            "foo::",
+            "foo::::bar",
+            "foo; bar",
+            "123abc",
+            "_",
+            "::crate",
+            "::self",
+            "::super",
+            "foo::crate",
+            "foo::self",
+            "foo::super",
+            "r#",
+            "r#_",
+            "r#crate",
+            "r#self",
+            "r#super",
+            "r#Self",
+            "fn::bar",
+        ] {
+            let err = capture_bundle_snapshot_rodata(&empty_bundle, invalid).expect_err(&format!(
+                "expected invalid crate_prefix {invalid:?} to fail"
+            ));
+            assert!(
+                matches!(err, SnapshotBuildError::InvalidCratePrefix(ref s) if s == invalid),
+                "unexpected error for {invalid:?}: {err:?}"
+            );
+            let err2 = capture_bundle_snapshot_rodata_with_support(&empty_bundle, &[], invalid)
+                .expect_err(&format!(
+                    "expected invalid crate_prefix {invalid:?} to fail"
+                ));
+            assert!(
+                matches!(err2, SnapshotBuildError::InvalidCratePrefix(ref s) if s == invalid),
+                "unexpected error for {invalid:?}: {err2:?}"
+            );
+        }
+    }
 }

@@ -134,8 +134,24 @@ pub(super) fn daemon_sys_config_sources(
     Ok(sources)
 }
 
+/// Owns a reprovided `-configfd` pipe read-end descriptor until boot completes
+/// (or startup aborts), ensuring the raw descriptor is not leaked on thread
+/// spawn failure or kept open for the lifetime of an in-process VM.
+#[derive(Debug)]
+pub(crate) struct ReprovidedConfigFd {
+    #[cfg(unix)]
+    _read_end: std::os::fd::OwnedFd,
+}
+
+pub(super) struct PreparedSysConfigs {
+    pub(super) configs: Vec<LoadedSysConfig>,
+    pub(super) reprovided_fds: Vec<ReprovidedConfigFd>,
+}
+
 #[cfg(unix)]
-pub(super) fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonError> {
+pub(super) fn read_config_descriptor(
+    descriptor: i32,
+) -> Result<(Vec<u8>, ReprovidedConfigFd), DaemonError> {
     use std::io::{Read, Seek, SeekFrom};
 
     // Linux resolves /proc/self/fd/N to the underlying regular file but opens
@@ -233,18 +249,37 @@ pub(super) fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonE
             "-configfd {descriptor}: could not read from file descriptor: {error}"
         ))
     })?;
-    reprovide_config_descriptor(descriptor, &bytes)?;
-    Ok(bytes)
+    let reprovided = reprovide_config_descriptor(descriptor, &bytes)?;
+    Ok((bytes, reprovided))
 }
 
 /// Opens `descriptor` again on a pipe that yields `bytes`, so OTP's `application_controller`
 /// reads the configuration from it as it does from the inherited descriptor, after the launcher
 /// read it for its own settings. A thread feeds the pipe, since a configuration can exceed the
-/// pipe buffer; `application_controller` reads it to end of file and closes it.
+/// pipe buffer. The returned [`ReprovidedConfigFd`] retains ownership of the reopened descriptor
+/// until boot completes (or startup aborts), because `prim_file:file_desc_to_ref_nif/1` adopts
+/// via `F_DUPFD_CLOEXEC` rather than closing the original descriptor number.
 #[cfg(unix)]
-fn reprovide_config_descriptor(descriptor: i32, bytes: &[u8]) -> Result<(), DaemonError> {
+fn reprovide_config_descriptor(
+    descriptor: i32,
+    bytes: &[u8],
+) -> Result<ReprovidedConfigFd, DaemonError> {
+    reprovide_config_descriptor_with_spawn(descriptor, bytes, |name, f| {
+        std::thread::Builder::new().name(name).spawn(f)
+    })
+}
+
+#[cfg(unix)]
+fn reprovide_config_descriptor_with_spawn<F>(
+    descriptor: i32,
+    bytes: &[u8],
+    spawn: F,
+) -> Result<ReprovidedConfigFd, DaemonError>
+where
+    F: FnOnce(String, Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+{
     use std::io::Write;
-    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::fd::AsRawFd;
 
     let failed = |error: std::io::Error| {
         DaemonError::exception(format!(
@@ -256,27 +291,33 @@ fn reprovide_config_descriptor(descriptor: i32, bytes: &[u8]) -> Result<(), Daem
     let reopened = if read_end.as_raw_fd() == descriptor {
         read_end
     } else {
-        rustix::io::fcntl_dupfd_cloexec(&read_end, descriptor).map_err(|e| failed(e.into()))?
+        let dup =
+            rustix::io::fcntl_dupfd_cloexec(&read_end, descriptor).map_err(|e| failed(e.into()))?;
+        drop(read_end);
+        dup
     };
     if reopened.as_raw_fd() != descriptor {
         return Err(failed(std::io::Error::other(
             "the descriptor number was reused before it could be reopened",
         )));
     }
-    // `application_controller` owns the reopened descriptor and closes it.
-    let _ = reopened.into_raw_fd();
     let bytes = bytes.to_vec();
-    std::thread::Builder::new()
-        .name(format!("dreamvm-configfd-{descriptor}-feed"))
-        .spawn(move || {
+    // Keep `reopened` as an `OwnedFd` across `spawn` so a spawn failure drops
+    // and closes `descriptor` instead of leaking it.
+    let _feeder = spawn(
+        format!("dreamvm-configfd-{descriptor}-feed"),
+        Box::new(move || {
             let _ = std::fs::File::from(write_end).write_all(&bytes);
-        })
-        .map_err(failed)?;
-    Ok(())
+        }),
+    )
+    .map_err(failed)?;
+    Ok(ReprovidedConfigFd {
+        _read_end: reopened,
+    })
 }
 
 #[cfg(not(unix))]
-fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonError> {
+fn read_config_descriptor(descriptor: i32) -> Result<(Vec<u8>, ReprovidedConfigFd), DaemonError> {
     Err(DaemonError::usage(format!(
         "-configfd {descriptor} is not supported on this platform"
     )))
@@ -394,7 +435,7 @@ pub(super) fn load_daemon_sys_configs(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
     bundle: &dreamvm_core_code::RuntimeBundle,
-) -> Result<Vec<LoadedSysConfig>, DaemonError> {
+) -> Result<PreparedSysConfigs, DaemonError> {
     let sources = daemon_sys_config_sources(args, release_layout)?;
     let needs_descriptor = sources
         .iter()
@@ -406,6 +447,7 @@ pub(super) fn load_daemon_sys_configs(
         (None, None)
     };
     let mut descriptor_cache = std::collections::HashMap::<i32, Vec<u8>>::new();
+    let mut reprovided_fds = Vec::new();
     let mut loaded = Vec::with_capacity(sources.len());
 
     for source in sources {
@@ -430,7 +472,9 @@ pub(super) fn load_daemon_sys_configs(
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     descriptor_cache.entry(descriptor)
                 {
-                    entry.insert(read_config_descriptor(descriptor)?);
+                    let (bytes, reprovided) = read_config_descriptor(descriptor)?;
+                    reprovided_fds.push(reprovided);
+                    entry.insert(bytes);
                 }
                 let bytes = descriptor_cache
                     .get(&descriptor)
@@ -447,7 +491,10 @@ pub(super) fn load_daemon_sys_configs(
             }
         }
     }
-    Ok(loaded)
+    Ok(PreparedSysConfigs {
+        configs: loaded,
+        reprovided_fds,
+    })
 }
 
 pub(super) fn load_unprepared_file_sys_configs(
@@ -573,4 +620,77 @@ pub(super) fn parse_command_env_term(
             "{display}: invalid -{app} application environment {role} {raw:?}: {error}"
         ))
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    static FD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reserve_free_high_fd(min_fd: i32) -> i32 {
+        let (read_end, _write_end) = rustix::pipe::pipe().expect("pipe");
+        let probed =
+            rustix::io::fcntl_dupfd_cloexec(&read_end, min_fd).expect("fcntl_dupfd_cloexec");
+        probed.as_raw_fd()
+        // Dropping `probed` and `read_end` frees `probed.as_raw_fd()`.
+    }
+
+    #[test]
+    fn reprovide_config_descriptor_closes_fd_when_spawn_fails() {
+        let _guard = FD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target_fd = reserve_free_high_fd(180);
+
+        let err = reprovide_config_descriptor_with_spawn(target_fd, b"[].\n", |_, _| {
+            Err(std::io::Error::other("simulated thread spawn failure"))
+        })
+        .expect_err("spawn failure must return Err");
+        assert!(
+            err.to_string().contains("could not reopen file descriptor"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            nix::unistd::close(target_fd),
+            Err(nix::errno::Errno::EBADF),
+            "target descriptor must not leak open when feeder thread spawn fails"
+        );
+    }
+
+    #[test]
+    fn reprovide_config_descriptor_roundtrips_and_closes_on_drop() {
+        let _guard = FD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target_fd = reserve_free_high_fd(190);
+        let payload = b"[{kernel, [{logger_level, info}]}].\n";
+
+        let reprovided = reprovide_config_descriptor(target_fd, payload)
+            .expect("reprovide_config_descriptor succeeds");
+
+        let proc_path = PathBuf::from(format!("/proc/self/fd/{target_fd}"));
+        let dev_path = PathBuf::from(format!("/dev/fd/{target_fd}"));
+        let mut reader = std::fs::File::open(&proc_path)
+            .or_else(|_| std::fs::File::open(&dev_path))
+            .expect("open reprovided descriptor");
+        let mut observed = Vec::new();
+        reader
+            .read_to_end(&mut observed)
+            .expect("read reprovided payload");
+        assert_eq!(observed, payload);
+        drop(reader);
+
+        // Dropping the guard closes the raw reprovided descriptor cleanly.
+        drop(reprovided);
+        assert_eq!(
+            nix::unistd::close(target_fd),
+            Err(nix::errno::Errno::EBADF),
+            "reprovided descriptor must be closed when ReprovidedConfigFd drops"
+        );
+    }
 }
