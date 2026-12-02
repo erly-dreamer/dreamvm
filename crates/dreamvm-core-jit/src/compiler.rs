@@ -2630,6 +2630,7 @@ fn discover_tier2_self_loop(
     range_start: usize,
     range_end: usize,
     atoms: Option<&AtomTable>,
+    lit_words: &[RawWord],
 ) -> Option<Tier2LoopPlan> {
     let arity = fd.arity as usize;
     let ep = fd.entry_pc as usize;
@@ -2816,8 +2817,7 @@ fn discover_tier2_self_loop(
                 .root_literals
                 .get(o.payload_u16() as usize)
                 .is_some_and(|&w| {
-                    KnownRegType::from_literal_word(&module.literal_pool, w)
-                        == KnownRegType::FiniteFloat
+                    KnownRegType::from_literal_word(lit_words, w) == KnownRegType::FiniteFloat
                 })
     };
     let is_unboxed_float_binop_src = |o: Op16, fmask: u8| -> bool {
@@ -3593,6 +3593,7 @@ fn discover_tier2_entry_type_plan(
     fe: usize,
     pinned_x_count: usize,
     atoms: Option<&AtomTable>,
+    lit_words: &[RawWord],
 ) -> Option<Tier2EntryTypePlan> {
     let arity = fd.arity as usize;
     let ep = fd.entry_pc as usize;
@@ -3760,7 +3761,7 @@ fn discover_tier2_entry_type_plan(
     if !has_beneficial_consumer {
         return None;
     }
-    let spec_verified = fd.is_exported && module.is_spec_verified(atoms);
+    let spec_verified = fd.is_exported && module.is_spec_verified_with_literals(lit_words, atoms);
     let tbl = if spec_verified || !module.type_table.eager_struct_shapes().is_empty() {
         match atoms {
             Some(at) => module.type_table.get_with_atoms(at),
@@ -5509,10 +5510,11 @@ pub(crate) fn lower_pc_range_with_sandbox(
             range_start,
             range_end,
             atoms,
+            lit_words,
         ) {
             tier2_plans.insert(plan.entry_pc, plan);
         } else if let Some(entry_plan) =
-            discover_tier2_entry_type_plan(module, fd, fs, fe, pinned_x_count, atoms)
+            discover_tier2_entry_type_plan(module, fd, fs, fe, pinned_x_count, atoms, lit_words)
         {
             tier2_entry_plans.insert(entry_plan.entry_pc, entry_plan);
         }
@@ -19140,6 +19142,7 @@ mod spec_verified_tier2_tests {
             unverified.insns.len(),
             6,
             Some(&atoms),
+            &unverified.literal_pool,
         )
         .expect("unverified plan");
         assert!(!plan_unv.spec_verified);
@@ -19161,6 +19164,7 @@ mod spec_verified_tier2_tests {
             verified_float.insns.len(),
             6,
             Some(&atoms),
+            &verified_float.literal_pool,
         )
         .expect("verified float plan");
         assert!(plan_vf.spec_verified);
@@ -19182,6 +19186,7 @@ mod spec_verified_tier2_tests {
             verified_int.insns.len(),
             6,
             Some(&atoms),
+            &verified_int.literal_pool,
         )
         .expect("verified integer plan");
         assert!(plan_vi.spec_verified);
@@ -19209,5 +19214,78 @@ mod spec_verified_tier2_tests {
                 "unexpected error for `{unsupported}`: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn self_loop_float_literal_unboxing_uses_global_literals_on_loaded_modules() {
+        let atoms = AtomTable::new();
+        let mod_atom = atoms.intern("float_loop_mod");
+        let fun_atom = atoms.intern("step");
+        let insns = [
+            Insn::pack_rrr(
+                Opcode::BAdd,
+                0,
+                Reg16::x(0).0,
+                Op16::x_reg(0).0,
+                Op16::literal_idx14(0).0,
+            ),
+            Insn::pack_ri32(Opcode::BCallOnly, 0, 1, 0),
+        ];
+        // `CodeModule::new` reserves index 0 as `Nil` via `LiteralSnapshot::from_words` when
+        // word 0 is `Nil`, placing our boxed float at index 1.
+        let lits = vec![
+            RawWord::nil(),
+            RawWord::float_header(),
+            RawWord(1.5_f64.to_bits()),
+        ];
+        let root_lits = [RawWord::direct(TAG_BOXED, SPACE_LITERAL, 1)];
+        let mut m = CodeModule::new(mod_atom, &insns, std::sync::Arc::from(lits), &root_lits, 0);
+        m.exports.insert((fun_atom, 1), 0);
+        m.functions = to_code_slice(&[FunctionDesc {
+            fun_atom,
+            arity: 1,
+            is_exported: true,
+            func_info_pc: 0,
+            entry_pc: 0,
+        }]);
+        let mut tbl = ModuleTypeTable::empty();
+        tbl.module_name = to_code_slice(b"float_loop_mod");
+        tbl.functions = to_code_slice(&[FuncTypeSummary {
+            fun_atom,
+            arity: 1,
+            is_exported: true,
+            source: TypeSourceFlags::ERLANG_SPEC,
+            param_offset: 0,
+            ret: ParamTypeSummary::any(),
+            sig_fingerprint: 1,
+            spec_text_idx: NO_SPEC_TEXT,
+            fun_name_idx: NO_STRING_IDX,
+        }]);
+        let mut p = ParamTypeSummary::from_tags(TypeTagBits::FINITE_FLOAT);
+        p.source = TypeSourceFlags::ERLANG_SPEC;
+        tbl.param_types = to_code_slice(&[p]);
+        m.type_table = LazyTypeTable::ready(tbl);
+
+        let mut server = dreamvm_core_code::CodeServer::new();
+        let loaded = server.register_module(m);
+        assert!(loaded.literal_pool.len() <= 1);
+
+        let global_lits = server.global_literals();
+        let is_leader = [true, false];
+        let plan = discover_tier2_self_loop(
+            &loaded,
+            &loaded.functions[0],
+            0,
+            loaded.insns.len(),
+            6,
+            None,
+            &is_leader,
+            0,
+            loaded.insns.len(),
+            Some(&atoms),
+            &global_lits,
+        )
+        .expect("self-loop plan discovered with relocated float literal");
+        assert_eq!(plan.float_mask, 1);
     }
 }

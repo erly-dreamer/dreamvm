@@ -2567,9 +2567,9 @@ pub struct CodeModule {
     pub flags: AtomicU8,
     pub on_load_entry_pc: Option<u32>,
     pub insns: CodeSlice<Insn>,
-    /// The module's own literals until it loads. After that, a pool snapshot to start a
-    /// heap from, which may not hold the module's literals yet: read them through
-    /// [`CodeServer::global_literals`].
+    /// The module's own literals until it loads. After that, empty: its literals are in the
+    /// VM pool, read through [`CodeServer::global_literals`]. A pool snapshot kept here would
+    /// hold a copy of the whole pool for as long as the module stays loaded.
     pub literal_pool: LiteralSnapshot,
     /// The VM pool block holding the module's literals once loaded, which purging the
     /// module retires.
@@ -3839,13 +3839,34 @@ impl CodeModule {
     /// with [`type_table::TypeSourceFlags::SPEC_VERIFIED`] in `type_table`.
     #[must_use]
     pub fn is_spec_verified(&self, atoms: Option<&dreamvm_core_word::AtomTable>) -> bool {
-        let attr_verified = self.type_table.module_spec_verified.unwrap_or_else(|| {
-            atoms.is_some_and(|atoms| {
+        self.is_spec_verified_with_literals(&self.literal_pool, atoms)
+    }
+
+    /// Like [`Self::is_spec_verified`], reading `"Attr"` literals from `literal_words`
+    /// when `type_table` has not yet cached the `"Attr"` result.
+    #[must_use]
+    pub fn is_spec_verified_with_literals(
+        &self,
+        literal_words: &[RawWord],
+        atoms: Option<&dreamvm_core_word::AtomTable>,
+    ) -> bool {
+        let attr_verified = match &self.type_table.module_spec_verified {
+            type_table::SpecVerifiedAttr::Known(v) => *v,
+            type_table::SpecVerifiedAttr::AtomPairs(pairs) => atoms.is_some_and(|atoms| {
                 atoms.lookup("dreamvm_spec_verified").is_some_and(|key| {
-                    attr_proplist_has_true(&self.literal_pool, self.attributes_lit, key, atoms)
+                    pairs.iter().any(|&(k, v)| {
+                        k == key
+                            && (v == dreamvm_core_word::ATOM_TRUE
+                                || atoms.resolve(v).as_deref() == Some("true"))
+                    })
                 })
-            })
-        });
+            }),
+            type_table::SpecVerifiedAttr::Unresolved => atoms.is_some_and(|atoms| {
+                atoms.lookup("dreamvm_spec_verified").is_some_and(|key| {
+                    attr_proplist_has_true(literal_words, self.attributes_lit, key, atoms)
+                })
+            }),
+        };
         if attr_verified {
             return true;
         }
@@ -3861,6 +3882,60 @@ impl CodeModule {
                 })
         })
     }
+}
+
+pub(crate) fn harvest_attr_atom_pairs(lits: &[RawWord], list_word: RawWord) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut cur = list_word;
+    let mut steps = 0usize;
+    while cur.tag() == dreamvm_core_word::TAG_CONS
+        && cur.ptr_space() == SPACE_LITERAL
+        && steps < 4096
+    {
+        steps += 1;
+        let idx = cur.ptr_index();
+        let Some(&head) = lits.get(idx) else {
+            break;
+        };
+        let Some(&tail) = lits.get(idx + 1) else {
+            break;
+        };
+        if head.tag() == dreamvm_core_word::TAG_TUPLE && head.ptr_space() == SPACE_LITERAL {
+            let tidx = head.ptr_index();
+            if let Some(&hdr) = lits.get(tidx)
+                && (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+                && RawWord::header_payload(hdr.0) == 2
+                && let Some(key_atom) = lits.get(tidx + 1).and_then(|w| w.as_atom())
+                && let Some(&val) = lits.get(tidx + 2)
+            {
+                if let Some(val_atom) = val.as_atom() {
+                    out.push((key_atom, val_atom));
+                } else {
+                    let mut vcur = val;
+                    let mut vsteps = 0usize;
+                    while vcur.tag() == dreamvm_core_word::TAG_CONS
+                        && vcur.ptr_space() == SPACE_LITERAL
+                        && vsteps < 64
+                    {
+                        vsteps += 1;
+                        let vidx = vcur.ptr_index();
+                        let Some(&vhead) = lits.get(vidx) else {
+                            break;
+                        };
+                        let Some(&vtail) = lits.get(vidx + 1) else {
+                            break;
+                        };
+                        if let Some(val_atom) = vhead.as_atom() {
+                            out.push((key_atom, val_atom));
+                        }
+                        vcur = vtail;
+                    }
+                }
+            }
+        }
+        cur = tail;
+    }
+    out
 }
 
 fn attr_proplist_has_true(
@@ -4716,7 +4791,10 @@ impl CodeServer {
                 let module = module.as_ref()?;
                 if input.isolate_fresh_ics {
                     let mut cloned = module.clone_with_fresh_ics();
-                    cloned.literal_pool = lit_snap.clone();
+                    cloned
+                        .type_table
+                        .freeze_spec_verified_from_literals(&lit_snap, cloned.attributes_lit);
+                    cloned.literal_pool = LiteralSnapshot::empty();
                     Some(Arc::new(cloned))
                 } else {
                     Some(Arc::clone(module))
@@ -7704,8 +7782,11 @@ impl CodeServer {
     /// needs it: a process adopts [`Self::global_literals`] before it runs code of this
     /// version, so it never sees an unpublished module's literal pointer.
     fn relocate_module_literals(&mut self, module: &mut CodeModule) {
+        module
+            .type_table
+            .freeze_spec_verified_from_literals(&module.literal_pool, module.attributes_lit);
         if module.literal_pool.len() <= 1 {
-            module.literal_pool = self.shared.literals.snapshot();
+            module.literal_pool = LiteralSnapshot::empty();
             return;
         }
         // Module's literal pool reserves index `0` as `Nil` and places objects starting at `1`.
@@ -7748,9 +7829,7 @@ impl CodeServer {
             rec.keys_lit_word = shift_lit_ptr(rec.keys_lit_word, delta);
         }
         self.global_lit_version = self.global_lit_version.max(block.version);
-        // A starting snapshot only: a heap made from it adopts `global_literals` before
-        // it runs the module.
-        module.literal_pool = self.shared.literals.snapshot();
+        module.literal_pool = LiteralSnapshot::empty();
     }
 }
 

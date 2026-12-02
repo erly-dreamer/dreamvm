@@ -1775,7 +1775,8 @@ pub fn decode_module_meta(
     let fjs_len = raw_fjs_len.max(1);
     let ic_count = r.u32()? as usize;
     let x_regs_needed = r.u32()?;
-    let type_table = crate::type_table::LazyTypeTable::ready(decode_type_table(&mut r)?);
+    let mut type_table = crate::type_table::LazyTypeTable::ready(decode_type_table(&mut r)?);
+    type_table.freeze_spec_verified_from_literals(&literal_pool, attributes_lit);
 
     Ok(CodeModule {
         name_atom,
@@ -2054,7 +2055,7 @@ pub struct CodeServerRestoreInput<'a> {
     pub init_args: Vec<(String, Vec<Vec<String>>)>,
     pub plain_args: Vec<String>,
     /// When `true`, clones every module with [`CodeModule::clone_with_fresh_ics`]
-    /// and binds it to the isolate's literal snapshot. When `false`, reuses the
+    /// and clears its module-local literal snapshot. When `false`, reuses the
     /// module instances from the boot template.
     pub isolate_fresh_ics: bool,
 }

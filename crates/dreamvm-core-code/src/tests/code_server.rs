@@ -349,3 +349,149 @@ fn cow_weaving_preserves_descriptors_and_line_precedence() {
     assert_eq!(woven.map_key_ics[0].atom_idx, 42);
     assert_eq!(woven.bif_ics[0].arity_and_name, 123);
 }
+
+/// A module whose one literal is the tuple `{Name}`, after the reserved `[]`.
+fn module_with_literal(name: u32) -> CodeModule {
+    let mut code = module(name);
+    code.literal_pool = LiteralSnapshot::from_words(&[
+        RawWord::nil(),
+        RawWord::tuple_header(1),
+        RawWord::small(i64::from(name)),
+    ]);
+    code.root_literals = alloc_code_slice(&[RawWord::direct(
+        dreamvm_core_word::TAG_TUPLE,
+        SPACE_LITERAL,
+        1,
+    )]);
+    code
+}
+
+/// The element of `code`'s literal tuple, read through `literals`.
+fn literal_element(code: &CodeModule, literals: &[RawWord]) -> Option<i64> {
+    let tuple = code.root_literals[0];
+    assert_eq!(tuple.ptr_space(), SPACE_LITERAL);
+    literals[tuple.ptr_index() + 1].as_small()
+}
+
+/// A loaded module's literals are in the VM pool, read through `global_literals`. The module
+/// keeps no snapshot of the pool: lazy loading publishes the pool between loads, so one per
+/// module would hold a copy of the whole pool for each module as long as it stays loaded.
+#[test]
+fn loaded_modules_keep_no_pool_copy_and_preserve_spec_verified_attrs() {
+    let atoms = dreamvm_core_word::AtomTable::new();
+    let verified_key = atoms.intern("dreamvm_spec_verified");
+    let mut server = CodeServer::new();
+    for name in 7..12 {
+        let loaded = server.register_module(module_with_literal(name));
+        assert!(
+            loaded.literal_pool.len() <= 1,
+            "module {name} keeps a pool snapshot"
+        );
+        // A process that runs the module next publishes the pool.
+        let _ = server.global_literals();
+    }
+
+    // A hand-built module whose `-dreamvm_spec_verified(true)` lives only in `attributes_lit`
+    // (with `LazyTypeTable::empty()`) preserves `is_spec_verified` after relocation clears its
+    // module-local literal snapshot.
+    let mut verified = module(atoms.intern("synthetic_verified"));
+    verified.literal_pool = LiteralSnapshot::from_words(&[
+        RawWord::nil(),
+        RawWord::atom(dreamvm_core_word::ATOM_TRUE),
+        RawWord::nil(),
+        RawWord::tuple_header(2),
+        RawWord::atom(verified_key),
+        RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 1),
+        RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 3),
+        RawWord::nil(),
+    ]);
+    verified.attributes_lit = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 6);
+    assert!(verified.is_spec_verified(Some(&atoms)));
+    let loaded_verified = server.register_module(verified);
+    assert!(loaded_verified.literal_pool.len() <= 1);
+    assert!(loaded_verified.is_spec_verified(Some(&atoms)));
+
+    let literals = server.global_literals();
+    for name in 7..12 {
+        let loaded = server.get_active(name).unwrap();
+        assert_eq!(literal_element(loaded, &literals), Some(i64::from(name)));
+        let clone = loaded.clone_with_fresh_ics();
+        assert!(clone.literal_pool.len() <= 1);
+        assert_eq!(literal_element(&clone, &literals), Some(i64::from(name)));
+    }
+}
+
+/// A code server restored from a boot snapshot with fresh caches reads every module's
+/// literals from the pool it restored without re-pinning the snapshot onto each module.
+#[test]
+fn a_restored_boot_snapshot_reads_each_modules_literals_without_pinning_pool_copies() {
+    let atoms = dreamvm_core_word::AtomTable::new();
+    let verified_key = atoms.intern("dreamvm_spec_verified");
+    let verified_mod_atom = atoms.intern("boot_verified");
+
+    let mut server = CodeServer::new();
+    for name in 7..10 {
+        server.register_module(module_with_literal(name));
+        let _ = server.global_literals();
+    }
+    let mut verified = module(verified_mod_atom);
+    verified.literal_pool = LiteralSnapshot::from_words(&[
+        RawWord::nil(),
+        RawWord::atom(dreamvm_core_word::ATOM_TRUE),
+        RawWord::nil(),
+        RawWord::tuple_header(2),
+        RawWord::atom(verified_key),
+        RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 1),
+        RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 3),
+        RawWord::nil(),
+    ]);
+    verified.attributes_lit = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 6);
+    server.register_module(verified);
+
+    let snapshot = server.export_boot_snapshot();
+    let restored = CodeServer::from_boot_snapshot(
+        snapshot_codec::CodeServerRestoreInput {
+            epoch: snapshot.epoch,
+            modules_by_id: &snapshot.modules_by_id,
+            module_atoms_by_id: &snapshot.module_atoms_by_id,
+            slots: &snapshot.slots,
+            active_export_stubs: &snapshot.active_export_stubs,
+            fun_entries: &snapshot.fun_entries,
+            fun_identities: &snapshot.fun_identities,
+            retired_lambdas: &snapshot.retired_lambdas,
+            literal_source: dreamvm_core_heap::literal_pool::LiteralWordsSource::Owned(
+                snapshot.literal_words,
+            ),
+            literal_blocks: vec![],
+            persistent_terms: &snapshot.persistent_terms,
+            app_env: snapshot.app_env,
+            started_apps: &snapshot.started_apps,
+            autoload_paths: &snapshot.autoload_paths,
+            autoload_handed_off: snapshot.autoload_handed_off,
+            autoload_kept: snapshot.autoload_kept,
+            code_server_started: snapshot.code_server_started,
+            boot_started: snapshot.boot_started,
+            export_redirect: snapshot.export_redirect,
+            boot_init: snapshot.boot_init,
+            literal_area_collector: snapshot.literal_area_collector,
+            system_logger: snapshot.system_logger,
+            init_args: snapshot.init_args,
+            plain_args: snapshot.plain_args,
+            isolate_fresh_ics: true,
+        },
+        dreamvm_core_heap::cold_resources::SharedColdResourceTable::default(),
+        |_| None,
+    );
+    let literals = restored.global_literals();
+    for name in 7..10 {
+        let module = restored.get_active(name).unwrap();
+        assert!(
+            module.literal_pool.len() <= 1,
+            "restored module {name} must not hold a copy of the literal pool"
+        );
+        assert_eq!(literal_element(module, &literals), Some(i64::from(name)));
+    }
+    let restored_verified = restored.get_active(verified_mod_atom).unwrap();
+    assert!(restored_verified.literal_pool.len() <= 1);
+    assert!(restored_verified.is_spec_verified(Some(&atoms)));
+}
