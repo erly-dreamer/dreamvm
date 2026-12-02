@@ -21,7 +21,7 @@ erly-beam = { workspace = true, optional = true }
 erly-syntax = { workspace = true, features = ["erlang", "elixir"], optional = true }
 
 [dev-dependencies]
-dreamvm-test = { path = "../dreamvm-test", version = "0.1.0-dev", default-features = false }
+dreamvm-test-toolchain = { workspace = true }
 
 [lints]
 workspace = true

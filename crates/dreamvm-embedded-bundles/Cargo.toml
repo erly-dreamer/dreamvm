@@ -31,7 +31,7 @@ zip = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-toolchain = { workspace = true }
 erly-beam = { workspace = true }
 erly-etf = { workspace = true }
 flate2 = { workspace = true }

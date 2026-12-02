@@ -31,8 +31,17 @@ struct LoggerOracleEntry {
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct LoggerOracleProvenance {
+    otp_version: String,
+    #[allow(dead_code)]
+    generated_at: String,
+    #[allow(dead_code)]
+    xtask_command: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct LoggerOracleFile {
-    provenance: dreamvm_test::harness::OracleProvenance,
+    provenance: LoggerOracleProvenance,
     entries: Vec<LoggerOracleEntry>,
 }
 

@@ -47,7 +47,7 @@ unicode-width = "0.2"
 zlib-rs = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-toolchain = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 

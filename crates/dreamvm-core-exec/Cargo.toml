@@ -27,7 +27,7 @@ rustix = { workspace = true }
 [dev-dependencies]
 dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", default-features = false }
 dreamvm-ets = { path = "../dreamvm-ets" }
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-toolchain = { workspace = true }
 
 [lints]
 workspace = true

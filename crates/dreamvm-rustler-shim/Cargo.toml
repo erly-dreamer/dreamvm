@@ -30,7 +30,7 @@ serde = { version = "1", optional = true }
 trybuild = { workspace = true }
 dreamvm-core-actor = { workspace = true }
 dreamvm-core-exec = { workspace = true }
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-toolchain = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 
 [features]

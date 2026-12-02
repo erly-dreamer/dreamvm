@@ -202,7 +202,7 @@ trigger(exit_it) -> erlang:exit(halted_clean);
 trigger(err_it) -> erlang:error(boom_after).
 "#;
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

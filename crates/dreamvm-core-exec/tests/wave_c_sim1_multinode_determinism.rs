@@ -199,7 +199,7 @@ check_outside_sim() ->
 "#;
 
 fn compile_probe_beam() -> Vec<u8> {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
     let tmp = std::env::temp_dir().join(format!("dreamvm-sim1-probe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("create temp dir");
@@ -875,7 +875,7 @@ has_item(_, []) -> false.
 "#;
 
 fn compile_pair_link_beam() -> Vec<u8> {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
     let tmp = std::env::temp_dir().join(format!("dreamvm-sim-pair-link-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("create temp dir");
@@ -1245,7 +1245,7 @@ sim_peer_entry() ->
 "#;
 
 fn compile_replay_exit_msg_beam() -> Vec<u8> {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
     let tmp = std::env::temp_dir().join(format!(
         "dreamvm-sim-replay-exit-msg-{}",
         std::process::id()

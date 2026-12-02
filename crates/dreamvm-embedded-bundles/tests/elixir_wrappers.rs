@@ -13,7 +13,7 @@ use std::time::Duration;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_word::AtomTable;
 use dreamvm_embedded_bundles::{embedded_elixir, embedded_elixir_zip};
-use dreamvm_test::toolchain::{ElixirInstallation, ElixirToolchainError, output_bounded};
+use dreamvm_test_toolchain::{ElixirInstallation, ElixirToolchainError, output_bounded};
 
 #[test]
 fn embedded_elixir_archive_contains_valid_dreamvm_wrapper_beams_and_executes_on_elixir() {

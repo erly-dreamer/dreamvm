@@ -58,7 +58,7 @@ impl HandleCall<Ping> for Ponger {
 
 /// A VM with OTP and the fixture loaded and a `ponger` service to call.
 fn vm() -> Vm {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))

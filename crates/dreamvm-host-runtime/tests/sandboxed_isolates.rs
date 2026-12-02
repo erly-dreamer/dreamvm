@@ -18,7 +18,7 @@ use dreamvm_host_runtime::core_vm::{
     VirtualIoRealm, VirtualPortRegistry, VmIsolate, attach_signed_beam_envelope, sign_beam_ed25519,
 };
 use dreamvm_host_runtime::logging::crashdump::{crashdump_to_json, write_crashdump};
-use dreamvm_test::toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
+use dreamvm_test_toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
 use erly_etf::Term;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 

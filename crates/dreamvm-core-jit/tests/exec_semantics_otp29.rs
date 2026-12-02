@@ -14,7 +14,7 @@ use dreamvm_core_code::beam_loader::{LoadOptions, load_beam_module_with};
 use dreamvm_core_code::{CoverageMode, Opcode};
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_word::RawWord;
-use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 use erly_etf::Term;
 use micro_oracle_harness::{
     DualExecOutcome, MicroCoreHarness, detached_to_etf_with_code, parse_term_notation,

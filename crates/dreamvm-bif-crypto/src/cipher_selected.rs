@@ -3600,7 +3600,7 @@ mod gcm_pipeline_tests {
     #[cfg(unix)]
     #[test]
     fn aes_gcm_parallel_boundaries_match_pinned_otp() {
-        use dreamvm_test::toolchain::OtpInstallation;
+        use dreamvm_test_toolchain::OtpInstallation;
         use std::process::Command;
 
         let otp = OtpInstallation::discover().expect("pinned OTP installation");
@@ -3633,7 +3633,7 @@ mod gcm_pipeline_tests {
             "-eval",
             eval,
         ]);
-        let output = dreamvm_test::toolchain::output_bounded(
+        let output = dreamvm_test_toolchain::output_bounded(
             &mut command,
             std::time::Duration::from_secs(25),
         );

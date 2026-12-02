@@ -305,7 +305,7 @@ async fn a_taken_membership_name_fails_start_and_releases_the_node() {
     use std::process::Command;
 
     use dreamvm_host_runtime::SpawnError;
-    use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+    use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 
     const APP: &str = "membership_squatter";
     let otp = OtpInstallation::discover().expect("pinned OTP");

@@ -83,7 +83,7 @@ fn runtime_zip(lib: &std::path::Path, apps: &[&str]) -> Vec<u8> {
 }
 
 fn otp_lib() -> std::path::PathBuf {
-    dreamvm_test::toolchain::OtpInstallation::discover()
+    dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP")
         .root()
         .join("lib")
@@ -149,7 +149,7 @@ fn the_otp_profile_starts_kernel_and_stdlib_and_loads_bundled_code() {
 
 #[test]
 fn the_elixir_profile_also_starts_elixir() {
-    let elixir = dreamvm_test::toolchain::ElixirInstallation::discover().expect("pinned Elixir");
+    let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().expect("pinned Elixir");
     let runtime = RuntimeBundle::elixir(
         runtime_zip(&otp_lib(), &["erts", "kernel", "stdlib", "compiler"]),
         runtime_zip(&elixir.root().join("lib"), &["elixir"]),

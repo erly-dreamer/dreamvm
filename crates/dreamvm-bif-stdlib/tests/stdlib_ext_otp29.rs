@@ -35,7 +35,7 @@ use dreamvm_core_word::{
 static BINARY_ACCOUNTING_GUARD: Mutex<()> = Mutex::new(());
 
 fn run_erl(expr: &str) -> String {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -50,7 +50,7 @@ fn run_erl(expr: &str) -> String {
         "/dev/null",
     ])
     .stdin(std::process::Stdio::null());
-    let out = dreamvm_test::toolchain::output_bounded(&mut cmd, Duration::from_secs(30));
+    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, Duration::from_secs(30));
     assert!(
         out.status.success(),
         "erl exited with {:?}\nstdout: {}\nstderr: {}",

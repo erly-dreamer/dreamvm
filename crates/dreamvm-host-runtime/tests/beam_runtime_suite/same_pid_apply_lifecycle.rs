@@ -30,7 +30,7 @@ const MIXED: &str = "convergence_mixed_target";
 
 /// A VM with OTP on its code path and the apply fixtures loaded.
 fn boot() -> Vm {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))

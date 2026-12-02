@@ -67,7 +67,7 @@ fn an_sdk_vm_ring_is_readable_from_the_host_thread() {
     use dreamvm_nif::core_codec::OwnedTerm;
 
     let _ = dreamvm_host_runtime::logging::core_bif_link_anchor();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))

@@ -8,7 +8,7 @@ use erly_symbols::Atom;
 
 #[test]
 fn a_registered_port_reports_its_name_through_port_info() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))

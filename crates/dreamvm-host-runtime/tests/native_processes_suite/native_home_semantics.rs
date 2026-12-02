@@ -659,7 +659,7 @@ fn fiber_apply_errors_carry_the_reason_and_reject_invalid_names() {
     use dreamvm_host_runtime::FiberApplyError;
     use dreamvm_nif::ExceptionClass;
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))

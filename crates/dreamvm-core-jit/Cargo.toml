@@ -67,7 +67,7 @@ dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev" }
 dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev" }
 dreamvm-core-bif = { workspace = true }
 dreamvm-ets = { path = "../dreamvm-ets" }
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-toolchain = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 serde = { workspace = true }

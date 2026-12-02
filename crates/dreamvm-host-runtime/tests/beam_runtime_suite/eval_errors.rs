@@ -10,7 +10,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn eval_errors_follow_the_raised_exception() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm =
         Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib"))).expect("VM boots");
     let node = vm.node();
@@ -67,7 +67,7 @@ fn eval_errors_follow_the_raised_exception() {
 
 #[test]
 fn an_undef_inside_an_autoloaded_module_is_a_raise() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let apps = tempfile::tempdir().expect("application directory");
     let ebin = apps.path().join("undef_inside-0/ebin");
     std::fs::create_dir_all(&ebin).expect("create code path");
@@ -97,7 +97,7 @@ fn an_undef_inside_an_autoloaded_module_is_a_raise() {
 
 #[test]
 fn safe_binary_to_term_requires_an_active_export() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))
@@ -135,7 +135,7 @@ fn fiber_apply_eval_and_imports_preserve_in_body_undef_origin() {
         arity: 0,
     };
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let apps = tempfile::tempdir().expect("application directory");
     let ebin = apps.path().join("undef_inside-0/ebin");
     std::fs::create_dir_all(&ebin).expect("create code path");
@@ -252,7 +252,7 @@ fn fiber_and_eval_attribute_body_undef_after_self_delete_as_caught() {
         arity: 0,
     };
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let src_dir = tempfile::tempdir().expect("tempdir for erl source");
     let erl_path = src_dir.path().join("self_delete_undef_probe.erl");
     std::fs::write(
@@ -364,7 +364,7 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
     };
     use std::sync::mpsc;
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let erlc = otp.executable("erlc").expect("pinned erlc");
     let apps = tempfile::tempdir().expect("tempdir for autoload ebin");
     let ebin = apps.path().join("autoload_self_del-0/ebin");
@@ -519,7 +519,7 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
     };
     use std::sync::mpsc;
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let erlc = otp.executable("erlc").expect("pinned erlc");
     let src_dir = tempfile::tempdir().expect("tempdir for erl source");
     let erl_path = src_dir.path().join("spoofed_undef_probe.erl");
@@ -718,7 +718,7 @@ fn over_arity_fiber_apply_caught_and_eval_preserve_system_limit() {
     use dreamvm_host_runtime::{FiberApplyError, ProcessSpec};
     use std::sync::mpsc;
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm =
         Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib"))).expect("VM boots");
     let node = vm.node();

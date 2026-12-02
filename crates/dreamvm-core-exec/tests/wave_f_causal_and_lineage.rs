@@ -226,7 +226,7 @@ preserve_causal_across_timers_and_downs() ->
 "#;
 
 fn compile_wave_f_beam() -> Vec<u8> {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
     let tmp = std::env::temp_dir().join(format!("dreamvm-wave-f-probe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("create temp dir");

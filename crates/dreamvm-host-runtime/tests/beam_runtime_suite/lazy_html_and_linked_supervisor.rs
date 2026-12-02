@@ -179,8 +179,8 @@ end
 
 #[test]
 fn lazy_html_nif_and_linked_native_supervisor_work_end_to_end_on_beam() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
-    let Ok(elixir) = dreamvm_test::toolchain::ElixirInstallation::discover() else {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let Ok(elixir) = dreamvm_test_toolchain::ElixirInstallation::discover() else {
         return;
     };
 

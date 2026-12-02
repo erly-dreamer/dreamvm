@@ -97,7 +97,7 @@ impl HandleCall<Ping> for ProbeSvc {
 }
 
 fn boot_with_probe() -> Vm {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib")))
         .expect("VM starts with OTP lib");
     vm.node()
@@ -433,7 +433,7 @@ fn every_host_process_home_and_eval_runner_answers_descriptive_initial_call() {
 
 #[test]
 fn eval_bounded_charges_autoload_on_load_against_budget() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let erlc = otp.executable("erlc").expect("pinned erlc");
     let apps = tempfile::tempdir().expect("tempdir for autoload app");
     let ebin = apps.path().join("heavy_onload-0/ebin");

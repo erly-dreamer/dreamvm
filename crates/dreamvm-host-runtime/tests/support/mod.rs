@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
+use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
 
 /// Discover OTP for an optional local test prerequisite.
 ///

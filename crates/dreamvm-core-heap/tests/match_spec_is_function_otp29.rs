@@ -14,7 +14,7 @@ use dreamvm_core_heap::ets_full::{EtsTable, EtsTableType};
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, CLOSURE_FLAG_EXT_FUN, RawWord, TAG_CONS};
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test_toolchain::OtpInstallation;
 
 static ORIGIN_LOCK: Mutex<()> = Mutex::new(());
 

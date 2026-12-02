@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
+use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
 use erly_beam::{BeamError, is_spec_verified};
 use erly_symbols::Atom;
 use erly_types_stdlib::beam_check::{

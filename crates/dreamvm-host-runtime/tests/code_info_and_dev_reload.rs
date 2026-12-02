@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{ProcessHandle, ShutdownOutcome, Vm, VmConfig, atom};
 use dreamvm_nif::core_codec::OwnedTerm;
-use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 use erly_symbols::{Atom, Pid};
 
 fn compile_erl_bytes(otp: &OtpInstallation, mod_name: &str, src: &str) -> Vec<u8> {

@@ -739,7 +739,7 @@ mod tests {
              die(Tag) -> erlang:exit(id(Tag)).\n",
         )
         .unwrap();
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
             .expect("pinned OTP installation required");
         let erlc = otp.executable("erlc").expect("erlc executable");
         let status = std::process::Command::new(erlc)

@@ -327,7 +327,7 @@ async fn a_call_from_another_node_receives_the_typed_reply() {
 
     use dreamvm_cluster::epmd::{EpmdLease, EpmdStrategy};
     use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
-    use dreamvm_test::toolchain::OtpInstallation;
+    use dreamvm_test_toolchain::OtpInstallation;
     use erly_symbols::NodeName;
 
     let lease = EpmdLease::start(EpmdStrategy::Private, SocketAddr::from(([127, 0, 0, 1], 0)))

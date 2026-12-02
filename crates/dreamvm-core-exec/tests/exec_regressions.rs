@@ -15,7 +15,7 @@ use dreamvm_core_exec::runtime::{SchedulerRuntime, SimDriver};
 use dreamvm_core_exec::snapshot_cbor::{SnapshotOptions, capture_live_crashdump};
 use dreamvm_core_exec::{DREAMVM_USER_IO_BEAM, SimCluster};
 use dreamvm_core_word::{ATOM_TRUE, RawWord};
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 use erly_crashdump::cbor::{NodeInfo, PeerInfo};
 
 const MODULE: &str = "exec_regression_probe";

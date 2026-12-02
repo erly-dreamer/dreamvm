@@ -42,7 +42,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tracing = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
 dreamvm-test-support = { path = "../dreamvm-test-support", features = ["epmd"] }
 dreamvm-test-toolchain = { workspace = true }
 erly-etf = { workspace = true }

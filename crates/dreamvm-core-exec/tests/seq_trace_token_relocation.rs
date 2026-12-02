@@ -25,7 +25,7 @@ use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_word::{AtomTable, RawWord};
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 
 const CRATE_DIR: &str = env!("CARGO_MANIFEST_DIR");
 

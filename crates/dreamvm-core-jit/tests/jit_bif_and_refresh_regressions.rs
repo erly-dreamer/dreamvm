@@ -13,13 +13,13 @@ use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_jit::JitEngine;
 use dreamvm_core_word::{ATOM_OK, AtomTable, RawWord};
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 
 fn compile_erl(scratch_dir: &std::path::Path, mod_name: &str, src: &str) -> Vec<u8> {
     std::fs::create_dir_all(scratch_dir).unwrap();
     let erl_path = scratch_dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

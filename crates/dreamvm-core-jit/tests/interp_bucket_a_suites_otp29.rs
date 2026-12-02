@@ -140,7 +140,7 @@ fn call_bif_dual(
 }
 
 fn run_erl_eval(eval: &str, extra_args: &[&std::path::Path]) -> Vec<u8> {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -167,7 +167,7 @@ fn run_erl_eval(eval: &str, extra_args: &[&std::path::Path]) -> Vec<u8> {
             cmd.arg(p);
         }
     }
-    let out = dreamvm_test::toolchain::output_bounded(&mut cmd, Duration::from_secs(20));
+    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, Duration::from_secs(20));
     assert!(
         out.status.success(),
         "pinned OTP erl failed: stdout={} stderr={}",

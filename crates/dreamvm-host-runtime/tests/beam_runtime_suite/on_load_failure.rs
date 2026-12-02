@@ -10,7 +10,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn failed_on_load_answers_ensure_loaded_and_calls_once() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let apps = tempfile::tempdir().expect("application directory");
     let ebin = apps.path().join("on_load_refused-0/ebin");
     std::fs::create_dir_all(&ebin).expect("create code path");
@@ -44,7 +44,7 @@ fn failed_on_load_answers_ensure_loaded_and_calls_once() {
 
 #[test]
 fn host_load_reports_a_refused_on_load() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm =
         Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib"))).expect("VM boots");
     let node = vm.node();
@@ -67,7 +67,7 @@ fn host_load_reports_a_refused_on_load() {
 #[test]
 fn host_load_reports_a_load_that_meets_a_running_on_load() {
     const SLOW: &[u8] = include_bytes!("../../fixtures/on_load_slow.beam");
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm =
         Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib"))).expect("VM boots");
     let node = vm.node().clone();

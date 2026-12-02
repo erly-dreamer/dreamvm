@@ -672,6 +672,9 @@ fn cmd_preflight() -> Result<(), String> {
     let stock_oracle_cache = cargo_target.join("ported-nif-stock-oracle.txt");
     let stock_oracle_cache_str = stock_oracle_cache.to_string_lossy().into_owned();
     let _ = std::fs::remove_file(&stock_oracle_cache);
+    let ported_nif_bin = workspace_root.join("acceptance/rustler_oracle/dreamvm");
+    let ported_nif_bin_str = ported_nif_bin.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&ported_nif_bin);
 
     // Everything from here down is COLLECTED rather than aborted on, so one
     // red stage does not hide the other forty-four. See `Sweep`.
@@ -868,8 +871,6 @@ fn cmd_preflight() -> Result<(), String> {
         "--save-stock",
         stock_oracle_cache_str.as_str(),
     ];
-    let ported_nif_bin = workspace_root.join("acceptance/rustler_oracle/dreamvm");
-    let ported_nif_bin_str = ported_nif_bin.to_string_lossy().into_owned();
     let ported_nif_build_args = [
         "run",
         "--quiet",
@@ -878,6 +879,7 @@ fn cmd_preflight() -> Result<(), String> {
         "--",
         "build",
         "--locked",
+        "--force",
         "--manifest",
         "acceptance/rustler_oracle/dreamvm.toml",
         "--output",

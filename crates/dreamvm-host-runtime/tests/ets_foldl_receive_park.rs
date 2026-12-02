@@ -7,7 +7,7 @@
 #![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test_toolchain::OtpInstallation;
 #[path = "support/selected_value.rs"]
 mod selected_value;
 

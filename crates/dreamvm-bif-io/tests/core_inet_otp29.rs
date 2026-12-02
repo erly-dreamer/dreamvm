@@ -28,7 +28,7 @@ use dreamvm_core_word::{
     ATOM_DOWN, ATOM_OK, ATOM_TRUE, AtomTable, HDR_COLD_HANDLE, HDR_HEAP_BIN, HDR_LOCAL_REF,
     HDR_REFC_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 
 /// Wall bound for one reference `erl -eval` child.
 const ERL_EVAL_WALL: Duration = Duration::from_secs(60);

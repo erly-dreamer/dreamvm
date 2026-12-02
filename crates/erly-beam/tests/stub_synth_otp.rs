@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 use erly_beam::{
     Atom, CompanionFnStub, CompanionStubSpec, CompanionSynthError, ParsedBeam, Term,
     is_spec_verified, stamp_spec_verified, synthesize_companion_stub,

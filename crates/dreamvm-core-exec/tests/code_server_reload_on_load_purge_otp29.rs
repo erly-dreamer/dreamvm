@@ -33,7 +33,7 @@ fn compile_erl_to_bytes(scratch_dir: &std::path::Path, subdir_tag: &str, src: &s
     std::fs::create_dir_all(&build_dir).unwrap();
     let erl_path = build_dir.join(format!("{mod_decl}.erl"));
     std::fs::write(&erl_path, src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -266,7 +266,7 @@ compute(X) ->
         v2 = sub_v2.display(),
         v3 = sub_v3.display(),
     );
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

@@ -107,7 +107,7 @@ fn assert_traced_like_beam(vm: Vm, target: &ProcessHandle) {
 
 #[test]
 fn otp_reference_passes_the_trace_contract() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let code_dir = tempfile::tempdir().expect("scratch code directory");
     std::fs::write(
         code_dir.path().join(format!("{MODULE}.beam")),
@@ -305,7 +305,7 @@ check(Home) ->
 
 #[test]
 fn home_send_budget_counts_each_session_event_of_one_send() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let dir = tempfile::tempdir().expect("scratch code directory");
     let source = dir.path().join("home_send_budget.erl");
     std::fs::write(&source, BUDGET_PROBE).expect("write the budget probe");

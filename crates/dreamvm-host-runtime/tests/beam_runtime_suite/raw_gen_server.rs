@@ -115,7 +115,7 @@ impl GenServer for CounterServer {
 }
 
 fn boot() -> Vm {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))
@@ -585,7 +585,7 @@ impl GenServer for UndefClassifier {
 /// exception; only a target that does not exist is the import's `undef`.
 #[test]
 fn a_raw_import_tells_a_missing_target_from_an_undef_inside_it() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))

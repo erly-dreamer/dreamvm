@@ -17,7 +17,7 @@ fn term<T: dreamvm_nif::core_codec::BeamEncode>(value: &T) -> OwnedTerm {
 
 #[test]
 fn a_rust_process_uses_code_file_io_and_erpc() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))

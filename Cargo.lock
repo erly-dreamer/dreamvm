@@ -1271,7 +1271,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "ed25519-dalek",
  "erly-symbols",
  "ghash",
@@ -1323,7 +1323,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-nif",
  "dreamvm-resources",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-etf",
  "erly-inspect",
  "erly-symbols",
@@ -1366,7 +1366,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-beam",
  "erly-etf",
  "erly-symbols",
@@ -1468,7 +1468,6 @@ dependencies = [
  "dreamvm-core-actor",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-test",
  "dreamvm-test-support",
  "dreamvm-test-toolchain",
  "erly-dist",
@@ -1494,7 +1493,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
  "thiserror",
@@ -1507,7 +1506,7 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-symbols",
  "inventory",
 ]
@@ -1552,7 +1551,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-ets",
  "dreamvm-resources",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-crashdump",
  "rustix",
  "tracing",
@@ -1563,7 +1562,7 @@ name = "dreamvm-core-heap"
 version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-word",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-symbols",
  "num-bigint",
  "num-traits",
@@ -1588,7 +1587,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-ets",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
  "libc",
@@ -1613,7 +1612,7 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-word",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-beam",
  "erly-etf",
  "flate2",
@@ -1628,7 +1627,7 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
  "flate2",
@@ -1642,7 +1641,7 @@ dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "inventory",
 ]
 
@@ -1686,7 +1685,6 @@ dependencies = [
  "dreamvm-fiber",
  "dreamvm-nif",
  "dreamvm-resources",
- "dreamvm-test",
  "dreamvm-test-support",
  "dreamvm-test-toolchain",
  "erly-crashdump",
@@ -2000,7 +1998,7 @@ name = "erly-beam"
 version = "0.1.0-dev"
 dependencies = [
  "criterion 0.8.2",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
  "flate2",
@@ -2208,7 +2206,7 @@ dependencies = [
 name = "erly-types-stdlib"
 version = "0.1.0-dev"
 dependencies = [
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-beam",
  "erly-symbols",
  "erly-syntax",
@@ -4221,7 +4219,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-resources",
  "dreamvm-rustler-macros",
- "dreamvm-test",
+ "dreamvm-test-toolchain",
  "erly-symbols",
  "inventory",
  "num-bigint",

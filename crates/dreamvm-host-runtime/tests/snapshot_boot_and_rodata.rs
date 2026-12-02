@@ -16,7 +16,7 @@ use dreamvm_host_runtime::core_vm::{
     PrevalidatedBootImage, SnapshotCaptureError, SnapshotDecodeError, StaticActorOldSpec,
     StaticBootImageSpec, StaticModuleSpec, VmIsolate,
 };
-use dreamvm_test::toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
+use dreamvm_test_toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
 use erly_etf::Term;
 
 fn etf_int(n: i64) -> Term {

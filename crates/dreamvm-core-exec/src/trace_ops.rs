@@ -6948,7 +6948,7 @@ mod wide_counter_tests {
     fn implicit_badarith_unwinds_call_time_and_call_memory_across_same_depth_calls() {
         use dreamvm_core_code::beam_loader::load_beam_module;
         use dreamvm_core_word::ATOM_OK;
-        use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+        use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
         use std::process::Command;
         use std::time::Duration;
 

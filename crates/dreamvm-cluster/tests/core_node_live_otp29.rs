@@ -21,7 +21,7 @@ use dreamvm_core_word::{
     AtomTable, BrandWord, HDR_BIG_INT, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_LOCAL_REF, HDR_REFC_BIN,
     HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::NodeName;
 
 struct NoopBody;

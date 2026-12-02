@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 use micro_oracle_harness::{DualExecOutcome, MicroCoreHarness, parse_term_notation};
 use serde::Deserialize;
 
@@ -135,7 +135,7 @@ normal_exit_trapping_mailbox_len() ->
 
     let erl_path = scratch_dir.join("proc_oracle_suite.erl");
     std::fs::write(&erl_path, erl_src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

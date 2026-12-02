@@ -71,7 +71,7 @@ fn monitor_of_dead_process_orders_noproc_after_its_earlier_messages_like_otp() {
     let src = scratch.join("monitor_dead_order.erl");
     std::fs::write(&src, PROBE_SRC).unwrap();
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -289,7 +289,7 @@ fn alias_demonitor_explicit_unalias_priority_cleanup_and_map_dedup_match_otp29()
     let src = scratch.join("alias_demonitor_parity.erl");
     std::fs::write(&src, ALIAS_PARITY_SRC).unwrap();
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

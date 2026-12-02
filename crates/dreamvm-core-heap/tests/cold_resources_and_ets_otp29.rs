@@ -29,7 +29,7 @@ use dreamvm_core_word::{
 static ORIGIN_LOCK: Mutex<()> = Mutex::new(());
 
 fn run_erl(eval: &str) -> String {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

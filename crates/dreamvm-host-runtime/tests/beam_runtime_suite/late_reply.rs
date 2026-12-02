@@ -74,7 +74,7 @@ impl HandleCall<Ask> for LateReplier {
 }
 
 fn boot() -> Vm {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))
@@ -85,7 +85,7 @@ fn boot() -> Vm {
 
 /// What the stock-`gen_server` control prints on the pinned OTP.
 fn otp_late_beam() -> String {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let dir = std::env::temp_dir().join(format!("late-reply-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("fixture dir");
     std::fs::write(

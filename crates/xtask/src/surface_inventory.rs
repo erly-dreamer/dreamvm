@@ -1789,7 +1789,7 @@ mod tests {
             vec![("selected".into(), "OwnedTerm".into())]
         );
         let native_only_module: syn::ItemMod = syn::parse_quote! {
-            #[cfg(not(feature = "beam"))]
+            #[cfg(not(feature = "beam-std"))]
             pub mod config {}
         };
         assert!(!default_feature_enabled(

@@ -13,7 +13,7 @@ use dreamvm_host_runtime::core_vm::{
     VmIsolateConfig,
 };
 use dreamvm_nif::BeamExportMismatch;
-use dreamvm_test::toolchain::OtpOraclePool;
+use dreamvm_test_toolchain::OtpOraclePool;
 use erly_etf::Term;
 
 fn compile(source: &str) -> Vec<u8> {

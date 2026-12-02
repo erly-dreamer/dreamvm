@@ -21,7 +21,7 @@ use dreamvm_bif_macro::bif;
 use dreamvm_host_runtime::core_vm::{CoreJitBackend, VmIsolate};
 use dreamvm_host_runtime::{Vm, VmConfig};
 use dreamvm_nif::core_codec::OwnedTerm;
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
 #[cfg(feature = "jit")]
 #[path = "support/selected_value.rs"]

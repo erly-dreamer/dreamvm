@@ -110,7 +110,7 @@ delta() ->
 /// as pinned OTP's `{1, 0}` for one create and delete.
 #[test]
 fn ets_count_follows_table_create_and_delete() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let dir = tempfile::tempdir().expect("scratch code directory");
     let source = dir.path().join("hosted_ets_count.erl");
     std::fs::write(&source, ETS_COUNT_PROBE).expect("write the probe");

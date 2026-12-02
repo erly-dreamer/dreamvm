@@ -303,8 +303,8 @@ fn vm_config_with_otp_and_elixir_honor_explicit_env_before_reading_malformed_man
         return;
     }
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
-    let elixir = dreamvm_test::toolchain::ElixirInstallation::discover().expect("discover Elixir");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().expect("discover Elixir");
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
     std::fs::write(tmp.path().join("dreamvm.toml"), "broken_toml = [unclosed\n").unwrap();
@@ -510,7 +510,7 @@ fn native_only_rejects_start_application_and_beam_inputs_at_boot() {
 #[test]
 fn vm_config_from_project_dir_finds_a_managed_mix_subprojects_compiled_beam() {
     let otp =
-        dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("rust_outer");
     std::fs::create_dir_all(repo.join(".git")).unwrap();

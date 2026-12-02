@@ -1319,10 +1319,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let erl = dir.join(format!("{mod_name}.erl"));
         std::fs::write(&erl, src).unwrap();
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
             .expect("pinned OTP installation required");
         let erlc = otp.executable("erlc").expect("erlc");
-        let out = dreamvm_test::toolchain::output_bounded(
+        let out = dreamvm_test_toolchain::output_bounded(
             std::process::Command::new(erlc)
                 .args(["-o", dir.to_str().unwrap(), erl.to_str().unwrap()])
                 .env("ERL_CRASH_DUMP", "/dev/null"),

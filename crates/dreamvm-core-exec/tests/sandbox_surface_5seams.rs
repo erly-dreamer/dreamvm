@@ -21,7 +21,7 @@ fn compile_erl_to_bytes(scratch_dir: &std::path::Path, mod_name: &str, src: &str
     std::fs::create_dir_all(scratch_dir).unwrap();
     let erl_path = scratch_dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

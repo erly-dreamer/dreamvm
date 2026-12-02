@@ -450,14 +450,14 @@ run_ystack_watermark_stress(Rounds) ->
 "#;
 
 fn compile_probe(dir: &Path) -> Vec<u8> {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let erl_path = dir.join("s5c_probe.erl");
     std::fs::write(&erl_path, PROBE_ERL).expect("write s5c_probe.erl");
     let erlc = otp.executable("erlc").expect("erlc");
     let mut cmd = Command::new(erlc);
     cmd.arg("-o").arg(dir).arg(&erl_path);
-    let out = dreamvm_test::toolchain::output_bounded(&mut cmd, Duration::from_secs(20));
+    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, Duration::from_secs(20));
     assert!(
         out.status.success(),
         "erlc failed: {}",
@@ -467,7 +467,7 @@ fn compile_probe(dir: &Path) -> Vec<u8> {
 }
 
 fn eval_on_otp(dir: &Path, expr: &str, tag: &str) -> i64 {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
     let erl = otp.executable("erl").expect("erl");
     let eval = format!("io:format(\"RESULT|~B~n\", [{expr}]), halt(0).");
     let mut cmd = Command::new(erl);
@@ -478,7 +478,7 @@ fn eval_on_otp(dir: &Path, expr: &str, tag: &str) -> i64 {
         "ERL_CRASH_DUMP",
         "/dev/null",
     ]);
-    let out = dreamvm_test::toolchain::output_bounded(&mut cmd, Duration::from_secs(20));
+    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, Duration::from_secs(20));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),

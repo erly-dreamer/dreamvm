@@ -10,7 +10,7 @@ use erly_symbols::Atom;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn otp_lib() -> std::path::PathBuf {
-    dreamvm_test::toolchain::OtpInstallation::discover()
+    dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP")
         .root()
         .join("lib")
@@ -18,7 +18,7 @@ fn otp_lib() -> std::path::PathBuf {
 
 #[test]
 fn elixir_starts_and_compiles_a_module() {
-    let Ok(elixir) = dreamvm_test::toolchain::ElixirInstallation::discover() else {
+    let Ok(elixir) = dreamvm_test_toolchain::ElixirInstallation::discover() else {
         panic!("the pinned Elixir is a release prerequisite");
     };
     let vm = Vm::start_blocking(

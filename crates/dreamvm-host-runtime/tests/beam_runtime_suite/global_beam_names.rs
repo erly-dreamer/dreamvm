@@ -23,7 +23,7 @@ fn idle_process(vm: &Vm) -> ProcessHandle {
 
 #[test]
 fn a_rust_process_holds_a_global_name_until_it_exits() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))

@@ -264,7 +264,7 @@ quick_sibling(X) ->
 "#;
     let erl_path = scratch_dir.join("cr7_budget.erl");
     std::fs::write(&erl_path, erl_src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

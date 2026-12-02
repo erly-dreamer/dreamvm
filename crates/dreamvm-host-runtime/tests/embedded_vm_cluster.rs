@@ -157,7 +157,7 @@ async fn two_named_vms_form_a_mesh_and_deliver_across_it() {
 #[cfg(feature = "beam-core")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_named_vms_spawn_captured_closures_with_literals_across_the_mesh() {
-    let Some(otp) = dreamvm_test::toolchain::OtpInstallation::discover().ok() else {
+    let Some(otp) = dreamvm_test_toolchain::OtpInstallation::discover().ok() else {
         return;
     };
     let otp_lib = otp.root().join("lib");

@@ -11,7 +11,7 @@ use dreamvm_core_exec::{AllowedModules, SandboxPolicy, SandboxSurface, SimCluste
 use dreamvm_core_jit::helpers::{RawOutcomePair, tagged_export_rx_for_pc};
 use dreamvm_core_jit::{JitEngine, SharedJitEngine, StaticNativeArtifact};
 use dreamvm_core_word::{ATOM_OK, AtomTable, RawWord};
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 
 static SERIAL_JIT_SANDBOX: Mutex<()> = Mutex::new(());
 
@@ -19,7 +19,7 @@ fn compile_erl_to_bytes(scratch_dir: &std::path::Path, mod_name: &str, src: &str
     std::fs::create_dir_all(scratch_dir).unwrap();
     let erl_path = scratch_dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

@@ -26,7 +26,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-toolchain = { workspace = true }
 
 # These suites exercise the substrate, gen_server, supervisor, and grain
 # homes, which exist only with `native-processes`.

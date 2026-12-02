@@ -19,13 +19,13 @@ use dreamvm_core_bif::{BifRet, BifVal, CoreBifEnv, CoreBifRegistration, CoreBifR
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_word::{ATOM_OK, ATOM_TRUE, RawWord};
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 
 fn compile_erl(dir: &std::path::Path, mod_name: &str, src: &str) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();
     let erl = dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl, src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

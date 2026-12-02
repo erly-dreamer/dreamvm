@@ -22,7 +22,7 @@ use dreamvm_ets::registry::{
     CoreEtsOwnerTransfer, CoreEtsRegistry, TableType, bind_core_ets_registry,
     with_active_core_ets_registry,
 };
-use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 
 /// Wall deadline for one pinned-OTP differential child. Generous against a
 /// loaded sweep (a healthy leg boots `erl` and halts in well under a second)

@@ -24,4 +24,4 @@ num-bigint = { workspace = true }
 num-traits = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-toolchain = { workspace = true }

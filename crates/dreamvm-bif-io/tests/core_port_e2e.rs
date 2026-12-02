@@ -16,7 +16,7 @@ use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTi
 use dreamvm_core_heap::etf_wire::DetachedEtfSlab;
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_word::{AtomTable, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE};
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test_toolchain::OtpInstallation;
 
 struct NoopBody;
 impl AsyncActorBody for NoopBody {

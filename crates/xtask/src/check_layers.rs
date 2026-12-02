@@ -169,6 +169,8 @@ pub(crate) fn cmd_check_layers() -> Result<(), String> {
         errors.push(cycle_err);
     }
 
+    errors.extend(check_no_test_harness_dual_link(&metadata, &workspace_names));
+
     if errors.is_empty() {
         eprintln!("check-layers: ok");
         Ok(())
@@ -270,6 +272,67 @@ pub(crate) fn check_same_layer_dag(
             sorted_nodes.join(", ")
         ))
     }
+}
+
+/// Ensure no crate reachable from `dreamvm-test`'s non-dev dependency closure
+/// lists `dreamvm-test` in `[dev-dependencies]`. During `--workspace` builds,
+/// Cargo enables `dreamvm-test`'s default `runtime` feature across the entire
+/// graph, which would link a second copy of that crate into its own unit-test
+/// binary and duplicate `inventory` registrations. Use `dreamvm-test-toolchain`
+/// in `[dev-dependencies]` instead.
+fn check_no_test_harness_dual_link(
+    metadata: &cargo_metadata::Metadata,
+    workspace_names: &HashSet<String>,
+) -> Vec<String> {
+    let packages_by_name: HashMap<&str, &cargo_metadata::Package> = metadata
+        .workspace_packages()
+        .iter()
+        .map(|pkg| (pkg.name.as_str(), *pkg))
+        .collect();
+
+    let mut reachable: HashSet<&str> = HashSet::new();
+    let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+    if packages_by_name.contains_key("dreamvm-test") {
+        queue.push_back("dreamvm-test");
+    }
+    while let Some(curr) = queue.pop_front() {
+        let Some(pkg) = packages_by_name.get(curr) else {
+            continue;
+        };
+        for dep in &pkg.dependencies {
+            if dep.kind == DependencyKind::Development {
+                continue;
+            }
+            let dep_name = dep.name.as_str();
+            if workspace_names.contains(dep_name) && reachable.insert(dep_name) {
+                queue.push_back(dep_name);
+            }
+        }
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut sorted_reachable: Vec<&str> = reachable.into_iter().collect();
+    sorted_reachable.sort_unstable();
+    for crate_name in sorted_reachable {
+        if crate_name == "dreamvm-test" {
+            continue;
+        }
+        let Some(pkg) = packages_by_name.get(crate_name) else {
+            continue;
+        };
+        if pkg
+            .dependencies
+            .iter()
+            .any(|dep| dep.kind == DependencyKind::Development && dep.name == "dreamvm-test")
+        {
+            violations.push(format!(
+                "dual-link hazard: `{crate_name}` is in `dreamvm-test`'s dependency closure \
+                 and also lists `dreamvm-test` in `[dev-dependencies]`; use \
+                 `dreamvm-test-toolchain = {{ workspace = true }}` instead"
+            ));
+        }
+    }
+    violations
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ use dreamvm_core_word::{HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK
 static BINARY_ACCOUNTING_GUARD: Mutex<()> = Mutex::new(());
 
 fn run_erl(expr: &str) -> String {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

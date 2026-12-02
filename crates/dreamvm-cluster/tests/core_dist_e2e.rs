@@ -19,7 +19,7 @@ use dreamvm_core_heap::etf_wire::{
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, OriginAlloc, Processes};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, NodeIdentityTable, RawWord};
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_dist::{DFlag, DFlags, NodeDownReason};
 
 struct NoopBody;

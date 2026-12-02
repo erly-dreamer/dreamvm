@@ -21,7 +21,7 @@ use dreamvm_nif::Bytes;
 use erly_symbols::Atom;
 
 fn compile_ex(dir: &Path, name: &str, beam_name: &str, src: &str) -> Vec<u8> {
-    let elixir = dreamvm_test::toolchain::ElixirInstallation::discover().expect("discover Elixir");
+    let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().expect("discover Elixir");
     let ex_path = dir.join(format!("{name}.ex"));
     std::fs::write(&ex_path, src).expect("write .ex");
     let st = Command::new(elixir.executable("elixirc").expect("elixirc"))
@@ -235,7 +235,7 @@ wait_until_suspended(Pid, Tries) ->
 
 #[tokio::test]
 async fn shadow_ring_collapses_loops_auto_arms_on_respawn_and_stitches_4_languages() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
     let tmp = tempfile::tempdir().expect("tempdir");
 
     let gleam_beam = compile_gleam(

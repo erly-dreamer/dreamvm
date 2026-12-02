@@ -842,7 +842,7 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
         io:format(\"OTP_PORT_DIFF: ~w ~w ~w ~w~n\", [DownLive, DownDead, element(1, element(2, Bad)), BusyRes]), \
         halt(0).";
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

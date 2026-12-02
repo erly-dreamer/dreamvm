@@ -13,7 +13,7 @@ use dreamvm_core_bif::{BifRet, BifVal, CoreBifEnv, CoreBifRegistration, CoreBifR
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_word::{ATOM_TRUE, RawWord};
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 
 const CRATE_DIR: &str = env!("CARGO_MANIFEST_DIR");
 

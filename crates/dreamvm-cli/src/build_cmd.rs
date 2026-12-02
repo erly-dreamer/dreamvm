@@ -2810,12 +2810,12 @@ fn generate_and_build(
     })?;
     let eject_lock_path = crate_dir.path().join("Cargo.lock");
     let preserve_ejected_lock =
-        options.eject.is_some() && !options.force && eject_lock_path.is_file();
+        options.eject.is_some() && !options.force && lockfile_has_assembled_root(&eject_lock_path);
     if !preserve_ejected_lock {
         write_file(&eject_lock_path, &seeded_lock_bytes)?;
     }
 
-    let fetch_args = cargo_fetch_args(&target, options.locked);
+    let fetch_args = cargo_fetch_args(&target, preserve_ejected_lock && options.locked);
     run_cargo(crate_dir.path(), &fetch_args)?;
 
     let lockfile_src = crate_dir.path().join("Cargo.lock");
@@ -3175,21 +3175,59 @@ fn seed_assembled_cargo_lock(
     Ok((rendered.into_bytes(), allowed))
 }
 
+fn lockfile_has_assembled_root(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Ok(doc) = toml::from_str::<toml::Table>(text) else {
+        return false;
+    };
+    doc.get("package")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|pkgs| {
+            pkgs.iter().filter_map(toml::Value::as_table).any(|pkg| {
+                pkg.get("name").and_then(toml::Value::as_str) == Some("dreamvm-assembled")
+            })
+        })
+}
+
+fn collect_local_package_deps(doc: &toml::Table) -> BTreeMap<String, (String, BTreeSet<String>)> {
+    let mut out = BTreeMap::new();
+    let Some(pkgs) = doc.get("package").and_then(toml::Value::as_array) else {
+        return out;
+    };
+    for pkg in pkgs.iter().filter_map(toml::Value::as_table) {
+        if pkg.get("source").is_some() {
+            continue;
+        }
+        let (Some(name), Some(version)) = (
+            pkg.get("name").and_then(toml::Value::as_str),
+            pkg.get("version").and_then(toml::Value::as_str),
+        ) else {
+            continue;
+        };
+        let deps = pkg
+            .get("dependencies")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .filter_map(|dep| dep.split_whitespace().next())
+            .map(str::to_owned)
+            .collect();
+        out.insert(name.to_owned(), (version.to_owned(), deps));
+    }
+    out
+}
+
 fn verify_locked_resolution(
     resolved_lock_bytes: &[u8],
     allowed_external: &BTreeSet<ExternalPkgKey>,
     original_user_lock: Option<&(PathBuf, Vec<u8>)>,
 ) -> Result<(), String> {
-    if let Some((path, expected)) = original_user_lock {
-        let current = std::fs::read(path)
-            .map_err(|e| format!("cannot re-read {} under --locked: {e}", path.display()))?;
-        if &current != expected {
-            return Err(format!(
-                "Cargo modified {} despite --locked",
-                path.display()
-            ));
-        }
-    }
     let resolved_str = std::str::from_utf8(resolved_lock_bytes)
         .map_err(|e| format!("resolved Cargo.lock is not UTF-8: {e}"))?;
     let resolved_doc: toml::Table = toml::from_str(resolved_str)
@@ -3200,6 +3238,47 @@ fn verify_locked_resolution(
         return Err(format!(
             "Cargo resolved unlocked dependency {name} {version} ({source}) despite --locked; update and commit Cargo.lock first"
         ));
+    }
+    if let Some((path, expected)) = original_user_lock {
+        let current = std::fs::read(path)
+            .map_err(|e| format!("cannot re-read {} under --locked: {e}", path.display()))?;
+        if &current != expected {
+            return Err(format!(
+                "Cargo modified {} despite --locked",
+                path.display()
+            ));
+        }
+        let user_str = std::str::from_utf8(expected)
+            .map_err(|e| format!("{} is not UTF-8: {e}", path.display()))?;
+        let user_doc: toml::Table = toml::from_str(user_str)
+            .map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+        let user_locals = collect_local_package_deps(&user_doc);
+        let resolved_locals = collect_local_package_deps(&resolved_doc);
+        for (pkg_name, (user_ver, user_deps)) in &user_locals {
+            if matches!(
+                pkg_name.as_str(),
+                "dreamvm-assembled" | "rustler" | "dreamvm-rustler-macros"
+            ) || pkg_name.starts_with("dreamvm-")
+                || pkg_name == "dreamvm"
+                || pkg_name.starts_with("erly-")
+            {
+                continue;
+            }
+            if let Some((resolved_ver, resolved_deps)) = resolved_locals.get(pkg_name) {
+                if resolved_ver != user_ver {
+                    return Err(format!(
+                        "{} records {pkg_name} {user_ver}, but Cargo.toml declares {resolved_ver}; update and commit Cargo.lock first",
+                        path.display()
+                    ));
+                }
+                if let Some(unlocked_dep) = resolved_deps.difference(user_deps).next() {
+                    return Err(format!(
+                        "{} is out of date for {pkg_name}: dependency `{unlocked_dep}` is not recorded in Cargo.lock; update and commit Cargo.lock first",
+                        path.display()
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -7520,5 +7599,127 @@ mod tests {
         assert_eq!(companions[0].exports.len(), 1);
         assert_eq!(companions[0].exports[0].name, "calc");
         assert_eq!(companions[0].exports[0].arity, 2);
+    }
+
+    #[test]
+    fn locked_assembled_resolution_accepts_pinned_nif_and_rejects_stale_user_lock() {
+        let dir = cargo_test_tempdir().expect("tempdir");
+        let bundled_lock = br#"version = 4
+
+[[package]]
+name = "serde"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "serde_json"
+version = "1.0.140"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        let user_lock = br#"version = 4
+
+[[package]]
+name = "ported-nif-rustler"
+version = "0.1.0"
+dependencies = [
+ "rustler",
+ "rustler_logger",
+ "serde",
+]
+
+[[package]]
+name = "rustler"
+version = "0.37.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "rustler_logger"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "serde"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        let user_lock_path = dir.path().join("Cargo.lock");
+        std::fs::write(&user_lock_path, user_lock).unwrap();
+        let (seed, allowed) =
+            seed_assembled_cargo_lock(bundled_lock, Some(user_lock.as_slice())).unwrap();
+        let seeded_path = dir.path().join("seeded.lock");
+        std::fs::write(&seeded_path, &seed).unwrap();
+        assert!(
+            !lockfile_has_assembled_root(&seeded_path),
+            "unfetched seed lockfile must not masquerade as a completed --eject lock"
+        );
+
+        let clean_resolved = br#"version = 4
+
+[[package]]
+name = "dreamvm-assembled"
+version = "0.0.0"
+dependencies = [
+ "dreamvm-runner",
+ "ported-nif-rustler",
+]
+
+[[package]]
+name = "dreamvm-runner"
+version = "0.1.0-dev"
+
+[[package]]
+name = "ported-nif-rustler"
+version = "0.1.0"
+dependencies = [
+ "rustler",
+ "rustler_logger",
+ "serde",
+]
+
+[[package]]
+name = "rustler"
+version = "0.37.4"
+
+[[package]]
+name = "rustler_logger"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "serde"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        let resolved_path = dir.path().join("resolved.lock");
+        std::fs::write(&resolved_path, clean_resolved).unwrap();
+        assert!(lockfile_has_assembled_root(&resolved_path));
+        let orig = (user_lock_path, user_lock.to_vec());
+        verify_locked_resolution(clean_resolved, &allowed, Some(&orig))
+            .expect("pinned user + bundled resolution must pass --locked verification");
+
+        let stale_user_dep_resolved = br#"version = 4
+
+[[package]]
+name = "dreamvm-assembled"
+version = "0.0.0"
+
+[[package]]
+name = "ported-nif-rustler"
+version = "0.1.0"
+dependencies = [
+ "rustler",
+ "rustler_logger",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.140"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        let err = verify_locked_resolution(stale_user_dep_resolved, &allowed, Some(&orig))
+            .expect_err("unlocked dependency added to user Cargo.toml must fail --locked");
+        assert!(err.contains("serde_json"), "{err}");
     }
 }

@@ -29,7 +29,7 @@ use dreamvm_core_exec::beam_ops::{BeamExecResult, execute_beam_mfa, read_exact_f
 use dreamvm_core_exec::cluster::SimCluster;
 use dreamvm_core_jit::{JitEngine, SharedJitEngine};
 use dreamvm_core_word::{AtomTable, RawWord, SMALL_MIN};
-use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
+use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
 
 fn retain_core_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
@@ -99,7 +99,7 @@ fn compile_gleam(dir: &Path, pkg: &str, code: &str) -> (Vec<u8>, Vec<u8>, std::p
     )
     .unwrap();
     std::fs::write(src_dir.join(format!("{pkg}.gleam")), code).unwrap();
-    let gleam = dreamvm_test::toolchain::gleam_executable().expect("gleam executable");
+    let gleam = dreamvm_test_toolchain::gleam_executable().expect("gleam executable");
     let out = output_bounded(
         Command::new(gleam)
             .args(["compile-package", "--target", "erlang", "--package"])

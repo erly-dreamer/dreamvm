@@ -19,7 +19,7 @@ use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, RawWord};
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test_toolchain::OtpInstallation;
 
 fn run_erl(eval: &str) -> String {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

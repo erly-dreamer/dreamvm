@@ -12,7 +12,7 @@ use dreamvm_host_runtime::core_vm::{
     ExecOutcome, IsolateBootError, IsolateConfig, PrevalidatedBootImage, SlicePolicy,
     SlicePolicyError, SnapshotDecodeError, VmIsolate, VmIsolateConfig,
 };
-use dreamvm_test::toolchain::OtpOraclePool;
+use dreamvm_test_toolchain::OtpOraclePool;
 use erly_etf::Term;
 
 const SLICE_PROBE_ERL: &str = r#"

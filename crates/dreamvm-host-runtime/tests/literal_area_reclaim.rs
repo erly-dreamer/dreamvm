@@ -13,7 +13,7 @@
 use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
 use std::time::Duration;
 
-use dreamvm_test::toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
+use dreamvm_test_toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
 use erly_etf::Term;
 #[path = "support/selected_value.rs"]
 mod selected_value;

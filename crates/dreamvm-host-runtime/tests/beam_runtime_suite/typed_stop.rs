@@ -59,7 +59,7 @@ impl HandleCall<Finish> for Finisher {
 }
 
 fn boot() -> Vm {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))
@@ -171,7 +171,7 @@ impl HandleCall<FinishFor> for ReportingFinisher {
 /// Runs `contract` against the OTP reference server `reference` under pinned
 /// `erl` and returns what it printed with `~0p`.
 fn otp_reference(contract: &str) -> String {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     // Only this module joins OTP's code path; the fixture directory shadows OTP.
     let code_dir = tempfile::tempdir().expect("scratch code directory");
     std::fs::write(

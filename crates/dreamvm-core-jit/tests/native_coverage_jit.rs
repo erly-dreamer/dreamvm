@@ -13,7 +13,7 @@ use dreamvm_core_jit::aot::compile_module_aot_object;
 use dreamvm_core_jit::compiler::{JitCompiler, SharedJitEngine};
 use dreamvm_core_jit::runtime::JitCompileError;
 use dreamvm_core_word::{AtomTable, FrozenAtomBase, RawWord};
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 
 #[test]
 fn zero_overhead_under_none_and_accurate_tier2_jit_counters_under_line_counters() {
@@ -35,7 +35,7 @@ sum_loop(N, Acc) ->
     )
     .unwrap();
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let erlc = otp.executable("erlc").expect("erlc executable");
 

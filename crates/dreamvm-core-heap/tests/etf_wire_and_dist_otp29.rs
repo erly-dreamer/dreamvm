@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::RwLock;
@@ -30,7 +30,7 @@ use dreamvm_core_word::{
 };
 
 fn erl_executable() -> Option<std::path::PathBuf> {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().ok()?;
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().ok()?;
     otp.require_canonical_beam().ok()?;
     otp.executable("erl").ok()
 }

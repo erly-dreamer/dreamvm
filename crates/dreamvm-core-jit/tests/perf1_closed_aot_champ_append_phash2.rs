@@ -28,7 +28,7 @@ use dreamvm_core_jit::{
     JitModuleEntryFn, SharedJitEngine, StaticNativeArtifact, compile_closed_world_aot_modules,
 };
 use dreamvm_core_word::{AtomTable, FrozenAtomBase, RawWord, scan_beam_iff_atoms};
-use dreamvm_test::toolchain::output_bounded;
+use dreamvm_test_toolchain::output_bounded;
 
 fn retain_core_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
@@ -43,7 +43,7 @@ fn compile_erl_with_flags(dir: &Path, mod_name: &str, erl_src: &str, flags: &[&s
     std::fs::create_dir_all(dir).unwrap();
     let erl_path = dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, erl_src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -63,7 +63,7 @@ fn compile_erl_with_flags(dir: &Path, mod_name: &str, erl_src: &str, flags: &[&s
 }
 
 fn eval_otp_string(code_paths: &[&Path], expr: &str) -> String {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

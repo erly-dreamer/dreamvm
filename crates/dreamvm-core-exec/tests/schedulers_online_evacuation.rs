@@ -270,7 +270,7 @@ fn schedulers_online_evacuation_and_pinned_offline_resume_match_otp29() {
     let erl_path = scratch_dir.join("sched_evac_suite.erl");
     std::fs::write(&erl_path, EVAC_SUITE_SRC).unwrap();
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let erlc = otp.executable("erlc").expect("erlc executable");
     let erl = otp.executable("erl").expect("erl executable");

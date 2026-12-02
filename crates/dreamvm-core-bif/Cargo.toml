@@ -14,7 +14,7 @@ erly-symbols = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-toolchain = { workspace = true }
 
 [lints]
 workspace = true

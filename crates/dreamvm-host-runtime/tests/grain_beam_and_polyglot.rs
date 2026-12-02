@@ -30,7 +30,7 @@ use dreamvm_host_runtime::grain_host::{
 };
 use dreamvm_host_runtime::script_sandbox::{ScriptEvalError, ScriptSandboxBuilder};
 use dreamvm_nif::core_codec::OwnedTerm;
-use dreamvm_test::toolchain::{
+use dreamvm_test_toolchain::{
     ElixirInstallation, ElixirToolchainError, OtpInstallation, output_bounded,
 };
 use erly_etf::Term;

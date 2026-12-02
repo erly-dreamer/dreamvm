@@ -216,7 +216,7 @@ impl Drop for DropCounter {
 
 #[tokio::test]
 async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
     let tmp = tempfile::tempdir().expect("tempdir");
     let erl_path = tmp.path().join("fun_probe.erl");
     std::fs::write(&erl_path, FUN_PROBE_ERL).expect("write fun_probe.erl");

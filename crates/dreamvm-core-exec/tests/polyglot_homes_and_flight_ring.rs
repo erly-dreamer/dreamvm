@@ -221,7 +221,7 @@ crash_receiver_loop(Rem) ->
 
     let erl_path = scratch_dir.join("c12_poly_peer.erl");
     std::fs::write(&erl_path, erl_src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -678,7 +678,7 @@ fn sim_try_migrate_actor_requires_runnable_and_scrubs_source_run_queue() {
         "-module(sim_migrate_probe).\n-export([wait/0]).\nwait() -> receive stop -> ok end.\n",
     )
     .unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     let erlc = otp.executable("erlc").expect("erlc executable");
     let status = Command::new(erlc)

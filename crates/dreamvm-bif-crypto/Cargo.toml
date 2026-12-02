@@ -194,7 +194,7 @@ openssl = { version = "0.10", optional = true }
 
 [dev-dependencies]
 # Resolve the pinned OTP for direct differentials without a VM facade.
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-toolchain = { workspace = true }
 hex = "0.4"
 # `hazmat` enables deterministic encapsulation (encapsulate_deterministic) for
 # the byte-exact encapsulation KAT; only ever used in tests.

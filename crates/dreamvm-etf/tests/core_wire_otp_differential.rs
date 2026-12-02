@@ -14,7 +14,7 @@ use dreamvm_etf::core_wire::{
     binary_to_term_to_heap_with_opts, core_binary_to_term_fast_probe, core_compressed_header_probe,
     core_term_to_binary_fast_probe, term_to_binary, term_to_binary_with_opts,
 };
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::{Atom, Ref as ErlyRef};
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::Write;

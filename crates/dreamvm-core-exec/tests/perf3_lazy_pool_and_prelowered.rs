@@ -15,7 +15,7 @@ use dreamvm_core_actor::{DetachedTerm, ProcessPriority};
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_exec::MultiSchedulerPool;
 use dreamvm_core_word::{AtomTable, RawWord};
-use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 
 const PERF3_ERL: &str = r#"-module(perf3_probe).
 -export([add_entry/0, idle_sys/0, second_entry/0, seq_port_entry/1, traced_sender/2,
