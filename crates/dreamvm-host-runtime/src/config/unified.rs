@@ -48,7 +48,7 @@ const MIN_PORT_LIMIT: usize = 1_024;
 const MAX_PORT_LIMIT: usize = 134_217_727;
 const DEFAULT_MAX_PORTS: usize = 65_536;
 
-const MAX_SCHEDULER_THREADS: usize = 1_024;
+pub(crate) const MAX_SCHEDULER_THREADS: usize = 1_024;
 const DEFAULT_DIRTY_IO_SCHEDULERS: usize = 10;
 const DEFAULT_ASYNC_THREADS: usize = 4;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 10_000;

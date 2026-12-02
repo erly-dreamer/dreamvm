@@ -7616,6 +7616,12 @@ impl CoreVmConfig {
         self
     }
 
+    #[cfg(all(test, feature = "config"))]
+    #[must_use]
+    pub(crate) const fn scheduler_count(&self) -> usize {
+        self.num_schedulers
+    }
+
     /// Sets how many schedulers are online at startup, as
     /// `erlang:system_flag(schedulers_online, N)` would; the rest stay parked
     /// until a later `system_flag` brings them online. Defaults to all of them.

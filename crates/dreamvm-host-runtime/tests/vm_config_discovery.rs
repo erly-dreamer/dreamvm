@@ -576,3 +576,72 @@ fn starting_an_application_that_is_not_on_the_code_path_says_how_to_fix_it() {
         assert!(!text.contains("RawWord"), "{text}");
     }
 }
+
+#[test]
+fn vm_config_from_project_dir_honors_available_parallelism_and_dreamvm_schedulers_env() {
+    use erly_symbols::Atom;
+
+    const CHILD_SENTINEL: &str = "DREAMVM_CONFIG_DISCOVERY_SCHED_ENV_CHILD";
+    if let Ok(mode) = std::env::var(CHILD_SENTINEL) {
+        let repo = std::path::PathBuf::from(std::env::var_os("DREAMVM_TEST_REPO_DIR").unwrap());
+        let cfg = VmConfig::from_project_dir(&repo).expect("load project");
+        let vm = Vm::start_blocking(cfg).expect("boot VM");
+        let scheds: i64 = vm
+            .node()
+            .eval_blocking(
+                "erlang",
+                "system_info",
+                &[Atom::known("schedulers")],
+                scaled_deadline(Duration::from_secs(5)),
+            )
+            .expect("system_info(schedulers)");
+        let expected = match mode.as_str() {
+            "default" => std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .clamp(1, 1024) as i64,
+            "env3" => 3,
+            other => panic!("unknown child mode: {other}"),
+        };
+        assert_eq!(scheds, expected);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("sched_env_proj");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join("dreamvm.toml"),
+        "[project]\nname = \"sched_env\"\nruntime = \"otp\"\n",
+    )
+    .unwrap();
+
+    let exe = std::env::current_exe().expect("test binary path");
+    for (mode, env_val) in [("default", None), ("env3", Some("3"))] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "vm_config_from_project_dir_honors_available_parallelism_and_dreamvm_schedulers_env",
+            "--nocapture",
+        ])
+        .env(CHILD_SENTINEL, mode)
+        .env("DREAMVM_TEST_REPO_DIR", &repo)
+        .env_remove("DREAMVM_CONFIG")
+        .env_remove("DREAMVM_MANIFEST");
+        match env_val {
+            Some(v) => {
+                cmd.env("DREAMVM_SCHEDULERS", v);
+            }
+            None => {
+                cmd.env_remove("DREAMVM_SCHEDULERS");
+            }
+        }
+        let out = cmd.output().expect("spawn child test");
+        assert!(
+            out.status.success(),
+            "child mode {mode} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

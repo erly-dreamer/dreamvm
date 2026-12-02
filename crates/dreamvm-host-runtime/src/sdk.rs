@@ -12124,15 +12124,24 @@ impl VmConfig {
     /// missing Cargo feature, or unresolved runtime roots.
     #[cfg(feature = "config")]
     pub fn from_project_dir(start_dir: &Path) -> Result<Self, ConfigError> {
-        use crate::config::unified::{
-            ManifestSearch, ProjectRuntime, SubcommandKind, UnifiedCliOverrides,
-            UnifiedEnvOverrides, discover_project_root, load_and_resolve_unified,
-        };
-
-        let env = UnifiedEnvOverrides::from_process_env()?;
+        let env = crate::config::unified::UnifiedEnvOverrides::from_process_env()?;
         let locked = std::env::var("DREAMVM_PROJECT_LOCKED")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        Self::from_project_dir_with_env(start_dir, &env, locked)
+    }
+
+    #[cfg(feature = "config")]
+    fn from_project_dir_with_env(
+        start_dir: &Path,
+        env: &crate::config::unified::UnifiedEnvOverrides,
+        locked: bool,
+    ) -> Result<Self, ConfigError> {
+        use crate::config::unified::{
+            MAX_SCHEDULER_THREADS, ManifestSearch, ProjectRuntime, SubcommandKind,
+            UnifiedCliOverrides, discover_project_root, load_and_resolve_unified,
+        };
+
         let cli = UnifiedCliOverrides {
             locked,
             ..UnifiedCliOverrides::default()
@@ -12151,7 +12160,7 @@ impl VmConfig {
             ManifestSearch::Upward,
             SubcommandKind::Run,
             &cli,
-            &env,
+            env,
         )?;
         let (manifest_dir, resolved) = (loaded.dir, loaded.resolved);
         let eff = &resolved.effective;
@@ -12162,9 +12171,10 @@ impl VmConfig {
         };
 
         let mut cfg = Self::new();
-        if let Some(scheds) = eff.schedulers {
-            cfg = cfg.schedulers(scheds);
-        }
+        let default_scheds = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, MAX_SCHEDULER_THREADS);
+        cfg = cfg.schedulers(eff.schedulers.unwrap_or(default_scheds));
         if let Some(dcpu) = eff.dirty_cpu_schedulers {
             cfg = cfg.dirty_cpu_schedulers(dcpu);
         }
@@ -13707,6 +13717,51 @@ mod serialized_custody_tests {
             .expect("unlinked service starts");
         assert!(standalone(node).contains(&lone.raw_pid()));
         let _ = vm.stop_blocking();
+    }
+
+    #[cfg(feature = "config")]
+    #[test]
+    fn from_project_dir_defaults_schedulers_to_available_parallelism_and_honors_env() {
+        use crate::config::unified::{MAX_SCHEDULER_THREADS, UnifiedEnvOverrides};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("sched_default_proj");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        std::fs::write(
+            repo.join("dreamvm.toml"),
+            "[project]\nname = \"sched_default\"\nruntime = \"none\"\n",
+        )
+        .expect("write manifest");
+
+        let expected_default = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, MAX_SCHEDULER_THREADS);
+
+        let unset_env = UnifiedEnvOverrides::default();
+        let cfg_default =
+            VmConfig::from_project_dir_with_env(&repo, &unset_env, false).expect("load manifest");
+        assert_eq!(cfg_default.core.scheduler_count(), expected_default);
+
+        let env_override = UnifiedEnvOverrides {
+            schedulers: Some((5, "DREAMVM_SCHEDULERS")),
+            ..UnifiedEnvOverrides::default()
+        };
+        let cfg_env = VmConfig::from_project_dir_with_env(&repo, &env_override, false)
+            .expect("load manifest with env override");
+        assert_eq!(cfg_env.core.scheduler_count(), 5);
+
+        std::fs::write(
+            repo.join("dreamvm.toml"),
+            "[project]\nname = \"sched_default\"\nruntime = \"none\"\n\n[vm]\nschedulers = 3\n",
+        )
+        .expect("write explicit schedulers manifest");
+        let cfg_file =
+            VmConfig::from_project_dir_with_env(&repo, &unset_env, false).expect("load manifest");
+        assert_eq!(cfg_file.core.scheduler_count(), 3);
+
+        let cfg_env_over_file = VmConfig::from_project_dir_with_env(&repo, &env_override, false)
+            .expect("env overrides file");
+        assert_eq!(cfg_env_over_file.core.scheduler_count(), 5);
     }
 }
 
