@@ -1,7 +1,7 @@
 //! Immutable application assets use ordinary BEAM file and socket ownership.
 
 #![forbid(unsafe_code)]
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use std::io::{Cursor, Write};
 use std::time::Duration;

@@ -4,7 +4,7 @@
 //! calls them with `Node::call_blocking`, using only the facade: no scheduler
 //! setup and no hand-built `$gen_call` envelopes.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 mod end_to_end {
     use dreamvm::prelude::*;

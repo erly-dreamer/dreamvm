@@ -9,7 +9,7 @@
 //!   dev-only `node` freeze scopes, and mandatory auto-thaw guardrail events.
 
 #![forbid(unsafe_code)]
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use std::path::Path;
 use std::process::{Command, Stdio};

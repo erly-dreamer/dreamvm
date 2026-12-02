@@ -14,7 +14,7 @@
 
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use std::process::{Command, Stdio};
 use std::sync::Arc;

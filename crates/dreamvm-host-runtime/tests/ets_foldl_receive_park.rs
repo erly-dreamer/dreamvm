@@ -4,7 +4,7 @@
 //! need not park; the scheduler's positive-timeout fixture covers the actual
 //! callback wait and retained export-argument span on resumption.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
 use dreamvm_test::toolchain::OtpInstallation;

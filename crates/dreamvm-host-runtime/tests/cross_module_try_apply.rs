@@ -19,7 +19,7 @@
 //! (the catch never fired), which is the iter-11 bug. When the test
 //! goes green, the apply/3 propagation fix is in.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;

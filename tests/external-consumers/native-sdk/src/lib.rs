@@ -1584,7 +1584,7 @@ mod tests {
         let live = dreamvm_test::LiveVm::with_elixir_roots(&installed_otp, &installed_elixir)
             .expect("explicit installed roots start a persistent test VM");
         let sum = live
-            .eval_ex("Enum.sum([20, 22])", Duration::from_secs(10))
+            .eval_ex_with_timeout("Enum.sum([20, 22])", Duration::from_secs(10))
             .expect("the explicitly selected Elixir evaluates");
         assert_eq!(sum.as_portable_small(), Some(42));
         drop(live);

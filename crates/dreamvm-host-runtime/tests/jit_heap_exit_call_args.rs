@@ -1,7 +1,7 @@
 //! Recursive calls preserve the original argument across resident construction
 //! and collection, in the interpreter and in Cranelift-compiled code.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::{CodePath, CoreJitBackend, VmIsolate};
 use dreamvm_test::toolchain::OtpInstallation;

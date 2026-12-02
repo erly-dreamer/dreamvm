@@ -1,4 +1,4 @@
-//! `dreamvm:build_info/0`, `dreamvm:resource_info/0,1`,
+//! `dreamvm:build_info/0`, `dreamvm_native:resource_info/0,1`,
 //! `dreamvm:blocking_pool_info/0`, and `dreamvm_native:info/0,1` on the
 //! `dreamvm` command-line VM.
 //!
@@ -27,9 +27,9 @@ const PROBE_BODY: &str = r#"
         manifest_sha256, lockfile_sha256, otp_archive_sha256,
         elixir_archive_sha256, application_bundle_sha256]]),
     Pr("dynamic", apply(dreamvm, build_info, []) =:= Info),
-    Pr("resources_is_map", is_map(dreamvm:resource_info())),
-    Pr("unregistered", dreamvm:resource_info(no_such_resource_type)),
-    Pr("non_atom", Try(fun() -> dreamvm:resource_info("no_such") end)),
+    Pr("resources_is_map", is_map(dreamvm_native:resource_info())),
+    Pr("unregistered", dreamvm_native:resource_info(no_such_resource_type)),
+    Pr("non_atom", Try(fun() -> dreamvm_native:resource_info("no_such") end)),
     Pool = dreamvm:blocking_pool_info(),
     Pr("blocking_pool",
        {lists:sort(maps:keys(Pool)), is_integer(maps:get(in_flight, Pool)),
@@ -42,7 +42,7 @@ const PROBE_BODY: &str = r#"
     Pr("code_info_missing", dreamvm:code_info(no_such_module_at_all)),
     Pr("code_info_bad", Try(fun() -> dreamvm:code_info(123) end)),
     Fs = [{build_info, 0}, {code_info, 0}, {code_info, 1},
-          {resource_info, 0}, {resource_info, 1}, {blocking_pool_info, 0},
+          {blocking_pool_info, 0},
           {compat_report, 0}, {snapshot, 1}, {incident_info, 1},
           {context, 1}, {context_info, 1}, {top, 0}, {top, 1}],
     Exports = dreamvm:module_info(exports),

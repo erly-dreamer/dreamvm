@@ -81,10 +81,10 @@ struct Report {
 
 fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
     assert!((1..=MAX_POPULATION).contains(&count));
-    #[cfg(not(feature = "beam"))]
+    #[cfg(not(feature = "beam-std"))]
     assert!(!mixed, "mixed population requires BEAM capability");
     let config = VmConfig::new();
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-std")]
     let config = if mixed {
         config.with_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes(
             "convergence_apply_identity",
@@ -93,7 +93,7 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
         config
     };
     let vm = Vm::start_blocking(config).expect("population VM starts");
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-std")]
     if mixed {
         let _: Pid = vm
             .node()
@@ -118,7 +118,7 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
             vm.node()
                 .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
                     let original = ctx.self_pid();
-                    #[cfg(feature = "beam")]
+                    #[cfg(feature = "beam-std")]
                     if mixed && index % 2 == 0 {
                         let returned: Pid = ctx
                             .apply("convergence_apply_identity", "target_self", &[] as &[u64])
@@ -262,7 +262,7 @@ mod tests {
         assert_population(false);
     }
     #[test]
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-std")]
     fn mixed_population_releases_captures_and_live_pids() {
         assert_population(true);
     }

@@ -9,8 +9,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-12-01T02:47:55Z"
-git_commit       = "c61a5b1cda9029a92788c8242e56605869f62fed"
+generated_at     = "2026-12-02T07:41:46Z"
+git_commit       = "5dbccdd1f66a656c4896cd9dc64e21d23c2bfe1b"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -188,7 +188,7 @@ native_trace_contract = "7c9c61a09ce7fa7f0276556564c6916d7b83c9e1084ccbad88580bb
 nested_ho_bif_test = "f8832c1c170937f599cef3e1c96190efc62fe4936919a69e3b9fa876d0a6ee43"
 nested_receive_saveptr = "2a94d982eaa49c6319f6d1c0a6c9b803260e632c4b96d3f59d58211adb0fa9dc"
 nif_convert_fixture = "806dffebd597df22732534b32cc123aea8d65ddadf69db8da431684fb82e0697"
-nif_resource_fixture = "d32bccad5d71c52dbe5d0b94be0723818390d1ff6dc6d2403b6ad8404ff8d3c3"
+nif_resource_fixture = "ae202a1e3533752dbecad16f4a176fed2bc95ad3a223a65c62e0082dbb9b0a10"
 node_eval_probe = "6087297f1a505aa22d79d5ce529a1126846ee964d88d5b68640616805196fd40"
 on_demand_registrar_probe = "3ddd22643e286fffa5343ebb3c865ce0d96a4d02860e1773a80925625238798e"
 on_load_fail = "40480c88094cf6b265913bb86ef7f4b141a8a9383b57559334947ab8b8859936"

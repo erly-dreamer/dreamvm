@@ -29,7 +29,7 @@ fn spawned_processes_release_their_atomics_and_counters() {
         .eval_blocking(
             "cold_handle_churn",
             "run",
-            &[PROCESSES],
+            (PROCESSES,),
             Duration::from_secs(60),
         )
         .expect("every churn process allocates and exits");

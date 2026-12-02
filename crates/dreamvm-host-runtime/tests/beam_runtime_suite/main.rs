@@ -1,6 +1,6 @@
 //! Consolidated `dreamvm-host-runtime` BEAM-runtime integration suite.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 mod application_boot;
 mod bif_contract;

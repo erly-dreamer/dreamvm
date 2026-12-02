@@ -13,7 +13,7 @@
 //!    (`summary | section | full`, epistemic preface, and `TruncationMarker`).
 
 #![forbid(unsafe_code)]
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 #[global_allocator]
 static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::Allocator::system();

@@ -1,6 +1,6 @@
 //! Public embedding coverage for runtime bundles, application bundles, and VM isolation.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use std::io::{Cursor, Write};
 use std::time::Duration;

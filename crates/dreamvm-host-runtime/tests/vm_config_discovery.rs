@@ -230,8 +230,8 @@ fn vm_config_honors_locked_local_override_standalone_dreamvm_config_and_malforme
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Malformed `dreamvm.toml` in project dir fails loudly when no explicit config is set,
-    // while explicit `DREAMVM_CONFIG=/path/settings.toml` resolves directly without walking upward:
+    // Malformed `dreamvm.toml` in project dir fails loudly even under Rung 3 `DREAMVM_CONFIG`,
+    // while explicit Rung 7 `DREAMVM_MANIFEST=/path/settings.toml` replaces the manifest:
     let broken_repo = tmp.path().join("broken_proj");
     let broken_sub = broken_repo.join("nested/sub");
     std::fs::create_dir_all(&broken_sub).unwrap();
@@ -250,7 +250,7 @@ fn vm_config_honors_locked_local_override_standalone_dreamvm_config_and_malforme
         "[project]\nruntime = \"none\"\n\n[vm]\nschedulers = 1\n",
     )
     .unwrap();
-    let out2 = std::process::Command::new(&exe)
+    let out_overlay = std::process::Command::new(&exe)
         .args([
             "--exact",
             "vm_config_honors_locked_local_override_standalone_dreamvm_config_and_malformed_manifest",
@@ -259,10 +259,25 @@ fn vm_config_honors_locked_local_override_standalone_dreamvm_config_and_malforme
         .env(STANDALONE_SENTINEL, &broken_sub)
         .env("DREAMVM_CONFIG", &operator_cfg)
         .output()
+        .expect("spawn overlay child");
+    assert!(
+        !out_overlay.status.success(),
+        "DREAMVM_CONFIG overlay must still reject malformed base dreamvm.toml"
+    );
+
+    let out2 = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "vm_config_honors_locked_local_override_standalone_dreamvm_config_and_malformed_manifest",
+            "--nocapture",
+        ])
+        .env(STANDALONE_SENTINEL, &broken_sub)
+        .env("DREAMVM_MANIFEST", &operator_cfg)
+        .output()
         .expect("spawn standalone child");
     assert!(
         out2.status.success(),
-        "standalone DREAMVM_CONFIG child failed:\nstdout:\n{}\nstderr:\n{}",
+        "standalone DREAMVM_MANIFEST child failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out2.stdout),
         String::from_utf8_lossy(&out2.stderr)
     );

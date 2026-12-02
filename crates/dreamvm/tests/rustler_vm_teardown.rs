@@ -2,7 +2,7 @@
 //! the code server's module-load hook nor the directory's subsystems keep
 //! them alive once the VM is gone.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 #![forbid(unsafe_code)]
 
 extern crate dreamvm_rustler_shim as rustler;

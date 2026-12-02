@@ -1,7 +1,7 @@
 //! Loading a Rustler wrapper module from the host runs its load callback once,
 //! from the wrapper's own `erlang:load_nif/2`, as OTP does.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 #![forbid(unsafe_code)]
 
 extern crate dreamvm_rustler_shim as rustler;

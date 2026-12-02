@@ -653,7 +653,7 @@ fn fiber_calls_report_server_down_with_the_exit_reason() {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 #[test]
 fn fiber_apply_errors_carry_the_reason_and_reject_invalid_names() {
     use dreamvm_host_runtime::FiberApplyError;

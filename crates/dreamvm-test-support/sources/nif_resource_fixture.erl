@@ -5,14 +5,14 @@
 %% VM round trip so the typed `FromTerm for Resource<T>` decode works on a
 %% VM-carried term (not just a Rust-local one).
 %%
-%% `resource_info/0,1` call the first-party `dreamvm:resource_info` observability
-%% BIFs from inside a loaded module, so the differential-free dogfood exercises
-%% the native BIF dispatch route (a `dreamvm:*` callee resolving at load time).
+%% `resource_info/0,1` call the first-party `dreamvm_native:resource_info`
+%% observability BIFs from inside a loaded module, so the differential-free
+%% dogfood exercises the native BIF dispatch route.
 -module(nif_resource_fixture).
 -export([echo/1, resource_info/0, resource_info/1]).
 
 echo(X) -> X.
 
-resource_info() -> dreamvm:resource_info().
+resource_info() -> dreamvm_native:resource_info().
 
-resource_info(Name) -> dreamvm:resource_info(Name).
+resource_info(Name) -> dreamvm_native:resource_info(Name).

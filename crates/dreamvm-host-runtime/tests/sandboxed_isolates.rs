@@ -3,7 +3,7 @@
 //! `IsolateMemoryQuota`, `IsolateFuelBudget`, `IsolateSchedulerPool`, `VirtualIoRealm`,
 //! `Ed25519Signed` code loading, `IsolateBridge`, CBOR `AuditSink`, and redacted crashdumps).
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;

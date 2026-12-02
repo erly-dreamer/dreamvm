@@ -3,7 +3,7 @@
 //! The committed sieve fixture runs on a bounded host thread stack. Its result
 //! is checked against an independent prime count.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;

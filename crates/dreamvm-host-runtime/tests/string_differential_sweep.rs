@@ -22,7 +22,7 @@
 //!
 //! ADR 0008: real `.beam` fixtures, no mocks.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term;

@@ -1,7 +1,7 @@
 //! Integration tests for `VmIsolate` preemption slice-reduction configuration,
 //! live updates, and sandboxed isolate `Cooperative` rejection.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU32;

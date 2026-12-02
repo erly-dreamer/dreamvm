@@ -1,7 +1,7 @@
 //! A VM that owns the process's OS signals traps them for Rust and delivers
 //! handled ones to `erl_signal_server`, as the `erl` emulator does.
 
-#![cfg(all(unix, feature = "beam"))]
+#![cfg(all(unix, feature = "beam-std"))]
 
 use std::sync::mpsc;
 use std::time::Duration;

@@ -3927,7 +3927,7 @@ mod tests {
             dreamvm_core_code::beam_loader::LoadOptions::default(),
         )
         .expect("real support .beam loads");
-        let target_fn = module.functions[0].clone();
+        let target_fn = module.functions[0];
         let fun_name = atoms
             .resolve(target_fn.fun_atom)
             .expect("function atom resolves");

@@ -44,7 +44,7 @@
 
 #![allow(missing_docs)]
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 #[path = "native_boundary/mixed.rs"]
 mod mixed;
 
@@ -342,7 +342,7 @@ fn bench_round_trips(c: &mut Criterion, runtime: &Runtime) {
     group.finish();
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 mod same_pid_apply {
     use std::sync::mpsc;
 
@@ -631,7 +631,7 @@ fn main() {
 
     bench_codec(&mut criterion);
     bench_round_trips(&mut criterion, &runtime);
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-std")]
     {
         same_pid_apply::bench(&mut criterion);
         mixed::bench(&mut criterion, &runtime);

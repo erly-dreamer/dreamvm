@@ -1773,12 +1773,12 @@ mod tests {
 
     #[test]
     fn default_inventory_selects_beam_reexports() {
-        let default_features = names(&["default", "full", "beam", "cluster", "tls"]);
+        let default_features = names(&["default", "full", "beam-std", "cluster", "tls"]);
         let module: syn::ItemMod = syn::parse_quote! {
             pub mod codec {
-                #[cfg(not(feature = "beam"))]
+                #[cfg(not(feature = "beam-std"))]
                 pub use native_only::NativeValue;
-                #[cfg(feature = "beam")]
+                #[cfg(feature = "beam-std")]
                 pub use selected::OwnedTerm;
                 #[cfg(feature = "quic")]
                 pub use quic_only::NodeQuicConfig;

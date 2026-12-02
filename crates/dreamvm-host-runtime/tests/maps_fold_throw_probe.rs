@@ -22,7 +22,7 @@
 //! intercept drop tripped on the missing code path. Fixed by preloading
 //! `otp/maps.beam` in `build_supervisor_vm`.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;

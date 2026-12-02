@@ -5,7 +5,7 @@
 //! 3. `CoreFiberCtx` / `CoreFiberCoroutine` (`FiberHome` + GC-relocated `pinned_roots_mut`),
 //! 4. `CoreTypedService` (`ServiceHome` + `CoreResource` owner-down + `CoreDeferredReply` + stop),
 //! 5. `CoreNode::with_process` (`!Send + !'static` stack/Rc borrow + `pdict` + panic cleanup),
-//! 6. `#[cfg(feature = "beam")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught` across homes
+//! 6. `#[cfg(feature = "beam-std")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught` across homes
 //!    using committed `.beam` fixtures (`arith`, `bif0_dispatch_perf`).
 
 #![forbid(unsafe_code)]
@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use dreamvm_core_actor::GenCallFrom;
 use dreamvm_core_word::RawWord;
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 use dreamvm_host_runtime::EvalError;
 #[cfg(feature = "tokio")]
 use dreamvm_host_runtime::core_host::CoreAsyncCtx;
@@ -35,20 +35,20 @@ use dreamvm_resources::NifResource;
 use dreamvm_resources::core_resource::{CoreOnOwnerDown, CoreResource};
 use erly_symbols::{Atom, Pid};
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 use dreamvm_host_runtime::core_host::{
     CoreBoundaryOutcome, decode_from_detached, encode_to_detached,
 };
 
 fn boot_native_and_default_vms(cfg_fn: impl Fn() -> CoreVmConfig) -> Vec<CoreVm> {
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-std")]
     {
         vec![
             CoreVm::start_native(cfg_fn()).expect("boot NativeActorPool CoreVm"),
             CoreVm::start(cfg_fn()).expect("boot MultiSchedulerPool CoreVm"),
         ]
     }
-    #[cfg(not(feature = "beam"))]
+    #[cfg(not(feature = "beam-std"))]
     {
         vec![CoreVm::start(cfg_fn()).expect("boot NativeActorPool CoreVm")]
     }
@@ -695,18 +695,18 @@ fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
 }
 
 // ============================================================================
-// 6. `#[cfg(feature = "beam")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught`
+// 6. `#[cfg(feature = "beam-std")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught`
 // ============================================================================
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 #[derive(BeamEncode)]
 #[term(tag = "bif0_go")]
 struct Bif0GoMsg(RawWord, AtomWrap);
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 struct AtomWrap(&'static str);
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 impl BeamEncode for AtomWrap {
     fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
         &self,
@@ -716,13 +716,13 @@ impl BeamEncode for AtomWrap {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 enum Bif0RunArg {
     Atom(&'static str),
     Int(i64),
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 impl BeamEncode for Bif0RunArg {
     fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
         &self,
@@ -735,13 +735,13 @@ impl BeamEncode for Bif0RunArg {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 struct BeamFiberCaller {
     stage: u8,
     done_tx: Option<mpsc::Sender<i64>>,
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 impl CoreFiberCoroutine for BeamFiberCaller {
     fn resume(&mut self, ctx: &mut CoreFiberCtx<'_, '_>) -> CoreFiberStep {
         if self.stage == 0 {
@@ -766,12 +766,12 @@ impl CoreFiberCoroutine for BeamFiberCaller {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 struct BeamDelegatingService {
     pending: Option<CoreDeferredReply>,
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 impl CoreTypedService for BeamDelegatingService {
     type CallReq = (i64, i64);
     type CallReply = i64;
@@ -799,7 +799,7 @@ impl CoreTypedService for BeamDelegatingService {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-std")]
 #[test]
 fn core_same_pid_rust_to_beam_apply_across_homes() {
     let arith_bytes = dreamvm_test_support::fixtures::fixture_bytes("arith");

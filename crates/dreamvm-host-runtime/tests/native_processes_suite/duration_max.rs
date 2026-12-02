@@ -74,7 +74,7 @@ fn calls_evals_receives_timers_and_waits_accept_duration_max() {
         2
     );
     // Evaluating BEAM code needs the `beam` feature.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-std")]
     {
         let node_name: Atom = node
             .eval_blocking(

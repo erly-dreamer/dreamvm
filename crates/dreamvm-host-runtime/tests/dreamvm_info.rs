@@ -6,7 +6,7 @@
 //! resolved against the registered BIFs even though `dreamvm` is also a loaded
 //! Erlang support module.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;

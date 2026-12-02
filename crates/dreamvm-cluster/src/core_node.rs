@@ -2315,7 +2315,7 @@ impl CoreSharedState {
 // CoreDreamNode
 // ============================================================================
 
-/// Zero-AST Erlang distribution node coordinator (`TestNode` in `dreamvm-test`).
+/// Zero-AST Erlang distribution node coordinator (wrapped by `TestNode` in `dreamvm-test`).
 pub struct CoreDreamNode {
     shared: Arc<CoreSharedState>,
     epmd_addr: SocketAddr,

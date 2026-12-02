@@ -43,7 +43,7 @@
 //! `mise exec -- escript` over the identical driver records, printing
 //! `[io_lib:format("~2.16.0b",[B]) || <<B>> <= Bin]`.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 mod codec_diff_harness;
 mod support;

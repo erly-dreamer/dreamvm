@@ -1,7 +1,7 @@
 //! Integration tests for `dreamvm:code_info/0,1` (`< 200 us` non-blocking scan, zero `sys:get_state/2`)
 //! and `VmConfig::enable_dev_reload()`.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 #![forbid(unsafe_code)]
 
 use std::process::Command;

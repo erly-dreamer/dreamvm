@@ -111,25 +111,7 @@ full = [
     "dreamvm-host-runtime/full",
 ]
 
-# Compatibility feature aliases
-native-processes = ["actors", "fiber"]
-beam = [
-    "actors",
-    "beam-std",
-    "config",
-    "jit",
-    "aot",
-    "fiber",
-    "io",
-    "password",
-    "zstd",
-    "rustler-compat",
-    "dev-reload",
-]
-distribution = ["cluster"]
-dist-tls = ["cluster", "tls"]
-dist-quic = ["cluster", "quic"]
-server = ["full"]
+# C-backed optional backends and test observability
 test-observability = ["dreamvm-host-runtime/test-observability"]
 c-openssl = ["crypto", "dreamvm-host-runtime/c-openssl"]
 c-pcre2 = ["beam-core", "dreamvm-host-runtime/c-pcre2"]

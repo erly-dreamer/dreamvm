@@ -97,16 +97,13 @@ fn every_registered_dreamvm_function_has_an_exported_stub() {
         .collect();
     let mut expected_debug = vec![
         ("arm_break".to_owned(), 2),
-        ("arm_context".to_owned(), 1),
         ("arm_context".to_owned(), 2),
         ("arm_lineage".to_owned(), 2),
         ("breakpoint".to_owned(), 3),
         ("breakpoints".to_owned(), 1),
-        ("context_info".to_owned(), 1),
         ("freeze".to_owned(), 2),
         ("freeze".to_owned(), 3),
         ("guardrails".to_owned(), 0),
-        ("incident_info".to_owned(), 1),
         ("lineage".to_owned(), 1),
         ("shadow_stack".to_owned(), 1),
         ("shadow_stack".to_owned(), 2),

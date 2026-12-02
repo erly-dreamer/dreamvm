@@ -160,28 +160,9 @@ full = [
     "grains",
     "tls",
     "dev-reload",
-    "native-processes",
-    "beam",
 ]
 
-# Compatibility aliases
-native-processes = ["actors", "fiber"]
-beam = [
-    "actors",
-    "beam-std",
-    "config",
-    "jit",
-    "aot",
-    "fiber",
-    "io",
-    "password",
-    "zstd",
-    "rustler-compat",
-]
-distribution = ["cluster"]
-dist-tls = ["cluster", "tls"]
-dist-quic = ["cluster", "quic"]
-server = ["full"]
+# C-backed optional backends and test observability
 test-observability = ["beam-core"]
 c-openssl = ["crypto", "dreamvm-bif-crypto/c-openssl"]
 c-pcre2 = ["beam-core", "dreamvm-bif-stdlib/c-pcre2"]

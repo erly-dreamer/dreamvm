@@ -106,7 +106,7 @@ fn with_embedded_archives_resolves_modules_in_stateless_and_live_vms() {
     let live = LiveVm::start(vm).expect("LiveVm::start with EmbeddedArchive");
     let live_sum: i64 = live
         .node()
-        .eval_blocking("arith", "add", &[40_i64, 2_i64], Duration::from_secs(5))
+        .eval_blocking("arith", "add", [40_i64, 2_i64], Duration::from_secs(5))
         .expect("LiveVm resolves from EmbeddedArchive");
     assert_eq!(live_sum, 42);
 }

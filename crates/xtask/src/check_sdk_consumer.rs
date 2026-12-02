@@ -357,10 +357,10 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         .find(|dependency| dependency.name == "dreamvm")
         .ok_or_else(|| "BEAM capability fixture must depend on dreamvm".to_owned())?;
     if beam_sdk.uses_default_features
-        || !matches!(beam_sdk.features.as_slice(), [f] if f == "beam" || f == "beam-core")
+        || !matches!(beam_sdk.features.as_slice(), [f] if f == "beam-std" || f == "beam-core")
     {
         return Err(format!(
-            "BEAM capability fixture must request only the additive beam/beam-core feature; default_features={}, features={:?}",
+            "BEAM capability fixture must request only the additive beam-std/beam-core feature; default_features={}, features={:?}",
             beam_sdk.uses_default_features, beam_sdk.features
         ));
     }

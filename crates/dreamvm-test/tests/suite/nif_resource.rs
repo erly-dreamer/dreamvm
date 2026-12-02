@@ -87,22 +87,26 @@ fn selected_wrong_typed_decode_of_resource_term_fails() {
 #[resource(name = "resource_info_smoke_probe")]
 struct ResourceInfoSmokeProbe;
 
-/// `dreamvm:resource_info/0,1`, called from inside loaded bytecode, dispatch
-/// through the native `dreamvm:*` BIF route and agree with the Rust-side
-/// reader on the exact allocation transition of this test's own label:
-/// 0 registered instances, 1 while the handle is held, and 0 after the drop.
+/// `dreamvm_native:resource_info/0,1`, called from inside loaded bytecode,
+/// dispatch through the native `dreamvm_native:*` BIF route and agree with the
+/// Rust-side reader on the exact allocation transition of this test's own
+/// label: 0 registered instances, 1 while the handle is held, and 0 after the
+/// drop.
 #[test]
 fn dream_resource_info_dispatches_and_reflects_live_count() {
     let vm = loaded_vm();
     let label = erly_symbols::Atom::known("resource_info_smoke_probe");
+    let live_key = erly_symbols::Atom::known("live");
 
-    // `resource_info/1` from bytecode answers one label's exact count.
+    // `resource_info/1` from bytecode answers one label's exact stats map.
     let erlang_count = |vm: &Vm| {
         let name = OwnedTerm::portable_atom(label.clone());
-        let count = vm
+        let stats = vm
             .call("nif_resource_fixture", "resource_info", &[name])
             .expect("resource_info/1 dispatches");
-        vm.decode::<i64>(&count).expect("count is an integer")
+        let map: std::collections::HashMap<erly_symbols::Atom, i64> =
+            vm.decode(&stats).expect("stats is a map");
+        map.get(&live_key).copied().expect("live key present")
     };
     // The Rust reader reads the same host-process-wide registry.
     let rust_count = || {
@@ -124,12 +128,15 @@ fn dream_resource_info_dispatches_and_reflects_live_count() {
     let info = vm
         .call("nif_resource_fixture", "resource_info", &[])
         .expect("resource_info/0 dispatches");
-    let by_name: std::collections::HashMap<erly_symbols::Atom, i64> = vm
+    let by_name: std::collections::HashMap<
+        erly_symbols::Atom,
+        std::collections::HashMap<erly_symbols::Atom, i64>,
+    > = vm
         .decode(&info)
-        .expect("resource_info/0 returns a map of counts");
+        .expect("resource_info/0 returns a map of stats maps");
     assert_eq!(
-        by_name.get(&label),
-        Some(&1),
+        by_name.get(&label).and_then(|m| m.get(&live_key)).copied(),
+        Some(1),
         "the Erlang-side map reports the held allocation exactly, got {by_name:?}"
     );
 
@@ -138,18 +145,21 @@ fn dream_resource_info_dispatches_and_reflects_live_count() {
     assert_eq!(rust_count(), 0);
 }
 
-/// `dreamvm:resource_info/1` with a known type name returns its integer count;
-/// an unknown atom returns `undefined`; a non-atom argument is `badarg`.
+/// `dreamvm_native:resource_info/1` with a known type name returns its stats
+/// map; an unknown atom returns `undefined`; a non-atom argument is `badarg`.
 #[test]
 fn dream_resource_info_by_name() {
     let vm = loaded_vm();
     let _held = Resource::new(Ticket { seat: 9 });
+    let live_key = erly_symbols::Atom::known("live");
 
     let name = OwnedTerm::portable_atom(erly_symbols::Atom::known("test_ticket"));
-    let count = vm
+    let stats = vm
         .call("nif_resource_fixture", "resource_info", &[name])
         .expect("resource_info/1 for a known type");
-    let n: i64 = vm.decode(&count).expect("count is an integer");
+    let map: std::collections::HashMap<erly_symbols::Atom, i64> =
+        vm.decode(&stats).expect("stats is a map");
+    let n = map.get(&live_key).copied().expect("live key present");
     assert!(n >= 1, "known type has a live count, got {n}");
 
     let unknown = OwnedTerm::portable_atom(erly_symbols::Atom::known("definitely_not_a_resource"));
@@ -182,15 +192,18 @@ fn resource_info_is_host_process_wide_across_vms() {
     let first = loaded_vm();
     let second = loaded_vm();
     let name = OwnedTerm::portable_atom(erly_symbols::Atom::known("multi_vm_resource_probe"));
+    let live_key = erly_symbols::Atom::known("live");
     let read = |vm: &Vm| {
-        let count = vm
+        let stats = vm
             .call(
                 "nif_resource_fixture",
                 "resource_info",
                 std::slice::from_ref(&name),
             )
             .expect("resource_info/1");
-        vm.decode::<i64>(&count).expect("count is an integer")
+        let map: std::collections::HashMap<erly_symbols::Atom, i64> =
+            vm.decode(&stats).expect("stats is a map");
+        map.get(&live_key).copied().expect("live key present")
     };
 
     assert_eq!(read(&first), 0);

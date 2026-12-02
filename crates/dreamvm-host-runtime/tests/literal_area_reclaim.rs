@@ -8,7 +8,7 @@
 //! A resource the block named lives on exactly in the terms that still name it,
 //! as on the pinned OTP.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
 use std::time::Duration;

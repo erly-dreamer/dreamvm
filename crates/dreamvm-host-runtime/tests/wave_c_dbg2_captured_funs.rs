@@ -10,7 +10,7 @@
 //!   cross-VM remote `callback_unavailable`.
 
 #![forbid(unsafe_code)]
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use std::cell::Cell;
 use std::process::{Command, Stdio};

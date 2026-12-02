@@ -40,7 +40,7 @@
 //!      io:format(\"~p~n\",[R]),halt(0)."
 //!   % [180,120,60]
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
 use dreamvm_test::toolchain::OtpInstallation;

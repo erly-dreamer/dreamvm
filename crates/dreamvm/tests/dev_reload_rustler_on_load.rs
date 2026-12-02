@@ -5,7 +5,7 @@
 //! 2. In dev mode (`VmConfig::new().enable_dev_reload()`): rebinds idempotently across `.beam`
 //!    reloads so editing Elixir/Erlang wrapper functions or comments hot-reloads cleanly!
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 #![forbid(unsafe_code)]
 
 extern crate dreamvm_rustler_shim as rustler;

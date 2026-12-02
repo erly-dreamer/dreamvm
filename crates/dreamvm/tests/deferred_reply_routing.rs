@@ -2,7 +2,7 @@
 //! does: a service takes the reply handle, returns `NoReply`, and answers
 //! later from another thread.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use std::sync::mpsc;
 use std::time::Duration;

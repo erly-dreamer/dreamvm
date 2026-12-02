@@ -28,7 +28,7 @@
 //! invoked twice (the second via the resume-sentinel path). OTP returns the
 //! element-wise min; before the fix DREAM returned garbage / faulted.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;

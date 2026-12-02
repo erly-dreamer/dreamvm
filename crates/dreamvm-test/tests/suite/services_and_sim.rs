@@ -175,7 +175,7 @@ fn live_vm_hosts_stubs_services_and_beam_together() {
 
     let product: i64 = live
         .node()
-        .eval_blocking("arith", "mul", &[6_i64, 7_i64], STEP)
+        .eval_blocking("arith", "mul", [6_i64, 7_i64], STEP)
         .expect("live evaluation");
     assert_eq!(product, 42);
 

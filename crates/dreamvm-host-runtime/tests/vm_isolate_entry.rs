@@ -2,7 +2,7 @@
 //! startup or runs past its turn limit, and how export verification treats
 //! modules on the code path.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU32;

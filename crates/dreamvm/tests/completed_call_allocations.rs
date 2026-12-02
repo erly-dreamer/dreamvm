@@ -1,6 +1,6 @@
 //! Allocation-lifetime regression for completed typed facade calls.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 use std::alloc::System;
 use std::sync::{Arc, Condvar, Mutex};
@@ -128,7 +128,9 @@ fn measure_calls(process: &ProcessHandle, gate: &CallbackGate, count: usize) -> 
 
 #[test]
 fn completed_public_calls_do_not_retain_allocations_per_call() {
-    let vm = Vm::start_blocking(VmConfig::new().thread_ceiling(1)).expect("start VM");
+    // Pin to one scheduler so its lazy `65,536`-slot `FlightRing` (`256` x `8 KiB`
+    // chunks) warms completely in `first` rather than trickling across 32 shards.
+    let vm = Vm::start_blocking(VmConfig::new().schedulers(1).thread_ceiling(1)).expect("start VM");
     let gate = Arc::new(CallbackGate::default());
     let service_gate = Arc::clone(&gate);
     let process = vm
@@ -140,7 +142,7 @@ fn completed_public_calls_do_not_retain_allocations_per_call() {
 
     run_calls(&process, 2_048);
     gate.pause(&process);
-    let first = measure_calls(&process, &gate, 8_192);
+    let first = measure_calls(&process, &gate, 16_384);
     let second = measure_calls(&process, &gate, 8_192);
     gate.release();
     eprintln!(

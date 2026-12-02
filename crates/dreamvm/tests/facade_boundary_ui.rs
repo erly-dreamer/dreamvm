@@ -1,6 +1,6 @@
 //! Compile-time contracts for implementation seams hidden by the SDK facade.
 
-#![cfg(feature = "beam")]
+#![cfg(feature = "beam-std")]
 
 mod trybuild_support;
 
