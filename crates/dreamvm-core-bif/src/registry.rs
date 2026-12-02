@@ -108,6 +108,14 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         self.ctx.reductions_remaining
     }
 
+    /// Returns `true` when this dispatch site can trap or park the calling actor
+    /// (`false` inside unsynchronized JIT fast-BIF probes).
+    #[inline(always)]
+    #[must_use]
+    pub fn can_park(&self) -> bool {
+        self.ctx.can_park
+    }
+
     /// Downcasts the active per-VM filesystem subsystem handle attached to `self.ctx`.
     #[inline(always)]
     #[must_use]

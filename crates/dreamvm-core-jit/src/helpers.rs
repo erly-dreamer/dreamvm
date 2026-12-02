@@ -1637,8 +1637,8 @@ pub extern "C" fn rt_call_bif_site(
                     return relocated.0;
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(_, ov) => {
-                    // A failed guard BIF bills nothing; the general path reruns it.
-                    let _ = dreamvm_core_exec::beam_ops::take_bif_extra_reductions();
+                    // A failed guard BIF bills nothing and leaves no error_info; the general path reruns it.
+                    dreamvm_core_exec::beam_ops::clear_failed_guard_bif_meta();
                     if site.fail_pc != NO_FAIL_PC
                         && ov.is_none()
                         && !ctx.rust_env.exec.heap.needs_gc

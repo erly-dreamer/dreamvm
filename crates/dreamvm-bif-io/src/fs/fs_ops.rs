@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
+use dreamvm_core_heap::region::{TrackedBinVec, alloc_tracked_bin_vec};
 use erly_inspect::file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 
 use crate::fs::posix::io_error_to_posix;
@@ -23,11 +24,373 @@ use crate::fs::posix::io_error_to_posix;
 // Read surface
 // ---------------------------------------------------------------------------
 
+/// Result of a non-blocking Linux regular-file open probe.
+#[cfg(target_os = "linux")]
+pub(crate) enum NonBlockingOpen {
+    /// Regular file opened without blocking on disk or FIFO open.
+    Regular { file: std::fs::File, size: u64 },
+    /// Definitive cached VFS error (`EISDIR`, `ENOENT`, `EACCES`, `ENOTDIR`, `ELOOP`, `ENAMETOOLONG`).
+    Err(PosixError),
+    /// Dcache miss, non-regular inode (FIFO/device/socket), or unsupported kernel:
+    /// punt to the dirty I/O pool.
+    Punt,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) enum NonBlockingOpen {
+    Regular { file: std::fs::File, size: u64 },
+    Err(PosixError),
+    Punt,
+}
+
+/// Result of a non-blocking Linux whole-file read attempt.
+pub(crate) enum NonBlockingReadFile {
+    /// Full file read (or definitive error) completed inline without blocking.
+    Done(Result<TrackedBinVec, PosixError>),
+    /// Opened a regular file and read `partial` bytes before hitting `EAGAIN`/`EOPNOTSUPP`;
+    /// finish on the dirty I/O pool without re-opening.
+    Continue {
+        file: std::fs::File,
+        partial: TrackedBinVec,
+    },
+    /// Dcache miss, non-regular inode (FIFO/device/socket), or unsupported kernel:
+    /// open and read on the dirty I/O pool.
+    Punt,
+}
+
+/// Probes `path` on Linux without blocking the scheduler or touching FIFO open semantics:
+///
+/// 1. `openat2(CWD, path, O_PATH | O_CLOEXEC, RESOLVE_CACHED)` never invokes `f_op->open`
+///    and returns `EAGAIN` immediately on any dcache miss.
+/// 2. `statx(&path_fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, TYPE | SIZE)` rejects
+///    directories (`EISDIR`) inline and punts any non-regular inode (FIFO, socket, device)
+///    to the dirty I/O pool before any `O_RDONLY` open occurs.
+/// 3. Reopens the pinned regular-file inode through `/proc/self/fd/<fd>` (eliminating
+///    path-replacement TOCTOU races with FIFOs) and verifies `fstat` is still `S_ISREG`.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_open_regular_nonblocking(path: &Path) -> NonBlockingOpen {
+    use std::os::fd::AsRawFd;
+
+    use rustix::fs::{
+        AtFlags, CWD, FileType as OsFileType, Mode, OFlags, ResolveFlags, StatxFlags,
+    };
+    use rustix::io::Errno;
+
+    use crate::fs::posix::rustix_errno_to_posix;
+
+    if path.as_os_str().is_empty() {
+        return NonBlockingOpen::Err(PosixError::Enoent);
+    }
+
+    let path_fd = match rustix::fs::openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::CACHED,
+    ) {
+        Ok(fd) => fd,
+        Err(
+            err @ (Errno::NOENT | Errno::NOTDIR | Errno::ACCESS | Errno::NAMETOOLONG | Errno::LOOP),
+        ) => return NonBlockingOpen::Err(rustix_errno_to_posix(err)),
+        Err(_) => return NonBlockingOpen::Punt,
+    };
+
+    let stx = match rustix::fs::statx(
+        &path_fd,
+        c"",
+        AtFlags::EMPTY_PATH | AtFlags::STATX_DONT_SYNC,
+        StatxFlags::TYPE | StatxFlags::SIZE,
+    ) {
+        Ok(stx) => stx,
+        Err(_) => return NonBlockingOpen::Punt,
+    };
+    if (stx.stx_mask & StatxFlags::TYPE.bits()) == 0 {
+        return NonBlockingOpen::Punt;
+    }
+    match OsFileType::from_raw_mode(u32::from(stx.stx_mode)) {
+        OsFileType::Directory => return NonBlockingOpen::Err(PosixError::Eisdir),
+        OsFileType::RegularFile => {}
+        _ => return NonBlockingOpen::Punt,
+    }
+
+    // Reopen the pinned regular-file inode via `/proc/self/fd/<fd>` without heap allocation.
+    let mut proc_buf = [0u8; 32];
+    let prefix = b"/proc/self/fd/";
+    proc_buf[..prefix.len()].copy_from_slice(prefix);
+    let mut fd_num = path_fd.as_raw_fd();
+    if fd_num < 0 {
+        return NonBlockingOpen::Punt;
+    }
+    let mut digits = [0u8; 16];
+    let mut dlen = 0usize;
+    if fd_num == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while fd_num > 0 {
+            digits[dlen] = b'0' + (fd_num % 10) as u8;
+            fd_num /= 10;
+            dlen += 1;
+        }
+        digits[..dlen].reverse();
+    }
+    let total_len = prefix.len() + dlen;
+    proc_buf[prefix.len()..total_len].copy_from_slice(&digits[..dlen]);
+    let proc_path = &proc_buf[..total_len];
+
+    let file_fd = match rustix::fs::openat2(
+        CWD,
+        proc_path,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(_) => return NonBlockingOpen::Punt,
+    };
+    drop(path_fd);
+
+    let st = match rustix::fs::fstat(&file_fd) {
+        Ok(st) => st,
+        Err(_) => return NonBlockingOpen::Punt,
+    };
+    if OsFileType::from_raw_mode(st.st_mode) != OsFileType::RegularFile {
+        return NonBlockingOpen::Punt;
+    }
+    let size = if (stx.stx_mask & StatxFlags::SIZE.bits()) != 0 {
+        stx.stx_size
+    } else {
+        st.st_size.max(0) as u64
+    };
+    NonBlockingOpen::Regular {
+        file: std::fs::File::from(file_fd),
+        size,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn try_open_regular_nonblocking(_path: &Path) -> NonBlockingOpen {
+    NonBlockingOpen::Punt
+}
+
+/// Attempts a full non-blocking Linux regular-file read via `openat2(RESOLVE_CACHED)`
+/// + `statx` + `preadv2(RWF_NOWAIT)` directly into a `TrackedBinVec`.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_read_file_nonblocking(path: &Path, max_bytes: usize) -> NonBlockingReadFile {
+    use rustix::io::{Errno, ReadWriteFlags};
+
+    use crate::fs::posix::rustix_errno_to_posix;
+
+    let (file, size) = match try_open_regular_nonblocking(path) {
+        NonBlockingOpen::Regular { file, size } => (file, size),
+        NonBlockingOpen::Err(e) => return NonBlockingReadFile::Done(Err(e)),
+        NonBlockingOpen::Punt => return NonBlockingReadFile::Punt,
+    };
+    if size > max_bytes as u64 {
+        return NonBlockingReadFile::Done(Err(PosixError::Enomem));
+    }
+    let initial_cap = usize::try_from(size).unwrap_or(0).min(max_bytes);
+    if !check_tracked_bin_quota(initial_cap) {
+        return NonBlockingReadFile::Done(Err(PosixError::Enomem));
+    }
+    let mut buf = alloc_tracked_bin_vec(&[], initial_cap);
+    let mut offset = 0usize;
+
+    loop {
+        if offset > max_bytes {
+            return NonBlockingReadFile::Done(Err(PosixError::Enomem));
+        }
+        let hint_left = initial_cap.saturating_sub(offset);
+        if hint_left > 0 {
+            let chunk = hint_left.min(max_bytes.saturating_add(1).saturating_sub(offset));
+            buf.resize(offset + chunk, 0);
+            let res = rustix::io::preadv2(
+                &file,
+                &mut [std::io::IoSliceMut::new(&mut buf[offset..])],
+                offset as u64,
+                ReadWriteFlags::NOWAIT,
+            );
+            match res {
+                Ok(0) => {
+                    buf.truncate(offset);
+                    return NonBlockingReadFile::Done(Ok(buf));
+                }
+                Ok(n) => {
+                    offset += n;
+                    buf.truncate(offset);
+                    if offset > max_bytes {
+                        return NonBlockingReadFile::Done(Err(PosixError::Enomem));
+                    }
+                }
+                Err(Errno::INTR) => {
+                    buf.truncate(offset);
+                }
+                Err(Errno::AGAIN | Errno::OPNOTSUPP | Errno::NOSYS) => {
+                    buf.truncate(offset);
+                    return NonBlockingReadFile::Continue { file, partial: buf };
+                }
+                Err(err) => {
+                    return NonBlockingReadFile::Done(Err(rustix_errno_to_posix(err)));
+                }
+            }
+        } else {
+            // Probe EOF with a stack buffer so exact-size regular files never
+            // reallocate `buf` (preserving zero-copy `TrackedBinBox::from(buf)`).
+            let mut probe = [0u8; 64];
+            let res = rustix::io::preadv2(
+                &file,
+                &mut [std::io::IoSliceMut::new(&mut probe)],
+                offset as u64,
+                ReadWriteFlags::NOWAIT,
+            );
+            match res {
+                Ok(0) => return NonBlockingReadFile::Done(Ok(buf)),
+                Ok(n) => {
+                    if offset.saturating_add(n) > max_bytes {
+                        return NonBlockingReadFile::Done(Err(PosixError::Enomem));
+                    }
+                    if buf.len().saturating_add(n) > buf.capacity() && !check_tracked_bin_quota(n) {
+                        return NonBlockingReadFile::Done(Err(PosixError::Enomem));
+                    }
+                    buf.extend_from_slice(&probe[..n]);
+                    offset += n;
+                    // File grew past `stx_size` or is a 0-size virtual regular file (e.g. `/proc`):
+                    // read remaining chunks in 64 KiB steps.
+                    let remaining_limit = max_bytes.saturating_add(1).saturating_sub(offset);
+                    if remaining_limit == 0 {
+                        return NonBlockingReadFile::Done(Err(PosixError::Enomem));
+                    }
+                    let grow = remaining_limit.min(64 * 1024);
+                    buf.resize(offset + grow, 0);
+                    match rustix::io::preadv2(
+                        &file,
+                        &mut [std::io::IoSliceMut::new(&mut buf[offset..])],
+                        offset as u64,
+                        ReadWriteFlags::NOWAIT,
+                    ) {
+                        Ok(0) => {
+                            buf.truncate(offset);
+                            return NonBlockingReadFile::Done(Ok(buf));
+                        }
+                        Ok(more) => {
+                            offset += more;
+                            buf.truncate(offset);
+                            if offset > max_bytes {
+                                return NonBlockingReadFile::Done(Err(PosixError::Enomem));
+                            }
+                        }
+                        Err(Errno::INTR) => {
+                            buf.truncate(offset);
+                        }
+                        Err(Errno::AGAIN | Errno::OPNOTSUPP | Errno::NOSYS) => {
+                            buf.truncate(offset);
+                            return NonBlockingReadFile::Continue { file, partial: buf };
+                        }
+                        Err(err) => {
+                            return NonBlockingReadFile::Done(Err(rustix_errno_to_posix(err)));
+                        }
+                    }
+                }
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN | Errno::OPNOTSUPP | Errno::NOSYS) => {
+                    return NonBlockingReadFile::Continue { file, partial: buf };
+                }
+                Err(err) => {
+                    return NonBlockingReadFile::Done(Err(rustix_errno_to_posix(err)));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn try_read_file_nonblocking(_path: &Path, _max_bytes: usize) -> NonBlockingReadFile {
+    NonBlockingReadFile::Punt
+}
+
+#[inline]
+fn check_tracked_bin_quota(bytes: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let allowed = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+        acct.enforce_binary_bytes(bytes)
+    });
+    if allowed.is_some() {
+        dreamvm_core_heap::quota::flush_thread_pending_reservations();
+    }
+    allowed != Some(false)
+}
+
+/// Finishes reading an already-opened regular `file` starting after `partial` bytes
+/// into the same `TrackedBinVec` on a dirty worker.
+pub(crate) fn finish_read_file_handle_tracked(
+    mut file: std::fs::File,
+    mut buf: TrackedBinVec,
+    max_bytes: usize,
+) -> Result<TrackedBinVec, PosixError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if buf.len() > max_bytes {
+        return Err(PosixError::Enomem);
+    }
+    if !buf.is_empty() {
+        file.seek(SeekFrom::Start(buf.len() as u64))
+            .map_err(|e| io_error_to_posix(&e))?;
+    }
+    let remaining = (max_bytes - buf.len()) as u64;
+    let limit = remaining.saturating_add(1);
+    let mut reader = file.take(limit);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|e| io_error_to_posix(&e))?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > max_bytes {
+            return Err(PosixError::Enomem);
+        }
+        if buf.len().saturating_add(n) > buf.capacity() && !check_tracked_bin_quota(n) {
+            return Err(PosixError::Enomem);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+/// Read the full contents of `path` directly into a `TrackedBinVec`, rejecting files
+/// larger than `max_bytes` with [`PosixError::Enomem`].
+pub(crate) fn read_file_bounded_tracked(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<TrackedBinVec, PosixError> {
+    let file = std::fs::File::open(path).map_err(|e| io_error_to_posix(&e))?;
+    let initial_cap = match file.metadata() {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(PosixError::Eisdir);
+            }
+            if meta.is_file() && meta.len() > max_bytes as u64 {
+                return Err(PosixError::Enomem);
+            }
+            usize::try_from(meta.len()).unwrap_or(0).min(max_bytes)
+        }
+        Err(_) => 0,
+    };
+    if !check_tracked_bin_quota(initial_cap) {
+        return Err(PosixError::Enomem);
+    }
+    let buf = alloc_tracked_bin_vec(&[], initial_cap);
+    finish_read_file_handle_tracked(file, buf, max_bytes)
+}
+
 /// Read the full contents of `path`, rejecting files larger than `max_bytes`
 /// with [`PosixError::Enomem`] before materializing more than `max_bytes + 1`
 /// bytes.
 ///
 /// Reference: `prim_file:read_file/1` -> `prim_file_nif.c:efile_readfile`.
+#[cfg(any(not(unix), test))]
 pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PosixError> {
     let file = std::fs::File::open(path).map_err(|e| io_error_to_posix(&e))?;
     read_file_handle_bounded(file, max_bytes)

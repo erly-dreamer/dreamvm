@@ -1025,6 +1025,13 @@ impl IncidentRegistry {
     }
 }
 
+/// Number of `32 B` slots materialized per lazy `FlightRing` chunk (`256 × 32 B == 8 KiB`).
+///
+/// Materializing chunks on demand avoids faulting the entire `2 MiB` (`65,536` slots)
+/// ring during short VM boots while preserving wait-free `O(1)` indexing and full
+/// `65,536`-slot retention once active.
+const FLIGHT_CHUNK_SLOTS: usize = 256;
+
 fn alloc_flight_slots(cap: usize) -> Box<[AtomicFlightSlot]> {
     let mut slots = Vec::with_capacity(cap);
     slots.resize_with(cap, || AtomicFlightSlot {
@@ -1042,12 +1049,16 @@ fn alloc_flight_slots(cap: usize) -> Box<[AtomicFlightSlot]> {
 ///
 /// Per-scheduler rings (`DEFAULT_SCHED_FLIGHT_RING_SLOTS = 65,536` -> `2 MiB`) use
 /// wait-free single-writer [`Self::record_local`] with a scheduler-owned `u64` cursor
-/// (`0` atomic RMWs, `0` locks, `0` heap allocations after initialization) and lazy
-/// backing-slice materialization so offline schedulers consume `0 B`. Multi-writer
-/// [`Self::record`] / [`Self::record_with_reason`] serialize slot publication via
-/// `shared_write_lock` so wrapped writers never tear payload words.
+/// (`0` atomic RMWs, `0` locks, `0` heap allocations once chunks are warm) and lazy
+/// `8 KiB`-chunk materialization so offline schedulers consume `0 B` and short boots
+/// fault only the chunks they actually write. Multi-writer [`Self::record`] /
+/// [`Self::record_with_reason`] serialize slot publication via `shared_write_lock` so
+/// wrapped writers never tear payload words.
 pub struct FlightRing {
-    slots: OnceLock<Box<[AtomicFlightSlot]>>,
+    chunks: Box<[OnceLock<Box<[AtomicFlightSlot]>>]>,
+    chunk_shift: u32,
+    chunk_mask: usize,
+    chunk_len: usize,
     mask: usize,
     write_seq: AtomicU64,
     first_ts_ns: AtomicU64,
@@ -1069,8 +1080,15 @@ impl FlightRing {
     #[must_use]
     pub fn with_capacity_pow2(capacity: usize) -> Self {
         let cap = capacity.next_power_of_two().max(16);
+        let chunk_len = cap.min(FLIGHT_CHUNK_SLOTS);
+        let chunk_count = cap / chunk_len;
+        let mut chunks = Vec::with_capacity(chunk_count);
+        chunks.resize_with(chunk_count, OnceLock::new);
         Self {
-            slots: OnceLock::new(),
+            chunks: chunks.into_boxed_slice(),
+            chunk_shift: chunk_len.trailing_zeros(),
+            chunk_mask: chunk_len - 1,
+            chunk_len,
             mask: cap - 1,
             write_seq: AtomicU64::new(1),
             first_ts_ns: AtomicU64::new(0),
@@ -1086,11 +1104,19 @@ impl FlightRing {
     }
 
     #[inline(always)]
-    fn ensure_slots(&self) -> &[AtomicFlightSlot] {
-        self.slots.get_or_init(|| alloc_flight_slots(self.mask + 1))
+    fn slot_at(&self, index: usize) -> &AtomicFlightSlot {
+        let masked = index & self.mask;
+        let chunk_idx = masked >> self.chunk_shift;
+        let chunk = self.chunks[chunk_idx].get_or_init(|| alloc_flight_slots(self.chunk_len));
+        &chunk[masked & self.chunk_mask]
     }
 
-    /// Single-writer scheduler-local append (`0` `LOCK XADD` atomic RMWs, `0` locks, `0` allocs).
+    #[cfg(test)]
+    fn materialized_chunk_count(&self) -> usize {
+        self.chunks.iter().filter(|c| c.get().is_some()).count()
+    }
+
+    /// Single-writer scheduler-local append (`0` `LOCK XADD` atomic RMWs, `0` locks, `0` allocs once warm).
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_local(
@@ -1107,7 +1133,7 @@ impl FlightRing {
     ) -> u64 {
         let seq = *local_seq;
         *local_seq = seq.wrapping_add(1);
-        let slots = self.ensure_slots();
+        let slot = self.slot_at(seq as usize);
         let packed = (FlightEvent {
             seq,
             actor_pid,
@@ -1118,7 +1144,6 @@ impl FlightRing {
             home_tag: FlightEvent::pack_home_and_reason(home_tag, reason),
         })
         .pack_words();
-        let slot = &slots[(seq as usize) & self.mask];
         slot.words[0].store(0, Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Release);
         slot.words[1].store(packed[1], Ordering::Relaxed);
@@ -1172,12 +1197,12 @@ impl FlightRing {
         reductions: u32,
         peer_or_aux: u64,
     ) -> u64 {
-        let slots = self.ensure_slots();
         let _guard = self
             .shared_write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
+        let slot = self.slot_at(seq as usize);
         let packed = (FlightEvent {
             seq,
             actor_pid,
@@ -1188,7 +1213,6 @@ impl FlightRing {
             home_tag: FlightEvent::pack_home_and_reason(home_tag, reason),
         })
         .pack_words();
-        let slot = &slots[(seq as usize) & self.mask];
         slot.words[0].store(0, Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Release);
         slot.words[1].store(packed[1], Ordering::Relaxed);
@@ -1217,24 +1241,26 @@ impl FlightRing {
     /// A slot can be missed if a writer is publishing or replacing it.
     #[must_use]
     pub fn snapshot(&self) -> Vec<FlightEvent> {
-        let Some(slots) = self.slots.get() else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(slots.len().min(1024));
-        for slot in &**slots {
-            let s1 = slot.words[0].load(Ordering::Acquire);
-            if s1 == 0 {
+        let mut out = Vec::new();
+        for chunk_cell in &*self.chunks {
+            let Some(slots) = chunk_cell.get() else {
                 continue;
-            }
-            let w1 = slot.words[1].load(Ordering::Relaxed);
-            let w2 = slot.words[2].load(Ordering::Relaxed);
-            let w3 = slot.words[3].load(Ordering::Relaxed);
-            core::sync::atomic::fence(Ordering::Acquire);
-            let s2 = slot.words[0].load(Ordering::Relaxed);
-            if s1 == s2 {
-                let ev = FlightEvent::unpack_words([s1, w1, w2, w3]);
-                if ev.kind != FlightKind::Empty {
-                    out.push(ev);
+            };
+            for slot in &**slots {
+                let s1 = slot.words[0].load(Ordering::Acquire);
+                if s1 == 0 {
+                    continue;
+                }
+                let w1 = slot.words[1].load(Ordering::Relaxed);
+                let w2 = slot.words[2].load(Ordering::Relaxed);
+                let w3 = slot.words[3].load(Ordering::Relaxed);
+                core::sync::atomic::fence(Ordering::Acquire);
+                let s2 = slot.words[0].load(Ordering::Relaxed);
+                if s1 == s2 {
+                    let ev = FlightEvent::unpack_words([s1, w1, w2, w3]);
+                    if ev.kind != FlightKind::Empty {
+                        out.push(ev);
+                    }
                 }
             }
         }
@@ -1834,10 +1860,41 @@ mod tests {
         ring.record(0, sender, 0, FlightKind::Send, 0, victim.0);
         ring.record(0, sender, 0, FlightKind::SchedOut, 0, 0);
         // Model a reserved slot whose publication the snapshot misses.
-        ring.ensure_slots()[1].words[0].store(0, Ordering::Relaxed);
+        ring.slot_at(1).words[0].store(0, Ordering::Relaxed);
         let snapshot = ring.extract_incident(victim);
         assert!(snapshot.recent_senders.is_empty());
         assert!(snapshot.recent_senders_status.is_inconclusive());
+    }
+
+    #[test]
+    fn flight_ring_materializes_chunks_lazily_on_write() {
+        let ring = FlightRing::with_capacity_pow2(DEFAULT_SCHED_FLIGHT_RING_SLOTS);
+        assert_eq!(ring.capacity(), DEFAULT_SCHED_FLIGHT_RING_SLOTS);
+        assert_eq!(ring.materialized_chunk_count(), 0);
+        assert!(ring.snapshot().is_empty());
+        assert_eq!(ring.materialized_chunk_count(), 0);
+
+        let pid = RawWord::local_pid(0, 0, 1);
+        let mut local_seq = 1u64;
+        for _ in 0..10 {
+            ring.record_local(
+                &mut local_seq,
+                0,
+                pid,
+                0,
+                DescheduleReason::None,
+                FlightKind::SchedOut,
+                1,
+                0,
+                100,
+            );
+        }
+        assert_eq!(
+            ring.materialized_chunk_count(),
+            1,
+            "10 events must materialize only one 8 KiB chunk, not all 2 MiB"
+        );
+        assert_eq!(ring.snapshot().len(), 10);
     }
 
     #[test]

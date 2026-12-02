@@ -1116,3 +1116,247 @@ fn core_file_otp29_native_name_decoding_and_normalization_match_otp() {
     });
     set_native_name_encoding(None);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_regular_file_open_read_file_and_close_run_inline_with_zero_dirty_threads() {
+    use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+    use dreamvm_nif::typed_bif::register_dirty_bif_waker;
+
+    fn dirty_thread_count() -> usize {
+        let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("comm"))
+                    .is_ok_and(|comm| comm.trim().starts_with("dream-typed-dir"))
+            })
+            .count()
+    }
+
+    assert_eq!(
+        dirty_thread_count(),
+        0,
+        "fresh test process must have 0 dream-typed-dir threads before file ops"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cached_inline.bin");
+    let payload: Vec<u8> = (0..4096).map(|i| (i % 239) as u8).collect();
+    std::fs::write(&path, &payload).expect("write fixture");
+    // Prime OS dcache and page cache once.
+    let _ = std::fs::read(&path);
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = EtsRegistry::new();
+    let resources = Arc::new(SharedColdResourceTable::new());
+    let _guard = register_dirty_bif_waker(
+        resources.table_id(),
+        Arc::clone(&atoms),
+        Arc::clone(&resources),
+        Arc::new(|_| true),
+        Arc::default(),
+    );
+
+    let pid = RawWord::pid(7, 0);
+    let mut owner = RegionOwner::with_capacity(4096, 64);
+    let reg = Arc::new(CoreFileRegistry::new());
+    let mut native_path = path.as_os_str().as_bytes().to_vec();
+    native_path.push(0);
+
+    with_core_file_registry(reg, || {
+        // 1. `prim_file:read_file_nif/1` with `can_park = false` (JIT fast probe)
+        //    must finish inline directly into a RefcBin without spawning a dirty thread.
+        let read_file_slot = CoreFileBifRegistry::resolve_by_names("prim_file", "read_file_nif", 1)
+            .expect("read_file_nif/1");
+        let (rf_res, _) = owner
+            .with_bif_ctx(|ctx| {
+                ctx.can_park = false;
+                let path_w = alloc_binary_raw(&mut ctx.heap, &native_path);
+                let args = [ctx.brand_raw(path_w)];
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
+                cenv.resources = &resources;
+                let ret = CoreFileBifRegistry::call(read_file_slot, &mut cenv, &args);
+                if ret.is_cold_outcome() {
+                    None
+                } else {
+                    Some(ret.into_result().expect("ok tuple").raw())
+                }
+            })
+            .expect("bif ctx");
+        if let Some(tup) = rf_res {
+            assert_eq!(owner.young[tup.ptr_index() + 1], RawWord::atom(ATOM_OK));
+            let bin_w = owner.young[tup.ptr_index() + 2];
+            let read = TurnRead::new(
+                [&owner.young[..owner.young_top], &[], &[], &[]],
+                &owner.bins,
+            );
+            let view = read_binary(&read, read.brand(bin_w)).expect("read_file binary");
+            let bytes: &[u8] = match &view {
+                dreamvm_core_heap::binary::BinView::Borrowed(s) => s,
+                dreamvm_core_heap::binary::BinView::Inline { buf, len } => {
+                    &buf[..usize::from(*len)]
+                }
+                dreamvm_core_heap::binary::BinView::Owned(v) => v.as_slice(),
+            };
+            assert_eq!(bytes, payload.as_slice());
+            assert_eq!(
+                dirty_thread_count(),
+                0,
+                "inline read_file_nif must spawn 0 dream-typed-dir threads"
+            );
+        }
+
+        // 2. `prim_file:open_nif/2` + `prim_file:close_nif/1` for a read-only regular file
+        //    with `can_park = false` must complete inline with 0 dirty threads.
+        let open_slot =
+            CoreFileBifRegistry::resolve_by_names("prim_file", "open_nif", 2).expect("open_nif/2");
+        let close_slot = CoreFileBifRegistry::resolve_by_names("prim_file", "close_nif", 1)
+            .expect("close_nif/1");
+        let (open_res, _) = owner
+            .with_bif_ctx(|ctx| {
+                ctx.can_park = false;
+                let path_w = alloc_binary_raw(&mut ctx.heap, &native_path);
+                let modes_w = alloc_atom_list(ctx, &atoms, &["read", "binary"]);
+                let args = [ctx.brand_raw(path_w), ctx.brand_raw(modes_w)];
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
+                cenv.resources = &resources;
+                let ret = CoreFileBifRegistry::call(open_slot, &mut cenv, &args);
+                if ret.is_cold_outcome() {
+                    None
+                } else {
+                    Some(ret.into_result().expect("open ok").raw())
+                }
+            })
+            .expect("bif ctx");
+        if let Some(tup) = open_res {
+            assert_eq!(owner.young[tup.ptr_index() + 1], RawWord::atom(ATOM_OK));
+            let handle_w = owner.young[tup.ptr_index() + 2];
+            let (close_res, _) = owner
+                .with_bif_ctx(|ctx| {
+                    ctx.can_park = false;
+                    let args = [ctx.brand_raw(handle_w)];
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
+                    cenv.resources = &resources;
+                    let ret = CoreFileBifRegistry::call(close_slot, &mut cenv, &args);
+                    if ret.is_cold_outcome() {
+                        None
+                    } else {
+                        Some(ret.into_result().expect("close ok").raw())
+                    }
+                })
+                .expect("bif ctx");
+            assert_eq!(
+                close_res,
+                Some(RawWord::atom(ATOM_OK)),
+                "read-only regular close_nif must run inline without parking"
+            );
+            assert_eq!(
+                dirty_thread_count(),
+                0,
+                "inline read-only open_nif + close_nif must spawn 0 dream-typed-dir threads"
+            );
+        }
+    });
+}
+
+#[test]
+fn fast_probe_can_park_false_without_dirty_waker_declines_cleanly_instead_of_panicking() {
+    use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
+    use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("no_waker_probe.bin");
+    std::fs::write(&path, b"probe-bytes").expect("write fixture");
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = EtsRegistry::new();
+    // Deliberately do NOT register `register_dirty_bif_waker` on `resources`
+    // (simulating `SimCluster` / `SandboxedIsolate` with `PreopenDir` under JIT).
+    let resources = Arc::new(SharedColdResourceTable::new());
+    let pid = RawWord::pid(9, 0);
+    let mut owner = RegionOwner::with_capacity(2048, 64);
+    let reg = Arc::new(CoreFileRegistry::new());
+    #[cfg(unix)]
+    let native_path = {
+        let mut v = path.as_os_str().as_bytes().to_vec();
+        v.push(0);
+        v
+    };
+    #[cfg(not(unix))]
+    let native_path = path.to_string_lossy().as_bytes().to_vec();
+
+    with_core_file_registry(reg, || {
+        let open_slot =
+            CoreFileBifRegistry::resolve_by_names("prim_file", "open_nif", 2).expect("open_nif/2");
+        let sync_slot =
+            CoreFileBifRegistry::resolve_by_names("prim_file", "sync_nif", 2).expect("sync_nif/2");
+        let truncate_slot = CoreFileBifRegistry::resolve_by_names("prim_file", "truncate_nif", 1)
+            .expect("truncate_nif/1");
+        let pread_slot = CoreFileBifRegistry::resolve_by_names("prim_file", "pread_nif", 3)
+            .expect("pread_nif/3");
+
+        // Open read+write so `open_nif` goes through `run_dirty_job` inline (`can_park = true`)
+        // and creates a `Host` handle with `write_access = true`.
+        let (handle_w, _) = owner
+            .with_bif_ctx(|ctx| {
+                let path_w = alloc_binary_raw(&mut ctx.heap, &native_path);
+                let modes_w = alloc_atom_list(ctx, &atoms, &["read", "write", "binary"]);
+                let args = [ctx.brand_raw(path_w), ctx.brand_raw(modes_w)];
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
+                cenv.resources = &resources;
+                let tup = CoreFileBifRegistry::call(open_slot, &mut cenv, &args)
+                    .into_result()
+                    .expect("open rw")
+                    .raw();
+                ctx.heap.young[tup.ptr_index() + 2]
+            })
+            .expect("open ctx");
+
+        // With `can_park = false`, `sync_nif` and `truncate_nif` must decline cleanly
+        // (`BifColdOutcome::NotHandled`) and `pread_nif` must either complete inline from
+        // page cache or decline cleanly without panicking.
+        owner
+            .with_bif_ctx(|ctx| {
+                ctx.can_park = false;
+                let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
+                cenv.resources = &resources;
+                let sync_args = [
+                    cenv.ctx.brand_raw(handle_w),
+                    cenv.ctx.brand_raw(RawWord::small(0)),
+                ];
+                let r1 = CoreFileBifRegistry::call(sync_slot, &mut cenv, &sync_args);
+                assert!(r1.is_cold_outcome());
+                assert!(matches!(
+                    take_pending_cold_outcome().as_deref(),
+                    Some(BifColdOutcome::NotHandled)
+                ));
+
+                let trunc_args = [cenv.ctx.brand_raw(handle_w)];
+                let r2 = CoreFileBifRegistry::call(truncate_slot, &mut cenv, &trunc_args);
+                assert!(r2.is_cold_outcome());
+                assert!(matches!(
+                    take_pending_cold_outcome().as_deref(),
+                    Some(BifColdOutcome::NotHandled)
+                ));
+
+                let pread_args = [
+                    cenv.ctx.brand_raw(handle_w),
+                    cenv.ctx.brand_raw(RawWord::small(0)),
+                    cenv.ctx.brand_raw(RawWord::small(5)),
+                ];
+                let r3 = CoreFileBifRegistry::call(pread_slot, &mut cenv, &pread_args);
+                if r3.is_cold_outcome() {
+                    assert!(matches!(
+                        take_pending_cold_outcome().as_deref(),
+                        Some(BifColdOutcome::NotHandled)
+                    ));
+                } else {
+                    assert!(r3.into_result().is_ok());
+                }
+            })
+            .expect("probe ctx");
+    });
+}

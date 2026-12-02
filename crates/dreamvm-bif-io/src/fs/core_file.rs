@@ -34,12 +34,15 @@ use dreamvm_core_bif::{
     BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
 };
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary, read_binary_bytes_any_offset};
+use dreamvm_core_heap::binary::{
+    ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw, read_binary,
+    read_binary_bytes_any_offset,
+};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
     read_cold_handle_in_heap,
 };
-use dreamvm_core_heap::region::HeapMut;
+use dreamvm_core_heap::region::{HeapMut, TrackedBinBox, TrackedBinVec};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_FLOAT, HDR_SUBTAG_MASK, HDR_TUPLE,
     NIL_RAW, RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_MASK, TAG_SMALL, TAG_TUPLE,
@@ -791,6 +794,11 @@ pub struct CoreFileResource {
     handle_id: OnceLock<ColdHandleId>,
     read_access: bool,
     write_access: bool,
+    /// True when the backing OS descriptor was verified to be a regular file
+    /// (`S_ISREG`) at open time. Read-only regular files close inline without
+    /// a dirty I/O pool round-trip; writable files, FIFOs, devices, and unknown
+    /// fds continue closing on the dirty I/O pool.
+    is_regular: bool,
     /// Set once the kernel refuses a transfer that must not wait (a
     /// filesystem or device without `RWF_NOWAIT`), so later transfers go
     /// straight to the dirty I/O pool.
@@ -807,6 +815,7 @@ impl CoreFileResource {
         owners: Arc<Mutex<HashMap<u64, Vec<ColdHandleId>>>>,
         read_access: bool,
         write_access: bool,
+        is_regular: bool,
     ) -> Self {
         Self {
             inner: Mutex::new(Some(backing)),
@@ -817,9 +826,18 @@ impl CoreFileResource {
             handle_id: OnceLock::new(),
             read_access,
             write_access,
+            is_regular,
             waits_always: AtomicBool::new(false),
             counters: CoreFileCounters::default(),
         }
+    }
+
+    fn is_host_backing(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(guard.as_ref(), Some(CoreFileBacking::Host(_)))
     }
 
     /// Returns the owning process PID recorded when the file was opened.
@@ -1131,6 +1149,17 @@ impl CoreFileRegistry {
         read_access: bool,
         write_access: bool,
     ) -> ColdRef {
+        self.insert_backing_with_kind(backing, owner_pid, read_access, write_access, false)
+    }
+
+    fn insert_backing_with_kind(
+        &self,
+        backing: CoreFileBacking,
+        owner_pid: RawWord,
+        read_access: bool,
+        write_access: bool,
+        is_regular: bool,
+    ) -> ColdRef {
         self.open_count.fetch_add(1, Ordering::Relaxed);
         self.total_opened.fetch_add(1, Ordering::Relaxed);
         let cold = self
@@ -1142,6 +1171,7 @@ impl CoreFileRegistry {
                 Arc::clone(&self.owners),
                 read_access,
                 write_access,
+                is_regular,
             ));
         if let Some(res) = self.get_file(cold.id()) {
             let _ = res.handle_id.set(cold.id());
@@ -2756,7 +2786,15 @@ fn bundle_fallback(
     Err(host_err)
 }
 
+#[cfg(not(unix))]
 fn open_os_file_direct(path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
+    open_os_file_direct_with_kind(path, modes).map(|(file, _)| file)
+}
+
+fn open_os_file_direct_with_kind(
+    path: &Path,
+    modes: CoreOpenModes,
+) -> Result<(File, bool), PosixError> {
     if path.as_os_str().is_empty() {
         return Err(PosixError::Enoent);
     }
@@ -2766,7 +2804,10 @@ fn open_os_file_direct(path: &Path, modes: CoreOpenModes) -> Result<File, PosixE
             let mut opts = OpenOptions::new();
             opts.read(true)
                 .custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32);
-            return opts.open(path).map_err(|e| io_error_to_posix(&e));
+            return opts
+                .open(path)
+                .map(|f| (f, false))
+                .map_err(|e| io_error_to_posix(&e));
         }
     }
     let mut opts = OpenOptions::new();
@@ -2791,15 +2832,18 @@ fn open_os_file_direct(path: &Path, modes: CoreOpenModes) -> Result<File, PosixE
         opts.custom_flags(rustix::fs::OFlags::SYNC.bits() as i32);
     }
     let file = opts.open(path).map_err(|e| io_error_to_posix(&e))?;
+    let mut is_regular = false;
     if !modes.directory
         && !modes.skip_type_check
         && let Ok(meta) = file.metadata()
-        && meta.is_dir()
     {
-        drop(file);
-        return Err(PosixError::Eisdir);
+        if meta.is_dir() {
+            drop(file);
+            return Err(PosixError::Eisdir);
+        }
+        is_regular = meta.is_file();
     }
-    Ok(file)
+    Ok((file, is_regular))
 }
 
 // ---------------------------------------------------------------------------
@@ -2953,6 +2997,8 @@ enum Cached<T, Back = T> {
     Done(Result<T, PosixError>),
     /// The rest would wait; this job moves it over a duplicate descriptor.
     Wait(Box<dyn FnOnce() -> Result<T, PosixError> + Send>),
+    /// Caller cannot park (`!can_park` JIT fast probe); decline to synchronized retry.
+    Decline,
     /// Not a host file; in-memory backings never wait. Hands the
     /// transfer's input back.
     NotHost(Back),
@@ -2969,6 +3015,7 @@ enum Cached<T, Back = T> {
 fn transfer_cached<T: Send + 'static>(
     res: &CoreFileResource,
     mut acc: T,
+    can_park: bool,
     mut step: impl FnMut(&File, &mut T) -> std::io::Result<bool>,
     rest: impl FnOnce(&File, T) -> Result<T, PosixError> + Send + 'static,
 ) -> Cached<T> {
@@ -2993,6 +3040,9 @@ fn transfer_cached<T: Send + 'static>(
                 Err(e) => return Cached::Done(Err(io_error_to_posix(&e))),
             }
         }
+    }
+    if !can_park {
+        return Cached::Decline;
     }
     match file.try_clone() {
         Ok(dup) => Cached::Wait(Box::new(move || rest(&dup, acc))),
@@ -3071,21 +3121,68 @@ fn write_step(
 
 /// A read of `size` bytes from `offset` (the file position when `None`),
 /// tried without waiting on the disk first.
-fn read_cached(res: &CoreFileResource, offset: Option<u64>, size: usize) -> Cached<Vec<u8>> {
-    transfer_cached(
-        res,
-        Vec::with_capacity(size.min(64 * 1024)),
-        move |file, buf| read_step(file, offset, size, buf),
-        move |file, mut buf| {
+///
+/// When `can_park` is `false` (JIT fast-BIF probe) and a relative-position read
+/// hits `EAGAIN` after reading partial bytes, the file position is rewound so
+/// declining to synchronized dispatch loses no data.
+fn read_cached(
+    res: &CoreFileResource,
+    offset: Option<u64>,
+    size: usize,
+    can_park: bool,
+) -> Cached<Vec<u8>> {
+    let guard = res
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(CoreFileBacking::Host(file)) = guard.as_ref() else {
+        return Cached::NotHost(Vec::new());
+    };
+    let mut buf = Vec::with_capacity(size.min(64 * 1024));
+    if !res.waits_always.load(Ordering::Relaxed) {
+        loop {
+            match read_step(file, offset, size, &mut buf) {
+                Ok(true) => return Cached::Done(Ok(buf)),
+                Ok(false) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                    res.waits_always.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(e) => return Cached::Done(Err(io_error_to_posix(&e))),
+            }
+        }
+    }
+    if !can_park {
+        if offset.is_none() && !buf.is_empty() {
+            let mut file_ref = file;
+            let _ = file_ref.seek(SeekFrom::Current(-(buf.len() as i64)));
+        }
+        return Cached::Decline;
+    }
+    match file.try_clone() {
+        Ok(dup) => Cached::Wait(Box::new(move || {
             let left = size - buf.len();
             let rest = match offset {
-                None => read_host(file, left)?,
-                Some(off) => pread_host(file, off.saturating_add(buf.len() as u64), left)?,
+                None => read_host(&dup, left)?,
+                Some(off) => pread_host(&dup, off.saturating_add(buf.len() as u64), left)?,
             };
             buf.extend_from_slice(&rest);
             Ok(buf)
-        },
-    )
+        })),
+        Err(_) => {
+            let left = size - buf.len();
+            let res = match offset {
+                None => read_host(file, left),
+                Some(off) => pread_host(file, off.saturating_add(buf.len() as u64), left),
+            };
+            Cached::Done(res.map(|rest| {
+                buf.extend_from_slice(&rest);
+                buf
+            }))
+        }
+    }
 }
 
 /// A write of `data` at `offset` (the file position when `None`), tried
@@ -3098,6 +3195,7 @@ fn write_cached(
     let attempt = transfer_cached(
         res,
         (data, 0usize),
+        true,
         move |file, (data, written)| write_step(file, offset, data, written),
         move |file, (data, written)| {
             let left = &data[written..];
@@ -3111,6 +3209,7 @@ fn write_cached(
     match attempt {
         Cached::Done(result) => Cached::Done(result.map(|(_, written)| written)),
         Cached::Wait(job) => Cached::Wait(Box::new(move || job().map(|(_, written)| written))),
+        Cached::Decline => Cached::Decline,
         Cached::NotHost((data, _)) => Cached::NotHost(data),
     }
 }
@@ -3441,17 +3540,38 @@ pub fn cbif_prim_file_open_nif_2<'ctx, 'call, 'vm>(
     };
     let reg = file_registry_from_env(env);
     match open_file_without_host(&reg, &path, modes) {
-        Some(opened) => reply_open(env, modes, opened),
-        None => run_dirty_job(
-            env,
-            args,
-            TypedDirtySchedule::Io,
-            move || {
-                let opened = open_os_file_direct(&path, modes);
-                (path, modes, opened)
-            },
-            finish_host_open,
-        ),
+        Some(opened) => reply_open(env, modes, opened, false),
+        None => {
+            if modes.read
+                && !modes.write
+                && !modes.append
+                && !modes.exclusive
+                && !modes.directory
+                && !modes.sync
+                && !modes.skip_type_check
+            {
+                match fs_ops::try_open_regular_nonblocking(&path) {
+                    fs_ops::NonBlockingOpen::Regular { file, .. } => {
+                        return reply_open(env, modes, Ok(CoreFileBacking::Host(file)), true);
+                    }
+                    fs_ops::NonBlockingOpen::Err(posix) => {
+                        let opened = bundle_fallback(&reg, &path, modes, Err(posix));
+                        return reply_open(env, modes, opened, false);
+                    }
+                    fs_ops::NonBlockingOpen::Punt => {}
+                }
+            }
+            run_dirty_job(
+                env,
+                args,
+                TypedDirtySchedule::Io,
+                move || {
+                    let opened = open_os_file_direct_with_kind(&path, modes);
+                    (path, modes, opened)
+                },
+                finish_host_open,
+            )
+        }
     }
 }
 
@@ -3460,11 +3580,12 @@ pub fn cbif_prim_file_open_nif_2<'ctx, 'call, 'vm>(
 fn finish_host_open<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
-    (path, modes, opened): (PathBuf, CoreOpenModes, Result<File, PosixError>),
+    (path, modes, opened): (PathBuf, CoreOpenModes, Result<(File, bool), PosixError>),
 ) -> BifRet<'call> {
     let reg = file_registry_from_env(env);
-    let opened = bundle_fallback(&reg, &path, modes, opened);
-    reply_open(env, modes, opened)
+    let is_regular = opened.as_ref().is_ok_and(|(_, is_reg)| *is_reg);
+    let opened = bundle_fallback(&reg, &path, modes, opened.map(|(file, _)| file));
+    reply_open(env, modes, opened, is_regular)
 }
 
 /// `{ok, Handle}`, registering the opened backing to the caller, or
@@ -3473,11 +3594,18 @@ fn reply_open<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     modes: CoreOpenModes,
     opened: Result<CoreFileBacking, PosixError>,
+    is_regular: bool,
 ) -> BifRet<'call> {
     match opened {
         Ok(backing) => {
             let reg = file_registry_from_env(env);
-            let cold = reg.insert_backing(backing, env.self_pid, modes.read, modes.write);
+            let cold = reg.insert_backing_with_kind(
+                backing,
+                env.self_pid,
+                modes.read,
+                modes.write,
+                is_regular,
+            );
             let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             alloc_ok_tuple(env.ctx, handle_w)
         }
@@ -3510,12 +3638,20 @@ pub fn cbif_prim_file_close_1<'ctx, 'call, 'vm>(
     let Some(res) = reg.get_file(id) else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
+    let inline_close = !res.write_access && res.is_regular;
+    if !inline_close && res.is_host_backing() && !env.can_park() {
+        return dreamvm_core_bif::yielding::decline_call();
+    }
     let backing = res.take_backing();
     drop(res);
     let _ = reg.retire_file(id);
     match backing {
-        // Closing a host descriptor can wait on the filesystem (a flush to a
-        // network filesystem, say).
+        Some(CoreFileBacking::Host(file)) if inline_close => {
+            drop(file);
+            BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+        }
+        // Closing a writable handle, FIFO, device, or unknown descriptor can
+        // wait on the filesystem (a flush to a network filesystem, say).
         Some(CoreFileBacking::Host(file)) => run_dirty_job(
             env,
             args,
@@ -3554,11 +3690,19 @@ pub fn cbif_prim_file_read_2<'ctx, 'call, 'vm>(
         Ok(s) => s as usize,
         Err(ret) => return ret,
     };
-    match (size > 0 && res.read_access).then(|| read_cached(&res, None, size)) {
+    let can_park = env.can_park();
+    if !can_park
+        && (!res.is_regular || res.waits_always.load(Ordering::Relaxed))
+        && res.is_host_backing()
+    {
+        return dreamvm_core_bif::yielding::decline_call();
+    }
+    match (size > 0 && res.read_access).then(|| read_cached(&res, None, size, can_park)) {
         Some(Cached::Done(result)) => reply_host_read(env, &res, result),
         Some(Cached::Wait(job)) => {
             run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_read)
         }
+        Some(Cached::Decline) => dreamvm_core_bif::yielding::decline_call(),
         Some(Cached::NotHost(_)) | None => {
             let result = do_read_handle(&res, size);
             reply_read(env, result)
@@ -3587,6 +3731,7 @@ pub fn cbif_prim_file_write_2<'ctx, 'call, 'vm>(
         Cached::Wait(job) => {
             run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_write)
         }
+        Cached::Decline => dreamvm_core_bif::yielding::decline_call(),
         Cached::NotHost(data) => {
             let result = do_write_handle(&res, &data);
             reply_write(env, result)
@@ -3618,11 +3763,19 @@ pub fn cbif_prim_file_pread_3<'ctx, 'call, 'vm>(
         (Err(a), Err(b)) => return if b.is_err() { b } else { a },
         (Err(ret), _) | (_, Err(ret)) => return ret,
     };
-    match (size > 0).then(|| read_cached(&res, Some(off), size)) {
+    let can_park = env.can_park();
+    if !can_park
+        && (!res.is_regular || res.waits_always.load(Ordering::Relaxed))
+        && res.is_host_backing()
+    {
+        return dreamvm_core_bif::yielding::decline_call();
+    }
+    match (size > 0).then(|| read_cached(&res, Some(off), size, can_park)) {
         Some(Cached::Done(result)) => reply_host_read(env, &res, result),
         Some(Cached::Wait(job)) => {
             run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_read)
         }
+        Some(Cached::Decline) => dreamvm_core_bif::yielding::decline_call(),
         Some(Cached::NotHost(_)) | None => {
             let result = do_pread_handle(&res, off, size);
             reply_read(env, result)
@@ -3661,6 +3814,7 @@ pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
         Cached::Wait(job) => {
             run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_write)
         }
+        Cached::Decline => dreamvm_core_bif::yielding::decline_call(),
         Cached::NotHost(data) => {
             let result = do_pwrite_handle(&res, off, &data);
             reply_write(env, result)
@@ -3776,15 +3930,20 @@ pub fn cbif_prim_file_sync_nif_2<'ctx, 'call, 'vm>(
             Some(CoreFileBacking::Immutable(_) | CoreFileBacking::MemFs { .. }) => {
                 return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
             }
-            Some(CoreFileBacking::Host(file)) => match file.try_clone() {
-                Ok(dup) => dup,
-                // Without a duplicate the sync runs here, waiting if it must.
-                Err(_) => {
-                    let synced = sync(file);
-                    drop(guard);
-                    return reply_write(env, synced);
+            Some(CoreFileBacking::Host(file)) => {
+                if !env.can_park() {
+                    return dreamvm_core_bif::yielding::decline_call();
                 }
-            },
+                match file.try_clone() {
+                    Ok(dup) => dup,
+                    // Without a duplicate the sync runs here, waiting if it must.
+                    Err(_) => {
+                        let synced = sync(file);
+                        drop(guard);
+                        return reply_write(env, synced);
+                    }
+                }
+            }
         }
     };
     run_dirty_job(
@@ -3844,6 +4003,9 @@ pub fn cbif_prim_file_truncate_1<'ctx, 'call, 'vm>(
     };
     if !res.write_access {
         return alloc_error_atom(env.ctx, env.atoms, "eacces");
+    }
+    if !env.can_park() {
+        return dreamvm_core_bif::yielding::decline_call();
     }
     let Ok(file) = file.try_clone() else {
         let result = truncate_host(file);
@@ -4141,9 +4303,11 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
     };
     // Both reads are positional, so a record that would wait is read again
     // whole on the dirty I/O pool.
+    let can_park = env.can_park();
     let attempt = transfer_cached(
         &res,
         (Vec::new(), None),
+        can_park,
         move |file, (reads, out): &mut IpreadDone| {
             reads.clear();
             let mut waits = None;
@@ -4190,6 +4354,7 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
         Cached::Wait(job) => {
             run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_ipread)
         }
+        Cached::Decline => dreamvm_core_bif::yielding::decline_call(),
         Cached::NotHost(_) => {
             let result = ipread(off, max_sz, |offset, size| {
                 do_pread_handle(&res, offset, size)
@@ -5417,8 +5582,10 @@ pub fn cbif_prim_file_set_cwd_1<'ctx, 'call, 'vm>(
     }
 }
 
-/// Reads a whole file the way [`read_file_without_host`] routes it: on the
-/// dirty I/O pool when it is a host path, which can wait on the filesystem.
+/// Reads a whole file the way [`read_file_without_host`] routes it: on Linux,
+/// tries the non-blocking regular-file fast path (`openat2(RESOLVE_CACHED)` +
+/// `statx` + `preadv2(RWF_NOWAIT)`) inline first and hands any uncached tail or
+/// non-regular path (FIFO/device) to the dirty I/O pool.
 fn read_file_reply<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5427,17 +5594,27 @@ fn read_file_reply<'call>(
     let reg = file_registry_from_env(env);
     match read_file_without_host(&reg, &path) {
         Some(result) => reply_read_file(env, args, result),
-        None => run_dirty_job(
-            env,
-            args,
-            TypedDirtySchedule::Io,
-            move || fs_ops::read_file_bounded(&path, MAX_FILE_IO_BYTES),
-            reply_read_file,
-        ),
+        None => match fs_ops::try_read_file_nonblocking(&path, MAX_FILE_IO_BYTES) {
+            fs_ops::NonBlockingReadFile::Done(result) => reply_read_file_tracked(env, args, result),
+            fs_ops::NonBlockingReadFile::Continue { file, partial } => run_dirty_job(
+                env,
+                args,
+                TypedDirtySchedule::Io,
+                move || fs_ops::finish_read_file_handle_tracked(file, partial, MAX_FILE_IO_BYTES),
+                reply_read_file_tracked,
+            ),
+            fs_ops::NonBlockingReadFile::Punt => run_dirty_job(
+                env,
+                args,
+                TypedDirtySchedule::Io,
+                move || fs_ops::read_file_bounded_tracked(&path, MAX_FILE_IO_BYTES),
+                reply_read_file_tracked,
+            ),
+        },
     }
 }
 
-/// `{ok, Data}` or `{error, Reason}` for a whole-file read.
+/// `{ok, Data}` or `{error, Reason}` for a whole-file read from a `Vec<u8>`.
 fn reply_read_file<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -5446,6 +5623,26 @@ fn reply_read_file<'call>(
     match result {
         Ok(bytes) => {
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+            alloc_ok_tuple(env.ctx, bin)
+        }
+        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+    }
+}
+
+/// `{ok, Data}` or `{error, Reason}` adopting a `TrackedBinVec` directly into a
+/// `RefcBin` when `len > 64` (avoiding a second full `memcpy`).
+fn reply_read_file_tracked<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    result: Result<TrackedBinVec, PosixError>,
+) -> BifRet<'call> {
+    match result {
+        Ok(bytes) => {
+            let bin = if bytes.len() <= ON_HEAP_BIN_LIMIT {
+                alloc_binary_raw(&mut env.ctx.heap, &bytes)
+            } else {
+                alloc_shared_refc_bin_raw(&mut env.ctx.heap, Arc::new(TrackedBinBox::from(bytes)))
+            };
             alloc_ok_tuple(env.ctx, bin)
         }
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
@@ -5635,8 +5832,10 @@ macro_rules! declare_core_file_bifs {
     };
 }
 
-// These start a dirty I/O job for a host file, so they run only through
-// synchronized dispatch.
+// Only write operations that may make partial disk progress before hitting
+// `EAGAIN` remain excluded from the JIT fast-BIF probe; read, open, close, and
+// metadata NIFs run directly on the JIT fast path and decline via
+// `env.can_park()` only when they actually need to park on a dirty job.
 macro_rules! parks_caller {
     ($(($name:expr, $arity:expr)),* $(,)?) => {
         $(
@@ -5651,28 +5850,7 @@ macro_rules! parks_caller {
     };
 }
 
-parks_caller!(
-    ("open_nif", 2),
-    ("close_nif", 1),
-    ("delayed_close_nif", 1),
-    ("read_nif", 2),
-    ("write_nif", 2),
-    ("pread_nif", 3),
-    ("pwrite_nif", 3),
-    ("sync_nif", 2),
-    ("truncate_nif", 1),
-    ("read_info_nif", 2),
-    ("list_dir_nif", 1),
-    ("read_file_nif", 1),
-    ("ipread_s32bu_p32bu_nif", 3),
-    ("list_dir", 1),
-    ("list_dir_all", 1),
-    ("read_file", 1),
-    ("read_file_info", 1),
-    ("read_file_info", 2),
-    ("read_link_info", 1),
-    ("read_link_info", 2),
-);
+parks_caller!(("write_nif", 2), ("pwrite_nif", 3));
 
 declare_core_file_bifs!(
     // Private OTP 29 prim_file NIFs
@@ -6842,5 +7020,156 @@ mod tests {
         assert_eq!(fs.read_all(Path::new("/moved.txt")).unwrap(), b"new-ext");
         drop(res2);
         drop(cold2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_nonblocking_probe_handles_regular_files_dirs_and_preserves_fifo_enxio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Regular files (small <= 64B and large > 64B) succeed inline once in dcache/page cache.
+        let small = dir.path().join("small.txt");
+        let large = dir.path().join("large.bin");
+        let empty = dir.path().join("empty.bin");
+        let large_payload: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&small, b"hello-inline").expect("write small");
+        std::fs::write(&large, &large_payload).expect("write large");
+        std::fs::write(&empty, b"").expect("write empty");
+        // Warm dcache/page cache once.
+        let _ = std::fs::read(&small);
+        let _ = std::fs::read(&large);
+        let _ = std::fs::read(&empty);
+
+        match fs_ops::try_read_file_nonblocking(&small, MAX_FILE_IO_BYTES) {
+            fs_ops::NonBlockingReadFile::Done(Ok(buf)) => assert_eq!(&*buf, b"hello-inline"),
+            fs_ops::NonBlockingReadFile::Continue { file, partial } => {
+                let buf = fs_ops::finish_read_file_handle_tracked(file, partial, MAX_FILE_IO_BYTES)
+                    .expect("finish small");
+                assert_eq!(&*buf, b"hello-inline");
+            }
+            fs_ops::NonBlockingReadFile::Done(Err(e)) => panic!("unexpected err: {e:?}"),
+            fs_ops::NonBlockingReadFile::Punt => {
+                // Acceptable on kernels without RESOLVE_CACHED; dirty path covers it.
+            }
+        }
+        match fs_ops::try_read_file_nonblocking(&large, MAX_FILE_IO_BYTES) {
+            fs_ops::NonBlockingReadFile::Done(Ok(buf)) => {
+                assert_eq!(&*buf, large_payload.as_slice());
+            }
+            fs_ops::NonBlockingReadFile::Continue { file, partial } => {
+                let buf = fs_ops::finish_read_file_handle_tracked(file, partial, MAX_FILE_IO_BYTES)
+                    .expect("finish large");
+                assert_eq!(&*buf, large_payload.as_slice());
+            }
+            fs_ops::NonBlockingReadFile::Done(Err(e)) => panic!("unexpected err: {e:?}"),
+            fs_ops::NonBlockingReadFile::Punt => {}
+        }
+        match fs_ops::try_read_file_nonblocking(&empty, MAX_FILE_IO_BYTES) {
+            fs_ops::NonBlockingReadFile::Done(Ok(buf)) => assert!(buf.is_empty()),
+            fs_ops::NonBlockingReadFile::Continue { file, partial } => {
+                let buf = fs_ops::finish_read_file_handle_tracked(file, partial, MAX_FILE_IO_BYTES)
+                    .expect("finish empty");
+                assert!(buf.is_empty());
+            }
+            fs_ops::NonBlockingReadFile::Done(Err(e)) => panic!("unexpected err: {e:?}"),
+            fs_ops::NonBlockingReadFile::Punt => {}
+        }
+
+        // Directory returns EISDIR inline (or Punt on kernels without RESOLVE_CACHED).
+        match fs_ops::try_open_regular_nonblocking(dir.path()) {
+            fs_ops::NonBlockingOpen::Err(PosixError::Eisdir) | fs_ops::NonBlockingOpen::Punt => {}
+            fs_ops::NonBlockingOpen::Regular { .. } => {
+                panic!("directory must never open as regular file");
+            }
+            fs_ops::NonBlockingOpen::Err(other) => {
+                panic!("expected Eisdir on directory, got {other:?}");
+            }
+        }
+
+        // CRITICAL FIFO INVARIANT: probing a FIFO with `openat2(O_PATH, RESOLVE_CACHED)`
+        // + `statx` must punt without blocking and must NEVER transiently bump `f_pipe->readers`
+        // (a concurrent `open(fifo, O_WRONLY | O_NONBLOCK)` must keep seeing `ENXIO`).
+        let fifo = dir.path().join("probe.fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("mkfifoat");
+        // Warm dcache for the FIFO inode.
+        let _ = std::fs::metadata(&fifo);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let fifo_bg = fifo.clone();
+        let writer_probe = std::thread::spawn(move || {
+            let mut spurious_opens = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) {
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+                    .open(&fifo_bg)
+                {
+                    Ok(_) => spurious_opens += 1,
+                    Err(e) => {
+                        assert_eq!(
+                            e.raw_os_error(),
+                            Some(libc::ENXIO),
+                            "writer open on readerless FIFO must see ENXIO, got {e:?}"
+                        );
+                    }
+                }
+            }
+            spurious_opens
+        });
+        for _ in 0..2_000 {
+            assert!(
+                matches!(
+                    fs_ops::try_open_regular_nonblocking(&fifo),
+                    fs_ops::NonBlockingOpen::Punt
+                ),
+                "FIFO must always punt to dirty I/O pool"
+            );
+            assert!(
+                matches!(
+                    fs_ops::try_read_file_nonblocking(&fifo, MAX_FILE_IO_BYTES),
+                    fs_ops::NonBlockingReadFile::Punt
+                ),
+                "FIFO read_file must always punt to dirty I/O pool"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            writer_probe.join().expect("writer probe"),
+            0,
+            "O_PATH+statx probe must never bump f_pipe->readers"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_nonblocking_read_file_reads_zero_size_proc_file() {
+        // `/proc/self/stat` reports `S_ISREG` with `stx_size == 0` while yielding live bytes.
+        let path = Path::new("/proc/self/stat");
+        if !path.exists() {
+            return;
+        }
+        match fs_ops::try_read_file_nonblocking(path, MAX_FILE_IO_BYTES) {
+            fs_ops::NonBlockingReadFile::Done(Ok(buf)) => {
+                assert!(
+                    !buf.is_empty(),
+                    "/proc/self/stat must yield non-empty bytes despite stx_size == 0"
+                );
+            }
+            fs_ops::NonBlockingReadFile::Continue { file, partial } => {
+                let buf = fs_ops::finish_read_file_handle_tracked(file, partial, MAX_FILE_IO_BYTES)
+                    .expect("finish /proc/self/stat");
+                assert!(!buf.is_empty());
+            }
+            fs_ops::NonBlockingReadFile::Punt => {}
+            fs_ops::NonBlockingReadFile::Done(Err(e)) => {
+                panic!("unexpected error reading /proc/self/stat: {e:?}");
+            }
+        }
     }
 }

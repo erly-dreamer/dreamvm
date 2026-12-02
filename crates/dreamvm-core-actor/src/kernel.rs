@@ -2381,6 +2381,10 @@ pub struct SchedulerShardDir {
     /// `has_spawns`, as control work does.
     immigrants: Mutex<Vec<crate::Actor>>,
     next_timer_wheel_deadline_ms: AtomicU64,
+    /// Number of local actors currently parked on `AwaitDirty` (`DIRTY_NIF_WAIT_TRAP`)
+    /// on this scheduler shard, so only shards with a parked dirty waiter spin before
+    /// sleeping on `doorbell`.
+    dirty_waiters: AtomicU32,
     worker_started: AtomicBool,
     lazy_spawner: std::sync::OnceLock<Arc<dyn Fn(u16) + Send + Sync>>,
     pub doorbell: SchedulerDoorbell,
@@ -2732,6 +2736,7 @@ impl SchedulerShardDir {
             control: Mutex::new(Vec::new()),
             immigrants: Mutex::new(Vec::new()),
             next_timer_wheel_deadline_ms: AtomicU64::new(u64::MAX),
+            dirty_waiters: AtomicU32::new(0),
             worker_started: AtomicBool::new(false),
             lazy_spawner: std::sync::OnceLock::new(),
             doorbell: SchedulerDoorbell::new(),
@@ -2745,6 +2750,29 @@ impl SchedulerShardDir {
         self.worker_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    /// Increments the count of local actors parked on `AwaitDirty` on this shard.
+    #[inline(always)]
+    pub fn inc_dirty_waiters(&self) {
+        self.dirty_waiters.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Decrements the count of local actors parked on `AwaitDirty` on this shard.
+    #[inline(always)]
+    pub fn dec_dirty_waiters(&self) {
+        let _ = self
+            .dirty_waiters
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    /// Number of local actors currently parked on `AwaitDirty` on this shard.
+    #[inline(always)]
+    #[must_use]
+    pub fn dirty_waiters(&self) -> u32 {
+        self.dirty_waiters.load(Ordering::Relaxed)
     }
 
     /// Whether this shard's OS worker thread has been started.
@@ -6667,6 +6695,9 @@ pub fn fold_signal_into_actor(
                     actor.hot.status,
                     ActorStatus::WaitingRecv | ActorStatus::WaitingTimer | ActorStatus::Suspended
                 ) {
+                if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+                    cold.parked_on_dirty_nif = false;
+                }
                 actor.wake_from_park()
             } else {
                 actor

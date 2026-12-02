@@ -166,8 +166,9 @@ struct IndexedZipEntry {
     mode: u32,
     expected_crc32: u32,
     crc_slot: u32,
+    local_header_offset: u64,
     is_dir: bool,
-    stored_range: Option<(usize, usize)>,
+    is_stored: bool,
 }
 
 impl IndexedZipEntry {
@@ -182,6 +183,228 @@ impl IndexedZipEntry {
             mode: self.mode,
         }
     }
+}
+
+struct CentralDirEntry<'a> {
+    name: &'a str,
+    is_dir: bool,
+    size: u64,
+    compressed_size: u64,
+    expected_crc32: u32,
+    unix_mode: Option<u32>,
+    is_stored: bool,
+    local_header_offset: u64,
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice = bytes.get(off..off + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let slice = bytes.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+/// Parses ONLY the trailing ZIP Central Directory from `blob` without touching
+/// local file headers scattered across the archive payload.
+///
+/// Returns `None` if the archive uses an uncommon encoding (e.g. non-UTF-8
+/// CP437 filenames) so the caller can fall back to `zip::ZipArchive`.
+fn parse_central_directory_entries(blob: &[u8]) -> Option<Vec<CentralDirEntry<'_>>> {
+    const EOCD_SIG: u32 = 0x0605_4b50;
+    const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
+    const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+    const CD_ENTRY_SIG: u32 = 0x0201_4b50;
+    const EOCD_MIN_LEN: usize = 22;
+    const MAX_COMMENT_LEN: usize = 0xFFFF;
+
+    if blob.len() < EOCD_MIN_LEN {
+        return None;
+    }
+    let min_pos = blob.len().saturating_sub(EOCD_MIN_LEN + MAX_COMMENT_LEN);
+    let mut eocd_pos = None;
+    for pos in (min_pos..=blob.len() - EOCD_MIN_LEN).rev() {
+        if read_u32_le(blob, pos) == Some(EOCD_SIG) {
+            let comment_len = usize::from(read_u16_le(blob, pos + 20)?);
+            if pos + EOCD_MIN_LEN + comment_len == blob.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd_pos = eocd_pos?;
+
+    let mut total_entries = u64::from(read_u16_le(blob, eocd_pos + 10)?);
+    let mut cd_size = u64::from(read_u32_le(blob, eocd_pos + 12)?);
+    let mut cd_offset = u64::from(read_u32_le(blob, eocd_pos + 16)?);
+    let mut cd_end_marker = eocd_pos as u64;
+
+    if eocd_pos >= 20 && read_u32_le(blob, eocd_pos - 20) == Some(ZIP64_LOCATOR_SIG) {
+        let loc_pos = eocd_pos - 20;
+        let z64_off = usize::try_from(read_u64_le(blob, loc_pos + 8)?).ok()?;
+        if read_u32_le(blob, z64_off) != Some(ZIP64_EOCD_SIG) {
+            return None;
+        }
+        if total_entries == 0xFFFF {
+            total_entries = read_u64_le(blob, z64_off + 32)?;
+        }
+        if cd_size == 0xFFFF_FFFF {
+            cd_size = read_u64_le(blob, z64_off + 40)?;
+        }
+        if cd_offset == 0xFFFF_FFFF {
+            cd_offset = read_u64_le(blob, z64_off + 48)?;
+        }
+        cd_end_marker = z64_off as u64;
+    }
+
+    let entry_count = usize::try_from(total_entries).ok()?;
+    if entry_count > MAX_INDEX_ENTRIES {
+        return None;
+    }
+    let base_offset = cd_end_marker.checked_sub(cd_offset.checked_add(cd_size)?)?;
+    let mut pos = usize::try_from(base_offset.checked_add(cd_offset)?).ok()?;
+    let cd_end = pos.checked_add(usize::try_from(cd_size).ok()?)?;
+    if cd_end > blob.len() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        if pos + 46 > cd_end || read_u32_le(blob, pos) != Some(CD_ENTRY_SIG) {
+            return None;
+        }
+        let version_made_by = read_u16_le(blob, pos + 4)?;
+        let flags = read_u16_le(blob, pos + 8)?;
+        let compression = read_u16_le(blob, pos + 10)?;
+        let expected_crc32 = read_u32_le(blob, pos + 16)?;
+        let mut compressed_size = u64::from(read_u32_le(blob, pos + 20)?);
+        let mut size = u64::from(read_u32_le(blob, pos + 24)?);
+        let name_len = usize::from(read_u16_le(blob, pos + 28)?);
+        let extra_len = usize::from(read_u16_le(blob, pos + 30)?);
+        let comment_len = usize::from(read_u16_le(blob, pos + 32)?);
+        let external_attr = read_u32_le(blob, pos + 38)?;
+        let mut rel_local_off = u64::from(read_u32_le(blob, pos + 42)?);
+
+        let name_start = pos + 46;
+        let name_end = name_start.checked_add(name_len)?;
+        let extra_end = name_end.checked_add(extra_len)?;
+        let next_pos = extra_end.checked_add(comment_len)?;
+        if next_pos > cd_end {
+            return None;
+        }
+        let name = core::str::from_utf8(blob.get(name_start..name_end)?).ok()?;
+
+        if size == 0xFFFF_FFFF || compressed_size == 0xFFFF_FFFF || rel_local_off == 0xFFFF_FFFF {
+            let mut ep = name_end;
+            while ep + 4 <= extra_end {
+                let id = read_u16_le(blob, ep)?;
+                let sz = usize::from(read_u16_le(blob, ep + 2)?);
+                let field_start = ep + 4;
+                let field_end = field_start.checked_add(sz)?;
+                if field_end > extra_end {
+                    return None;
+                }
+                if id == 0x0001 {
+                    let mut fp = field_start;
+                    if size == 0xFFFF_FFFF {
+                        if fp + 8 > field_end {
+                            return None;
+                        }
+                        size = read_u64_le(blob, fp)?;
+                        fp += 8;
+                    }
+                    if compressed_size == 0xFFFF_FFFF {
+                        if fp + 8 > field_end {
+                            return None;
+                        }
+                        compressed_size = read_u64_le(blob, fp)?;
+                        fp += 8;
+                    }
+                    if rel_local_off == 0xFFFF_FFFF {
+                        if fp + 8 > field_end {
+                            return None;
+                        }
+                        rel_local_off = read_u64_le(blob, fp)?;
+                    }
+                    break;
+                }
+                ep = field_end;
+            }
+        }
+
+        let host_os = version_made_by >> 8;
+        let unix_mode = if host_os == 3 || host_os == 19 {
+            Some(external_attr >> 16)
+        } else {
+            None
+        };
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
+        let local_header_offset = base_offset.checked_add(rel_local_off)?;
+        // Stored (method 0), unencrypted (bit 0 clear), bounded size.
+        let is_stored = !is_dir
+            && compression == 0
+            && (flags & 0x1) == 0
+            && size <= MAX_ARCHIVE_ENTRY_BYTES
+            && compressed_size == size;
+
+        out.push(CentralDirEntry {
+            name,
+            is_dir,
+            size,
+            compressed_size,
+            expected_crc32,
+            unix_mode,
+            is_stored,
+            local_header_offset,
+        });
+        pos = next_pos;
+    }
+
+    Some(out)
+}
+
+/// Computes the byte slice of a `Stored` entry lazily from its local file
+/// header at `info.local_header_offset`, touching only that single header page.
+#[inline]
+fn resolve_stored_payload<'a>(
+    blob: &'a [u8],
+    info: &IndexedZipEntry,
+) -> Result<&'a [u8], &'static str> {
+    const LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
+    let off = usize::try_from(info.local_header_offset)
+        .map_err(|_| "invalid Zip archive: Invalid local file header")?;
+    if read_u32_le(blob, off) != Some(LOCAL_HEADER_SIG) {
+        return Err("invalid Zip archive: Invalid local file header");
+    }
+    let name_len = usize::from(
+        read_u16_le(blob, off + 26).ok_or("invalid Zip archive: Invalid local file header")?,
+    );
+    let extra_len = usize::from(
+        read_u16_le(blob, off + 28).ok_or("invalid Zip archive: Invalid local file header")?,
+    );
+    let start = off
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or("invalid Zip archive: Invalid local file header")?;
+    let byte_len =
+        usize::try_from(info.size).map_err(|_| "invalid Zip archive: Invalid local file header")?;
+    let end = start
+        .checked_add(byte_len)
+        .ok_or("invalid Zip archive: Invalid local file header")?;
+    blob.get(start..end)
+        .ok_or("invalid Zip archive: Invalid local file header")
 }
 
 /// Lock-free central-directory index built once per [`EmbeddedArchive`].
@@ -204,6 +427,118 @@ impl EmbeddedArchiveIndex {
                 )),
             ));
         }
+        if let Some(cd_entries) = parse_central_directory_entries(blob)
+            && cd_entries.len() == len
+        {
+            return Self::from_cd_entries(&cd_entries);
+        }
+        Self::from_zip_fallback(zip, blob)
+    }
+
+    fn from_cd_entries(
+        cd_entries: &[CentralDirEntry<'_>],
+    ) -> Result<Self, CachedEmbeddedArchiveError> {
+        let mut path_budget = MAX_INDEX_PATH_BYTES;
+        let mut entries: HashMap<Box<str>, IndexedZipEntry> =
+            HashMap::with_capacity(cd_entries.len());
+        let mut dir_modules: HashMap<Box<str>, HashMap<Box<str>, IndexedZipEntry>> = HashMap::new();
+        let mut dir_children_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut dir_stems_map: HashMap<String, Vec<Box<str>>> = HashMap::new();
+        let mut apps = BTreeSet::new();
+        let mut next_crc_slot: u32 = 0;
+
+        for entry in cd_entries {
+            let name = entry.name;
+            let is_dir = entry.is_dir;
+            let path = name.strip_suffix('/').unwrap_or(name);
+            let mut depth = 0;
+            if path.contains(['\\', '\0'])
+                || path.split('/').any(|part| {
+                    depth += 1;
+                    depth > MAX_INDEX_PATH_COMPONENTS || matches!(part, "" | "." | "..")
+                })
+            {
+                return Err(CachedEmbeddedArchiveError::layout(
+                    RuntimeArchiveError::InvalidPath(name.to_owned()),
+                ));
+            }
+            path_budget = path_budget.checked_sub(path.len() * depth).ok_or_else(|| {
+                CachedEmbeddedArchiveError::layout(RuntimeArchiveError::InvalidZip(
+                    "archive exceeds the 64 MiB index path budget".to_owned(),
+                ))
+            })?;
+            if let Some(previous) = entries.get(path) {
+                let error = if previous.is_dir == is_dir {
+                    RuntimeArchiveError::DuplicatePath(name.to_owned())
+                } else {
+                    RuntimeArchiveError::InvalidPath(path.to_owned())
+                };
+                return Err(CachedEmbeddedArchiveError::layout(error));
+            }
+            if !is_dir && dir_children_sets.contains_key(path) {
+                return Err(CachedEmbeddedArchiveError::layout(
+                    RuntimeArchiveError::InvalidPath(path.to_owned()),
+                ));
+            }
+            let size = if is_dir { 0 } else { entry.size };
+            let (type_bits, default_permissions) = if is_dir {
+                (0o040000, 0o755)
+            } else {
+                (0o100000, 0o644)
+            };
+            let unix_mode = entry.unix_mode.unwrap_or(default_permissions);
+            let unix_type = unix_mode & 0o170000;
+            if unix_type != 0 && unix_type != type_bits {
+                return Err(CachedEmbeddedArchiveError::layout(
+                    RuntimeArchiveError::NonRegularFile(name.to_owned()),
+                ));
+            }
+            let mode = type_bits | (unix_mode & 0o777);
+            let is_stored = entry.is_stored && entry.compressed_size == size;
+            let crc_slot = if is_stored {
+                let s = next_crc_slot;
+                next_crc_slot = next_crc_slot.saturating_add(1);
+                s
+            } else {
+                0
+            };
+            let info = IndexedZipEntry {
+                size,
+                mode,
+                expected_crc32: entry.expected_crc32,
+                crc_slot,
+                local_header_offset: entry.local_header_offset,
+                is_dir,
+                is_stored,
+            };
+            Self::insert_indexed_entry(
+                name,
+                path,
+                is_dir,
+                info,
+                &mut entries,
+                &mut dir_modules,
+                &mut dir_children_sets,
+                &mut dir_stems_map,
+                &mut apps,
+            )?;
+        }
+
+        Ok(Self::finish_index(
+            entries,
+            dir_modules,
+            dir_children_sets,
+            dir_stems_map,
+            apps,
+            next_crc_slot,
+        ))
+    }
+
+    fn from_zip_fallback(
+        zip: &mut CachedArchive,
+        blob: &[u8],
+    ) -> Result<Self, CachedEmbeddedArchiveError> {
+        let len = zip.len();
         let mut path_budget = MAX_INDEX_PATH_BYTES;
         let mut entries: HashMap<Box<str>, IndexedZipEntry> = HashMap::with_capacity(len);
         let mut dir_modules: HashMap<Box<str>, HashMap<Box<str>, IndexedZipEntry>> = HashMap::new();
@@ -228,7 +563,6 @@ impl EmbeddedArchiveIndex {
                     RuntimeArchiveError::InvalidPath(name.to_owned()),
                 ));
             }
-            // Each component can add an owned parent prefix to the tree.
             path_budget = path_budget.checked_sub(path.len() * depth).ok_or_else(|| {
                 CachedEmbeddedArchiveError::layout(RuntimeArchiveError::InvalidZip(
                     "archive exceeds the 64 MiB index path budget".to_owned(),
@@ -263,20 +597,16 @@ impl EmbeddedArchiveIndex {
                 ));
             }
             let mode = type_bits | (unix_mode & 0o777);
-            let stored_range = if !is_dir
+            let local_header_offset = file.header_start();
+            let is_stored = !is_dir
                 && file.compression() == zip::CompressionMethod::Stored
                 && size <= MAX_ARCHIVE_ENTRY_BYTES
                 && compressed_size == size
-            {
-                usize::try_from(file.data_start()).ok().and_then(|start| {
-                    let byte_len = usize::try_from(size).ok()?;
-                    let end = start.checked_add(byte_len)?;
-                    (end <= blob.len()).then_some((start, end))
-                })
-            } else {
-                None
-            };
-            let crc_slot = if stored_range.is_some() {
+                && usize::try_from(file.data_start())
+                    .ok()
+                    .and_then(|start| start.checked_add(usize::try_from(size).ok()?))
+                    .is_some_and(|end| end <= blob.len());
+            let crc_slot = if is_stored {
                 let s = next_crc_slot;
                 next_crc_slot = next_crc_slot.saturating_add(1);
                 s
@@ -288,62 +618,107 @@ impl EmbeddedArchiveIndex {
                 mode,
                 expected_crc32,
                 crc_slot,
+                local_header_offset,
                 is_dir,
-                stored_range,
+                is_stored,
             };
-            if is_dir {
-                dir_children_sets.entry(path.to_owned()).or_default();
-            }
-            let mut parent = String::new();
-            for part in path.split('/') {
-                if entries
-                    .get(parent.as_str())
-                    .is_some_and(|entry| !entry.is_dir)
-                {
-                    return Err(CachedEmbeddedArchiveError::layout(
-                        RuntimeArchiveError::InvalidPath(parent),
-                    ));
-                }
-                dir_children_sets
-                    .entry(parent.clone())
-                    .or_default()
-                    .insert(part.to_owned());
-                if !parent.is_empty() {
-                    parent.push('/');
-                }
-                parent.push_str(part);
-            }
-            entries.insert(path.into(), info);
+            Self::insert_indexed_entry(
+                name,
+                path,
+                is_dir,
+                info,
+                &mut entries,
+                &mut dir_modules,
+                &mut dir_children_sets,
+                &mut dir_stems_map,
+                &mut apps,
+            )?;
+        }
 
-            if !is_dir {
-                let (parent_dir, file_name) = match name.rsplit_once('/') {
-                    Some((d, f)) => (d, f),
-                    None => ("", name),
-                };
-                if let Some(stem) = file_name.strip_suffix(".beam")
-                    && !stem.is_empty()
-                {
-                    dir_modules
-                        .entry(parent_dir.into())
-                        .or_default()
-                        .insert(stem.into(), info);
-                    dir_stems_map
-                        .entry(parent_dir.to_owned())
-                        .or_default()
-                        .push(stem.into());
-                }
-            }
+        Ok(Self::finish_index(
+            entries,
+            dir_modules,
+            dir_children_sets,
+            dir_stems_map,
+            apps,
+            next_crc_slot,
+        ))
+    }
 
-            let mut parts = name.split('/');
-            if parts.next() == Some("lib")
-                && let Some(app) = parts.next()
-                && parts.next() == Some("ebin")
-                && parts.next().is_some()
+    #[allow(clippy::too_many_arguments)]
+    fn insert_indexed_entry(
+        name: &str,
+        path: &str,
+        is_dir: bool,
+        info: IndexedZipEntry,
+        entries: &mut HashMap<Box<str>, IndexedZipEntry>,
+        dir_modules: &mut HashMap<Box<str>, HashMap<Box<str>, IndexedZipEntry>>,
+        dir_children_sets: &mut BTreeMap<String, BTreeSet<String>>,
+        dir_stems_map: &mut HashMap<String, Vec<Box<str>>>,
+        apps: &mut BTreeSet<String>,
+    ) -> Result<(), CachedEmbeddedArchiveError> {
+        if is_dir {
+            dir_children_sets.entry(path.to_owned()).or_default();
+        }
+        let mut parent = String::new();
+        for part in path.split('/') {
+            if entries
+                .get(parent.as_str())
+                .is_some_and(|entry| !entry.is_dir)
             {
-                apps.insert(app.to_owned());
+                return Err(CachedEmbeddedArchiveError::layout(
+                    RuntimeArchiveError::InvalidPath(parent),
+                ));
+            }
+            dir_children_sets
+                .entry(parent.clone())
+                .or_default()
+                .insert(part.to_owned());
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(part);
+        }
+        entries.insert(path.into(), info);
+
+        if !is_dir {
+            let (parent_dir, file_name) = match name.rsplit_once('/') {
+                Some((d, f)) => (d, f),
+                None => ("", name),
+            };
+            if let Some(stem) = file_name.strip_suffix(".beam")
+                && !stem.is_empty()
+            {
+                dir_modules
+                    .entry(parent_dir.into())
+                    .or_default()
+                    .insert(stem.into(), info);
+                dir_stems_map
+                    .entry(parent_dir.to_owned())
+                    .or_default()
+                    .push(stem.into());
             }
         }
 
+        let mut parts = name.split('/');
+        if parts.next() == Some("lib")
+            && let Some(app) = parts.next()
+            && parts.next() == Some("ebin")
+            && parts.next().is_some()
+        {
+            apps.insert(app.to_owned());
+        }
+        Ok(())
+    }
+
+    fn finish_index(
+        entries: HashMap<Box<str>, IndexedZipEntry>,
+        dir_modules: HashMap<Box<str>, HashMap<Box<str>, IndexedZipEntry>>,
+        dir_children_sets: BTreeMap<String, BTreeSet<String>>,
+        dir_stems_map: HashMap<String, Vec<Box<str>>>,
+        apps: BTreeSet<String>,
+        next_crc_slot: u32,
+    ) -> Self {
         let dir_children = dir_children_sets
             .into_iter()
             .map(|(k, set)| {
@@ -366,14 +741,14 @@ impl EmbeddedArchiveIndex {
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
-        Ok(Self {
+        Self {
             entries,
             dir_modules,
             dir_children,
             dir_beam_stems,
             lib_ebin_apps,
             crc_states,
-        })
+        }
     }
 
     #[inline]
@@ -406,8 +781,13 @@ impl EmbeddedArchiveIndex {
         blob: &'a [u8],
         info: &IndexedZipEntry,
     ) -> Option<Result<&'a [u8], &'static str>> {
-        let (start, end) = info.stored_range?;
-        let slice = &blob[start..end];
+        if !info.is_stored {
+            return None;
+        }
+        let slice = match resolve_stored_payload(blob, info) {
+            Ok(slice) => slice,
+            Err(err) => return Some(Err(err)),
+        };
         let Some(slot) = self.crc_states.get(info.crc_slot as usize) else {
             return Some(Err("invalid Zip archive: Invalid checksum"));
         };
@@ -1620,13 +2000,50 @@ mod tests {
         let mut raw = make_zip(&[("lib/test/ebin/broken_hdr.beam", b"HEADER_TEST")]);
         // Corrupt the local file header signature at offset 0 while leaving the
         // central directory at the tail intact so `ZipArchive::new` succeeds and
-        // `by_index_raw(0)` fails inside `EmbeddedArchiveIndex::from_zip`.
+        // lazy local-header validation fails on read.
         raw[..4].copy_from_slice(b"BAD!");
         let archive = EmbeddedArchive::from_zip_bytes(raw, EMBEDDED_OTP_ROOT);
         let ebin = Path::new(EMBEDDED_OTP_ROOT).join("lib/test/ebin");
         let err = archive
             .resolve_module_bytes(&ebin, "broken_hdr")
             .expect_err("corrupt local header must surface InvalidArchive, not Ok(None)");
+        assert_eq!(err.kind, ModuleReadErrorKind::InvalidArchive);
+    }
+
+    #[test]
+    fn central_directory_index_computes_stored_offsets_lazily_without_touching_unread_headers() {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer
+            .start_file("lib/test/ebin/unread_corrupt.beam", opts)
+            .unwrap();
+        writer.write_all(b"UNREAD_PAYLOAD").unwrap();
+        writer
+            .start_file("lib/test/ebin/read_ok.beam", opts)
+            .unwrap();
+        writer.write_all(b"READ_OK_PAYLOAD").unwrap();
+        let mut raw = writer.finish().unwrap().into_inner();
+        // Corrupt ONLY the first entry's local file header at offset 0 while
+        // keeping the trailing Central Directory and second entry intact.
+        raw[..4].copy_from_slice(b"BAD!");
+
+        let archive = EmbeddedArchive::from_zip_bytes(raw, EMBEDDED_OTP_ROOT);
+        let ebin = Path::new(EMBEDDED_OTP_ROOT).join("lib/test/ebin");
+        // Reading the second entry succeeds without ever touching the first
+        // entry's local header during index construction.
+        assert_eq!(
+            archive
+                .resolve_module_bytes(&ebin, "read_ok")
+                .expect("reading healthy entry must not touch unread local headers")
+                .as_deref(),
+            Some(&b"READ_OK_PAYLOAD"[..])
+        );
+        // Opening the first entry validates its local header lazily and fails.
+        let err = archive
+            .resolve_module_bytes(&ebin, "unread_corrupt")
+            .expect_err("corrupt stored local header must fail lazily on open");
         assert_eq!(err.kind, ModuleReadErrorKind::InvalidArchive);
     }
 

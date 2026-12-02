@@ -1236,28 +1236,30 @@ fn cold_failure(
 struct RealTurnBifState {
     active: bool,
     suspended_for_guard: bool,
-    tick: u32,
-    last_slot: u32,
     has_last_slot: bool,
     last_counted_overrun: bool,
+    tick: u32,
+    last_slot: u32,
+    pending_extra_reds: u32,
 }
 
 impl RealTurnBifState {
     const INACTIVE: Self = Self {
         active: false,
         suspended_for_guard: false,
-        tick: 0,
-        last_slot: 0,
         has_last_slot: false,
         last_counted_overrun: false,
+        tick: 0,
+        last_slot: 0,
+        pending_extra_reds: 0,
     };
 }
 
 thread_local! {
+    /// Combined per-thread BIF turn sampling + pending extra-reduction state in a single
+    /// inline `Cell` so hot BIF calls avoid touching separate TLS slots.
     static REAL_TURN_BIF_STATE: core::cell::Cell<RealTurnBifState> =
         const { core::cell::Cell::new(RealTurnBifState::INACTIVE) };
-    static PENDING_BIF_EXTRA_REDS: core::cell::Cell<u32> =
-        const { core::cell::Cell::new(0) };
 }
 
 /// Safe hardware/monotonic clock for sampled `RealDriver` BIF calibration (`#![forbid(unsafe_code)]`).
@@ -1324,10 +1326,11 @@ pub fn enter_real_turn_bif_sampling(initial_tick: u32) -> RealTurnBifGuard {
         c.set(RealTurnBifState {
             active: true,
             suspended_for_guard: false,
-            tick: initial_tick,
-            last_slot: 0,
             has_last_slot: false,
             last_counted_overrun: false,
+            tick: initial_tick,
+            last_slot: 0,
+            pending_extra_reds: 0,
         });
         prev
     });
@@ -1402,7 +1405,11 @@ fn note_real_turn_sampled_overrun() {
 
 #[inline(always)]
 fn set_pending_bif_extra_reductions(extra: u32) {
-    PENDING_BIF_EXTRA_REDS.with(|c| c.set(extra));
+    REAL_TURN_BIF_STATE.with(|c| {
+        let mut st = c.get();
+        st.pending_extra_reds = extra;
+        c.set(st);
+    });
 }
 
 /// Emits a structured `dreamvm::fairness` warning with tailored actionable offloading guidance.
@@ -1485,7 +1492,12 @@ fn eval_core_bif_slot(
                 &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
             ),
         };
-        env.heap
+        let mut dirty_slot = env
+            .cold_suspended
+            .as_mut()
+            .and_then(|cold| cold.dirty_slot.take());
+        let res = env
+            .heap
             .with_bif_ctx(|ctx| -> (Option<Result<RawWord, CoreBifFailure>>, u32) {
                 let n = call_args.len().min(MAX_ARG);
                 let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
@@ -1500,6 +1512,7 @@ fn eval_core_bif_slot(
                     &wide_args
                 };
                 ctx.reductions_remaining = reductions_remaining;
+                ctx.dirty_slot = dirty_slot.take();
                 let mut cenv = CoreBifEnv {
                     ctx,
                     self_pid,
@@ -1517,6 +1530,7 @@ fn eval_core_bif_slot(
                 let sample_args = poll_real_turn_sample_args(slot);
                 let (ret, total_reds, counted_overrun, warn_opt) =
                     CoreBifRegistry::call_adaptive(slot, &mut cenv, arg_slice, sample_args);
+                dirty_slot = cenv.ctx.dirty_slot.take();
                 if counted_overrun {
                     note_real_turn_sampled_overrun();
                 }
@@ -1581,7 +1595,11 @@ fn eval_core_bif_slot(
                     Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
                 };
                 (mapped, total_reds)
-            })
+            });
+        if let Some(slot) = dirty_slot {
+            ensure_cold_state(env.cold_suspended).dirty_slot = Some(slot);
+        }
+        res
     };
 
     let mut heap_start = env.heap.young_top;
@@ -1786,13 +1804,23 @@ fn eval_core_bif_slot(
 /// Reductions beyond the first billed by the BIF call that just completed (`0` TLS writes when `0`).
 #[inline(always)]
 pub fn take_bif_extra_reductions() -> u32 {
-    PENDING_BIF_EXTRA_REDS.with(|c| {
-        let extra = c.get();
+    REAL_TURN_BIF_STATE.with(|c| {
+        let mut st = c.get();
+        let extra = st.pending_extra_reds;
         if extra != 0 {
-            c.set(0);
+            st.pending_extra_reds = 0;
+            c.set(st);
         }
         extra
     })
+}
+
+/// Clears any pending extra reductions and `BIF_ERROR_CAUSE` recorded during a
+/// failed JIT guard BIF before returning `SENTINEL_GUARD_FAIL` or rerunning.
+#[inline]
+pub fn clear_failed_guard_bif_meta() {
+    let _ = take_bif_extra_reductions();
+    dreamvm_core_bif::registry::clear_bif_call_meta();
 }
 
 /// Charges only the reductions beyond the call's base one, for call sites whose base
@@ -1896,6 +1924,7 @@ pub fn try_eval_jit_core_bif_fast(
             for i in 0..n {
                 small_args[i] = ctx.brand_raw(args_raw[i]);
             }
+            ctx.can_park = false;
             let mut cenv = CoreBifEnv {
                 ctx,
                 self_pid,
@@ -2040,7 +2069,9 @@ pub fn try_eval_core_bif_ic(
     args_raw: &mut [RawWord],
     bif_ic: Option<&BifIC>,
 ) -> Option<Result<RawWord, CoreBifFailure>> {
-    clear_bif_call_meta();
+    // Only clear pending extra reductions here; `CoreBifRegistry::call` clears
+    // `BIF_ERROR_CAUSE` and `PENDING_COLD_OUTCOME` directly before dispatch.
+    let _ = take_bif_extra_reductions();
     let atoms = env.atoms?;
     if !sandbox_allows_mfa(env.code_server, atoms, mod_atom, fun_atom, arity) {
         return None;
@@ -2101,16 +2132,23 @@ pub fn try_eval_core_bif_ic(
 
     match slot {
         BIF_SLOT_ERL_T2B | BIF_SLOT_ERL_T2IOV => {
+            dreamvm_core_bif::registry::clear_bif_call_meta();
             let iovec = slot == BIF_SLOT_ERL_T2IOV;
             Some(eval_term_to_binary_or_iovec(
                 env, atoms, arity, args_raw, iovec,
             ))
         }
-        BIF_SLOT_ERL_EXTSIZE => Some(
-            eval_external_size(env, atoms, arity, args_raw)
-                .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
-        ),
-        BIF_SLOT_ERL_B2T => Some(eval_binary_to_term_core(env, atoms, arity, args_raw)),
+        BIF_SLOT_ERL_EXTSIZE => {
+            dreamvm_core_bif::registry::clear_bif_call_meta();
+            Some(
+                eval_external_size(env, atoms, arity, args_raw)
+                    .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+            )
+        }
+        BIF_SLOT_ERL_B2T => {
+            dreamvm_core_bif::registry::clear_bif_call_meta();
+            Some(eval_binary_to_term_core(env, atoms, arity, args_raw))
+        }
         BIF_SLOT_ERL_MAKE_FUN => {
             let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
             let made = eval_core_bif_slot(env, atoms, raw_slot, args_raw)?;
@@ -2130,13 +2168,19 @@ pub fn try_eval_core_bif_ic(
             Some(made)
         }
         BIF_SLOT_ERL_DISPLAY => {
+            dreamvm_core_bif::registry::clear_bif_call_meta();
             Some(eval_display(env, atoms, args_raw[0]).map_err(|(e, c)| CoreBifFailure::Fast(e, c)))
         }
-        BIF_SLOT_TERM_TO_STRING => Some(
-            eval_term_to_string(env, atoms, args_raw).map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
-        ),
+        BIF_SLOT_TERM_TO_STRING => {
+            dreamvm_core_bif::registry::clear_bif_call_meta();
+            Some(
+                eval_term_to_string(env, atoms, args_raw)
+                    .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
+            )
+        }
         BIF_SLOT_ERL_ID_TO_LIST => {
             if let Some(text) = format_external_identity(env, atoms, fun_atom, args_raw[0]) {
+                dreamvm_core_bif::registry::clear_bif_call_meta();
                 return Some(Ok(alloc_ascii_charlist_gc(env, &text)));
             }
             let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
@@ -2191,11 +2235,7 @@ pub fn eval_bif_site(
 #[inline(always)]
 pub fn clear_bif_call_meta() {
     dreamvm_core_bif::registry::clear_bif_call_meta();
-    PENDING_BIF_EXTRA_REDS.with(|c| {
-        if c.get() != 0 {
-            c.set(0);
-        }
-    });
+    let _ = take_bif_extra_reductions();
 }
 
 pub use dreamvm_core_bif::turn_signals;

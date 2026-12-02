@@ -2756,6 +2756,12 @@ pub struct ColdSuspendedState {
     pub trace_change_wait: Option<TraceChangeWait>,
     /// A dirty NIF job finished before this process parked on it.
     pub dirty_nif_done: bool,
+    /// True while this process is currently counted in its scheduler shard's
+    /// `dirty_waiters` counter (`AwaitDirty` park).
+    pub parked_on_dirty_nif: bool,
+    /// Reusable per-actor dirty-BIF slot handle cached across sequential dirty
+    /// calls so repeated off-scheduler jobs avoid global waker and `HashMap` locks.
+    pub dirty_slot: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
     /// Suspender side of `suspend_process/1,2`: each suspendee and this process's
     /// outstanding suspend count on it (`ERTS_MON_TYPE_SUSPEND` origin monitors).
     pub suspendees: Vec<(RawWord, u32), OriginAlloc<Processes>>,
@@ -2867,6 +2873,8 @@ impl ColdSuspendedState {
                 process_info_reply: None,
                 trace_change_wait: None,
                 dirty_nif_done: false,
+                parked_on_dirty_nif: false,
+                dirty_slot: None,
                 suspendees: Vec::new_in(OriginAlloc::new()),
                 suspended_by: Vec::new_in(OriginAlloc::new()),
                 suspend_prior_status: ActorStatus::Runnable,
@@ -2902,6 +2910,7 @@ impl ColdSuspendedState {
             || !self.async_fun_beam_stack.is_empty()
             || self.pending_async_fun_resume.is_some()
             || self.trace_change_wait.is_some()
+            || self.parked_on_dirty_nif
         {
             return None;
         }
@@ -2971,6 +2980,8 @@ impl ColdSuspendedState {
                 process_info_reply: self.process_info_reply.clone(),
                 trace_change_wait: None,
                 dirty_nif_done: self.dirty_nif_done,
+                parked_on_dirty_nif: self.parked_on_dirty_nif,
+                dirty_slot: None,
                 suspendees: clone_proc_vec(&self.suspendees),
                 suspended_by: clone_proc_vec(&self.suspended_by),
                 suspend_prior_status: self.suspend_prior_status,

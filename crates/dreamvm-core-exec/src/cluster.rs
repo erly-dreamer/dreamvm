@@ -10133,8 +10133,22 @@ impl SchedulerShard {
                     if (actor.hot.gates & gate_bits::TRACE_PROCS) != 0 {
                         trace_link_signal(actor, &sig, &self.dir, &self.code_server, &self.atoms);
                     }
+                    let was_dirty_waiter = actor
+                        .exec
+                        .cold_suspended
+                        .as_ref()
+                        .is_some_and(|c| c.parked_on_dirty_nif);
                     let folded =
                         fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel);
+                    if was_dirty_waiter
+                        && !actor
+                            .exec
+                            .cold_suspended
+                            .as_ref()
+                            .is_some_and(|c| c.parked_on_dirty_nif)
+                    {
+                        self.dir.shards[self.sched_id as usize].dec_dirty_waiters();
+                    }
                     sync_foreign_monitor_snapshot(&self.dir, actor);
                     if changes_tracing {
                         // Messages queued behind a trace change in the same batch see it.
@@ -11174,12 +11188,18 @@ impl SchedulerShard {
                         if done {
                             if let Some(c) = actor.exec.cold_suspended.as_mut() {
                                 c.parked_on_internal_wait = false;
+                                if core::mem::take(&mut c.parked_on_dirty_nif) {
+                                    self.dir.shards[self.sched_id as usize].dec_dirty_waiters();
+                                }
                             }
                             actor.hot.status = ActorStatus::Runnable;
                             self.run_queue.push_back(slot_idx);
                         } else {
-                            ensure_cold_state(&mut actor.exec.cold_suspended)
-                                .parked_on_internal_wait = true;
+                            let cold = ensure_cold_state(&mut actor.exec.cold_suspended);
+                            cold.parked_on_internal_wait = true;
+                            if !core::mem::replace(&mut cold.parked_on_dirty_nif, true) {
+                                self.dir.shards[self.sched_id as usize].inc_dirty_waiters();
+                            }
                             actor.hot.status = ActorStatus::WaitingRecv;
                         }
                     }
@@ -12050,7 +12070,21 @@ impl SchedulerShard {
         if (actor.hot.gates & (gate_bits::TRACE_SEND_RECV | gate_bits::TRACE_PROCS)) != 0 {
             return Some(sig);
         }
+        let was_dirty_waiter = actor
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.parked_on_dirty_nif);
         let folded = fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel);
+        if was_dirty_waiter
+            && !actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|c| c.parked_on_dirty_nif)
+        {
+            self.dir.shards[self.sched_id as usize].dec_dirty_waiters();
+        }
         match folded {
             SignalFoldResult::KeepRunning { woke } => {
                 sync_foreign_monitor_snapshot(&self.dir, actor);
@@ -12524,6 +12558,11 @@ impl SchedulerShard {
         let Some(mut actor) = self.slots.get_mut(slot_idx as usize).and_then(|s| s.take()) else {
             return;
         };
+        if let Some(cold) = actor.exec.cold_suspended.as_mut()
+            && core::mem::take(&mut cold.parked_on_dirty_nif)
+        {
+            self.dir.shards[self.sched_id as usize].dec_dirty_waiters();
+        }
         // A traced process's tracers stop counting for `trace/3`'s one-tracer rule.
         if actor
             .exec
@@ -14758,6 +14797,9 @@ impl SimCluster {
                     {
                         continue;
                     }
+                    if spin_for_dirty_waiters(&self.shards, &self.dir, || false) {
+                        continue;
+                    }
                     let wait_ms = earliest
                         .map(|d| d.saturating_sub(now_ms).clamp(1, 25))
                         .unwrap_or(10);
@@ -14896,6 +14938,11 @@ impl SimCluster {
             if let Some(d) = earliest
                 && d <= now_ms
             {
+                continue;
+            }
+            if spin_for_dirty_waiters(&self.shards, &self.dir, || {
+                stop_flag.load(Ordering::Relaxed)
+            }) {
                 continue;
             }
             let wait_ms = earliest
@@ -15548,20 +15595,13 @@ impl PoolWorkerSpawner {
                         }
                     }
 
-                    // A process waiting on a native job usually resumes within
-                    // microseconds, so poll for it longer before sleeping.
-                    if dir_c.native_jobs_running.load(Ordering::Relaxed) > 0 {
-                        let mut woke_on_spin = false;
-                        for _ in 0..NATIVE_JOB_IDLE_POLLS {
-                            core::hint::spin_loop();
-                            if shard.has_work() || shutdown_c.load(Ordering::Relaxed) {
-                                woke_on_spin = true;
-                                break;
-                            }
-                        }
-                        if woke_on_spin {
-                            continue;
-                        }
+                    // A local process parked on a dirty job usually resumes
+                    // within microseconds; only shards with a parked dirty
+                    // waiter spin before sleeping.
+                    if spin_for_dirty_waiters(core::slice::from_ref(&shard), &dir_c, || {
+                        shutdown_c.load(Ordering::Relaxed)
+                    }) {
+                        continue;
                     }
 
                     if shard.code_server.resources.pending_count() > 0 {
@@ -15600,9 +15640,33 @@ impl PoolWorkerSpawner {
     }
 }
 
-/// How many times an idle scheduler polls for work while a native job runs
-/// before it sleeps (tens of microseconds).
+/// How many times an idle scheduler polls for work while a local actor is
+/// parked on a dirty job before it sleeps (tens of microseconds).
 const NATIVE_JOB_IDLE_POLLS: u32 = 4_096;
+
+/// Bounded idle poll shared by `+S 1` (`SimCluster`) and `+S N`
+/// (`MultiSchedulerPool`): spins only when at least one shard in `shards`
+/// owns a local actor parked on `AwaitDirty` (`dirty_waiters() > 0`).
+#[inline]
+fn spin_for_dirty_waiters(
+    shards: &[SchedulerShard],
+    dir: &PidSlotDirectory,
+    stop: impl Fn() -> bool,
+) -> bool {
+    if !shards
+        .iter()
+        .any(|s| dir.shards[s.sched_id as usize].dirty_waiters() > 0)
+    {
+        return false;
+    }
+    for _ in 0..NATIVE_JOB_IDLE_POLLS {
+        core::hint::spin_loop();
+        if shards.iter().any(SchedulerShard::has_work) || stop() {
+            return true;
+        }
+    }
+    false
+}
 
 /// Production multi-scheduler runtime spawning `dream-sched-0` eagerly and secondary
 /// `dream-sched-1..N` OS worker threads lazily on first work routed to each shard.

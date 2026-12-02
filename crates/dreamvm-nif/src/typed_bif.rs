@@ -8,7 +8,7 @@
 use core::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
@@ -359,8 +359,6 @@ pub fn decode_dirty_slab_arg<T: for<'a> BeamDecode<'a>>(
 }
 
 enum DirtyCallSlot {
-    /// A native job waiting for its parked caller to submit it.
-    Pending(NativeDirtyJob),
     Running,
     Finished(DirtyWorkerResult),
     /// A native job's output, finished by its caller on resumption.
@@ -420,34 +418,208 @@ fn raise_rust_panic<'call>(env: &CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
     )
 }
 
-struct NativeDirtyJob {
-    schedule: TypedDirtySchedule,
-    run: Box<dyn FnOnce() -> Box<dyn FinishDirtyJob> + Send>,
+const SLOT_EMPTY: u8 = 0;
+const SLOT_RUNNING: u8 = 1;
+const SLOT_FINISHED: u8 = 2;
+
+struct ActorDirtySlotState {
+    job_id: u64,
+    slot: Option<DirtyCallSlot>,
+    quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+    retired: bool,
+}
+
+#[inline]
+fn drop_in_quota_scope<T>(
+    value: T,
+    quota: Option<&Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+) {
+    if quota.is_none() || dreamvm_core_heap::quota::has_active_isolate_quota() {
+        catch_and_discard(move || drop(value));
+    } else {
+        dreamvm_core_heap::quota::with_isolate_quota(quota, || {
+            catch_and_discard(move || drop(value));
+        });
+    }
+}
+
+/// Reusable per-actor dirty slot cached inside `ColdSuspendedState::dirty_slot`
+/// so repeated dirty calls on a live actor pay `0` global waker locks, `0`
+/// `HashMap` lookups, and `0` per-call map allocations.
+struct ActorDirtySlot {
+    vm: Arc<RegisteredDirtyVm>,
+    pid: RawWord,
+    status: AtomicU8,
+    active_job_id: AtomicU64,
+    state: Mutex<ActorDirtySlotState>,
+}
+
+impl ActorDirtySlot {
+    fn new(vm: Arc<RegisteredDirtyVm>, pid: RawWord) -> Self {
+        Self {
+            vm,
+            pid,
+            status: AtomicU8::new(SLOT_EMPTY),
+            active_job_id: AtomicU64::new(0),
+            state: Mutex::new(ActorDirtySlotState {
+                job_id: 0,
+                slot: None,
+                quota: None,
+                retired: false,
+            }),
+        }
+    }
+
+    /// Marks this slot as `Running` for `job_id`, returning `false` if the slot
+    /// was already retired (actor exited or VM tore down).
+    fn arm_running(
+        &self,
+        job_id: u64,
+        quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+    ) -> bool {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.retired {
+            return false;
+        }
+        let was_none = st.slot.is_none();
+        let prev = st.slot.replace(DirtyCallSlot::Running);
+        let prev_quota = core::mem::replace(&mut st.quota, quota);
+        st.job_id = job_id;
+        if was_none {
+            self.vm.in_flight_count.fetch_add(1, Ordering::Relaxed);
+        }
+        self.active_job_id.store(job_id, Ordering::Release);
+        self.status.store(SLOT_RUNNING, Ordering::Release);
+        drop(st);
+        if let Some(old) = prev {
+            let _caught = CaughtDispatch::new();
+            drop_in_quota_scope(old, prev_quota.as_ref());
+        }
+        true
+    }
+
+    /// Clears `job_id` if it is still the active entry, returning the removed slot
+    /// and its associated isolate quota account.
+    fn clear_if_matching(
+        &self,
+        job_id: u64,
+    ) -> Option<(
+        DirtyCallSlot,
+        Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+    )> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.job_id != job_id {
+            return None;
+        }
+        let taken = st.slot.take();
+        let quota = st.quota.take();
+        if taken.is_some() {
+            self.vm.in_flight_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        st.job_id = 0;
+        self.active_job_id.store(0, Ordering::Release);
+        self.status.store(SLOT_EMPTY, Ordering::Release);
+        taken.map(|s| (s, quota))
+    }
+
+    /// Retires the slot on actor exit or VM teardown, returning any held entry
+    /// and its associated isolate quota account so the caller can drop it inside
+    /// a panic and quota boundary.
+    fn retire(
+        &self,
+    ) -> Option<(
+        DirtyCallSlot,
+        Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+    )> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.retired = true;
+        st.job_id = 0;
+        self.active_job_id.store(0, Ordering::Release);
+        self.status.store(SLOT_EMPTY, Ordering::Release);
+        let taken = st.slot.take();
+        let quota = st.quota.take();
+        if taken.is_some() {
+            self.vm.in_flight_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        taken.map(|s| (s, quota))
+    }
 }
 
 struct RegisteredDirtyVm {
+    resources_key: usize,
     atoms: Arc<AtomTable>,
     resources: Arc<SharedColdResourceTable>,
     wake: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
     /// Jobs submitted and not yet retired, which the VM's idle schedulers read.
     running: Arc<AtomicUsize>,
-    in_flight: Mutex<HashMap<RawWord, HashMap<u64, DirtyCallSlot>>>,
+    /// Live active dirty slots (`Pending`/`Running`/`Finished`), maintained in `O(1)`.
+    in_flight_count: AtomicUsize,
+    /// Per-PID reusable slots, touched only on an actor's first dirty call,
+    /// on actor exit, or on VM teardown.
+    actor_slots: Mutex<HashMap<RawWord, Arc<ActorDirtySlot>>>,
 }
 
-static DIRTY_VM_WAKERS: LazyLock<Mutex<HashMap<usize, Arc<RegisteredDirtyVm>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static DIRTY_VM_WAKERS: LazyLock<RwLock<HashMap<usize, Arc<RegisteredDirtyVm>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Removes one job slot for `pid`, pruning the per-pid map when it empties.
-fn take_dirty_job_slot(vm: &RegisteredDirtyVm, pid: RawWord, job_id: u64) -> Option<DirtyCallSlot> {
-    let mut map = vm
-        .in_flight
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let taken = map.get_mut(&pid).and_then(|slots| slots.remove(&job_id));
-    if map.get(&pid).is_some_and(HashMap::is_empty) {
-        map.remove(&pid);
+fn lookup_registered_vm(resources_key: usize) -> Option<Arc<RegisteredDirtyVm>> {
+    DIRTY_VM_WAKERS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&resources_key)
+        .cloned()
+}
+
+fn has_registered_vm(resources_key: usize) -> bool {
+    DIRTY_VM_WAKERS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&resources_key)
+}
+
+/// Returns the calling actor's reusable [`ActorDirtySlot`], hitting the cached
+/// handle on `env.ctx.dirty_slot` (`0` global locks, `0` map lookups) when live.
+fn resolve_actor_dirty_slot(env: &mut CoreBifEnv<'_, '_, '_>) -> Option<Arc<ActorDirtySlot>> {
+    let res_key = env.resources.table_id();
+    let pid = env.self_pid;
+    if let Some(cached) = env.ctx.dirty_slot.as_ref()
+        && let Some(slot) = cached.downcast_ref::<ActorDirtySlot>()
+        && slot.vm.resources_key == res_key
+        && slot.pid == pid
+    {
+        let retired = slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired;
+        if !retired && let Ok(arc) = Arc::downcast::<ActorDirtySlot>(Arc::clone(cached)) {
+            return Some(arc);
+        }
     }
-    taken
+    let vm = lookup_registered_vm(res_key)?;
+    let slot = {
+        let mut map = vm
+            .actor_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(pid)
+                .or_insert_with(|| Arc::new(ActorDirtySlot::new(Arc::clone(&vm), pid))),
+        )
+    };
+    let cloned: Arc<ActorDirtySlot> = Arc::clone(&slot);
+    let erased: Arc<dyn core::any::Any + Send + Sync> = cloned;
+    env.ctx.dirty_slot = Some(erased);
+    Some(slot)
 }
 
 /// RAII guard unregistering a VM's dirty `#[bif(typed)]` waker on teardown.
@@ -461,7 +633,7 @@ impl Drop for DirtyBifWakerGuard {
         // Retire only the registration this guard owns.
         let removed = {
             let mut wakers = DIRTY_VM_WAKERS
-                .lock()
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match wakers
                 .get(&self.resources_key)
@@ -472,18 +644,24 @@ impl Drop for DirtyBifWakerGuard {
             }
         };
         let vm = removed.unwrap_or_else(|| Arc::clone(&self.entry));
-        let drained: Vec<DirtyCallSlot> = vm
-            .in_flight
+        let actor_slots: Vec<Arc<ActorDirtySlot>> = vm
+            .actor_slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
-            .flat_map(|(_, mut slots)| slots.drain().map(|(_, slot)| slot).collect::<Vec<_>>())
+            .map(|(_, slot)| slot)
+            .collect();
+        let drained: Vec<_> = actor_slots
+            .into_iter()
+            .filter_map(|slot| slot.retire())
             .collect();
         if !drained.is_empty() {
             let _caught = CaughtDispatch::new();
             // A panicking resource `Drop` inside a retired slot must not skip
             // the finalizer sweep or unwind out of this guard.
-            catch_and_discard(move || drop(drained));
+            for (slot_val, quota) in drained {
+                drop_in_quota_scope(slot_val, quota.as_ref());
+            }
             let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
                 &vm.resources,
             );
@@ -509,15 +687,17 @@ pub fn register_dirty_bif_waker(
     running: Arc<AtomicUsize>,
 ) -> DirtyBifWakerGuard {
     let entry = Arc::new(RegisteredDirtyVm {
+        resources_key,
         atoms,
         resources,
         wake,
         running,
-        in_flight: Mutex::new(HashMap::new()),
+        in_flight_count: AtomicUsize::new(0),
+        actor_slots: Mutex::new(HashMap::new()),
     });
     let already_live = {
         let mut wakers = DIRTY_VM_WAKERS
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match wakers.entry(resources_key) {
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -541,26 +721,21 @@ pub fn register_dirty_bif_waker(
 /// `dead_pid` when an actor exits (for example via `exit(Pid, kill)` while parked in
 /// `AwaitDirty`).
 pub fn on_actor_exit_dirty_bif(resources_key: usize, dead_pid: RawWord) {
-    let vm_opt = DIRTY_VM_WAKERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&resources_key)
-        .cloned();
-    let Some(vm) = vm_opt else {
+    let Some(vm) = lookup_registered_vm(resources_key) else {
         return;
     };
-    // Only the exiting actor's own call slots are touched; unrelated in-flight
-    // work elsewhere in the VM is neither scanned nor removed.
-    let extracted: Vec<DirtyCallSlot> = vm
-        .in_flight
+    // Only the exiting actor's own slot is removed; unrelated in-flight
+    // work elsewhere in the VM is neither scanned nor locked.
+    let removed_slot = vm
+        .actor_slots
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&dead_pid)
-        .map(|slots| slots.into_values().collect())
-        .unwrap_or_default();
-    if !extracted.is_empty() {
+        .remove(&dead_pid);
+    if let Some(actor_slot) = removed_slot
+        && let Some((extracted, quota)) = actor_slot.retire()
+    {
         let _caught = CaughtDispatch::new();
-        catch_and_discard(move || drop(extracted));
+        drop_in_quota_scope(extracted, quota.as_ref());
     }
 }
 
@@ -568,19 +743,7 @@ pub fn on_actor_exit_dirty_bif(resources_key: usize, dead_pid: RawWord) {
 #[doc(hidden)]
 #[must_use]
 pub fn in_flight_dirty_bif_count(resources_key: usize) -> usize {
-    let vm_opt = DIRTY_VM_WAKERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&resources_key)
-        .cloned();
-    vm_opt.map_or(0, |vm| {
-        vm.in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .map(HashMap::len)
-            .sum()
-    })
+    lookup_registered_vm(resources_key).map_or(0, |vm| vm.in_flight_count.load(Ordering::Relaxed))
 }
 
 /// Hard bound on queued, not-yet-started jobs per typed dirty worker pool.
@@ -597,15 +760,27 @@ struct DirtyPoolQueue {
     shutdown: bool,
     /// Workers blocked on `ready`; a submit wakes one only when one sleeps.
     sleeping: usize,
+    /// Total worker threads currently alive (spawned on demand and not yet exited).
+    live_workers: usize,
+    /// Monotonic suffix for worker thread names (`{prefix}-{idx}`).
+    next_worker_id: usize,
+    #[cfg(test)]
+    handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 struct DirtyPoolState {
+    prefix: &'static str,
     queue: Mutex<DirtyPoolQueue>,
     ready: Condvar,
     /// Jobs queued, readable without the lock by a worker that spins.
     queued: AtomicUsize,
+    /// Workers currently executing a job.
+    busy: AtomicUsize,
     /// How long a worker polls for the next job after one before it sleeps.
     spin: core::time::Duration,
+    /// How long an excess idle worker (above 1) waits before exiting.
+    idle_timeout: core::time::Duration,
+    max_workers: usize,
     max_pending: usize,
 }
 
@@ -614,9 +789,13 @@ struct DirtyPoolState {
 /// it awake.
 const DIRTY_WORKER_SPIN: core::time::Duration = core::time::Duration::from_micros(50);
 
+/// How long an idle worker beyond the first warm worker waits before exiting
+/// so bursty concurrency reclaims thread stacks and allocator arenas.
+const DIRTY_WORKER_IDLE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(30);
+
 impl DirtyPoolState {
     /// Takes the next job, polling for up to `spin` after a job and sleeping
-    /// after that; `None` once the pool shuts down.
+    /// after that; `None` once the pool shuts down or an excess idle worker retires.
     fn next_job(&self, spin: bool) -> Option<DirtyJob> {
         if spin {
             let until = std::time::Instant::now() + self.spin;
@@ -630,32 +809,46 @@ impl DirtyPoolState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if q.shutdown {
+                q.live_workers = q.live_workers.saturating_sub(1);
                 return None;
             }
             if let Some(job) = q.jobs.pop_front() {
                 self.queued.fetch_sub(1, Ordering::Release);
+                self.busy.fetch_add(1, Ordering::AcqRel);
                 return Some(job);
             }
-            q.sleeping += 1;
-            q = self
-                .ready
-                .wait(q)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.sleeping -= 1;
+            if q.live_workers > 1 {
+                q.sleeping += 1;
+                let (guard, timeout) = self
+                    .ready
+                    .wait_timeout(q, self.idle_timeout)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q = guard;
+                q.sleeping -= 1;
+                if timeout.timed_out() && q.jobs.is_empty() && q.live_workers > 1 && !q.shutdown {
+                    q.live_workers = q.live_workers.saturating_sub(1);
+                    return None;
+                }
+            } else {
+                q.sleeping += 1;
+                q = self
+                    .ready
+                    .wait(q)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.sleeping -= 1;
+            }
         }
     }
 }
 
 struct DirtyPool {
     state: Arc<DirtyPoolState>,
-    #[cfg(test)]
-    handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(test)]
 impl Drop for DirtyPool {
     fn drop(&mut self) {
-        {
+        let handles = {
             let mut q = self
                 .state
                 .queue
@@ -664,66 +857,60 @@ impl Drop for DirtyPool {
             q.shutdown = true;
             q.jobs.clear();
             self.state.queued.store(0, Ordering::Release);
-        }
+            std::mem::take(&mut q.handles)
+        };
         self.state.ready.notify_all();
-        for handle in self.handles.drain(..) {
+        for handle in handles {
             let _ = handle.join();
         }
     }
 }
 
 impl DirtyPool {
+    /// Creates an on-demand worker pool with `0` OS threads spawned at construction.
     fn new(
         prefix: &'static str,
-        workers: usize,
+        max_workers: usize,
         max_pending: usize,
         spin: core::time::Duration,
     ) -> Self {
+        Self::new_with_idle_timeout(
+            prefix,
+            max_workers,
+            max_pending,
+            spin,
+            DIRTY_WORKER_IDLE_TIMEOUT,
+        )
+    }
+
+    fn new_with_idle_timeout(
+        prefix: &'static str,
+        max_workers: usize,
+        max_pending: usize,
+        spin: core::time::Duration,
+        idle_timeout: core::time::Duration,
+    ) -> Self {
         let state = Arc::new(DirtyPoolState {
+            prefix,
             queue: Mutex::new(DirtyPoolQueue::default()),
             ready: Condvar::new(),
             queued: AtomicUsize::new(0),
+            busy: AtomicUsize::new(0),
             spin,
+            idle_timeout,
+            max_workers: max_workers.max(1),
             max_pending,
         });
-        // Startup owns its workers until the whole pool is established, so a
-        // partial spawn failure can retire the started workers instead of
-        // leaking them into the process.
-        let mut handles = Vec::with_capacity(workers);
-        for idx in 0..workers {
-            let st = Arc::clone(&state);
-            let spawned = std::thread::Builder::new()
-                .name(format!("{prefix}-{idx}"))
-                .spawn(move || {
-                    let mut spin = false;
-                    while let Some(job) = st.next_job(spin) {
-                        catch_and_discard(job);
-                        spin = true;
-                    }
-                });
-            match spawned {
-                Ok(handle) => handles.push(handle),
-                Err(_) => {
-                    {
-                        let mut q = state
-                            .queue
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        q.shutdown = true;
-                    }
-                    state.ready.notify_all();
-                    for handle in handles {
-                        let _ = handle.join();
-                    }
-                    panic!("spawning typed dirty BIF worker failed");
-                }
-            }
-        }
-        Self {
-            state,
-            #[cfg(test)]
-            handles,
-        }
+        Self { state }
+    }
+
+    #[cfg(test)]
+    fn live_worker_count(&self) -> usize {
+        self.state
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live_workers
     }
 
     fn try_submit(&self, job: DirtyJob) -> Result<(), DirtyJob> {
@@ -738,6 +925,45 @@ impl DirtyPool {
         }
         q.jobs.push_back(job);
         self.state.queued.fetch_add(1, Ordering::Release);
+        let needed = self
+            .state
+            .busy
+            .load(Ordering::Acquire)
+            .saturating_add(q.jobs.len());
+        if q.live_workers < self.state.max_workers && needed > q.live_workers {
+            let idx = q.next_worker_id;
+            let st = Arc::clone(&self.state);
+            match std::thread::Builder::new()
+                .name(format!("{}-{idx}", self.state.prefix))
+                .spawn(move || {
+                    let mut spin = false;
+                    while let Some(job) = st.next_job(spin) {
+                        catch_and_discard(job);
+                        st.busy.fetch_sub(1, Ordering::Release);
+                        spin = true;
+                    }
+                }) {
+                Ok(handle) => {
+                    q.next_worker_id = idx.wrapping_add(1);
+                    q.live_workers += 1;
+                    #[cfg(test)]
+                    q.handles.push(handle);
+                    #[cfg(not(test))]
+                    drop(handle);
+                    drop(q);
+                    return Ok(());
+                }
+                Err(_) if q.live_workers == 0 => {
+                    let job = q.jobs.pop_back().expect("just pushed job");
+                    self.state.queued.fetch_sub(1, Ordering::Release);
+                    drop(q);
+                    return Err(job);
+                }
+                Err(_) => {
+                    // Existing live workers will still drain the queue.
+                }
+            }
+        }
         // A polling worker may take the job, but it can take only one, and
         // a job it is busy with can wait on the host for any time.
         let wake = q.sleeping > 0;
@@ -834,9 +1060,10 @@ fn next_dirty_job_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Private `nif_start` continuation (`__dreamvm_dirty_typed_park:await_slot/3`) that submits
-/// the detached dirty job on first entry, parks the caller on `AwaitDirty`, and materializes
-/// the `SPACE_DETACHED` outcome when `SignalEnvelope::DirtyNifDone` wakes the actor.
+/// Private `nif_start` continuation (`__dreamvm_dirty_typed_park:await_slot/3`) that parks
+/// the caller on `AwaitDirty` while its dirty job runs and finishes/materializes the outcome
+/// when `SignalEnvelope::DirtyNifDone` wakes the actor (or immediately on first entry if the
+/// job already finished during the trap dispatch).
 fn dirty_typed_park_await_slot<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -849,6 +1076,9 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
     args: &[BifVal<'call>],
     select_pool: impl FnOnce(TypedDirtySchedule) -> &'p DirtyPool,
 ) -> BifRet<'call> {
+    if !env.can_park() {
+        return dreamvm_core_bif::yielding::decline_call();
+    }
     if args.len() != 3 {
         return BifRet::err(BifErr::BadArity);
     }
@@ -867,79 +1097,103 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
             None => return BifRet::err(BifErr::BadArg),
         },
     };
-    let res_key = env.resources.table_id();
-    let vm_opt = DIRTY_VM_WAKERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&res_key)
-        .cloned();
-    let Some(vm) = vm_opt else {
+    let Some(actor_slot) = resolve_actor_dirty_slot(env) else {
         return BifRet::err(BifErr::BadArg);
     };
 
-    let key_pid = env.self_pid;
-    let slot = {
-        let mut map = vm
-            .in_flight
+    // Fast path: if the job is still running, park immediately with 0 mutex locks.
+    if actor_slot.status.load(Ordering::Acquire) == SLOT_RUNNING
+        && actor_slot.active_job_id.load(Ordering::Acquire) == job_id
+    {
+        return await_dirty_bif_ret();
+    }
+
+    let taken = {
+        let mut st = actor_slot
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slots = map.entry(key_pid).or_default();
-        let taken = match slots.get(&job_id) {
-            Some(DirtyCallSlot::Running) => return await_dirty_bif_ret(),
-            _ => slots.remove(&job_id),
-        };
-        // A typed call submits on its first entry, a native job once its
-        // caller has parked.
-        if matches!(
-            (&taken, &entry),
-            (None, Some(_)) | (Some(DirtyCallSlot::Pending(_)), _)
-        ) {
-            slots.insert(job_id, DirtyCallSlot::Running);
+        if st.retired {
+            return BifRet::err(BifErr::BadArg);
         }
-        if slots.is_empty() {
-            map.remove(&key_pid);
+        if st.job_id == job_id {
+            match st.slot.as_ref() {
+                Some(DirtyCallSlot::Running) => return await_dirty_bif_ret(),
+                Some(DirtyCallSlot::Finished(_) | DirtyCallSlot::FinishedNative(_)) => {
+                    let out = st.slot.take();
+                    st.quota = None;
+                    st.job_id = 0;
+                    actor_slot.active_job_id.store(0, Ordering::Release);
+                    actor_slot.status.store(SLOT_EMPTY, Ordering::Release);
+                    actor_slot
+                        .vm
+                        .in_flight_count
+                        .fetch_sub(1, Ordering::Relaxed);
+                    out
+                }
+                None => None,
+            }
+        } else if st.slot.is_none() && entry.is_some() {
+            // Direct `await_slot` entry for a typed dirty callsite (unit tests or
+            // legacy trap callers): arm the slot here and submit below.
+            st.job_id = job_id;
+            st.slot = Some(DirtyCallSlot::Running);
+            st.quota = dreamvm_core_heap::quota::with_current_isolate_quota(Arc::clone);
+            actor_slot
+                .vm
+                .in_flight_count
+                .fetch_add(1, Ordering::Relaxed);
+            actor_slot.active_job_id.store(job_id, Ordering::Release);
+            actor_slot.status.store(SLOT_RUNNING, Ordering::Release);
+            None
+        } else {
+            return BifRet::err(BifErr::BadArg);
         }
-        taken
     };
 
-    let (schedule, work): (TypedDirtySchedule, DirtySlotWork) = match (slot, entry) {
+    let (schedule, work): (TypedDirtySchedule, DirtySlotWork) = match (taken, entry) {
         (Some(DirtyCallSlot::Finished(out)), _) => {
-            return materialize_dirty_outcome(out, &vm.atoms, &vm.resources, env);
+            return materialize_dirty_outcome(
+                out,
+                &actor_slot.vm.atoms,
+                &actor_slot.vm.resources,
+                env,
+            );
         }
         (Some(DirtyCallSlot::FinishedNative(done)), _) => {
-            let Some(call_args) = park_args(env, args[2].raw(), None) else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            return done.finish(env, &call_args);
+            return with_park_args(env, args[2].raw(), None, |env, call_args| {
+                done.finish(env, call_args)
+            })
+            .unwrap_or_else(|| BifRet::err(BifErr::BadArg));
         }
-        (Some(DirtyCallSlot::Pending(job)), _) => (
-            job.schedule,
-            Box::new(move || {
-                let run = job.run;
-                let done = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|payload| {
-                    dispose_panic_payload(payload);
-                    Box::new(PanickedJob)
-                });
-                DirtyCallSlot::FinishedNative(done)
-            }),
-        ),
         (None, Some(entry)) => {
-            let Some(elem_words) = park_args(env, args[2].raw(), Some(entry.expected_arity)) else {
-                take_dirty_job_slot(&vm, key_pid, job_id);
+            let Some(slabs_res) = with_park_args(
+                env,
+                args[2].raw(),
+                Some(entry.expected_arity),
+                |env, elem_words| {
+                    let mut slabs = Vec::with_capacity(entry.expected_arity);
+                    for val in elem_words {
+                        match DetachedTermSlab::from_heap(&env.ctx.heap, val.raw()) {
+                            Ok(s) => slabs.push(s),
+                            Err(_) => return Err(BifErr::SystemLimit),
+                        }
+                    }
+                    Ok(slabs)
+                },
+            ) else {
+                actor_slot.clear_if_matching(job_id);
                 return BifRet::err(BifErr::BadArg);
             };
-            let mut slabs = Vec::with_capacity(entry.expected_arity);
-            for val in elem_words {
-                match DetachedTermSlab::from_heap(&env.ctx.heap, val.raw()) {
-                    Ok(s) => slabs.push(s),
-                    Err(_) => {
-                        take_dirty_job_slot(&vm, key_pid, job_id);
-                        return BifRet::err(BifErr::SystemLimit);
-                    }
+            let slabs = match slabs_res {
+                Ok(slabs) => slabs,
+                Err(err) => {
+                    actor_slot.clear_if_matching(job_id);
+                    return BifRet::err(err);
                 }
-            }
+            };
             let worker = entry.worker;
-            let vm_bg = Arc::clone(&vm);
+            let vm_bg = Arc::clone(&actor_slot.vm);
             (
                 entry.schedule,
                 Box::new(move || {
@@ -951,14 +1205,21 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
             )
         }
         // A running slot parks above. A native job's slot is gone only if its
-        // caller's slots were retired, which does not happen while it runs.
+        // caller's slot was retired, which does not happen while it runs.
         (None, None) | (Some(DirtyCallSlot::Running), _) => return BifRet::err(BifErr::BadArg),
     };
 
-    if let Err(refused) = submit_slot_work(select_pool(schedule), &vm, key_pid, job_id, work) {
-        take_dirty_job_slot(&vm, key_pid, job_id);
+    let quota = dreamvm_core_heap::quota::with_current_isolate_quota(Arc::clone);
+    if let Err(refused) = submit_slot_work(
+        select_pool(schedule),
+        &actor_slot,
+        job_id,
+        quota.clone(),
+        work,
+    ) {
+        let _ = actor_slot.clear_if_matching(job_id);
         let _caught = CaughtDispatch::new();
-        catch_and_discard(move || drop(refused));
+        drop_in_quota_scope(refused, quota.as_ref());
         return BifRet::err(BifErr::SystemLimit);
     }
     await_dirty_bif_ret()
@@ -970,15 +1231,32 @@ const NATIVE_JOB_CALLSITE: u64 = 0;
 /// Work that produces a job slot's finished state on a dirty worker.
 type DirtySlotWork = Box<dyn FnOnce() -> DirtyCallSlot + Send>;
 
-/// The elements of the park's argument tuple, which must have `arity`
-/// elements when one is given.
-fn park_args<'call>(
-    env: &CoreBifEnv<'_, 'call, '_>,
+fn alloc_args_tuple<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> RawWord {
+    if args.len() <= 6 {
+        let mut stack_buf = [RawWord::NIL; 6];
+        for (dst, src) in stack_buf.iter_mut().zip(args.iter()) {
+            *dst = src.raw();
+        }
+        alloc_tuple_in_heap(&mut env.ctx.heap, &stack_buf[..args.len()])
+    } else {
+        let raw_args: Vec<RawWord> = args.iter().map(|v| v.raw()).collect();
+        alloc_tuple_in_heap(&mut env.ctx.heap, &raw_args)
+    }
+}
+
+/// Invokes `f` with the elements of the park's argument tuple (stack-allocated
+/// when `len <= 6`, avoiding a heap `Vec` on every dirty completion).
+fn with_park_args<'ctx, 'call, 'vm, R>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     tuple: RawWord,
     arity: Option<usize>,
-) -> Option<Vec<BifVal<'call>>> {
+    f: impl FnOnce(&mut CoreBifEnv<'ctx, 'call, 'vm>, &[BifVal<'call>]) -> R,
+) -> Option<R> {
+    if tuple == RawWord::EMPTY_TUPLE {
+        return arity.is_none_or(|a| a == 0).then(|| f(env, &[]));
+    }
     if arity == Some(0) {
-        return Some(Vec::new());
+        return Some(f(env, &[]));
     }
     let tail = env.ctx.heap.object_tail(tuple, TAG_TUPLE)?;
     let &hdr = tail.first()?;
@@ -989,82 +1267,83 @@ fn park_args<'call>(
     if arity.is_some_and(|arity| arity != len) {
         return None;
     }
-    Some(
-        tail.get(1..1 + len)?
+    let elems = tail.get(1..1 + len)?;
+    if len <= 6 {
+        let mut stack_buf = [BifVal::nil(); 6];
+        for (dst, &raw) in stack_buf.iter_mut().zip(elems.iter()) {
+            *dst = BifVal::from_raw_unchecked_call(raw);
+        }
+        Some(f(env, &stack_buf[..len]))
+    } else {
+        let heap_buf: Vec<BifVal<'call>> = elems
             .iter()
             .map(|&raw| BifVal::from_raw_unchecked_call(raw))
-            .collect(),
-    )
+            .collect();
+        Some(f(env, &heap_buf))
+    }
 }
 
-/// Submits `work` for the running slot `(caller, job_id)`. The worker skips
-/// work whose caller has gone, stores the finished slot, and wakes the caller;
-/// a result nobody can take is dropped on the worker.
+/// Submits `work` for `actor_slot` (`job_id`). The worker skips work whose
+/// caller has exited (`0` mutex locks on pre-check), stores the finished slot
+/// under the actor's private slot mutex, and wakes the caller; a result nobody
+/// can take is dropped on the worker inside a panic boundary.
 fn submit_slot_work(
     pool: &DirtyPool,
-    vm: &Arc<RegisteredDirtyVm>,
-    caller: RawWord,
+    actor_slot: &Arc<ActorDirtySlot>,
     job_id: u64,
+    quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
     work: DirtySlotWork,
 ) -> Result<(), DirtyJob> {
-    let vm_bg = Arc::clone(vm);
-    let running = RunningJob::start(&vm.running);
+    let slot_bg = Arc::clone(actor_slot);
+    let running = RunningJob::start(&actor_slot.vm.running);
     pool.try_submit(Box::new(move || {
         // Retired last, once the caller has been woken or the result dropped.
         let _running = running;
         let _caught = CaughtDispatch::new();
-        let still_running = {
-            let map = vm_bg
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            matches!(
-                map.get(&caller).and_then(|slots| slots.get(&job_id)),
-                Some(DirtyCallSlot::Running)
-            )
-        };
-        if !still_running {
-            catch_and_discard(move || drop(work));
-            let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
-                &vm_bg.resources,
-            );
-            return;
-        }
-        let finished = work();
-        let unclaimed = {
-            let mut map = vm_bg
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match map
-                .get_mut(&caller)
-                .and_then(|slots| slots.get_mut(&job_id))
-            {
-                Some(slot @ DirtyCallSlot::Running) => {
-                    *slot = finished;
-                    None
-                }
-                _ => Some(finished),
+        dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), move || {
+            if slot_bg.active_job_id.load(Ordering::Acquire) != job_id {
+                catch_and_discard(move || drop(work));
+                let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
+                    &slot_bg.vm.resources,
+                );
+                return;
             }
-        };
-        if let Some(dropped_out) = unclaimed {
-            // The caller already left; retiring the orphaned result must
-            // survive a panicking resource `Drop`.
-            catch_and_discard(move || drop(dropped_out));
-            let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
-                &vm_bg.resources,
-            );
-            return;
-        }
-        if !(vm_bg.wake)(caller) {
-            let orphan = take_dirty_job_slot(&vm_bg, caller, job_id);
-            if let Some(orphan_slot) = orphan {
+            let finished = work();
+            let unclaimed = {
+                let mut st = slot_bg
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !st.retired
+                    && st.job_id == job_id
+                    && matches!(st.slot, Some(DirtyCallSlot::Running))
+                {
+                    st.slot = Some(finished);
+                    slot_bg.status.store(SLOT_FINISHED, Ordering::Release);
+                    None
+                } else {
+                    Some(finished)
+                }
+            };
+            if let Some(dropped_out) = unclaimed {
+                // The caller already left; retiring the orphaned result must
+                // survive a panicking resource `Drop`.
+                catch_and_discard(move || drop(dropped_out));
+                let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
+                    &slot_bg.vm.resources,
+                );
+                return;
+            }
+            if slot_bg.active_job_id.load(Ordering::Acquire) == job_id
+                && !(slot_bg.vm.wake)(slot_bg.pid)
+                && let Some((orphan_slot, _)) = slot_bg.clear_if_matching(job_id)
+            {
                 catch_and_discard(move || drop(orphan_slot));
                 let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
-                    &vm_bg.resources,
+                    &slot_bg.vm.resources,
                 );
             }
-        }
+        });
     }))
 }
 
@@ -1089,9 +1368,11 @@ impl Drop for RunningJob {
 /// output on the caller's own scheduler, where it can read the process heap,
 /// arm selects, update counters, and build the reply.
 ///
-/// The caller parks while the job runs, so other processes, signals, and
-/// exits proceed. A caller that exits meanwhile drops the job or its output,
-/// so what the job owns (such as duplicated descriptors) is released.
+/// The caller submits the job immediately before trapping to `await_slot/3`,
+/// so fast jobs that finish during the trap dispatch complete on first entry
+/// without parking, and slower jobs park until `DirtyNifDone` wakes the caller
+/// (2 turns instead of 3). A caller that exits meanwhile drops the job or its
+/// output, so what the job owns (such as duplicated descriptors) is released.
 ///
 /// Only a VM that schedules in real time registers the waker a parked caller
 /// needs. Without one the job runs inline: in a bare native-function
@@ -1101,13 +1382,9 @@ impl Drop for RunningJob {
 /// nondeterministic. A full worker queue raises `system_limit`, and a
 /// panicking job raises `error:rust_panic` in the caller.
 ///
-/// Starting a job changes state before the trap to the park, so the native
-/// function that calls this must be marked
-/// [`dreamvm_core_bif::CoreBifParksCaller`] to keep it out of the JIT's
-/// fast probe, which may discard a trap and run the function again. Whatever
-/// `job` owns is dropped without `finish` when the caller exits first or the
-/// pool refuses the job, so a job that holds shared state releases it in its
-/// own `Drop`.
+/// When called from an unsynchronized JIT fast-BIF probe (`!env.can_park()`)
+/// on a real-time VM, this declines cleanly (`BifColdOutcome::NotHandled`) so
+/// the runtime falls back to synchronized dispatch without starting a job.
 #[doc(hidden)]
 pub fn run_dirty_job<'ctx, 'call, 'vm, T: Send + 'static>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -1116,15 +1393,21 @@ pub fn run_dirty_job<'ctx, 'call, 'vm, T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     finish: DirtyJobFinish<T>,
 ) -> BifRet<'call> {
-    let vm_opt = match env.self_pid.as_pid() {
-        Some(_) => DIRTY_VM_WAKERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&env.resources.table_id())
-            .cloned(),
-        None => None,
+    if !env.can_park() {
+        if env.self_pid.as_pid().is_some()
+            && (env.ctx.dirty_slot.is_some() || has_registered_vm(env.resources.table_id()))
+        {
+            return dreamvm_core_bif::yielding::decline_call();
+        }
+        let output = job();
+        return finish(env, args, output);
+    }
+    let actor_slot = if env.self_pid.as_pid().is_some() {
+        resolve_actor_dirty_slot(env)
+    } else {
+        None
     };
-    let Some(vm) = vm_opt else {
+    let Some(actor_slot) = actor_slot else {
         let output = job();
         return finish(env, args, output);
     };
@@ -1132,30 +1415,45 @@ pub fn run_dirty_job<'ctx, 'call, 'vm, T: Send + 'static>(
     let Some(job_word) = i64::try_from(job_id).ok().and_then(RawWord::try_from_i64) else {
         return BifRet::err(BifErr::SystemLimit);
     };
-    let run: Box<dyn FnOnce() -> Box<dyn FinishDirtyJob> + Send> = Box::new(move || {
-        Box::new(JobOutput {
-            output: job(),
-            finish,
-        })
+    let quota = dreamvm_core_heap::quota::with_current_isolate_quota(Arc::clone);
+    if !actor_slot.arm_running(job_id, quota.clone()) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let work: DirtySlotWork = Box::new(move || {
+        let done = catch_unwind(AssertUnwindSafe(move || -> Box<dyn FinishDirtyJob> {
+            Box::new(JobOutput {
+                output: job(),
+                finish,
+            })
+        }))
+        .unwrap_or_else(|payload| {
+            dispose_panic_payload(payload);
+            Box::new(PanickedJob)
+        });
+        DirtyCallSlot::FinishedNative(done)
     });
-    vm.in_flight
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(env.self_pid)
-        .or_default()
-        .insert(
-            job_id,
-            DirtyCallSlot::Pending(NativeDirtyJob { schedule, run }),
-        );
-    // The park submits the job on its first entry, so a job cannot finish
-    // before its caller parks.
-    let raw_args: Vec<RawWord> = args.iter().map(|v| v.raw()).collect();
-    let args_tuple = alloc_tuple_in_heap(&mut env.ctx.heap, &raw_args);
+    if let Err(refused) =
+        submit_slot_work(pool_for(schedule), &actor_slot, job_id, quota.clone(), work)
+    {
+        let _ = actor_slot.clear_if_matching(job_id);
+        let _caught = CaughtDispatch::new();
+        drop_in_quota_scope(refused, quota.as_ref());
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    let args_tuple = alloc_args_tuple(env, args);
     trap_to(
         DIRTY_TYPED_PARK_MOD,
         DIRTY_TYPED_PARK_FUN,
         &[RawWord::small(0), job_word, args_tuple],
     )
+}
+
+::inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller {
+        module: DIRTY_TYPED_PARK_MOD,
+        function: DIRTY_TYPED_PARK_FUN,
+        arity: 3,
+    }
 }
 
 ::inventory::submit! {
@@ -1189,18 +1487,22 @@ pub fn run_typed_dirty_bif<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     }
 
-    let res_key = env.resources.table_id();
-    let has_vm_waker = DIRTY_VM_WAKERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(&res_key);
+    if !env.can_park()
+        && env.self_pid.as_pid().is_some()
+        && (env.ctx.dirty_slot.is_some() || has_registered_vm(env.resources.table_id()))
+    {
+        return dreamvm_core_bif::yielding::decline_call();
+    }
 
-    if has_vm_waker && env.self_pid.as_pid().is_some() {
-        // Trap into `__dreamvm_dirty_typed_park:await_slot/3`, which submits the
-        // job on its first entry and re-runs on wake. Both identities travel as small immediates, so publish them in the
-        // checked signed immediate domain rather than an unchecked cast.
+    let actor_slot = if env.self_pid.as_pid().is_some() {
+        resolve_actor_dirty_slot(env)
+    } else {
+        None
+    };
+
+    if let Some(actor_slot) = actor_slot {
         let job_id = next_dirty_job_id();
-        let (Some(callsite_id), Some(job_id)) = (
+        let (Some(callsite_word), Some(job_word)) = (
             i64::try_from(callsite_id)
                 .ok()
                 .and_then(RawWord::try_from_i64),
@@ -1208,12 +1510,41 @@ pub fn run_typed_dirty_bif<'ctx, 'call, 'vm>(
         ) else {
             return BifRet::err(BifErr::SystemLimit);
         };
-        let raw_args: Vec<RawWord> = args.iter().map(|v| v.raw()).collect();
-        let built_tup = alloc_tuple_in_heap(&mut env.ctx.heap, &raw_args);
+        let mut slabs = Vec::with_capacity(entry.expected_arity);
+        for val in args {
+            match DetachedTermSlab::from_heap(&env.ctx.heap, val.raw()) {
+                Ok(s) => slabs.push(s),
+                Err(_) => return BifRet::err(BifErr::SystemLimit),
+            }
+        }
+        let quota = dreamvm_core_heap::quota::with_current_isolate_quota(Arc::clone);
+        if !actor_slot.arm_running(job_id, quota.clone()) {
+            return BifRet::err(BifErr::BadArg);
+        }
+        let worker = entry.worker;
+        let vm_bg = Arc::clone(&actor_slot.vm);
+        let work: DirtySlotWork = Box::new(move || {
+            let outcome =
+                run_dirty_worker_contained(worker, &slabs, &vm_bg.atoms, &vm_bg.resources);
+            catch_and_discard(move || drop(slabs));
+            DirtyCallSlot::Finished(outcome)
+        });
+        if let Err(refused) = submit_slot_work(
+            pool_for(entry.schedule),
+            &actor_slot,
+            job_id,
+            quota.clone(),
+            work,
+        ) {
+            let _ = actor_slot.clear_if_matching(job_id);
+            let _caught = CaughtDispatch::new();
+            drop_in_quota_scope(refused, quota.as_ref());
+            return BifRet::err(BifErr::SystemLimit);
+        }
         return trap_to(
             DIRTY_TYPED_PARK_MOD,
             DIRTY_TYPED_PARK_FUN,
-            &[callsite_id, job_id, built_tup],
+            &[callsite_word, job_word, RawWord::NIL],
         );
     }
 
@@ -1242,20 +1573,24 @@ fn run_typed_dirty_bif_standalone_on<'ctx, 'call, 'vm>(
     let atoms_bg = Arc::clone(&atoms_arc);
     let res_bg = Arc::clone(&res_arc);
     let worker = entry.worker;
+    let quota = dreamvm_core_heap::quota::with_current_isolate_quota(Arc::clone);
+    let quota_bg = quota.clone();
     let pair = Arc::new((Mutex::new(None::<DirtyWorkerResult>), Condvar::new()));
     let pair_bg = Arc::clone(&pair);
     if let Err(refused_job) = pool.try_submit(Box::new(move || {
         let _caught = CaughtDispatch::new();
-        let outcome = run_dirty_worker_contained(worker, &slabs, &atoms_bg, &res_bg);
-        *pair_bg
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
-        pair_bg.1.notify_one();
-        catch_and_discard(move || drop(slabs));
+        dreamvm_core_heap::quota::with_isolate_quota(quota_bg.as_ref(), move || {
+            let outcome = run_dirty_worker_contained(worker, &slabs, &atoms_bg, &res_bg);
+            *pair_bg
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+            pair_bg.1.notify_one();
+            catch_and_discard(move || drop(slabs));
+        });
     })) {
         let _caught = CaughtDispatch::new();
-        catch_and_discard(move || drop(refused_job));
+        drop_in_quota_scope(refused_job, quota.as_ref());
         return BifRet::err(BifErr::SystemLimit);
     }
 
@@ -1351,6 +1686,43 @@ mod tests {
         env
     }
 
+    fn insert_test_slot(
+        vm: &Arc<RegisteredDirtyVm>,
+        pid: RawWord,
+        job_id: u64,
+        slot: DirtyCallSlot,
+    ) -> Arc<ActorDirtySlot> {
+        let actor_slot = {
+            let mut map = vm
+                .actor_slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                map.entry(pid)
+                    .or_insert_with(|| Arc::new(ActorDirtySlot::new(Arc::clone(vm), pid))),
+            )
+        };
+        let status = match &slot {
+            DirtyCallSlot::Running => SLOT_RUNNING,
+            DirtyCallSlot::Finished(_) | DirtyCallSlot::FinishedNative(_) => SLOT_FINISHED,
+        };
+        {
+            let mut st = actor_slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_none = st.slot.is_none();
+            st.job_id = job_id;
+            st.slot = Some(slot);
+            if was_none {
+                vm.in_flight_count.fetch_add(1, Ordering::Relaxed);
+            }
+            actor_slot.active_job_id.store(job_id, Ordering::Release);
+            actor_slot.status.store(status, Ordering::Release);
+        }
+        actor_slot
+    }
+
     #[test]
     fn dirty_waker_refuses_replacement_while_live_and_preserves_parked_result() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1375,27 +1747,17 @@ mod tests {
             test_waker(),
             Arc::default(),
         );
-        let entry_a = DIRTY_VM_WAKERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-            .expect("first registration");
+        let entry_a = lookup_registered_vm(key).expect("first registration");
         let pid = RawWord::small(7);
         let job_id = 41_u64;
-        entry_a
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                pid,
-                HashMap::from([(
-                    job_id,
-                    DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(DirtyTypedOutcome::Err(
-                        BifErr::BadArg,
-                    ))),
-                )]),
-            );
+        let actor_slot = insert_test_slot(
+            &entry_a,
+            pid,
+            job_id,
+            DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(DirtyTypedOutcome::Err(
+                BifErr::BadArg,
+            ))),
+        );
 
         // Registering a second waker while `guard_a` is live must be refused
         // without displacing `entry_a`.
@@ -1413,17 +1775,12 @@ mod tests {
             "a second registration for the same live key must be refused"
         );
         {
-            let wakers = DIRTY_VM_WAKERS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let current = wakers
-                .get(&key)
-                .expect("original registration must stay live");
-            assert!(Arc::ptr_eq(current, &entry_a));
+            let current = lookup_registered_vm(key).expect("original registration must stay live");
+            assert!(Arc::ptr_eq(&current, &entry_a));
         }
 
         // The parked continuation must consume the existing finished result
-        // without resubmitting the job, and prune the now-empty PID bucket.
+        // without resubmitting the job, leaving the reusable slot empty.
         let mut region = RegionOwner::with_capacity(4096, 256);
         let (err_code, _) = region
             .with_bif_ctx(|ctx| {
@@ -1442,22 +1799,12 @@ mod tests {
             0,
             "finished slot must be consumed rather than resubmitted"
         );
-        assert!(
-            entry_a
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "consuming the last finished slot must prune the empty PID bucket"
-        );
+        assert_eq!(in_flight_dirty_bif_count(key), 0);
+        assert_eq!(actor_slot.status.load(Ordering::Acquire), SLOT_EMPTY);
 
         drop(guard_a);
         assert!(
-            DIRTY_VM_WAKERS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&key)
-                .is_none(),
+            lookup_registered_vm(key).is_none(),
             "dropping the live guard removes the registration"
         );
 
@@ -1478,70 +1825,70 @@ mod tests {
             test_waker(),
             Arc::default(),
         );
-        let entry = DIRTY_VM_WAKERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-            .expect("registered");
+        let entry = lookup_registered_vm(key).expect("registered");
         let pid_a = RawWord::small(11);
         let pid_b = RawWord::small(22);
         let pid_c = RawWord::small(33);
-        {
-            let mut map = entry
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.insert(
-                pid_a,
-                HashMap::from([
-                    (1_u64, DirtyCallSlot::Running),
-                    (
-                        2_u64,
-                        DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(
-                            DirtyTypedOutcome::Err(BifErr::BadArg),
-                        )),
-                    ),
-                ]),
-            );
-            map.insert(
-                pid_b,
-                HashMap::from([
-                    (10_u64, DirtyCallSlot::Running),
-                    (
-                        20_u64,
-                        DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(
-                            DirtyTypedOutcome::Err(BifErr::SystemLimit),
-                        )),
-                    ),
-                ]),
-            );
-            map.insert(pid_c, HashMap::from([(30_u64, DirtyCallSlot::Running)]));
-        }
+        let slot_a = insert_test_slot(
+            &entry,
+            pid_a,
+            1_u64,
+            DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(DirtyTypedOutcome::Err(
+                BifErr::BadArg,
+            ))),
+        );
+        let _slot_b = insert_test_slot(
+            &entry,
+            pid_b,
+            20_u64,
+            DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(DirtyTypedOutcome::Err(
+                BifErr::SystemLimit,
+            ))),
+        );
+        let _slot_c = insert_test_slot(&entry, pid_c, 30_u64, DirtyCallSlot::Running);
+        assert_eq!(in_flight_dirty_bif_count(key), 3);
 
         on_actor_exit_dirty_bif(key, pid_a);
 
+        assert!(
+            slot_a
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retired,
+            "exiting pid slot must be retired"
+        );
         let remaining = entry
-            .in_flight
+            .actor_slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(
             !remaining.contains_key(&pid_a),
-            "exiting pid bucket must be removed"
+            "exiting pid slot must be removed"
         );
-        assert_eq!(remaining.len(), 2, "other pid buckets must remain");
-        let b_slots = remaining.get(&pid_b).expect("pid_b bucket intact");
-        assert!(matches!(b_slots.get(&10), Some(DirtyCallSlot::Running)));
+        assert_eq!(remaining.len(), 2, "other pid slots must remain");
+        let b_slot = remaining.get(&pid_b).expect("pid_b slot intact");
         assert!(matches!(
-            b_slots.get(&20),
+            b_slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .slot,
             Some(DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(
                 DirtyTypedOutcome::Err(BifErr::SystemLimit)
             )))
         ));
-        let c_slots = remaining.get(&pid_c).expect("pid_c bucket intact");
-        assert!(matches!(c_slots.get(&30), Some(DirtyCallSlot::Running)));
+        let c_slot = remaining.get(&pid_c).expect("pid_c slot intact");
+        assert!(matches!(
+            c_slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .slot,
+            Some(DirtyCallSlot::Running)
+        ));
         drop(remaining);
-        assert_eq!(in_flight_dirty_bif_count(key), 3);
+        assert_eq!(in_flight_dirty_bif_count(key), 2);
     }
 
     #[test]
@@ -1589,12 +1936,6 @@ mod tests {
             test_waker(),
             Arc::default(),
         );
-        let vm = DIRTY_VM_WAKERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-            .expect("registered");
         let pid = RawWord::small(99);
         let mut region = RegionOwner::with_capacity(4096, 256);
         let (parked_err, _) = region
@@ -1617,13 +1958,6 @@ mod tests {
             in_flight_dirty_bif_count(key),
             0,
             "refused parked submission must clean up its in-flight slot"
-        );
-        assert!(
-            vm.in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "refused parked submission must prune empty PID bucket"
         );
 
         // Path 2: standalone submission returns SystemLimit without blocking.
@@ -1706,12 +2040,6 @@ mod tests {
             }),
             Arc::default(),
         );
-        let vm = DIRTY_VM_WAKERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-            .expect("registered");
         let pid = RawWord::small(77);
         let job_id = 777_i64;
         let mut region = RegionOwner::with_capacity(4096, 256);
@@ -1739,7 +2067,7 @@ mod tests {
             .expect("parked caller must wake even when panic payload Drop panics");
         assert_eq!(woken_pid, pid);
 
-        // Second call materializes error:rust_panic and prunes the empty PID bucket.
+        // Second call materializes error:rust_panic and clears the reusable slot.
         let ((second_cold, raises_rust_panic), _) = region
             .with_bif_ctx(|ctx| {
                 let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
@@ -1764,12 +2092,10 @@ mod tests {
             .expect("bif ctx");
         assert!(second_cold);
         assert!(raises_rust_panic, "expected error:rust_panic");
-        assert!(
-            vm.in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "empty PID bucket must be pruned after consuming Finished"
+        assert_eq!(
+            in_flight_dirty_bif_count(key),
+            0,
+            "in_flight count must return to 0 after consuming Finished"
         );
     }
 
@@ -1853,18 +2179,6 @@ mod tests {
         )))
     }
 
-    fn pending_job(run: impl FnOnce() -> i64 + Send + 'static) -> DirtyCallSlot {
-        DirtyCallSlot::Pending(NativeDirtyJob {
-            schedule: TypedDirtySchedule::Io,
-            run: Box::new(move || {
-                Box::new(JobOutput {
-                    output: run(),
-                    finish: finish_sum,
-                })
-            }),
-        })
-    }
-
     /// Calls the park for native job `job_id` with the native function's
     /// arguments `[base]`, answering the result or `None` when it parked.
     fn await_native_job(
@@ -1897,7 +2211,7 @@ mod tests {
     }
 
     #[test]
-    fn a_native_job_runs_once_its_caller_parks_and_finishes_on_resumption() {
+    fn a_native_job_runs_off_scheduler_and_finishes_on_resumption() {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let resources = Arc::new(SharedColdResourceTable::new());
         let key = resources.table_id();
@@ -1916,45 +2230,48 @@ mod tests {
             }),
             Arc::default(),
         );
-        let vm = DIRTY_VM_WAKERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-            .expect("registered");
-        let pid = RawWord::small(51);
-        let job_id = 5_100_i64;
+        let pid = RawWord::pid(51, 0);
         let (ran_tx, ran_rx) = mpsc::channel();
-        vm.in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(pid)
-            .or_default()
-            .insert(
-                job_id as u64,
-                pending_job(move || {
-                    let _ = ran_tx.send(std::thread::current().name().map(str::to_owned));
-                    40
-                }),
-            );
-        assert!(
-            ran_rx.try_recv().is_err(),
-            "a pending job waits for its caller to park"
-        );
-
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let mut region = RegionOwner::with_capacity(4096, 256);
-        assert_eq!(
-            await_native_job(&mut region, pid, job_id, 2, &atoms, &resources),
-            None,
-            "the first entry submits the job and parks"
-        );
+
+        let (job_id, _) = region
+            .with_bif_ctx(|ctx| {
+                let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
+                let args = [BifVal::from_raw_unchecked_call(RawWord::small(2))];
+                let ret = run_dirty_job(
+                    &mut env,
+                    &args,
+                    TypedDirtySchedule::Io,
+                    move || {
+                        let _ = ran_tx.send(std::thread::current().name().map(str::to_owned));
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        40
+                    },
+                    finish_sum,
+                );
+                assert!(ret.is_cold_outcome());
+                let stash = take_pending_cold_outcome().expect("trap outcome");
+                match *stash {
+                    BifColdOutcome::Trap { args, .. } => args[1].as_small().expect("job_id small"),
+                    other => panic!("expected Trap, got {other:?}"),
+                }
+            })
+            .expect("bif ctx");
+
         let worker = ran_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("job ran");
+            .expect("job ran immediately after Turn-1 submission");
         assert!(
             worker.is_some_and(|name| name.starts_with("dream-typed-dirty-io")),
             "the job runs on the dirty I/O pool"
         );
+        assert_eq!(
+            await_native_job(&mut region, pid, job_id, 2, &atoms, &resources),
+            None,
+            "an in-flight job parks on AwaitDirty"
+        );
+        let _ = release_tx.send(());
         assert_eq!(woke_rx.recv_timeout(Duration::from_secs(5)), Ok(pid));
 
         assert_eq!(
@@ -1966,47 +2283,202 @@ mod tests {
     }
 
     #[test]
-    fn an_exiting_caller_drops_its_pending_native_job() {
+    fn an_exiting_caller_drops_its_finished_native_job_output() {
         struct DropFlag(Arc<AtomicUsize>);
         impl Drop for DropFlag {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
+        fn finish_drop_flag<'call>(
+            _env: &mut CoreBifEnv<'_, 'call, '_>,
+            _args: &[BifVal<'call>],
+            _output: DropFlag,
+        ) -> BifRet<'call> {
+            BifRet::ok(BifVal::nil())
+        }
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let resources = Arc::new(SharedColdResourceTable::new());
         let key = resources.table_id();
         let _guard = register_dirty_bif_waker(key, atoms, resources, test_waker(), Arc::default());
-        let vm = DIRTY_VM_WAKERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-            .expect("registered");
+        let vm = lookup_registered_vm(key).expect("registered");
         let pid = RawWord::small(52);
         let dropped = Arc::new(AtomicUsize::new(0));
         let held = DropFlag(Arc::clone(&dropped));
-        vm.in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(pid)
-            .or_default()
-            .insert(
-                1,
-                pending_job(move || {
-                    drop(held);
-                    0
-                }),
-            );
+        insert_test_slot(
+            &vm,
+            pid,
+            1,
+            DirtyCallSlot::FinishedNative(Box::new(JobOutput {
+                output: held,
+                finish: finish_drop_flag,
+            })),
+        );
 
         on_actor_exit_dirty_bif(key, pid);
 
         assert_eq!(
             dropped.load(Ordering::SeqCst),
             1,
-            "what the job held is released"
+            "what the finished job held is released"
         );
         assert_eq!(in_flight_dirty_bif_count(key), 0);
+    }
+
+    #[test]
+    fn run_dirty_job_submits_in_turn_one_and_declines_when_can_park_is_false() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = Arc::new(SharedColdResourceTable::new());
+        let key = resources.table_id();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let woke_tx = Mutex::new(woke_tx);
+        let _guard = register_dirty_bif_waker(
+            key,
+            Arc::clone(&atoms),
+            Arc::clone(&resources),
+            Arc::new(move |pid| {
+                let _ = woke_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send(pid);
+                true
+            }),
+            Arc::default(),
+        );
+        let pid = RawWord::pid(42, 0);
+        let mut region = RegionOwner::with_capacity(4096, 256);
+
+        // With `can_park == false` (JIT fast probe), `run_dirty_job` declines
+        // cleanly with `NotHandled` without starting any worker job.
+        let (declined, _) = region
+            .with_bif_ctx(|ctx| {
+                ctx.can_park = false;
+                let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
+                let args = [BifVal::from_raw_unchecked_call(RawWord::small(2))];
+                let ret = run_dirty_job(
+                    &mut env,
+                    &args,
+                    TypedDirtySchedule::Io,
+                    || panic!("probe must decline before submitting"),
+                    finish_sum,
+                );
+                let stash = take_pending_cold_outcome();
+                ret.is_cold_outcome()
+                    && matches!(stash.as_deref(), Some(BifColdOutcome::NotHandled))
+            })
+            .expect("bif ctx");
+        assert!(declined, "can_park=false must decline via NotHandled");
+        assert_eq!(in_flight_dirty_bif_count(key), 0);
+
+        // With `can_park == true`, `run_dirty_job` submits immediately in Turn 1;
+        // once the job finishes, the very first `await_slot` entry returns the
+        // finished value without parking.
+        let (trap_job_id, _) = region
+            .with_bif_ctx(|ctx| {
+                let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
+                let args = [BifVal::from_raw_unchecked_call(RawWord::small(2))];
+                let ret = run_dirty_job(
+                    &mut env,
+                    &args,
+                    TypedDirtySchedule::Io,
+                    || 40_i64,
+                    finish_sum,
+                );
+                assert!(ret.is_cold_outcome());
+                let stash = take_pending_cold_outcome().expect("trap outcome");
+                match *stash {
+                    BifColdOutcome::Trap { args, .. } => args[1].as_small().expect("job_id small"),
+                    other => panic!("expected Trap, got {other:?}"),
+                }
+            })
+            .expect("bif ctx");
+        assert_eq!(
+            woke_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(pid),
+            "Turn-1 submission must run immediately on DirtyPool without waiting for await_slot"
+        );
+        assert_eq!(
+            await_native_job(&mut region, pid, trap_job_id, 2, &atoms, &resources),
+            Some(Ok(RawWord::small(42))),
+            "first await_slot entry must finish immediately without parking once Turn-1 job is done"
+        );
+        assert_eq!(in_flight_dirty_bif_count(key), 0);
+    }
+
+    #[test]
+    fn dirty_pool_spawns_strictly_on_demand_and_retires_excess_idle_workers() {
+        let pool = DirtyPool::new_with_idle_timeout(
+            "test-dirty-ondemand",
+            4,
+            16,
+            Duration::from_micros(10),
+            Duration::from_millis(40),
+        );
+        assert_eq!(
+            pool.live_worker_count(),
+            0,
+            "DirtyPool must spawn 0 OS threads before the first job"
+        );
+
+        // Single job spawns exactly 1 worker.
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(
+            pool.try_submit(Box::new(move || {
+                let _ = done_tx.send(());
+            }))
+            .is_ok()
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first job ran");
+        assert_eq!(
+            pool.live_worker_count(),
+            1,
+            "sequential work must keep exactly 1 worker"
+        );
+
+        // Two concurrent blocking jobs scale up to 2 workers.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let release_bg = Arc::clone(&release_rx);
+        assert!(
+            pool.try_submit(Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = release_bg
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv_timeout(Duration::from_secs(5));
+            }))
+            .is_ok()
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking job started");
+
+        let (second_tx, second_rx) = mpsc::channel();
+        assert!(
+            pool.try_submit(Box::new(move || {
+                let _ = second_tx.send(());
+            }))
+            .is_ok()
+        );
+        second_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second concurrent job ran");
+        assert_eq!(pool.live_worker_count(), 2);
+        let _ = release_tx.send(());
+
+        // Excess idle worker above 1 retires after idle_timeout.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pool.live_worker_count() > 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            pool.live_worker_count(),
+            1,
+            "excess idle worker must retire back to 1 warm worker"
+        );
     }
 
     #[test]
@@ -2074,6 +2546,119 @@ mod tests {
         assert!(
             second.is_ok(),
             "a queued job waited behind a blocked worker"
+        );
+    }
+
+    #[test]
+    fn dirty_job_propagates_isolate_quota_across_worker_alloc_and_caller_drop() {
+        use dreamvm_core_heap::binary::alloc_shared_refc_bin_raw;
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+        use dreamvm_core_heap::region::{TrackedBinBox, TrackedBinVec, alloc_tracked_bin_vec};
+
+        fn finish_tracked<'call>(
+            env: &mut CoreBifEnv<'_, 'call, '_>,
+            _args: &[BifVal<'call>],
+            bytes: TrackedBinVec,
+        ) -> BifRet<'call> {
+            let w =
+                alloc_shared_refc_bin_raw(&mut env.ctx.heap, Arc::new(TrackedBinBox::from(bytes)));
+            BifRet::ok(env.ctx.brand_raw(w))
+        }
+
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 16 * 1024 * 1024,
+            max_binary_bytes: 8 * 1024 * 1024,
+            ..IsolateMemoryQuota::default()
+        });
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = Arc::new(SharedColdResourceTable::new());
+        let key = resources.table_id();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let woke_tx = Mutex::new(woke_tx);
+        let _guard = register_dirty_bif_waker(
+            key,
+            Arc::clone(&atoms),
+            Arc::clone(&resources),
+            Arc::new(move |pid| {
+                let _ = woke_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send(pid);
+                true
+            }),
+            Arc::default(),
+        );
+
+        let pid = RawWord::pid(303, 0);
+        with_isolate_quota(Some(&quota), || {
+            let mut region = RegionOwner::with_capacity(512, 64);
+            let (trap_args, _) = region
+                .with_bif_ctx(|ctx| {
+                    let mut env =
+                        CoreBifEnv::with_defaults(ctx, pid, &atoms, fallback_ets_registry());
+                    env.resources = &resources;
+                    let ret = run_dirty_job(
+                        &mut env,
+                        &[],
+                        TypedDirtySchedule::Io,
+                        || alloc_tracked_bin_vec(&[0xAB; 8192], 0),
+                        finish_tracked,
+                    );
+                    assert!(ret.is_cold_outcome());
+                    match take_pending_cold_outcome().map(|b| *b) {
+                        Some(BifColdOutcome::Trap { args, .. }) => args,
+                        other => panic!("expected Trap, got {other:?}"),
+                    }
+                })
+                .expect("bif ctx");
+
+            assert_eq!(woke_rx.recv_timeout(Duration::from_secs(5)), Ok(pid));
+
+            let _ = region
+                .with_bif_ctx(|ctx| {
+                    // Also verify `await_slot` with `can_park = false` declines cleanly.
+                    ctx.can_park = false;
+                    let vals = [
+                        ctx.brand_raw(trap_args[0]),
+                        ctx.brand_raw(trap_args[1]),
+                        ctx.brand_raw(trap_args[2]),
+                    ];
+                    let mut probe_env =
+                        CoreBifEnv::with_defaults(ctx, pid, &atoms, fallback_ets_registry());
+                    probe_env.resources = &resources;
+                    let probe_ret = dirty_typed_park_await_slot(&mut probe_env, &vals);
+                    assert!(probe_ret.is_cold_outcome());
+                    assert!(matches!(
+                        take_pending_cold_outcome().as_deref(),
+                        Some(BifColdOutcome::NotHandled)
+                    ));
+
+                    ctx.can_park = true;
+                    let mut env =
+                        CoreBifEnv::with_defaults(ctx, pid, &atoms, fallback_ets_registry());
+                    env.resources = &resources;
+                    let ret = dirty_typed_park_await_slot(&mut env, &vals);
+                    assert!(ret.into_result().is_ok());
+                })
+                .expect("await_slot");
+            assert!(
+                quota.snapshot().binary_bytes >= 8192,
+                "DirtyPool TrackedBinVec allocation must charge active IsolateQuotaAccount"
+            );
+            drop(region);
+        });
+
+        let snap = quota.snapshot();
+        assert_eq!(
+            snap.binary_bytes, 0,
+            "binary_bytes must return to 0 on drop"
+        );
+        assert_eq!(
+            snap.total_bytes(),
+            0,
+            "total_bytes must return to 0 on drop"
         );
     }
 }

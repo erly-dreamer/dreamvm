@@ -290,6 +290,12 @@ pub struct BifCtx<'call> {
     pub file_subsystem: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
     /// Optional per-VM socket subsystem handle (`Arc<CoreSocketRegistry>`).
     pub socket_subsystem: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    /// Whether this dispatch site can park the caller on a trap / dirty job (`false`
+    /// inside unsynchronized JIT fast-BIF probes, where parking BIFs decline cleanly).
+    pub can_park: bool,
+    /// Reusable per-actor dirty-BIF slot handle moved in/out of `ColdSuspendedState`
+    /// across synchronized BIF calls.
+    pub dirty_slot: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
     _brand: PhantomData<fn(&'call ()) -> &'call ()>,
 }
 
@@ -337,6 +343,8 @@ impl RegionOwnerBifExt for RegionOwner {
             input_bytes_hint: 0,
             file_subsystem: None,
             socket_subsystem: None,
+            can_park: true,
+            dirty_slot: None,
             _brand: PhantomData,
         };
         let out = f(&mut ctx);
