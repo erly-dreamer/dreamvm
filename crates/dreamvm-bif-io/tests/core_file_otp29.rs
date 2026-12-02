@@ -1360,3 +1360,116 @@ fn fast_probe_can_park_false_without_dirty_waker_declines_cleanly_instead_of_pan
             .expect("probe ctx");
     });
 }
+
+#[test]
+fn set_permissions_and_set_owner_reject_out_of_width_with_badarg_before_path() {
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP");
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("width_probe.txt");
+    std::fs::write(&probe, b"ok").unwrap();
+
+    // Verify pinned OTP returns `{error, badarg}` (from NIF `badarg`) on width rejections.
+    let otp_stdout = run_erl_eval(
+        &otp,
+        &format!(
+            concat!(
+                "F = \"{}\", ",
+                "R1 = file:change_mode(F, -1), ",
+                "R2 = file:change_mode(F, 16#100000000), ",
+                "R3 = file:change_mode(F, 1 bsl 100), ",
+                "R4 = file:change_owner(F, 16#80000000), ",
+                "R5 = file:change_owner(F, -16#80000001), ",
+                "R6 = file:change_owner(F, 0, 16#80000000), ",
+                "R7 = prim_file:write_file_info(F, {{file_info,undefined,undefined,undefined,undefined,undefined,undefined,-1,undefined,undefined,undefined,undefined,undefined,undefined}}, []), ",
+                "io:format(\"~0p|~0p|~0p|~0p|~0p|~0p|~0p~n\", [R1, R2, R3, R4, R5, R6, R7]), halt()."
+            ),
+            probe.display()
+        ),
+    );
+    assert_eq!(
+        otp_stdout.trim(),
+        "{error,badarg}|{error,badarg}|{error,badarg}|{error,badarg}|{error,badarg}|{error,badarg}|{error,badarg}"
+    );
+
+    let reg = Arc::new(CoreFileRegistry::new());
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(4096, 512);
+    let perm_slot = CoreFileBifRegistry::resolve_by_names("prim_file", "set_permissions_nif", 2)
+        .expect("prim_file:set_permissions_nif/2 registered");
+    let owner_slot = CoreFileBifRegistry::resolve_by_names("prim_file", "set_owner_nif", 3)
+        .expect("prim_file:set_owner_nif/3 registered");
+
+    with_core_file_registry(reg, || {
+        let valid_path_bytes = probe.as_os_str().as_bytes().to_vec();
+        owner
+            .with_bif_ctx(|ctx| {
+                let valid_path = alloc_binary_raw(&mut ctx.heap, &valid_path_bytes);
+                let bad_path_atom = RawWord::atom(atoms.intern("not_a_path"));
+                let bad_path_nul = alloc_binary_raw(&mut ctx.heap, b"\0");
+                let big_u32_plus_one =
+                    dreamvm_core_heap::bigint::from_u64(&mut ctx.heap, u64::from(u32::MAX) + 1);
+                let huge_pos_big =
+                    dreamvm_core_heap::bigint::from_i128(&mut ctx.heap, 1i128 << 100);
+                let huge_neg_big =
+                    dreamvm_core_heap::bigint::from_i128(&mut ctx.heap, -(1i128 << 100));
+                let i32_over =
+                    dreamvm_core_heap::bigint::from_i64(&mut ctx.heap, i64::from(i32::MAX) + 1);
+                let i32_under =
+                    dreamvm_core_heap::bigint::from_i64(&mut ctx.heap, i64::from(i32::MIN) - 1);
+                let not_an_int = RawWord::atom(atoms.intern("mode"));
+
+                let mut cenv = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
+
+                // set_permissions_nif/2 rejects negative, > u32::MAX, bignums, and non-integers
+                // with BadArg BEFORE pathname marshaling (even on NUL-byte or atom paths).
+                for bad_mode in [
+                    RawWord::small(-1),
+                    big_u32_plus_one,
+                    huge_pos_big,
+                    huge_neg_big,
+                    not_an_int,
+                ] {
+                    for path_w in [valid_path, bad_path_nul, bad_path_atom] {
+                        let args = [cenv.ctx.brand_raw(path_w), cenv.ctx.brand_raw(bad_mode)];
+                        assert_eq!(
+                            CoreFileBifRegistry::call(perm_slot, &mut cenv, &args).into_result(),
+                            Err(BifErr::BadArg),
+                            "set_permissions_nif/2 must raise BadArg"
+                        );
+                    }
+                }
+
+                // set_owner_nif/3 rejects out-of-i32 uid/gid, bignums, and non-integers
+                // with BadArg BEFORE pathname marshaling.
+                let zero = RawWord::small(0);
+                for (uid_w, gid_w) in [
+                    (i32_over, zero),
+                    (i32_under, zero),
+                    (huge_pos_big, zero),
+                    (huge_neg_big, zero),
+                    (not_an_int, zero),
+                    (zero, i32_over),
+                    (zero, i32_under),
+                    (zero, huge_pos_big),
+                    (zero, not_an_int),
+                ] {
+                    for path_w in [valid_path, bad_path_nul, bad_path_atom] {
+                        let args = [
+                            cenv.ctx.brand_raw(path_w),
+                            cenv.ctx.brand_raw(uid_w),
+                            cenv.ctx.brand_raw(gid_w),
+                        ];
+                        assert_eq!(
+                            CoreFileBifRegistry::call(owner_slot, &mut cenv, &args).into_result(),
+                            Err(BifErr::BadArg),
+                            "set_owner_nif/3 must raise BadArg"
+                        );
+                    }
+                }
+            })
+            .expect("bif ctx");
+    });
+}

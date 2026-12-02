@@ -1799,6 +1799,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-resources",
  "dreamvm-test-support",
+ "dreamvm-test-toolchain",
  "erly-beam",
  "erly-crashdump",
  "erly-dist",

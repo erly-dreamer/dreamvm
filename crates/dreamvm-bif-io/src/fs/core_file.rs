@@ -4640,15 +4640,15 @@ pub fn cbif_prim_file_set_permissions_nif_2<'ctx, 'call, 'vm>(
     let [path_v, perm_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
-        Ok(p) => p,
-        Err(e) => return BifRet::err(e),
-    };
     let Some(mode_i) = read_int_i64(&env.ctx.heap, perm_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Ok(mode) = u32::try_from(mode_i) else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return BifRet::err(BifErr::BadArg);
+    };
+    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+        Ok(p) => p,
+        Err(e) => return BifRet::err(e),
     };
     #[cfg(unix)]
     {
@@ -4717,10 +4717,6 @@ pub fn cbif_prim_file_set_owner_nif_3<'ctx, 'call, 'vm>(
     let [path_v, uid_v, gid_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
-        Ok(p) => p,
-        Err(e) => return BifRet::err(e),
-    };
     let Some(uid_i) = read_int_i64(&env.ctx.heap, uid_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -4728,7 +4724,11 @@ pub fn cbif_prim_file_set_owner_nif_3<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArg);
     };
     let (Ok(uid), Ok(gid)) = (i32::try_from(uid_i), i32::try_from(gid_i)) else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return BifRet::err(BifErr::BadArg);
+    };
+    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+        Ok(p) => p,
+        Err(e) => return BifRet::err(e),
     };
     #[cfg(unix)]
     {

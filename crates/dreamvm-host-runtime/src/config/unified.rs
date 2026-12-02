@@ -852,7 +852,9 @@ pub struct NodeTlsTable {
 }
 
 /// `[node]` section of unified `dreamvm.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+///
+/// Its `Debug` output redacts the distribution cookie.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeTable {
     /// Node name (`${VAR}` expanded from environment).
@@ -891,6 +893,39 @@ pub struct NodeTable {
     /// Distribution TLS material.
     #[serde(default)]
     pub tls: Option<NodeTlsTable>,
+}
+
+impl fmt::Debug for NodeTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            name,
+            cookie,
+            cookie_file,
+            cookie_mode,
+            epmd_mode,
+            epmd,
+            transport,
+            topology,
+            seed_nodes,
+            net_ticktime,
+            port_range,
+            tls,
+        } = self;
+        f.debug_struct("NodeTable")
+            .field("name", name)
+            .field("cookie", &cookie.as_ref().map(|_| "<redacted>"))
+            .field("cookie_file", cookie_file)
+            .field("cookie_mode", cookie_mode)
+            .field("epmd_mode", epmd_mode)
+            .field("epmd", epmd)
+            .field("transport", transport)
+            .field("topology", topology)
+            .field("seed_nodes", seed_nodes)
+            .field("net_ticktime", net_ticktime)
+            .field("port_range", port_range)
+            .field("tls", tls)
+            .finish()
+    }
 }
 
 /// `[logging]` section of unified `dreamvm.toml`.
@@ -1651,7 +1686,9 @@ impl fmt::Display for ConfigRung {
 }
 
 /// Rung 1 (highest): CLI flags passed directly to `dreamvm`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Its `Debug` output redacts the distribution cookie.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct UnifiedCliOverrides {
     /// `--profile <name>`.
     pub profile: Option<String>,
@@ -1707,8 +1744,69 @@ pub struct UnifiedCliOverrides {
     pub slice_reductions: Option<SlicePolicyConfig>,
 }
 
+impl fmt::Debug for UnifiedCliOverrides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            profile,
+            target,
+            manifest_path,
+            config_path,
+            locked,
+            schedulers,
+            dirty_cpu_schedulers,
+            dirty_io_schedulers,
+            async_threads,
+            max_memory,
+            max_processes,
+            node_name,
+            node_name_mode,
+            cookie,
+            epmd_mode,
+            epmd,
+            log_level,
+            log_format,
+            health_bind,
+            crashdump_format,
+            codegen,
+            snapshot,
+            shake,
+            boot_mode,
+            slice_reductions,
+        } = self;
+        f.debug_struct("UnifiedCliOverrides")
+            .field("profile", profile)
+            .field("target", target)
+            .field("manifest_path", manifest_path)
+            .field("config_path", config_path)
+            .field("locked", locked)
+            .field("schedulers", schedulers)
+            .field("dirty_cpu_schedulers", dirty_cpu_schedulers)
+            .field("dirty_io_schedulers", dirty_io_schedulers)
+            .field("async_threads", async_threads)
+            .field("max_memory", max_memory)
+            .field("max_processes", max_processes)
+            .field("node_name", node_name)
+            .field("node_name_mode", node_name_mode)
+            .field("cookie", &cookie.as_ref().map(|_| "<redacted>"))
+            .field("epmd_mode", epmd_mode)
+            .field("epmd", epmd)
+            .field("log_level", log_level)
+            .field("log_format", log_format)
+            .field("health_bind", health_bind)
+            .field("crashdump_format", crashdump_format)
+            .field("codegen", codegen)
+            .field("snapshot", snapshot)
+            .field("shake", shake)
+            .field("boot_mode", boot_mode)
+            .field("slice_reductions", slice_reductions)
+            .finish()
+    }
+}
+
 /// Rung 2: Recognized `DREAMVM_*`, `ERL_*`, and `RELEASE_*` environment variables with source var names.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Its `Debug` output redacts the distribution cookie.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct UnifiedEnvOverrides {
     /// `DREAMVM_PROFILE`.
     pub profile: Option<String>,
@@ -1772,6 +1870,80 @@ pub struct UnifiedEnvOverrides {
     pub otp_root: Option<(PathBuf, &'static str)>,
     /// `DREAMVM_ELIXIR_ROOT`.
     pub elixir_root: Option<(PathBuf, &'static str)>,
+}
+
+impl fmt::Debug for UnifiedEnvOverrides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            profile,
+            target,
+            manifest_path,
+            config_path,
+            schedulers,
+            dirty_cpu_schedulers,
+            dirty_io_schedulers,
+            async_threads,
+            max_memory,
+            max_processes,
+            max_atoms,
+            max_ets_tables,
+            max_ports,
+            node_name,
+            cookie,
+            cookie_mode,
+            epmd_mode,
+            epmd,
+            erl_dist_port,
+            log_level,
+            log_format,
+            log_file,
+            health_bind,
+            crashdump_path,
+            crashdump_timeout,
+            slice_reductions,
+            tls_cert,
+            tls_key,
+            tls_ca,
+            otp_root,
+            elixir_root,
+        } = self;
+        f.debug_struct("UnifiedEnvOverrides")
+            .field("profile", profile)
+            .field("target", target)
+            .field("manifest_path", manifest_path)
+            .field("config_path", config_path)
+            .field("schedulers", schedulers)
+            .field("dirty_cpu_schedulers", dirty_cpu_schedulers)
+            .field("dirty_io_schedulers", dirty_io_schedulers)
+            .field("async_threads", async_threads)
+            .field("max_memory", max_memory)
+            .field("max_processes", max_processes)
+            .field("max_atoms", max_atoms)
+            .field("max_ets_tables", max_ets_tables)
+            .field("max_ports", max_ports)
+            .field("node_name", node_name)
+            .field(
+                "cookie",
+                &cookie.as_ref().map(|(_, src)| ("<redacted>", *src)),
+            )
+            .field("cookie_mode", cookie_mode)
+            .field("epmd_mode", epmd_mode)
+            .field("epmd", epmd)
+            .field("erl_dist_port", erl_dist_port)
+            .field("log_level", log_level)
+            .field("log_format", log_format)
+            .field("log_file", log_file)
+            .field("health_bind", health_bind)
+            .field("crashdump_path", crashdump_path)
+            .field("crashdump_timeout", crashdump_timeout)
+            .field("slice_reductions", slice_reductions)
+            .field("tls_cert", tls_cert)
+            .field("tls_key", tls_key)
+            .field("tls_ca", tls_ca)
+            .field("otp_root", otp_root)
+            .field("elixir_root", elixir_root)
+            .finish()
+    }
 }
 
 impl UnifiedEnvOverrides {
@@ -1916,19 +2088,28 @@ impl UnifiedEnvOverrides {
             text("RELEASE_NODE")?.map(|n| (Some(subst_from_lookup(&n)), "RELEASE_NODE"))
         };
 
-        let cookie = if let Some(raw_os) = get("DREAMVM_COOKIE") {
-            let raw = raw_os
-                .into_string()
-                .map_err(|bad| UnifiedConfigError::InvalidSetting {
-                    field: "DREAMVM_COOKIE".to_owned(),
-                    value: bad.to_string_lossy().into_owned(),
-                    expected: "valid UTF-8 text",
-                })?;
+        let cookie_text =
+            |var: &'static str, allow_empty: bool| -> Result<Option<String>, UnifiedConfigError> {
+                match get(var) {
+                    None => Ok(None),
+                    Some(v) if !allow_empty && v.is_empty() => Ok(None),
+                    Some(v) => {
+                        v.into_string()
+                            .map(Some)
+                            .map_err(|_| UnifiedConfigError::InvalidSetting {
+                                field: var.to_owned(),
+                                value: "<redacted>".to_owned(),
+                                expected: "valid UTF-8 text",
+                            })
+                    }
+                }
+            };
+        let cookie = if let Some(raw) = cookie_text("DREAMVM_COOKIE", true)? {
             Some((subst_from_lookup(&raw), "DREAMVM_COOKIE"))
-        } else if let Some(c) = text("RELEASE_COOKIE")? {
+        } else if let Some(c) = cookie_text("RELEASE_COOKIE", false)? {
             Some((subst_from_lookup(&c), "RELEASE_COOKIE"))
         } else {
-            text("ERL_COOKIE")?.map(|c| (subst_from_lookup(&c), "ERL_COOKIE"))
+            cookie_text("ERL_COOKIE", false)?.map(|c| (subst_from_lookup(&c), "ERL_COOKIE"))
         };
 
         let cookie_mode = if let Some(raw) = text("DREAMVM_COOKIE_MODE")? {
@@ -5745,6 +5926,58 @@ mod tests {
         let debug = format!("{resolved:?}");
         assert!(!debug.contains("sekrit-cookie"), "{debug}");
         assert!(debug.contains("cookie: Some(\"<redacted>\")"), "{debug}");
+    }
+
+    #[test]
+    fn unified_config_inputs_redact_cookies_in_debug_and_errors() {
+        let secret = "top-secret-unified-cookie";
+        let toml = UnifiedDreamToml::parse(&format!("[node]\ncookie = \"{secret}\"\n")).unwrap();
+        let toml_dbg = format!("{toml:?}");
+        assert!(!toml_dbg.contains(secret), "{toml_dbg}");
+        assert!(
+            toml_dbg.contains("cookie: Some(\"<redacted>\")"),
+            "{toml_dbg}"
+        );
+
+        let cli = UnifiedCliOverrides {
+            cookie: Some(secret.to_owned()),
+            ..Default::default()
+        };
+        let cli_dbg = format!("{cli:?}");
+        assert!(!cli_dbg.contains(secret), "{cli_dbg}");
+        assert!(
+            cli_dbg.contains("cookie: Some(\"<redacted>\")"),
+            "{cli_dbg}"
+        );
+
+        let env = UnifiedEnvOverrides::from_lookup(|k| {
+            (k == "DREAMVM_COOKIE").then(|| OsString::from(secret))
+        })
+        .unwrap();
+        let env_dbg = format!("{env:?}");
+        assert!(!env_dbg.contains(secret), "{env_dbg}");
+        assert!(
+            env_dbg.contains("cookie: Some((\"<redacted>\", \"DREAMVM_COOKIE\"))"),
+            "{env_dbg}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bad_bytes = b"secret-non-utf8-cookie-".to_vec();
+            bad_bytes.push(0xFF);
+            for var in ["DREAMVM_COOKIE", "RELEASE_COOKIE", "ERL_COOKIE"] {
+                let err = UnifiedEnvOverrides::from_lookup(|k| {
+                    (k == var).then(|| OsString::from_vec(bad_bytes.clone()))
+                })
+                .expect_err("non-UTF-8 cookie env var must fail");
+                let disp = format!("{err}");
+                let dbg = format!("{err:?}");
+                assert!(!disp.contains("secret-non-utf8-cookie"), "{disp}");
+                assert!(!dbg.contains("secret-non-utf8-cookie"), "{dbg}");
+                assert!(disp.contains("<redacted>"), "{disp}");
+            }
+        }
     }
 
     #[cfg(unix)]

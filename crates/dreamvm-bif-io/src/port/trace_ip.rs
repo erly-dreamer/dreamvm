@@ -34,6 +34,34 @@ const OP_DROP: u8 = 1;
 /// The driver's `trace_ip_control` command byte for "get listen port" (`$p`).
 const CONTROL_LISTEN_PORT: u32 = b'p' as u32;
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// Upper bound on caller-supplied queue slot count (`QueueSize`).
+/// Prevents multi-gigabyte eager allocations before binding or committing global state.
+const MAX_QUEUE_SIZE: usize = 1 << 20;
+const FRAME_HEADER_LEN: usize = 5;
+
+/// Validates that `data_len` fits in the 32-bit `trace_ip_drv` frame header
+/// and that the total `5 + data_len` frame size does not overflow `usize`.
+fn checked_frame_len(data_len: usize) -> Option<(u32, usize)> {
+    let wire_len = u32::try_from(data_len).ok()?;
+    let total_len = FRAME_HEADER_LEN.checked_add(data_len)?;
+    Some((wire_len, total_len))
+}
+
+/// Allocates the bounded ring storage fallibly before binding a socket or
+/// reserving a process-wide port entry.
+fn allocate_queue(queue_size: i32) -> Result<Vec<Option<Message>>, TraceIpStartError> {
+    let queue_size = usize::try_from(queue_size).map_err(|_| TraceIpStartError)?;
+    if queue_size > MAX_QUEUE_SIZE {
+        return Err(TraceIpStartError);
+    }
+    let capacity = queue_size.checked_add(1).ok_or(TraceIpStartError)?;
+    let mut queue = Vec::new();
+    queue
+        .try_reserve_exact(capacity)
+        .map_err(|_| TraceIpStartError)?;
+    queue.resize_with(capacity, || None);
+    Ok(queue)
+}
 
 /// Listen ports of every open `trace_ip_drv` port; a second open of the same port fails.
 fn ports_in_use() -> &'static Mutex<HashSet<u16>> {
@@ -52,11 +80,14 @@ struct Message {
 }
 
 impl Message {
-    fn new(data_len: usize, op: u8, number: u32) -> Self {
-        let mut bin = vec![0u8; data_len + 5];
+    fn try_new(data_len: usize, op: u8, number: u32) -> Option<Self> {
+        let total_len = FRAME_HEADER_LEN.checked_add(data_len)?;
+        let mut bin = Vec::new();
+        bin.try_reserve_exact(total_len).ok()?;
+        bin.resize(total_len, 0);
         bin[0] = op;
-        bin[1..5].copy_from_slice(&number.to_be_bytes());
-        Self { bin, written: 0 }
+        bin[1..FRAME_HEADER_LEN].copy_from_slice(&number.to_be_bytes());
+        Some(Self { bin, written: 0 })
     }
 }
 
@@ -78,7 +109,12 @@ impl Inner {
     }
 
     /// `enque_message` in `trace_ip_drv.c`.
-    fn enqueue(&mut self, data: &[u8], already_written: usize) {
+    /// Returns `false` if `data` exceeds the 32-bit frame length limit or
+    /// frame buffer allocation fails.
+    fn enqueue(&mut self, data: &[u8], already_written: usize) -> bool {
+        let Some((wire_len, _)) = checked_frame_len(data.len()) else {
+            return false;
+        };
         let diff = self.stop as isize - self.start as isize;
         let cap = self.capacity as isize;
         if diff == -1 || diff == cap - 1 {
@@ -87,17 +123,23 @@ impl Inner {
                 top.bin[1..5].copy_from_slice(&count.wrapping_add(1).to_be_bytes());
             }
         } else if diff == -2 || diff == cap - 2 {
+            let Some(drop_msg) = Message::try_new(0, OP_DROP, 1) else {
+                return false;
+            };
             self.stop = self.wrap(self.stop + 1);
-            self.queue[self.stop] = Some(Message::new(0, OP_DROP, 1));
+            self.queue[self.stop] = Some(drop_msg);
         } else {
+            let Some(mut message) = Message::try_new(data.len(), OP_BINARY, wire_len) else {
+                return false;
+            };
+            message.bin[FRAME_HEADER_LEN..].copy_from_slice(data);
+            message.written = already_written;
             if self.queue[self.stop].is_some() {
                 self.stop = self.wrap(self.stop + 1);
             }
-            let mut message = Message::new(data.len(), OP_BINARY, data.len() as u32);
-            message.bin[5..].copy_from_slice(data);
-            message.written = already_written;
             self.queue[self.stop] = Some(message);
         }
+        true
     }
 
     fn clean_queue(&mut self) {
@@ -160,43 +202,49 @@ impl Inner {
 
     /// `trywrite`: the header, then the term; the bytes sent, or `None` after closing the client.
     fn try_write(&mut self, data: &[u8]) -> Option<usize> {
-        let mut header = [0u8; 5];
+        let (wire_len, _) = checked_frame_len(data.len())?;
+        let mut header = [0u8; FRAME_HEADER_LEN];
         header[0] = OP_BINARY;
-        header[1..5].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        header[1..FRAME_HEADER_LEN].copy_from_slice(&wire_len.to_be_bytes());
         let Some(sent) = self.write_until_done(&header) else {
             self.close_client();
             return None;
         };
-        if sent < 5 {
+        if sent < FRAME_HEADER_LEN {
             return Some(sent);
         }
         let Some(body) = self.write_until_done(data) else {
             self.close_client();
             return None;
         };
-        Some(body + 5)
+        body.checked_add(FRAME_HEADER_LEN)
     }
 
     /// `trace_ip_output`: one message written by the VM.
-    fn output(&mut self, data: &[u8]) {
+    /// Returns `false` if the frame exceeds the 32-bit wire length limit or
+    /// queue buffer reservation fails.
+    fn output(&mut self, data: &[u8]) -> bool {
+        let Some((_, total_len)) = checked_frame_len(data.len()) else {
+            return false;
+        };
         if self.flags & FLAG_LISTEN_PORT != 0 {
             if self.flags & FLAG_FILL_ALWAYS != 0 {
-                self.enqueue(data, 0);
+                return self.enqueue(data, 0);
             }
-            return;
+            return true;
         }
         if self.queue[self.start].is_some() {
             self.flush();
         }
         if self.queue[self.start].is_none() {
             if let Some(written) = self.try_write(data)
-                && written < data.len() + 5
+                && written < total_len
             {
-                self.enqueue(data, written);
+                return self.enqueue(data, written);
             }
-            return;
+            return true;
         }
-        self.enqueue(data, 0);
+        self.enqueue(data, 0)
     }
 }
 
@@ -253,7 +301,8 @@ impl TraceIpDriver {
     ///
     /// # Errors
     /// Returns [`TraceIpStartError`] for malformed arguments, a flag value above 3, a
-    /// negative port or queue size, a listen port another `trace_ip_drv` port holds, or
+    /// negative port or queue size, a queue size above `MAX_QUEUE_SIZE` (`1,048,576`)
+    /// or that cannot be reserved, a listen port another `trace_ip_drv` port holds, or
     /// when the TCP listener cannot be bound.
     pub fn start(command: &str) -> Result<Self, TraceIpStartError> {
         let (port_number, queue_size, flags) = scan_start_args(command).ok_or(TraceIpStartError)?;
@@ -261,6 +310,8 @@ impl TraceIpDriver {
             return Err(TraceIpStartError);
         }
         let port_number = u16::try_from(port_number).map_err(|_| TraceIpStartError)?;
+        let queue = allocate_queue(queue_size)?;
+        let capacity = queue.len();
         if port_number != 0 && lock(ports_in_use()).contains(&port_number) {
             return Err(TraceIpStartError);
         }
@@ -272,12 +323,11 @@ impl TraceIpDriver {
         if !lock(ports_in_use()).insert(listen_port) {
             return Err(TraceIpStartError);
         }
-        let capacity = queue_size as usize + 1;
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 flags: flags as u32 | FLAG_LISTEN_PORT,
                 capacity,
-                queue: (0..capacity).map(|_| None).collect(),
+                queue,
                 start: 0,
                 stop: 0,
                 listener: Some(listener),
@@ -322,13 +372,13 @@ impl TraceIpDriver {
         }
         self.shared.stopped.store(true, Ordering::Release);
         self.shared.stop_cv.notify_all();
-        self.shared.release_port_once();
         let handle = lock(&self.worker).take();
         if let Some(handle) = handle
             && handle.thread().id() != std::thread::current().id()
         {
             let _ = handle.join();
         }
+        self.shared.release_port_once();
     }
 }
 
@@ -549,5 +599,47 @@ mod tests {
         assert_eq!(frames[1], vec![0, 0, 0, 0, 1, 1]);
         assert_eq!(frames[2], vec![0, 0, 0, 0, 1, 2]);
         assert_eq!(frames[3], vec![1, 0, 0, 0, 7]);
+    }
+
+    #[test]
+    fn frame_length_bounds_reject_overflow_and_over_u32() {
+        assert_eq!(checked_frame_len(0), Some((0, FRAME_HEADER_LEN)));
+        assert_eq!(checked_frame_len(128), Some((128, 128 + FRAME_HEADER_LEN)));
+        assert_eq!(checked_frame_len(usize::MAX), None);
+        assert_eq!(checked_frame_len(usize::MAX - FRAME_HEADER_LEN + 1), None);
+        assert!(Message::try_new(usize::MAX, OP_BINARY, 0).is_none());
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(
+                checked_frame_len(u32::MAX as usize),
+                Some((u32::MAX, (u32::MAX as usize) + FRAME_HEADER_LEN))
+            );
+            assert_eq!(checked_frame_len((u32::MAX as usize) + 1), None);
+        }
+    }
+
+    #[test]
+    fn oversized_queue_size_is_refused_before_binding() {
+        assert!(TraceIpDriver::start("trace_ip_drv 0 2147483647 2").is_err());
+        let over_cap = format!("trace_ip_drv 0 {} 2", MAX_QUEUE_SIZE + 1);
+        assert!(TraceIpDriver::start(&over_cap).is_err());
+    }
+
+    #[test]
+    fn close_retires_listener_and_reservation_for_immediate_rebind() {
+        let first = TraceIpDriver::start("trace_ip_drv 0 4 2").expect("start");
+        let port = first.listen_port();
+        let cmd = format!("trace_ip_drv {port} 4 2");
+        assert!(TraceIpDriver::start(&cmd).is_err());
+
+        // Close explicitly while keeping `first` alive; listener, worker thread,
+        // and global port reservation must all be retired before `close()` returns.
+        first.close();
+        assert!(lock(&first.worker).is_none());
+
+        let second = TraceIpDriver::start(&cmd).expect("rebind immediately after close");
+        assert_eq!(second.listen_port(), port);
+        second.close();
+        drop(first);
     }
 }

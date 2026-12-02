@@ -46,6 +46,20 @@ pub fn hash_bcrypt(password: &[u8], cost: u32) -> Result<String, PasswordError> 
     Ok(hash)
 }
 
+fn format_verify_error(err: &bcrypt::BcryptError) -> &'static str {
+    match err {
+        bcrypt::BcryptError::InvalidHash(_) => "bcrypt verify: invalid hash format",
+        bcrypt::BcryptError::InvalidPrefix(_) => "bcrypt verify: invalid hash prefix",
+        bcrypt::BcryptError::InvalidCost(_) => "bcrypt verify: invalid cost field",
+        bcrypt::BcryptError::CostNotAllowed(_) => "bcrypt verify: cost out of allowed range",
+        bcrypt::BcryptError::InvalidSaltLen(_) => "bcrypt verify: invalid salt length",
+        bcrypt::BcryptError::InvalidBase64(_) => "bcrypt verify: invalid base64 encoding",
+        bcrypt::BcryptError::Io(_) => "bcrypt verify: I/O error",
+        bcrypt::BcryptError::Rand(_) => "bcrypt verify: randomness error",
+        bcrypt::BcryptError::Truncation(_) => "bcrypt verify: password length error",
+    }
+}
+
 /// Verify a password against a bcrypt hash string.
 ///
 /// Accepts both `$2b$` and `$2a$` hash strings (both are valid bcrypt
@@ -62,7 +76,9 @@ pub fn hash_bcrypt(password: &[u8], cost: u32) -> Result<String, PasswordError> 
 pub fn verify_bcrypt(password: &[u8], hash_str: &str) -> Result<bool, PasswordError> {
     match bcrypt::verify(password, hash_str) {
         Ok(ok) => Ok(ok),
-        Err(e) => Err(PasswordError::InvalidHash(format!("bcrypt verify: {e}"))),
+        Err(e) => Err(PasswordError::InvalidHash(
+            format_verify_error(&e).to_owned(),
+        )),
     }
 }
 
@@ -187,5 +203,24 @@ mod tests {
             hash.starts_with("$2b$"),
             "DREAM bcrypt output must use $2b$ prefix, got: {hash}"
         );
+    }
+
+    #[test]
+    fn bcrypt_verify_errors_never_echo_supplied_hash_material() {
+        let cases = [
+            "secret-sentinel-invalid-hash-payload",
+            "$9z$12$secret-sentinel-prefix-material",
+            "$2b$secret-cost-sentinel$AAAAAAAAAAAAAAAAAAAAAABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "$2b$12$***secret-base64-sentinel***",
+        ];
+        for supplied in cases {
+            let err = verify_bcrypt(b"pw", supplied).expect_err("malformed hash must error");
+            let display = format!("{err}");
+            let debug = format!("{err:?}");
+            assert!(
+                !display.contains("secret-") && !debug.contains("secret-"),
+                "error leaked supplied hash material: display={display:?} debug={debug:?}"
+            );
+        }
     }
 }

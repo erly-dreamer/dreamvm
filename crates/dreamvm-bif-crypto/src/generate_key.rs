@@ -97,31 +97,73 @@ fn pad_scalar_be(bytes: &[u8], width: usize) -> Result<Vec<u8>, KeyFailure> {
     Ok(padded)
 }
 
+fn random_secret_bytes(
+    width: usize,
+    top_byte_mask: u8,
+    rng: &mut impl rand::RngCore,
+) -> Result<Vec<u8>, KeyFailure> {
+    let mut buf = vec![0_u8; width];
+    rng.try_fill_bytes(&mut buf)
+        .map_err(|_| KeyFailure::Error)?;
+    if let Some(first) = buf.first_mut() {
+        *first &= top_byte_mask;
+    }
+    Ok(buf)
+}
+
 pub(crate) fn generate_ec_named(
     curve: &str,
     private: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<u8>), KeyFailure> {
+    generate_ec_named_with_rng(curve, private, &mut rand::rngs::OsRng)
+}
+
+fn generate_ec_named_with_rng(
+    curve: &str,
+    private: Option<&[u8]>,
+    rng: &mut impl rand::RngCore,
+) -> Result<(Vec<u8>, Vec<u8>), KeyFailure> {
     macro_rules! named_curve {
-        ($secret:ty, $encoded:ty, $width:expr) => {{
+        ($secret:ty, $encoded:ty, $width:expr, $mask:expr) => {{
             let secret = match private {
                 Some(bytes) => <$secret>::from_slice(&pad_scalar_be(bytes, $width)?)
                     .map_err(|_| KeyFailure::Badarg)?,
-                None => <$secret>::random(&mut rand::rngs::OsRng),
+                None => {
+                    let mut chosen = None;
+                    for _ in 0..64 {
+                        let candidate = random_secret_bytes($width, $mask, rng)?;
+                        if let Ok(secret) = <$secret>::from_slice(&candidate) {
+                            chosen = Some(secret);
+                            break;
+                        }
+                    }
+                    chosen.ok_or(KeyFailure::Error)?
+                }
             };
             let public = <$encoded>::from(&secret.public_key());
             Ok((public.as_bytes().to_vec(), secret.to_bytes().to_vec()))
         }};
     }
     match curve {
-        "secp256r1" | "prime256v1" => named_curve!(p256::SecretKey, p256::EncodedPoint, 32),
-        "secp384r1" => named_curve!(p384::SecretKey, p384::EncodedPoint, 48),
-        "secp521r1" => named_curve!(p521::SecretKey, p521::EncodedPoint, 66),
+        "secp256r1" | "prime256v1" => named_curve!(p256::SecretKey, p256::EncodedPoint, 32, 0xff),
+        "secp384r1" => named_curve!(p384::SecretKey, p384::EncodedPoint, 48, 0xff),
+        "secp521r1" => named_curve!(p521::SecretKey, p521::EncodedPoint, 66, 0x01),
         "secp256k1" => {
             use k256::elliptic_curve::sec1::ToEncodedPoint;
             let secret = match private {
                 Some(bytes) => k256::SecretKey::from_slice(&pad_scalar_be(bytes, 32)?)
                     .map_err(|_| KeyFailure::Badarg)?,
-                None => k256::SecretKey::random(&mut rand::rngs::OsRng),
+                None => {
+                    let mut chosen = None;
+                    for _ in 0..64 {
+                        let candidate = random_secret_bytes(32, 0xff, rng)?;
+                        if let Ok(secret) = k256::SecretKey::from_slice(&candidate) {
+                            chosen = Some(secret);
+                            break;
+                        }
+                    }
+                    chosen.ok_or(KeyFailure::Error)?
+                }
             };
             let public = secret.public_key().to_encoded_point(false);
             Ok((public.as_bytes().to_vec(), secret.to_bytes().to_vec()))
@@ -177,25 +219,36 @@ pub(crate) fn generate_evp_key(
     curve: &str,
     private: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<u8>), KeyFailure> {
+    generate_evp_key_with_rng(curve, private, &mut rand::rngs::OsRng)
+}
+
+fn generate_evp_key_with_rng(
+    curve: &str,
+    private: Option<&[u8]>,
+    rng: &mut impl rand::RngCore,
+) -> Result<(Vec<u8>, Vec<u8>), KeyFailure> {
     match curve {
         "x25519" => {
             use x25519_dalek::{PublicKey, StaticSecret};
-            let secret = if let Some(bytes) = private {
-                let scalar: [u8; 32] = bytes.try_into().map_err(|_| KeyFailure::Badarg)?;
-                StaticSecret::from(scalar)
+            let scalar: [u8; 32] = if let Some(bytes) = private {
+                bytes.try_into().map_err(|_| KeyFailure::Badarg)?
             } else {
-                StaticSecret::random_from_rng(rand::rngs::OsRng)
+                let mut scalar = [0_u8; 32];
+                rng.try_fill_bytes(&mut scalar)
+                    .map_err(|_| KeyFailure::Error)?;
+                scalar
             };
+            let secret = StaticSecret::from(scalar);
             let public = PublicKey::from(&secret);
             Ok((public.to_bytes().to_vec(), secret.to_bytes().to_vec()))
         }
         "x448" => {
-            use rand::RngCore;
             let scalar: [u8; 56] = if let Some(bytes) = private {
                 bytes.try_into().map_err(|_| KeyFailure::Badarg)?
             } else {
                 let mut scalar = [0_u8; 56];
-                rand::rngs::OsRng.fill_bytes(&mut scalar);
+                rng.try_fill_bytes(&mut scalar)
+                    .map_err(|_| KeyFailure::Error)?;
                 scalar
             };
             let public =
@@ -430,5 +483,42 @@ mod tests {
                    21776A93074DFC076E7A8A3FFE038609A582B8E0F2327B84"
             )
         );
+    }
+
+    #[test]
+    fn keygen_uses_fallible_rng_instead_of_panicking() {
+        struct FailingRng;
+        impl rand::RngCore for FailingRng {
+            fn next_u32(&mut self) -> u32 {
+                panic!("must not call panicking RNG methods")
+            }
+            fn next_u64(&mut self) -> u64 {
+                panic!("must not call panicking RNG methods")
+            }
+            fn fill_bytes(&mut self, _dest: &mut [u8]) {
+                panic!("must not call panicking fill_bytes")
+            }
+            fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), rand::Error> {
+                Err(rand::Error::from(
+                    std::num::NonZeroU32::new(1).expect("non-zero error code"),
+                ))
+            }
+        }
+
+        let mut rng = FailingRng;
+        assert!(matches!(
+            generate_evp_key_with_rng("x25519", None, &mut rng),
+            Err(KeyFailure::Error)
+        ));
+        assert!(matches!(
+            generate_evp_key_with_rng("x448", None, &mut rng),
+            Err(KeyFailure::Error)
+        ));
+        for curve in ["secp256r1", "secp384r1", "secp521r1", "secp256k1"] {
+            assert!(matches!(
+                generate_ec_named_with_rng(curve, None, &mut rng),
+                Err(KeyFailure::Error)
+            ));
+        }
     }
 }

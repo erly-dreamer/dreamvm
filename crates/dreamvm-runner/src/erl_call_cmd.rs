@@ -51,7 +51,7 @@
 //!   reports `error = -51` after waiting the full ten seconds. This entry
 //!   resolves before spawning and reports `error = -99` immediately.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -868,6 +868,22 @@ fn resolve_address(host: &str, port: u16) -> Option<SocketAddr> {
         .copied()
 }
 
+/// Encode an `erl_call` RPC module or function name using OTP `ei_x_encode_atom`
+/// Latin-1 semantics: each byte in `0..=255` maps to its Latin-1 codepoint,
+/// capped at 255 bytes (`ei_connect.c`).
+fn encode_rpc_atom(name: &str) -> Result<Atom, ()> {
+    Atom::from_latin1(name.as_bytes()).map_err(|_| ())
+}
+
+/// Truncate `rex_stdout` payload bytes at the first NUL byte (`0x00`),
+/// matching OTP `erl_call.c`'s `printf("%s", ...)` C-string output semantics.
+fn truncate_c_stdout(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().position(|&b| b == 0) {
+        Some(nul) => &bytes[..nul],
+        None => bytes,
+    }
+}
+
 impl Session {
     /// Issue one `rpc:call` and wait for the reply.
     ///
@@ -898,8 +914,21 @@ impl Session {
         args: Term,
         fetch_stdout: bool,
     ) -> Result<Term, ()> {
-        let module = Atom::from_utf8(module.as_bytes()).map_err(|_| ())?;
-        let function = Atom::from_utf8(function.as_bytes()).map_err(|_| ())?;
+        let mut stdout = std::io::stdout();
+        self.call_with_stdout(module, function, args, fetch_stdout, &mut stdout)
+            .await
+    }
+
+    async fn call_with_stdout<W: Write>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: Term,
+        fetch_stdout: bool,
+        stdout: &mut W,
+    ) -> Result<Term, ()> {
+        let module = encode_rpc_atom(module)?;
+        let function = encode_rpc_atom(function)?;
         let gleader = if fetch_stdout {
             Term::Tuple(vec![
                 Term::Atom(Atom::known("send_stdout_to_caller")),
@@ -933,7 +962,8 @@ impl Session {
                 // node, not a reply, so it must be taken before the state
                 // machine sees it (which would discard it).
                 if fetch_stdout && let Some(bytes) = rex_stdout_payload(&event) {
-                    print!("{}", String::from_utf8_lossy(&bytes));
+                    let _ = stdout.write_all(truncate_c_stdout(&bytes));
+                    let _ = stdout.flush();
                     continue;
                 }
                 self.rpc.on_event(event);
@@ -1227,5 +1257,153 @@ mod tests {
         };
         assert!(!flags.cookiep);
         assert!(flags.cookie.is_none());
+    }
+
+    #[test]
+    fn rpc_atom_uses_latin1_byte_semantics_and_255_byte_cap() {
+        // ASCII passes through unchanged.
+        let ascii = encode_rpc_atom("erlang").expect("ascii atom");
+        assert_eq!(ascii.as_str(), "erlang");
+
+        // Non-ASCII UTF-8 bytes map 1:1 to Latin-1 codepoints, matching ei_x_encode_atom.
+        let latin1 = encode_rpc_atom("caf\u{00e9}").expect("latin1 atom");
+        let codepoints: Vec<u32> = latin1.as_str().chars().map(u32::from).collect();
+        assert_eq!(codepoints, vec![99, 97, 102, 0xc3, 0xa9]);
+
+        // Exactly 255 bytes succeeds; 256 bytes fails even if fewer than 255 Unicode chars.
+        let max_ascii = "a".repeat(255);
+        assert!(encode_rpc_atom(&max_ascii).is_ok());
+        let over_ascii = "a".repeat(256);
+        assert!(encode_rpc_atom(&over_ascii).is_err());
+        let over_utf8_bytes = "\u{00e9}".repeat(128); // 128 chars, 256 UTF-8 bytes
+        assert!(encode_rpc_atom(&over_utf8_bytes).is_err());
+    }
+
+    #[test]
+    fn c_stdout_truncation_stops_at_first_nul_byte() {
+        assert_eq!(truncate_c_stdout(b""), b"");
+        assert_eq!(truncate_c_stdout(b"hello"), b"hello");
+        assert_eq!(truncate_c_stdout(b"\0hidden"), b"");
+        assert_eq!(truncate_c_stdout(b"ab\0cd"), b"ab");
+        assert_eq!(truncate_c_stdout(b"ab\0c\0d"), b"ab");
+        assert_eq!(truncate_c_stdout(b"\xff\xfe\0tail"), b"\xff\xfe");
+    }
+
+    #[test]
+    fn fetch_stdout_with_embedded_nul_matches_pinned_otp_erl_call() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("pinned OTP installation required");
+        otp.require_canonical_beam()
+            .expect("canonical C BEAM required for erl_call differential");
+        let otp_root = otp.root();
+        let erl_bin = otp.executable("erl").expect("pinned erl executable");
+        let otp_erl_call = std::fs::read_dir(otp_root.join("lib"))
+            .expect("read OTP lib dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("erl_interface-"))
+            })
+            .map(|p| p.join("bin").join("erl_call"))
+            .expect("erl_interface/bin/erl_call in pinned OTP");
+
+        let host = local_hostname(false).expect("local short hostname");
+        let unique = format!(
+            "dream_ec_nul_{}_{}",
+            std::process::id(),
+            seconds_since_epoch() % 100_000
+        );
+        let cookie = "dream_ec_nul_ck";
+        let peer_nodename = format!("{unique}@{host}");
+
+        let mut peer_cmd = Command::new(&erl_bin);
+        peer_cmd.args(["-sname", &unique, "-setcookie", cookie, "-noshell"]);
+        let _node = dreamvm_test_toolchain::spawn_bounded(&mut peer_cmd);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let flags = Flags {
+            cookiep: true,
+            cookie: Some(cookie.to_owned()),
+            node: Some(unique.clone()),
+            fetch_stdout: true,
+            print_result_term: false,
+            ..Flags::default()
+        };
+
+        let mut session = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match dial(
+                    &flags,
+                    &format!("c19@{host}"),
+                    &peer_nodename,
+                    &host,
+                    cookie,
+                )
+                .await
+                {
+                    Ok(session) => break session,
+                    Err(()) if Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(()) => panic!("timed out connecting to OTP peer {peer_nodename}"),
+                }
+            }
+        });
+
+        let eval_src = b"io:put_chars(<<\"ab\", 0, \"cd\">>), ok.\n";
+
+        // 1. Pinned OTP erl_call stdout bytes.
+        let mut otp_child = Command::new(&otp_erl_call)
+            .args([
+                "-sname",
+                &unique,
+                "-c",
+                cookie,
+                "-fetch_stdout",
+                "-no_result_term",
+                "-e",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn OTP erl_call");
+        otp_child
+            .stdin
+            .take()
+            .expect("stdin pipe")
+            .write_all(eval_src)
+            .expect("write eval expr");
+        let otp_out = otp_child.wait_with_output().expect("wait OTP erl_call");
+        assert!(
+            otp_out.status.success(),
+            "OTP erl_call failed: {}",
+            String::from_utf8_lossy(&otp_out.stderr)
+        );
+        assert_eq!(otp_out.stdout, b"ab");
+
+        // 2. DREAM Session::call_with_stdout against the exact same live OTP node.
+        let mut dream_stdout = Vec::new();
+        rt.block_on(async {
+            let args = list(vec![Term::Binary(eval_src.to_vec())]);
+            session
+                .call_with_stdout("erl_eval", "eval_str", args, true, &mut dream_stdout)
+                .await
+                .expect("DREAM rpc call");
+        });
+        assert_eq!(
+            dream_stdout, otp_out.stdout,
+            "DREAM erl_call stdout must match OTP erl_call byte-for-byte on embedded NUL"
+        );
     }
 }

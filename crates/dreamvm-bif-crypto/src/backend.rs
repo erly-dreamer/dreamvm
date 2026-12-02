@@ -545,9 +545,17 @@ mod imp {
         let dsa = Dsa::from_private_components(pbn, qbn, gbn, xbn, ybn).map_err(|_| badarg())?;
         let pkey = PKey::from_dsa(dsa).map_err(|_| badarg())?;
         if prehashed {
-            // `{digest, H}`: OTP signs the precomputed digest directly.
-            let mut signer = Signer::new_without_digest(&pkey).map_err(|_| notsup())?;
-            signer.sign_oneshot_to_vec(msg).map_err(|_| badarg())
+            // `{digest, H}`: OTP initializes EVP_PKEY_CTX with sign_init and
+            // EVP_PKEY_CTX_set_signature_md(md), then signs the precomputed digest.
+            let md = rsa_signature_digest(digest).ok_or_else(badarg)?;
+            let mut context = PkeyCtx::new(&pkey).map_err(|_| notsup())?;
+            context.sign_init().map_err(|_| notsup())?;
+            context.set_signature_md(md).map_err(|_| badarg())?;
+            let mut signature = Vec::new();
+            context
+                .sign_to_vec(msg, &mut signature)
+                .map_err(|_| badarg())?;
+            Ok(signature)
         } else {
             // Plaintext: OTP's `EVP_DigestSign(md, Msg)` -- hash-then-sign.
             let md = message_digest(digest).ok_or_else(badarg)?;
@@ -574,8 +582,11 @@ mod imp {
         let dsa = Dsa::from_public_components(pbn, qbn, gbn, ybn).map_err(|_| badarg())?;
         let pkey = PKey::from_dsa(dsa).map_err(|_| badarg())?;
         if prehashed {
-            let mut verifier = Verifier::new_without_digest(&pkey).map_err(|_| notsup())?;
-            Ok(verifier.verify_oneshot(sig_der, msg).unwrap_or(false))
+            let md = rsa_signature_digest(digest).ok_or_else(badarg)?;
+            let mut context = PkeyCtx::new(&pkey).map_err(|_| notsup())?;
+            context.verify_init().map_err(|_| notsup())?;
+            context.set_signature_md(md).map_err(|_| badarg())?;
+            Ok(context.verify(msg, sig_der).unwrap_or(false))
         } else {
             let md = message_digest(digest).ok_or_else(badarg)?;
             let mut verifier = Verifier::new(md, &pkey).map_err(|_| notsup())?;
@@ -598,6 +609,51 @@ mod imp {
                     "OpenSSL rejects backed curve {name}"
                 );
             }
+        }
+
+        #[test]
+        fn dss_prehashed_sign_and_verify_configure_signature_md() {
+            use sha2::{Digest as _, Sha256};
+
+            let dsa = Dsa::generate(2048).expect("generate 2048-bit DSA key");
+            let p = dsa.p().to_vec();
+            let q = dsa.q().to_vec();
+            let g = dsa.g().to_vec();
+            let x = dsa.priv_key().to_vec();
+            let y = dsa.pub_key().to_vec();
+
+            let msg = b"dreamvm dss prehashed parity message";
+            let digest = Sha256::digest(msg);
+
+            // Prehashed sign verifies under both prehashed and plaintext verify.
+            let sig_pre =
+                dss_sign("sha256", &digest, true, &p, &q, &g, &x).expect("prehashed dss sign");
+            assert!(
+                dss_verify("sha256", &digest, true, &sig_pre, &p, &q, &g, &y)
+                    .expect("prehashed verify")
+            );
+            assert!(
+                dss_verify("sha256", msg, false, &sig_pre, &p, &q, &g, &y)
+                    .expect("plaintext verify of prehashed sig")
+            );
+
+            // Plaintext sign verifies under prehashed verify.
+            let sig_plain =
+                dss_sign("sha256", msg, false, &p, &q, &g, &x).expect("plaintext dss sign");
+            assert!(
+                dss_verify("sha256", &digest, true, &sig_plain, &p, &q, &g, &y)
+                    .expect("prehashed verify of plaintext sig")
+            );
+
+            // Unknown digest name in prehashed mode must be rejected with Badarg, not ignored.
+            assert_eq!(
+                dss_sign("bogus_digest", &digest, true, &p, &q, &g, &x),
+                Err(BackendFailure::Badarg)
+            );
+            assert_eq!(
+                dss_verify("bogus_digest", &digest, true, &sig_pre, &p, &q, &g, &y),
+                Err(BackendFailure::Badarg)
+            );
         }
     }
 }

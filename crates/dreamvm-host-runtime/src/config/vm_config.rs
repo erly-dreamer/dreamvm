@@ -511,7 +511,9 @@ pub fn bare_name_host_part(
 /// [`resolve_from_unified`] to build it from the layered sources; [`VmConfig::default`]
 /// gives the built-in defaults alone (each field's own `Default`, which for
 /// the logging/crashdump knobs carries OTP's own defaults, not blank ones).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` output redacts the distribution cookie.
+#[derive(Clone, PartialEq, Eq)]
 pub struct VmConfig {
     /// The Erlang node name (`-name` / `-sname` in `vm.args`; `node` in
     /// `dreamvm.toml`). `None` means a non-distributed node (`nonode@nohost`).
@@ -571,6 +573,51 @@ pub struct VmConfig {
     pub toolchain_otp_root: Option<PathBuf>,
     /// Optional `[toolchain] elixir_root` resolved from `dreamvm.toml`.
     pub toolchain_elixir_root: Option<PathBuf>,
+}
+
+impl fmt::Debug for VmConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            node,
+            node_name_mode,
+            cookie,
+            code_paths,
+            logging,
+            crashdump,
+            scheduler,
+            dist,
+            cluster,
+            boot,
+            heart_command,
+            health,
+            security,
+            release,
+            native,
+            dirty_io_schedulers,
+            toolchain_otp_root,
+            toolchain_elixir_root,
+        } = self;
+        f.debug_struct("VmConfig")
+            .field("node", node)
+            .field("node_name_mode", node_name_mode)
+            .field("cookie", &cookie.as_ref().map(|_| "<redacted>"))
+            .field("code_paths", code_paths)
+            .field("logging", logging)
+            .field("crashdump", crashdump)
+            .field("scheduler", scheduler)
+            .field("dist", dist)
+            .field("cluster", cluster)
+            .field("boot", boot)
+            .field("heart_command", heart_command)
+            .field("health", health)
+            .field("security", security)
+            .field("release", release)
+            .field("native", native)
+            .field("dirty_io_schedulers", dirty_io_schedulers)
+            .field("toolchain_otp_root", toolchain_otp_root)
+            .field("toolchain_elixir_root", toolchain_elixir_root)
+            .finish()
+    }
 }
 
 impl Default for VmConfig {
@@ -1562,7 +1609,8 @@ impl Default for CrashdumpConfig {
 /// Internal file-rung projection structure populated from [`crate::config::unified::ResolvedDreamConfig`].
 ///
 /// Parse user-facing `dreamvm.toml` files via [`crate::config::UnifiedDreamToml::parse`].
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Its `Debug` output redacts the distribution cookie.
+#[derive(Clone, Default, PartialEq)]
 #[cfg_attr(test, derive(Deserialize))]
 #[cfg_attr(test, serde(deny_unknown_fields, default))]
 pub(crate) struct DreamToml {
@@ -1596,6 +1644,43 @@ pub(crate) struct DreamToml {
     /// Resolved `[toolchain] elixir_root` from `dreamvm.toml`.
     #[cfg_attr(test, serde(skip))]
     pub toolchain_elixir_root: Option<PathBuf>,
+}
+
+impl fmt::Debug for DreamToml {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            node,
+            cookie,
+            code,
+            logging,
+            crashdump,
+            scheduler,
+            dist,
+            cluster,
+            boot,
+            health,
+            security,
+            native,
+            toolchain_otp_root,
+            toolchain_elixir_root,
+        } = self;
+        f.debug_struct("DreamToml")
+            .field("node", node)
+            .field("cookie", &cookie.as_ref().map(|_| "<redacted>"))
+            .field("code", code)
+            .field("logging", logging)
+            .field("crashdump", crashdump)
+            .field("scheduler", scheduler)
+            .field("dist", dist)
+            .field("cluster", cluster)
+            .field("boot", boot)
+            .field("health", health)
+            .field("security", security)
+            .field("native", native)
+            .field("toolchain_otp_root", toolchain_otp_root)
+            .field("toolchain_elixir_root", toolchain_elixir_root)
+            .finish()
+    }
 }
 
 /// `[native]` runtime metadata.
@@ -2042,7 +2127,8 @@ fn parse_tls_verify(s: &str) -> Option<DistTlsVerify> {
 ///
 /// The variable names mirror the OTP / `erl` conventions where one exists
 /// (`RELX_REPLACE_OS_VARS`-style `DREAMVM_*` names otherwise).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Its `Debug` output redacts the distribution cookie.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EnvOverrides {
     /// `DREAMVM_NODE` -> node name.
     pub node: Option<String>,
@@ -2153,6 +2239,59 @@ pub struct EnvOverrides {
     pub tls_ca: Option<PathBuf>,
 }
 
+impl fmt::Debug for EnvOverrides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            node,
+            cookie,
+            log_level,
+            erl_crash_dump,
+            erl_crash_dump_seconds,
+            log_format,
+            log_file,
+            epmd_address,
+            erl_dist_port,
+            release_distribution,
+            heart_command,
+            health_bind,
+            cookie_mode,
+            epmd_mode,
+            release_vsn,
+            release_root,
+            release_tmp,
+            release_prog,
+            slice_reductions,
+            tls_cert,
+            tls_key,
+            tls_ca,
+        } = self;
+        f.debug_struct("EnvOverrides")
+            .field("node", node)
+            .field("cookie", &cookie.as_ref().map(|_| "<redacted>"))
+            .field("log_level", log_level)
+            .field("erl_crash_dump", erl_crash_dump)
+            .field("erl_crash_dump_seconds", erl_crash_dump_seconds)
+            .field("log_format", log_format)
+            .field("log_file", log_file)
+            .field("epmd_address", epmd_address)
+            .field("erl_dist_port", erl_dist_port)
+            .field("release_distribution", release_distribution)
+            .field("heart_command", heart_command)
+            .field("health_bind", health_bind)
+            .field("cookie_mode", cookie_mode)
+            .field("epmd_mode", epmd_mode)
+            .field("release_vsn", release_vsn)
+            .field("release_root", release_root)
+            .field("release_tmp", release_tmp)
+            .field("release_prog", release_prog)
+            .field("slice_reductions", slice_reductions)
+            .field("tls_cert", tls_cert)
+            .field("tls_key", tls_key)
+            .field("tls_ca", tls_ca)
+            .finish()
+    }
+}
+
 impl EnvOverrides {
     /// Read and validate recognized process-environment variables.
     ///
@@ -2189,7 +2328,7 @@ impl EnvOverrides {
             .map(|(name, value)| {
                 value
                     .into_string()
-                    .map_err(|value| bad_env(name, &value.to_string_lossy(), "valid UTF-8 text"))
+                    .map_err(|_| bad_env(name, "<redacted>", "valid UTF-8 text"))
             })
             .transpose()?;
         let log_level = env_text(&get, "DREAMVM_LOG_LEVEL")?;
@@ -2408,7 +2547,8 @@ fn bad_env(variable: &'static str, value: &str, expected: &'static str) -> Confi
 /// Code paths are split out: `-pa`/`-pz` feed the `CodeServer` path resolver
 /// directly and are NOT folded into [`VmConfig::code_paths`], which
 /// carries only the `dreamvm.toml [project] code_paths` file-level rung.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Its `Debug` output redacts the distribution cookie.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CliOverrides {
     /// `--name` / `--sname` -> node name.
     pub node: Option<String>,
@@ -2454,6 +2594,35 @@ pub struct CliOverrides {
     /// Highest precedence; beats `DREAMVM_SLICE_REDUCTIONS`, `dreamvm.toml [vm] slice_reductions`,
     /// and the built-in default (`4000`).
     pub slice_reductions: Option<SlicePolicyConfig>,
+}
+
+impl fmt::Debug for CliOverrides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            node,
+            node_name_mode,
+            cookie,
+            log_level,
+            epmd_address,
+            epmd_mode,
+            boot_mode,
+            health_bind,
+            crashdump_format,
+            slice_reductions,
+        } = self;
+        f.debug_struct("CliOverrides")
+            .field("node", node)
+            .field("node_name_mode", node_name_mode)
+            .field("cookie", &cookie.as_ref().map(|_| "<redacted>"))
+            .field("log_level", log_level)
+            .field("epmd_address", epmd_address)
+            .field("epmd_mode", epmd_mode)
+            .field("boot_mode", boot_mode)
+            .field("health_bind", health_bind)
+            .field("crashdump_format", crashdump_format)
+            .field("slice_reductions", slice_reductions)
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4797,5 +4966,54 @@ mod tests {
             cfg_cli.scheduler.slice_reductions,
             SlicePolicyConfig::Preemptive(NonZeroU32::new(500).unwrap())
         );
+    }
+
+    #[test]
+    fn vm_config_types_redact_cookies_in_debug_and_env_errors() {
+        let secret = "super-secret-vm-cookie";
+        let toml = DreamToml {
+            cookie: Some(secret.to_owned()),
+            ..DreamToml::default()
+        };
+        let env = EnvOverrides {
+            cookie: Some(secret.to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cli = CliOverrides {
+            cookie: Some(secret.to_owned()),
+            ..CliOverrides::default()
+        };
+        let cfg = resolve(&cli, &env, &toml, &VmFlags::default());
+
+        for (label, dbg) in [
+            ("DreamToml", format!("{toml:?}")),
+            ("EnvOverrides", format!("{env:?}")),
+            ("CliOverrides", format!("{cli:?}")),
+            ("VmConfig", format!("{cfg:?}")),
+        ] {
+            assert!(!dbg.contains(secret), "{label} leaked cookie: {dbg}");
+            assert!(
+                dbg.contains("cookie: Some(\"<redacted>\")"),
+                "{label} missing redaction marker: {dbg}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bad_bytes = b"secret-bad-utf8-cookie-".to_vec();
+            bad_bytes.push(0xFF);
+            for var in ["DREAMVM_COOKIE", "ERL_COOKIE"] {
+                let err = EnvOverrides::from_env_with(|k| {
+                    (k == var).then(|| OsString::from_vec(bad_bytes.clone()))
+                })
+                .expect_err("non-UTF-8 cookie env var must fail");
+                let disp = format!("{err}");
+                let dbg = format!("{err:?}");
+                assert!(!disp.contains("secret-bad-utf8-cookie"), "{disp}");
+                assert!(!dbg.contains("secret-bad-utf8-cookie"), "{dbg}");
+                assert!(disp.contains("<redacted>"), "{disp}");
+            }
+        }
     }
 }

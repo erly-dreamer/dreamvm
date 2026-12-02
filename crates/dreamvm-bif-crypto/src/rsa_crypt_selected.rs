@@ -88,7 +88,7 @@ impl PrivateKey {
         let mut random = vec![0; self.size()];
         let mut rng = rand::rngs::OsRng;
         for _ in 0..32 {
-            rng.fill_bytes(&mut random);
+            rng.try_fill_bytes(&mut random).map_err(|_| failure())?;
             let factor = num_bigint::BigUint::from_bytes_be(&random) % &self.modulus;
             if factor == num_bigint::BigUint::from(0u8) {
                 continue;
@@ -257,7 +257,9 @@ fn oaep_encrypt(
     let label_hash = digest.finalize_reset();
     let mut encoded = vec![0; k];
     let (seed, db) = encoded[1..].split_at_mut(h_len);
-    rand::rngs::OsRng.fill_bytes(seed);
+    rand::rngs::OsRng
+        .try_fill_bytes(seed)
+        .map_err(|_| nif_error(1474, "Couldn't get the result"))?;
     db[..h_len].copy_from_slice(&label_hash);
     let marker = db.len() - input.len() - 1;
     db[marker] = 1;

@@ -412,6 +412,10 @@ fn mgf1(name: &str, seed: &[u8], wanted: usize) -> Result<Vec<u8>, PkeyFailure> 
     Ok(output)
 }
 
+fn fill_pss_salt(dst: &mut [u8], rng: &mut impl rand::RngCore) -> Result<(), PkeyFailure> {
+    rng.try_fill_bytes(dst).map_err(|_| PkeyFailure::Provider)
+}
+
 pub(crate) fn rsa_sign_pss_custom(
     digest: &str,
     mgf_digest: &str,
@@ -419,7 +423,6 @@ pub(crate) fn rsa_sign_pss_custom(
     key: &rsa::RsaPrivateKey,
     salt_len: usize,
 ) -> Result<Vec<u8>, PkeyFailure> {
-    use rand::RngCore;
     use rsa::traits::PublicKeyParts;
     let n = key.n();
     let em_bits = n.bits() - 1;
@@ -433,7 +436,7 @@ pub(crate) fn rsa_sign_pss_custom(
         return Err(PkeyFailure::Badarg);
     }
     let mut salt = vec![0; salt_len];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
+    fill_pss_salt(&mut salt, &mut rand::rngs::OsRng)?;
     let mut m_prime = Vec::with_capacity(8 + hashed.len() + salt.len());
     m_prime.extend_from_slice(&[0; 8]);
     m_prime.extend_from_slice(hashed);
@@ -579,6 +582,33 @@ mod rsa_private_key_tests {
         assert!(matches!(
             rsa_private_from_parts(&key),
             Err(PkeyFailure::Badarg)
+        ));
+    }
+
+    #[test]
+    fn pss_custom_salt_uses_fallible_rng() {
+        struct FailingRng;
+        impl rand::RngCore for FailingRng {
+            fn next_u32(&mut self) -> u32 {
+                panic!("must not call panicking RNG methods")
+            }
+            fn next_u64(&mut self) -> u64 {
+                panic!("must not call panicking RNG methods")
+            }
+            fn fill_bytes(&mut self, _dest: &mut [u8]) {
+                panic!("must not call panicking fill_bytes")
+            }
+            fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), rand::Error> {
+                Err(rand::Error::from(
+                    std::num::NonZeroU32::new(1).expect("non-zero error code"),
+                ))
+            }
+        }
+
+        let mut salt = [0_u8; 32];
+        assert!(matches!(
+            fill_pss_salt(&mut salt, &mut FailingRng),
+            Err(PkeyFailure::Provider)
         ));
     }
 }

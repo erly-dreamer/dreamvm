@@ -1657,6 +1657,11 @@ pub(crate) struct StreamState {
     otp_padding_applied: bool,
 }
 
+fn fill_random_padding(dst: &mut [u8], rng: &mut impl rand::RngCore) -> Result<(), CipherFailure> {
+    rng.try_fill_bytes(dst)
+        .map_err(|_| crypto_api_error("error", 612, "Padding failed"))
+}
+
 impl StreamState {
     fn new(inner: CipherStateInner, options: CipherOptions) -> Self {
         Self {
@@ -1749,8 +1754,10 @@ impl StreamState {
                 let start = block.len();
                 block.resize(block_size, 0);
                 if self.options.padding == CipherPadding::Random {
-                    use rand::RngCore;
-                    rand::rngs::OsRng.fill_bytes(&mut block[start..start + padding_len]);
+                    fill_random_padding(
+                        &mut block[start..start + padding_len],
+                        &mut rand::rngs::OsRng,
+                    )?;
                 }
                 let output = self.inner.update(&block)?;
                 self.otp_padding_applied = true;
@@ -3945,5 +3952,31 @@ mod gcm_pipeline_tests {
             panic!("16-byte IV decrypt failed");
         };
         assert_eq!(long_opened, plain);
+    }
+
+    #[test]
+    fn random_padding_uses_fallible_rng() {
+        struct FailingRng;
+        impl rand::RngCore for FailingRng {
+            fn next_u32(&mut self) -> u32 {
+                panic!("must not call panicking RNG methods")
+            }
+            fn next_u64(&mut self) -> u64 {
+                panic!("must not call panicking RNG methods")
+            }
+            fn fill_bytes(&mut self, _dest: &mut [u8]) {
+                panic!("must not call panicking fill_bytes")
+            }
+            fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), rand::Error> {
+                Err(rand::Error::from(
+                    std::num::NonZeroU32::new(1).expect("non-zero error code"),
+                ))
+            }
+        }
+
+        let mut buf = [0_u8; 8];
+        let err = fill_random_padding(&mut buf, &mut FailingRng)
+            .expect_err("entropy failure must return a typed CipherFailure");
+        assert!(matches!(err, CipherFailure::Api { .. }));
     }
 }

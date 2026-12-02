@@ -156,14 +156,17 @@ impl EpmdLease {
     /// Bind an embedded host at `bind_address`, report it at `address`, and
     /// keep the serving task alive until shutdown. A bind failure is a typed
     /// [`EpmdStartError::Bind`] naming `address`.
-    async fn hosted(bind_address: SocketAddr, address: SocketAddr) -> Result<Self, EpmdStartError> {
+    async fn hosted(
+        bind_address: SocketAddr,
+        mut address: SocketAddr,
+    ) -> Result<Self, EpmdStartError> {
         let host = EpmdHost::bind(bind_address)
             .await
             .map_err(|source| EpmdStartError::Bind { address, source })?;
         let bound = host
             .local_addr()
             .map_err(|source| EpmdStartError::LocalAddress { source })?;
-        let address = SocketAddr::new(address.ip(), bound.port());
+        address.set_port(bound.port());
         let (shutdown, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             tokio::select! {
@@ -426,5 +429,27 @@ mod tests {
         );
 
         serving.abort();
+    }
+
+    #[tokio::test]
+    async fn hosted_ipv6_lease_preserves_flowinfo_and_scope_id() {
+        use std::net::{Ipv6Addr, SocketAddrV6};
+
+        let requested_v6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0x1234, 1);
+        let lease = EpmdLease::start(EpmdStrategy::Embedded, SocketAddr::V6(requested_v6))
+            .await
+            .expect("start embedded IPv6 EPMD");
+
+        match lease.address() {
+            SocketAddr::V6(reported) => {
+                assert_eq!(*reported.ip(), Ipv6Addr::LOCALHOST);
+                assert_ne!(reported.port(), 0);
+                assert_eq!(reported.flowinfo(), 0x1234);
+                assert_eq!(reported.scope_id(), 1);
+            }
+            other => panic!("expected SocketAddr::V6, got {other:?}"),
+        }
+
+        lease.shutdown().await;
     }
 }

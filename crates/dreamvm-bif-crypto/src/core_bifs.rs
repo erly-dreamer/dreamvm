@@ -1452,7 +1452,9 @@ fn impl_dh_generate_key_nif<'call>(
             (length as usize).div_ceil(8)
         };
         let mut bytes = vec![0; width];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        if rand::rngs::OsRng.try_fill_bytes(&mut bytes).is_err() {
+            return raise_key_failure(env, KeyFailure::Error);
+        }
         let range = &prime - BigUint::from(3_u8);
         BigUint::from_bytes_be(&bytes) % range + BigUint::from(2_u8)
     };

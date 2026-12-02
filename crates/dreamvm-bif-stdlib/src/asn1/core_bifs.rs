@@ -6,12 +6,13 @@ use std::sync::Arc;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary, read_binary_bytes_any_offset,
+};
 use dreamvm_core_heap::region::TurnRead;
 use dreamvm_core_heap::{BinBacking, TrackedBinBox};
 use dreamvm_core_word::{
-    ATOM_ERROR, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_TUPLE,
+    ATOM_ERROR, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 use super::ber::{encode_length, encode_tag, encoded_tlv_len};
@@ -19,31 +20,11 @@ use super::ber_document::{BerDocument, BerForm};
 use super::per::per_complete;
 
 fn alloc_tuple(env: &mut CoreBifEnv<'_, '_, '_>, elems: &[RawWord]) -> RawWord {
-    if elems.is_empty() {
-        return RawWord::EMPTY_TUPLE;
-    }
-    let need = 1 + elems.len();
-    let top = env.ctx.heap.young_top;
-    if let Some(dst) = env.ctx.heap.young.get_mut(top..top + need) {
-        dst[0] = RawWord::tuple_header(elems.len());
-        dst[1..].copy_from_slice(elems);
-        env.ctx.heap.young_top = top + need;
-        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
-    } else {
-        env.ctx.heap.overflow_mut().alloc_tuple(elems)
-    }
+    env.ctx.heap.alloc_tuple(elems)
 }
 
 fn alloc_cons(env: &mut CoreBifEnv<'_, '_, '_>, head: RawWord, tail: RawWord) -> RawWord {
-    let top = env.ctx.heap.young_top;
-    if let Some(dst) = env.ctx.heap.young.get_mut(top..top + 2) {
-        dst[0] = head;
-        dst[1] = tail;
-        env.ctx.heap.young_top = top + 2;
-        RawWord::direct(TAG_CONS, SPACE_YOUNG, top)
-    } else {
-        env.ctx.heap.overflow_mut().alloc_cons(head, tail)
-    }
+    env.ctx.heap.alloc_cons(head, tail)
 }
 
 enum InputBytes {
@@ -133,7 +114,8 @@ fn extract_iolist_input(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<I
         return Some(shared);
     }
     let read = env.turn_read();
-    if let Some(bv) = read_binary(&read, read.brand(root)) {
+    let root_bw = read.brand(root);
+    if let Some(bv) = read_binary(&read, root_bw) {
         return Some(match bv {
             BinView::Inline { buf, len } => InputBytes::Inline { buf, len },
             BinView::Borrowed(s) => {
@@ -150,6 +132,9 @@ fn extract_iolist_input(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<I
             }
             BinView::Owned(v) => InputBytes::Owned(v),
         });
+    }
+    if let Some(bytes) = read_binary_bytes_any_offset(&read, root_bw) {
+        return Some(InputBytes::Owned(bytes));
     }
     if root.is_nil() {
         return Some(InputBytes::Empty);
@@ -189,6 +174,9 @@ fn extract_iolist_input(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<I
             } else if let Some(bv) = read_binary(&read, h) {
                 push_slice(bv.as_slice());
                 break;
+            } else if let Some(bytes) = read_binary_bytes_any_offset(&read, h) {
+                push_slice(&bytes);
+                break;
             } else if hw.is_nil() {
                 break;
             } else if hw.tag() == TAG_CONS {
@@ -198,8 +186,13 @@ fn extract_iolist_input(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<I
             }
         }
         if cur.tag() != TAG_CONS && !cur.is_nil() {
-            let bv = read_binary(&read, read.brand(cur))?;
-            push_slice(bv.as_slice());
+            let cur_bw = read.brand(cur);
+            if let Some(bv) = read_binary(&read, cur_bw) {
+                push_slice(bv.as_slice());
+            } else {
+                let bytes = read_binary_bytes_any_offset(&read, cur_bw)?;
+                push_slice(&bytes);
+            }
         }
     }
     Some(match spilled {
@@ -331,7 +324,9 @@ fn plan_ber_encode<'a>(
                         stack.push(PlanStack::Visit(c));
                     }
                 } else {
-                    let bv = read_binary(read, val_bw)?;
+                    let bv = read_binary(read, val_bw).or_else(|| {
+                        read_binary_bytes_any_offset(read, val_bw).map(BinView::Owned)
+                    })?;
                     let content_len = bv.as_slice().len();
                     let total = encoded_tlv_len(tag, content_len).ok()?;
                     nodes.push(PlannedBerNode {
@@ -517,4 +512,240 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_encode_per_complete as *const (),
     ];
     core::hint::black_box(fns).len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::binary::sub_bitstring_slice_raw;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use dreamvm_core_heap::region::RegionOwner;
+    use dreamvm_core_word::{AtomTable, TAG_OVERFLOW};
+
+    /// Build a whole-byte sub-binary shifted by `bit_off` bits (`1..=7`) inside its parent
+    /// (`<<prefix:bit_off, payload/binary, 0:(8-bit_off)>>`).
+    fn alloc_shifted_whole_byte_binary(
+        heap: &mut dreamvm_core_heap::HeapMut<'_>,
+        payload: &[u8],
+        bit_off: u8,
+    ) -> RawWord {
+        assert!((1..8).contains(&bit_off));
+        let mut backing = vec![0u8; payload.len() + 1];
+        backing[0] = 0b1010_1010u8 & (0xFFu8 << (8 - bit_off));
+        for (i, &b) in payload.iter().enumerate() {
+            backing[i] |= b >> bit_off;
+            backing[i + 1] = b << (8 - bit_off);
+        }
+        let parent = alloc_binary_raw(heap, &backing);
+        sub_bitstring_slice_raw(heap, parent, usize::from(bit_off), payload.len() * 8)
+            .expect("shifted whole-byte sub-binary")
+    }
+
+    #[test]
+    fn decode_ber_tlv_spilling_into_overflow_never_writes_overflow_tag_to_young() {
+        // Constructed SEQUENCE containing two 48-byte OCTET STRING primitives.
+        // Each 48-byte primitive allocates an on-heap binary (7 words) while tuples
+        // and cons cells only take 3 and 2 words respectively, so a tight young heap
+        // leaves slack words in young after a binary spills into OverflowScratch.
+        let elem_a = vec![0xAAu8; 48];
+        let elem_b = vec![0xBBu8; 48];
+        let mut ber = vec![
+            0x30,            // UNIVERSAL SEQUENCE (constructed)
+            2 + 48 + 2 + 48, // length = 100
+            0x04,            // OCTET STRING
+            48,
+        ];
+        ber.extend_from_slice(&elem_a);
+        ber.push(0x04);
+        ber.push(48);
+        ber.extend_from_slice(&elem_b);
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let ets = EtsRegistry::new();
+        // Size young so input binary fits (RefcBin = 2 words) plus ~5 slack words,
+        // forcing the 7-word primitive heap binary to spill into OverflowScratch while
+        // young still has room for a 2-word cons or 3-word tuple.
+        let mut owner = RegionOwner::with_capacity(8, 32);
+
+        let (input_word, init_overflow) = owner
+            .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, &ber))
+            .expect("bif ctx");
+        assert!(init_overflow.is_none(), "input RefcBin should fit in young");
+
+        let from = owner.young_used();
+        let (mut decoded_word, overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                let out =
+                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(input_word)])
+                        .into_result()
+                        .expect("decode_ber_tlv should succeed")
+                        .raw();
+                assert!(
+                    env.ctx.heap.young[..env.ctx.heap.young_top]
+                        .iter()
+                        .all(|w| w.tag() != TAG_OVERFLOW),
+                    "SPACE_YOUNG must not contain TAG_OVERFLOW words before absorb_overflow"
+                );
+                out
+            })
+            .expect("bif ctx");
+
+        let overflow = overflow.expect("tight young heap should spill into OverflowScratch");
+        let mut roots = [decoded_word];
+        owner.absorb_overflow(overflow, from, &mut roots);
+        decoded_word = roots[0];
+
+        // Extract the decoded TLV from `{Tlv, <<>>}` and re-encode it to verify full fidelity.
+        let (tlv_word, rest_bytes) = owner
+            .with_turn_read(decoded_word, |read, bw| {
+                assert_eq!(read.tuple_arity(bw), Some(2));
+                let tlv = read.tuple_element_1based(bw, 1).unwrap().raw();
+                let rest = read_binary(read, read.tuple_element_1based(bw, 2).unwrap())
+                    .unwrap()
+                    .as_slice()
+                    .to_vec();
+                (tlv, rest)
+            })
+            .expect("turn read");
+        assert!(rest_bytes.is_empty());
+
+        let (mut encoded_word, enc_overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                cbif_encode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(tlv_word)])
+                    .into_result()
+                    .expect("encode_ber_tlv should succeed")
+                    .raw()
+            })
+            .expect("bif ctx");
+        if let Some(ov) = enc_overflow {
+            let mut roots = [encoded_word];
+            owner.absorb_overflow(ov, owner.young_used(), &mut roots);
+            encoded_word = roots[0];
+        }
+
+        let reencoded = owner
+            .with_turn_read(encoded_word, |read, bw| {
+                read_binary(read, bw).unwrap().as_slice().to_vec()
+            })
+            .expect("turn read");
+        assert_eq!(reencoded, ber);
+    }
+
+    #[test]
+    fn unaligned_bit_offset_whole_byte_sub_binaries_work_in_ber_and_per() {
+        // SEQUENCE { OCTET STRING <<"hello">> }
+        let payload = b"hello";
+        let ber = vec![0x30, 0x07, 0x04, 0x05, b'h', b'e', b'l', b'l', b'o'];
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 256);
+
+        let (results, overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+
+                // 1. Direct unaligned whole-byte sub-binary input to decode_ber_tlv/1
+                let shifted_ber = alloc_shifted_whole_byte_binary(&mut env.ctx.heap, &ber, 3);
+                let dec_direct =
+                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(shifted_ber)])
+                        .into_result()
+                        .expect("decode_ber_tlv accepts shifted whole-byte sub-binary")
+                        .raw();
+
+                // 2. Unaligned sub-binaries inside an iolist (both list head and improper tail)
+                let shifted_head = alloc_shifted_whole_byte_binary(&mut env.ctx.heap, &ber[..4], 5);
+                let shifted_tail = alloc_shifted_whole_byte_binary(&mut env.ctx.heap, &ber[4..], 7);
+                let iolist = alloc_cons(&mut env, shifted_head, shifted_tail);
+                let dec_iolist =
+                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(iolist)])
+                        .into_result()
+                        .expect("decode_ber_tlv accepts shifted sub-binaries in iolist")
+                        .raw();
+
+                // 3. Unaligned whole-byte sub-binary primitive payload in encode_ber_tlv/1
+                let shifted_payload =
+                    alloc_shifted_whole_byte_binary(&mut env.ctx.heap, payload, 3);
+                let oct_tlv = alloc_tuple(&mut env, &[RawWord::small(0x04), shifted_payload]);
+                let seq_list = alloc_cons(&mut env, oct_tlv, RawWord::nil());
+                let seq_tlv = alloc_tuple(&mut env, &[RawWord::small(0x10), seq_list]);
+                let enc_out =
+                    cbif_encode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(seq_tlv)])
+                        .into_result()
+                        .expect("encode_ber_tlv accepts shifted whole-byte sub-binary")
+                        .raw();
+
+                // 4. Unaligned whole-byte sub-binary in encode_per_complete/1
+                // Opcode 20 = byte-aligned octets: [20, count=2, 0xAA, 0x55] -> <<0xAA, 0x55>>.
+                let per_in = [20u8, 2, 0xAA, 0x55];
+                let shifted_per = alloc_shifted_whole_byte_binary(&mut env.ctx.heap, &per_in, 3);
+                let per_out = cbif_encode_per_complete(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(shifted_per)],
+                )
+                .into_result()
+                .expect("encode_per_complete accepts shifted whole-byte sub-binary")
+                .raw();
+
+                // 5. Partial-byte bitstring (not whole-byte) must still be rejected.
+                let backing = alloc_binary_raw(&mut env.ctx.heap, &[0xFF, 0x00]);
+                let partial = sub_bitstring_slice_raw(&mut env.ctx.heap, backing, 3, 5).unwrap();
+                assert_eq!(
+                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(partial)])
+                        .into_result(),
+                    Err(BifErr::BadArg)
+                );
+
+                (dec_direct, dec_iolist, enc_out, per_out)
+            })
+            .expect("bif ctx");
+        assert!(overflow.is_none());
+
+        let (dec_direct, dec_iolist, enc_out, per_out) = results;
+        owner
+            .with_turn_read(enc_out, |read, bw| {
+                let encoded = read_binary(read, bw).unwrap().as_slice().to_vec();
+                assert_eq!(encoded, ber);
+            })
+            .unwrap();
+
+        owner
+            .with_turn_read(per_out, |read, bw| {
+                let per_bytes = read_binary(read, bw).unwrap().as_slice().to_vec();
+                assert_eq!(per_bytes, vec![0xAA, 0x55]);
+            })
+            .unwrap();
+
+        for dec in [dec_direct, dec_iolist] {
+            owner
+                .with_turn_read(dec, |read, bw| {
+                    let tlv = read.tuple_element_1based(bw, 1).unwrap();
+                    let rest = read_binary(read, read.tuple_element_1based(bw, 2).unwrap())
+                        .unwrap()
+                        .as_slice()
+                        .to_vec();
+                    assert!(rest.is_empty());
+                    assert_eq!(
+                        read.tuple_element_1based(tlv, 1).unwrap().as_small(),
+                        Some(0x10)
+                    );
+                    let children = read.tuple_element_1based(tlv, 2).unwrap();
+                    let (child, tail) = read.as_cons(children).unwrap();
+                    assert!(tail.raw().is_nil());
+                    assert_eq!(
+                        read.tuple_element_1based(child, 1).unwrap().as_small(),
+                        Some(0x04)
+                    );
+                    let val = read_binary(read, read.tuple_element_1based(child, 2).unwrap())
+                        .unwrap()
+                        .as_slice()
+                        .to_vec();
+                    assert_eq!(val, payload);
+                })
+                .unwrap();
+        }
+    }
 }

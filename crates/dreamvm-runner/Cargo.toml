@@ -154,6 +154,7 @@ signal-hook = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-support = { path = "../dreamvm-test-support" }
+dreamvm-test-toolchain = { workspace = true }
 rustler = { path = "../dreamvm-rustler-shim" }
 
 [lints]

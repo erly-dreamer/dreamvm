@@ -106,7 +106,7 @@ pub struct RpcArgs {
 }
 
 /// Distribution credentials and EPMD location shared by every probe.
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub struct DialArgs {
     /// The shared distribution cookie. Must match the peer's cookie.
     #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
@@ -116,6 +116,20 @@ pub struct DialArgs {
     /// a private or embedded EPMD on another port.
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
+}
+
+impl std::fmt::Debug for DialArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            cookie,
+            epmd_address,
+        } = self;
+        let redacted = if cookie.is_empty() { "" } else { "<redacted>" };
+        f.debug_struct("DialArgs")
+            .field("cookie", &redacted)
+            .field("epmd_address", epmd_address)
+            .finish()
+    }
 }
 
 /// Arguments for `cluster global-converge <n1> <n2>`.
@@ -2338,5 +2352,40 @@ mod tests {
         };
 
         assert_eq!(probe_rpc(args).await, EXIT_USAGE);
+    }
+
+    #[test]
+    fn dial_args_and_outer_cli_commands_redact_cookie_in_debug() {
+        let secret = "super-secret-cluster-cookie";
+        let dial = DialArgs {
+            cookie: secret.to_owned(),
+            epmd_address: Some("127.0.0.1:4369".to_owned()),
+        };
+        let dial_dbg = format!("{dial:?}");
+        assert!(!dial_dbg.contains(secret), "{dial_dbg}");
+        assert!(dial_dbg.contains("cookie: \"<redacted>\""), "{dial_dbg}");
+
+        let empty_dial = DialArgs {
+            cookie: String::new(),
+            epmd_address: None,
+        };
+        let empty_dbg = format!("{empty_dial:?}");
+        assert!(empty_dbg.contains("cookie: \"\""), "{empty_dbg}");
+
+        let rpc = RpcArgs {
+            node: "peer@127.0.0.1".to_owned(),
+            module: "erlang".to_owned(),
+            function: "node".to_owned(),
+            args: Vec::new(),
+            name: "dreamvm_probe@127.0.0.1".to_owned(),
+            dial,
+            timeout_ms: 1000,
+        };
+        let cmd = ClusterArgs {
+            what: ClusterWhat::Rpc(rpc),
+        };
+        let cmd_dbg = format!("{cmd:?}");
+        assert!(!cmd_dbg.contains(secret), "{cmd_dbg}");
+        assert!(cmd_dbg.contains("cookie: \"<redacted>\""), "{cmd_dbg}");
     }
 }
