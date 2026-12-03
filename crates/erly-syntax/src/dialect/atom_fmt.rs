@@ -96,12 +96,15 @@ pub(crate) fn write_elixir_function_name(f: &mut fmt::Formatter<'_>, name: &str)
     }
 }
 
-/// Write `s` escaped for the inside of an Elixir double-quoted literal,
-/// following `Code.Identifier.escape` (elixir/lib/code/identifier.ex:89-161).
+/// Write `s` escaped for the inside of an Elixir double-quoted literal.
 ///
 /// Erlang's `\001`-style octal escapes re-parse in Elixir as `0` followed
 /// by the decimal digits, changing the atom's bytes, so the Erlang writer
-/// is never used for Elixir names.
+/// is never used for Elixir names. Escapes follow
+/// `Code.Identifier.escape` (elixir/lib/code/identifier.ex:89-161) with
+/// one deliberate widening: a scalar at U+0080 or above spells `\uHHHH`
+/// rather than `\xHH`, which Elixir rejects as invalid UTF-8 (and which
+/// has no braced form at all). `\uHHHH` reparses to the same scalar.
 pub(crate) fn write_elixir_escaped(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -130,8 +133,12 @@ pub(crate) fn write_elixir_escaped(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::
             '\\' => f.write_str("\\\\")?,
             c if is_confusing_unicode(c) => write!(f, "\\u{:04X}", c as u32)?,
             c if is_printable_elixir(c) => write!(f, "{c}")?,
-            c if (c as u32) < 0x100 => write!(f, "\\x{:02X}", c as u32)?,
-            c => write!(f, "\\x{{{:04X}}}", c as u32)?,
+            // Below U+0080 a `\\xHH` escape is a single ASCII byte and
+            // reparses exactly. At U+0080 and above Elixir rejects the
+            // byte form as invalid UTF-8 and has no braced form, so the
+            // scalar takes the `\\uHHHH` spelling.
+            c if (c as u32) < 0x80 => write!(f, "\\x{:02X}", c as u32)?,
+            c => write!(f, "\\u{:04X}", c as u32)?,
         }
     }
     Ok(())

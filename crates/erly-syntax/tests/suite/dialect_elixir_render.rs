@@ -634,3 +634,30 @@ fn elixir_empty_gleam_module_renders_in_every_dialect() {
     assert_eq!(Dialect::Elixir.module(&m).to_string(), ":''");
     assert_eq!(Dialect::Gleam.module(&m).to_string(), "");
 }
+
+#[test]
+fn elixir_empty_elixir_parts_moved_from_gleam_render() {
+    // `ModuleParts` cannot be constructed from outside erly-symbols, but
+    // an owned value can be moved between variants, so a safe caller can
+    // hold `ModuleRef::Elixir` with empty parts. That is the shape that
+    // used to index past the end; it must render the bare prefix.
+    let elixir = match ModuleRef::gleam(&[]) {
+        ModuleRef::Gleam(parts) => ModuleRef::Elixir(parts),
+        other => unreachable!("gleam(&[]) is the Gleam variant: {other:?}"),
+    };
+    assert_eq!(Dialect::Elixir.module(&elixir).to_string(), "Elixir");
+}
+
+#[test]
+fn elixir_escaped_scalars_spell_unicode_escapes() {
+    // Elixir rejects the `\\xHH` byte spelling at U+0080 and above as
+    // invalid UTF-8 and has no braced form; the scalar spellings must be
+    // `\\uHHHH` so the rendering reparses to the original atom.
+    let c1 = Atom::from_utf8(&[0xC2, 0x80]).unwrap();
+    assert_eq!(elx().atom(&c1).to_string(), ":\"\\u0080\"");
+    let noncharacter = Atom::from_utf8(&[0xEF, 0xBF, 0xBE]).unwrap();
+    assert_eq!(elx().atom(&noncharacter).to_string(), ":\"\\uFFFE\"");
+    // DEL has a named escape in Elixir's map (\d).
+    let del = Atom::from_utf8(&[0x7F]).unwrap();
+    assert_eq!(elx().atom(&del).to_string(), ":\"\\d\"");
+}
