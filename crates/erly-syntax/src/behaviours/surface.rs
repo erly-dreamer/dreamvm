@@ -2,7 +2,7 @@
 //! `-optional_callbacks` wild attribute.
 
 use crate::erl_ast::{Form, FunRef, Module, SpecTarget};
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 
 use crate::behaviours::types::{CallbackDecl, CallbackSurface};
 
@@ -49,23 +49,33 @@ pub(crate) fn extract(behaviour_module: &Module) -> CallbackSurface {
 
 /// Decode the value term from `-optional_callbacks([Name/Arity, ...])`.
 ///
-/// The value is a `Term::List` of `{Atom, Integer}` 2-tuples in the canonical
-/// fun-reference shape used by OTP. If any element fails to decode, the entire
-/// list is dropped (nothing appended to `out`). This mirrors
-/// `erl_lint:optional_callbacks/3` and `erl_internal:get_optional_callbacks/1`,
-/// which both gate on `is_fa_list/1` and reject the whole list on any bad
-/// element, with no warning.
+/// The value is a Nil-terminated sequence of `{Atom, Integer}` 2-tuples in
+/// the canonical fun-reference shape used by OTP. The public extraction
+/// entry point accepts caller-owned modules, so a proper list spelled
+/// across several cons segments is traversed; any non-Nil tail is improper
+/// and the whole value is dropped, mirroring
+/// `erl_lint:optional_callbacks/3` (`% ignore others`).
+///
+/// If any element fails to decode, the entire list is dropped (nothing
+/// appended to `out`).
 fn decode_optional_callbacks(value: &Term, out: &mut Vec<FunRef>) {
-    let elements = match value {
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
-        Term::Nil => return,
-        _ => return, // malformed: not a proper list (includes improper lists); drop wholesale
-    };
+    let mut elements = Vec::new();
+    let mut current = value;
+    loop {
+        match current {
+            Term::List { elements: seg, tail } => {
+                elements.extend(seg.iter());
+                current = tail;
+            }
+            Term::Nil => break,
+            _ => return, // improper tail: not a proper list; drop wholesale
+        }
+    }
 
     // Atomic decode: short-circuits to None on first bad element; only
     // append to `out` if every element decoded successfully.
     if let Some(decoded) = elements
-        .iter()
+        .into_iter()
         .map(decode_fun_ref_tuple)
         .collect::<Option<Vec<FunRef>>>()
     {
@@ -89,12 +99,35 @@ fn decode_fun_ref_tuple(term: &Term) -> Option<FunRef> {
     let arity = match &elems[1] {
         Term::SmallInteger(n) => u32::from(*n),
         Term::Integer(n) if *n >= 0 => *n as u32,
+        Term::BigInt(big) => bigint_arity(big)?,
         _ => return None,
     };
     Some(FunRef {
         name: name.clone(),
         arity,
     })
+}
+
+/// The value of a `BigInt` as `u32` when it is a non-negative integer
+/// that fits.
+///
+/// The value decides, not the stored width: high zero digits are
+/// ignored, and a negative zero reads as zero. `None` for a genuinely
+/// negative value or one above `u32::MAX`.
+fn bigint_arity(b: &BigInt) -> Option<u32> {
+    let significant = b.digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1);
+    let digits = &b.digits[..significant];
+    if digits.len() > 4 {
+        return None;
+    }
+    let mag = digits
+        .iter()
+        .enumerate()
+        .fold(0u32, |v, (i, &d)| v | (u32::from(d) << (i * 8)));
+    match b.sign {
+        Sign::Positive => Some(mag),
+        Sign::Negative => (mag == 0).then_some(0),
+    }
 }
 
 #[cfg(test)]
@@ -170,5 +203,78 @@ mod tests {
         assert_eq!(out[0].name.as_str(), "init");
         assert_eq!(out[1].name.as_str(), "terminate");
         assert_eq!(out[2].name.as_str(), "handle_info");
+    }
+
+    #[test]
+    fn decode_optional_callbacks_accepts_bigint_arity_that_fits() {
+        let value = Term::List {
+            elements: vec![Term::Tuple(vec![
+                Term::Atom(a("init")),
+                Term::BigInt(BigInt {
+                    sign: Sign::Positive,
+                    digits: vec![1],
+                }),
+            ])],
+            tail: Box::new(Term::Nil),
+        };
+        let mut out: Vec<FunRef> = Vec::new();
+        decode_optional_callbacks(&value, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].arity, 1);
+    }
+
+    #[test]
+    fn decode_optional_callbacks_drops_bigint_arity_beyond_u32() {
+        // 2^40 does not fit u32; the element fails and the whole list
+        // is dropped, not truncated to the decodable prefix.
+        let value = Term::List {
+            elements: vec![
+                valid_funref_tuple("init", 1),
+                Term::Tuple(vec![
+                    Term::Atom(a("handle_info")),
+                    Term::BigInt(BigInt {
+                        sign: Sign::Positive,
+                        digits: vec![0, 0, 0, 0, 0, 1],
+                    }),
+                ]),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let mut out: Vec<FunRef> = Vec::new();
+        decode_optional_callbacks(&value, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn decode_optional_callbacks_traverses_segmented_proper_list() {
+        // A caller-owned Term may spell one proper list across several
+        // cons segments; the extraction accepts it like the normalized
+        // single-segment spelling.
+        let value = Term::List {
+            elements: vec![valid_funref_tuple("init", 1)],
+            tail: Box::new(Term::List {
+                elements: vec![valid_funref_tuple("terminate", 2)],
+                tail: Box::new(Term::Nil),
+            }),
+        };
+        let mut out: Vec<FunRef> = Vec::new();
+        decode_optional_callbacks(&value, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name.as_str(), "init");
+        assert_eq!(out[1].name.as_str(), "terminate");
+    }
+
+    #[test]
+    fn decode_optional_callbacks_drops_segmented_list_with_bad_element() {
+        let value = Term::List {
+            elements: vec![valid_funref_tuple("init", 1)],
+            tail: Box::new(Term::List {
+                elements: vec![Term::Atom(a("not_a_funref"))],
+                tail: Box::new(Term::Nil),
+            }),
+        };
+        let mut out: Vec<FunRef> = Vec::new();
+        decode_optional_callbacks(&value, &mut out);
+        assert!(out.is_empty());
     }
 }

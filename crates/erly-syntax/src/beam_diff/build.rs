@@ -87,8 +87,9 @@ pub(crate) fn from_parsed_beam(parsed: &ParsedBeam<'_>) -> Result<CompiledModule
 /// shape.
 ///
 /// OTP's compiler emits behaviour attribute values as either a single
-/// `Term::Atom(M)` or a proper list `[M]` of atoms. Anything else is
-/// wire-shape drift and fails loud with a typed error.
+/// `Term::Atom(M)` or a proper list `[M]` of atoms, where `[]`
+/// (`Term::Nil`) is the empty list. Anything else is wire-shape drift
+/// and fails loud with a typed error.
 fn extract_behaviours(attributes: &[(Atom, Term)]) -> Result<BTreeSet<Atom>, BeamDiffError> {
     let mut out = BTreeSet::new();
     for (k, v) in attributes {
@@ -100,6 +101,7 @@ fn extract_behaviours(attributes: &[(Atom, Term)]) -> Result<BTreeSet<Atom>, Bea
             Term::Atom(a) => {
                 out.insert(a.clone());
             }
+            Term::Nil => {}
             Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
                 for e in elements {
                     match e {
@@ -604,6 +606,29 @@ mod tests {
                 chunk: "Attr",
                 got: TermDescription::Integer(99),
             }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod behaviour_value_tests {
+    use super::*;
+
+    #[test]
+    fn empty_behaviour_list_is_accepted() {
+        // `[]` is `Term::Nil`, a proper list with no elements -- not
+        // wire-shape drift.
+        let attrs = vec![(Atom::known("behaviour"), Term::Nil)];
+        let got = extract_behaviours(&attrs).expect("empty behaviour list decodes");
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn non_list_non_atom_behaviour_value_still_fails() {
+        let attrs = vec![(Atom::known("behaviour"), Term::SmallInteger(7))];
+        assert!(matches!(
+            extract_behaviours(&attrs),
+            Err(BeamDiffError::MalformedBehaviour { .. })
         ));
     }
 }
