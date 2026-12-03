@@ -17,8 +17,9 @@
 //! - each dot-separated pre-release identifier is alphanumeric runs joined
 //!   by single hyphens (no leading, trailing, or doubled hyphen) and
 //!   numeric only when it has no leading zero: `1.0.0-01` and `1.0.0--a`
-//!   are rejected rather than mis-read; an all-digit run beyond `u32` is
-//!   alphanumeric, matching hexpm's lexer fallback (`component()` in
+//!   are rejected rather than mis-read; a digit run that overflows `u32`
+//!   parses as neither numeric nor leading-zero and is alphanumeric,
+//!   matching hexpm's lexer fallback (`component()` in
 //!   `version/lexer.rs`),
 //! - build metadata is `[0-9A-Za-z.]`, non-empty, and appears at most once.
 //!
@@ -124,7 +125,8 @@ impl Version {
     /// Returns the offending input when the string is not `major.minor.patch`
     /// optionally followed by `-pre` and/or `+build`, when any of the three
     /// numbers carries a leading zero, when a pre-release identifier is empty,
-    /// carries a leading zero on an otherwise-numeric run, starts,
+    /// carries a leading zero on an otherwise-numeric run that fits
+    /// `u32`, starts,
     /// ends, or doubles a hyphen, or uses a character outside
     /// `[0-9A-Za-z-]`, or when build metadata is empty or uses a character
     /// outside `[0-9A-Za-z.]`.
@@ -189,13 +191,18 @@ impl Version {
                     if part.is_empty()
                         || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                         || part.split('-').any(|run| {
-                            // A run is alphanumeric (always valid) or
-                            // numeric with no leading zero; `01` lexes as
-                            // hexpm's `LeadingZero` token, which is not a
-                            // valid identifier start.
+                            // A run is alphanumeric (always valid) or a
+                            // canonical number. A leading-zero digit run
+                            // that still parses as `u32` lexes as hexpm's
+                            // `LeadingZero` token and is not a valid
+                            // identifier start; an overflowing run parses
+                            // as neither and falls back to alphanumeric
+                            // (`component()` in `version/lexer.rs`), so
+                            // `1.0.0-a-04294967296` is accepted.
                             run.is_empty()
                                 || (run.bytes().all(|b| b.is_ascii_digit())
-                                    && !is_canonical_number(run))
+                                    && !is_canonical_number(run)
+                                    && run.parse::<u32>().is_ok())
                         })
                     {
                         return Err(malformed());

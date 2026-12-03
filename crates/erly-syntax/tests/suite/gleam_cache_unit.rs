@@ -357,8 +357,9 @@ fn version_rejects_what_hexpm_rejects() {
         "1.0.0--a",
         "1.0.0-a-",
         "1.0.0-a--b",
-        // A hyphen-separated run with a leading zero lexes as hexpm's
-        // `LeadingZero` token, which is not a valid identifier start.
+        // A hyphen-separated run with a leading zero that fits `u32`
+        // lexes as hexpm's `LeadingZero` token, which is not a valid
+        // identifier start.
         "1.0.0-a-01",
         "1.0.0-under_score",
         "1.0.0-a.b.",
@@ -369,8 +370,18 @@ fn version_rejects_what_hexpm_rejects() {
         );
     }
 
-    // The neighbours that must keep parsing.
-    for case in ["0.0.0", "1.0.0-0", "1.0.0-0a", "1.0.0-a-b", "1.0.0+0.1"] {
+    // The neighbours that must keep parsing. `04294967296` overflows
+    // `u32`, so hexpm's lexer falls back to alphanumeric and accepts it
+    // even with a leading zero.
+    for case in [
+        "0.0.0",
+        "1.0.0-0",
+        "1.0.0-0a",
+        "1.0.0-a-b",
+        "1.0.0-ab-1",
+        "1.0.0-a-04294967296",
+        "1.0.0+0.1",
+    ] {
         let parsed = Version::parse(case).unwrap_or_else(|e| panic!("{case}: {e}"));
         assert_eq!(parsed.to_string(), case, "{case} did not render back");
     }

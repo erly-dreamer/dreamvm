@@ -72,12 +72,13 @@ proptest! {
         minor in any::<u32>(),
         patch in any::<u32>(),
         numeric in any::<u32>(),
-        // Pre-release identifiers are alphanumeric runs joined by single
-        // hyphens (hexpm's `identifier()` grammar). Each run is
-        // letter-anchored, so it is never all-digit: a canonical numeric
-        // text would reparse as `Identifier::Numeric` and change the
-        // value's identity, and a leading-zero run the parser rejects.
-        alpha in "[a-zA-Z][a-zA-Z0-9]{0,3}(-[a-zA-Z][a-zA-Z0-9]{0,3}){0,2}",
+        // Pre-release identifiers are runs joined by single hyphens
+        // (hexpm's `identifier()` grammar). The first run is
+        // letter-anchored so the identifier always reparses as
+        // alphanumeric with its identity intact; tail runs may be
+        // canonical numbers (`ab-1`), kept short of any leading-zero or
+        // overflow edge the parser treats specially.
+        alpha in "[a-zA-Z][a-zA-Z0-9]{0,3}(-([a-zA-Z][a-zA-Z0-9]{0,3}|[1-9][0-9]{0,2})){0,2}",
         // Build metadata is alphanumerics and dots. hexpm's parser errors on
         // a hyphen there, so a `Version` carrying one would render into a
         // string the compiler could not read back.
