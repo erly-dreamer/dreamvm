@@ -374,7 +374,7 @@ fn decode_clause_list(term: &Term, field: &'static str) -> Result<Vec<Cerl>> {
 /// `#c_alias{anno, var, pat}` -> 4-tuple {c_alias, Anno, Var, Pat}
 fn decode_c_alias(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_alias", 4)?;
-    let var = decode_cerl(&tuple[2]).map(Box::new)?;
+    let var = decode_role(&tuple[2], "c_alias.var", "c_var", is_var).map(Box::new)?;
     let pat = decode_cerl(&tuple[3]).map(Box::new)?;
     Ok(Cerl::Alias(CAlias { anno, var, pat }))
 }
@@ -554,7 +554,17 @@ fn decode_c_opaque(tuple: &[Term]) -> Result<Cerl> {
 /// `#c_primop{anno, name, args}` -> 4-tuple {c_primop, Anno, Name, Args}
 fn decode_c_primop(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_primop", 4)?;
-    let name = decode_cerl(&tuple[2]).map(Box::new)?;
+    // `core_parse.hrl` and core_lint pin the name to an atom literal.
+    let name = decode_role(&tuple[2], "c_primop.name", "c_literal atom", |node| {
+        matches!(
+            node,
+            Cerl::Literal(CLiteral {
+                val: Term::Atom(_),
+                ..
+            })
+        )
+    })
+    .map(Box::new)?;
     let args = decode_cerl_list(&tuple[3], "c_primop.args")?;
     Ok(Cerl::Primop(CPrimop { anno, name, args }))
 }
@@ -745,6 +755,17 @@ fn decode_bitstr_list(term: &Term) -> Result<Vec<CBitstr>> {
                 node: "c_bitstr",
                 detail: "expected a tuple".to_string(),
             })?;
+            // The record tag identifies the segment kind; an arity-7
+            // tuple of another kind is not a binary segment.
+            match tuple.first() {
+                Some(Term::Atom(a)) if a.as_str() == "c_bitstr" => {}
+                _ => {
+                    return Err(CoreErlangError::BadShape {
+                        node: "c_binary.segments",
+                        detail: "expected a c_bitstr record".to_string(),
+                    });
+                }
+            }
             decode_c_bitstr(tuple)
         })
         .collect()

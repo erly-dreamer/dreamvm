@@ -243,14 +243,14 @@ fn strip_line_annos(anno: &[Term]) -> impl Iterator<Item = &Term> {
 }
 
 fn is_line_anno_entry(t: &Term) -> bool {
+    let is_int = |x: &Term| matches!(x, Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_));
     match t {
         // Integer line number.
-        Term::SmallInteger(_) | Term::Integer(_) => true,
+        t if is_int(t) => true,
         Term::Tuple(elems) if elems.len() == 2 => {
             let a = &elems[0];
             let b = &elems[1];
             // {Line, Col} -- both integers.
-            let is_int = |x: &Term| matches!(x, Term::SmallInteger(_) | Term::Integer(_));
             if is_int(a) && is_int(b) {
                 return true;
             }

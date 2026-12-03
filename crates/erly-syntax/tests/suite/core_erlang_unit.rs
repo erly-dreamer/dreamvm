@@ -1580,3 +1580,75 @@ fn arity_accepts_u32_max_and_rejects_the_next_value() {
     // 4294967296 = u32::MAX + 1
     assert_body_bad_shape(fname(vec![0, 0, 0, 0, 1]), "c_fname");
 }
+
+// ---------------------------------------------------------------------------
+// Role contracts at structural boundaries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn alias_binder_must_be_a_c_var() {
+    // {c_alias, [], {c_literal, [], x}, {c_var, [], "A"}} -- cerl.erl
+    // defines the alias binder as a variable; core_lint enforces it.
+    let alias = Term::Tuple(vec![
+        atom_term("c_alias"),
+        nil(),
+        c_literal_atom("x"),
+        c_var_atom("A"),
+    ]);
+    assert_bad_shape(&module_with_body("m", "f", alias), "c_alias.var");
+}
+
+#[test]
+fn primop_name_must_be_an_atom_literal() {
+    // {c_primop, [], {c_var, [], "foo"}, []} -- the primop name role is
+    // an atom literal per cerl.erl and core_lint.
+    let primop = Term::Tuple(vec![
+        atom_term("c_primop"),
+        nil(),
+        c_var_atom("foo"),
+        nil(),
+    ]);
+    assert_bad_shape(&module_with_body("m", "f", primop), "c_primop.name");
+}
+
+#[test]
+fn binary_segment_with_wrong_tag_is_rejected() {
+    // A 7-tuple without the c_bitstr discriminator is not a segment,
+    // even though its shape otherwise fits.
+    let impostor = Term::Tuple(vec![
+        atom_term("c_tuple"),
+        nil(),
+        nil(),
+        nil(),
+        nil(),
+        nil(),
+        nil(),
+    ]);
+    let segments = proper_list(vec![impostor]);
+    let binary = Term::Tuple(vec![atom_term("c_binary"), nil(), segments]);
+    assert_bad_shape(&module_with_body("m", "f", binary), "c_binary.segments");
+}
+
+#[test]
+fn anno_bigint_line_only_no_wrapper() {
+    // A BigInt line carrier is an integer per core_pp's strip_line and
+    // must be stripped like any other line annotation.
+    let lit_with_bigint_anno = Term::Tuple(vec![
+        atom_term("c_literal"),
+        Term::List {
+            elements: vec![Term::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Positive,
+                digits: vec![42],
+            })],
+            tail: Box::new(nil()),
+        },
+        atom_term("ok"),
+    ]);
+    let term = module_with_body("m", "f", lit_with_bigint_anno);
+    let module = from_term(&term).expect("module with BigInt line-anno literal should decode");
+    let output = render(&module).unwrap();
+    assert!(
+        !output.contains("-|"),
+        "BigInt line anno should be stripped; got: {output}"
+    );
+}
