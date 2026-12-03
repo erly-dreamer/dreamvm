@@ -14,10 +14,11 @@
 //! comprehension head in a line-0 single-expression block, and the inverse
 //! unwraps that shape, so a user-authored comprehension head that is itself
 //! a single-expression block annotated at line 0 is indistinguishable from
-//! the wrapper and is unwrapped too. Source-carried positions always have
-//! a real line, so the guarantee holds for every module the OTP scanner
-//! produced from source; only hand-annotated line-0 block heads fall
-//! outside it.
+//! the wrapper and is unwrapped too. That covers scanner-produced modules
+//! as well: `erl_scan:string/2` with a start line of 0 annotates a
+//! `begin x end` head at line 0, so the guarantee's exception applies to
+//! every line-zero single-expression block head, however it was
+//! produced.
 //!
 //! Collision handling: if every expression in some clause body is a call to
 //! the configured bump `M:F` (the user's source genuinely calls the same
