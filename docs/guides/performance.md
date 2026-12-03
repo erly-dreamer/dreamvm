@@ -98,8 +98,8 @@ Every message crossing a process boundary is copied, so shape matters:
 - **Immediates** (integers, atoms) are cheap to copy.
 - **Nested terms** (large lists, maps, tuples) require structural copying and
   allocation in the receiver's heap.
-- **Binaries over 64 bytes** share their backing `Arc<[u8]>`, so moving a large
-  payload avoids copying its bytes.
+- **Binaries over 64 bytes** share one reference-counted backing buffer, so
+  moving a large payload avoids copying its bytes.
 
 Because per-message overhead (envelope, scheduling, mailbox lock) is paid once
 per send rather than per element, batch related updates into one message

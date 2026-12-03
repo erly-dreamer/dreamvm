@@ -18,9 +18,11 @@ for a runnable walkthrough of `dreamvm:snapshot/1`, `dreamvm top`, and
 ## Logging and tracing
 
 DREAM bridges Erlang's `logger` and Rust's `tracing`. A `tracing::info!` in a
-Rust service and a `logger:info/1` in Erlang share one output destination and
-one set of filtering thresholds, so requests crossing the boundary keep one
-unified log stream.
+Rust service and a `logger:info/1` in Erlang share one output destination, so
+requests crossing the boundary keep one unified log stream. Filtering happens
+on each side first: the Erlang `logger` applies its own level configuration
+before the bridge forwards an event, and the host `tracing` subscriber applies
+its `DREAMVM_LOG_LEVEL` filter to host events.
 
 In development, logs go to stderr:
 
@@ -144,11 +146,12 @@ up suspended; see the
 
 ## Always-on `FlightRing`, wait profiles, and incidents
 
-Every scheduler maintains a lock-free `2 MiB` `FlightRing` (`65,536` `32`-byte
-events) recording `SchedIn`, `SchedOut`, `Send`, `Recv`, `Spawn`, `Exit`, `Gc`,
-and Rust/BEAM boundary crossings, alongside per-actor four-bucket wait profiles
-(`executing_ns`, `run_queue_wait_ns`, `receive_wait_ns`, and
-`trap_offload_wait_ns`).
+Every scheduler has a lock-free `2 MiB` `FlightRing` capacity (`65,536`
+`32`-byte events) that materializes lazily in `8 KiB` chunks, so an offline
+scheduler holds no ring memory. It records `SchedIn`, `SchedOut`, `Send`,
+`Recv`, `Spawn`, `Exit`, `Gc`, and Rust/BEAM boundary crossings, alongside
+per-actor four-bucket wait profiles (`executing_ns`, `run_queue_wait_ns`,
+`receive_wait_ns`, and `trap_offload_wait_ns`).
 
 When a process exits abnormally (any reason other than `normal`, `shutdown`,
 or `{shutdown, _}`), DREAM assigns a monotonic `IncidentId` and records the
@@ -206,8 +209,9 @@ row reports `executing_us`, the microseconds it has spent executing on a
 scheduler; `total_reductions` and each scheduler's `reductions` count the
 reductions the schedulers ran.
 
-From the shell, query a live distributed node, inspect a local VM, or read an
-offline CBOR crashdump:
+From the shell, query a live distributed node, boot the short-lived local VM
+that `dreamvm top` starts when neither `--node` nor `--dump` is given
+(preloading any `--pa DIR` paths you pass), or read an offline CBOR crashdump:
 
 ```console
 $ dreamvm top --node api@127.0.0.1 --cookie local-dev --sort memory
