@@ -93,10 +93,10 @@ flags like `dreamvm daemon --start my_app`, `[project] start_apps` in
 applications**.
 
 Unlike a Rust crate, an OTP application is a runtime unit bundling a module set,
-a live key/value configuration environment (`application:get_env/2`), a
-dependency list that determines boot and shutdown order, and (for runnable
-applications; library applications such as `stdlib` supply modules and config
-only) a root supervision tree:
+a live key/value configuration environment (`application:get_env/2`), and a
+dependency list that determines start order. A start callback (absent on
+library applications such as `stdlib`) typically launches a root supervision
+tree, though OTP also accepts a start that returns a plain PID:
 
 | Rust concept | OTP application equivalent |
 | --- | --- |
@@ -104,7 +104,11 @@ only) a root supervision tree:
 | `Cargo.toml` dependencies | `.app` dependency list (controls runtime start and reverse stop order) |
 | Binary `main()` | Optional application start callback (omitted on library-only applications) |
 | Startup config struct | Live application environment (`sys.config`, `config/*.exs`, `Application.get_env/3`) |
-| `SupervisorSpec` in user code | Root supervision tree started by runnable applications and stopped as one unit |
+| `SupervisorSpec` in user code | Root supervision tree a runnable application typically starts and stops as one unit |
+
+Starting an application (as `start_apps` does via `ensure_all_started`) starts
+its dependencies first; `application:stop(App)` stops only `App`, not its
+dependencies.
 
 Note that `VmConfig::new()` starts with an empty BEAM code path even in `full`
 builds. Use `VmConfig::from_project()` (driven by `dreamvm.toml`),
