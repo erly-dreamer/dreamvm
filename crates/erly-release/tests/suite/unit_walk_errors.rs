@@ -521,6 +521,73 @@ fn test_duplicate_boot_paths_carries_both() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ReleaseError::Tar -- GNU sparse entries and colliding extras
+// ---------------------------------------------------------------------------
+
+/// A GNU sparse entry stores its logical content as chunked archive data
+/// interleaved with hole padding, so one raw byte range cannot represent
+/// it. The walker must refuse the entry instead of exposing unrelated raw
+/// bytes.
+///
+/// The fixture is a faithful old-GNU sparse entry: one 512-byte chunk at
+/// offset 0, so `tar` accepts the entry and reports its logical extent.
+#[test]
+fn test_gnu_sparse_entry_is_rejected() {
+    use tar::{EntryType, Header};
+
+    let rel = minimal_rel_source();
+    let mut b = tar::Builder::new(Vec::new());
+    add_entry(&mut b, "releases/1.0/myapp.rel", &rel);
+
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::GNUSparse);
+    header.set_size(512);
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    let gnu = header.as_gnu_mut().expect("gnu header");
+    gnu.sparse[0].set_offset(0);
+    gnu.sparse[0].set_length(512);
+    gnu.set_real_size(512);
+    header.set_cksum();
+    b.append_data(&mut header, "lib/app-1.0/priv/sparse.bin", &vec![0u8; 512][..])
+        .expect("append sparse entry");
+    let tar = b.into_inner().expect("tar build");
+
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::Tar { .. }),
+        "expected Tar error for a sparse entry, got {err}"
+    );
+    assert!(
+        err.to_string().contains("sparse"),
+        "error must name the sparse entry: {err}"
+    );
+}
+
+/// Two extras whose normalized paths collide (here via a leading `./`)
+/// must surface `DuplicatePath` instead of the later entry silently
+/// replacing the earlier one.
+#[test]
+fn test_duplicate_extra_paths_are_rejected() {
+    let rel = minimal_rel_source();
+    let tar = build_tar(&[
+        ("releases/1.0/myapp.rel", &rel),
+        ("extra/x", b"first"),
+        ("./extra/x", b"second"),
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    let ReleaseError::DuplicatePath { role, paths } = err else {
+        panic!("expected DuplicatePath, got {err}");
+    };
+    assert_eq!(role, "extra");
+    assert_eq!(
+        paths,
+        vec!["extra/x".to_string(), "extra/x".to_string()],
+        "both colliding entries normalize to the same path"
+    );
+}
+
 /// Same check for the `beam` role -- the module name that was seen first
 /// (from `beams.insert`) must appear alongside the duplicate.
 #[test]

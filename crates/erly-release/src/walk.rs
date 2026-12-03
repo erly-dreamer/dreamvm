@@ -229,17 +229,42 @@ impl TarWalker {
             .map_err(|e| ReleaseError::Tar { source: e })?;
 
         for entry_result in entries {
-            let entry = entry_result.map_err(|e| ReleaseError::Tar { source: e })?;
+            let mut entry = entry_result.map_err(|e| ReleaseError::Tar { source: e })?;
 
             // Skip directory entries (no data, just structural).
             if entry.header().entry_type().is_dir() {
                 continue;
             }
 
-            // The path borrows the entry's header buffer; every accessor
-            // below takes `&self`, so nothing here needs an owned copy. Only
-            // the classifier's terminal slots retain a path, and they own
-            // exactly one copy each.
+            // GNU sparse entries store their logical content as a sequence
+            // of data chunks interleaved with hole padding, so a single raw
+            // `(offset, len)` slice cannot represent the entry's bytes.
+            // Refuse them loudly rather than expose unrelated raw bytes.
+            // A GNU sparse 1.0 entry stays a regular entry but describes its
+            // holes through PAX `GNU.sparse.*` headers. `pax_extensions`
+            // needs the entry mutably, so the checks run before the path
+            // (an immutable borrow) is taken.
+            let mut sparse_via_pax = false;
+            let pax = entry
+                .pax_extensions()
+                .map_err(|e| ReleaseError::Tar { source: e })?;
+            if let Some(exts) = pax {
+                for ext in exts {
+                    let ext = ext.map_err(|e| ReleaseError::Tar { source: e })?;
+                    // A non-UTF-8 key cannot spell `GNU.sparse`.
+                    if let Ok(key) = ext.key()
+                        && key.starts_with("GNU.sparse")
+                    {
+                        sparse_via_pax = true;
+                        break;
+                    }
+                }
+            }
+            if sparse_via_pax || entry.header().entry_type() == tar::EntryType::GNUSparse {
+                let path = entry.path().map_err(|e| ReleaseError::Tar { source: e })?;
+                return Err(sparse_entry_error(&path.to_string_lossy()));
+            }
+
             let path = entry.path().map_err(|e| ReleaseError::Tar { source: e })?;
             let path_str = path.to_str().ok_or_else(|| ReleaseError::NonUtf8Path {
                 detail: path.to_string_lossy().into_owned(),
@@ -584,7 +609,15 @@ impl TarWalker {
             let mut extras: BTreeMap<String, &'a [u8]> = BTreeMap::new();
             for (path, off, len) in acc.extras {
                 let extra_bytes = slice_of(bytes, off, len, &path)?;
-                extras.insert(path, extra_bytes);
+                if extras.insert(path.clone(), extra_bytes).is_some() {
+                    // Path normalization collapsed two entries onto one
+                    // name; both slots report it, as the single-role slots
+                    // do for their duplicates.
+                    return Err(ReleaseError::DuplicatePath {
+                        role: "application extra",
+                        paths: vec![path.clone(), path],
+                    });
+                }
             }
 
             applications.insert(
@@ -628,7 +661,15 @@ impl TarWalker {
         let mut extras: BTreeMap<String, &'a [u8]> = BTreeMap::new();
         for (path, off, len) in self.extras {
             let extra_bytes = slice_of(bytes, off, len, &path)?;
-            extras.insert(path, extra_bytes);
+            if extras.insert(path.clone(), extra_bytes).is_some() {
+                // Path normalization collapsed two entries onto one name;
+                // both slots report it, as the single-role slots do for
+                // their duplicates.
+                return Err(ReleaseError::DuplicatePath {
+                    role: "extra",
+                    paths: vec![path.clone(), path],
+                });
+            }
         }
 
         Ok(Release {
@@ -722,24 +763,47 @@ fn reject_path_traversal(path: &str) -> Result<Cow<'_, str>, ReleaseError> {
     Ok(Cow::Owned(normalized))
 }
 
+/// The error returned for a GNU sparse entry, which the walker cannot
+/// represent as one contiguous raw byte range.
+fn sparse_entry_error(path: &str) -> ReleaseError {
+    let msg = format!(
+        "entry {path:?}: GNU sparse entries are not supported; the walker \
+         reads each entry as one contiguous raw byte range"
+    );
+    ReleaseError::Tar {
+        source: std::io::Error::other(msg),
+    }
+}
+
 /// Slice `bytes[offset..offset + len]`, returning a `ReleaseError::Tar`
-/// if the range is out of bounds.
+/// if the range overflows or is out of bounds.
+///
+/// Both values come from tar header fields cast to machine width, so
+/// `offset + len` is checked: a wrapped sum could otherwise land in
+/// bounds and silently yield the wrong bytes.
 fn slice_of<'a>(
     bytes: &'a [u8],
     offset: usize,
     len: usize,
     context: &str,
 ) -> Result<&'a [u8], ReleaseError> {
-    bytes.get(offset..offset + len).ok_or_else(|| {
-        let msg = format!(
-            "entry {context:?} byte range {offset}..{} is out of bounds (tarball len {})",
-            offset + len,
-            bytes.len()
-        );
+    let out_of_bounds = |end: Option<usize>| {
+        let msg = match end {
+            Some(end) => format!(
+                "entry {context:?} byte range {offset}..{end} is out of bounds (tarball len {})",
+                bytes.len()
+            ),
+            None => format!(
+                "entry {context:?} byte range {offset} plus {len} overflows (tarball len {})",
+                bytes.len()
+            ),
+        };
         ReleaseError::Tar {
             source: std::io::Error::other(msg),
         }
-    })
+    };
+    let end = offset.checked_add(len).ok_or_else(|| out_of_bounds(None))?;
+    bytes.get(offset..end).ok_or_else(|| out_of_bounds(Some(end)))
 }
 
 // ---------------------------------------------------------------------------
@@ -749,6 +813,23 @@ fn slice_of<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The end of the range is checked before the slice is formed: a header
+    /// claiming a size near `usize::MAX` must produce the typed error rather
+    /// than wrap (release) or panic (debug) in `offset + len`.
+    #[test]
+    fn test_slice_of_rejects_overflowing_range() {
+        let bytes = [1u8, 2, 3];
+        let err = slice_of(&bytes, 2, usize::MAX, "x").unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::Tar { .. }),
+            "expected Tar error for an overflowing range, got {err}"
+        );
+        assert!(
+            err.to_string().contains("overflows"),
+            "error must report the arithmetic overflow, got {err}"
+        );
+    }
 
     #[test]
     fn test_parse_app_vsn_dir() {
