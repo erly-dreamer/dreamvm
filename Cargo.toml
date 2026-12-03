@@ -324,7 +324,7 @@ if-addrs = "0.15"
 rustls-pki-types = { version = "1.9", features = ["std"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 trait-variant = "0.1"
-nix = { version = "0.31", default-features = false, features = ["poll", "socket", "event"] }
+nix = { version = "0.31", default-features = false, features = ["poll", "socket", "event", "fs"] }
 crossbeam-channel = "0.5"
 libc = "0.2"
 

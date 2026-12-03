@@ -679,40 +679,23 @@ mod accept_before_deadline_tests {
     }
 
     /// The listener is handed back in blocking mode whichever way the wait
-    /// went, so the untimed `accept()` entry point still blocks. A leaked
-    /// non-blocking flag would make the trailing `accept()` return
-    /// `WouldBlock` immediately instead of waiting for the peer.
-    ///
-    /// The witness must be the untimed `accept()` itself: the timed helper
-    /// tolerates a leaked flag (it polls a non-blocking fd and still accepts),
-    /// so only a call that must block can tell the two modes apart. The
-    /// untimed accept therefore runs on its own thread, and the test thread
-    /// bounds the wait so a wedged accept fails with a message instead of
-    /// hanging the suite.
+    /// went, so the untimed `accept()` entry point still blocks: the bounded
+    /// wait must report its own expiry (`TimedOut`), and the listener's
+    /// status flags must come back without `O_NONBLOCK` (a leaked flag would
+    /// make the untimed `accept()` return `WouldBlock` immediately instead of
+    /// waiting for a peer).
     #[test]
     fn restores_blocking_mode_after_a_timeout() {
-        use std::sync::mpsc;
-
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("local_addr");
-        let joiner = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            StdTcpStream::connect(addr).expect("connect")
-        });
+        let err = accept_before_deadline(&listener, Instant::now() + Duration::from_millis(20))
+            .expect_err("no peer connected");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
 
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(listener.accept());
-        });
-        // The connector sleeps 20 ms before connecting, so a leaked
-        // non-blocking flag surfaces as an immediate WouldBlock error here,
-        // well before the connection arrives.
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok((_stream, _peer))) => {}
-            Ok(Err(err)) => panic!("blocking accept must wait for the peer: {err}"),
-            Err(_) => panic!("the untimed accept never returned within 5s"),
-        }
-        joiner.join().expect("connector thread");
+        let flags = nix::fcntl::fcntl(&listener, nix::fcntl::FcntlArg::F_GETFL).expect("F_GETFL");
+        assert!(
+            !nix::fcntl::OFlag::from_bits_retain(flags).contains(nix::fcntl::OFlag::O_NONBLOCK),
+            "accept_before_deadline must restore blocking mode on the listener"
+        );
     }
 
     /// Once the bounded wait reports expiry (`Ok(false)`), no further `accept`
