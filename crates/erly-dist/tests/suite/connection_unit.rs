@@ -4961,6 +4961,44 @@ mod traffic_observer {
             "only the pre-clear send is observed"
         );
     }
+
+    /// A panicking observer leaves the codec state settled: the unwind
+    /// propagates to the caller (the documented panic policy), but the
+    /// connection it tears through is already in its terminal failed state.
+    ///
+    /// Fail-when-reverted: the observer ran before `enter_failed_state`, so a
+    /// panic mid-callback left the connection reporting healthy.
+    #[test]
+    fn a_panicking_observer_leaves_the_failed_state_settled() {
+        struct PanicsOnBadFrame;
+        impl TrafficObserver for PanicsOnBadFrame {
+            fn on_inbound(&self, _bytes: &[u8], event: &DistEvent) {
+                if matches!(event, DistEvent::BadFrame { .. }) {
+                    panic!("observer panic on bad frame");
+                }
+            }
+
+            fn on_outbound(&self, _bytes: &[u8], _message: &DistMessage) {}
+        }
+
+        let bad = make_frame(&Term::Tuple(vec![Term::SmallInteger(5)]), None);
+        let mut conn = no_cache_connection();
+        conn.set_traffic_observer(Arc::new(PanicsOnBadFrame));
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            conn.feed_bytes(&bad);
+        }));
+        assert!(
+            result.is_err(),
+            "the observer panic propagates to the caller"
+        );
+        assert!(
+            conn.is_failed(),
+            "the connection must already be failed when the unwind reaches the caller"
+        );
+        // Feed is inert on a failed connection.
+        assert!(conn.feed_bytes(&bad).is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------------

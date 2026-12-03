@@ -863,26 +863,34 @@ impl Connection {
                                 }
                                 Err(e) => {
                                     let bad = DistEvent::BadFrame { source: e };
-                                    if let Some(obs) = &self.observer {
-                                        obs.on_inbound(frame, &bad);
-                                    }
-                                    events.push(bad);
                                     // A fatal decode retires every in-flight
                                     // fragment buffer: OTP tears the whole
                                     // connection down, so no partial state
                                     // survives the transition.
                                     self.enter_failed_state();
+                                    // The codec state is settled before the
+                                    // observer runs: the documented contract
+                                    // lets an observer panic propagate to the
+                                    // caller, and this ordering guarantees the
+                                    // connection it unwinds out of is already
+                                    // in its terminal failed state.
+                                    if let Some(obs) = &self.observer {
+                                        obs.on_inbound(frame, &bad);
+                                    }
+                                    events.push(bad);
                                     return events;
                                 }
                             }
                         }
                         FragOutcome::Fatal(e) => {
                             let bad = DistEvent::BadFrame { source: e };
+                            self.enter_failed_state();
+                            // Settled state before the diagnostic; see the
+                            // decode-error arm above.
                             if let Some(obs) = &self.observer {
                                 obs.on_inbound(frame, &bad);
                             }
                             events.push(bad);
-                            self.enter_failed_state();
                             return events;
                         }
                     }
@@ -900,21 +908,25 @@ impl Connection {
                     }
                     Err(e) => {
                         let bad = DistEvent::BadFrame { source: e };
+                        self.enter_failed_state();
+                        // Settled state before the diagnostic; see the
+                        // fragment decode-error arm above.
                         if let Some(obs) = &self.observer {
                             obs.on_inbound(frame, &bad);
                         }
                         events.push(bad);
-                        self.enter_failed_state();
                         return events;
                     }
                 },
                 Err(e) => {
                     let bad = DistEvent::BadFrame { source: e };
+                    self.enter_failed_state();
+                    // Settled state before the diagnostic; see the
+                    // fragment decode-error arm above.
                     if let Some(obs) = &self.observer {
                         obs.on_inbound(frame, &bad);
                     }
                     events.push(bad);
-                    self.enter_failed_state();
                     return events;
                 }
             }
