@@ -202,7 +202,7 @@ fn native_function_mode_begin_snapshot_reset_end() {
         Duration::from_secs(2),
         |_e: &String| true,
         || {
-            let fixture = match start_cover_node("coverlive_fn1", &tmpdir) {
+            let fixture = match start_cover_node("coverlive_fn1", tmpdir) {
                 Some(f) => f,
                 None => return Ok(()),
             };

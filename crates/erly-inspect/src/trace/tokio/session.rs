@@ -767,9 +767,7 @@ async fn connect_tracer_stream(
         // configured; `None` keeps the OS default. DNS resolution stays
         // outside that bound.
         let stream = match read_timeout {
-            Some(bound) => {
-                crate::tracer_client::connect_with_timeout((host.as_str(), port), bound)
-            }
+            Some(bound) => crate::tracer_client::connect_with_timeout((host.as_str(), port), bound),
             None => TcpStream::connect((host.as_str(), port)),
         }
         .map_err(TraceTokioClientError::TracerListen)?;
