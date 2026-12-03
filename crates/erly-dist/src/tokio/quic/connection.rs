@@ -2172,7 +2172,21 @@ fn spawn_ephemeral_bulk_writer_task(
 
         match s.write_all(&bulk_bytes).await {
             Ok(()) => {
-                let _ = s.finish();
+                // `finish` marks the send side finished; an error means the
+                // stream was already finished or reset, i.e. the transfer did
+                // NOT complete cleanly. Report that instead of a success the
+                // receiver will never see.
+                if let Err(e) = s.finish() {
+                    metrics.sub_lane_pending(lane, len);
+                    let _ = done.send(Err(QuicDistError::ClosedStream(e.clone())));
+                    notify_transport_closed(
+                        &metrics,
+                        &inbound_tx,
+                        NodeDownReason::ConnectionClosed,
+                        Some(QuicDistError::ClosedStream(e)),
+                    );
+                    return;
+                }
                 metrics.sub_lane_pending(lane, len);
                 metrics
                     .flushed_since_last_check

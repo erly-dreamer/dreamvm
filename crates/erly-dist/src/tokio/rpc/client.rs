@@ -308,6 +308,14 @@ where
     }
 
     /// Run one RPC round trip with an explicit per-call `timeout`.
+    ///
+    /// The timeout is a **reply-wait** deadline: it starts once the driver has
+    /// admitted the command (`IssueCall` accepted by the bounded channel and
+    /// the pending id assigned) and guards only the wait for the reply
+    /// oneshot. Queueing ahead of that admission is not covered, so the
+    /// caller-visible wall-clock duration can exceed `timeout` when the
+    /// driver's command queue is saturated; admission itself is bounded in
+    /// practice because the driver drains its queue every loop iteration.
     pub async fn run_rpc_with_timeout(
         &self,
         envelope: RpcEnvelope,
@@ -498,6 +506,10 @@ where
 
     /// Run one `erpc:call` round trip with caller-supplied [`ErpcOptions`]
     /// and an explicit per-call `timeout`.
+    ///
+    /// Like [`Self::run_rpc_with_timeout`], `timeout` is a reply-wait
+    /// deadline: it starts once the driver has admitted the command, and
+    /// queueing ahead of that admission is not covered.
     pub async fn erpc_call_with_options_and_timeout(
         &self,
         module: Atom,
