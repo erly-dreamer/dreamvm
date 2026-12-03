@@ -338,13 +338,17 @@ pub fn encode_change_code_with_timeout_call(
 /// **Destructive.** Removes a previously-installed debug function from the
 /// target process. Returns `ok`.
 ///
-/// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. OTP matches
-/// the value against the installed debug functions, so pass the same fun
-/// that was installed or the `FuncId` it was installed under
-/// (`FuncId :: term()`, sys.erl line 691). An external fun (`fun M:F/A`)
-/// round-trips over ETF as an `Export` term the peer resolves to the
-/// same fun. The encoder does not constrain the shape; OTP structurally
-/// matches whatever value was installed.
+/// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. OTP keys
+/// each debug entry by the value chosen at install time and deletes by
+/// that slot (`sys.erl` `remove_debug/2`, line 1114): an install of
+/// `{Func, FuncState}` uses the fun itself as the key
+/// (`sys.erl` lines 1063-1064); an install of
+/// `{FuncId, Func, FuncState}` uses the `FuncId`. Pass the explicit
+/// `FuncId` when one was supplied, and the installed fun otherwise: an
+/// external fun (`fun M:F/A`) round-trips over ETF as an `Export` term
+/// the peer resolves to the same fun. A value that matches no entry
+/// returns `ok` and leaves the hook installed. The encoder does not
+/// constrain the shape.
 ///
 /// Reference: `lib/stdlib/src/sys.erl::remove/2` spec, lines 724-730.
 pub fn encode_remove_call(name: Term, func_or_func_id: Term) -> RpcEnvelope {

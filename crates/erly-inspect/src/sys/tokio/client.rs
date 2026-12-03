@@ -486,14 +486,11 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
     /// Removes a previously-installed debug function from the target
     /// process. Returns `Ok(())` on the documented `ok` reply.
     ///
-    /// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. OTP
-    /// matches the value against the installed debug functions, so pass
-    /// the same fun that was installed or the `FuncId` it was installed
-    /// under. An external fun (`fun M:F/A`) round-trips over ETF as an
-    /// `Export` term the peer resolves to the same fun (installed funs
-    /// are visible in [`SysStatus::debug`](crate::sys::SysStatus::debug));
-    /// the `FuncId` is matched against the debug list. The encoder does
-    /// not constrain the shape.
+    /// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. Pass
+    /// the explicit `FuncId` when one was supplied at install time,
+    /// and the installed fun otherwise; see [`encode_remove_call`]
+    /// for the key rule and its silent-no-op hazard. Installed funs
+    /// are visible in [`SysStatus::debug`](crate::sys::SysStatus::debug).
     ///
     /// Reference: `lib/stdlib/src/sys.erl::remove/2`, lines 724-730.
     pub async fn remove(

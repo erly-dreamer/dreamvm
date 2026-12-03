@@ -39,8 +39,9 @@ pub fn default_scope() -> Atom {
 ///
 /// Reply is a list of arbitrary `Term` values (the group names). OTP
 /// returns all rows from the ETS table regardless of member-list
-/// emptiness: a join with an empty pid list inserts an
-/// empty-membership row even on a single node (see
+/// emptiness: a join with an empty pid list can insert an
+/// empty-membership row when the group has no row yet, while an
+/// existing group keeps its members (`pg.erl` lines 474-484; see
 /// `parse_which_groups_reply`).
 ///
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
