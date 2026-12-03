@@ -1,7 +1,11 @@
 //! Error types for `erly-release`'s `relup` codec.
 //!
-//! All variants surface structural problems in the input term; none
-//! carry source positions (`.relup` terms have none).
+//! The term-shape variants surface structural problems in the decoded
+//! `.relup` term and carry no source positions (the term itself has
+//! none). The one exception is [`RelupError::SourceParse`]: it reports a
+//! failure of the `erly_etf::consult` source-text parser (only reachable
+//! through `from_source_bytes`) and preserves that parser's `line` / `col`
+//! position.
 
 use thiserror::Error;
 

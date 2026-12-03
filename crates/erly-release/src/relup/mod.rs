@@ -52,8 +52,11 @@
 //! each script entry is a 3-tuple `{Vsn, Descr, Instructions}` (an
 //! `.appup` uses 2-tuples, so a 2-tuple here surfaces as
 //! [`RelupError::MalformedScriptEntry`]); versions are `string()`
-//! charlists (binaries are rejected with [`RelupError::MalformedVersion`],
-//! since regex resolution happens at `.appup` time); and only low-level
+//! charlists -- a binary or non-string version in a script entry
+//! surfaces as [`RelupError::MalformedVersion`] (regex resolution
+//! happens at `.appup` time), while a non-string top-level current
+//! version surfaces as [`RelupError::MalformedToplevel`] with
+//! [`ToplevelDetail::CurrentVsnNotString`]; and only low-level
 //! instructions may appear (high-level appup tags surface as
 //! [`RelupError::HighLevelInstructionInRelup`]).
 //!
@@ -90,8 +93,11 @@
 //! validate a script against the releases it refers to, or analyse
 //! whether a script is safe to execute. It surfaces the typed shape of
 //! what `systools` produced. Source order is preserved in `upgrades` and
-//! `downgrades`; the `release_handler` selects scripts positionally, so
-//! reordering entries changes which script runs for a given version.
+//! `downgrades`. The `release_handler` selects a script by matching the
+//! version key (`lists:keysearch/3` on the entry version in
+//! `try_upgrade` / `try_downgrade`), so reordering entries with distinct
+//! versions does not change which script runs; order only decides which
+//! entry wins when two entries share a version key (first match).
 
 pub(crate) mod parse;
 mod print;
