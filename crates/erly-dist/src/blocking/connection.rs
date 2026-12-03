@@ -245,15 +245,18 @@ impl DistConnection {
     }
 
     /// Send a minimal health-check probe to the peer's `rex` server and
-    /// wait for a reply.
+    /// wait for the correlated reply.
     ///
-    /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], none}}`
-    /// `RegSend` to `rex` and waits for the matching reply within `timeout`.
+    /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], user}}`
+    /// `RegSend` to `rex` and waits within `timeout` for the reply addressed
+    /// to this probe's own alias. Other inbound traffic is buffered and
+    /// delivered by the next `poll`.
     ///
     /// Returns the elapsed round-trip time on success, or:
     /// - `Err(Timeout { HealthCheck })` if no reply arrives within `timeout`.
-    /// - `Err(HealthCheckMismatch)` if the first reply message has an
-    ///   unexpected shape.
+    /// - `Err(HealthCheckMismatch)` if the probe's own reply is a
+    ///   `{badrpc, _}` term (the peer's rex worker failed) or a frame error
+    ///   surfaces during the probe window.
     pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, DistBlockingError> {
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
         driver::health_check(&mut self.state, socket, self.wakeup_rx.as_fd(), timeout)
@@ -273,8 +276,11 @@ impl DistConnection {
     /// 7. Loops until `timeout` elapses or at least one event is ready.
     ///
     /// Returns `Ok(Vec<DistEvent>)`, possibly empty if `timeout` elapsed
-    /// without inbound data. Returns `Err(PeerNotResponding)` if the dead-peer
-    /// deadline fires.
+    /// without inbound data. The first observation of a terminal condition
+    /// (dead-peer deadline, peer drop, transport failure) returns `Ok` with
+    /// `DistEvent::Closed { .. }` in the batch; every later call returns
+    /// `Err` -- `PeerNotResponding` when the dead-peer deadline fired,
+    /// `Closed` otherwise.
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError> {
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
         driver::poll(&mut self.state, socket, self.wakeup_rx.as_fd(), timeout).map_err(Into::into)

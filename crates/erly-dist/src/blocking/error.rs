@@ -174,7 +174,9 @@ pub enum DistBlockingError {
     /// No inbound data was received within `TickConfig::net_ticktime`.
     PeerNotResponding,
     /// `TickConfig::tick_intensity` is outside the required `4..=1000` range,
-    /// or backpressure thresholds are invalid.
+    /// or backpressure thresholds are invalid. Also raised by
+    /// `set_net_ticktime` when the rescaled tick cadence
+    /// (`net_ticktime / tick_intensity`) would drop below one millisecond.
     InvalidTickConfig {
         /// Human-readable explanation.
         reason: &'static str,
