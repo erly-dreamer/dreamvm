@@ -43,10 +43,24 @@ use crate::cover::blocking::types::{
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverClientError> {
-    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
-        source: Box::new(e),
-    })
+fn send_msg<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    pending_id: PendingId,
+    msg: DistMessage,
+) -> Result<(), CoverClientError> {
+    if let Err(e) = adapter.send(msg) {
+        // `Rpc::call` already inserted the pending entry and its alias-index
+        // entry; a rejected send would leave them awaiting in the
+        // worker-owned `Rpc`. Cancel -- the same retirement discipline as the
+        // anchor module and the single-target session -- so the correlation
+        // is gone before the error surfaces.
+        rpc.cancel(pending_id);
+        return Err(CoverClientError::Adapter {
+            source: Box::new(e),
+        });
+    }
+    Ok(())
 }
 
 fn drive_pending<A: Adapter>(
@@ -584,7 +598,7 @@ fn begin_peer_with_rollback_flag<A: Adapter>(
             Atom::known("coverage_support"),
             args_coverage_support(),
         );
-        send_msg(adapter, msg)?;
+        send_msg(rpc, adapter, pending_id, msg)?;
         let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:coverage_support/0")?;
         let coverage_support = parse_coverage_support(reply)?;
         resolve_path(config.path, coverage_support, config.mode)?
@@ -592,7 +606,7 @@ fn begin_peer_with_rollback_flag<A: Adapter>(
 
     // Step 2: query loaded modules and apply filter.
     let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("loaded"), Term::Nil);
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let loaded_reply = drive_pending(adapter, rpc, pending_id, timeout, "erlang:loaded/0")?;
     let loaded = parse_loaded_atoms(loaded_reply)?;
     let modules = apply_module_filter(&config.module_filter, &loaded);
@@ -698,7 +712,7 @@ fn begin_peer_after_anchor<A: Adapter>(
                 Atom::known("set_coverage_mode"),
                 args_set_coverage_mode(ctx.config.mode),
             );
-            send_msg(adapter, msg)?;
+            send_msg(rpc, adapter, pending_id, msg)?;
             // The mode request is on the wire: a missing or undecodable
             // reply leaves the peer's node-global coverage mode unknown.
             // Undo it with the direct reset; if that also fails, the
@@ -806,7 +820,7 @@ fn update_anchor_actions_peer<A: Adapter>(
         Atom::known("update_anchor"),
         args_update_anchor(pid, actions),
     );
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let mut reply = drive_pending(
         adapter,
         rpc,
@@ -914,7 +928,7 @@ fn cleanup_anchor<A: Adapter>(
         Atom::known("cleanup_anchor"),
         args,
     );
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let mut reply = drive_pending(
         adapter,
         rpc,

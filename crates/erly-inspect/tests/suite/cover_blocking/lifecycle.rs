@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::mock::{
@@ -1371,5 +1372,173 @@ fn fp_begin_rollback_passes_nonzero_action_count_to_cleanup_anchor() {
         args[1],
         Term::Integer(1),
         "rollback cleanup_anchor must carry the non-zero registered action count"
+    );
+}
+
+/// Adapter that pairs scripted replies with captured aliases in request
+/// order (FIFO). The shared mock replies to the most recent alias, which
+/// cannot script the module pipeline: it sends every batch request before
+/// polling, so a multi-module snapshot needs request-ordered pairing.
+struct FifoAdapter {
+    sent: std::sync::Arc<std::sync::Mutex<Vec<DistMessage>>>,
+    pending: std::collections::VecDeque<(Ref, Pid)>,
+    replies: std::collections::VecDeque<Term>,
+}
+
+#[derive(Debug)]
+struct FifoError(&'static str);
+impl std::fmt::Display for FifoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fifo adapter: {}", self.0)
+    }
+}
+impl std::error::Error for FifoError {}
+
+impl erly_dist::Adapter for FifoAdapter {
+    type Error = FifoError;
+    type Waker = dreamvm_test_support::otp_harness::mock::MockWaker;
+
+    fn waker(&self) -> Self::Waker {
+        dreamvm_test_support::otp_harness::mock::MockWaker
+    }
+
+    fn negotiated_flags(&self) -> erly_dist::DFlags {
+        erly_dist::DFlags::default()
+    }
+
+    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+        if let Some(alias) = dreamvm_test_support::otp_harness::mock::extract_alias(&msg) {
+            self.pending.push_back(alias);
+        }
+        self.sent.lock().unwrap().push(msg);
+        Ok(())
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<erly_dist::DistEvent>, Self::Error> {
+        if self.pending.is_empty() || self.replies.is_empty() {
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout);
+            }
+            return Ok(vec![]);
+        }
+        let mut events = Vec::new();
+        while let Some((alias, from)) = self.pending.pop_front() {
+            let Some(reply) = self.replies.pop_front() else {
+                break;
+            };
+            let tag = Term::List {
+                elements: vec![atom_term("alias")],
+                tail: Box::new(Term::Reference(alias.clone())),
+            };
+            events.push(erly_dist::DistEvent::Message(Box::new(
+                DistMessage::AliasSend {
+                    from,
+                    alias,
+                    message: Term::Tuple(vec![tag, reply]),
+                    trace_token: None,
+                },
+            )));
+        }
+        Ok(events)
+    }
+}
+
+/// Native `snapshot_and_reset` resets exactly the modules the snapshot
+/// reported: a module the snapshot skipped as NotCovered must not appear in
+/// the reset inventory, because `code:reset_coverage/1` raises badarg for a
+/// module the peer never covered.
+#[test]
+fn snapshot_and_reset_native_skips_not_covered_modules_in_reset() {
+    let replies = VecDeque::from(vec![
+        // begin: coverage_support -> true; loaded -> both modules;
+        // set_coverage_mode -> previous mode.
+        atom_term("true"),
+        proper_list(vec![atom_term("my_worker"), atom_term("idle_mod")]),
+        atom_term("none"),
+        // snapshot: get_coverage(my_worker) -> NotCovered (badrpc badarg);
+        // get_coverage(idle_mod) -> covered with one hit.
+        {
+            let exit_badarg = Term::Tuple(vec![
+                atom_term("EXIT"),
+                Term::Tuple(vec![atom_term("badarg"), proper_list(vec![])]),
+            ]);
+            Term::Tuple(vec![atom_term("badrpc"), exit_badarg])
+        },
+        get_coverage_reply_for("run", 0, 3),
+        reset_ok(),
+    ]);
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut adapter = FifoAdapter {
+        sent: sent.clone(),
+        pending: VecDeque::new(),
+        replies,
+    };
+
+    let mut rpc = mock_rpc();
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker"), a("idle_mod")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let mut session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+
+    let snap = session
+        .snapshot_and_reset(TIMEOUT)
+        .expect("snapshot_and_reset");
+
+    // Only the covered module survives the snapshot.
+    assert_eq!(snap.modules.len(), 1);
+    assert_eq!(snap.modules[0].module.as_str(), "idle_mod");
+
+    let msgs = sent.lock().unwrap();
+    // 3 begin + 2 get_coverage + 1 reset_coverage
+    assert_eq!(msgs.len(), 6, "expected 6 RPCs, got {}", msgs.len());
+    let (m5, f5) = extract_mf(&msgs[5]);
+    assert_eq!((m5.as_str(), f5.as_str()), ("code", "reset_coverage"));
+    assert_eq!(
+        extract_args(&msgs[5]),
+        vec![Term::Atom(a("idle_mod"))],
+        "the reset inventory must exclude the NotCovered module"
+    );
+}
+
+/// Dropping an unanchored native session mid-flight dispatches the
+/// fire-and-forget coverage-mode reset: without it, the peer's default
+/// coverage mode stays set and every module loaded there afterwards is
+/// instrumented.
+#[test]
+fn drop_unanchored_native_session_dispatches_mode_reset() {
+    let replies = vec![
+        atom_term("true"),                         // coverage_support
+        proper_list(vec![atom_term("my_worker")]), // loaded
+        atom_term("none"),                         // set_coverage_mode
+    ];
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    drop(session);
+
+    let msgs = sent.lock().unwrap();
+    // 3 begin + 1 fire-and-forget mode reset
+    assert_eq!(msgs.len(), 4, "expected 4 RPCs, got {}", msgs.len());
+    let (m, f) = extract_mf(&msgs[3]);
+    assert_eq!((m.as_str(), f.as_str()), ("code", "set_coverage_mode"));
+    assert_eq!(
+        extract_args(&msgs[3]),
+        vec![Term::Atom(a("none"))],
+        "the drop must reset the peer's default coverage mode to none"
     );
 }

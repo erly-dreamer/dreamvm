@@ -61,10 +61,24 @@ pub(crate) fn cleanup_actions_for(
     }
 }
 
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverClientError> {
-    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
-        source: Box::new(e),
-    })
+fn send_msg<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    pending_id: PendingId,
+    msg: DistMessage,
+) -> Result<(), CoverClientError> {
+    if let Err(e) = adapter.send(msg) {
+        // `Rpc::call` already inserted the pending entry and its alias-index
+        // entry; a rejected send would leave them awaiting in the
+        // caller-owned `Rpc` after this function returns. Cancel -- the same
+        // retirement discipline as the anchor module and the pipeline send
+        // path -- so the correlation is gone before the error surfaces.
+        rpc.cancel(pending_id);
+        return Err(CoverClientError::Adapter {
+            source: Box::new(e),
+        });
+    }
+    Ok(())
 }
 
 fn drive_pending<A: Adapter>(
@@ -144,8 +158,7 @@ where
                 request.function.clone(),
                 make_args(module),
             );
-            if let Err(error) = send_msg(adapter, msg) {
-                rpc.cancel(pending_id);
+            if let Err(error) = send_msg(rpc, adapter, pending_id, msg) {
                 for (_, pending_id) in pending {
                     rpc.cancel(pending_id);
                 }
@@ -225,7 +238,7 @@ fn query_loaded_modules<A: Adapter>(
     timeout: Duration,
 ) -> Result<Vec<Atom>, CoverClientError> {
     let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("loaded"), Term::Nil);
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "erlang:loaded/0")?;
     parse_loaded_modules(reply)
 }
@@ -307,7 +320,7 @@ pub(crate) fn probe_companion_present<A: Adapter>(
         Atom::known("function_exported"),
         args,
     );
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let mut reply = drive_pending(
         adapter,
         rpc,
@@ -436,7 +449,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                     Atom::known("coverage_support"),
                     args_coverage_support(),
                 );
-                send_msg(adapter, msg)?;
+                send_msg(rpc, adapter, pending_id, msg)?;
                 let reply =
                     drive_pending(adapter, rpc, pending_id, timeout, "code:coverage_support/0")?;
                 parse_coverage_support(reply)?
@@ -663,6 +676,13 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// Snapshot + reset in one logical operation. Each phase pipelines a
     /// bounded number of per-module RPCs; the snapshot phase completes before
     /// reset begins, so the operation is not atomic across the module set.
+    ///
+    /// The native reset targets exactly the modules the snapshot reported:
+    /// `code:reset_coverage/1` raises `badarg` for a module not covered on
+    /// the peer (`lib/kernel/src/code.erl` reset contract), so replaying the
+    /// full pre-instrumentation inventory -- which the snapshot phase may
+    /// have narrowed by skipping `NotCovered` modules -- would fail on
+    /// entries the peer never covered.
     pub fn snapshot_and_reset(
         &mut self,
         timeout: Duration,
@@ -676,7 +696,9 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                     &self.instrumented,
                     timeout,
                 )?;
-                native_reset(self.rpc, self.adapter, &self.instrumented, timeout)?;
+                let snap_modules: Vec<Atom> =
+                    snap.modules.iter().map(|m| m.module.clone()).collect();
+                native_reset(self.rpc, self.adapter, &snap_modules, timeout)?;
                 Ok(snap)
             }
             CoverPath::FormPatch => {
@@ -784,6 +806,22 @@ impl<A: Adapter> Drop for CoverSession<'_, A> {
         {
             fp_uncover_fire_and_forget(self.rpc, self.adapter, &self.form_patch_states);
         }
+        // Unanchored native: fire-and-forget the coverage-mode reset, the
+        // peer-side counterpart of `end`'s direct teardown. Without this, an
+        // unanchored native session dropped mid-flight would leave the
+        // peer's default coverage mode set, instrumenting every module
+        // loaded there afterwards.
+        if self.anchor_pid.is_none() && self.resolved_path == CoverPath::Native {
+            let (_pending_id, msg) = self.rpc.call(
+                Atom::known("code"),
+                Atom::known("set_coverage_mode"),
+                args_set_coverage_mode_none(),
+            );
+            let _ = self.adapter.send(msg);
+            // Nobody polls this correlation: retire the registration so the
+            // caller-owned `Rpc` holds no awaiting entry past the drop.
+            self.rpc.cancel(_pending_id);
+        }
         // Best-effort: send cleanup_anchor without waiting for the reply.
         // We cannot block in Drop; the peer-side anchor handles the rest.
         if let Some((ref pid, action_count)) = self.anchor_pid {
@@ -800,6 +838,9 @@ impl<A: Adapter> Drop for CoverSession<'_, A> {
                     args,
                 );
                 let _ = self.adapter.send(msg);
+                // Fire-and-forget: retire the registration; the late reply
+                // (if any) arrives for an unknown alias and is discarded.
+                self.rpc.cancel(_pending_id);
             }
         }
     }
@@ -820,7 +861,7 @@ fn native_set_coverage_mode<A: Adapter>(
         Atom::known("set_coverage_mode"),
         args_set_coverage_mode(mode),
     );
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let reply = drive_pending(
         adapter,
         rpc,
@@ -846,7 +887,7 @@ pub(crate) fn native_set_coverage_mode_none<A: Adapter>(
         Atom::known("set_coverage_mode"),
         args_set_coverage_mode_none(),
     );
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let reply = drive_pending(
         adapter,
         rpc,
@@ -927,7 +968,7 @@ fn update_anchor_actions<A: Adapter>(
         Atom::known("update_anchor"),
         args_update_anchor(pid, actions),
     );
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let mut reply = drive_pending(
         adapter,
         rpc,
@@ -963,7 +1004,7 @@ fn cleanup_anchor_now<A: Adapter>(
         Atom::known("cleanup_anchor"),
         args,
     );
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let reply = drive_pending(
         adapter,
         rpc,

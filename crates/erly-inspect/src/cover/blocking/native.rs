@@ -26,10 +26,13 @@ use crate::cover::blocking::types::{
 
 /// Modules skipped by `ModuleFilter::All`.
 ///
-/// OTP standard applications that must not be instrumented: instrumenting
-/// kernel / stdlib can produce counter feedback loops or break the
-/// instrumentation machinery itself. Any module whose name starts with
-/// `cover_` is also excluded because that is likely OTP's own coverage server.
+/// A *name-based* exclusion filter, not an application-membership check:
+/// a module is skipped when its name equals one of these standard
+/// application names (or carries the `cover_` prefix below), because
+/// instrumenting the coverage machinery itself can produce counter
+/// feedback loops or break instrumentation. Modules that merely live in a
+/// standard application but carry a different name are not matched by
+/// this rule.
 pub const STDLIB_SKIP_SET: &[&str] = &[
     "kernel",
     "stdlib",
@@ -46,6 +49,10 @@ pub const STDLIB_SKIP_SET: &[&str] = &[
 ];
 
 /// Returns `true` if `module` should be excluded by `ModuleFilter::All`.
+///
+/// Name-based heuristic: the module name itself is compared against the
+/// standard-application skip set plus the `cover_` prefix; application
+/// ownership is not consulted.
 pub fn is_stdlib_module(module: &Atom) -> bool {
     let s = module.as_str();
     // Skip modules in the application-level skip set.
@@ -149,7 +156,11 @@ fn is_exit_undef(reason: &Term) -> bool {
     let Term::Tuple(inner) = &elems[1] else {
         return false;
     };
-    matches!(inner.first(), Some(Term::Atom(reason)) if reason.as_str() == "undef")
+    // Structured remote-exit shape: {undef, Stack} (a reason/stack pair).
+    // An inner tuple with any other arity is not the documented undef
+    // form, even when its first element is the `undef` atom.
+    inner.len() == 2
+        && matches!(inner.first(), Some(Term::Atom(reason)) if reason.as_str() == "undef")
 }
 
 // ---------------------------------------------------------------------------
@@ -389,12 +400,12 @@ fn is_exit_badarg(term: &Term) -> bool {
 ///
 /// - Function level (`Function` / `FunctionCounters` mode):
 ///   `{{FName :: atom(), Arity :: integer()}, V}` where V is a boolean atom
-///   (`true` / `false`) for `Function` mode or an integer count for
-///   `FunctionCounters` mode. OTP reports function-level granularity; there
-///   is no per-clause breakdown. The decoded value lands on
-///   `FunctionCoverage::{hit, call_count}` (with `clauses` empty) so the
-///   model carries the same shape OTP emits, with no fabricated clause
-///   dimension.
+///   (`true` / `false`) or an integer count -- the loaded module's own
+///   instrumentation mode decides, not the session's selection. OTP reports
+///   function-level granularity; there is no per-clause breakdown. The
+///   decoded value lands on `FunctionCoverage::{hit, call_count}` (with
+///   `clauses` empty) so the model carries the same shape OTP emits, with no
+///   fabricated clause dimension.
 /// - Line level (`Line` / `LineCounters` mode):
 ///   `{Line :: integer(), V}` where V is a boolean or integer count. The line
 ///   key is a bare integer, NOT `{FName, Arity, Line}`. OTP line coverage is
@@ -433,7 +444,7 @@ fn decode_coverage_list(
                 let key = kv.next().expect("2-tuple has a first element");
                 let value = kv.next().expect("2-tuple has a second element");
                 let (function, arity) = decode_fa_key(key)?;
-                let (hit, call_count) = decode_bool_or_count(&value, mode)?;
+                let (hit, call_count) = decode_bool_or_count(&value)?;
                 functions.push(FunctionCoverage {
                     function,
                     arity,
@@ -477,7 +488,7 @@ fn decode_coverage_list(
                 let line = kv.next().expect("2-tuple has a first element");
                 let value = kv.next().expect("2-tuple has a second element");
                 let line = decode_arity(&line)?;
-                let (hit, call_count) = decode_bool_or_count(&value, mode)?;
+                let (hit, call_count) = decode_bool_or_count(&value)?;
                 line_coverage.push(LineCoverage {
                     line,
                     hit,
@@ -549,39 +560,32 @@ fn decode_arity(t: &Term) -> Result<u32, CoverClientError> {
         })
 }
 
-/// Decode a coverage value term: `true` / `false` boolean atom (Function /
-/// Line mode) or an integer count (FunctionCounters / LineCounters mode).
+/// Decode a coverage value term: `true` / `false` boolean atom or an
+/// integer count.
 ///
-/// Returns `(hit, call_count)` where `call_count` is `Some(n)` for counter
-/// modes and `None` for boolean modes.
-fn decode_bool_or_count(
-    t: &Term,
-    mode: CoverageMode,
-) -> Result<(bool, Option<u64>), CoverClientError> {
-    match mode {
-        CoverageMode::Function | CoverageMode::Line => {
-            // OTP returns `true` or `false` atoms.
-            match t {
-                Term::Atom(a) if a.as_str() == "true" => Ok((true, None)),
-                Term::Atom(a) if a.as_str() == "false" => Ok((false, None)),
-                _ => Err(CoverClientError::UnexpectedReply {
-                    context: "code:get_coverage/2 boolean value",
-                    term: erly_etf::describe_term(t),
-                }),
-            }
-        }
-        CoverageMode::FunctionCounters | CoverageMode::LineCounters => {
-            // OTP returns an integer call count.
+/// The *value decides*, not the session's configured mode: OTP's native
+/// coverage BIF chooses the reply form from the loaded module's own
+/// instrumentation mode (`erts/emulator/beam/erl_bif_coverage.c`), which
+/// can differ from the future-load default this session selected. A
+/// boolean decodes as a hit flag, an integer as a call count.
+///
+/// Returns `(hit, call_count)` where `call_count` is `Some(n)` for an
+/// integer value and `None` for a boolean value.
+fn decode_bool_or_count(t: &Term) -> Result<(bool, Option<u64>), CoverClientError> {
+    match t {
+        Term::Atom(a) if a.as_str() == "true" => Ok((true, None)),
+        Term::Atom(a) if a.as_str() == "false" => Ok((false, None)),
+        Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => {
             let count = term_to_u64(t).ok_or_else(|| CoverClientError::UnexpectedReply {
                 context: "code:get_coverage/2 integer count",
                 term: erly_etf::describe_term(t),
             })?;
             Ok((count > 0, Some(count)))
         }
-        CoverageMode::Branch => unreachable!(
-            "Branch mode is form-patch only; path selection gates it before \
-             decode_bool_or_count is reached on the native path"
-        ),
+        _ => Err(CoverClientError::UnexpectedReply {
+            context: "code:get_coverage/2 value",
+            term: erly_etf::describe_term(t),
+        }),
     }
 }
 
@@ -722,6 +726,44 @@ mod tests {
         let reply = Term::Atom(Atom::known("maybe"));
         assert!(matches!(
             parse_coverage_support(reply),
+            Err(CoverClientError::UnexpectedReply { .. })
+        ));
+    }
+
+    #[test]
+    fn coverage_support_undef_wrong_inner_arity_is_not_capability_signal() {
+        // A structured EXIT whose inner tuple lacks the documented
+        // {Reason, Stack} arity is not the undef capability signal, even
+        // though its first element is the `undef` atom: classifying it as
+        // capability absence would fabricate a capability fact. It surfaces
+        // as the preserved BadRpc reason instead.
+        let inner = Term::Tuple(vec![
+            Term::Atom(Atom::known("undef")),
+            Term::Nil,
+            Term::Atom(Atom::known("extra")),
+        ]);
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("badrpc")), inner.clone()]);
+        match parse_coverage_support(reply) {
+            Err(CoverClientError::BadRpc { reason, .. }) => {
+                assert_eq!(reason.as_ref(), &inner, "reason term not preserved");
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn coverage_value_form_decides_bool_or_count() {
+        // The value decides, not the configured mode: OTP picks the reply
+        // form from the loaded module's own instrumentation mode.
+        let boolean = Term::Atom(Atom::known("true"));
+        assert_eq!(decode_bool_or_count(&boolean).unwrap(), (true, None));
+        let integer = Term::SmallInteger(7);
+        assert_eq!(decode_bool_or_count(&integer).unwrap(), (true, Some(7)));
+        let zero = Term::SmallInteger(0);
+        assert_eq!(decode_bool_or_count(&zero).unwrap(), (false, Some(0)));
+        let bad = Term::Atom(Atom::known("maybe"));
+        assert!(matches!(
+            decode_bool_or_count(&bad),
             Err(CoverClientError::UnexpectedReply { .. })
         ));
     }

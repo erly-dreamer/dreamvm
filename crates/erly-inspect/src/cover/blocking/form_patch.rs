@@ -664,9 +664,15 @@ pub(crate) fn rpc_get_object_code<A: crate::deps::erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("code"), a("get_object_code"), args);
-    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
-        source: Box::new(e),
-    })?;
+    if let Err(e) = adapter.send(msg) {
+        // `Rpc::call` already inserted the pending entry; a rejected send
+        // would leave it awaiting in the caller-owned `Rpc`. Cancel so the
+        // correlation is retired before the error surfaces.
+        rpc.cancel(pending_id);
+        return Err(CoverClientError::Adapter {
+            source: Box::new(e),
+        });
+    }
     let mut reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_object_code/1")?;
     if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
@@ -718,9 +724,15 @@ fn companion_call<A: crate::deps::erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("erly_companion"), a(function), args);
-    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
-        source: Box::new(e),
-    })?;
+    if let Err(e) = adapter.send(msg) {
+        // `Rpc::call` already inserted the pending entry; a rejected send
+        // would leave it awaiting in the caller-owned `Rpc`. Cancel so the
+        // correlation is retired before the error surfaces.
+        rpc.cancel(pending_id);
+        return Err(CoverClientError::Adapter {
+            source: Box::new(e),
+        });
+    }
     let mut reply = drive_pending(adapter, rpc, pending_id, timeout, context)?;
     if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
@@ -853,9 +865,15 @@ pub(crate) fn rpc_cover_read<A: crate::deps::erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("erly_companion"), a("cover_read"), args);
-    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
-        source: Box::new(e),
-    })?;
+    if let Err(e) = adapter.send(msg) {
+        // `Rpc::call` already inserted the pending entry; a rejected send
+        // would leave it awaiting in the caller-owned `Rpc`. Cancel so the
+        // correlation is retired before the error surfaces.
+        rpc.cancel(pending_id);
+        return Err(CoverClientError::Adapter {
+            source: Box::new(e),
+        });
+    }
     let mut reply = drive_pending(
         adapter,
         rpc,
@@ -1019,9 +1037,15 @@ pub(crate) fn rpc_elixir_debug_info<A: crate::deps::erly_erldist::Adapter>(
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("elixir_erl"), a("debug_info"), args);
-    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
-        source: Box::new(e),
-    })?;
+    if let Err(e) = adapter.send(msg) {
+        // `Rpc::call` already inserted the pending entry; a rejected send
+        // would leave it awaiting in the caller-owned `Rpc`. Cancel so the
+        // correlation is retired before the error surfaces.
+        rpc.cancel(pending_id);
+        return Err(CoverClientError::Adapter {
+            source: Box::new(e),
+        });
+    }
     let mut reply = drive_pending(adapter, rpc, pending_id, timeout, "elixir_erl:debug_info/4")?;
     // Handle {badrpc, Reason} before pattern-matching the success shape.
     // The {badrpc, {'EXIT', {undef, _}}} case gets a specific error message
@@ -1337,8 +1361,12 @@ pub(crate) fn fp_uncover_fire_and_forget<A: crate::deps::erly_erldist::Adapter>(
             elements: uncover_args(state),
             tail: Box::new(Term::Nil),
         };
-        let (_pending_id, msg) = rpc.call(a("erly_companion"), a("cover_uncover"), args);
+        let (pending_id, msg) = rpc.call(a("erly_companion"), a("cover_uncover"), args);
         let _ = adapter.send(msg);
+        // Nobody polls this correlation: retire the registration so the
+        // caller-owned `Rpc` holds no awaiting entry past the drop; the late
+        // reply (if any) arrives for an unknown alias and is discarded.
+        rpc.cancel(pending_id);
     }
 }
 

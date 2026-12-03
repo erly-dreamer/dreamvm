@@ -49,8 +49,13 @@ pub enum AnchorPolicy {
     /// Install an anchor on `begin()`; cleanup (uncover modules, drop counter
     /// arrays) runs on disconnect. Safe default.
     RequireAnchor,
-    /// Install an anchor if the companion library is present; skip otherwise.
-    /// Caller accepts the risk of leaked instrumentation on crash.
+    /// Install an anchor if the companion can be installed; skip otherwise.
+    /// Any companion-install failure is treated as absence -- the library
+    /// missing, the peer's OTP outside the bundled matrix, a protocol
+    /// version mismatch, or a load that did not yield a callable companion.
+    /// Other errors (transport, deadline, malformed replies) still surface
+    /// as typed errors. Caller accepts the risk of leaked instrumentation
+    /// on crash.
     OptionalAnchor,
     /// Skip the anchor entirely. Caller manages cleanup via `end()` / `Drop`.
     NoAnchor,
