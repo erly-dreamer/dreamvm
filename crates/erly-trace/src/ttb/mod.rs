@@ -15,7 +15,8 @@
 //! // A directory written by `ttb:stop/0`, e.g. "ttb_upload_node@host".
 //! let session = open("ttb_upload_node@host")?;
 //!
-//! // Every node's events, merged in timestamp order:
+//! // Every node's events, merged in timestamp order (each node's
+//! // own file order is preserved):
 //! for event in session.read_merged()? {
 //!     println!("{:?}", event);
 //! }

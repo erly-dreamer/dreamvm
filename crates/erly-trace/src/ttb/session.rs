@@ -2,7 +2,7 @@
 //! per-node entries, and exposes a per-node + merged event
 //! reader.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -119,22 +119,54 @@ impl TtbSession {
     /// order. Events without a timestamp sort to the front
     /// (matching `ttb:format/1`'s `timestamp/1` returning `0`
     /// for untimestamped events).
+    ///
+    /// The merge preserves each node's file order: it repeatedly
+    /// publishes the smallest head across the per-node queues and
+    /// only then advances that queue, mirroring `ttb.erl`'s collector
+    /// (`init_collector`/`collector`/`sort`, one client head at a
+    /// time). A node whose timestamps are not internally monotonic
+    /// therefore keeps its recorded sequence instead of having its
+    /// events reordered against each other. Timestamp ties across
+    /// nodes resolve by node order (the sorted sidecar order the
+    /// session was opened in).
     pub fn read_merged(&self) -> Result<Vec<NodeTraceEvent>, TtbError> {
-        let mut all: Vec<NodeTraceEvent> = Vec::new();
+        let mut queues: Vec<VecDeque<NodeTraceEvent>> = Vec::with_capacity(self.nodes.len());
         for entry in &self.nodes {
             let events = read_node_events(entry)?;
+            let mut queue = VecDeque::with_capacity(events.len());
             for event in events {
-                all.push(NodeTraceEvent {
+                queue.push_back(NodeTraceEvent {
                     node: entry.node.clone(),
                     event,
                 });
             }
+            queues.push(queue);
         }
-        // Stable sort by timestamp; events without timestamps
-        // (Drop, plain trace messages without seq_trace) sort
-        // first.
-        all.sort_by_cached_key(|nte| event_timestamp(&nte.event));
-        Ok(all)
+
+        let mut merged = Vec::new();
+        loop {
+            // Smallest head wins; strict `<` keeps the earliest node
+            // in the session order on ties.
+            let mut best: Option<(usize, (i128, i128))> = None;
+            for (queue_index, queue) in queues.iter().enumerate() {
+                let Some(next) = queue.front() else {
+                    continue;
+                };
+                let key = event_timestamp(&next.event);
+                if best.is_none_or(|(_, best_key)| key < best_key) {
+                    best = Some((queue_index, key));
+                }
+            }
+            let Some((queue_index, _)) = best else {
+                break;
+            };
+            merged.push(
+                queues[queue_index]
+                    .pop_front()
+                    .expect("head was just inspected"),
+            );
+        }
+        Ok(merged)
     }
 
     /// Construct from an `inspect()` result. Pulls readable `NodeEntry`
@@ -322,19 +354,26 @@ fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
             });
             TtbError::Io { path, source }
         }
-        IntegrityIssue::MetadataParseFailed { source, .. } => {
+        IntegrityIssue::MetadataParseFailed { path, source } => {
             // The `source` Arc was just moved out of `integrity.nodes` by
             // this caller -- refcount is 1 and `try_unwrap` always succeeds.
             // A failure here would mean the construction invariant has been
             // violated (the Arc was cloned somewhere it should not have been);
             // fail loud rather than fabricate a misleading `MetadataFrameShape`
             // with offset 0 and a synthesized detail string.
-            Arc::try_unwrap(source).unwrap_or_else(|_| {
+            let source = Arc::try_unwrap(source).unwrap_or_else(|_| {
                 unreachable!(
                     "MetadataParseFailed Arc had refcount > 1 at strict-error \
                      hoist; construction invariant violated"
                 )
-            })
+            });
+            // Keep the sidecar path: the bare parse variants carry
+            // offsets and causes but no file context, and a caller
+            // with several nodes needs to know which `.ti` failed.
+            TtbError::MetadataParse {
+                path,
+                source: Box::new(source),
+            }
         }
         IntegrityIssue::NodeKeyMissing { path } => TtbError::NodeKeyMissing { path },
         // These variants never appear in per-node issue lists

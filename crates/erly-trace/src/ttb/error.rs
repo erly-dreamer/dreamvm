@@ -33,6 +33,18 @@ pub enum TtbError {
         source: erly_etf::DecodeError,
     },
 
+    /// A `.ti` metadata file failed to parse, tagged with the sidecar
+    /// path that produced it. `source` is the underlying parse error
+    /// (`MetadataTruncated`, `MetadataEtf`, or `MetadataFrameShape`)
+    /// raised by the direct parse path; the wrapper carries the path
+    /// because the bare parse variants have no file context.
+    #[error("TTB metadata parse failed for {path:?}")]
+    MetadataParse {
+        path: PathBuf,
+        #[source]
+        source: Box<TtbError>,
+    },
+
     #[error("TTB metadata frame at offset {offset} has unrecognised shape: {detail}")]
     MetadataFrameShape { offset: usize, detail: String },
 

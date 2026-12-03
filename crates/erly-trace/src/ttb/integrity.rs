@@ -146,6 +146,20 @@ pub enum IntegrityIssue {
 /// like root-level files. Only errors on `read_dir()` failure.
 pub fn inspect(path: impl AsRef<Path>) -> Result<SessionIntegrity, TtbError> {
     let root = path.as_ref().to_path_buf();
+    // Bind the session to the opening directory: metadata sidecars are
+    // read during this walk, but trace files are opened later at
+    // `read_node` / `read_merged` time. Retaining relative paths would
+    // re-resolve them against whatever the process working directory
+    // is by then, independently of the earlier metadata reads.
+    let root = if root.is_relative() {
+        let cwd = std::env::current_dir().map_err(|source| TtbError::Io {
+            path: root.clone(),
+            source,
+        })?;
+        cwd.join(root)
+    } else {
+        root
+    };
     let mut ti_paths: Vec<PathBuf> = Vec::new();
     let mut other_files: Vec<PathBuf> = Vec::new();
     scan_session_files(&root, true, &mut ti_paths, &mut other_files)?;

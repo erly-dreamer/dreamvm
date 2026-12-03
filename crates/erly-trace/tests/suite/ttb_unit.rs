@@ -456,6 +456,31 @@ fn inspect_reports_metadata_parse_failure_with_typed_source() {
 }
 
 #[test]
+fn open_strict_keeps_the_sidecar_path_on_metadata_parse_failures() {
+    // Strict open surfaces the first metadata-shape issue; the error
+    // must keep the sidecar path so a caller with several nodes knows
+    // which `.ti` failed, alongside the original parse error as its
+    // source.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ti_path = tmp.path().join("bad@host-log.ti");
+    std::fs::write(&ti_path, b"\x0aXY").expect("write bad .ti");
+
+    let err = erly_trace::ttb::open(tmp.path()).expect_err("strict open fails");
+    let path = match &err {
+        TtbError::MetadataParse { path, source } => {
+            assert!(
+                matches!(**source, TtbError::MetadataTruncated { .. }),
+                "expected MetadataTruncated as the source, got: {source:?}"
+            );
+            assert_eq!(err.to_string(), format!("TTB metadata parse failed for {path:?}"));
+            path.clone()
+        }
+        other => panic!("expected MetadataParse, got {other:?}"),
+    };
+    assert_eq!(path, ti_path);
+}
+
+#[test]
 fn open_best_effort_includes_readable_nodes_when_others_broken() {
     let tmp = tempfile::tempdir().expect("tempdir");
     // Good node: .ti + trace file.
@@ -564,29 +589,32 @@ fn trace_ts_exit(timestamp: i32) -> Vec<u8> {
 
 #[test]
 fn read_merged_orders_events_across_nodes_by_timestamp() {
+    // The lexically earlier sidecar is collected first; giving IT the
+    // later timestamp forces the merge to prove it orders by timestamp
+    // rather than echoing collection order.
     let tmp = tempfile::tempdir().expect("tempdir");
     write_node_pair_with_trace(
         tmp.path(),
         "z_second@host-log",
         "second@host",
-        &trace_ts_exit(30),
+        &trace_ts_exit(10),
     );
     write_node_pair_with_trace(
         tmp.path(),
         "a_first@host-log",
         "first@host",
-        &trace_ts_exit(10),
+        &trace_ts_exit(30),
     );
 
     let session = erly_trace::ttb::open(tmp.path()).expect("opens");
     let merged = session.read_merged().expect("read merged");
     let nodes: Vec<&str> = merged.iter().map(|event| event.node.as_str()).collect();
-    assert_eq!(nodes, ["first@host", "second@host"]);
+    assert_eq!(nodes, ["second@host", "first@host"]);
 
     // Whole-value equality, not just the node tag: `NodeTraceEvent`
     // derives PartialEq/Eq so the ordering assertion can pin the event
     // that travelled with each node rather than only its label.
-    let expected: Vec<NodeTraceEvent> = ["first@host", "second@host"]
+    let expected: Vec<NodeTraceEvent> = ["second@host", "first@host"]
         .iter()
         .zip([10i64, 30])
         .map(|(node, ts)| NodeTraceEvent {
@@ -602,6 +630,70 @@ fn read_merged_orders_events_across_nodes_by_timestamp() {
         })
         .collect();
     assert_eq!(merged, expected);
+}
+
+#[test]
+fn read_merged_preserves_each_source_sequence_over_global_timestamp_order() {
+    // OTP's collector (ttb.erl init_collector/collector) reads one
+    // head per client and publishes the smallest before reading that
+    // client again, so a single client's log order survives the merge
+    // even where its timestamps are not monotonic. A node whose file
+    // carries ts 20 then ts 10 must surface in that order.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_node_pair_with_trace(
+        tmp.path(),
+        "only@host-log",
+        "only@host",
+        &[trace_ts_exit(20), trace_ts_exit(10)].concat(),
+    );
+
+    let session = erly_trace::ttb::open(tmp.path()).expect("opens");
+    let merged = session.read_merged().expect("read merged");
+    let timestamps: Vec<i64> = merged
+        .iter()
+        .map(|event| match &event.event {
+            TraceEvent::Trace(m) => match m.timestamp {
+                Some(Timestamp::Monotonic(t)) => t,
+                ref other => panic!("expected monotonic timestamp, got {other:?}"),
+            },
+            ref other => panic!("expected trace event, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        timestamps,
+        [20, 10],
+        "a source stream's own sequence must survive the merge"
+    );
+}
+
+#[test]
+fn open_binds_relative_session_paths_to_the_opening_directory() {
+    // A session opened through a relative path reads its metadata
+    // during the walk but its trace files later, at read_node time.
+    // The stored paths must be bound to the opening directory
+    // (absolute) so a later working-directory change cannot
+    // re-resolve them somewhere else.
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let relative = manifest
+        .strip_prefix(std::env::current_dir().expect("cwd"))
+        .expect("manifest is under cwd during tests")
+        .join("tests/fixtures/ttb/single-node-typical");
+
+    let session = erly_trace::ttb::open(&relative).expect("opens");
+    assert!(
+        session.root().is_absolute(),
+        "session root must be bound absolutely, got {:?}",
+        session.root()
+    );
+    for node in session.nodes() {
+        assert!(
+            node.trace_path.is_absolute(),
+            "node trace path must be bound absolutely, got {:?}",
+            node.trace_path
+        );
+    }
+    let events = session.read_node(&session.nodes()[0].node).expect("reads");
+    assert!(!events.is_empty(), "deferred trace read must resolve");
 }
 
 // ------------------------------------------------------------------
