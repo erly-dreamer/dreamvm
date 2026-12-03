@@ -19,10 +19,11 @@ for a runnable walkthrough of `dreamvm:snapshot/1`, `dreamvm top`, and
 
 DREAM bridges Erlang's `logger` and Rust's `tracing`. A `tracing::info!` in a
 Rust service and a `logger:info/1` in Erlang share one output destination, so
-requests crossing the boundary keep one unified log stream. Filtering happens
-on each side first: the Erlang `logger` applies its own level configuration
-before the bridge forwards an event, and the host `tracing` subscriber applies
-its `DREAMVM_LOG_LEVEL` filter to host events.
+requests crossing the boundary keep one unified log stream. The Erlang
+`logger` filters with its own level configuration before the bridge forwards
+an event to `tracing`; the host subscriber then applies one filter to every
+event it receives, host or bridged. `DREAMVM_LOG_LEVEL` sets the startup
+level; `DREAMVM_LOG` (or `RUST_LOG`) overrides the host filter directive.
 
 In development, logs go to stderr:
 
@@ -146,11 +147,12 @@ up suspended; see the
 
 ## Always-on `FlightRing`, wait profiles, and incidents
 
-Every scheduler has a lock-free `2 MiB` `FlightRing` capacity (`65,536`
-`32`-byte events) that materializes lazily in `8 KiB` chunks, so an offline
-scheduler holds no ring memory. It records `SchedIn`, `SchedOut`, `Send`,
-`Recv`, `Spawn`, `Exit`, `Gc`, and Rust/BEAM boundary crossings, alongside
-per-actor four-bucket wait profiles (`executing_ns`, `run_queue_wait_ns`,
+Every scheduler owns a lock-free `2 MiB` `FlightRing` (`65,536` `32`-byte
+event slots); the slots themselves materialize lazily in `8 KiB` chunks on
+first write, so a scheduler that has not recorded anything holds no event
+storage. The ring records `SchedIn`, `SchedOut`, `Send`, `Recv`, `Spawn`,
+`Exit`, `Gc`, and Rust/BEAM boundary crossings, alongside per-actor
+four-bucket wait profiles (`executing_ns`, `run_queue_wait_ns`,
 `receive_wait_ns`, and `trap_offload_wait_ns`).
 
 When a process exits abnormally (any reason other than `normal`, `shutdown`,
