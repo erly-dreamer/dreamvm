@@ -175,8 +175,10 @@ fn spawn_coordinator(
 ## Reaching VM services from `ServiceContext`
 
 Inside `TypedGenServer` (`HandleCall` and `handle_cast`), DREAM passes
-`&mut ServiceContext<'_>`. Every method on `ServiceContext` queues an effect and
-returns immediately without suspending:
+`&mut ServiceContext<'_>`. Its methods return without suspending the service:
+sends join the current turn's outgoing buffer (or route directly outside a
+turn), timers hand off to the timer owner, and monitors submit their signal;
+none of them waits for another actor to act:
 
 - `self_pid()` and `node()`: inspect this actor's `Pid` or clone the `Node`
   handle.
