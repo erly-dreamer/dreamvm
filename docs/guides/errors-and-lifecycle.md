@@ -53,10 +53,10 @@ stop action with an `OwnedTerm` from `TypedGenServer`.
 
 Calling `ctx.ready()` (or entering the first receive, or returning `Ok(())`)
 completes process startup so the caller's `spawn_process` or supervisor start
-call can return; in `Async` and `Fiber` bodies, the first sleep (such as
-`AsyncCtx::sleep`) also acknowledges it. The
-[lifecycle reference](../reference/rust-sdk/lifecycle.md) lists every
-acknowledgement. Startup failures before readiness report distinct
+call can return; in `Async` and `Fiber` bodies, the first sleep
+(`AsyncCtx::sleep` or `Fiber::sleep`) also acknowledges it. The
+[lifecycle reference](../reference/rust-sdk/lifecycle.md) documents further
+acknowledgements. Startup failures before readiness report distinct
 `SpawnError` variants:
 
 - Returning an error or panicking inside a `ProcessSpec` body before

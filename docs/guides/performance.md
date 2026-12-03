@@ -99,7 +99,7 @@ Every message crossing a process boundary is copied, so shape matters:
 - **Nested terms** (large lists, maps, tuples) require structural copying and
   allocation in the receiver's heap.
 - **Binaries over 64 bytes** share one reference-counted backing buffer, so a
-  same-node send of a large payload avoids copying its bytes.
+  same-node send can share binary backing without copying the payload.
 
 Because per-message overhead (envelope, scheduling, mailbox lock) is paid once
 per send rather than per element, batch related updates into one message

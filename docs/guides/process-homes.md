@@ -193,10 +193,8 @@ monitors submit their signal; none of them waits for another actor to act:
   `Resource::new_owned`.
 
 Keep synchronous `TypedGenServer` turns short; move multi-millisecond CPU or
-blocking I/O to a `Thread` actor or the Tokio blocking pool
-(`tokio::task::spawn_blocking`), and yielding I/O to an async task replying
-via `ReplyTo` or a dirty-scheduled `#[bif(typed, schedule = "dirty_cpu")]`
-helper.
+blocking I/O to a `Thread` actor or `Handle::spawn_blocking`, and yielding
+I/O to an async task replying via `ReplyTo`.
 
 ## Preserving caller identity when entering BEAM
 
