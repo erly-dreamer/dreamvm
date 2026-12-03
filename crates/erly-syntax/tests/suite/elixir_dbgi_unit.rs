@@ -22,6 +22,13 @@ fn u32_term(n: u32) -> Term {
     Term::SmallInteger(n as u8)
 }
 
+fn bigint_term(value: u8) -> Term {
+    Term::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: vec![value],
+    })
+}
+
 fn nil_term() -> Term {
     Term::Nil
 }
@@ -1089,6 +1096,29 @@ fn negative_bigint_carrier_line_returns_unexpected_shape() {
         ),
         "a negative BigInt :line must return UnexpectedShape, got {result:?}"
     );
+}
+
+#[test]
+fn specs_bigint_line_and_arity_decode() {
+    // The specs pass must accept fitting BigInt carriers for absform
+    // attribute lines and {name, arity} pairs, like the rest of the u32
+    // metadata fields (`fun m:f/2147483648` encodes its arity as a
+    // big-integer wire form while still fitting u32).
+    let spec_form = tuple(vec![
+        atom("attribute"),
+        bigint_term(7),
+        atom("spec"),
+        tuple(vec![
+            tuple(vec![atom("foo"), bigint_term(3)]),
+            list(vec![atom("any")]),
+        ]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, list(vec![spec_form]), Atom::known("elixir_v1"))
+        .expect("a spec form with fitting BigInt carriers must decode");
+    assert_eq!(dbgi.specs.len(), 1);
+    assert_eq!(dbgi.specs[0].line, 7);
+    assert_eq!(dbgi.specs[0].arity, 3);
 }
 
 #[test]

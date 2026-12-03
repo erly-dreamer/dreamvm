@@ -39,16 +39,11 @@ pub(crate) fn expect_atom(term: Term, context: &'static str) -> Result<Atom, Dbg
 /// Non-negative integer value of a term, if it fits `u32`.
 ///
 /// Accepts all three integer wire carriers (`SmallInteger`, `Integer`,
-/// `BigInt`), the same carrier model as [`erly_etf::term_to_u64`]
-/// narrowed to the `u32` domain. `None` for any other term shape, a
-/// negative value, or a magnitude above `u32::MAX`.
-fn term_to_u32(term: &Term) -> Option<u32> {
-    match term {
-        Term::SmallInteger(n) => Some(u32::from(*n)),
-        Term::Integer(n) => u32::try_from(*n).ok(),
-        Term::BigInt(b) => erly_etf::bigint_to_u64(b).and_then(|v| u32::try_from(v).ok()),
-        _ => None,
-    }
+/// `BigInt`): [`erly_etf::term_to_u64`] reads the logical value and this
+/// helper narrows it to the `u32` domain. `None` for any other term
+/// shape, a negative value, or a magnitude above `u32::MAX`.
+pub(crate) fn term_to_u32(term: &Term) -> Option<u32> {
+    erly_etf::term_to_u64(term).and_then(|value| u32::try_from(value).ok())
 }
 
 /// Extract a non-negative integer that fits `u32` from a term.
@@ -148,7 +143,7 @@ pub(crate) fn expect_tuple(
     }
 }
 
-/// Extract a line number from a clause meta property list `[{key, val}, ...]`.
+/// Extract a line number from a metadata keyword list `[{key, val}, ...]`.
 ///
 /// Scans for the first `{:line, integer}` pair.
 ///
@@ -177,7 +172,7 @@ pub(crate) fn meta_line(meta: &[Term]) -> Result<Option<u32>, DbgiError> {
     Ok(None)
 }
 
-/// Extract the `:file` value from a clause meta property list.
+/// Extract the `:file` value from a metadata keyword list.
 ///
 /// Returns:
 /// - `Ok(None)` when no `:file` key is present.

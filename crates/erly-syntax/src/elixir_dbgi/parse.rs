@@ -5,7 +5,7 @@ use erly_symbols::Atom;
 
 use crate::elixir_dbgi::decode_helpers::{
     describe, expect_atom, expect_list, expect_map, expect_tuple, expect_u32, map_take,
-    map_take_required, meta_file, meta_line, utf8_string,
+    map_take_required, meta_file, meta_line, term_to_u32, utf8_string,
 };
 use crate::elixir_dbgi::error::{DbgiError, TermDescription};
 use crate::elixir_dbgi::types::{
@@ -475,21 +475,10 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
                 "spec" | "type" | "opaque" | "callback" => {}
                 _ => continue,
             }
-            let line = match &elems[1] {
-                Term::SmallInteger(n) => u32::from(*n),
-                Term::Integer(n) if *n >= 0 => {
-                    u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
-                        reason: "absform attribute line overflow",
-                        payload: TermDescription::Integer((*n).into()),
-                    })?
-                }
-                other => {
-                    return Err(DbgiError::UnexpectedShape {
-                        reason: "absform attribute line not an integer",
-                        payload: describe(other),
-                    });
-                }
-            };
+            let line = term_to_u32(&elems[1]).ok_or_else(|| DbgiError::UnexpectedShape {
+                reason: "absform attribute line not a non-negative integer that fits u32",
+                payload: describe(&elems[1]),
+            })?;
             let payload = elems[3].clone();
 
             match kind {
@@ -571,21 +560,10 @@ fn collect_export_type_names(
                 payload: describe(&kv[0]),
             });
         };
-        let arity = match &kv[1] {
-            Term::SmallInteger(n) => u32::from(*n),
-            Term::Integer(n) if *n >= 0 => {
-                u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
-                    reason: context,
-                    payload: TermDescription::Integer((*n).into()),
-                })?
-            }
-            other => {
-                return Err(DbgiError::UnexpectedShape {
-                    reason: context,
-                    payload: describe(other),
-                });
-            }
-        };
+        let arity = term_to_u32(&kv[1]).ok_or_else(|| DbgiError::UnexpectedShape {
+            reason: context,
+            payload: describe(&kv[1]),
+        })?;
         out.insert((name.clone(), arity));
     }
     Ok(())
@@ -670,21 +648,11 @@ fn decode_deprecated_list(term: Term) -> Result<Vec<DeprecatedEntry>, DbgiError>
                                 });
                             }
                         };
-                        let arity = match &na[1] {
-                            Term::SmallInteger(n) => u32::from(*n),
-                            Term::Integer(n) if *n >= 0 => {
-                                u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
-                                    reason: "deprecated entry: arity overflow",
-                                    payload: TermDescription::Integer((*n).into()),
-                                })?
-                            }
-                            other => {
-                                return Err(DbgiError::UnexpectedShape {
-                                    reason: "deprecated entry: arity not a non-negative integer",
-                                    payload: describe(other),
-                                });
-                            }
-                        };
+                        let arity =
+                            term_to_u32(&na[1]).ok_or_else(|| DbgiError::UnexpectedShape {
+                                reason: "deprecated entry: arity not a non-negative integer",
+                                payload: describe(&na[1]),
+                            })?;
                         (name, arity)
                     }
                     _ => {
@@ -779,21 +747,10 @@ fn decode_fun_arity_list(term: Term) -> Result<Vec<FunArity>, DbgiError> {
                         });
                     }
                 };
-                let arity = match &elems[1] {
-                    Term::SmallInteger(n) => u32::from(*n),
-                    Term::Integer(n) if *n >= 0 => {
-                        u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
-                            reason: "unreachable entry: arity overflow",
-                            payload: TermDescription::Integer((*n).into()),
-                        })?
-                    }
-                    other => {
-                        return Err(DbgiError::UnexpectedShape {
-                            reason: "unreachable entry: arity not a non-negative integer",
-                            payload: describe(other),
-                        });
-                    }
-                };
+                let arity = term_to_u32(&elems[1]).ok_or_else(|| DbgiError::UnexpectedShape {
+                    reason: "unreachable entry: arity not a non-negative integer",
+                    payload: describe(&elems[1]),
+                })?;
                 out.push(FunArity { name, arity });
             }
             other => {
@@ -837,21 +794,10 @@ fn decode_spec(payload: Term, line: u32) -> Result<Spec, DbgiError> {
                             });
                         }
                     };
-                    let arity = match &na[1] {
-                        Term::SmallInteger(n) => u32::from(*n),
-                        Term::Integer(n) if *n >= 0 => {
-                            u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
-                                reason: "spec arity overflow",
-                                payload: TermDescription::Integer((*n).into()),
-                            })?
-                        }
-                        other => {
-                            return Err(DbgiError::UnexpectedShape {
-                                reason: "spec arity not a non-negative integer",
-                                payload: describe(other),
-                            });
-                        }
-                    };
+                    let arity = term_to_u32(&na[1]).ok_or_else(|| DbgiError::UnexpectedShape {
+                        reason: "spec arity not a non-negative integer",
+                        payload: describe(&na[1]),
+                    })?;
                     Ok(Spec {
                         name,
                         arity,
@@ -1028,21 +974,10 @@ fn decode_callback(payload: Term, line: u32) -> Result<Callback, DbgiError> {
                             });
                         }
                     };
-                    let arity = match &na[1] {
-                        Term::SmallInteger(n) => u32::from(*n),
-                        Term::Integer(n) if *n >= 0 => {
-                            u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
-                                reason: "callback arity overflow",
-                                payload: TermDescription::Integer((*n).into()),
-                            })?
-                        }
-                        other => {
-                            return Err(DbgiError::UnexpectedShape {
-                                reason: "callback arity not a non-negative integer",
-                                payload: describe(other),
-                            });
-                        }
-                    };
+                    let arity = term_to_u32(&na[1]).ok_or_else(|| DbgiError::UnexpectedShape {
+                        reason: "callback arity not a non-negative integer",
+                        payload: describe(&na[1]),
+                    })?;
                     let is_macro = name.as_str().starts_with("MACRO-");
                     Ok(Callback {
                         name,
