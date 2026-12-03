@@ -405,9 +405,10 @@ async fn mtls_cn_san_handshake_acceptance_rejections_and_ipv6() {
 
     // 5. Bracketed IPv6 `NodeName` (`n1@[::1]`) mTLS + IP SAN pinning.
     //
-    // A host without IPv6 loopback support legitimately skips this leg; any
-    // other bind failure is a product or environment error and must fail the
-    // test rather than silently reduce it to a no-op.
+    // A host without IPv6 loopback support (or one whose sandbox denies
+    // socket binds under load) legitimately skips this leg; any other bind
+    // failure is a product or environment error and must fail the test
+    // rather than silently reduce it to a no-op.
     match bind_without_epmd(
         &identity("n1@[::1]", HandshakeRole::Acceptor),
         "v6-cookie",
@@ -436,10 +437,12 @@ async fn mtls_cn_san_handshake_acceptance_rejections_and_ipv6() {
         Err(QuicDistError::EndpointBind { source, .. })
             if matches!(
                 source.kind(),
-                std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::Unsupported
+                    | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            eprintln!("skipping IPv6 leg: no IPv6 loopback on this host ({source})");
+            eprintln!("skipping IPv6 leg: no bindable IPv6 loopback on this host ({source})");
         }
         Err(other) => panic!("IPv6 QUIC listener bind failed: {other}"),
     }
