@@ -700,8 +700,8 @@ fn maybe_hexdump_send(bytes: &[u8]) {
 /// buffer is empty": on a non-blocking socket a short write followed by
 /// `WouldBlock` is the normal outcome under backpressure. Callers test
 /// `buf.is_empty()` to learn whether the queue drained. `Err` is reserved for
-/// errors that are the socket's own -- a peer reset, a broken pipe, an
-/// `ETIMEDOUT` the kernel raised after exhausting retransmits -- plus the
+/// errors that are the socket's own (a peer reset, a broken pipe, an
+/// `ETIMEDOUT` the kernel raised after exhausting retransmits) plus the
 /// terminal non-progress case: a transport that returns `Ok(0)` for a
 /// non-empty buffer has, per the [`io::Write`] contract, given no indication
 /// that retrying would ever make progress, so it is surfaced as `WriteZero`
@@ -1368,24 +1368,28 @@ pub fn send_blocking<T: BlockingTransport>(
             // underlying record-layer I/O result ("callers will learn of
             // permanent errors on the next call", rustls 0.23 stream.rs), so
             // a flush is required before reporting socket-write success: it
-            // drives any record bytes still inside the TLS layer onto the
+            // drives the record bytes still inside the TLS layer onto the
             // socket and surfaces a swallowed transport error now instead of
             // on a later call. Plain TCP flush is a no-op. `WouldBlock` on
-            // the non-blocking socket means the record layer still holds
-            // output -- ordinary backpressure, not failure; the next poll's
-            // flush continues draining it.
+            // the non-blocking socket means record output is still pending:
+            // the send stays inside this deadline loop and retries the flush
+            // after each poll slice, so success is only reported once the
+            // TLS layer has actually drained (the TLS adapter's send_blocking
+            // contract promises the socket, not the queue), or
+            // `Timeout { Write }` at expiry.
             match transport.flush() {
+                Ok(()) => {
+                    state.note_write_drained();
+                    reinject_pending_events(state, &mut pending_events);
+                    return Ok(());
+                }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => {
                     reinject_pending_events(state, &mut pending_events);
                     state.mark_closed(NodeDownReason::ConnectionClosed);
                     return Err(DriverError::Write { source: e });
                 }
-                Ok(()) => {}
             }
-            state.note_write_drained();
-            reinject_pending_events(state, &mut pending_events);
-            return Ok(());
         }
 
         if Instant::now() >= deadline {
@@ -1988,9 +1992,13 @@ mod tests {
         /// transport `write` swallowed, which `send_blocking` surfaces on
         /// its post-drain flush).
         flush_fail: bool,
-        /// Whether `flush` reports `WouldBlock` (residual TLS record output
-        /// under backpressure, not a failure).
+        /// Whether `flush` reports `WouldBlock` on every call (TLS record
+        /// output that never drains; `send_blocking` must time out, not
+        /// succeed).
         flush_would_block: bool,
+        /// Whether only the FIRST `flush` reports `WouldBlock` (record output
+        /// that drains after one retry).
+        flush_would_block_once: bool,
         /// Pre-signaled pipe so the readiness wait immediately sees the socket as ready.
         fake_fd: FakeSocketFd,
     }
@@ -2008,6 +2016,7 @@ mod tests {
                 write_ready: true,
                 flush_fail: false,
                 flush_would_block: false,
+                flush_would_block_once: false,
                 fake_fd: FakeSocketFd::new(),
             }
         }
@@ -2027,6 +2036,7 @@ mod tests {
                 write_ready: true,
                 flush_fail: false,
                 flush_would_block: false,
+                flush_would_block_once: false,
                 fake_fd: FakeSocketFd::new(),
             }
         }
@@ -2104,6 +2114,10 @@ mod tests {
                     io::ErrorKind::BrokenPipe,
                     "scripted flush failure",
                 ));
+            }
+            if self.flush_would_block_once {
+                self.flush_would_block_once = false;
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
             }
             if self.flush_would_block {
                 return Err(io::Error::from(io::ErrorKind::WouldBlock));
@@ -2706,25 +2720,10 @@ mod tests {
         let wakeup = test_wakeup_pipe();
 
         use std::os::unix::io::AsFd;
-        let _ = poll(
-            &mut state,
-            &mut transport,
-            wakeup.rx.as_fd(),
-            Duration::from_millis(10),
-        );
-
-        // For a visible peer, the hidden-peer special case must NOT fire:
-        // write_buf must not have grown by a tick frame.
-        let write_buf_after = state.write_buf.len();
-        assert_eq!(
-            write_buf_after, write_buf_before,
-            "visible peer must NOT get a tick queued when write_buf is non-empty; \
-             before={write_buf_before}, after={write_buf_after}"
-        );
-        // The poll outcome itself must be checked: an early error (a dead
-        // peer, a transport failure) would also leave `write_buf` untouched,
-        // so only a clean `Ok` batch with no events proves the tick step was
-        // evaluated on a live connection.
+        // The poll whose buffer effect is asserted must itself be checked: an
+        // early error (a dead peer, a transport failure) would also leave
+        // `write_buf` untouched, so only a clean `Ok` batch with no events
+        // proves the tick step was evaluated on a live connection.
         let events = poll(
             &mut state,
             &mut transport,
@@ -2735,6 +2734,15 @@ mod tests {
         assert!(
             events.is_empty(),
             "no events are expected during an active write; got {events:?}"
+        );
+
+        // For a visible peer, the hidden-peer special case must NOT fire:
+        // write_buf must not have grown by a tick frame.
+        let write_buf_after = state.write_buf.len();
+        assert_eq!(
+            write_buf_after, write_buf_before,
+            "visible peer must NOT get a tick queued when write_buf is non-empty; \
+             before={write_buf_before}, after={write_buf_after}"
         );
     }
 
@@ -2852,8 +2860,8 @@ mod tests {
             // Accept one byte, then stall on the next call so the buffer
             // drains across many flush-loop iterations, each separated by a
             // poll (where the scripted inbound read is delivered). The stall
-            // is `WouldBlock` -- the ordinary non-blocking backpressure
-            // outcome -- not `Ok(0)`, which the flush treats as terminal.
+            // is `WouldBlock` (the ordinary non-blocking backpressure
+            // outcome), not `Ok(0)`, which the flush treats as terminal.
             if self.write_stall.get() {
                 self.write_stall.set(false);
                 Err(io::Error::from(io::ErrorKind::WouldBlock))
@@ -4317,8 +4325,8 @@ mod tests {
         assert!(state.event_queue.is_empty(), "got {:?}", state.event_queue);
     }
 
-    /// The clean reply -- body exactly the peer's node name atom, the result
-    /// of `erlang:node/0` on the peer -- completes the probe.
+    /// The clean reply (body exactly the peer's node name atom, the result
+    /// of `erlang:node/0` on the peer) completes the probe.
     #[test]
     fn health_check_accepts_the_peer_node_name_reply_body() {
         let t0 = Instant::now();
@@ -4454,26 +4462,73 @@ mod tests {
         );
     }
 
-    /// `WouldBlock` on the post-drain flush is residual TLS record output --
-    /// ordinary backpressure, not a failure: the send succeeds and the
-    /// connection stays open.
+    /// `WouldBlock` on the post-drain flush is pending TLS record output, not
+    /// completion: the send stays in the deadline loop and retries the flush
+    /// until the record layer drains, then succeeds.
+    ///
+    /// Fail-when-reverted: the old fall-through reported `Ok` on the first
+    /// `WouldBlock` flush, reporting socket-write success while ciphertext was
+    /// still pending inside the TLS layer.
     #[test]
-    fn send_blocking_treats_a_would_block_final_flush_as_backpressure() {
+    fn send_blocking_completes_once_tls_record_output_drains() {
         let t0 = Instant::now();
         let (clock, _shared) = FakeClock::new(t0);
         let flags = DFlags::default();
         let mut state = make_state(flags, clock, t0);
         let mut transport = ScriptedTransport::idle();
+        transport.flush_would_block_once = true;
+        let wakeup = test_wakeup_pipe();
+
+        let msg = watermark_reg_send("final_flush_drain_target", 32);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect("record output drains after one retry; the send completes");
+        assert!(
+            !state.closed_signaled,
+            "a draining flush must not close the connection"
+        );
+    }
+
+    /// Record output that never drains (`WouldBlock` on every flush) holds the
+    /// send inside the deadline loop until it expires with
+    /// `Timeout { stage: Write }`; the connection stays open and any events
+    /// staged during the wait are preserved for the caller's next poll.
+    ///
+    /// Fail-when-reverted: the old fall-through returned `Ok(())` on the first
+    /// blocked flush, reporting socket-write success despite the TLS layer
+    /// holding the bytes forever.
+    #[test]
+    fn send_blocking_times_out_when_tls_record_output_never_drains() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        state.event_queue.push_back(DistEvent::Tick);
+        let mut transport = ScriptedTransport::idle();
         transport.flush_would_block = true;
         let wakeup = test_wakeup_pipe();
 
-        let msg = watermark_reg_send("final_flush_would_block_target", 32);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
-            .expect("a WouldBlock flush is backpressure, not failure");
+        let msg = watermark_reg_send("final_flush_stuck_target", 32);
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let err = send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect_err("an undraining flush must time out, not report success");
+        assert!(
+            matches!(
+                err,
+                DriverError::Timeout {
+                    stage: TimeoutStage::Write,
+                }
+            ),
+            "got: {err:?}"
+        );
         assert!(
             !state.closed_signaled,
-            "a WouldBlock flush must not close the connection"
+            "a blocked flush is backpressure, not a closed connection"
+        );
+        assert!(
+            matches!(state.event_queue.front(), Some(DistEvent::Tick)),
+            "staged events must be preserved across the timeout; got {:?}",
+            state.event_queue
         );
     }
 
