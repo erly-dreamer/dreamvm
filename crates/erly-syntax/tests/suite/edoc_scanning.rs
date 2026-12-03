@@ -394,6 +394,21 @@ fn invalid_continuation_marker_closes_tag_and_drops_line() {
     );
     assert_eq!(sec.tags[1].name, TagName::Unknown("_foo".to_owned()));
     assert_eq!(sec.tags[1].body, "now a tag");
+
+    // An untagged line after the block already produced a tag is not
+    // leading prose: OTP's catch-all drops it, so `leading_body` (which
+    // promises text before the first tag) stays empty.
+    let src = "%% @doc first\n%% @bad.name\n%% orphan\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(sec.tags.len(), 1);
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+    assert_eq!(sec.tags[0].body, "first");
+    assert_eq!(
+        sec.leading_body, "",
+        "post-tag untagged lines must not become leading prose: {sec:?}"
+    );
 }
 
 #[test]
@@ -407,6 +422,21 @@ fn non_otp_whitespace_before_marker_is_not_a_tag() {
         sections.sections.is_empty(),
         "NBSP before the marker must not open a tag: {sections:?}"
     );
+
+    // Pre-tag prose keeps its Unicode-stripped text: the NBSP is not a
+    // marker boundary, but `leading_body` stores the fully
+    // whitespace-stripped prose.
+    let src = "%%\u{00A0}intro\n%% @doc first\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(
+        sec.leading_body, "intro",
+        "leading prose must store the whitespace-stripped text: {sec:?}"
+    );
+    assert_eq!(sec.tags.len(), 1);
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+    assert_eq!(sec.tags[0].body, "first");
 }
 
 // ---------------------------------------------------------------------------

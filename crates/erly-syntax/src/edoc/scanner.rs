@@ -135,19 +135,21 @@ pub fn extract_docs(source: &str) -> DocSections {
                         push_spaces(body, percent_count);
                         body.push_str(after_percents);
                     }
-                    None => {
-                        // Pre-tag leading body. OTP's `scan_lines` has no
-                        // accumulator here -- the catch-all (edoc_tags.erl:143)
-                        // simply drops untagged leading lines; the module/
-                        // function description is recovered by a separate edoc
-                        // mechanism. erly's `leading_body` is an erly-specific
-                        // convenience with no OTP scan counterpart, so there is
-                        // no OTP-faithful whitespace rule to mirror; keep the
-                        // existing whitespace-stripped behaviour.
+                    None if tags.is_empty() => {
+                        // Pre-tag leading prose. OTP's `scan_lines` catch-all
+                        // (edoc_tags.erl:143) drops untagged lines; erly's
+                        // `leading_body` is an erly-specific convenience that
+                        // keeps only the prose before the block's first tag,
+                        // whitespace-stripped.
                         if !leading_body.is_empty() {
                             leading_body.push('\n');
                         }
-                        leading_body.push_str(after_prefix);
+                        leading_body.push_str(after_percents.trim_start());
+                    }
+                    None => {
+                        // Untagged line in a block that already produced a
+                        // tag (e.g. after a dropped marker): not leading
+                        // prose, so drop it like OTP's catch-all does.
                     }
                 },
             }
@@ -214,8 +216,8 @@ fn commit_block(
 
 /// Try to parse an EDoc tag marker at the start of `s`.
 ///
-/// `s` is the content of a `%%` line after stripping the `%%` prefix and
-/// leading whitespace.
+/// `s` is the content of a `%`-prefixed comment line after stripping the
+/// leading `%` run and the following space/tab run.
 ///
 /// Returns `Some((TagName, rest))` where `rest` is the tag body text on the
 /// same line (may be empty), or `None` if the line does not start a tag.
@@ -274,8 +276,8 @@ enum LineRole<'a> {
     /// catch-all then drops the line and leaves no tag open
     /// (edoc_tags.erl:149-186 reached from `scan_tag_lines`).
     ClosesAndDrops,
-    /// The line is continuation body text (or leading prose when no tag
-    /// is open).
+    /// The line is continuation body text (or pre-tag prose while the
+    /// block has no tags yet).
     Continuation,
 }
 

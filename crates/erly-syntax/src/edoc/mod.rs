@@ -76,7 +76,7 @@ use scanner::is_tag_name_initial;
 
 /// Extract EDoc comment blocks from Erlang source text.
 ///
-/// Walks `source` line by line, identifies `%%`-prefixed comment blocks, and
+/// Walks `source` line by line, identifies `%`-prefixed comment blocks, and
 /// splits each block on `@<tag>` markers. Returns a [`DocSections`] containing
 /// one [`DocSection`] per comment block that had at least one EDoc tag.
 ///
