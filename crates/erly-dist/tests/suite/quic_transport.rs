@@ -378,11 +378,37 @@ async fn mtls_cn_san_handshake_acceptance_rejections_and_ipv6() {
         &good_connect_opts,
     )
     .await;
-    let accept_cookie_res = accept_fut2.await.unwrap();
-    assert!(bad_cookie_res.is_err() || accept_cookie_res.is_err());
+    // Both sides must fail, and the acceptor's failure must be the typed
+    // digest mismatch -- not some unrelated error that merely looks like a
+    // rejection.
+    let bad_cookie_err =
+        bad_cookie_res.expect_err("a wrong cookie must fail the initiator handshake");
+    // The acceptor rejects the digest and tears the QUIC connection down, so
+    // the initiator observes the connection-loss close of its handshake read
+    // (or a typed auth failure if it races the abort with its own digest
+    // check). Both are the rejection signature; anything else is unrelated.
+    assert!(
+        matches!(
+            bad_cookie_err,
+            QuicDistError::AuthFailed { .. } | QuicDistError::Read(_)
+        ),
+        "the initiator must observe the auth rejection, got {bad_cookie_err:?}"
+    );
+    let accept_cookie_err = accept_fut2
+        .await
+        .unwrap()
+        .expect_err("a wrong cookie must fail the accept");
+    assert!(
+        matches!(accept_cookie_err, QuicDistError::AuthFailed { .. }),
+        "expected the acceptor's typed AuthFailed, got {accept_cookie_err:?}"
+    );
 
     // 5. Bracketed IPv6 `NodeName` (`n1@[::1]`) mTLS + IP SAN pinning.
-    if let Ok(mut v6_listener) = bind_without_epmd(
+    //
+    // A host without IPv6 loopback support legitimately skips this leg; any
+    // other bind failure is a product or environment error and must fail the
+    // test rather than silently reduce it to a no-op.
+    match bind_without_epmd(
         &identity("n1@[::1]", HandshakeRole::Acceptor),
         "v6-cookie",
         "[::1]:0".parse().unwrap(),
@@ -390,21 +416,32 @@ async fn mtls_cn_san_handshake_acceptance_rejections_and_ipv6() {
     )
     .await
     {
-        let v6_addr = v6_listener.local_addr();
-        let v6_accept = tokio::spawn(async move { v6_listener.accept().await });
-        let v6_client = connect_at(
-            v6_addr,
-            &identity("n2@[::1]", HandshakeRole::Initiator),
-            &NodeName::parse("n1@[::1]").unwrap(),
-            "v6-cookie",
-            &QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap(),
-        )
-        .await
-        .expect("IPv6 QUIC mTLS connect must succeed");
-        let v6_server = v6_accept.await.unwrap().expect("IPv6 accept");
-        assert_eq!(v6_client.peer().name.as_str(), "n1@[::1]");
-        v6_client.close().await.unwrap();
-        v6_server.close().await.unwrap();
+        Ok(mut v6_listener) => {
+            let v6_addr = v6_listener.local_addr();
+            let v6_accept = tokio::spawn(async move { v6_listener.accept().await });
+            let v6_client = connect_at(
+                v6_addr,
+                &identity("n2@[::1]", HandshakeRole::Initiator),
+                &NodeName::parse("n1@[::1]").unwrap(),
+                "v6-cookie",
+                &QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap(),
+            )
+            .await
+            .expect("IPv6 QUIC mTLS connect must succeed");
+            let v6_server = v6_accept.await.unwrap().expect("IPv6 accept");
+            assert_eq!(v6_client.peer().name.as_str(), "n1@[::1]");
+            v6_client.close().await.unwrap();
+            v6_server.close().await.unwrap();
+        }
+        Err(QuicDistError::EndpointBind { source, .. })
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            eprintln!("skipping IPv6 leg: no IPv6 loopback on this host ({source})");
+        }
+        Err(other) => panic!("IPv6 QUIC listener bind failed: {other}"),
     }
 }
 
@@ -805,6 +842,8 @@ async fn ephemeral_bulk_streams_preserve_same_pair_fifo_and_avoid_hol_blocking()
                 if fast_seq_received.len() == 32 && fast_done_elapsed.is_none() {
                     fast_done_elapsed = Some(start.elapsed());
                 }
+            } else {
+                panic!("unexpected SendSender destination: {to:?}");
             }
         }
     }
@@ -830,6 +869,7 @@ async fn ephemeral_bulk_streams_preserve_same_pair_fifo_and_avoid_hol_blocking()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
     use tokio::net::UdpSocket;
     use tokio::sync::Notify;
@@ -864,16 +904,22 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
     let proxy_sock_task = Arc::clone(&proxy_sock);
     let held_task = Arc::clone(&held);
     let data_held_task = Arc::clone(&data_held);
+    let relay_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let relay_failed_task = Arc::clone(&relay_failed);
     let proxy_handle = tokio::spawn(async move {
         let mut client_addr: Option<SocketAddr> = None;
         let mut buf = [0u8; 65535];
         loop {
             let Ok((n, src)) = proxy_sock_task.recv_from(&mut buf).await else {
+                relay_failed_task.store(true, Ordering::SeqCst);
                 break;
             };
             if src == real_server_addr {
-                if let Some(caddr) = client_addr {
-                    let _ = proxy_sock_task.send_to(&buf[..n], caddr).await;
+                if let Some(caddr) = client_addr
+                    && proxy_sock_task.send_to(&buf[..n], caddr).await.is_err()
+                {
+                    relay_failed_task.store(true, Ordering::SeqCst);
+                    break;
                 }
                 continue;
             }
@@ -887,7 +933,14 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
                 }
                 continue;
             }
-            let _ = proxy_sock_task.send_to(&buf[..n], real_server_addr).await;
+            if proxy_sock_task
+                .send_to(&buf[..n], real_server_addr)
+                .await
+                .is_err()
+            {
+                relay_failed_task.store(true, Ordering::SeqCst);
+                break;
+            }
         }
     });
 
@@ -951,7 +1004,13 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
         .unwrap();
 
     let mut warm = 0;
+    let warm_deadline = Instant::now() + Duration::from_secs(5);
     while warm < 2 {
+        assert!(
+            Instant::now() < warm_deadline,
+            "the lane warm-up never delivered both messages"
+        );
+        assert!(!relay_failed.load(Ordering::SeqCst), "the UDP relay failed");
         for e in server_conn
             .poll_with_timeout(Duration::from_millis(200))
             .await
@@ -997,7 +1056,7 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
             Instant::now() < deadline,
             "lane_b was not delivered while lane_a's data was withheld"
         );
-        arrivals.extend(lanes_of(&mut server_conn, &to_b).await);
+        arrivals.extend(lanes_of(&mut server_conn, &to_a, &to_b).await);
     }
     assert_eq!(
         arrivals,
@@ -1016,18 +1075,27 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
             Instant::now() < deadline,
             "lane_a was not delivered after its data was released"
         );
-        arrivals.extend(lanes_of(&mut server_conn, &to_b).await);
+        arrivals.extend(lanes_of(&mut server_conn, &to_a, &to_b).await);
     }
     assert_eq!(arrivals, ["lane_b", "lane_a"]);
 
+    assert!(
+        !relay_failed.load(Ordering::SeqCst),
+        "the UDP relay must not fail during the test"
+    );
     proxy_handle.abort();
     client_conn.close().await.unwrap();
     server_conn.close().await.unwrap();
 }
 
-/// Which lane each `SendSender` the server polls next belongs to: `lane_b`
-/// when it is addressed to `to_b`, else `lane_a`.
-async fn lanes_of(server_conn: &mut QuicDistConnection, to_b: &Pid) -> Vec<&'static str> {
+/// Which lane each `SendSender` the server polls next belongs to. Both
+/// expected endpoints are matched explicitly: a message addressed to neither
+/// is a routing or protocol failure, not the other lane.
+async fn lanes_of(
+    server_conn: &mut QuicDistConnection,
+    to_a: &Pid,
+    to_b: &Pid,
+) -> Vec<&'static str> {
     let mut lanes = Vec::new();
     for evt in server_conn
         .poll_with_timeout(Duration::from_millis(100))
@@ -1037,7 +1105,13 @@ async fn lanes_of(server_conn: &mut QuicDistConnection, to_b: &Pid) -> Vec<&'sta
         if let DistEvent::Message(msg) = evt
             && let DistMessage::SendSender { to, .. } = *msg
         {
-            lanes.push(if &to == to_b { "lane_b" } else { "lane_a" });
+            if &to == to_b {
+                lanes.push("lane_b");
+            } else if &to == to_a {
+                lanes.push("lane_a");
+            } else {
+                panic!("unexpected SendSender destination: {to:?}");
+            }
         }
     }
     lanes
@@ -1805,11 +1879,19 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
     let pki = TempPki::generate();
 
     // Helper: open a raw `quinn::Connection` to `listener`, complete Stream 0
-    // distribution handshake, and return `(quinn::Connection, QuicDistConnection)`.
+    // distribution handshake, and return
+    // `(quinn::Connection, QuicDistConnection, stream-guard handle)`. The
+    // guard keeps the raw Stream 0 halves open for the leg's duration; the
+    // caller aborts it at leg end so no detached owner outlives the test.
     async fn connect_raw_peer(
         pki: &TempPki,
         accept_opts: QuicAcceptOptions,
-    ) -> (quinn::Endpoint, quinn::Connection, QuicDistConnection) {
+    ) -> (
+        quinn::Endpoint,
+        quinn::Connection,
+        QuicDistConnection,
+        tokio::task::JoinHandle<()>,
+    ) {
         let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
         let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
         let mut listener = bind_without_epmd(
@@ -1862,25 +1944,32 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             Framing::Packet4,
         );
         csend.write_all(&init_bytes).await.unwrap();
-        let mut buf = [0u8; 4096];
-        let mut done = false;
-        while !done {
-            let n = crecv.read(&mut buf).await.unwrap().unwrap();
-            for ev in hs.feed_bytes(&buf[..n]) {
-                match ev {
-                    HandshakeEvent::WriteBytes(b) => csend.write_all(&b).await.unwrap(),
-                    HandshakeEvent::HandshakeComplete { .. } => done = true,
-                    _ => {}
+        // Bound the handshake phase: a wedged acceptor must fail the leg with
+        // a clear message instead of hanging the suite on an unbounded read.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = [0u8; 4096];
+            let mut done = false;
+            while !done {
+                let n = crecv.read(&mut buf).await.unwrap().unwrap();
+                for ev in hs.feed_bytes(&buf[..n]) {
+                    match ev {
+                        HandshakeEvent::WriteBytes(b) => csend.write_all(&b).await.unwrap(),
+                        HandshakeEvent::HandshakeComplete { .. } => done = true,
+                        _ => {}
+                    }
                 }
             }
-        }
-        // Keep `csend` open in a background guard so Stream 0 doesn't send FIN prematurely.
-        tokio::spawn(async move {
+        })
+        .await
+        .expect("raw peer handshake must complete within 5s");
+        // Keep `csend` open in a background guard so Stream 0 doesn't send FIN
+        // prematurely. The handle is returned so the owning leg aborts it.
+        let stream_guard = tokio::spawn(async move {
             let _keep = (csend, crecv);
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
         });
         let server_conn = accept_task.await.unwrap();
-        (ep, qconn, server_conn)
+        (ep, qconn, server_conn, stream_guard)
     }
 
     // 1. Mid-20B-header truncation/reset while Causal Lane 0 is parked waiting
@@ -1888,7 +1977,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
     //    and surface `DistEvent::Closed` without hanging!
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
 
         let tok = erly_dist::tokio::quic::BulkTransferToken::new(1, 1);
         let mut lane0 = qconn.open_uni().await.unwrap();
@@ -1920,6 +2009,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
             "expected Closed event after mid-header bulk reset, got {events:?}"
         );
+        stream_guard.abort();
         drop(server_conn);
     }
 
@@ -1927,7 +2017,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
     //    waits on `BulkTransferToken` must wake immediately and leave zero hung tasks!
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
 
         let tok = erly_dist::tokio::quic::BulkTransferToken::new(2, 1);
         let mut lane0 = qconn.open_uni().await.unwrap();
@@ -1956,6 +2046,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
         .expect("mid-body bulk reset must NOT wedge causal lane")
         .unwrap();
         assert!(events.iter().any(|e| matches!(e, DistEvent::Closed { .. })));
+        stream_guard.abort();
         drop(server_conn);
     }
 
@@ -2024,7 +2115,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
         let mut accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
         accept_opts.transport.bulk_threshold_bytes = 4 * 1024;
         accept_opts.transport.max_inflight_bulk_bytes = 64 * 1024;
-        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
 
         let mut enc = erly_dist::Connection::establish(
             DFlags::default()
@@ -2057,13 +2148,28 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
             "two unclaimed 40 KiB bulk streams must trip 64 KiB connection-wide budget"
         );
+        // The typed follow-up must name the byte budget: that distinguishes
+        // the cumulative-budget path from any other protocol violation that
+        // merely closes the connection. The first 40 KiB stream was under the
+        // budget (admitted), so only the second stream's admission could have
+        // tripped it.
+        let fatal = server_conn
+            .poll_with_timeout(Duration::from_millis(10))
+            .await
+            .expect_err("subsequent poll must return ProtocolViolation");
+        match &fatal {
+            QuicDistError::ProtocolViolation { reason }
+                if *reason == "inbound ephemeral bulk byte budget exceeded" => {}
+            other => panic!("expected the bulk byte budget ProtocolViolation, got {other:?}"),
+        }
+        stream_guard.abort();
     }
 
     // 5. A unidirectional stream stalled mid-header must NOT head-of-line
     //    block subsequent causal lanes from being accepted and decoded.
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
 
         let mut stalled = qconn.open_uni().await.unwrap();
         stalled.write_all(&[0x01]).await.unwrap();
@@ -2091,6 +2197,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             events.iter().any(|e| matches!(e, DistEvent::Message(_))),
             "expected Message event despite stalled peer uni header, got {events:?}"
         );
+        stream_guard.abort();
         drop((stalled, lane0, server_conn));
     }
 
@@ -2098,7 +2205,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
     //    ProtocolViolation instead of silently abandoning the partial frame.
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
 
         let mut lane0 = qconn.open_uni().await.unwrap();
         lane0
@@ -2123,6 +2230,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             matches!(fatal, QuicDistError::ProtocolViolation { .. }),
             "expected ProtocolViolation, got {fatal:?}"
         );
+        stream_guard.abort();
     }
 
     // 6b. Clean EOF after a complete `DIST_FRAG_HEADER` (with `buf` drained
@@ -2131,7 +2239,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
     //     the half-reassembled message.
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
 
         let mut enc = erly_dist::Connection::establish(DFlags::default(), 1, 1);
         let fragmented = enc
@@ -2170,13 +2278,14 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             matches!(fatal, QuicDistError::ProtocolViolation { .. }),
             "expected ProtocolViolation, got {fatal:?}"
         );
+        stream_guard.abort();
     }
 
     // 7. Trailing bytes after the single frame on an ephemeral bulk stream are
     //    rejected with ProtocolViolation before committing to rendezvous.
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
 
         let tok = erly_dist::tokio::quic::BulkTransferToken::new(77, 1);
         let mut enc = erly_dist::Connection::establish(
@@ -2216,6 +2325,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             matches!(fatal, QuicDistError::ProtocolViolation { .. }),
             "expected ProtocolViolation, got {fatal:?}"
         );
+        stream_guard.abort();
     }
 }
 
