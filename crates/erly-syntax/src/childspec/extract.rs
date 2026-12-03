@@ -5,9 +5,9 @@
 //!
 //! The entry point [`extract_child_specs`] finds `init/1` in the module's
 //! `defs`, then analyses its body for the supervisor return shape
-//! `{ok, {SupFlags, ChildList}}`. When `init/1` branches (a `c_case` or
-//! `c_if`), the extractor unions specs across branches that match the shape
-//! and marks completeness `Partial` if any branch does not match.
+//! `{ok, {SupFlags, ChildList}}`. When `init/1` branches (a `c_case`), the
+//! extractor unions specs across branches that match the shape and marks
+//! completeness `Partial` if any non-failure branch does not match.
 //!
 //! ## Let-binding resolution
 //!
@@ -281,7 +281,24 @@ impl ExtractCtx {
                         // The static extractor cannot evaluate guards, so it
                         // conservatively surfaces all reachable return shapes
                         // regardless of whether a runtime guard would fire.
+                        // found_sup_shape is tracked per branch: cleared
+                        // before the body and OR-ed back afterwards, so a
+                        // branch is judged on its own outcome rather than an
+                        // earlier branch's match.
+                        let matched_before = self.found_sup_shape;
+                        self.found_sup_shape = false;
                         self.analyse_with_env(body, env);
+                        let branch_matched = self.found_sup_shape;
+                        self.found_sup_shape = matched_before || branch_matched;
+                        if !branch_matched {
+                            // This non-failure branch never matched the
+                            // supervisor return shape; per the published
+                            // contract it is classified partial, not silently
+                            // ignored.
+                            self.mark_partial(
+                                "branch does not match the supervisor return shape",
+                            );
+                        }
                         for (name, old) in saved.into_iter().rev() {
                             restore_binding(env, name, old);
                         }
@@ -1945,5 +1962,86 @@ mod tests {
             "shadowed clause variable must not resolve to outer let binding, got {:?}",
             ctx.specs
         );
+    }
+
+    fn clause_with(body: Cerl) -> Cerl {
+        Cerl::Clause(CClause {
+            anno: Vec::new(),
+            pats: vec![],
+            guard: Box::new(lit_atom("true")),
+            body: Box::new(body),
+        })
+    }
+
+    #[test]
+    fn case_with_one_non_matching_branch_is_partial() {
+        // Branch 1 returns the supervisor shape; branch 2 returns
+        // `{error, Reason}`. The published contract classifies a
+        // non-matching branch as partial.
+        let case_expr = Cerl::Case(CCase {
+            anno: Vec::new(),
+            arg: Box::new(ssa_var("Arg")),
+            clauses: vec![
+                clause_with(literal_supervisor_return(Term::Nil)),
+                clause_with(lit_term(Term::Tuple(vec![
+                    Term::Atom(Atom::known("error")),
+                    Term::Atom(Atom::known("reason")),
+                ]))),
+            ],
+        });
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&case_expr);
+
+        assert!(ctx.found_sup_shape);
+        assert_eq!(
+            ctx.completeness,
+            Completeness::Partial("branch does not match the supervisor return shape")
+        );
+    }
+
+    #[test]
+    fn case_with_only_matching_branches_stays_complete() {
+        let case_expr = Cerl::Case(CCase {
+            anno: Vec::new(),
+            arg: Box::new(ssa_var("Arg")),
+            clauses: vec![
+                clause_with(literal_supervisor_return(Term::Nil)),
+                clause_with(literal_supervisor_return(proper_term_list(vec![
+                    child_map("a"),
+                ]))),
+            ],
+        });
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&case_expr);
+
+        assert!(ctx.found_sup_shape);
+        assert_eq!(ctx.completeness, Completeness::Complete);
+        assert_eq!(ctx.specs.len(), 1);
+    }
+
+    #[test]
+    fn gen_server_shape_branch_keeps_result_none() {
+        // A case whose branches all return non-supervisor shapes finds
+        // no supervisor at all: extract_child_specs returns None even
+        // though completeness recorded partial branches.
+        let case_expr = Cerl::Case(CCase {
+            anno: Vec::new(),
+            arg: Box::new(ssa_var("Arg")),
+            clauses: vec![
+                clause_with(lit_term(Term::Tuple(vec![
+                    Term::Atom(Atom::known("ok")),
+                    Term::Atom(Atom::known("state")),
+                ]))),
+                clause_with(lit_term(Term::Tuple(vec![
+                    Term::Atom(Atom::known("error")),
+                    Term::Atom(Atom::known("reason")),
+                ]))),
+            ],
+        });
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&case_expr);
+
+        assert!(!ctx.found_sup_shape);
+        assert!(ctx.specs.is_empty());
     }
 }
