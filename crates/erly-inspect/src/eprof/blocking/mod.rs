@@ -115,7 +115,7 @@ pub use crate::deps::erly_erldist_blocking::Adapter;
 pub use client::{ANALYZE_RPC_TIMEOUT, EprofClient};
 #[cfg(feature = "blocking")]
 pub use error::EprofClientError;
-pub use scope::{EprofPattern, EprofScope, PatternArity, PatternPart};
+pub use scope::{EprofPattern, EprofScope, PatternArity, PatternPart, pattern_prefix_violation};
 
 // Re-export erly-eprof public types so callers get the full typed
 // output without needing a direct dep on erly-eprof.

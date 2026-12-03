@@ -129,6 +129,15 @@ pub enum EprofClientError {
     #[error("invalid window for sample: {0}")]
     InvalidWindow(&'static str),
 
+    /// Caller passed an [`EprofPattern`](crate::eprof::blocking::EprofPattern)
+    /// OTP's `trace_pattern` rejects: a specified component after a
+    /// wildcard. The peer would reject it inside the eprof server after it
+    /// has already changed tracing state, so the client refuses it before
+    /// any RPC. Validated client-side; the static reason names the
+    /// violated prefix rule.
+    #[error("invalid trace pattern: {0}")]
+    InvalidPattern(&'static str),
+
     /// Spawn was not negotiated for this connection but an erpc call
     /// was attempted.
     #[error("spawn flag not negotiated: {0}")]

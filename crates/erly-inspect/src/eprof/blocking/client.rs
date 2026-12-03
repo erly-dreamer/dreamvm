@@ -14,13 +14,13 @@ use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::eprof::blocking::error::EprofClientError;
-use crate::eprof::blocking::scope::{EprofPattern, EprofScope};
 use crate::eprof::blocking::wire::{
     RpcEnvelope, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
     encode_eprof_start_call, encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call,
     encode_sleep_call, encode_start_profiling_call, encode_start_profiling_pids_call,
     encode_stop_profiling_call,
 };
+use crate::eprof::blocking::{EprofPattern, EprofScope, pattern_prefix_violation};
 
 /// Safe-default per-call timeout for `eprof:stop_profiling/0` and
 /// `eprof:analyze/2`.
@@ -337,6 +337,11 @@ impl<A: Adapter> EprofClient<A> {
         scope: &EprofScope,
         pattern: &EprofPattern,
     ) -> Result<(), EprofClientError> {
+        // Refuse a pattern OTP would reject inside the eprof server after
+        // it changed tracing state; nothing is sent.
+        if let Some(reason) = pattern_prefix_violation(pattern) {
+            return Err(EprofClientError::InvalidPattern(reason));
+        }
         // OTP's start_profiling/3 calls start_internal() before the gen_server
         // call (eprof.erl:375-377).  start_internal() treats already_started as
         // success (eprof.erl:798-803), making the public API self-healing.
@@ -597,6 +602,11 @@ impl<A: Adapter> EprofClient<A> {
             return Err(EprofClientError::InvalidWindow(
                 "sample requires a non-zero window",
             ));
+        }
+        // Refuse a pattern OTP would reject inside the eprof server after
+        // it changed tracing state; nothing is sent.
+        if let Some(reason) = pattern_prefix_violation(pattern) {
+            return Err(EprofClientError::InvalidPattern(reason));
         }
 
         // Step 1: ensure gen_server is running. The disposition decides

@@ -179,3 +179,28 @@ impl EprofPattern {
         }
     }
 }
+
+/// OTP's `trace_pattern` constraint, checked before any RPC.
+///
+/// The peer accepts a *specified prefix* followed by wildcard components
+/// (`{M,'_','_'}`, `{M,F,'_'}`, `{M,F,A}`, `{'_','_','_'}`) and rejects a
+/// specified component after a wildcard with `badarg`. The rejection fires
+/// inside the eprof server *after* it has already changed tracing state
+/// (`eprof.erl` forwards the pattern to `trace_pattern` from its profiling
+/// setup), so the clients refuse such patterns before sending anything.
+///
+/// Returns the static reason when `pattern` violates the prefix rule.
+pub fn pattern_prefix_violation(pattern: &EprofPattern) -> Option<&'static str> {
+    match (&pattern.module, &pattern.function, &pattern.arity) {
+        (PatternPart::Any, PatternPart::Atom(_), _) => {
+            Some("function specified with a wildcard module")
+        }
+        (PatternPart::Any, _, PatternArity::Exact(_)) => {
+            Some("arity specified with a wildcard module")
+        }
+        (_, PatternPart::Any, PatternArity::Exact(_)) => {
+            Some("arity specified with a wildcard function")
+        }
+        _ => None,
+    }
+}

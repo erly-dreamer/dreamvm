@@ -1448,3 +1448,31 @@ async fn sample_refused_profile_does_not_stop_a_foreign_server() {
             .collect::<Vec<_>>()
     );
 }
+
+/// A pattern OTP's `trace_pattern` rejects (specified component after a
+/// wildcard) is refused client-side before any RPC: the peer would only
+/// reject it inside the eprof server after changing tracing state.
+#[tokio::test]
+async fn start_profiling_rejects_wildcard_prefix_pattern_without_sending() {
+    use erly_inspect::eprof::tokio::{PatternArity, PatternPart};
+
+    let (live, sent) = build_live_with_sent(vec![]);
+    let pattern = EprofPattern {
+        module: PatternPart::Any,
+        function: PatternPart::Atom(Atom::known("f")),
+        arity: PatternArity::Exact(1),
+    };
+    let err = live
+        .start_profiling(&EprofScope::Empty, &pattern)
+        .await
+        .expect_err("a wildcard-prefix pattern must be rejected");
+    assert!(
+        matches!(err, EprofTokioClientError::InvalidPattern(_)),
+        "expected InvalidPattern, got {err:?}"
+    );
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        0,
+        "a rejected pattern must not reach the wire"
+    );
+}

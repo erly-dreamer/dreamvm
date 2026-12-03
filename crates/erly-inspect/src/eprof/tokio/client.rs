@@ -13,7 +13,7 @@ use crate::eprof::blocking::_internals::{
     encode_sleep_call, encode_start_profiling_call, encode_start_profiling_pids_call,
     encode_stop_profiling_call, sample_sleep_timeout,
 };
-use crate::eprof::blocking::{EprofPattern, EprofScope};
+use crate::eprof::blocking::{EprofPattern, EprofScope, pattern_prefix_violation};
 use crate::file::encode_read_file_call;
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid};
@@ -340,6 +340,11 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         scope: &EprofScope,
         pattern: &EprofPattern,
     ) -> Result<(), EprofTokioClientError> {
+        // Refuse a pattern OTP would reject inside the eprof server after
+        // it changed tracing state; nothing is sent.
+        if let Some(reason) = pattern_prefix_violation(pattern) {
+            return Err(EprofTokioClientError::InvalidPattern(reason));
+        }
         // OTP's start_profiling/3 calls start_internal() first (eprof.erl:375-377).
         let start_reply = self.0.run_rpc(encode_eprof_start_call()).await?;
         extract_start_reply(start_reply)?;
@@ -579,6 +584,11 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             return Err(EprofTokioClientError::InvalidWindow(
                 "sample requires a non-zero window",
             ));
+        }
+        // Refuse a pattern OTP would reject inside the eprof server after
+        // it changed tracing state; nothing is sent.
+        if let Some(reason) = pattern_prefix_violation(pattern) {
+            return Err(EprofTokioClientError::InvalidPattern(reason));
         }
 
         // Step 1: ensure gen_server is running. The disposition decides
