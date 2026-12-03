@@ -2687,30 +2687,38 @@ fn into_connection_with_remainder_returns_err_when_incomplete() {
 
 /// The local side also requires expand_mandatory_25_flag before the AND.
 ///
-/// When the local side advertises DFLAG_MANDATORY_25_DIGEST but not the
-/// individual mandatory-25 flags (e.g. DFLAG_EXTENDED_REFERENCES = 0x04),
-/// AND the peer sends those individual bits explicitly (without the digest
-/// shorthand), the AND drops the individual bits from the negotiated set
-/// because they are absent from the un-expanded local word.
-///
-/// OTP's DFLAG_DIST_DEFAULT includes the individual bits directly so the
-/// asymmetry never appears there. erly's DFlags::default() sets the digest
-/// shorthand but not all individual flags (e.g. DFLAG_EXTENDED_REFERENCES
-/// = 0x04), so the expansion must be applied to the local side too.
+/// The local (initiator) mask below sets `DFLAG_MANDATORY_25_DIGEST` but
+/// explicitly clears two of the individual mandatory-25 flags
+/// (`EXTENDED_REFERENCES`, `FUN_TAGS`) -- a word that only the expansion can
+/// normalise. The peer sends those individual bits explicitly, without the
+/// digest shorthand, so peer-side expansion has no effect on them: their
+/// presence in the negotiated set can only come from expanding the LOCAL
+/// word before the intersection.
 ///
 /// Fail-when-reverted: if only peer bits are expanded in negotiated_flags(),
-/// the individual bits sent by the peer that are absent from the local raw word
-/// are AND-ed away. This test detects that by checking DFLAG_EXTENDED_REFERENCES
-/// (0x04) is present -- it is NOT in DFlags::default() but IS in the expansion
-/// of Mandatory25Digest (dist.h:DFLAG_DIST_MANDATORY_25 includes 0x04).
+/// the peer's explicit bits are AND-ed away by the un-expanded local word and
+/// both asserts fail.
 #[test]
 fn expand_mandatory_25_applied_to_local_side_before_intersection() {
     let cookie = "localexpandcookie";
 
-    // Local (initiator) uses DFlags::default() which sets Mandatory25Digest
-    // but does NOT explicitly set DFLAG_EXTENDED_REFERENCES (0x04) or
-    // DFLAG_FUN_TAGS (0x10).
-    let local_id = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let local_flags = DFlags::default()
+        .clear(DFlag::ExtendedReferences)
+        .clear(DFlag::FunTags);
+    assert!(
+        local_flags.contains(DFlag::Mandatory25Digest),
+        "premise: the local mask must keep the digest shorthand for the expansion to act on"
+    );
+    assert!(
+        !local_flags.contains(DFlag::ExtendedReferences) && !local_flags.contains(DFlag::FunTags),
+        "premise: the individual bits must be absent from the un-expanded local word"
+    );
+    let local_id = HandshakeIdentity::new(
+        NodeName::parse("local@host").expect("valid node name"),
+        1,
+        HandshakeRole::Initiator,
+        local_flags,
+    );
 
     // Peer (acceptor) sends the individual mandatory-25 flags explicitly,
     // without the digest shorthand.  This simulates an OTP-23/24 peer that
@@ -2768,7 +2776,7 @@ fn expand_mandatory_25_applied_to_local_side_before_intersection() {
     assert!(
         negotiated.bits() & EXTENDED_REFERENCES != 0,
         "DFLAG_EXTENDED_REFERENCES (0x04) must be in the negotiated set: \
-         local has Mandatory25Digest (which implies it), peer sends it explicitly; \
+         absent from the raw local word, so only local-side expansion recovers it; \
          negotiated = {negotiated:?}"
     );
     assert!(
@@ -3178,7 +3186,8 @@ fn up_pending_full_handshake_round_trip_true_reply() {
 fn mark_up_pending_after_feed_bytes_is_no_op() {
     let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
     let cookie = "c";
-    let mut hs = Handshake::with_accept_challenge(local, cookie, 1);
+    let acc_challenge: u32 = 1;
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acc_challenge);
 
     // Feed the send_name first (state advances to AwaitingChallengeReply).
     let send_name = build_send_name(DFlags::default().bits(), 1, "init@host");
@@ -3192,6 +3201,24 @@ fn mark_up_pending_after_feed_bytes_is_no_op() {
         matches!(hs.state(), HandshakeState::AwaitingChallengeReply),
         "mark_up_pending after feed_bytes must not change state; got {:?}",
         hs.state()
+    );
+
+    // The guarded MODE, not only the state, must be unchanged: the late
+    // marker must not switch the challenge_reply handling onto the up_pending
+    // path. Feeding a valid challenge_reply therefore completes the handshake
+    // directly -- no WaitPending pause, no AwaitingPendingResolution.
+    let digest = test_digest(cookie, acc_challenge);
+    let events = hs.feed_bytes(&build_challenge_reply(0x1122_3344, &digest));
+    assert!(
+        matches!(hs.state(), HandshakeState::Complete),
+        "the acceptor must complete directly on challenge_reply; got {:?}",
+        hs.state()
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::WaitPending { .. })),
+        "the late mark_up_pending must not have armed the up_pending mode; got {events:?}"
     );
 }
 
@@ -3613,11 +3640,18 @@ fn dynamic_initiator_recv_status_nok_is_rejected_by_dynamic_guard() {
         HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
     let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 0, 42);
     let events = hs.feed_bytes(&build_status(b"nok"));
+    // The guard runs before the per-status arms, so the typed failure is the
+    // guard's DynamicStatusUnexpected carrying the received status, not the
+    // ordinary PeerStatusNok the plain initiator would get.
     assert!(
-        matches!(hs.state(), HandshakeState::Failed(_)),
-        "dynamic initiator with 'nok' must fail"
+        matches!(
+            hs.state(),
+            HandshakeState::Failed(DistError::DynamicStatusUnexpected { stat })
+                if stat == b"nok"
+        ),
+        "dynamic initiator with 'nok' must fail with DynamicStatusUnexpected(nok); got {:?}",
+        hs.state()
     );
-    // Must emit a Closed event (either DynamicStatusUnexpected or PeerStatusNok path).
     assert!(
         events
             .iter()

@@ -311,9 +311,16 @@ fn gave_up_after_max_attempts() {
     pool.add_peer(n.clone());
 
     let events = wait_for_event(&mut pool, is_gave_up, BUDGET);
-    assert!(
-        events.iter().any(is_gave_up),
-        "expected ReconnectGaveUp; got {events:?}"
+    let attempts = events
+        .iter()
+        .find_map(|e| match e {
+            PoolEvent::ReconnectGaveUp { attempts, .. } => Some(*attempts),
+            _ => None,
+        })
+        .expect("expected ReconnectGaveUp; got {events:?}");
+    assert_eq!(
+        attempts, 2,
+        "the give-up must report the configured attempt count; got {events:?}"
     );
 
     let peers = pool.peers();
@@ -337,16 +344,20 @@ fn peer_down_on_closed_adapter() {
     let n = node("closing@127.0.0.1");
     pool.add_peer(n.clone());
 
-    // Wait until we see PeerDown or ReconnectGaveUp (the worker may emit both
-    // but depending on timing the second wait_for_event may miss PeerDown if
-    // already drained). Accumulate all events until we see a down indicator.
-    let events = wait_for_event(&mut pool, |e| is_peer_down(e) || is_gave_up(e), BUDGET);
-    // Either a PeerDown or a ReconnectGaveUp proves the closing adapter was
-    // detected as dead; the latter implies the former in the event sequence.
-    let saw_down_indicator = events.iter().any(|e| is_peer_down(e) || is_gave_up(e));
+    let events = wait_for_event(&mut pool, is_peer_down, BUDGET);
+    // The named contract is the PeerDown event itself, carrying the
+    // transport-teardown reason (`Closed`): the adapter's `closing()` closes
+    // the connection, which is not a tick timeout and not an adapter error.
+    let down = events
+        .iter()
+        .find_map(|e| match e {
+            PoolEvent::PeerDown { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected PeerDown after adapter close; got {events:?}"));
     assert!(
-        saw_down_indicator,
-        "expected PeerDown or ReconnectGaveUp after adapter close; got {events:?}"
+        matches!(down, PeerDownReason::Closed),
+        "a closing adapter must report the transport-teardown reason; got {down:?}"
     );
 }
 
@@ -771,8 +782,14 @@ fn remove_peer_non_up_no_event() {
     );
     let n = node("rm_fail@127.0.0.1");
     pool.add_peer(n.clone());
-    // Wait for the Failed state (no Up reached).
-    wait_for_event(&mut pool, is_gave_up, BUDGET);
+    // Wait for the Failed state (no Up reached): the give-up event is the
+    // evidence the peer is terminal before the removal, so the negative
+    // assertion below cannot pass vacuously on a peer that never connected.
+    let events = wait_for_event(&mut pool, is_gave_up, BUDGET);
+    assert!(
+        events.iter().any(is_gave_up),
+        "the peer must fail before the removal; got {events:?}"
+    );
 
     let pre_events = pool.poll_events(Duration::ZERO);
     pool.remove_peer(&n);

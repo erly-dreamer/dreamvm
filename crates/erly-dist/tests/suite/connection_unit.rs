@@ -130,7 +130,18 @@ fn make_test_identity(name: &str, creation: u32, role: HandshakeRole) -> Handsha
 ///
 /// Returns the initiator-side Connection; both sides use the default flags.
 fn make_connection_via_handshake() -> Connection {
-    let init_id = make_test_identity("a@localhost", 1, HandshakeRole::Initiator);
+    make_connection_via_handshake_with(DFlags::default())
+}
+
+/// Like [`make_connection_via_handshake`], but the initiator side advertises
+/// `init_flags` instead of the default word.
+fn make_connection_via_handshake_with(init_flags: DFlags) -> Connection {
+    let init_id = HandshakeIdentity::new(
+        NodeName::parse("a@localhost").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        init_flags,
+    );
     let peer_name = NodeName::parse("b@localhost").expect("valid");
     let cookie = "testcookie";
 
@@ -1959,20 +1970,29 @@ fn passthrough_tag_accepted() {
 
 #[test]
 fn connection_negotiated_flags() {
-    use erly_dist::expand_mandatory_25_flag;
+    // Both sides use DFlags::default(), which already carries the digest
+    // shorthand AND every individual mandatory-25 bit, so the negotiated set
+    // is exactly the default word (expansion is a no-op on this shape).
     let conn = make_connection_via_handshake();
-    // Both sides use DFlags::default(), which sets Mandatory25Digest.
-    // negotiated_flags() expands both sides before AND, so the negotiated set
-    // includes the individual mandatory-25 bits (e.g. DFLAG_EXTENDED_REFERENCES
-    // = 0x04) that are implied by the digest shorthand even though they are
-    // absent from the raw DFlags::default() word.
-    let flags = conn.negotiated_flags();
-    let expected_bits = expand_mandatory_25_flag(DFlags::default().bits())
-        & expand_mandatory_25_flag(DFlags::default().bits());
     assert_eq!(
-        flags.bits(),
-        expected_bits,
-        "negotiated flags must equal expand(default) AND expand(default)"
+        conn.negotiated_flags().bits(),
+        DFlags::default().bits(),
+        "negotiated flags must equal default AND default"
+    );
+
+    // Unequal premise for the expansion ordering: the initiator word keeps
+    // the digest shorthand but clears DFLAG_EXTENDED_REFERENCES. Only
+    // expanding the LOCAL operand before the AND can put that bit back, so
+    // its presence pins expansion on both operands, not just the peer's.
+    let local_flags = DFlags::default().clear(DFlag::ExtendedReferences);
+    assert!(!local_flags.contains(DFlag::ExtendedReferences));
+    assert!(local_flags.contains(DFlag::Mandatory25Digest));
+    let conn = make_connection_via_handshake_with(local_flags);
+    assert!(
+        conn.negotiated_flags().contains(DFlag::ExtendedReferences),
+        "the digest shorthand must recover the cleared individual bit via \
+         local-side expansion; got {:?}",
+        conn.negotiated_flags()
     );
 }
 
@@ -2119,8 +2139,9 @@ fn send_tt_round_trip() {
         } => {
             assert_eq!(to, &pid);
             assert_eq!(m, &message);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token should be Some for op 12"
             );
             assert_eq!(trace_token.as_ref().unwrap(), &token);
@@ -2147,8 +2168,9 @@ fn send_tt_round_trip() {
         } => {
             assert_eq!(to, &pid);
             assert_eq!(m, &message);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token preserved after round-trip"
             );
         }
@@ -2187,8 +2209,9 @@ fn exit_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token should be Some for op 13"
             );
         }
@@ -2217,8 +2240,9 @@ fn exit_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token preserved after round-trip"
             );
         }
@@ -2256,8 +2280,9 @@ fn reg_send_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to_name);
             assert_eq!(m, &message);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token should be Some for op 16"
             );
         }
@@ -2286,8 +2311,9 @@ fn reg_send_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to_name);
             assert_eq!(m, &message);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token preserved after round-trip"
             );
         }
@@ -2326,8 +2352,9 @@ fn exit2_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token should be Some for op 18"
             );
         }
@@ -2356,8 +2383,9 @@ fn exit2_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token preserved after round-trip"
             );
         }
@@ -2394,8 +2422,9 @@ fn send_sender_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(m, &message);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token should be Some for op 23"
             );
         }
@@ -2424,8 +2453,9 @@ fn send_sender_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(m, &message);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token preserved after round-trip"
             );
         }
@@ -2462,8 +2492,9 @@ fn payload_exit_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token should be Some for op 25"
             );
         }
@@ -2492,8 +2523,9 @@ fn payload_exit_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token preserved after round-trip"
             );
         }
@@ -2530,8 +2562,9 @@ fn payload_exit2_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token should be Some for op 27"
             );
         }
@@ -2560,8 +2593,9 @@ fn payload_exit2_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token preserved after round-trip"
             );
         }
@@ -2598,8 +2632,9 @@ fn alias_send_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(a, &alias);
             assert_eq!(m, &message);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token should be Some for op 34"
             );
         }
@@ -2628,8 +2663,9 @@ fn alias_send_tt_round_trip() {
             assert_eq!(f, &from);
             assert_eq!(a, &alias);
             assert_eq!(m, &message);
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token preserved after round-trip"
             );
         }
@@ -2971,9 +3007,9 @@ fn spawn_request_decode_op29() {
             module: m,
             function: f,
             arity: a,
+            arg_list: args,
             options,
             trace_token,
-            ..
         } => {
             assert_eq!(request_id, &ref_id);
             assert_eq!(from, &pid_from);
@@ -2981,6 +3017,7 @@ fn spawn_request_decode_op29() {
             assert_eq!(m, &module);
             assert_eq!(f, &function);
             assert_eq!(*a, arity);
+            assert_eq!(args, &arg_list, "the argument payload must decode intact");
             let options = options.options().expect("proper opts list");
             assert_eq!(options.len(), 1);
             assert!(matches!(options[0], SpawnOption::Link));
@@ -3105,7 +3142,7 @@ fn spawn_reply_tt_decode_op32() {
         Term::Pid(pid_to.clone()),
         Term::SmallInteger(0),
         Term::Pid(pid_result.clone()),
-        token,
+        token.clone(),
     ]);
     let frame = make_frame(&ctrl, None);
     let mut conn = make_spawn_connection();
@@ -3114,8 +3151,9 @@ fn spawn_reply_tt_decode_op32() {
     assert_eq!(events.len(), 1);
     match msg_of(&events[0]) {
         DistMessage::SpawnReply { trace_token, .. } => {
-            assert!(
-                trace_token.is_some(),
+            assert_eq!(
+                trace_token.as_ref().unwrap(),
+                &token,
                 "trace_token should be Some for op 32"
             );
         }
@@ -3162,9 +3200,9 @@ fn spawn_request_round_trip() {
             module: m,
             function: f,
             arity: a,
+            arg_list: args,
             options,
             trace_token,
-            ..
         } => {
             assert_eq!(request_id, &ref_id);
             assert_eq!(from, &pid_from);
@@ -3172,6 +3210,7 @@ fn spawn_request_round_trip() {
             assert_eq!(m, &module);
             assert_eq!(f, &function);
             assert_eq!(*a, arity);
+            assert_eq!(args, &arg_list, "the argument payload must round-trip");
             let options = options.options().expect("proper opts list");
             assert_eq!(options.len(), 2);
             assert!(matches!(options[0], SpawnOption::Link));
@@ -6189,21 +6228,40 @@ fn frame_length_exceeds_cap_rejects_oversize_declaration() {
 /// (connection.rs:619, 647, 692, 707). It is unreachable from well-formed
 /// Erlang terms in practice; this test only pins the variant identity and
 /// `Display` text so a renaming or field-shape change is caught.
+///
+/// The over-cap value only exists on targets whose `usize` is wider than the
+/// 4-byte prefix (64-bit); on a 32-bit `usize` every frame length is already
+/// representable, so the narrower target pins the Display text with an
+/// in-range value.
 #[test]
 fn frame_too_large_variant_shape() {
     use erly_dist::DistError;
 
-    let err = DistError::FrameTooLarge {
-        len: (u32::MAX as usize) + 1,
-    };
-    assert!(
-        err.to_string().contains("u32::MAX length-prefix capacity"),
-        "Display must explain the length-prefix bound; got {err}"
-    );
-    match err {
-        DistError::FrameTooLarge { len } => {
-            assert_eq!(len, (u32::MAX as usize) + 1);
+    #[cfg(target_pointer_width = "64")]
+    {
+        let err = DistError::FrameTooLarge {
+            len: (u32::MAX as usize) + 1,
+        };
+        assert!(
+            err.to_string().contains("u32::MAX length-prefix capacity"),
+            "Display must explain the length-prefix bound; got {err}"
+        );
+        match err {
+            DistError::FrameTooLarge { len } => {
+                assert_eq!(len, (u32::MAX as usize) + 1);
+            }
+            other => panic!("expected FrameTooLarge; got {other:?}"),
         }
-        other => panic!("expected FrameTooLarge; got {other:?}"),
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        let err = DistError::FrameTooLarge {
+            len: u32::MAX as usize,
+        };
+        assert!(
+            err.to_string().contains("u32::MAX length-prefix capacity"),
+            "Display must explain the length-prefix bound; got {err}"
+        );
     }
 }
