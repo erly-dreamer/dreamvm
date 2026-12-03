@@ -134,6 +134,27 @@ fn decode_path() {
     );
 }
 
+/// OTP's `init:fix_path/2` accepts atom path entries and converts them
+/// with `atom_to_list/1`, so a boot producer may legitimately hand the
+/// decoder an atom where a string is conventional.
+#[test]
+fn decode_path_accepts_atom_entries_like_otp_init() {
+    let insts = vec![Term::Tuple(vec![
+        atom_term("path"),
+        list_term(vec![atom_term("kernel"), str_term("$ROOT/lib/kernel/ebin")]),
+    ])];
+    let term = script_term("test", "1.0", insts);
+    let script = from_term(term).unwrap();
+
+    assert_eq!(
+        script.instructions,
+        vec![Instruction::Path(vec![
+            "kernel".to_string(),
+            "$ROOT/lib/kernel/ebin".to_string(),
+        ])]
+    );
+}
+
 #[test]
 fn decode_prim_load() {
     let insts = vec![Term::Tuple(vec![

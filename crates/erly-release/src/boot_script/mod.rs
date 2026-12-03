@@ -139,6 +139,10 @@ pub fn from_term(term: erly_etf::Term) -> Result<BootScript, BootScriptError> {
 ///
 /// Byte-level identity with OTP-generated `.boot` files is not guaranteed;
 /// structural round-trip (`parse_bytes(encode_bytes(s)) == Ok(s)`) is.
+/// One normalization applies: ETF carries no zero-byte bit-binary form
+/// (OTP has rejected `BIT_BINARY_EXT` with no data since 29.0.5), so an
+/// empty `Term::BitBinary` encodes as a plain binary and re-parses as
+/// `Term::Binary` with the same byte content.
 pub fn encode_bytes(script: &BootScript) -> Vec<u8> {
     encoding::encode_bytes(script)
 }

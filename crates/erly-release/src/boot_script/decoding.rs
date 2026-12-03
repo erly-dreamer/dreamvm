@@ -182,11 +182,17 @@ fn decode_path(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
 
     let paths = items
         .into_iter()
-        .map(|item| {
-            extract_string(&item).ok_or_else(|| BootScriptError::InstructionShape {
+        .map(|item| match &item {
+            // OTP's `init:fix_path/2` accepts atom path entries and
+            // converts them with `atom_to_list/1` (erts `init.erl`),
+            // so a boot producer may hand us an atom where a string is
+            // conventional. Normalize to the string form at this
+            // boundary, exactly as OTP does.
+            Term::Atom(a) => Ok(a.as_str().to_owned()),
+            other => extract_string(other).ok_or_else(|| BootScriptError::InstructionShape {
                 tag: "path",
-                got: describe_term(&item),
-            })
+                got: describe_term(other),
+            }),
         })
         .collect::<Result<Vec<String>, BootScriptError>>()?;
 
