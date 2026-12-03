@@ -368,16 +368,16 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// analysis, so cancellation has two phases:
     ///
     /// - Dropped *before* the stop is submitted (during the start reply,
-    ///   the sleep, or the analysis): the stop never leaves the wire and
-    ///   the sample's breakpoints and counters stay installed on the
-    ///   peer. Recover with [`stop_scoped`](CprofTokioClient::stop_scoped)
-    ///   (or [`stop`](CprofTokioClient::stop) for `All`) using the same
+    ///   the sleep, or the analysis): the stop never leaves this caller
+    ///   and is skipped, so the scope's teardown does not happen. Recover
+    ///   with [`stop_scoped`](CprofTokioClient::stop_scoped) (or
+    ///   [`stop`](CprofTokioClient::stop) for `All`) using the same
     ///   scope.
     /// - Dropped *after* the stop was submitted but before its reply was
-    ///   awaited: the teardown request already reached the peer and will
-    ///   run, but this call cannot confirm it. The scope's state is
-    ///   unconfirmed; look at the peer (or issue the scoped stop again,
-    ///   which is idempotent) to resolve it.
+    ///   awaited: the driver may still discard a queued request or lose
+    ///   the in-flight one, so the stop's outcome is unconfirmed. The
+    ///   peer's state is unknown to this call; resolve it with a fresh
+    ///   look (or issue the scoped stop again, which is idempotent).
     ///
     /// Keep the future alive to completion when the teardown outcome must
     /// be known.
