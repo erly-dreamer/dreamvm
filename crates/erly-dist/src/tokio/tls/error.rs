@@ -193,7 +193,10 @@ pub enum TlsDistTokioError {
     #[error("distribution frame decode error: {0}")]
     DecodeAfterHandshake(#[source] DistError),
 
-    /// The internal write buffer exceeded the cap.
+    /// Bytes were already queued in the write buffer when another message
+    /// was offered. The send path refuses at the `max_pending_writes_bytes`
+    /// watermark and while a prepared write is outstanding, so the count
+    /// can sit below the watermark.
     #[error("write buffer full: {pending_bytes} bytes pending")]
     WriteBufferFull {
         /// Current number of bytes queued in the write buffer.

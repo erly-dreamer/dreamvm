@@ -999,14 +999,14 @@ fn error_display_write_buffer_full() {
     let err = TlsDistBlockingError::WriteBufferFull {
         pending_bytes: 1024,
     };
-    let s = err.to_string();
-    // The message reports the pending count and infers no cause: a write
+    // The display must be exactly the cause-free pending count: a write
     // buffer is refused at the watermark cap, and on the tokio tier also
-    // while a prepared write is outstanding, so no single-cause claim is
-    // truthful for every refusal site.
-    assert!(
-        s.contains("write buffer full: 1024 bytes pending"),
-        "display must report the pending count: {s}"
+    // while a prepared write is outstanding, so no cause claim is truthful
+    // for every refusal site.
+    assert_eq!(
+        err.to_string(),
+        "write buffer full: 1024 bytes pending",
+        "display must report only the pending count"
     );
 }
 
@@ -1087,6 +1087,7 @@ fn config_error_invalid_pem_reports_parser_cause_from_loaders() {
     let ConfigError::InvalidPem { path, .. } = &err else {
         panic!("expected InvalidPem, got: {err:?}");
     };
+    assert!(err.to_string().contains("invalid PEM"));
     assert_eq!(path, &ca_path, "InvalidPem must carry the CA path");
     let source = std::error::Error::source(&err)
         .expect("InvalidPem must expose a source")
