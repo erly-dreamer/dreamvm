@@ -36,19 +36,31 @@ pub(crate) fn expect_atom(term: Term, context: &'static str) -> Result<Atom, Dbg
     }
 }
 
-/// Extract a non-negative integer as `u32` from a term.
-pub(crate) fn expect_u32(term: Term, context: &'static str) -> Result<u32, DbgiError> {
-    match &term {
-        Term::SmallInteger(n) => Ok(u32::from(*n)),
-        Term::Integer(n) if *n >= 0 => u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
-            reason: context,
-            payload: TermDescription::Integer((*n).into()),
-        }),
-        other => Err(DbgiError::UnexpectedShape {
-            reason: context,
-            payload: describe(other),
-        }),
+/// Non-negative integer value of a term, if it fits `u32`.
+///
+/// Accepts all three integer wire carriers (`SmallInteger`, `Integer`,
+/// `BigInt`), the same carrier model as [`erly_etf::term_to_u64`]
+/// narrowed to the `u32` domain. `None` for any other term shape, a
+/// negative value, or a magnitude above `u32::MAX`.
+fn term_to_u32(term: &Term) -> Option<u32> {
+    match term {
+        Term::SmallInteger(n) => Some(u32::from(*n)),
+        Term::Integer(n) => u32::try_from(*n).ok(),
+        Term::BigInt(b) => erly_etf::bigint_to_u64(b).and_then(|v| u32::try_from(v).ok()),
+        _ => None,
     }
+}
+
+/// Extract a non-negative integer that fits `u32` from a term.
+///
+/// All three integer wire carriers are accepted (see [`term_to_u32`]);
+/// any other shape, a negative value, or a magnitude above `u32::MAX`
+/// surfaces `UnexpectedShape`.
+pub(crate) fn expect_u32(term: Term, context: &'static str) -> Result<u32, DbgiError> {
+    term_to_u32(&term).ok_or(DbgiError::UnexpectedShape {
+        reason: context,
+        payload: describe(&term),
+    })
 }
 
 /// Validate borrowed binary bytes and copy them into an owned UTF-8 string.
@@ -144,8 +156,9 @@ pub(crate) fn expect_tuple(
 ///   omit it). Elixir uses 1-indexed lines; `None` is used for the
 ///   no-line-information case rather than `0`.
 /// - Returns `Err(UnexpectedShape)` when the `:line` key is present but its
-///   value is not a non-negative integer that fits in `u32`. A malformed
-///   value is not coerced to `0`.
+///   value is not a non-negative integer that fits in `u32` (across all
+///   three integer wire carriers, see [`term_to_u32`]). A malformed value
+///   is not coerced to `0`.
 pub(crate) fn meta_line(meta: &[Term]) -> Result<Option<u32>, DbgiError> {
     for entry in meta {
         if let Term::Tuple(kv) = entry
@@ -153,23 +166,12 @@ pub(crate) fn meta_line(meta: &[Term]) -> Result<Option<u32>, DbgiError> {
             && let Term::Atom(k) = &kv[0]
             && k.as_str() == "line"
         {
-            match &kv[1] {
-                Term::SmallInteger(n) => return Ok(Some(u32::from(*n))),
-                Term::Integer(n) if *n >= 0 => {
-                    return u32::try_from(*n)
-                        .map(Some)
-                        .map_err(|_| DbgiError::UnexpectedShape {
-                            reason: "meta :line value overflow",
-                            payload: TermDescription::Integer((*n).into()),
-                        });
-                }
-                other => {
-                    return Err(DbgiError::UnexpectedShape {
-                        reason: "meta :line value not a non-negative integer",
-                        payload: describe(other),
-                    });
-                }
-            }
+            return term_to_u32(&kv[1])
+                .map(Some)
+                .ok_or(DbgiError::UnexpectedShape {
+                    reason: "meta :line value not a non-negative integer that fits u32",
+                    payload: describe(&kv[1]),
+                });
         }
     }
     Ok(None)

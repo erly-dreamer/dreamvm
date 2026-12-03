@@ -1021,6 +1021,77 @@ fn meta_line_with_non_integer_value_returns_unexpected_shape() {
 }
 
 #[test]
+fn bigint_carrier_values_fit_u32_fields() {
+    // All three integer wire carriers must be accepted for u32 metadata
+    // fields, matching `erly_etf::term_to_u64`'s carrier model: a value
+    // that arrives in a `BigInt` carrier (outside the 32-bit wire forms)
+    // but fits `u32` is representable and must decode, not surface
+    // UnexpectedShape.
+    let big_five = Term::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: vec![5],
+    });
+    let def = tuple(vec![
+        tuple(vec![atom("foo"), big_five.clone()]),
+        atom("def"),
+        list(vec![tuple(vec![atom("line"), big_five])]),
+        list(vec![simple_clause(1)]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![def], vec![], atom("nil"));
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1"))
+        .expect("a fitting BigInt carrier must decode");
+    assert_eq!(dbgi.definitions[0].arity, 5);
+    assert_eq!(dbgi.definitions[0].line, Some(5));
+}
+
+#[test]
+fn bigint_carrier_above_u32_returns_unexpected_shape() {
+    // A BigInt carrier whose magnitude exceeds u32::MAX is outside the
+    // declared u32 domain and must surface UnexpectedShape.
+    let big_huge = Term::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+    });
+    let def = tuple(vec![
+        tuple(vec![atom("foo"), big_huge]),
+        atom("def"),
+        list(vec![tuple(vec![atom("line"), u32_term(1)])]),
+        list(vec![simple_clause(1)]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![def], vec![], atom("nil"));
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "a BigInt above u32::MAX must return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn negative_bigint_carrier_line_returns_unexpected_shape() {
+    // A negative BigInt carrier is outside the non-negative u32 domain and
+    // must surface UnexpectedShape rather than wrapping.
+    let big_negative = Term::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Negative,
+        digits: vec![3],
+    });
+    let def = tuple(vec![
+        tuple(vec![atom("foo"), u32_term(1)]),
+        atom("def"),
+        list(vec![tuple(vec![atom("line"), big_negative])]),
+        list(vec![simple_clause(1)]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![def], vec![], atom("nil"));
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(
+            result,
+            Err(DbgiError::UnexpectedShape { reason, .. }) if reason.contains("line")
+        ),
+        "a negative BigInt :line must return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
 fn defines_behaviour_with_non_boolean_returns_unexpected_shape() {
     // :defines_behaviour value that is not the atom :true or :false must
     // surface UnexpectedShape. Before the fix the `_ => false` arm silently

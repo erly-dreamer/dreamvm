@@ -149,13 +149,14 @@ pub struct Definition {
     pub kind: DefinitionKind,
     /// Per-clause breakdown (args, guards, body as raw terms).
     pub clauses: Vec<Clause>,
-    /// Source line of the first clause, from the clause meta.
+    /// Source line of the definition, from the definition meta (not the
+    /// per-clause meta; those lines live in [`Clause::line`]).
     ///
-    /// `None` when the clause meta does not carry a `:line` key (generated
-    /// code). Elixir uses 1-indexed lines; `None` is used rather than `0`
-    /// for the no-line case.
+    /// `None` when the definition meta does not carry a `:line` key
+    /// (generated code). Elixir uses 1-indexed lines; `None` is used
+    /// rather than `0` for the no-line case.
     pub line: Option<u32>,
-    /// Source file path, if the clause meta carried a `:file` key.
+    /// Source file path, if the definition meta carried a `:file` key.
     pub source_file: Option<String>,
 }
 

@@ -15,9 +15,10 @@ pub use erly_etf::TermDescription;
 
 use erly_etf::Term;
 
-/// Errors returned by [`crate::elixir_dbgi::parse_module`] and [`crate::elixir_dbgi::probe`].
+/// Errors returned by [`crate::elixir_dbgi::parse_module`].
 ///
-/// Every malformed metadata path surfaces here as a typed variant.
+/// Every malformed metadata path in the decode surfaces here as a typed
+/// variant.
 #[derive(Debug)]
 pub enum DbgiError {
     /// The debug-info version atom is not `:elixir_v1`. Forward-compatible:

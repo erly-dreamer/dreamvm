@@ -40,9 +40,11 @@
 //! to record everything a tool (compiler, dialyzer, language server) needs
 //! to know about a module beyond the executable bytecode: definitions,
 //! attributes, struct shape, and typespecs. Erlang modules carry the same
-//! kind of data in the `abstract_code` chunk; Elixir reuses the `Dbgi` slot
-//! with its own `:elixir_v1` envelope. This crate turns that envelope into
-//! Rust types you can walk without a BEAM running.
+//! kind of data as abstract forms (beam_lib's `abstract_code` selector
+//! reads them from the `Abst` chunk or the `Dbgi` debug-info backend);
+//! Elixir reuses the `Dbgi` chunk with its own `:elixir_v1` envelope.
+//! This crate turns that envelope into Rust types you can walk without a
+//! BEAM running.
 //!
 //! ## Main entry points
 //!
@@ -50,7 +52,8 @@
 //!   specs pair into an [`ElixirDbgi`].
 //! - [`probe`] - cheap check for whether a metadata term looks like an
 //!   Elixir Dbgi map, before paying for a full decode.
-//! - [`ElixirDbgi`] - the typed result, with one field per metadata key.
+//! - [`ElixirDbgi`] - the typed result retaining the modeled metadata
+//!   and specs fields (unmodeled map entries are not kept).
 //! - [`DbgiError`] - typed errors for unknown versions, missing keys,
 //!   unexpected shapes, and invalid UTF-8.
 //!
