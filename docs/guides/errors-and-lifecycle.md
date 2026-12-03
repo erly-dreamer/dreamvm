@@ -14,8 +14,9 @@ unwinding panics (`panic = "unwind"`) and terminates only that actor with exit
 reason `{rust_panic, Message}`.
 
 Linked actors, monitors, and supervisors observe `{rust_panic, Message}` as an
-ordinary abnormal exit and restart a fresh actor instance from its factory
-closure while every unrelated actor continues running.
+ordinary abnormal exit. A supervisor restarts a fresh actor instance from its
+factory closure while its restart policy and intensity budget allow; every
+unrelated actor continues running.
 
 ## Normal and abnormal exits (`ProcessExit`)
 
@@ -23,8 +24,9 @@ Every `ProcessSpec` body (`async_task`, `thread`, and `fiber`) returns
 `Result<(), ProcessExit>`:
 
 - `Ok(())` exits with reason `normal`.
-- `Err(ProcessExit::stop(reason))` exits with an abnormal atom reason, which
-  triggers linked exits and `Transient` supervisor restarts.
+- `Err(ProcessExit::stop(reason))` exits with the atom reason you supply. A
+  reason other than `normal` or `shutdown` is abnormal: it triggers linked
+  exits and `Transient` supervisor restarts.
 - `Err(ProcessExit::shutdown(""))` exits with `shutdown`, which supervisors
   treat as an intentional stop rather than a crash.
 
@@ -49,10 +51,10 @@ stop action with an `OwnedTerm` from `TypedGenServer`.
 
 ### Initialization readiness (`ctx.ready()`)
 
-Calling `ctx.ready()` (or entering the first receive, or returning `Ok(())`)
-completes process startup so the caller's `spawn_process` or supervisor start
-call can return. Startup failures before readiness report distinct `SpawnError`
-variants:
+Calling `ctx.ready()` (or entering the first receive, sleeping, or returning
+`Ok(())`) completes process startup so the caller's `spawn_process` or
+supervisor start call can return. Startup failures before readiness report
+distinct `SpawnError` variants:
 
 - Returning an error or panicking inside a `ProcessSpec` body before
   `ctx.ready()` (or returning `Err` from a service initializer) fails the spawn
@@ -78,7 +80,8 @@ running when the spawn returns, stopping the VM retires it.
 
 A link is bidirectional: if either linked actor exits with an abnormal reason,
 the peer receives the same exit signal and terminates too unless it traps exits.
-Normal (`normal`) exits do not terminate linked peers.
+Normal (`normal`) exits never terminate a linked peer; a peer that traps exits
+receives the `normal` exit as a message.
 
 ```rust
 # use dreamvm::prelude::*;
@@ -115,9 +118,9 @@ already exited).
 
 ## Trapping exits
 
-Enabling `.trap_exit(true)` converts incoming abnormal link signals into
-`Delivery::Exit { pid, reason_atom, reason }` mailbox messages so coordinators
-and resource managers can clean up and continue:
+Enabling `.trap_exit(true)` converts incoming link exit signals, including
+`normal`, into `Delivery::Exit { pid, reason_atom, reason }` mailbox messages
+so coordinators and resource managers can clean up and continue:
 
 ```rust
 # use dreamvm::prelude::*;
@@ -141,9 +144,10 @@ hand-rolling link and restart loops; see [Supervision](supervision.md).
 
 ## Graceful VM shutdown (`Vm::stop`)
 
-`vm.stop().await` (or `vm.stop_blocking()`) shuts down supervisors in reverse
-start order according to each child's `Shutdown` policy and returns a
-`ShutdownOutcome`:
+`vm.stop_blocking()` shuts down supervisors in reverse start order according to
+each child's `Shutdown` policy and returns a `ShutdownOutcome`; the async
+`vm.stop().await` returns the same outcome as
+`Result<ShutdownOutcome, ShutdownError>`:
 
 ```rust
 # use dreamvm::prelude::*;
