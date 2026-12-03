@@ -433,33 +433,26 @@ fn elixir_only_declarations_parse_correctly() {
     );
 }
 
-/// Assert exported_types contains the expected set.
+/// Assert exported_types equals the expected set exactly.
 #[test]
 fn exported_types_are_correct() {
     let ex_db = load_elixir_spec_db();
 
-    // @type and @opaque are exported; @typep is not.
-    let exported: Vec<(&str, u8)> = ex_db
+    // @type and @opaque are exported; @typep is not. Compare the whole
+    // set: selected membership would let extra exported types pass.
+    let mut exported: Vec<(&str, u8)> = ex_db
         .exported_types
         .iter()
         .map(|t| (t.name().as_str(), t.arity()))
         .collect();
+    exported.sort();
 
-    assert!(
-        exported.contains(&("plain_type", 0)),
-        "plain_type/0 should be exported"
-    );
-    assert!(
-        exported.contains(&("parameterised", 1)),
-        "parameterised/1 should be exported"
-    );
-    assert!(
-        exported.contains(&("opaque_type", 0)),
-        "opaque_type/0 should be exported"
-    );
-    // @typep private_type should NOT be exported.
-    assert!(
-        !exported.contains(&("private_type", 0)),
-        "private_type/0 should NOT be exported"
-    );
+    let mut expected = vec![
+        ("plain_type", 0),
+        ("parameterised", 1),
+        ("opaque_type", 0),
+    ];
+    expected.sort();
+
+    assert_eq!(exported, expected, "exported_types must match exactly");
 }

@@ -345,10 +345,10 @@ fn from_term_c_apply_in_def() {
     ]);
     let term = module_with_body("m", "f", apply);
     let module = from_term(&term).expect("c_apply module should decode");
-    assert!(matches!(module.defs[0].1, Cerl::Fun(_)));
-    if let Cerl::Fun(fun) = &module.defs[0].1 {
-        assert!(matches!(fun.body.as_ref(), Cerl::Apply(_)));
-    }
+    let Cerl::Fun(fun) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    assert!(matches!(fun.body.as_ref(), Cerl::Apply(_)));
 }
 
 #[test]
@@ -366,9 +366,10 @@ fn from_term_c_call_in_def() {
     ]);
     let term = module_with_body("m", "f", call);
     let module = from_term(&term).expect("c_call module should decode");
-    if let Cerl::Fun(fun) = &module.defs[0].1 {
-        assert!(matches!(fun.body.as_ref(), Cerl::Call(_)));
-    }
+    let Cerl::Fun(fun) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    assert!(matches!(fun.body.as_ref(), Cerl::Call(_)));
 }
 
 #[test]
@@ -401,9 +402,10 @@ fn from_term_c_case_in_def() {
         proper_list(vec![def_pair("f", 1, fun)]),
     ]);
     let module = from_term(&term).expect("c_case module should decode");
-    if let Cerl::Fun(outer) = &module.defs[0].1 {
-        assert!(matches!(outer.body.as_ref(), Cerl::Case(_)));
-    }
+    let Cerl::Fun(outer) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    assert!(matches!(outer.body.as_ref(), Cerl::Case(_)));
 }
 
 #[test]
@@ -424,12 +426,13 @@ fn from_term_c_map_is_pat_false() {
     ]);
     let term = module_with_body("m", "f", c_map);
     let module = from_term(&term).expect("c_map module should decode");
-    if let Cerl::Fun(fun) = &module.defs[0].1 {
-        assert!(matches!(fun.body.as_ref(), Cerl::Map(_)));
-        if let Cerl::Map(m) = fun.body.as_ref() {
-            assert!(!m.is_pat);
-        }
-    }
+    let Cerl::Fun(fun) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    let Cerl::Map(m) = fun.body.as_ref() else {
+        panic!("def body must be a c_map, got {:?}", fun.body.as_ref());
+    };
+    assert!(!m.is_pat);
 }
 
 #[test]
@@ -441,9 +444,10 @@ fn from_term_c_binary_empty_in_def() {
     ]);
     let term = module_with_body("m", "f", binary);
     let module = from_term(&term).expect("c_binary module should decode");
-    if let Cerl::Fun(fun) = &module.defs[0].1 {
-        assert!(matches!(fun.body.as_ref(), Cerl::Binary(_)));
-    }
+    let Cerl::Fun(fun) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    assert!(matches!(fun.body.as_ref(), Cerl::Binary(_)));
 }
 
 #[test]
@@ -463,9 +467,10 @@ fn from_term_c_try_in_def() {
     ]);
     let term = module_with_body("m", "f", try_node);
     let module = from_term(&term).expect("c_try module should decode");
-    if let Cerl::Fun(fun) = &module.defs[0].1 {
-        assert!(matches!(fun.body.as_ref(), Cerl::Try(_)));
-    }
+    let Cerl::Fun(fun) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    assert!(matches!(fun.body.as_ref(), Cerl::Try(_)));
 }
 
 #[test]
@@ -486,9 +491,10 @@ fn from_term_c_receive_in_def() {
     ]);
     let term = module_with_body("m", "f", receive);
     let module = from_term(&term).expect("c_receive module should decode");
-    if let Cerl::Fun(fun) = &module.defs[0].1 {
-        assert!(matches!(fun.body.as_ref(), Cerl::Receive(_)));
-    }
+    let Cerl::Fun(fun) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    assert!(matches!(fun.body.as_ref(), Cerl::Receive(_)));
 }
 
 // ---------------------------------------------------------------------------

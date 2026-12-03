@@ -897,8 +897,8 @@ fn all_fixtures_decode_etf() {
     let outputs_dir = root.join(ORACLE_OUTPUTS);
     if !outputs_dir.exists() {
         eprintln!(
-            "skipping oracle tests: {} does not exist\n\
-             run `cargo xtask gen-core-erlang-oracle` to generate fixtures",
+            "skipping oracle tests: the committed fixtures at {} are missing \
+             from this checkout",
             outputs_dir.display()
         );
         return;

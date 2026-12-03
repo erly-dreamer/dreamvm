@@ -75,6 +75,13 @@ fn count_bool_ops_in_expr(e: &Expr) -> usize {
                     .map(count_bool_ops_in_expr)
                     .sum::<usize>()
         }
+        // nested.erl wraps an `andalso` in an `if`; without this arm a
+        // zero-count check would not establish its removal.
+        Expr::If { clauses, .. } => clauses
+            .iter()
+            .flat_map(|c| c.body.iter())
+            .map(count_bool_ops_in_expr)
+            .sum::<usize>(),
         _ => 0,
     }
 }
@@ -159,11 +166,12 @@ fn case_if_every_branch_instruments_nested_branches() {
     };
     let result = pass.run(module).unwrap();
     let bumps = count_remote_calls(&result, "cov", "bump");
-    // case_if.erl has multiple branch arms across its functions; the exact
-    // count is fixture-dependent, but every arm contributes one bump.
-    assert!(
-        bumps >= 4,
-        "EveryBranch must instrument every branch arm (got {bumps})"
+    // Every arm contributes exactly one bump: classify/1's case has three
+    // arms and signum/1's if has three, so the fixture total is six. A
+    // lower bound would accept arms silently skipped.
+    assert_eq!(
+        bumps, 6,
+        "EveryBranch must instrument each of the fixture's six arms"
     );
 }
 
@@ -177,13 +185,13 @@ fn guards_desugar_does_not_touch_guard_andalso() {
     // After desugar, no andalso/orelse should have been converted in body
     // positions, and the module structure must remain the same as input.
     let module = load_module(GUARDS_BEAM, "guards");
-    let before = count_bool_ops(&module);
-    let after_m = DesugarBooleanOps::default().run(module).unwrap();
-    let after = count_bool_ops(&after_m);
-    // guards.erl has no andalso/orelse in body positions, so count unchanged.
+    let after_m = DesugarBooleanOps::default().run(module.clone()).unwrap();
+    // guards.erl keeps every condition in its guard sequences; a body-only
+    // counter cannot see them, so compare the whole module -- guards
+    // included -- and require desugar to be a structural no-op.
     assert_eq!(
-        before, after,
-        "guards.erl has no body andalso/orelse; count must be unchanged by desugar"
+        after_m, module,
+        "desugar must not touch guards.erl's guard sequences or bodies"
     );
 }
 
@@ -249,7 +257,7 @@ fn nested_full_pipeline() {
         },
         sites: vec![InstrumentSite::EveryClauseBody],
     }
-    .run(desugared)
+    .run(desugared.clone())
     .unwrap();
 
     assert_eq!(
@@ -259,26 +267,18 @@ fn nested_full_pipeline() {
     );
 
     // Uninstrument round-trip: instrument then uninstrument restores the
-    // desugared module (the bump calls are removed; desugar output is stable).
+    // desugared module exactly. A top-level body-only absence check would
+    // miss bumps surviving in nested positions or other structural changes.
     let restored = Uninstrument {
         bump_call_module: "cov".parse::<Atom>().unwrap(),
         bump_call_function: "bump".parse::<Atom>().unwrap(),
     }
     .run(instrumented)
     .unwrap();
-    // After uninstrument, no cov:bump calls remain.
-    for form in &restored.forms {
-        if let Form::Function { clauses, .. } = form {
-            for clause in clauses {
-                for expr in &clause.body {
-                    assert!(
-                        !is_remote_call(expr, "cov", "bump"),
-                        "no cov:bump calls should remain after uninstrument"
-                    );
-                }
-            }
-        }
-    }
+    assert_eq!(
+        restored, desugared,
+        "uninstrument must restore the pre-instrumented tree exactly"
+    );
 }
 
 // ---------------------------------------------------------------------------

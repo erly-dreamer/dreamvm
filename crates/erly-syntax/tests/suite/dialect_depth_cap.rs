@@ -247,7 +247,9 @@ fn a_limit_applies_in_every_dialect() {
 #[test]
 fn a_very_large_limit_is_still_stack_safe() {
     // `usize::MAX` is a bound no term reaches, so the bounded path has to be
-    // as stack-safe as the unlimited one.
+    // as stack-safe as the unlimited one. The rendered structure is checked
+    // fully, so incomplete output cannot satisfy this test by merely
+    // lacking the ellipsis.
     const DEPTH: usize = 50_000;
 
     std::thread::Builder::new()
@@ -256,6 +258,8 @@ fn a_very_large_limit_is_still_stack_safe() {
             let term = nested_tuple(DEPTH);
             let rendered = Dialect::Erlang.term_limited(&term, usize::MAX).to_string();
             assert!(!rendered.contains("..."));
+            assert_eq!(rendered.matches('{').count(), DEPTH);
+            assert_eq!(rendered.matches('}').count(), DEPTH);
         })
         .expect("spawn small-stack renderer")
         .join()

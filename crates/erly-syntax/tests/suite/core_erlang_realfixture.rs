@@ -149,7 +149,8 @@ fn all_fixtures_load_etf() {
     let outputs_dir = root.join(ORACLE_OUTPUTS);
     if !outputs_dir.exists() {
         eprintln!(
-            "skipping: oracle outputs directory not present (run `cargo xtask gen-core-erlang-oracle` to generate)"
+            "skipping: the committed oracle fixtures at {} are missing from this checkout",
+            outputs_dir.display()
         );
         return;
     }

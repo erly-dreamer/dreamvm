@@ -19,7 +19,11 @@ fn atom(s: &str) -> Term {
 }
 
 fn u32_term(n: u32) -> Term {
-    Term::SmallInteger(n as u8)
+    // The SmallInteger carrier is u8; a value outside it must fail the
+    // fixture build loudly instead of silently wrapping.
+    Term::SmallInteger(
+        u8::try_from(n).expect("u32_term fixture value exceeds the SmallInteger carrier"),
+    )
 }
 
 fn bigint_term(value: u8) -> Term {
@@ -762,10 +766,9 @@ fn callback_without_macro_prefix_has_is_macro_false() {
 
 #[test]
 fn struct_missing_field_key_reports_correct_key_name() {
-    // A struct field descriptor map that is missing the :field key entirely.
-    // Before Fix 2 this would surface MissingKey { key: "field" } via the
-    // hardcoded string. After Fix 2 it passes through the key parameter.
-    // Exercised by omitting the "field" key from a struct field map.
+    // A struct field descriptor map missing a required key must report
+    // the key actually absent, via the key parameter. Exercising two
+    // distinct omissions proves the reported key is not hard-coded.
     let field_no_field_key = Term::Map(vec![
         (atom("default"), atom("nil")),
         (atom("required"), atom("false")),
@@ -777,6 +780,21 @@ fn struct_missing_field_key_reports_correct_key_name() {
     assert!(
         matches!(result, Err(DbgiError::MissingKey { key: "field" })),
         "missing :field key should report key='field', got {result:?}"
+    );
+
+    // Same descriptor shape, but omitting :default instead: the error
+    // must name "default", which only the key parameter can produce.
+    let field_no_default_key = Term::Map(vec![
+        (atom("field"), atom("size")),
+        (atom("required"), atom("false")),
+        // :default key is intentionally absent
+    ]);
+    let struct_val = list(vec![field_no_default_key]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::MissingKey { key: "default" })),
+        "missing :default key should report key='default', got {result:?}"
     );
 }
 
