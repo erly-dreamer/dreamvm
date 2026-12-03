@@ -158,7 +158,31 @@ fn version_mismatch_on_first_probe_does_not_load_binary() {
     let mut rpc = mock_rpc();
     let mut adapter = adapter;
 
-    let _ = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
+    let result = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
+
+    // The named mismatch fired and its probe occurred: without these
+    // premises an empty sent collection would satisfy the negative
+    // predicate below vacuously.
+    assert!(
+        matches!(
+            result,
+            Err(AnchorError::Companion(
+                CompanionError::CompanionVsnMismatch {
+                    peer_vsn: 0,
+                    our_vsn,
+                }
+            )) if our_vsn == COMPANION_PROTOCOL_VSN
+        ),
+        "expected CompanionVsnMismatch from the first probe"
+    );
+    {
+        let messages = sent.lock().unwrap();
+        assert_eq!(
+            messages.len(),
+            2,
+            "the mismatch probe requires system_info + version to have been sent"
+        );
+    }
 
     let messages = sent.lock().unwrap();
     assert!(

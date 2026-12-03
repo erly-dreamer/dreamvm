@@ -419,7 +419,7 @@ async fn install_driver_panic_mid_install_surfaces_driver_gone() {
         charlist("27"),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
     ];
-    let (adapter, _sent) = MockAsyncAdapter::panic_after_n_replies(2, replies);
+    let (adapter, sent) = MockAsyncAdapter::panic_after_n_replies(2, replies);
     let mut client = AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
 
@@ -432,6 +432,18 @@ async fn install_driver_panic_mid_install_surfaces_driver_gone() {
         matches!(err, AnchorTokioClientError::DriverGone { .. }),
         "expected DriverGone from driver panic mid-install, got {err:?}"
     );
+
+    // The install_anchor request was submitted before the panic: the
+    // orphaned-disconnect projection covers a request that actually
+    // reached the wire, not a fixture that never sent it.
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        3,
+        "system_info + version + install_anchor must all be submitted before the panic"
+    );
+    let mfs: Vec<_> = messages.iter().map(extract_call_mf).collect();
+    assert_eq!(mfs[2], ("erly_companion".into(), "install_anchor".into()));
 }
 
 // ---------------------------------------------------------------------------

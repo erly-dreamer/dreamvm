@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use crate::deps::erly_rpc::is_badrpc;
-use erly_etf::{Term, describe_term};
+use erly_etf::{Term, describe_term, term_to_u64};
 use erly_symbols::Pid;
 
 use crate::anchor::error::{ActionFailure, AnchorError, CompanionError};
@@ -40,13 +40,14 @@ fn check_badrpc<E: std::error::Error + 'static>(
 
 /// Decode the reply from `erly_companion:version/0`.
 ///
-/// Expected shape: a non-negative integer. Any other shape is
-/// `UnexpectedReply`.
+/// Expected shape: a non-negative integer that fits in `u32`. The shared
+/// checked conversion accepts every integer wire variant -- small integer,
+/// boxed integer, and bigint -- whose value is representable; negative or
+/// out-of-range integers and any other shape are `UnexpectedReply`.
 pub fn decode_version<E: std::error::Error + 'static>(reply: Term) -> Result<u32, AnchorError<E>> {
     check_badrpc(&reply, "erly_companion:version")?;
-    match &reply {
-        Term::SmallInteger(n) => return Ok(*n as u32),
-        Term::Integer(n) if *n >= 0 => return Ok(*n as u32),
+    match term_to_u64(&reply) {
+        Some(v) if v <= u32::MAX as u64 => return Ok(v as u32),
         _ => {}
     }
     Err(AnchorError::UnexpectedReply {
@@ -90,14 +91,17 @@ pub fn decode_otp_release<E: std::error::Error + 'static>(
 /// Expected shapes:
 /// - `{module, erly_companion}` -> `Ok(())`
 /// - `{error, Reason}` -> `CompanionLoadFailed { reason }`
-/// - anything else -> `UnexpectedReply`
+/// - anything else -> `UnexpectedReply`. A `module` tag naming any other
+///   module is also `UnexpectedReply`: the load request carries
+///   `erly_companion` (see `args_load_binary`), so a different identity in
+///   the success shape contradicts what was sent.
 pub fn decode_load_binary<E: std::error::Error + 'static>(
     reply: Term,
 ) -> Result<(), AnchorError<E>> {
     check_badrpc(&reply, "code:load_binary")?;
     match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
-            if atom_eq(&elems[0], "module") {
+            if atom_eq(&elems[0], "module") && atom_eq(&elems[1], "erly_companion") {
                 return Ok(());
             }
             if atom_eq(&elems[0], "error") {
@@ -279,14 +283,17 @@ fn map_cleanup_error<E: std::error::Error + 'static>(
 /// offending term is surfaced instead of a fabricated empty or truncated
 /// failure list.
 ///
-/// Returns `Ok(vec![])` for `Nil` (the legitimate empty list) and
-/// `Err(UnexpectedReply)` for any other outer non-list term.
+/// An empty failure list is also `UnexpectedReply`: the companion answers
+/// `ok` when every action succeeded (`erly_companion.erl` cleanup path),
+/// and the public `CleanupFailed` error documents at least one failed
+/// action, so `{action_failures, []}` contradicts its own envelope.
+/// Any other outer non-list term is `Err(UnexpectedReply)` as well.
 fn decode_action_failures<E: std::error::Error + 'static>(
     term: &Term,
 ) -> Result<Vec<ActionFailure>, AnchorError<E>> {
     let elements = match term {
         Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
-        Term::Nil => return Ok(vec![]),
+        Term::Nil => return Err(unexpected_empty_action_failures()),
         other => {
             return Err(AnchorError::UnexpectedReply {
                 context: "cleanup_anchor action-failure outer list",
@@ -294,6 +301,9 @@ fn decode_action_failures<E: std::error::Error + 'static>(
             });
         }
     };
+    if elements.is_empty() {
+        return Err(unexpected_empty_action_failures());
+    }
     elements
         .iter()
         .map(|entry| match entry {
@@ -307,6 +317,13 @@ fn decode_action_failures<E: std::error::Error + 'static>(
             }),
         })
         .collect()
+}
+
+fn unexpected_empty_action_failures<E: std::error::Error + 'static>() -> AnchorError<E> {
+    AnchorError::UnexpectedReply {
+        context: "cleanup_anchor action-failure list is empty",
+        term: erly_etf::TermDescription::List { length: 0 },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -442,6 +459,27 @@ mod tests {
     }
 
     #[test]
+    fn decode_version_bigint_fits_u32() {
+        // A wider boxed integer whose value fits u32 is representable: the
+        // shared checked conversion (erly-etf term_shape) accepts it.
+        let big = Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: 4_000_000_000u64.to_le_bytes().to_vec(),
+        });
+        let result: Result<u32, AnchorError<std::io::Error>> = decode_version(big);
+        assert_eq!(result.unwrap(), 4_000_000_000);
+    }
+
+    #[test]
+    fn decode_version_negative_integer_is_unexpected() {
+        let result: Result<u32, AnchorError<std::io::Error>> = decode_version(Term::Integer(-1));
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply { .. }
+        ));
+    }
+
+    #[test]
     fn decode_version_unexpected_shape() {
         let result: Result<u32, AnchorError<std::io::Error>> = decode_version(atom_term("wat"));
         assert!(matches!(
@@ -525,6 +563,21 @@ mod tests {
         let reply = Term::Tuple(vec![atom_term("module"), atom_term("erly_companion")]);
         let result: Result<(), AnchorError<std::io::Error>> = decode_load_binary(reply);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn decode_load_binary_other_module_is_unexpected() {
+        // The load request carries `erly_companion`; a `module` tag naming
+        // any other module contradicts what was sent.
+        let reply = Term::Tuple(vec![atom_term("module"), atom_term("something_else")]);
+        let result: Result<(), AnchorError<std::io::Error>> = decode_load_binary(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "code:load_binary",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -772,20 +825,22 @@ mod tests {
         }
     }
 
-    /// Empty `{error, {action_failures, []}}` surfaces as `CleanupFailed`
-    /// with an empty failure list. This is an edge case (the companion would
-    /// have sent `ok` for an empty failure list); still handled gracefully.
+    /// Empty `{error, {action_failures, []}}` surfaces as `UnexpectedReply`:
+    /// the companion answers `ok` for an empty failure accumulator, and the
+    /// public `CleanupFailed` error documents at least one failed action, so
+    /// a failure envelope without failures contradicts itself and must not
+    /// decode as a fabricated `CleanupFailed { failures: [] }`.
     #[test]
-    fn decode_cleanup_empty_action_failures_surfaces_cleanup_failed_empty() {
+    fn decode_cleanup_empty_action_failures_surfaces_unexpected_reply() {
         let reason = Term::Tuple(vec![atom_term("action_failures"), Term::Nil]);
         let reply = error_tuple(reason);
         let result: Result<(), AnchorError<std::io::Error>> =
             decode_cleanup_anchor(reply, std::time::Duration::ZERO);
         match result.unwrap_err() {
-            AnchorError::Companion(CompanionError::CleanupFailed { failures }) => {
-                assert!(failures.is_empty());
+            AnchorError::UnexpectedReply { context, .. } => {
+                assert_eq!(context, "cleanup_anchor action-failure list is empty");
             }
-            other => panic!("expected CleanupFailed(empty), got {other:?}"),
+            other => panic!("expected UnexpectedReply(empty), got {other:?}"),
         }
     }
 
