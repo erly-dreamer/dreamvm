@@ -56,11 +56,13 @@
 //! OTP's `rpc` module offers two wire shapes for invoking code on a remote
 //! node:
 //!
-//! - **The modern erpc path** (`erpc:call/4`, `erpc:cast/4`, and the
-//!   `rpc:call/4,5` and `rpc:cast/4` wrappers, which delegate to `erpc` from
-//!   OTP 23 on) spawns a short-lived worker on the remote node that runs the
-//!   function and exits with the result. Requires the underlying dist
-//!   handshake to have negotiated `DFLAG_SPAWN`.
+//! - **The modern erpc path** (`erpc:call/4` and `erpc:cast/4`, plus the
+//!   `rpc:call/4,5` and `rpc:cast/4` wrappers, which delegate to `erpc`)
+//!   spawns a worker on the remote node via `spawn_request`. `erpc:call`
+//!   awaits the worker's result or its failure; `erpc:cast` requests no
+//!   reply (`{reply, no}`) and returns without waiting for the worker.
+//!   Requires the underlying dist handshake to have negotiated
+//!   `DFLAG_SPAWN`.
 //! - **The legacy rex path** (`rpc:block_call/4,5`, which still routes
 //!   through the `rex` gen_server in today's OTP, and the raw
 //!   `{'$gen_call', From, {call, M, F, A, GL}}` envelope every `rex`
@@ -69,9 +71,9 @@
 //!   caller's alias.
 //!
 //! [`Rpc`] exposes both: the `call` / `cast` / `block_call` verbs speak the
-//! legacy rex envelope (usable against any BEAM node's `rex`, including
-//! pre-OTP-23 nodes, hidden nodes, and C nodes), while the `erpc_call` /
-//! `erpc_cast` verbs speak the modern path.
+//! legacy rex envelope, usable against any peer that clears the mandatory
+//! distribution-flag check, including hidden nodes and C nodes, while the
+//! `erpc_call` / `erpc_cast` verbs speak the modern path.
 //!
 //! If you are coming from Rust and have not worked with BEAM distribution:
 //! every wire value below is an Erlang term, modelled here by

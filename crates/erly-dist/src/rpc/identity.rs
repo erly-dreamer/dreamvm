@@ -54,9 +54,9 @@ impl LocalCaller {
 /// # Re-exporting this
 ///
 /// Every `-blocking` and `-tokio` client wrapper ends up carrying this
-/// in a variant of its own error enum -- the blocking side through
-/// [`crate::blocking::rpc::BlockingError`], the tokio side by calling
-/// `LocalCaller::try_from` in its constructor -- so every one of them
+/// in a variant of its own error enum (the blocking side through its
+/// `BlockingError` wrapper variant, the tokio side by calling
+/// `LocalCaller::try_from` in its constructor), so every one of them
 /// re-exports [`Rpc`](crate::rpc::Rpc) and this type at its root:
 ///
 /// ```ignore

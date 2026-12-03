@@ -395,8 +395,8 @@ impl TlsDistConnection {
     /// The peer's leaf certificate, as presented during the TLS handshake.
     ///
     /// Returns the first element of the peer certificate chain (the end-entity
-    /// certificate). `None` when the peer presented no certificate -- the
-    /// ordinary case for a client peer: the listener-side modes
+    /// certificate). `None` when the peer presented no certificate, which is
+    /// the ordinary case for a client peer: the listener-side modes
     /// `TlsServerMode::ServerAuth` and `TlsServerMode::Insecure` request no
     /// client certificate, so the accepted side sees none. Also `None` after
     /// the connection has been closed (the stream has been taken on drop).
@@ -512,12 +512,20 @@ impl TlsDistConnection {
     /// wait for the correlated reply.
     ///
     /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], user}}`
-    /// `RegSend` to `rex` and waits within `timeout` for the reply addressed
-    /// to this probe's own alias. Other inbound traffic is buffered and
-    /// delivered by the next `poll`; a `{badrpc, _}` reply from the peer's
-    /// worker reports `Err(HealthCheckMismatch)`.
+    /// `RegSend` to `rex`, where `Tag` is the `[alias | Ref]` shape
+    /// `gen_server` answers, and waits within `timeout` for the reply
+    /// addressed back to this probe's alias and pid. Unrelated application
+    /// messages that arrive during the probe window are preserved in FIFO
+    /// order and delivered by the next `poll`.
     ///
-    /// Returns the elapsed round-trip time on success.
+    /// Returns the elapsed round-trip time on success, or:
+    /// - `Err(Timeout { HealthCheck })` if no correlated reply arrives
+    ///   within `timeout`.
+    /// - `Err(HealthCheckMismatch)` if the probe's own reply is a
+    ///   `{badrpc, _}` term (the peer's rex worker failed) or a frame error
+    ///   surfaces during the probe window.
+    /// - `Err(Closed)` if the peer closes the connection during the probe
+    ///   window (the closure event is re-queued for the next `poll`).
     pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
         crate::blocking::driver::health_check(
@@ -541,12 +549,14 @@ impl TlsDistConnection {
     /// 6. Feeds read bytes through `Connection::feed_bytes`.
     /// 7. Loops until `timeout` elapses or at least one event is ready.
     ///
-    /// Returns `Ok(Vec<DistEvent>)`, possibly empty if `timeout` elapsed
-    /// without inbound data. The first observation of a terminal condition
-    /// (dead-peer deadline, peer drop, transport failure) returns `Ok` with
-    /// `DistEvent::Closed { .. }` in the batch; every later call returns
-    /// `Err` -- `PeerNotResponding` when the dead-peer deadline fired,
-    /// `Closed` otherwise.
+    /// Returns `Ok(Vec<DistEvent>)`, possibly empty: when `timeout` elapsed
+    /// without inbound data, or when only the waker fired (a wake-only poll
+    /// returns an empty batch so the caller can drain its own queue). The
+    /// first observation of a terminal condition (dead-peer deadline, peer
+    /// drop, transport failure) returns `Ok` with `DistEvent::Closed { .. }`
+    /// in the batch. On later calls the dead-peer deadline check runs before
+    /// the closed-state check, so the error is `PeerNotResponding` when the
+    /// deadline has expired and `Closed` otherwise.
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
         crate::blocking::driver::poll(&mut self.state, stream, self.wakeup_rx.as_fd(), timeout)

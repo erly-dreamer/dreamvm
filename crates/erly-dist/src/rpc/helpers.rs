@@ -12,18 +12,18 @@ use erly_etf::Term;
 /// Returns `Some(&reason)` when `term` is a 2-tuple whose first element is
 /// the atom `badrpc`; `None` in all other cases.
 ///
-/// Reference: `lib/kernel/src/rpc.erl` -- `execute_call/3` (lines 305-323,
-/// the `rex` worker's callee-side wrapper) and the caller-side `?RPCIFY`
-/// macro with `rpcify_exception/2` (lines 540-561), both of which produce
-/// `{badrpc, Reason}` reply terms.
+/// Reference: `lib/kernel/src/rpc.erl`. `execute_call/3` (lines 305-323)
+/// builds `{badrpc, Reason}` inside the peer's `rex` worker for remote
+/// crashes. The caller-side `?RPCIFY` macro with `rpcify_exception/2`
+/// (lines 540-561) builds it locally, in the caller, for failures the call
+/// never survives, such as `nodedown`.
 ///
 /// # When to call
 ///
-/// `{badrpc, _}` is produced by OTP's `rpc:call` on both sides -- by `rex`'s
-/// worker on the callee, and by caller-side exception normalisation -- then
-/// flows back through the dist transport as an ordinary reply term. The
-/// check therefore belongs at the reply-decoding layer, AFTER the RPC has
-/// completed successfully at the transport level:
+/// The helper checks only the term shape: a 2-tuple tagged `badrpc`. Such a
+/// term can appear wherever an `rpc:call` result is decoded, so check the
+/// reply term at the reply-decoding layer, after the exchange has completed
+/// at the transport level:
 ///
 /// ```ignore
 /// let reply = self.0.run_rpc(...)?;        // transport-level errors propagate here
@@ -33,13 +33,11 @@ use erly_etf::Term;
 /// // ... now safe to pattern-match on the success shape
 /// ```
 ///
-/// Transport-level errors (nodedown observed by the dist layer, adapter I/O
-/// failure, RPC timeout) surface via the `?` on `run_rpc` and never reach
-/// `is_badrpc`: they are produced before any reply term exists. The check
-/// is purely for the "RPC completed and the reply is `{badrpc, _}`"
-/// case, which is OTP's way of signalling a remote-side exception, undef,
-/// system_limit, nodedown observed at the rex worker, caller-side
-/// normalisation, etc.
+/// Transport-level errors (adapter I/O failure, RPC timeout) surface via
+/// the `?` on `run_rpc` and never reach `is_badrpc`: they are produced
+/// before any reply term exists. The check is purely for the "exchange
+/// completed and the reply term is `{badrpc, _}`" case, whichever side
+/// OTP built that envelope on.
 ///
 /// Call `is_badrpc` BEFORE any pattern match on the reply's success shape.
 /// A `{badrpc, _}` envelope is structurally a 2-tuple and will silently
