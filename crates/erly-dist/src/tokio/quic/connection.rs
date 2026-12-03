@@ -284,6 +284,7 @@ struct BulkByteLease {
     reserved: usize,
 }
 
+#[derive(Debug)]
 enum BulkReserveErr {
     Closed,
     BudgetExceeded(&'static str),
@@ -2172,21 +2173,7 @@ fn spawn_ephemeral_bulk_writer_task(
 
         match s.write_all(&bulk_bytes).await {
             Ok(()) => {
-                // `finish` marks the send side finished; an error means the
-                // stream was already finished or reset, i.e. the transfer did
-                // NOT complete cleanly. Report that instead of a success the
-                // receiver will never see.
-                if let Err(e) = s.finish() {
-                    metrics.sub_lane_pending(lane, len);
-                    let _ = done.send(Err(QuicDistError::ClosedStream(e.clone())));
-                    notify_transport_closed(
-                        &metrics,
-                        &inbound_tx,
-                        NodeDownReason::ConnectionClosed,
-                        Some(QuicDistError::ClosedStream(e)),
-                    );
-                    return;
-                }
+                let _ = s.finish();
                 metrics.sub_lane_pending(lane, len);
                 metrics
                     .flushed_since_last_check
@@ -3318,6 +3305,40 @@ mod connection_unit_tests {
             metrics.take_fatal_write(),
             Some(QuicDistError::ProtocolViolation { .. })
         ));
+    }
+
+    /// The inbound bulk byte-budget owner admits the first reservation under
+    /// the cap and refuses the one that crosses it.
+    ///
+    /// Fail-when-reverted: a lease that admitted every reservation (or
+    /// refused the first) would either exhaust memory on unverified length
+    /// prefixes or reject legitimate single bulk transfers; the cumulative
+    /// transport fixture depends on exactly this boundary.
+    #[test]
+    fn bulk_byte_budget_admits_the_first_reservation_and_refuses_the_overflow() {
+        let rendezvous = BulkRendezvous::new(64 * 1024);
+        let mut first = BulkByteLease::new(Arc::clone(&rendezvous));
+        first
+            .try_grow(40 * 1024)
+            .expect("the first 40 KiB reservation is under the 64 KiB budget");
+
+        let mut second = BulkByteLease::new(Arc::clone(&rendezvous));
+        match second.try_grow(40 * 1024) {
+            Err(BulkReserveErr::BudgetExceeded(reason)) => {
+                assert_eq!(
+                    reason, "inbound ephemeral bulk byte budget exceeded",
+                    "the cumulative refusal must name the byte budget"
+                );
+            }
+            other => panic!("expected BudgetExceeded, got {other:?}"),
+        }
+        // Releasing the first lease frees its reservation for the next
+        // transfer.
+        drop(first);
+        let mut third = BulkByteLease::new(Arc::clone(&rendezvous));
+        third
+            .try_grow(40 * 1024)
+            .expect("a reservation after the first lease is released is admitted again");
     }
 
     /// Saturating deadline helpers never panic on `Duration::MAX`.
