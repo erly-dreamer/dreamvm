@@ -3,8 +3,12 @@
 //! Matches OTP observable `io_lib` output formatting across:
 //! `io_lib:format/2` (the `~` control-sequence interpreter, also called
 //! `fwrite/2`), `io_lib:write/1,2` (the `~w` term form), and the
-//! single-line `~p` pretty form. Pass a term in, get the same text OTP
-//! would print.
+//! single-line `~p` pretty form. Pass a term in, get the text OTP would
+//! print on that surface; the identity and layout limits in "Runtime
+//! stance and limitations" below are the exceptions.
+//!
+//! This module requires the `io-lib` Cargo feature (and the default
+//! `std` feature).
 //!
 //! ## Quick start
 //!
@@ -66,6 +70,9 @@
 //!   [`format()`], but the caller supplies the host [`PrintableRange`]
 //!   (`io:printable_range/0`, set by the `+pc` emulator flag) that the
 //!   `t`-modified `~tp`/`~tP` controls consult.
+//! - [`format_chardata_with_printable_range`](fn@format_chardata_with_printable_range):
+//!   as [`format_chardata()`], but the caller supplies the host
+//!   [`PrintableRange`], combining both options above.
 //! - [`write`](fn@write): `io_lib:write/1`. Canonical non-pretty term
 //!   rendering (lists always render as `[..]`, with no printable-string
 //!   detection). Unlimited compound traversal is stack-safe.
@@ -96,7 +103,9 @@
 //!
 //! Two `io_lib` features are out of scope: the `~p`/`~P` multi-line
 //! column-breaking layout (only the single-line form is rendered), and
-//! `chars_limit` soft truncation. The context-free `format` and `write`
+//! `chars_limit` soft truncation. Map ordering supports the `k` modifier
+//! (entries render sorted by Erlang term order); the `K` custom-ordering
+//! form is not supported. The context-free `format` and `write`
 //! surfaces cannot recover runtime identity channels: pid and port text uses
 //! the creation as a stable marker, while reference text keeps erly-etf's
 //! channel-free ID-word debug form. Use the context-bearing entry points when
