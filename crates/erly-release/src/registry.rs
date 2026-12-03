@@ -314,7 +314,7 @@ fn libs_to_term(libs: &[LibEntry]) -> Term {
 ///
 /// The supplied entries are encoded verbatim: unlike OTP's
 /// `write_releases/3` (`release_handler.erl`), this renderer performs no
-/// status normalization -- OTP rewrites a `current` entry to `unpacked`
+/// status normalization. OTP rewrites a `current` entry to `unpacked`
 /// before writing so a restart never reads a non-running release as
 /// current. Callers who want that policy must apply it themselves; see
 /// [`ReleaseStatus::Current`].

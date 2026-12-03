@@ -59,11 +59,13 @@ pub enum VersionSpec {
 ///
 /// `Unknown` is the fallback after the per-tool classifiers have run: a
 /// source tag no heuristic claims (a future tool release's new source
-/// kind) shows up there verbatim rather than as a parse error, so
-/// callers do not break when the tool adds a new source kind. Tags the
-/// heuristics do claim never reach it -- Mix folds a slash- or
-/// dot-containing tag into [`SourceTag::Path`], and an SCM-scheme URL
-/// into [`SourceTag::Git`].
+/// kind) lands there rather than as a parse error, so callers do not
+/// break when the tool adds a new source kind. The payload is the tag
+/// text extracted from the tool's row after the parser's preprocessing
+/// (ANSI stripping and Latin-1 `\x{NNNN}` escape decoding), not raw
+/// tool output. Tags the heuristics do claim never reach it: Mix folds
+/// a slash- or dot-containing tag into [`SourceTag::Path`] and an
+/// SCM-scheme URL into [`SourceTag::Git`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceTag {
     /// Hex package (default for Mix and rebar3 hex deps).
@@ -98,8 +100,10 @@ pub enum SourceTag {
     /// tree` prints only `name vX.Y.Z`, although Gleam dependencies can come
     /// from Hex, git, or a local path; `manifest.toml` records which.
     Unreported,
-    /// Verbatim tag string for source tags not yet classified (e.g. a
-    /// future Mix `"hex package, override"`).
+    /// The tag text extracted from the tool's row after preprocessing
+    /// (ANSI stripping and Latin-1 `\x{NNNN}` escape decoding), for a
+    /// source tag the classifiers do not recognize (e.g. a future Mix
+    /// `"hex package, override"`).
     Unknown(String),
 }
 

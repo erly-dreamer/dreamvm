@@ -36,7 +36,9 @@ use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot}
 /// from it:
 ///
 /// - `app:` - an atom literal (`:my_app` or `:"my-app"`) names the project.
-///   Without one, the directory name does.
+///   A quoted atom reads only the `\"` and `\\` escapes; any other escape
+///   is not statically readable and the directory name is used instead.
+///   Without an `app:` key, the directory name does.
 /// - `apps_path:` - any value other than `nil` makes the project an
 ///   umbrella, as Mix's `umbrella?/1` does. A string literal names the
 ///   directory holding the child apps; any other value falls back to `apps`.
@@ -1005,7 +1007,7 @@ mod tests {
 
     #[test]
     fn detect_mix_single_app_fallback_dir_name() {
-        // Empty mix.exs -- app name falls back to the directory name.
+        // Empty mix.exs: the app name falls back to the directory name.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("mix.exs"), "").unwrap();
         let project = detect_mix(dir.path()).unwrap().unwrap();

@@ -75,16 +75,14 @@ pub fn from_term(term: Term) -> Result<Relup, RelupError> {
 // ---------------------------------------------------------------------------
 
 /// Parse a term as an Erlang `string()` (charlist). Returns `None` if the
-/// term cannot be decoded as a string.
-///
-/// Relup files do **not** use binary versions -- that is an appup-only
-/// feature. A `Term::Binary` here is rejected by the caller via
-/// `MalformedVersion`.
+/// term cannot be decoded as a string, including a `Term::Binary`: relup
+/// versions are `string()` only, while binaries are an appup-only regex
+/// feature.
 fn parse_version_string(term: &Term) -> Option<Version> {
     // `erly_etf::decode_string` is the workspace's charlist decoder. It also
     // accepts `Term::Binary`, which is NOT valid for a relup version (unlike
     // appup, where a binary is a version regex). Reject it explicitly before
-    // delegating; callers turn the `None` into `MalformedVersion`.
+    // delegating; each caller maps the `None` to its own error.
     if matches!(term, Term::Binary(_)) {
         return None;
     }

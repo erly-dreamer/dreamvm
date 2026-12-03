@@ -52,7 +52,7 @@
 //! each script entry is a 3-tuple `{Vsn, Descr, Instructions}` (an
 //! `.appup` uses 2-tuples, so a 2-tuple here surfaces as
 //! [`RelupError::MalformedScriptEntry`]); versions are `string()`
-//! charlists -- a binary or non-string version in a script entry
+//! charlists: a binary or non-string version in a script entry
 //! surfaces as [`RelupError::MalformedVersion`] (regex resolution
 //! happens at `.appup` time), while a non-string top-level current
 //! version surfaces as [`RelupError::MalformedToplevel`] with
