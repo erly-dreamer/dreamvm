@@ -1,17 +1,19 @@
 //! Serde round-trip tests under the `serde` feature.
 //!
-//! Validates ADR 0014's contract for `erly-cover`'s typed
-//! projection: `CoverItem` (both variants) and `Bump` survive
-//! JSON serialize-then-deserialize unchanged, and the embedded
-//! `Atom` carries its non-empty invariant through the round trip
-//! via `erly-symbols`'s `try_from = "String"` derive.
+//! Validates the `serde` feature's contract for the cover typed
+//! projection: `CoverData`, `CoverItem` (both variants), and `Bump`
+//! survive JSON serialize-then-deserialize unchanged, and the
+//! embedded `Atom` enforces OTP's 255-byte name cap on deserialize
+//! (via `erly-symbols`'s `TryFrom<String>`), so an over-long name
+//! fails rather than constructing a value the constructor would
+//! refuse. Empty atom names are legal and carry through unchanged.
 //!
 //! Skipped (compiles to no tests) when the `serde` feature is off.
 
 #![cfg(feature = "serde")]
 
 use erly_symbols::Atom;
-use erly_trace::cover::{Bump, CoverItem};
+use erly_trace::cover::{Bump, CoverData, CoverItem};
 
 fn sample_bump() -> Bump {
     Bump {
@@ -52,13 +54,28 @@ fn cover_item_bump_roundtrip_json() {
 }
 
 #[test]
+fn cover_data_roundtrip_json() {
+    let data = CoverData::from_items(vec![
+        CoverItem::FileDecl {
+            module: Atom::known("my_mod"),
+            source_path: "src/my_mod.erl".to_string(),
+        },
+        CoverItem::Bump(sample_bump()),
+    ]);
+    let json = serde_json::to_string(&data).unwrap();
+    let back: CoverData = serde_json::from_str(&json).unwrap();
+    assert_eq!(data.path(), back.path());
+    assert_eq!(data.items(), back.items());
+}
+
+#[test]
 fn bump_deserialize_rejects_over_long_atom() {
-    // The `module` field is an `Atom`. ADR 0014 requires that
-    // identity-type invariants survive a deserialize round trip;
-    // `Atom`'s `try_from = "String"` derive enforces OTP's
-    // 255-character cap, so a Bump payload carrying a 256-character
-    // module atom must fail to deserialize rather than constructing
-    // a value the type's constructor would have refused.
+    // The `module` field is an `Atom`. Identity-type invariants must
+    // survive a deserialize round trip: `Atom`'s `TryFrom<String>`
+    // enforces OTP's 255-character cap, so a Bump payload carrying a
+    // 256-character module atom must fail to deserialize rather than
+    // constructing a value the constructor would have refused. The
+    // error is attributed to that cap, not to an unrelated failure.
     let long_module: String = "a".repeat(256);
     let json = format!(
         r#"{{
@@ -70,9 +87,10 @@ fn bump_deserialize_rejects_over_long_atom() {
             "count": 1
         }}"#
     );
-    let err = serde_json::from_str::<Bump>(&json);
+    let err = serde_json::from_str::<Bump>(&json)
+        .expect_err("over-long Atom should be rejected on deserialize");
     assert!(
-        err.is_err(),
-        "over-long Atom should be rejected on deserialize"
+        err.to_string().contains("255"),
+        "deserialize error should name the atom cap, got: {err}"
     );
 }

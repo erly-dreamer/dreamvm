@@ -15,6 +15,7 @@ use erly_symbols::Atom;
 /// carries; callers that want a flat `{module -> bumps}` view
 /// aggregate themselves.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CoverData {
     /// File-system path the data was loaded from. `Some` only when
     /// constructed via [`crate::cover::open`]; `None` for [`crate::cover::parse`].

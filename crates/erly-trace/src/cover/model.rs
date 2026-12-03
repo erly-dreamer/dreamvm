@@ -146,10 +146,11 @@ pub struct CoverageSnapshot {
     /// Wall-clock time when the snapshot was assembled on the Rust side.
     ///
     /// Uses [`std::time::SystemTime`] so the timestamp can be
-    /// correlated with system logs and peer-side timestamps. Monotonic
-    /// timing (for example, elapsed duration between two snapshots)
-    /// requires capturing `SystemTime::now()` at both snapshot sites
-    /// and computing the difference.
+    /// correlated with system logs and peer-side timestamps. Wall
+    /// time can jump (NTP steps, manual adjustment), so measuring
+    /// elapsed time between two snapshots needs a monotonic clock:
+    /// capture a [`std::time::Instant`] at each snapshot site and
+    /// diff those, and keep `SystemTime` for correlation only.
     pub at: std::time::SystemTime,
 }
 
@@ -203,8 +204,12 @@ pub struct FunctionCoverage {
     pub call_count: Option<u64>,
     /// Per-clause coverage; one entry per function clause.
     pub clauses: Vec<ClauseCoverage>,
-    /// Line-level coverage. Populated when mode is `Line`,
-    /// `LineCounters`, or `Branch`.
+    /// Line-level coverage.
+    ///
+    /// Populated when mode is `Line` or `LineCounters`. Under
+    /// `Branch` (form-patch) the branch adapter emits
+    /// [`branch_coverage`](Self::branch_coverage) and leaves this
+    /// empty: branch instrumentation does not produce per-line rows.
     pub line_coverage: Vec<LineCoverage>,
     /// Branch coverage. Populated when mode is `Branch` (form-patch
     /// only).

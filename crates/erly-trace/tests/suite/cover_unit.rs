@@ -1,10 +1,10 @@
-//! Unit tests for erly-cover.
+//! Unit tests for the `erly_trace::cover` module.
 //!
-//! Real-fixture differential tests live in `tests/oracle.rs`. These
-//! tests exercise the parser with hand-built byte sequences: error
-//! variants, the `'$size'` indirection (which cover never produces in
-//! real workloads but the format permits), truncation modes, and
-//! proptest panic-freeness.
+//! Real-fixture differential tests live in `tests/suite/cover_oracle.rs`.
+//! These tests exercise the parser with hand-built byte sequences: error
+//! variants, the `'$size'` indirection (which OTP's `cover.erl write/2`
+//! emits whenever a compressed `term_to_binary` blob exceeds its 1-byte
+//! length prefix), truncation modes, and proptest panic-freeness.
 //!
 //! All test fixtures are constructed via erly-etf's encoder so they
 //! stay in lockstep with whatever ETF-version compatibility the
@@ -76,9 +76,10 @@ fn bump_blob(m: &str, f: &str, a: u32, c: u32, l: u32, count: u64) -> Vec<u8> {
     ]);
     let outer = Term::Tuple(vec![
         inner,
-        // Count fits in i32 for our test fixtures; real bump counts
-        // can exceed u32::MAX, but those are exercised in the
-        // overflow-specific test below using a hand-built BigInt.
+        // Counts use i32 here so the helper stays simple; counts beyond
+        // i32 are covered below: a BigInt count past u32::MAX decoding
+        // successfully (`count_above_u32_max_decodes`) and out-of-range
+        // counts surfacing typed errors (the overflow tests).
         Term::Integer(i32::try_from(count).expect("test count fits in i32")),
     ]);
     encode_with_prefix(&outer)
@@ -179,9 +180,9 @@ fn file_decl_then_bumps_in_order() {
 fn size_indirection_decodes_when_inner_blob_fits_in_first_prefix() {
     // Indirection works for any inner-blob size; we exercise the path
     // with a small inner blob to keep the test focused on the
-    // indirection mechanic, not on actual >255-byte payloads. (Cover
-    // never triggers indirection in real workloads -- compressed bump
-    // tuples stay tiny -- but the format permits it.)
+    // indirection mechanic rather than on a full >255-byte payload.
+    // (OTP's cover.erl write/2 emits this wrapper for any element
+    // whose compressed encoding exceeds 255 bytes.)
     let inner = bump_blob("m", "f", 0, 1, 100, 1);
     let bytes = frame_with_size_indirection(&inner);
 
@@ -193,10 +194,11 @@ fn size_indirection_decodes_when_inner_blob_fits_in_first_prefix() {
 
 #[test]
 fn size_indirection_with_actual_oversize_blob() {
-    // Build a FileDecl with a path long enough to push the compressed
-    // ETF blob past 255 bytes. ASCII repeats compress well, so we use
-    // a long unique string. We don't need to use [compressed] -- the
-    // parser doesn't care about compression, only about ETF decode.
+    // Build a FileDecl whose ETF blob exceeds 255 bytes so the framing
+    // must use the {'$size', N} indirection: a 2000-character path of
+    // repeating letters, encoded directly (no compression involved;
+    // the parser only cares about ETF decode, and OTP's writer applies
+    // the same indirection to compressed and plain blobs alike).
     let long_path: String = (0..2000).map(|i| ((i % 26) as u8 + b'a') as char).collect();
     let inner = file_decl_blob("longmod", &long_path);
     assert!(
@@ -492,6 +494,32 @@ fn negative_bigint_arity_surfaces_invalid_integer() {
     }
 }
 
+#[test]
+fn count_above_u32_max_decodes() {
+    use erly_etf::{BigInt, Sign};
+    // Long-running workloads legitimately exceed u32::MAX counts
+    // (Bump.count is u64); a BigInt count of 2^32 must decode
+    // successfully rather than surfacing as an overflow error.
+    let bigint = BigInt {
+        sign: Sign::Positive,
+        digits: vec![0, 0, 0, 0, 1], // 2^32
+    };
+    let inner = Term::Tuple(vec![
+        Term::Atom(Atom::known("bump")),
+        Term::Atom(Atom::known("m")),
+        Term::Atom(Atom::known("f")),
+        Term::Integer(0),
+        Term::Integer(1),
+        Term::Integer(1),
+    ]);
+    let outer = Term::Tuple(vec![inner, Term::BigInt(bigint)]);
+    let blob = encode_with_prefix(&outer);
+    let bytes = frame_byte_prefix(&blob);
+    let data = erly_trace::cover::parse(&bytes).unwrap();
+    let bumps: Vec<_> = data.bumps().collect();
+    assert_eq!(bumps[0].count, u64::from(u32::MAX) + 1);
+}
+
 // ----- $size indirection: malformed wrapper --------------------------
 
 #[test]
@@ -523,16 +551,12 @@ fn size_indirection_with_non_integer_size_yields_framing_error() {
 }
 
 #[test]
-fn dollar_size_lookalike_atom_falls_through_to_classifier() {
+fn dollar_size_lookalike_atom_is_invalid_item_not_clause_data() {
     // A 2-tuple whose first element is the atom `$size_other` (not
     // `$size`) must NOT be treated as an indirection wrapper. It is
-    // also not the canonical bump-pair shape (whose first element is
-    // a tuple, not an atom), so it lands in the OTP 26 clause-data
-    // arm of `classify_item`: any 2-tuple `{Atom, _}` matches the
-    // OTP 26 `{Module, Clauses}` discriminator and is surfaced as
-    // `Otp26ClauseDataNotSupported`. The point of this test is to
-    // pin down that the `$size_*` lookalike does NOT escape as a
-    // framing error -- the classifier owns the rejection.
+    // also not the OTP 26 clause-data shape: its second element is an
+    // integer, not a clauses list. The classifier surfaces the generic
+    // invalid-item error for it instead of the legacy-data label.
     let lookalike = Term::Tuple(vec![
         Term::Atom(Atom::known("$size_other")),
         Term::Integer(42),
@@ -541,10 +565,42 @@ fn dollar_size_lookalike_atom_falls_through_to_classifier() {
     let bytes = frame_byte_prefix(&blob);
 
     let err = erly_trace::cover::parse(&bytes).unwrap_err();
-    assert!(matches!(
-        err,
-        CoverError::Otp26ClauseDataNotSupported { .. }
-    ));
+    match err {
+        CoverError::InvalidItemShape { detail, .. } => {
+            assert!(
+                detail.contains("neither a clauses list"),
+                "detail: {detail}"
+            );
+        }
+        other => panic!("expected InvalidItemShape, got {other:?}"),
+    }
+}
+
+#[test]
+fn atom_led_tuple_with_list_tail_is_still_otp26_clause_data() {
+    // The clauses-list tail is what identifies the legacy shape; an
+    // atom-led 2-tuple keeps the typed Otp26ClauseDataNotSupported
+    // error when the tail really is a list (including an empty one).
+    for tail in [
+        Term::List {
+            elements: vec![Term::Tuple(vec![
+                Term::Atom(Atom::known("m")),
+                Term::Atom(Atom::known("f")),
+                Term::Integer(0),
+                Term::Integer(1),
+            ])],
+            tail: Box::new(Term::Nil),
+        },
+        Term::Nil,
+    ] {
+        let term = Term::Tuple(vec![Term::Atom(Atom::known("some_module")), tail]);
+        let blob = encode_with_prefix(&term);
+        let bytes = frame_byte_prefix(&blob);
+        match erly_trace::cover::parse(&bytes).unwrap_err() {
+            CoverError::Otp26ClauseDataNotSupported { .. } => {}
+            other => panic!("expected Otp26ClauseDataNotSupported, got {other:?}"),
+        }
+    }
 }
 
 // ----- ETF errors ----------------------------------------------------
