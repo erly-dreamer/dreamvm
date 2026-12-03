@@ -4,9 +4,10 @@
 //! `io_lib:format/2` (the `~` control-sequence interpreter, also called
 //! `fwrite/2`), `io_lib:write/1,2` (the `~w` term form), and the
 //! single-line `~p` pretty form. Pass a term in, get the text OTP would
-//! print on that surface; the multi-line `~p` layout, `chars_limit`
-//! truncation, and runtime identity channels documented in "Runtime
-//! stance and limitations" below are the exceptions.
+//! print on that surface, within the documented control and output
+//! limits; "Runtime stance and limitations" below records the
+//! exceptions, among them the multi-line `~p` layout, `chars_limit`
+//! truncation, runtime identity channels, and the retained-output cap.
 //!
 //! This module requires the `io-lib` Cargo feature (and the default
 //! `std` feature).
@@ -45,10 +46,10 @@
 //!   control-sequence set is supported (`~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b
 //!   ~x ~X ~# ~+ ~n ~i ~~`) with field-width, precision, pad-char, and
 //!   left-adjust modifiers, the `~*` argument-supplied numeric modifier,
-//!   and the `t` (unicode) and `l` modifiers. Map ordering supports `~k`
-//!   (entries render sorted by Erlang term order); the custom-ordering
-//!   `~K` is not supported. Defaults the host printable
-//!   range to [`PrintableRange::Latin1`].
+//!   and the `t` (unicode) and `l` modifiers. The `k` modifier (`~kp`)
+//!   renders map entries sorted by Erlang term order; the custom-ordering
+//!   `K` modifier (`~Kp`, OTP's reversed ordering) is not supported.
+//!   Defaults the host printable range to [`PrintableRange::Latin1`].
 //! - [`format_chardata`](fn@format_chardata): the OTP-boundary form. Returns
 //!   flattened Erlang chardata and preserves non-scalar integers emitted by
 //!   unicode `~tc` and arbitrary non-list leaves repeated from a dynamic pad
