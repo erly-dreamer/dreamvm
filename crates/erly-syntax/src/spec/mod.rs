@@ -106,6 +106,12 @@ pub use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
 /// records, behaviour declarations, ...) are skipped silently: this
 /// crate is a *view*, not a parser of the full module.
 ///
+/// Limit: a type declaration's arity is stored as `u8`, so a declaration
+/// with more than 255 type parameters is refused with
+/// [`SpecError::InvalidArity`]. OTP itself does not bound type arity and
+/// can compile wider declarations; the bound is DREAM's table identity,
+/// not the language's.
+///
 /// `module` names the module whose forms these are; remote `-spec
 /// M:F/A` forms key under their explicit module rather than this one.
 pub fn from_forms(module: ModuleRef, forms: Vec<Form>) -> Result<SpecDb, SpecError> {

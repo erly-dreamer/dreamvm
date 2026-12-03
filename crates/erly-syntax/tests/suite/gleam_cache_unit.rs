@@ -357,6 +357,9 @@ fn version_rejects_what_hexpm_rejects() {
         "1.0.0--a",
         "1.0.0-a-",
         "1.0.0-a--b",
+        // A hyphen-separated run with a leading zero lexes as hexpm's
+        // `LeadingZero` token, which is not a valid identifier start.
+        "1.0.0-a-01",
         "1.0.0-under_score",
         "1.0.0-a.b.",
     ] {

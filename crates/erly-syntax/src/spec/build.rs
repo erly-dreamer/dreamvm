@@ -121,9 +121,10 @@ fn insert_type(
 ) -> Result<(), SpecError> {
     // DREAM's `TypeRef` identity carries `u8` arity. OTP's own tables do
     // not bound type arity (`erl_lint` derives the key from the argument
-    // list length), but no producer emits more than 255 type parameters;
-    // a larger declaration is refused with `InvalidArity` rather than
-    // narrowed silently.
+    // list length, and the pinned OTP compiles and exports declarations
+    // past 255 parameters), so this limit is DREAM's, not OTP's: it is
+    // documented on `spec::from_forms` and a larger declaration is
+    // refused with `InvalidArity` rather than narrowed silently.
     let arity = u8::try_from(params.len()).map_err(|_| SpecError::InvalidArity {
         actual: u32::try_from(params.len()).unwrap_or(u32::MAX),
         anno: Box::new(anno.clone()),

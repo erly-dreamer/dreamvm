@@ -15,7 +15,7 @@
 //! - each of `major`, `minor`, and `patch` is ASCII digits with no leading
 //!   zero (`01.0.0` is rejected),
 //! - each dot-separated pre-release identifier is alphanumeric runs joined
-//!   by single hyphens -- no leading, trailing, or doubled hyphen -- and
+//!   by single hyphens (no leading, trailing, or doubled hyphen) and
 //!   numeric only when it has no leading zero: `1.0.0-01` and `1.0.0--a`
 //!   are rejected rather than mis-read; an all-digit run beyond `u32` is
 //!   alphanumeric, matching hexpm's lexer fallback (`component()` in
@@ -56,9 +56,9 @@ pub enum Identifier {
     /// An alphanumeric identifier, compared lexically.
     ///
     /// Hand-built values must satisfy the grammar [`Version::parse`]
-    /// accepts: alphanumeric runs joined by single hyphens -- no
-    /// leading, trailing, or doubled hyphen, and not an all-digit
-    /// canonical number. An all-digit run is semver-numeric, so a
+    /// accepts: alphanumeric runs joined by single hyphens (no leading,
+    /// trailing, or doubled hyphen) and not an all-digit canonical
+    /// number. An all-digit run is semver-numeric, so a
     /// hand-built `AlphaNumeric` carrying canonical numeric text
     /// serialises to a string that reparses as
     /// [`Identifier::Numeric`] -- the wire form cannot tell the two
@@ -124,7 +124,7 @@ impl Version {
     /// Returns the offending input when the string is not `major.minor.patch`
     /// optionally followed by `-pre` and/or `+build`, when any of the three
     /// numbers carries a leading zero, when a pre-release identifier is empty,
-    /// carries a leading zero on an otherwise-numeric identifier, starts,
+    /// carries a leading zero on an otherwise-numeric run, starts,
     /// ends, or doubles a hyphen, or uses a character outside
     /// `[0-9A-Za-z-]`, or when build metadata is empty or uses a character
     /// outside `[0-9A-Za-z.]`.
@@ -182,10 +182,21 @@ impl Version {
                     // hexpm's `identifier()` builds each dot-separated
                     // identifier from alphanumeric or numeric tokens joined
                     // by single hyphens: a leading, trailing, or doubled
-                    // hyphen has no token to start with and errors.
+                    // hyphen has no token to start with and errors, and a
+                    // hyphen-separated run with a leading zero lexes as a
+                    // `LeadingZero` token, which is not a valid identifier
+                    // start (`1.0.0-a-01` is rejected).
                     if part.is_empty()
                         || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                        || part.split('-').any(str::is_empty)
+                        || part.split('-').any(|run| {
+                            // A run is alphanumeric (always valid) or
+                            // numeric with no leading zero; `01` lexes as
+                            // hexpm's `LeadingZero` token, which is not a
+                            // valid identifier start.
+                            run.is_empty()
+                                || (run.bytes().all(|b| b.is_ascii_digit())
+                                    && !is_canonical_number(run))
+                        })
                     {
                         return Err(malformed());
                     }
