@@ -1,9 +1,9 @@
 //! Scan legacy EDoc comment blocks in Erlang source and split them into
 //! typed tag values.
 //!
-//! Walk source text, find `%%` comment blocks, split them on `@<tag>`
-//! markers, and produce typed [`DocSection`] values with each tag's raw
-//! body text and source span. The output gives doc generators, LSP hover
+//! Walk source text, find `%`-prefixed comment blocks, split them on
+//! `@<tag>` markers, and produce typed [`DocSection`] values with each tag's
+//! raw body text and source span. The output gives doc generators, LSP hover
 //! providers, and documentation-completeness linters structured access to
 //! EDoc tag content without re-implementing the line-by-line scanning from
 //! OTP's `edoc_tags` module.
@@ -22,9 +22,9 @@
 //! ## Background
 //!
 //! EDoc is Erlang's legacy inline documentation format. Tags such as
-//! `@doc`, `@param`, and `@since` are written inside `%%` comment lines
-//! above modules and functions. OTP 27 introduced the `-doc` module
-//! attribute as a successor; this crate handles the legacy `%%` form
+//! `@doc`, `@param`, and `@since` are written inside `%`-prefixed comment
+//! lines above modules and functions. OTP 27 introduced the `-doc` module
+//! attribute as a successor; this crate handles the legacy comment form
 //! only.
 //!
 //! If you are coming from Rust and have not worked with EDoc: the tags

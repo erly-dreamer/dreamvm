@@ -158,12 +158,11 @@ pub enum Form {
         /// Source position.
         anno: Anno,
     },
-    /// `erl_parse`'s `{eof, Location}` sentinel. Compiled debug forms can
-    /// contain it: the parser ends its form list with this marker and the
-    /// Dbgi-stored abstract code retains it, so `parse_form` surfaces it.
-    /// It is a parser sentinel, not a form: a `Form` round-tripped
-    /// through `parse_form` is total over the absform vocabulary except
-    /// for `Eof`, which `print_form` omits.
+    /// The `{eof, Location}` form-list sentinel. Compiled debug forms can
+    /// contain it: `epp:parse_file/1` ends the form list it produces with
+    /// this marker (epp.erl:492-501 in the pinned OTP), the Dbgi-stored
+    /// abstract code retains it, and `parse_form` surfaces it.
+    /// `print_form` omits it.
     Eof {
         /// Source position.
         anno: Anno,

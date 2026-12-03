@@ -276,8 +276,10 @@ enum LineRole<'a> {
     /// catch-all then drops the line and leaves no tag open
     /// (edoc_tags.erl:149-186 reached from `scan_tag_lines`).
     ClosesAndDrops,
-    /// The line is continuation body text (or pre-tag prose while the
-    /// block has no tags yet).
+    /// The line is not a marker: continuation body text of the open tag,
+    /// pre-tag prose while the block has no tags yet, or an untagged line
+    /// in a block that already produced a tag, which the caller discards
+    /// like OTP's catch-all.
     Continuation,
 }
 
@@ -287,9 +289,10 @@ enum LineRole<'a> {
 ///
 /// - No tag open yet (`scan_lines`, lines 136-158): a `TODO:` line or a
 ///   fully valid `@`-marker opens a tag; the initial name character may
-///   also be `_` here. Anything else is prose (erly keeps pre-tag prose
-///   in `leading_body` where OTP's catch-all drops it, an erly
-///   convenience).
+///   also be `_` here. Anything else is prose while the block has no tags
+///   yet (erly keeps it in `leading_body`, where OTP's catch-all drops it,
+///   an erly convenience); once the block has produced a tag, untagged
+///   lines are discarded.
 /// - A tag is open (`scan_tag_lines`, lines 196-211): a line beginning
 ///   `TODO:` or `@`+LETTER (per `is_continuation_tag_initial`; no `_` arm,
 ///   no digit arm) closes the current tag BEFORE the marker is validated.
