@@ -247,7 +247,10 @@ fn decode_error_connection_remains_usable() {
         matches!(
             source,
             SessionError::BadReply {
-                reason: ReplyParseError::UnexpectedShape { context: "node reply", .. }
+                reason: ReplyParseError::UnexpectedShape {
+                    context: "node reply",
+                    ..
+                }
             }
         ),
         "expected the decoder-failure branch, got {source:?}"

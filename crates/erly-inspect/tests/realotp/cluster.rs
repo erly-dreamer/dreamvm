@@ -529,9 +529,9 @@ fn ets_first_keys_against_real_otp_with_companion() {
                             .iter()
                             .map(|t| match t {
                                 Term::SmallInteger(n) => *n,
-                                other => panic!(
-                                    "unexpected element in otp_release charlist: {other:?}"
-                                ),
+                                other => {
+                                    panic!("unexpected element in otp_release charlist: {other:?}")
+                                }
                             })
                             .collect();
                         String::from_utf8(chars).unwrap_or_default()

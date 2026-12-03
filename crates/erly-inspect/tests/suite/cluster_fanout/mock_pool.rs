@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_local_caller};
+use erly_dist::DistMessage;
 use erly_dist::pool::blocking::{
     ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy, SkipReason,
 };
-use erly_dist::DistMessage;
 use erly_etf::{BigInt, Sign, Term};
 use erly_inspect::cluster::fanout::{FleetError, FleetSession, NodeDownReason, WhereisTarget};
 use erly_inspect::cluster::{ClusterError, ReplyParseError, SessionError, TermDescription};
@@ -573,7 +573,9 @@ fn whereis_anywhere_no_peers_all_skipped() {
     let peers = pool.peers();
     assert_eq!(peers.len(), 3);
     assert!(
-        peers.iter().all(|s| matches!(s.state, PeerState::Failed { .. })),
+        peers
+            .iter()
+            .all(|s| matches!(s.state, PeerState::Failed { .. })),
         "all three peers must be Failed before the fleet call, got: {peers:?}"
     );
     // All three peers are Failed -> skipped in fan_out; no closure ran.
@@ -703,7 +705,9 @@ fn partition_view_no_peers_all_skipped() {
     let peers = pool.peers();
     assert_eq!(peers.len(), 3);
     assert!(
-        peers.iter().all(|s| matches!(s.state, PeerState::Failed { .. })),
+        peers
+            .iter()
+            .all(|s| matches!(s.state, PeerState::Failed { .. })),
         "all three peers must be Failed before the fleet call, got: {peers:?}"
     );
     let _ = local;
@@ -892,12 +896,10 @@ fn cluster_topology_returns_nodes_connected_views() {
     // are only meaningful when the recorded request actually selected the
     // connected-node route (`erlang:nodes(connected)`), which the mock's
     // reply synthesis alone cannot distinguish from `erlang:nodes/0`.
-    let (adapter1, sent1) = MockAdapter::new(vec![term_list(vec![atom_term(
-        "topology_c@127.0.0.1",
-    )])]);
-    let (adapter2, sent2) = MockAdapter::new(vec![term_list(vec![atom_term(
-        "topology_c@127.0.0.1",
-    )])]);
+    let (adapter1, sent1) =
+        MockAdapter::new(vec![term_list(vec![atom_term("topology_c@127.0.0.1")])]);
+    let (adapter2, sent2) =
+        MockAdapter::new(vec![term_list(vec![atom_term("topology_c@127.0.0.1")])]);
     let mut pool = make_pool(vec![Ok(adapter1), Ok(adapter2)]);
     pool.add_peer(n1.clone());
     pool.add_peer(n2.clone());

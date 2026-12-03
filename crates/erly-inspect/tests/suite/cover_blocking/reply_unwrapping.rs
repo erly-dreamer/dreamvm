@@ -49,6 +49,29 @@ fn extract_mf(msg: &DistMessage) -> (String, String) {
     (m.as_str().to_owned(), f.as_str().to_owned())
 }
 
+/// Extract the RPC argument list from a `RegSend` envelope: the request
+/// tuple is `{call, M, F, Args, ...}`.
+fn extract_args(msg: &DistMessage) -> Vec<Term> {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request element should be a tuple");
+    };
+    assert!(request.len() >= 4, "request should carry an args element");
+    match &request[3] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil), "args must be proper");
+            elements.clone()
+        }
+        Term::Nil => vec![],
+        other => panic!("expected args list, got {other:?}"),
+    }
+}
+
 /// Per F-0006 (probe-first): scripts the "companion already loaded"
 /// branch: 3 anchor RPCs (system_info -> version -> install_anchor).
 fn anchor_install_replies(pid: &Pid) -> Vec<Term> {
@@ -246,7 +269,7 @@ fn not_covered_badrpc_exit_badarg_skipped_in_survey() {
     ]);
     replies.push(Term::Tuple(vec![atom_term("badrpc"), exit_badarg]));
 
-    let (adapter, _sent) = MockAdapter::new(replies);
+    let (adapter, sent) = MockAdapter::new(replies);
     let mut rpc = mock_rpc();
     let mut adapter = adapter;
 
@@ -267,6 +290,22 @@ fn not_covered_badrpc_exit_badarg_skipped_in_survey() {
         "skipped NotCovered module; expected empty modules, got {:?}",
         snap.modules
     );
+    // The empty snapshot is only meaningful if the selected module's
+    // coverage request was issued (and its reply consumed by the skip).
+    let msgs = sent.lock().unwrap();
+    assert_eq!(
+        msgs.len(),
+        8,
+        "7 begin RPCs + 1 get_coverage expected, got {}",
+        msgs.len()
+    );
+    let (m, f) = extract_mf(&msgs[7]);
+    assert_eq!((m.as_str(), f.as_str()), ("code", "get_coverage"));
+    assert_eq!(
+        extract_args(&msgs[7]),
+        vec![Term::Atom(a("function")), Term::Atom(a("mymod"))],
+        "the coverage request targets the selected module at function level"
+    );
 }
 
 #[test]
@@ -281,7 +320,7 @@ fn not_covered_direct_exit_badarg_skipped_in_survey() {
         Term::Tuple(vec![atom_term("badarg"), Term::Nil]),
     ]));
 
-    let (adapter, _sent) = MockAdapter::new(replies);
+    let (adapter, sent) = MockAdapter::new(replies);
     let mut rpc = mock_rpc();
     let mut adapter = adapter;
 
@@ -301,6 +340,22 @@ fn not_covered_direct_exit_badarg_skipped_in_survey() {
         snap.modules.is_empty(),
         "skipped NotCovered module; expected empty modules, got {:?}",
         snap.modules
+    );
+    // The empty snapshot is only meaningful if the selected module's
+    // coverage request was issued (and its reply consumed by the skip).
+    let msgs = sent.lock().unwrap();
+    assert_eq!(
+        msgs.len(),
+        8,
+        "7 begin RPCs + 1 get_coverage expected, got {}",
+        msgs.len()
+    );
+    let (m, f) = extract_mf(&msgs[7]);
+    assert_eq!((m.as_str(), f.as_str()), ("code", "get_coverage"));
+    assert_eq!(
+        extract_args(&msgs[7]),
+        vec![Term::Atom(a("function")), Term::Atom(a("mymod"))],
+        "the coverage request targets the selected module at function level"
     );
 }
 
@@ -414,14 +469,16 @@ fn form_patch_explicit_path_proceeds_past_path_resolution() {
 }
 
 /// Auto + Branch mode resolves to FormPatch (not deferred). Verify the path
-/// proceeds past path-resolution into the instrument pipeline.
+/// proceeds past path-resolution into the instrument pipeline: the recorded
+/// requests are the coverage-support probe followed by the loaded-module
+/// query, and the surfaced error is that query's timeout.
 #[test]
 fn form_patch_auto_branch_proceeds_past_path_resolution() {
     // Only coverage_support reply; erlang:loaded/0 will time out -> not FormPatchDeferred.
     let replies = vec![
         atom_term("true"), // coverage_support
     ];
-    let (adapter, _sent) = MockAdapter::new(replies);
+    let (adapter, sent) = MockAdapter::new(replies);
     let mut rpc = mock_rpc();
     let mut adapter = adapter;
 
@@ -439,6 +496,26 @@ fn form_patch_auto_branch_proceeds_past_path_resolution() {
         !matches!(err, CoverClientError::FormPatchDeferred { .. }),
         "Auto+Branch must NOT return FormPatchDeferred (chunk B implemented): {err:?}"
     );
+    assert!(
+        matches!(
+            err,
+            CoverClientError::Timeout {
+                context: "erlang:loaded/0"
+            }
+        ),
+        "expected the loaded-module query to time out, got {err:?}"
+    );
+    let msgs = sent.lock().unwrap();
+    assert_eq!(
+        msgs.len(),
+        2,
+        "expected coverage_support then erlang:loaded/0, got {}",
+        msgs.len()
+    );
+    let (m0, f0) = extract_mf(&msgs[0]);
+    assert_eq!((m0.as_str(), f0.as_str()), ("code", "coverage_support"));
+    let (m1, f1) = extract_mf(&msgs[1]);
+    assert_eq!((m1.as_str(), f1.as_str()), ("erlang", "loaded"));
 }
 
 // ---------------------------------------------------------------------------

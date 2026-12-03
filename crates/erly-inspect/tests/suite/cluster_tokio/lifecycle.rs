@@ -2,7 +2,9 @@ use dreamvm_test_support::otp_harness::mock_async::{
     MockAsyncAdapter, MockAsyncError, mock_peer_info, mock_rpc,
 };
 use erly_dist::tokio::ConnectOptions;
-use erly_dist::{DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, MonitorTarget, NodeDownReason};
+use erly_dist::{
+    DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, MonitorTarget, NodeDownReason,
+};
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 

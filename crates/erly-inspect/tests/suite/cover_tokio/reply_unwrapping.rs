@@ -23,6 +23,31 @@ fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
 
+/// Extract the RPC call target `(module, function)` from a `RegSend`
+/// envelope (`{'$gen_call', From, {call, M, F, Args, Gleader}}`).
+fn extract_mf(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request element should be a tuple");
+    };
+    let Term::Atom(m) = &request[1] else {
+        panic!("M should be an atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F should be an atom");
+    };
+    (m.as_str().to_owned(), f.as_str().to_owned())
+}
+
 fn error_tuple(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("error"), reason])
 }
@@ -436,7 +461,11 @@ async fn snapshot_not_covered_module_skipped() {
         atom_list(&["my_mod"]),
         not_covered_reply,
     ];
-    let mut client = build_client(replies);
+    // Keep the send record: the expected empty snapshot is only meaningful
+    // if the selected module's coverage request was issued and its
+    // not-covered reply consumed.
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    let mut client = CoverTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let config = native_config_include("my_mod");
     client.begin(config).await.unwrap();
     // NotCovered is silently skipped; snapshot is empty (module not included).
@@ -446,6 +475,15 @@ async fn snapshot_not_covered_module_skipped() {
         0,
         "not-covered module should be skipped"
     );
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        4,
+        "3 begin RPCs + 1 get_coverage expected, got {}",
+        messages.len()
+    );
+    let (m, f) = extract_mf(&messages[3]);
+    assert_eq!((m.as_str(), f.as_str()), ("code", "get_coverage"));
 }
 
 // ---------------------------------------------------------------------------

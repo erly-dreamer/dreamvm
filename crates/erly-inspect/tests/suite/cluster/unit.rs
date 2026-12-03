@@ -990,7 +990,10 @@ fn count_children_ignores_unknown_key_with_non_integer_value() {
         tuple2(Term::Atom(Atom::known("active")), int(3)),
         tuple2(Term::Atom(Atom::known("supervisors")), int(1)),
         tuple2(Term::Atom(Atom::known("workers")), int(2)),
-        tuple2(Term::Atom(Atom::known("ext_prop")), Term::Atom(Atom::known("not_a_count"))),
+        tuple2(
+            Term::Atom(Atom::known("ext_prop")),
+            Term::Atom(Atom::known("not_a_count")),
+        ),
     ]);
     let counts = parser.parse(reply).expect("unknown key is ignored");
     assert_eq!(counts.specs, 4);
@@ -3002,7 +3005,11 @@ mod session_system_info_badrpc {
                 ),
             ),
         );
-        for second_reply in [nodedown, undef_with_badarg_in_stack, badarg_wrong_inner_arity] {
+        for second_reply in [
+            nodedown,
+            undef_with_badarg_in_stack,
+            badarg_wrong_inner_arity,
+        ] {
             let mut rpc = test_rpc();
             let replies = vec![otp_release_reply(), second_reply, schedulers_online_reply()];
             let (mut adapter, sent) = MockAdapter::new(replies);

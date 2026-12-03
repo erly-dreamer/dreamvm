@@ -40,8 +40,7 @@ async fn connect_to_fixture(
         match client.all_loaded().await {
             Ok(_) => return client,
             Err(CodeTokioClientError::NodeDown { .. })
-            | Err(CodeTokioClientError::RpcTimeout { .. })
-            | Err(CodeTokioClientError::Codec(_)) => {
+            | Err(CodeTokioClientError::RpcTimeout { .. }) => {
                 client.close().await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }

@@ -123,6 +123,10 @@ fn recv_reply(
     let deadline = std::time::Instant::now() + TIMEOUT;
     loop {
         if std::time::Instant::now() >= deadline {
+            // Retire the in-flight correlation before surfacing the
+            // timeout: this attempt owns the auxiliary `Rpc` locally, so
+            // the pending entry must not outlive the failed wait.
+            rpc.cancel(pending_id);
             return Err("recv_reply timeout".to_owned());
         }
         let events = conn
@@ -154,7 +158,11 @@ fn reload_covworker(rpc: &mut Rpc, conn: &mut DistConnection) -> Result<(), Stri
     let reply = recv_reply(rpc, conn, pending_id)?;
     match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
-            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "module") {
+            // {module, covworker} is the success shape; the acknowledged
+            // module must be the one this helper requested.
+            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "module")
+                && matches!(&elems[1], Term::Atom(m) if m.as_str() == "covworker")
+            {
                 return Ok(());
             }
             Err(format!("reload load_file failed: {reply:?}"))
@@ -184,7 +192,8 @@ fn drive_covworker(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result<(
 /// exclusive `&mut` to `sess_rpc`/`sess_conn`; reload and drive use `aux_*`.
 #[test]
 fn native_function_mode_begin_snapshot_reset_end() {
-    let tmpdir = "/tmp/erly_cov_fn1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fn1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     if prepare_covworker(tmpdir).is_err() {
         return; // Skip if erlc is not available.
     }
@@ -193,7 +202,7 @@ fn native_function_mode_begin_snapshot_reset_end() {
         Duration::from_secs(2),
         |_e: &String| true,
         || {
-            let fixture = match start_cover_node("coverlive_fn1", tmpdir) {
+            let fixture = match start_cover_node("coverlive_fn1", &tmpdir) {
                 Some(f) => f,
                 None => return Ok(()),
             };
@@ -282,7 +291,8 @@ fn native_function_mode_begin_snapshot_reset_end() {
 /// snapshot: go/0 has call_count == Some(3).
 #[test]
 fn native_function_counters_mode_snapshot_has_call_counts() {
-    let tmpdir = "/tmp/erly_cov_fc1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fc1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     if prepare_covworker(tmpdir).is_err() {
         return;
     }
@@ -354,7 +364,8 @@ fn native_function_counters_mode_snapshot_has_call_counts() {
 /// drive 3 -> snapshot has line hits for covworker.
 #[test]
 fn native_line_mode_snapshot_has_line_hits() {
-    let tmpdir = "/tmp/erly_cov_line1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_line1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     if prepare_covworker(tmpdir).is_err() {
         return;
     }
@@ -423,7 +434,8 @@ fn native_line_mode_snapshot_has_line_hits() {
 /// drive 3 -> snapshot: at least one LineCoverage has call_count > 0.
 #[test]
 fn native_line_counters_mode_snapshot_has_call_counts() {
-    let tmpdir = "/tmp/erly_cov_lc1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_lc1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     if prepare_covworker(tmpdir).is_err() {
         return;
     }
@@ -558,7 +570,8 @@ fn fp_function_mode_begin_snapshot_reset_end() {
     if !epmd_available() || !erl_available() {
         return;
     }
-    let tmpdir = "/tmp/erly_cov_fp_fn1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fp_fn1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     // form-patch requires abstract_code in the Dbgi chunk; +line_coverage
     // replaces it with `none`. Use +debug_info for the form-patch beam.
     if prepare_covworker_debug_info(tmpdir).is_err() {
@@ -660,7 +673,8 @@ fn fp_branch_mode_snapshot_has_branch_hits() {
     if !epmd_available() || !erl_available() {
         return;
     }
-    let tmpdir = "/tmp/erly_cov_fp_br1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fp_br1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     if prepare_branch_worker(tmpdir).is_err() {
         return;
     }
@@ -753,7 +767,8 @@ fn fp_line_counters_mode_snapshot_has_line_hits() {
     if !epmd_available() || !erl_available() {
         return;
     }
-    let tmpdir = "/tmp/erly_cov_fp_lc1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fp_lc1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     if prepare_covworker_debug_info(tmpdir).is_err() {
         return;
     }
@@ -983,7 +998,8 @@ fn drive_elixir_calc(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result
 /// - Snapshot: assert non-empty line coverage with at least one hit.
 #[test]
 fn fp_elixir_line_mode_snapshot_has_line_hits() {
-    let tmpdir = "/tmp/erly_cov_elixir_line1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_elixir_line1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     let Some(elixir_ebin) = prepare_elixir_calc_or_skip(tmpdir) else {
         return;
     };
@@ -1053,7 +1069,8 @@ fn fp_elixir_line_mode_snapshot_has_line_hits() {
 /// - Assert at least one line has `call_count > 0`.
 #[test]
 fn fp_elixir_line_counters_mode_snapshot_has_call_counts() {
-    let tmpdir = "/tmp/erly_cov_elixir_lc1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_elixir_lc1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     let Some(elixir_ebin) = prepare_elixir_calc_or_skip(tmpdir) else {
         return;
     };
@@ -1126,7 +1143,8 @@ fn fp_elixir_line_counters_mode_snapshot_has_call_counts() {
 /// fresh hits. Validates the reset path on the Elixir branch end-to-end.
 #[test]
 fn fp_elixir_line_mode_reset_clears_and_reaccumulates() {
-    let tmpdir = "/tmp/erly_cov_elixir_rst1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_elixir_rst1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     let Some(elixir_ebin) = prepare_elixir_calc_or_skip(tmpdir) else {
         return;
     };
@@ -1236,7 +1254,8 @@ fn fp_branch_mode_snapshot_has_real_labels_and_node_lines() {
     if !epmd_available() || !erl_available() {
         return;
     }
-    let tmpdir = "/tmp/erly_cov_fp_br2";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fp_br2", std::process::id());
+    let tmpdir = tmpdir.as_str();
     if prepare_branch_worker(tmpdir).is_err() {
         return;
     }
@@ -1491,7 +1510,8 @@ fn prepare_elixir_branchy_or_skip(tmpdir: &str) -> Option<String> {
 
 #[test]
 fn fp_elixir_branch_mode_generated_flag_and_node_lines() {
-    let tmpdir = "/tmp/erly_cov_elixir_br1";
+    let tmpdir = format!("{}_{}", "/tmp/erly_cov_elixir_br1", std::process::id());
+    let tmpdir = tmpdir.as_str();
     let Some(elixir_ebin) = prepare_elixir_branchy_or_skip(tmpdir) else {
         return;
     };
