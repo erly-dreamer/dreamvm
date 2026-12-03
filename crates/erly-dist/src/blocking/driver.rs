@@ -1222,9 +1222,11 @@ pub fn send<T: BlockingTransport>(
 ///
 /// The deadline is checked before any new output is admitted: a call whose
 /// deadline has already passed encodes nothing. Once the message is admitted,
-/// a flush that completes the queue succeeds even if the clock passed during
-/// the final write; a residual still queued at expiry returns
-/// `Timeout { stage: Write }` with the bytes left in `write_buf`.
+/// the first flush completion attempt succeeds even if the clock passed
+/// during the final write; a flush that already blocked once (pending TLS
+/// record output) is a retry, and a retry never starts after expiry, so the
+/// send returns `Timeout { stage: Write }` with the bytes left in `write_buf`
+/// and any events staged during the wait re-injected for the next `poll`.
 ///
 /// A full write buffer is backpressure here, not a failure: unlike `send`,
 /// this never returns `Err(WriteBufferFull)`. That mirrors OTP, where a
@@ -1348,6 +1350,7 @@ pub fn send_blocking<T: BlockingTransport>(
     // 1 ns `SO_SNDTIMEO` expiry apart from a real failure -- into one linear
     // path, and removes the `Ok(()) | Err(_) if cond` hazard the old shape
     // needed a comment to guard against.
+    let mut flush_retry_pending = false;
     loop {
         if state.connection.is_none() {
             reinject_pending_events(state, &mut pending_events);
@@ -1363,6 +1366,17 @@ pub fn send_blocking<T: BlockingTransport>(
         state.check_backpressure();
 
         if state.write_buf.is_empty() {
+            // A blocked flush makes the next attempt a retry: gate it on the
+            // deadline before running it. The FIRST completion attempt after
+            // the plaintext queue drains is exempt (a flush that finishes the
+            // queue succeeds even if the clock passed during the final
+            // write), but once a retry is pending an expired send fails.
+            if flush_retry_pending && Instant::now() >= deadline {
+                reinject_pending_events(state, &mut pending_events);
+                return Err(DriverError::Timeout {
+                    stage: TimeoutStage::Write,
+                });
+            }
             // The plaintext queue drained. rustls's `Stream::write` returns
             // the plaintext-accepted count and deliberately discards the
             // underlying record-layer I/O result ("callers will learn of
@@ -1373,8 +1387,9 @@ pub fn send_blocking<T: BlockingTransport>(
             // on a later call. Plain TCP flush is a no-op. `WouldBlock` on
             // the non-blocking socket means record output is still pending:
             // the send stays inside this deadline loop and retries the flush
-            // after each poll slice, so success is only reported once the
-            // TLS layer has actually drained (the TLS adapter's send_blocking
+            // after each poll slice, never starting a retry after expiry, so
+            // success is only reported once the TLS layer has actually
+            // drained within the deadline (the TLS adapter's send_blocking
             // contract promises the socket, not the queue), or
             // `Timeout { Write }` at expiry.
             match transport.flush() {
@@ -1383,7 +1398,13 @@ pub fn send_blocking<T: BlockingTransport>(
                     reinject_pending_events(state, &mut pending_events);
                     return Ok(());
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Pending record output: the next flush attempt is a
+                    // RETRY that waits for socket capacity, and must not run
+                    // after expiry (a peer freeing capacity at expiry must
+                    // not turn an expired send into success).
+                    flush_retry_pending = true;
+                }
                 Err(e) => {
                     reinject_pending_events(state, &mut pending_events);
                     state.mark_closed(NodeDownReason::ConnectionClosed);
@@ -1999,6 +2020,12 @@ mod tests {
         /// Whether only the FIRST `flush` reports `WouldBlock` (record output
         /// that drains after one retry).
         flush_would_block_once: bool,
+        /// Until which instant every `flush` reports `WouldBlock` (record
+        /// output that frees exactly when the caller's deadline has passed).
+        flush_would_block_until: Option<Instant>,
+        /// Number of `flush` calls observed, so tests can distinguish a
+        /// completing retry from a send that returned before flushing.
+        flush_calls: usize,
         /// Pre-signaled pipe so the readiness wait immediately sees the socket as ready.
         fake_fd: FakeSocketFd,
     }
@@ -2017,6 +2044,8 @@ mod tests {
                 flush_fail: false,
                 flush_would_block: false,
                 flush_would_block_once: false,
+                flush_would_block_until: None,
+                flush_calls: 0,
                 fake_fd: FakeSocketFd::new(),
             }
         }
@@ -2037,6 +2066,8 @@ mod tests {
                 flush_fail: false,
                 flush_would_block: false,
                 flush_would_block_once: false,
+                flush_would_block_until: None,
+                flush_calls: 0,
                 fake_fd: FakeSocketFd::new(),
             }
         }
@@ -2109,6 +2140,7 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            self.flush_calls += 1;
             if self.flush_fail {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -2117,6 +2149,11 @@ mod tests {
             }
             if self.flush_would_block_once {
                 self.flush_would_block_once = false;
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            if let Some(until) = self.flush_would_block_until
+                && Instant::now() < until
+            {
                 return Err(io::Error::from(io::ErrorKind::WouldBlock));
             }
             if self.flush_would_block {
@@ -4486,6 +4523,55 @@ mod tests {
         assert!(
             !state.closed_signaled,
             "a draining flush must not close the connection"
+        );
+        // The completing retry must actually have run: the first flush
+        // blocked, and a later flush succeeded. A send that returned without
+        // retrying would observe exactly one flush call.
+        assert!(
+            transport.flush_calls >= 2,
+            "the flush must be retried after the WouldBlock; got {} flush calls",
+            transport.flush_calls
+        );
+    }
+
+    /// Record output that frees exactly when the send's deadline has passed
+    /// must NOT turn the expired send into success: the flush retry is gated
+    /// on the deadline before it runs.
+    ///
+    /// Fail-when-reverted: an ungated retry flushes after expiry, succeeds,
+    /// and reports `Ok(())` for a send whose deadline already passed.
+    #[test]
+    fn send_blocking_does_not_complete_a_retry_flush_after_expiry() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        state.event_queue.push_back(DistEvent::Tick);
+        let mut transport = ScriptedTransport::idle();
+        transport.flush_would_block_until = Some(Instant::now() + Duration::from_millis(60));
+        let wakeup = test_wakeup_pipe();
+
+        let msg = watermark_reg_send("flush_expiry_race_target", 32);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let err = send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect_err("an expired send must not succeed via a post-expiry flush");
+        assert!(
+            matches!(
+                err,
+                DriverError::Timeout {
+                    stage: TimeoutStage::Write,
+                }
+            ),
+            "got: {err:?}"
+        );
+        assert!(
+            !state.closed_signaled,
+            "an expired retry is backpressure, not a closed connection"
+        );
+        assert!(
+            matches!(state.event_queue.front(), Some(DistEvent::Tick)),
+            "staged events must be preserved across the timeout; got {:?}",
+            state.event_queue
         );
     }
 
