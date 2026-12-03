@@ -1,10 +1,11 @@
 //! Error type for the sans-io `pg` codec.
 //!
 //! The sans-io error captures the codec-side failure modes (decoder
-//! shape mismatches, remote-crash envelopes). The blocking drive loop's
-//! failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
-//! `erly_inspect::pg::blocking::PgClientError`, which wraps this type via
-//! `From<PgError>`.
+//! shape mismatches, remote-crash envelopes). The blocking and Tokio
+//! drive loops add their transport failure modes (Connect, Adapter,
+//! RpcTimeout, NodeDown) in `erly_inspect::pg::blocking::PgClientError`
+//! and `erly_inspect::pg::tokio::PgClientError`; `From<PgError>` moves
+//! each codec variant's fields into the matching live variant.
 
 use erly_etf::Term;
 
@@ -19,9 +20,10 @@ pub(crate) use erly_etf::describe_term;
 ///
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), decoder-shape mismatches
-/// (`UnexpectedReply`, `DecodeMember`). The blocking-drive-loop failures
-/// (Connect, Adapter, RpcTimeout, NodeDown) live in
-/// `erly_inspect::pg::blocking::PgClientError`, which wraps this type.
+/// (`UnexpectedReply`, `DecodeMember`). The blocking and Tokio drive
+/// loops add transport failures (Connect, Adapter, RpcTimeout, NodeDown)
+/// in their `PgClientError`s; `From<PgError>` flattens codec variants
+/// into the matching live variants.
 #[derive(Debug, thiserror::Error)]
 pub enum PgError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
@@ -48,8 +50,10 @@ pub enum PgError {
 
     /// RPC reply was an unexpected shape: a term that is not a list where
     /// the wire shape demands `[Term]` (for `which_groups`) or `[pid()]`
-    /// (for `get_members` / `get_local_members`). A bare atom, tuple, or
-    /// integer where a list is expected lands here.
+    /// (for `get_members` / `get_local_members`), a non-`ok` atom from
+    /// `join`, or a non-`ok` / non-`not_joined` atom from `leave`. A bare
+    /// atom, tuple, or integer where the expected shape is something else
+    /// lands here.
     ///
     /// Distinct from [`BadRpc`]: that variant fires when the remote call
     /// crashes (nodedown, `{badrpc, Reason}` envelope), including the
@@ -110,72 +114,5 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("pg:get_members"), "{msg}");
         assert!(msg.contains("not_a_pid"), "{msg}");
-    }
-
-    #[test]
-    fn describe_term_atom() {
-        let t = Term::Atom(Atom::known("hello"));
-        assert_eq!(describe_term(&t), TermDescription::Atom("hello".to_owned()));
-    }
-
-    #[test]
-    fn describe_term_small_integer() {
-        let t = Term::SmallInteger(42);
-        assert_eq!(describe_term(&t), TermDescription::Integer(42));
-    }
-
-    #[test]
-    fn describe_term_tuple() {
-        let t = Term::Tuple(vec![Term::SmallInteger(1), Term::SmallInteger(2)]);
-        assert_eq!(describe_term(&t), TermDescription::Tuple(2));
-    }
-
-    #[test]
-    fn describe_term_nil() {
-        assert_eq!(
-            describe_term(&Term::Nil),
-            TermDescription::List { length: 0 }
-        );
-    }
-
-    #[test]
-    fn describe_term_list() {
-        let t = Term::List {
-            elements: vec![Term::SmallInteger(1)],
-            tail: Box::new(Term::Nil),
-        };
-        assert_eq!(describe_term(&t), TermDescription::List { length: 1 });
-    }
-
-    #[test]
-    fn describe_term_binary() {
-        let t = Term::Binary(vec![0, 1, 2]);
-        assert_eq!(describe_term(&t), TermDescription::Binary { bytes: 3 });
-    }
-
-    #[test]
-    fn describe_term_pid() {
-        let node = Atom::known("nonode@nohost");
-        use erly_symbols::Pid;
-        let t = Term::Pid(Pid::new(node, 0, 0, 1));
-        assert_eq!(describe_term(&t), TermDescription::Pid);
-    }
-
-    #[test]
-    fn term_description_display_variants() {
-        assert_eq!(
-            TermDescription::Atom("foo".into()).to_string(),
-            "atom `foo`"
-        );
-        assert_eq!(TermDescription::Integer(42).to_string(), "integer 42");
-        assert_eq!(TermDescription::Tuple(3).to_string(), "tuple/3");
-        assert_eq!(TermDescription::List { length: 2 }.to_string(), "list(2)");
-        assert_eq!(TermDescription::Map { entries: 4 }.to_string(), "map(4)");
-        assert_eq!(
-            TermDescription::Binary { bytes: 8 }.to_string(),
-            "binary(8)"
-        );
-        assert_eq!(TermDescription::Pid.to_string(), "pid");
-        assert_eq!(TermDescription::OtherShape.to_string(), "other term shape");
     }
 }

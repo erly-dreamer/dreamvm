@@ -9,9 +9,7 @@
 //! ## Quick start
 //!
 //! ```
-//! use erly_etf::Term;
-//! use erly_inspect::pg::{default_scope, encode_get_members_call};
-//! use erly_symbols::Atom;
+//! use erly_inspect::pg::{Atom, Term, default_scope, encode_get_members_call};
 //!
 //! let scope = default_scope();
 //! let group = Term::Atom(Atom::known("my_group"));
@@ -83,6 +81,8 @@
 //! - [`encode_which_groups_call`] builds `pg:which_groups(Scope)`.
 //! - [`encode_get_members_call`] builds `pg:get_members(Scope, Group)`.
 //! - [`encode_get_local_members_call`] builds `pg:get_local_members(Scope, Group)`.
+//! - [`encode_join_call`] builds `pg:join(Scope, Group, Pids)`.
+//! - [`encode_leave_call`] builds `pg:leave(Scope, Group, Pids)`.
 //! - [`default_scope`] returns the atom `pg` (the OTP default scope).
 //!
 //! **Decoding** (parse reply terms):

@@ -1,6 +1,6 @@
-//! ETF encoding for `pg` BIF RPC envelopes.
+//! ETF encoding for `pg` RPC envelopes.
 //!
-//! One entry point per `pg` BIF:
+//! One entry point per `pg` operation:
 //!
 //! - [`encode_which_groups_call`] encodes `pg:which_groups(Scope)`
 //! - [`encode_get_members_call`] encodes `pg:get_members(Scope, Group)`
@@ -37,12 +37,11 @@ pub fn default_scope() -> Atom {
 
 /// Encode a `pg:which_groups(Scope)` envelope.
 ///
-/// Reply is a list of arbitrary `Term` values (the group names). OTP returns
-/// all rows from the ETS table regardless of member-list emptiness; in
-/// multi-node clusters a remote node removing its last member can leave a
-/// transiently-empty row until the next local update. The decoder passes
-/// through the reply verbatim; callers that need a hard non-empty guarantee
-/// should cross-check with `get_members`.
+/// Reply is a list of arbitrary `Term` values (the group names). OTP
+/// returns all rows from the ETS table regardless of member-list
+/// emptiness: an update arriving for a group whose row was already
+/// deleted re-inserts the group as an empty-membership row (see
+/// `parse_which_groups_reply`).
 ///
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
 pub fn encode_which_groups_call(scope: Atom) -> RpcEnvelope {

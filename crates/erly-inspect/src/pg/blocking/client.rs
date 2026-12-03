@@ -93,9 +93,10 @@ impl<A: Adapter> PgClient<A> {
 
     /// Query `pg:which_groups(Scope)`.
     ///
-    /// Returns the list of non-empty group names currently known in the
-    /// scope. Groups are arbitrary `Term` values per the OTP type
-    /// definition (`group() :: term()`).
+    /// Returns the group names currently known in the scope. Groups are
+    /// arbitrary `Term` values per the OTP type definition
+    /// (`group() :: term()`); OTP can also report a group whose member
+    /// list is empty (see [`parse_which_groups_reply`](crate::pg::parse_which_groups_reply)).
     ///
     /// **Unknown scope is asymmetric with [`get_members`](Self::get_members)
     /// and [`get_local_members`](Self::get_local_members).** `which_groups/1`

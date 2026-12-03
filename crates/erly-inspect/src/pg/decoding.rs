@@ -8,8 +8,9 @@
 //!   `ok`/`not_joined` to [`LeaveOutcome`].
 //!
 //! `get_local_members` shares the identical wire shape with `get_members`
-//! (both return `[pid()]`); the crate re-exports `parse_get_members_reply`
-//! under the name `parse_get_local_members_reply` in `lib.rs`. The encoder
+//! (both return `[pid()]`); the `pg` module re-exports
+//! `parse_get_members_reply` under the name `parse_get_local_members_reply`
+//! (see [`crate::pg`]). The encoder
 //! distinguishes the two at the wire level (different function atoms).
 
 use crate::deps::erly_rpc::take_badrpc_reason;
@@ -25,11 +26,13 @@ use crate::pg::types::LeaveOutcome;
 
 /// Parse the reply from `pg:which_groups(Scope)`.
 ///
-/// Reply is a list of arbitrary `Term` values (the group names). On the
-/// local node OTP deletes the ETS row when membership drops to empty
-/// (`pg.erl` lines 478-479), but the non-local update branch
-/// (`pg.erl` lines 518-526) does not, so transient empty-membership
-/// rows can appear in multi-node clusters. The decoder passes through
+/// Reply is a list of arbitrary `Term` values (the group names). OTP
+/// deletes a known group's ETS row when its membership drops to empty
+/// (both the local and the non-local branch of
+/// `update_global_view_and_notify/4`; `pg.erl` lines 479 and 523), but
+/// an update arriving for a group whose row is already gone hits the
+/// missing-row branch (`pg.erl` lines 484, 528) and re-inserts the
+/// group as an empty-membership row. The decoder passes through
 /// whatever the ETS match yields without filtering.
 ///
 /// **Unknown scope is asymmetric with `get_members` / `get_local_members`.**
@@ -84,9 +87,9 @@ pub fn parse_which_groups_reply(mut term: Term, call: &'static str) -> Result<Ve
 /// Returns `Err(PgError::DecodeMember)` when an element of the list is not a
 /// pid.
 ///
-/// `get_local_members` shares this wire shape identically. The crate
-/// re-exports this function under `parse_get_local_members_reply` in
-/// `lib.rs`.
+/// `get_local_members` shares this wire shape identically. The `pg`
+/// module re-exports this function as `parse_get_local_members_reply`
+/// (see [`crate::pg`]).
 ///
 /// Reference: `lib/kernel/src/pg.erl::get_members/2` spec, lines 357-375.
 pub fn parse_get_members_reply(mut term: Term, call: &'static str) -> Result<Vec<Pid>, PgError> {
