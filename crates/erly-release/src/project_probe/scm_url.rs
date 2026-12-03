@@ -8,9 +8,10 @@
 //! `io_lib:format("~ts", [element(2, Source)])` -- the URL only -- for git and
 //! hg sources under `--verbose`).
 
-/// Recognise the URI shapes an SCM dep URL can take: explicit git/hg-capable
-/// schemes (`https://`, `http://`, `git://`, `ssh://`) and SCP-style git
-/// (`git@host:path`).
+/// Recognise an SCM dep URL by its prefix: a git/hg-capable scheme
+/// (`https://`, `http://`, `git://`, `ssh://`) or the SCP-style `git@`
+/// host prefix. Only prefixes are checked -- no host or path structure is
+/// validated here; URL structure is the consuming tool's concern.
 ///
 /// Mix's `redact_uri/1` and rebar3's raw `{git|hg, Url, _}` source tuples both
 /// produce URLs in this set. Used to distinguish an SCM URL from a path tag

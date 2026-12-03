@@ -57,9 +57,13 @@ pub enum VersionSpec {
 
 /// What the build tool said about where the dep came from.
 ///
-/// `Unknown` carries the tag verbatim: any source tag a future tool
-/// release introduces shows up there rather than as a parse error, so
-/// callers do not break when the tool adds a new source kind.
+/// `Unknown` is the fallback after the per-tool classifiers have run: a
+/// source tag no heuristic claims (a future tool release's new source
+/// kind) shows up there verbatim rather than as a parse error, so
+/// callers do not break when the tool adds a new source kind. Tags the
+/// heuristics do claim never reach it -- Mix folds a slash- or
+/// dot-containing tag into [`SourceTag::Path`], and an SCM-scheme URL
+/// into [`SourceTag::Git`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceTag {
     /// Hex package (default for Mix and rebar3 hex deps).
