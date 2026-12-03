@@ -8,8 +8,8 @@ use erly_dist::blocking::DistConnection;
 use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_inspect::cover::blocking::{
-    AnchorPolicy, BranchKind, BranchLabel, CoverConfig, CoverPath, CoverSession, CoverageMode,
-    ModuleFilter,
+    AnchorPolicy, BranchKind, BranchLabel, CoverClientError, CoverConfig, CoverPath, CoverSession,
+    CoverageMode, ModuleFilter,
 };
 use erly_symbols::Atom;
 
@@ -34,16 +34,57 @@ const COVWORKER_SRC: &str = concat!(
 ///
 /// Returns the tmp dir path, or an error string. Both the `.erl` and `.beam`
 /// files are written to the returned directory.
-/// Fixture setup failures worth another attempt: fresh dist connections
-/// can surface a first-contact race (nodedown, channel closed, refused)
-/// or an undelivered coverage-support reply. Only connect/begin errors
-/// carry the matching prefix, so scenario and assertion failures surface
-/// on their first occurrence and the coverage assertions never re-run.
+/// The typed dist failures worth another boot attempt: a refused or
+/// unready dist socket, a reply deadline, a channel that closed mid
+/// exchange, or an EPMD name the booting peer has not registered yet.
+fn is_transient_dist_error(error: &erly_dist::blocking::DistBlockingError) -> bool {
+    use erly_dist::blocking::DistBlockingError as E;
+    match error {
+        E::Connect { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+        ),
+        E::EpmdLookup { .. } | E::PeerNotRegistered { .. } => true,
+        E::Timeout { .. } | E::ClosedDuringHandshake { .. } => true,
+        _ => false,
+    }
+}
+
+/// Classify a `connect` leg's typed dist error before rendering, tagging
+/// the boot races worth another attempt.
+fn connect_setup_error(error: erly_dist::blocking::DistBlockingError) -> String {
+    if is_transient_dist_error(&error) {
+        format!("transient connect: {error}")
+    } else {
+        format!("connect: {error}")
+    }
+}
+
+/// Classify a `begin` leg's cover error before rendering: the reply
+/// deadline, channel-close, and adapter transports are boot races;
+/// everything else (decode failures, capability refusals) is fatal.
+fn begin_setup_error(error: CoverClientError) -> String {
+    let transient = match &error {
+        CoverClientError::Timeout { .. } | CoverClientError::NodeDown { .. } => true,
+        CoverClientError::Adapter { source } => source
+            .downcast_ref::<erly_dist::blocking::DistBlockingError>()
+            .is_some_and(is_transient_dist_error),
+        _ => false,
+    };
+    if transient {
+        format!("transient begin: {error:?}")
+    } else {
+        format!("begin: {error:?}")
+    }
+}
+
+/// Only the tagged connect/begin legs retry, so scenario and assertion
+/// failures surface on their first occurrence and the coverage assertions
+/// never re-run.
 fn is_transient_setup_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    let transient = ["nodedown", "closed", "refused", "timed out", "timeout"];
-    (error.starts_with("connect:") || error.starts_with("begin:"))
-        && transient.iter().any(|marker| lower.contains(marker))
+    error.starts_with("transient")
 }
 
 fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
@@ -121,7 +162,7 @@ fn connect(
     let peer = fixture.peer_node_name();
     let conn =
         erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &fixture.connect_options())
-            .map_err(|e| format!("connect: {e}"))?;
+            .map_err(connect_setup_error)?;
     let lc = LocalCaller::try_from(&local).map_err(|e| format!("local_caller: {e}"))?;
     Ok((conn, lc))
 }
@@ -238,7 +279,7 @@ fn native_function_mode_begin_snapshot_reset_end() {
 
             // begin sets the coverage mode; covworker not yet instrumented.
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             // Reload to instrument.
             reload_covworker(&mut aux_rpc, &mut aux_conn)?;
@@ -335,7 +376,7 @@ fn native_function_counters_mode_snapshot_has_call_counts() {
             };
 
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             reload_covworker(&mut aux_rpc, &mut aux_conn)?;
             drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
@@ -409,7 +450,7 @@ fn native_line_mode_snapshot_has_line_hits() {
             };
 
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             reload_covworker(&mut aux_rpc, &mut aux_conn)?;
             drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
@@ -480,7 +521,7 @@ fn native_line_counters_mode_snapshot_has_call_counts() {
             };
 
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             reload_covworker(&mut aux_rpc, &mut aux_conn)?;
             drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
@@ -621,7 +662,7 @@ fn fp_function_mode_begin_snapshot_reset_end() {
 
             // begin: cover_instrument rewrites + loads covworker; no reload needed.
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             // Drive 3 calls.
             drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
@@ -722,7 +763,7 @@ fn fp_branch_mode_snapshot_has_branch_hits() {
             };
 
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             // classify(1) -> positive (true branch); classify(-1) -> nonpositive
             // (false branch). Each call exercises a different branch arm.
@@ -817,7 +858,7 @@ fn fp_line_counters_mode_snapshot_has_line_hits() {
 
             // begin: cover_instrument rewrites + loads covworker with EveryLine sites.
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             // Drive 3 calls to go/0.
             drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
@@ -1051,7 +1092,7 @@ fn fp_elixir_line_mode_snapshot_has_line_hits() {
 
             // begin: elixir_erl:debug_info -> forms -> Instrument -> cover_instrument
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             // Drive 3 calls to add/2.
             drive_elixir_calc(&mut aux_rpc, &mut aux_conn, 3)?;
@@ -1121,7 +1162,7 @@ fn fp_elixir_line_counters_mode_snapshot_has_call_counts() {
             };
 
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             // Drive 4 calls so call_count is unambiguously > 0.
             drive_elixir_calc(&mut aux_rpc, &mut aux_conn, 4)?;
@@ -1195,7 +1236,7 @@ fn fp_elixir_line_mode_reset_clears_and_reaccumulates() {
             };
 
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             // Drive 3 calls, snapshot, expect hits.
             drive_elixir_calc(&mut aux_rpc, &mut aux_conn, 3)?;
@@ -1305,7 +1346,7 @@ fn fp_branch_mode_snapshot_has_real_labels_and_node_lines() {
             };
 
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             // Drive both arms: classify(1) -> true arm, classify(-1) -> false arm.
             let drive_classify =
@@ -1563,7 +1604,7 @@ fn fp_elixir_branch_mode_generated_flag_and_node_lines() {
             };
 
             let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
-                .map_err(|e| format!("begin: {e:?}"))?;
+                .map_err(begin_setup_error)?;
 
             // Drive all 3 arms of classify/1.
             // arm 0: :pos, arm 1: :neg, arm 2: wildcard (anything else).

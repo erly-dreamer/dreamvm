@@ -2,7 +2,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec};
-use erly_dist::tokio::DistTokioError;
+use erly_dist::tokio::{DistTokioError, EpmdTokioError, TimeoutStage};
 use erly_inspect::code::tokio::{
     AtomicLoadErrorReason, AtomicLoadItem, AtomicLoadOutcome, CodeMode, CodeTokioClient,
     CodeTokioClientError, ConnectOptions, DebugInfo, DocOutcome, DocSource, ModuleSource,
@@ -10,16 +10,32 @@ use erly_inspect::code::tokio::{
 };
 use erly_symbols::Atom;
 
-/// Connect failures worth another warmup attempt: the fixture peer may
-/// still be booting, so an unregistered EPMD name, a failed EPMD lookup,
-/// or a refused/unready dist socket is transient. Every other error is a
-/// permanent setup failure and surfaces immediately with its context.
+/// Connect failures worth another warmup attempt, matched from the typed
+/// variants before rendering: an unregistered EPMD name, an EPMD daemon
+/// that is itself still unreachable, a connect-stage deadline, or a
+/// refused/unready dist socket. Every other error is a permanent setup
+/// failure and surfaces immediately with its context.
 fn is_transient_connect_error(error: &CodeTokioClientError) -> bool {
     let CodeTokioClientError::Connect(dist) = error else {
         return false;
     };
     match dist {
-        DistTokioError::PeerNotRegistered { .. } | DistTokioError::EpmdLookup(_) => true,
+        DistTokioError::PeerNotRegistered { .. } => true,
+        DistTokioError::Timeout {
+            stage: TimeoutStage::Connect,
+        } => true,
+        // During fixture boot the EPMD daemon itself may be unreachable;
+        // an EPMD decode failure is permanent.
+        DistTokioError::EpmdLookup(source) => matches!(
+            source,
+            EpmdTokioError::Connect { source, .. }
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                )
+        ),
         DistTokioError::Connect { source, .. } => matches!(
             source.kind(),
             io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
