@@ -10,21 +10,17 @@ use crate::deps::erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 use crate::tracer_client::TracerError;
 use erly_etf::Term;
 
-/// Errors returned by [`TraceClient`](crate::trace::blocking::TraceClient) and
-/// [`TraceSession`](crate::trace::blocking::TraceSession).
+/// Errors returned by `TraceClient` and `TraceSession`.
 #[derive(Debug, thiserror::Error)]
 pub enum TraceClientError {
     /// Connect / dist-handshake failure during [`TraceClient::connect`](crate::trace::blocking::TraceClient::connect).
     #[cfg(feature = "blocking")]
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
-    /// Mid-session control-plane error from the underlying [`Adapter`].
-    /// For the default [`DistConnection`] adapter this wraps a
-    /// [`DistBlockingError`]; tests may surface their mock's own error
+    /// Mid-session control-plane error from the underlying `Adapter`.
+    /// For the default `DistConnection` adapter this wraps a
+    /// `DistBlockingError`; tests may surface their mock's own error
     /// type through the same variant.
-    ///
-    /// [`Adapter`]: crate::trace::blocking::Adapter
-    /// [`DistConnection`]: erly_dist::blocking::DistConnection
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

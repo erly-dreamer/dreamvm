@@ -49,7 +49,7 @@
 //! This crate is the blocking sibling in the msacc family. The sans-io
 //! codec (`erly_trace::msacc`) owns the term-to-typed-value parser; this crate
 //! owns the connection lifecycle and the request/reply round-trip. You
-//! call [`MsaccClient::connect`], invoke methods, and get typed
+//! call `MsaccClient::connect`, invoke methods, and get typed
 //! [`MsaccData`] values back without hand-assembling RPC envelopes.
 //!
 //! If you are coming from the BEAM side: this is the Rust equivalent of
@@ -59,9 +59,9 @@
 //!
 //! ## Main entry points
 //!
-//! - [`MsaccClient`] - the client handle. Construct via
-//!   [`MsaccClient::connect`] (standalone) or
-//!   [`MsaccClient::with_adapter`] (pre-existing transport).
+//! - `MsaccClient` (feature `blocking`) - the client handle. Construct
+//!   via `MsaccClient::connect` (standalone) or
+//!   `MsaccClient::with_adapter` (pre-existing transport).
 //! - `available` - probe whether the remote node has microstate
 //!   accounting available.
 //! - `sample(duration)` - run `msacc:start(duration)`, then read
@@ -82,10 +82,11 @@
 //!
 //! ## Runtime stance
 //!
-//! Blocking. The client owns a TCP connection thread. Each method call
-//! blocks until the reply arrives or the configured timeout expires.
-//! [`MsaccClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
-//! multiple callers need access. For `sample(duration)` the effective
+//! Blocking. The client drives its dist connection synchronously on
+//! the calling thread; each method call blocks until the reply arrives
+//! or the configured timeout expires. `MsaccClient` is not `Clone`;
+//! share it via `Arc<Mutex<>>` if multiple callers need access. For
+//! `sample(duration)` the effective
 //! round-trip deadline is the configured timeout plus `duration`,
 //! because the remote BIF blocks for that long.
 #[cfg(feature = "blocking")]

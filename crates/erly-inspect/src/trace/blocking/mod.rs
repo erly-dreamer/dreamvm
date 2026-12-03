@@ -79,20 +79,20 @@
 //!
 //! ## Main entry points
 //!
-//! - [`TraceClient`] - the client handle. Construct via
-//!   [`TraceClient::connect`] (standalone TCP) or
-//!   [`TraceClient::with_adapter`] (pre-existing transport).
-//! - [`TraceClient::set_rpc_timeout`] / [`TraceClient::rpc_timeout`] -
+//! - `TraceClient` (feature `blocking`) - the client handle. Construct
+//!   via `TraceClient::connect` (standalone TCP) or
+//!   `TraceClient::with_adapter` (pre-existing transport).
+//! - `TraceClient::set_rpc_timeout` / `TraceClient::rpc_timeout` -
 //!   configure the deadline for each control-plane RPC.
-//! - [`TraceClient::trace`] - installs the recipe on the remote node
-//!   and returns a live [`TraceSession`].
-//! - [`TraceSession::next_event`] - blocking pull of the next typed
+//! - `TraceClient::trace` - installs the recipe on the remote node
+//!   and returns a live `TraceSession`.
+//! - `TraceSession::next_event` - blocking pull of the next typed
 //!   event; honours the recipe's `max_events`, `max_duration`, and
 //!   `read_timeout` limits.
-//! - [`TraceSession::poll_event`] - returns [`SessionPoll::Idle`] on an
+//! - `TraceSession::poll_event` - returns `SessionPoll::Idle` on an
 //!   idle read timeout so the caller can handle controls between reads.
-//! - [`TraceSession::stop`] - explicit early stop with a typed
-//!   [`TraceSummary`].
+//! - `TraceSession::stop` - explicit early stop with a typed
+//!   `TraceSummary`.
 //! - [`Recipe`], [`Pattern`], [`ProcessSelector`], [`ProcessFlags`],
 //!   [`Limits`] - the recipe value the session is built from.
 //!
@@ -107,16 +107,17 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Blocking. The client owns a TCP connection thread for the dist
+//! Blocking. The client owns a TCP connection for the dist
 //! control plane and a second TCP connection for the trace data
-//! stream. Each [`TraceSession::next_event`] call blocks until an
-//! event arrives or the session stops. [`TraceSession::poll_event`] also
-//! returns on an idle read timeout. [`TraceClient`] is not `Clone`; share
+//! stream, driven synchronously on the calling thread. Each
+//! `TraceSession::next_event` call blocks until an
+//! event arrives or the session stops. `TraceSession::poll_event` also
+//! returns on an idle read timeout. `TraceClient` is not `Clone`; share
 //! it via `Arc<Mutex<>>`
 //! if multiple callers need access.
 //!
-//! At most one [`TraceSession`] may be alive per `TraceClient` at a
-//! time; the `&mut self` borrow on [`TraceClient::trace`] enforces
+//! At most one `TraceSession` may be alive per `TraceClient` at a
+//! time; the `&mut self` borrow on `TraceClient::trace` enforces
 //! this at compile time. That borrow is a client-side guarantee only:
 //! the peer's default `dbg` tracer is node-global, and a second
 //! `dbg:tracer` install on the same peer refuses with

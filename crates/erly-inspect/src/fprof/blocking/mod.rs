@@ -56,16 +56,16 @@
 //!
 //! ## Main entry points
 //!
-//! - [`FprofClient`] - the client handle. Construct via
-//!   [`FprofClient::connect`] (standalone) or
-//!   [`FprofClient::with_adapter`] (pre-existing transport).
-//! - [`FprofClient::sample`] - one-call trace window plus profile. The
+//! - `FprofClient` (feature `blocking`) - the client handle. Construct
+//!   via `FprofClient::connect` (standalone) or
+//!   `FprofClient::with_adapter` (pre-existing transport).
+//! - `FprofClient::sample` - one-call trace window plus profile. The
 //!   ergonomic entry point for the common profiling pattern.
-//! - **Fine-grained controls**: [`FprofClient::trace_start`],
-//!   [`FprofClient::trace_stop`], [`FprofClient::profile`],
-//!   [`FprofClient::profile_file`].
-//! - **Server lifecycle**: [`FprofClient::start`] (returns a
-//!   [`FprofStartOutcome`]) and [`FprofClient::stop`] (clears the fprof
+//! - **Fine-grained controls**: `FprofClient::trace_start`,
+//!   `FprofClient::trace_stop`, `FprofClient::profile`,
+//!   `FprofClient::profile_file`.
+//! - **Server lifecycle**: `FprofClient::start` (returns a
+//!   [`FprofStartOutcome`]) and `FprofClient::stop` (clears the fprof
 //!   server's raw profile data between sessions).
 //! - [`FprofProcs`] - selects which processes the trace covers.
 //! - `close` - shuts down the connection.
@@ -79,12 +79,13 @@
 //!
 //! ## Runtime stance
 //!
-//! Blocking. The client owns a TCP connection thread. Each method call
-//! blocks until the reply arrives or the configured timeout expires.
-//! [`FprofClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
-//! multiple callers need access. The default per-call timeout
-//! ([`FPROF_RPC_TIMEOUT`]) is 30s to cover the profile step, which
-//! reads potentially large trace files on the remote node.
+//! Blocking. The client drives its dist connection synchronously on
+//! the calling thread; each method call blocks until the reply arrives
+//! or the configured timeout expires. `FprofClient` is not `Clone`;
+//! share it via `Arc<Mutex<>>` if multiple callers need access. The
+//! default per-call timeout (`FPROF_RPC_TIMEOUT`) is 30s to cover the
+//! profile step, which reads potentially large trace files on the
+//! remote node.
 #[cfg(feature = "blocking")]
 mod client;
 #[cfg(feature = "blocking")]

@@ -3,7 +3,7 @@
 //! Connects to a remote BEAM node over the Erlang distribution
 //! protocol and drives the profiling lifecycle with typed replies.
 //! Owns the dist connection; each method is a synchronous round-trip.
-//! [`EprofClient::sample`] runs a complete measurement window in one
+//! `EprofClient::sample` runs a complete measurement window in one
 //! call; the fine-grained controls cover interactive or longer
 //! sessions.
 //!
@@ -65,14 +65,14 @@
 //!
 //! ## Main entry points
 //!
-//! - [`EprofClient`] - the client handle. Construct via
-//!   [`EprofClient::connect`] (standalone TCP) or
-//!   [`EprofClient::with_adapter`] (pre-existing transport).
-//! - [`EprofClient::sample`] - the one-call measurement window.
-//! - Fine-grained controls: [`EprofClient::start`], [`EprofClient::log`],
-//!   [`EprofClient::start_profiling`], [`EprofClient::stop_profiling`],
-//!   [`EprofClient::analyze`], [`EprofClient::analyze_procs`],
-//!   [`EprofClient::stop`].
+//! - `EprofClient` (feature `blocking`) - the client handle. Construct
+//!   via `EprofClient::connect` (standalone TCP) or
+//!   `EprofClient::with_adapter` (pre-existing transport).
+//! - `EprofClient::sample` - the one-call measurement window.
+//! - Fine-grained controls: `EprofClient::start`, `EprofClient::log`,
+//!   `EprofClient::start_profiling`, `EprofClient::stop_profiling`,
+//!   `EprofClient::analyze`, `EprofClient::analyze_procs`,
+//!   `EprofClient::stop`.
 //! - [`EprofScope`] / [`EprofPattern`] - the rootset and trace-pattern
 //!   arguments to `start_profiling`.
 //! - `close` - shuts down the connection.
@@ -93,13 +93,13 @@
 //!
 //! Blocking. The client owns a TCP connection; each method call blocks
 //! until the reply arrives or the configured timeout expires.
-//! [`EprofClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! `EprofClient` is not `Clone`; share it via `Arc<Mutex<>>` if
 //! multiple callers need access.
 //!
 //! `stop_profiling`'s collection sweep visits every loaded module on
 //! the peer (`trace_info` per MFA, whatever the pattern was), and
 //! `analyze` formats the collected table; both use a longer per-call
-//! deadline ([`ANALYZE_RPC_TIMEOUT`], 30s) than the other calls. Use
+//! deadline (`ANALYZE_RPC_TIMEOUT`, 30s) than the other calls. Use
 //! the `_with_timeout` variants on nodes with thousands of loaded
 //! modules.
 #[cfg(feature = "blocking")]

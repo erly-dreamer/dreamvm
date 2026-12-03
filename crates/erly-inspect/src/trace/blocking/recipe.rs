@@ -224,7 +224,7 @@ impl ProcessFlags {
 /// local event delivery stops and `next_event` returns `Ok(None)` with
 /// the firing limit recorded as the session's stop reason. Remote `dbg`
 /// session teardown is not part of the limit transition: it runs when
-/// [`TraceSession::stop`](crate::trace::blocking::TraceSession::stop)
+/// `TraceSession::stop`
 /// is called or the session is dropped.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {

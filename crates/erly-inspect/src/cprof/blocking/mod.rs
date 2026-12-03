@@ -62,22 +62,22 @@
 //!
 //! For async profiling use `erly_inspect::cprof::tokio` (feature
 //! `tokio`). For a custom transport or pooling, implement the
-//! [`Adapter`](crate::cprof::blocking::Adapter) trait and construct the
-//! client via [`CprofClient::with_adapter`]; parse recorded
-//! `cprof:analyse` output offline with `erly_trace::cprof`.
+//! `Adapter` trait and construct the client via
+//! `CprofClient::with_adapter` (both feature `blocking`); parse
+//! recorded `cprof:analyse` output offline with `erly_trace::cprof`.
 //!
 //! ## Main entry points
 //!
-//! - [`CprofClient`] - the client handle. Construct via
-//!   [`CprofClient::connect`] (standalone TCP) or
-//!   [`CprofClient::with_adapter`] (pre-existing transport).
-//! - [`CprofClient::sample`] - ergonomic one-shot measurement window
+//! - `CprofClient` (feature `blocking`) - the client handle. Construct
+//!   via `CprofClient::connect` (standalone TCP) or
+//!   `CprofClient::with_adapter` (pre-existing transport).
+//! - `CprofClient::sample` - ergonomic one-shot measurement window
 //!   (start, sleep on the remote, analyse, stop).
-//! - [`CprofClient::start`] / [`CprofClient::pause`] /
-//!   [`CprofClient::analyse`] / [`CprofClient::analyse_limit`] /
-//!   [`CprofClient::analyse_module`] / [`CprofClient::stop`] /
-//!   [`CprofClient::stop_scoped`] / [`CprofClient::restart`] /
-//!   [`CprofClient::restart_scoped`] - fine-grained controls for
+//! - `CprofClient::start` / `CprofClient::pause` /
+//!   `CprofClient::analyse` / `CprofClient::analyse_limit` /
+//!   `CprofClient::analyse_module` / `CprofClient::stop` /
+//!   `CprofClient::stop_scoped` / `CprofClient::restart` /
+//!   `CprofClient::restart_scoped` - fine-grained controls for
 //!   multi-step passes.
 //! - [`CprofScope`] - the argument vocabulary for `cprof:start/*`.
 //! - `close` / `set_rpc_timeout` / `rpc_timeout` - connection and
@@ -89,9 +89,8 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-trace` (`cprof` module) - the sans-io codec. Use directly if
-//!   you drive your own transport or parse recorded `cprof:analyse`
-//!   output offline.
+//! - `erly-trace` (`cprof` module) - the analyse-reply parser. Use it
+//!   directly to parse recorded `cprof:analyse` output offline.
 //! - `erly_inspect::cprof::tokio` - async tokio sibling with the same
 //!   API shape (feature `tokio`).
 //!
@@ -99,7 +98,7 @@
 //!
 //! Blocking. The client drives its dist connection synchronously on the
 //! calling thread; each method call blocks until the reply arrives or
-//! the configured timeout expires. [`CprofClient`] is not `Clone`;
+//! the configured timeout expires. `CprofClient` is not `Clone`;
 //! share it via `Arc<Mutex<>>` if multiple callers need access.
 #[cfg(feature = "blocking")]
 mod client;

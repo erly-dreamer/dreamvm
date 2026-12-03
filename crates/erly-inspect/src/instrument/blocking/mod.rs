@@ -43,7 +43,7 @@
 //! layout from `instrument:carriers/1`. Both BIFs require the VM to be
 //! started with `+M<S>atags true` (or equivalent); if instrumentation
 //! is not enabled, every call returns `{error, not_enabled}`, which
-//! this crate surfaces as [`InstrumentClientError::NotEnabled`].
+//! this crate surfaces as `InstrumentClientError::NotEnabled`.
 //!
 //! This crate is the blocking sibling in the instrument family. The
 //! sans-io codec (`erly_trace::instrument`) owns the wire shapes and reply
@@ -64,10 +64,10 @@
 //!
 //! ## Main entry points
 //!
-//! - [`InstrumentClient`] - the client handle. Construct via
-//!   [`InstrumentClient::connect`] (standalone TCP) or
-//!   [`InstrumentClient::with_adapter`] (pre-existing transport).
-//! - [`InstrumentClient::allocations`] / [`InstrumentClient::carriers`]
+//! - `InstrumentClient` (feature `blocking`) - the client handle.
+//!   Construct via `InstrumentClient::connect` (standalone TCP) or
+//!   `InstrumentClient::with_adapter` (pre-existing transport).
+//! - `InstrumentClient::allocations` / `InstrumentClient::carriers`
 //!   - the two snapshot methods.
 //! - [`AllocationsOptions`] / [`CarriersOptions`] - per-call option
 //!   structs (scheduler subset, allocator subset, histogram bounds).
@@ -90,10 +90,10 @@
 //!
 //! ## Runtime stance
 //!
-//! Blocking. The client owns a TCP connection thread. Each method call
-//! blocks until the reply arrives or the configured timeout expires.
-//! [`InstrumentClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
-//! multiple callers need access.
+//! Blocking. The client drives its dist connection synchronously on
+//! the calling thread; each method call blocks until the reply arrives
+//! or the configured timeout expires. `InstrumentClient` is not
+//! `Clone`; share it via `Arc<Mutex<>>` if multiple callers need access.
 #[cfg(feature = "blocking")]
 mod client;
 #[cfg(feature = "blocking")]
