@@ -68,19 +68,33 @@ pub(crate) fn expect_integer_i64(term: &Term, context: &'static str) -> Result<i
         Term::Integer(n) => Ok(i64::from(*n)),
         Term::BigInt(big) => {
             // Reconstruct the magnitude from little-endian base-256 digits
-            // and check it fits.
-            let mut acc: i128 = 0;
-            for (i, digit) in big.digits.iter().enumerate() {
-                let shifted = (i128::from(*digit))
+            // and check it fits. `checked_shl` only guards the shift count,
+            // so the accumulation itself must detect magnitude overflow;
+            // an oversized value must surface as `BadIntegerWidth`, never
+            // as a silently wrapped result.
+            let significant = big.digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1);
+            let mut mag: u128 = 0;
+            for (i, digit) in big.digits[..significant].iter().enumerate() {
+                let shifted = u128::from(*digit)
                     .checked_shl((i * 8) as u32)
                     .ok_or_else(|| make_bad_width(context))?;
-                acc = acc
+                mag = mag
                     .checked_add(shifted)
                     .ok_or_else(|| make_bad_width(context))?;
             }
-            if matches!(big.sign, erly_etf::Sign::Negative) {
-                acc = -acc;
+            // Bound the magnitude before applying the sign so the
+            // negation is total and the narrowing below cannot miss.
+            let fits = match big.sign {
+                erly_etf::Sign::Negative => mag <= (i64::MAX as u128) + 1,
+                erly_etf::Sign::Positive => mag <= i64::MAX as u128,
+            };
+            if !fits {
+                return Err(make_bad_width(context));
             }
+            let acc = match big.sign {
+                erly_etf::Sign::Negative => -(mag as i128),
+                erly_etf::Sign::Positive => mag as i128,
+            };
             i64::try_from(acc).map_err(|_| make_bad_width(context))
         }
         other => Err(ParseError::ExpectedInteger {
@@ -407,8 +421,9 @@ pub(crate) fn expect_tagged_tuple(
 /// - A property list of `{atom_key, value}` 2-tuples.
 pub(crate) fn decode_anno(term: Term) -> Result<Anno, ParseError> {
     match &term {
-        Term::SmallInteger(n) => decode_anno_line(*n as i64).map(Anno::new),
-        Term::Integer(n) => decode_anno_line(*n as i64).map(Anno::new),
+        Term::SmallInteger(n) => decode_anno_line(i64::from(*n)).map(Anno::new),
+        Term::Integer(n) => decode_anno_line(i64::from(*n)).map(Anno::new),
+        Term::BigInt(_) => decode_anno_line(expect_integer_i64(&term, "line")?).map(Anno::new),
         Term::Tuple(elems) if elems.len() == 2 => {
             let elems = expect_tuple_arity(term, 2, "annotation")?;
             let mut it = elems.into_iter();
@@ -440,30 +455,45 @@ fn decode_anno_line(value: i64) -> Result<u32, ParseError> {
 
 /// Extract a line number from an integer-shaped term.
 fn decode_anno_line_term(term: Term) -> Result<u32, ParseError> {
-    match term {
-        Term::SmallInteger(n) => decode_anno_line(n as i64),
-        Term::Integer(n) => decode_anno_line(n as i64),
-        _ => Err(ParseError::BadAnnotation {
-            source: AnnoError::BadProperty { key: "line" },
-        }),
-    }
+    let value = match &term {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        Term::BigInt(_) => expect_integer_i64(&term, "line")?,
+        _ => {
+            return Err(ParseError::BadAnnotation {
+                source: AnnoError::BadProperty { key: "line" },
+            });
+        }
+    };
+    decode_anno_line(value)
 }
 
-/// Extract a column number from a term; column must be a positive integer.
+/// Extract a column number from an integer-shaped term; columns are
+/// positive integers per `erl_anno`.
 fn decode_anno_column_term(term: Term) -> Result<u32, ParseError> {
-    match term {
-        Term::SmallInteger(0) => Err(ParseError::BadAnnotation {
-            source: AnnoError::BadColumn { value: 0 },
-        }),
-        Term::SmallInteger(n) => Ok(n as u32),
-        Term::Integer(n) if n <= 0 => Err(ParseError::BadAnnotation {
-            source: AnnoError::BadColumn { value: n as i64 },
-        }),
-        Term::Integer(n) => Ok(n as u32),
-        _ => Err(ParseError::BadAnnotation {
-            source: AnnoError::BadProperty { key: "column" },
-        }),
+    let value = match &term {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        Term::BigInt(_) => expect_integer_i64(&term, "column")?,
+        _ => {
+            return Err(ParseError::BadAnnotation {
+                source: AnnoError::BadProperty { key: "column" },
+            });
+        }
+    };
+    decode_anno_column(value)
+}
+
+/// Validate a column value: must be positive and fit in `u32`.
+fn decode_anno_column(value: i64) -> Result<u32, ParseError> {
+    if value <= 0 {
+        return Err(ParseError::BadAnnotation {
+            source: AnnoError::BadColumn { value },
+        });
     }
+    u32::try_from(value).map_err(|_| ParseError::BadAnnotation {
+        source: AnnoError::BadColumn { value },
+    })
 }
 
 /// Decode a property-list ANNO.
@@ -480,11 +510,20 @@ fn decode_anno_proplist(pairs: Vec<Term>) -> Result<Anno, ParseError> {
         let (key, val) = extract_proplist_pair(pair)?;
         match key.as_str() {
             "location" => match &val {
+                // A scalar location carries no column; per `erl_anno`,
+                // `column/1` is `undefined` for such locations, so any
+                // column accumulated earlier is displaced and dropped.
                 Term::SmallInteger(n) => {
-                    line = decode_anno_line(*n as i64)?;
+                    line = decode_anno_line(i64::from(*n))?;
+                    column = None;
                 }
                 Term::Integer(n) => {
-                    line = decode_anno_line(*n as i64)?;
+                    line = decode_anno_line(i64::from(*n))?;
+                    column = None;
+                }
+                Term::BigInt(_) => {
+                    line = decode_anno_line(expect_integer_i64(&val, "line")?)?;
+                    column = None;
                 }
                 Term::Tuple(lc) if lc.len() == 2 => {
                     let lc = expect_tuple_arity(val, 2, "annotation location")?;
@@ -580,11 +619,15 @@ fn decode_bool_atom(term: Term, key: &'static str) -> Result<bool, ParseError> {
 fn decode_end_location(term: Term) -> Result<EndLocation, ParseError> {
     match &term {
         Term::SmallInteger(n) => {
-            let line = decode_anno_line(*n as i64)?;
+            let line = decode_anno_line(i64::from(*n))?;
             Ok(EndLocation { line, column: None })
         }
         Term::Integer(n) => {
-            let line = decode_anno_line(*n as i64)?;
+            let line = decode_anno_line(i64::from(*n))?;
+            Ok(EndLocation { line, column: None })
+        }
+        Term::BigInt(_) => {
+            let line = decode_anno_line(expect_integer_i64(&term, "line")?)?;
             Ok(EndLocation { line, column: None })
         }
         Term::Tuple(lc) if lc.len() == 2 => {

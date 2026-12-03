@@ -39,6 +39,7 @@ pub struct EndLocation {
     /// Source line of the form's closing token.
     pub line: u32,
     /// Source column of the form's closing token, when retained.
+    /// Positive per `erl_anno`, like `Anno`'s column.
     pub column: Option<u32>,
 }
 
@@ -65,7 +66,12 @@ impl Anno {
     }
 
     /// Set the column.
+    ///
+    /// Per `erl_anno`, columns are `pos_integer()`: callers must pass a
+    /// value >= 1. Decoded ANNO terms are validated by the decoder; this
+    /// is a debug-build guard for direct construction.
     pub fn with_column(mut self, column: u32) -> Self {
+        debug_assert!(column > 0, "anno column must be positive, got {column}");
         self.column = Some(column);
         self
     }
@@ -127,8 +133,8 @@ pub enum AnnoError {
         /// The offending value.
         value: i64,
     },
-    /// Column value was zero or negative; per `erl_anno`, columns are
-    /// `pos_integer()`.
+    /// Column value was zero, negative, or outside `u32`; per
+    /// `erl_anno`, columns are positive integers.
     BadColumn {
         /// The offending value.
         value: i64,
@@ -153,7 +159,7 @@ impl fmt::Display for AnnoError {
                 write!(f, "line value {value} does not fit in u32")
             }
             AnnoError::BadColumn { value } => {
-                write!(f, "column value {value} is not a positive integer")
+                write!(f, "column value {value} is not a valid positive column")
             }
             AnnoError::UnrecognisedShape => f.write_str("unrecognised ANNO shape"),
             AnnoError::BadProperty { key } => {

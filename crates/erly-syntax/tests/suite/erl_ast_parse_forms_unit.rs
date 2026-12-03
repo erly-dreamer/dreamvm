@@ -30,6 +30,14 @@ fn int_i32(n: i32) -> Term {
     Term::Integer(n)
 }
 
+/// A positive `BigInt` from little-endian base-256 digits.
+fn bigint(digits: Vec<u8>) -> Term {
+    Term::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits,
+    })
+}
+
 fn tuple(elems: Vec<Term>) -> Term {
     Term::Tuple(elems)
 }
@@ -206,6 +214,86 @@ fn anno_negative_line_error() {
             source: AnnoError::NegativeLine { value: -1 },
         }) => {}
         other => panic!("expected BadAnnotation(NegativeLine), got {other:?}"),
+    }
+}
+
+#[test]
+fn anno_proplist_scalar_location_clears_earlier_column() {
+    // A scalar location carries no column per erl_anno; a column seen
+    // earlier in the property list must not leak into the result.
+    let anno_term = list(vec![
+        tuple(vec![term_atom("column"), small_int(9)]),
+        tuple(vec![term_atom("location"), small_int(7)]),
+    ]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    assert_eq!(
+        form,
+        Form::Module {
+            name: Atom::known("m"),
+            anno: Anno::new(7)
+        }
+    );
+}
+
+#[test]
+fn anno_proplist_accepts_bigint_coordinates() {
+    // erl_anno lines and columns are non_neg/pos integers; a value that
+    // reached a BigInt carrier but fits must decode like any other.
+    let loc = tuple(vec![bigint(vec![3]), bigint(vec![10])]);
+    let anno_term = list(vec![tuple(vec![term_atom("location"), loc])]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    assert_eq!(
+        form,
+        Form::Module {
+            name: Atom::known("m"),
+            anno: Anno::new(3).with_column(10)
+        }
+    );
+}
+
+#[test]
+fn anno_bare_bigint_line() {
+    let form = parse_form(tuple(vec![term_atom("eof"), bigint(vec![42])])).unwrap();
+    assert_eq!(
+        form,
+        Form::Eof {
+            anno: Anno::new(42)
+        }
+    );
+}
+
+#[test]
+fn anno_rejects_zero_bigint_column() {
+    let loc = tuple(vec![bigint(vec![3]), bigint(vec![0])]);
+    let anno_term = list(vec![tuple(vec![term_atom("location"), loc])]);
+    match parse_form(attribute(anno_term, "module", term_atom("m"))) {
+        Err(ParseError::BadAnnotation {
+            source: AnnoError::BadColumn { value: 0 },
+        }) => {}
+        other => panic!("expected BadAnnotation(BadColumn {{ 0 }}), got {other:?}"),
+    }
+}
+
+#[test]
+fn anno_rejects_oversized_bigint_line() {
+    // 2^128 - 1 does not fit i64, let alone u32; the decoder must
+    // report the width error, not a wrapped line value.
+    let anno_term = list(vec![tuple(vec![term_atom("location"), bigint(vec![0xff; 16])])]);
+    match parse_form(attribute(anno_term, "module", term_atom("m"))) {
+        Err(ParseError::BadIntegerWidth { context: "line" }) => {}
+        other => panic!("expected BadIntegerWidth(line), got {other:?}"),
+    }
+}
+
+#[test]
+fn file_attribute_rejects_oversized_bigint_line() {
+    // The -file line goes through the shared i64 conversion; an
+    // oversized magnitude must surface as BadIntegerWidth.
+    let value = tuple(vec![term_atom("f.erl"), bigint(vec![0xff; 16])]);
+    let form_term = attribute(small_int(1), "file", value);
+    match parse_form(form_term) {
+        Err(ParseError::BadIntegerWidth { context: "file_line" }) => {}
+        other => panic!("expected BadIntegerWidth(file_line), got {other:?}"),
     }
 }
 
