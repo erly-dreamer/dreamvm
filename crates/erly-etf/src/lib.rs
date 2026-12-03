@@ -2,7 +2,7 @@
 //!
 //! ETF is the binary serialization Erlang uses for `term_to_binary/1`
 //! and `binary_to_term/1`. Every BEAM file chunk that carries a term
-//! payload, every Erlang distribution message, and every
+//! payload, every Erlang distribution message body, and every
 //! `erlang:term_to_binary/1` capture passes through this format. This
 //! crate reads those bytes into a typed [`Term`] and writes typed
 //! values back out to bytes that Erlang accepts.
@@ -53,9 +53,24 @@
 //! - [`DecodeError`] - typed errors for each failure mode (truncated
 //!   input, unknown tag, invalid UTF-8 in an atom, non-finite float,
 //!   duplicate map key, etc.).
-//! - [`probe`] - cheap check for whether a byte slice starts with an
-//!   ETF version byte and tag. Useful when a tool reads several BEAM
-//!   formats and needs to route bytes to the right parser.
+//! - [`visitor`] - stream ETF bytes into [`EtfVisitor`] callbacks
+//!   ([`visit_term`], [`visit_with_prefix`]) without building a [`Term`]
+//!   tree. [`decode_term_resolving_cache_refs`] and
+//!   [`visit_term_resolving_cache_refs`] additionally resolve
+//!   `ATOM_CACHE_REF` against a per-message atom table.
+//! - [`probe`] - cheap plausibility check for whether a byte slice starts
+//!   with an ETF version byte and a byte in the ETF tag range. Useful to
+//!   route bytes when a tool reads several BEAM formats; it does not
+//!   validate the payload, [`decode_with_prefix`] does.
+//!
+//! ## Optional modules
+//!
+//! Four modules are feature-gated and off by default; each also requires
+//! the default `std` feature: `consult` parses the `file:consult/1`-
+//! acceptable subset of Erlang source text; `ei` provides the
+//! `erl_interface` (`ei`) text-term parser and printer dialects; `io_lib`
+//! renders terms to text the way OTP's `io_lib` does; `packet` decodes
+//! OTP's `erlang:decode_packet/3` packet grammars.
 //!
 //! ## Inspecting a term
 //!
@@ -101,16 +116,20 @@
 //! [`TermDescription`] type and the `expect_*` helpers
 //! ([`expect_atom`], [`expect_bool`], [`expect_tuple_ref`],
 //! [`expect_list_ref`], [`expect_nonneg_integer`], [`expect_pid`])
-//! plus [`decode_string`] and [`term_to_u64`] / [`term_to_i64`]
-//! give you a `Result<T, TermDescription>` that surfaces "wrong shape"
-//! as a typed error rather than a silent fallback.
+//! plus [`decode_string`] give you a `Result<T, TermDescription>` that
+//! surfaces "wrong shape" as a typed error rather than a silent
+//! fallback. [`term_to_u64`] / [`term_to_i64`] instead return `Option`:
+//! numeric extraction that treats a wrong shape as absence.
 //!
 //! When the caller already owns the term, the consuming `into_*` family
 //! ([`into_binary`], [`into_bit_binary`], [`into_tuple`], [`into_list`],
 //! [`into_map`], [`into_string`]) returns the same
 //! `Result<T, TermDescription>` but moves the payload out instead of
-//! copying it. Prefer them over `expect_*` plus `.clone()` wherever the
-//! payload is a byte buffer, an element vector, or a term subtree:
+//! copying it. [`into_string`] moves only a `Binary`'s byte buffer into
+//! the returned `String`; a charlist is built fresh either way, exactly
+//! as [`decode_string`] builds it. Prefer the `into_*` family over
+//! `expect_*` plus `.clone()` wherever the payload is a byte buffer, an
+//! element vector, or a term subtree:
 //!
 //! ```
 //! # use erly_etf::{into_binary, Term};
@@ -120,8 +139,9 @@
 //! ```
 //!
 //! There is deliberately no `into_atom` or `into_pid`: those payloads
-//! are `Arc`-backed identity values, so `expect_atom` / `expect_pid`
-//! already cost a refcount bump and nothing more.
+//! are identity values whose shared part (`Arc`-backed atom and node
+//! names) only costs a refcount bump; `expect_atom` / `expect_pid`
+//! additionally copy a few scalar identity fields and nothing more.
 //!
 //! ## Related crates
 //!
