@@ -75,9 +75,11 @@
 //!
 //! `.rel` parsing:
 //! - [`from_rel_source_bytes`] - parse `.rel` source text directly into a
-//!   typed [`RelSpec`].
-//! - [`from_rel_term`] - the same parser over a [`erly_etf::Term`], for
-//!   tools that already hold the decoded term.
+//!   typed [`RelSpec`]; its string fields must be charlists, as OTP
+//!   requires of a `.rel` file.
+//! - [`from_rel_term`] - parse a predecoded [`erly_etf::Term`] instead,
+//!   for tools that already hold the decoded term; it accepts binary
+//!   string fields as a host-side normalization.
 //!
 //! `RELEASES` registry:
 //! - [`parse_releases`] / [`from_releases_term`] / [`releases_to_term`] /
@@ -167,7 +169,14 @@ pub use walk::{decompress_if_gzip, decompress_if_gzip_limited, from_tarball_byte
 
 /// Parse `.rel` source bytes directly into a typed [`RelSpec`].
 ///
-/// Composes [`erly_etf::consult::parse_term`] with [`from_rel_term`].
+/// Composes [`erly_etf::consult::parse_term`] with the `.rel` shape
+/// parser in charlist-only mode: the string fields (release name and
+/// version, ERTS version, application versions) must be charlists, and a
+/// binary literal there is rejected with [`ReleaseError::RelMalformed`],
+/// as `systools_make:string_p/1` rejects it. The predecoded-term entry
+/// [`from_rel_term`] accepts binaries in those fields as a host-side
+/// normalization.
+///
 /// Source-position errors from the term parser surface as
 /// [`ReleaseError::SourceParse`]; structural errors from the .rel-shape
 /// validation surface as the existing `Rel*` variants without source
