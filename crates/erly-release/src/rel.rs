@@ -20,6 +20,7 @@
 //! [`ReleaseError::RelMandatoryAppType`] if either has a non-permanent type.
 
 use crate::appup::ApplicationStartType;
+use crate::appup::parse::term_type_name;
 use erly_etf::{Term, decode_string};
 use erly_symbols::Atom;
 
@@ -173,25 +174,21 @@ pub fn from_rel_term(term: &Term) -> Result<RelSpec, ReleaseError> {
 /// - `{App, Vsn, Type, IncApps}` -- 4-tuple.
 fn parse_rel_application(term: &Term) -> Result<RelApplication, String> {
     let elems = as_tuple(term).ok_or_else(|| "expected a tuple".to_string())?;
+    match elems.len() {
+        2..=4 => {}
+        n => return Err(format!("expected 2-, 3-, or 4-tuple, got {n}-tuple")),
+    }
+    let name = parse_atom(&elems[0]).ok_or_else(|| "field 1 (name) must be an atom".to_string())?;
+    let vsn = decode_string(&elems[1]).map_err(|_| "field 2 (vsn) must be a string".to_string())?;
 
     match elems.len() {
-        2 => {
-            let name = parse_atom(&elems[0])
-                .ok_or_else(|| "field 1 (name) must be an atom".to_string())?;
-            let vsn = decode_string(&elems[1])
-                .map_err(|_| "field 2 (vsn) must be a string".to_string())?;
-            Ok(RelApplication {
-                name,
-                vsn,
-                start_type: ApplicationStartType::Permanent,
-                included_apps: vec![],
-            })
-        }
+        2 => Ok(RelApplication {
+            name,
+            vsn,
+            start_type: ApplicationStartType::Permanent,
+            included_apps: vec![],
+        }),
         3 => {
-            let name = parse_atom(&elems[0])
-                .ok_or_else(|| "field 1 (name) must be an atom".to_string())?;
-            let vsn = decode_string(&elems[1])
-                .map_err(|_| "field 2 (vsn) must be a string".to_string())?;
             // Field 3 is either a start_type atom or an included_apps list.
             if let Some(start_type) = try_parse_start_type(&elems[2]) {
                 Ok(RelApplication {
@@ -211,11 +208,7 @@ fn parse_rel_application(term: &Term) -> Result<RelApplication, String> {
                 Err("field 3 must be a start type atom or an included_apps list".to_string())
             }
         }
-        4 => {
-            let name = parse_atom(&elems[0])
-                .ok_or_else(|| "field 1 (name) must be an atom".to_string())?;
-            let vsn = decode_string(&elems[1])
-                .map_err(|_| "field 2 (vsn) must be a string".to_string())?;
+        _ => {
             let start_type = try_parse_start_type(&elems[2])
                 .ok_or_else(|| "field 3 (type) must be a start type atom (permanent|transient|temporary|load|none)".to_string())?;
             let included_apps = try_parse_atom_list(&elems[3])
@@ -227,7 +220,6 @@ fn parse_rel_application(term: &Term) -> Result<RelApplication, String> {
                 included_apps,
             })
         }
-        n => Err(format!("expected 2-, 3-, or 4-tuple, got {n}-tuple")),
     }
 }
 
@@ -288,22 +280,5 @@ fn parse_atom(term: &Term) -> Option<Atom> {
     match term {
         Term::Atom(a) => Some(a.clone()),
         _ => None,
-    }
-}
-
-/// Human-readable type name for a term shape (used in error messages).
-fn term_type_name(term: &Term) -> &'static str {
-    match term {
-        Term::Atom(_) => "atom",
-        Term::Tuple(_) => "tuple",
-        Term::List { .. } => "list",
-        Term::Nil => "nil",
-        Term::SmallInteger(_) => "small_integer",
-        Term::Integer(_) => "integer",
-        Term::Float(_) => "float",
-        Term::Binary(_) => "binary",
-        Term::BigInt(_) => "big_integer",
-        Term::Map(_) => "map",
-        _ => "unknown",
     }
 }
