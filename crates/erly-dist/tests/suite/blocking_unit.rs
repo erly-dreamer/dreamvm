@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use erly_dist::blocking::connect_at;
 use erly_dist::blocking::{
@@ -1037,9 +1037,16 @@ fn error_invalid_tick_config() {
 #[test]
 fn error_zero_tick_interval_config() {
     let addr: SocketAddr = "127.0.0.1:1".parse().expect("valid socket addr");
+    // The middle case exercises the 1 ms floor proper: 3 ms at the default
+    // intensity of four computes a 750 us cadence, which a validator that
+    // only rejects exact zero would accept.
     for tick in [
         TickConfig {
             net_ticktime: Duration::ZERO,
+            ..Default::default()
+        },
+        TickConfig {
+            net_ticktime: Duration::from_millis(3),
             ..Default::default()
         },
         TickConfig {
@@ -1062,12 +1069,12 @@ fn error_zero_tick_interval_config() {
 }
 
 /// The 1 ms computed-cadence floor also applies on the accept admission
-/// route: `bind_without_epmd` validates before binding.
+/// route: `bind_without_epmd` validates before any socket setup. The 3 ms
+/// net_ticktime at the default intensity of four computes a 750 us cadence,
+/// which a validator that only rejects exact zero would accept.
 #[test]
-fn error_zero_tick_interval_config_on_bind() {
-    use std::net::TcpListener;
-    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
-    let addr = probe.local_addr().expect("local_addr");
+fn error_sub_millisecond_tick_interval_config_on_bind() {
+    let addr: SocketAddr = "127.0.0.1:1".parse().expect("valid socket addr");
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),
         HARNESS_CREATION,
@@ -1077,13 +1084,13 @@ fn error_zero_tick_interval_config_on_bind() {
     let opts = AcceptOptions {
         handshake_timeout: Duration::from_secs(5),
         tick: TickConfig {
-            net_ticktime: Duration::ZERO,
+            net_ticktime: Duration::from_millis(3),
             ..Default::default()
         },
         ..Default::default()
     };
     let err = bind_without_epmd(addr, local, COOKIE.to_owned(), opts)
-        .expect_err("a zero tick interval must fail the bind");
+        .expect_err("a sub-millisecond tick interval must fail the bind");
     assert!(
         matches!(err, DistBlockingError::InvalidTickConfig { .. }),
         "expected InvalidTickConfig, got: {err}"
@@ -4178,34 +4185,23 @@ fn up_pending_with_resolver_err_aborts_handshake() {
         reply_frame.extend_from_slice(&reply);
         let _ = stream.write_all(&reply_frame);
 
-        // 6. Drain until the acceptor closes the stream and collect anything
-        // received. The acceptor's resolver returns Err before
-        // resolve_pending(), so the WriteBytes(ack) event is never produced
-        // and nothing should land here. The drain must end in a CLEAN EOF
-        // (the acceptor closed without writing), not merely in a read timeout
-        // against a socket that is still open.
+        // 6. The acceptor's resolver returns Err before resolve_pending(), so
+        // the WriteBytes(ack) event is never produced. Restore the original
+        // 500 ms read timeout and require the very next read to return clean
+        // EOF: a still-open (silent) socket or a late close must fail, not
+        // pass.
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .ok();
         let mut tmp = [0u8; 64];
-        let mut received_after_reply: Vec<u8> = Vec::new();
-        let eof_deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => received_after_reply.extend_from_slice(&tmp[..n]),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    assert!(
-                        Instant::now() < eof_deadline,
-                        "the acceptor never closed the stream: no clean EOF within 5s"
-                    );
-                }
-                Err(e) => panic!("hard read error while draining: {e}"),
-            }
-        }
-        received_after_reply
+        let n = stream
+            .read(&mut tmp)
+            .expect("the acceptor must close the stream (clean EOF) within 500ms");
+        assert_eq!(
+            n, 0,
+            "the acceptor must close without writing any ack bytes; got {n} bytes"
+        );
+        Vec::<u8>::new()
     });
 
     let err = listener
@@ -4226,16 +4222,9 @@ fn up_pending_with_resolver_err_aborts_handshake() {
     }
 
     // Peer-side confirmation: the acceptor closed the stream before writing
-    // any challenge_ack bytes. If a future change called resolve_pending()
-    // before propagating the resolver Err, the ack frame would land here and
-    // this assertion would fire.
-    let received_after_reply = raw_peer.join().expect("peer thread");
-    assert!(
-        received_after_reply.is_empty(),
-        "acceptor must not write anything after resolver Err; got {} bytes: {:02x?}",
-        received_after_reply.len(),
-        received_after_reply
-    );
+    // any challenge_ack bytes (the peer thread asserts the clean EOF and
+    // zero trailing bytes itself); a panic inside it surfaces here.
+    raw_peer.join().expect("peer thread");
 }
 
 // ---------------------------------------------------------------------------
