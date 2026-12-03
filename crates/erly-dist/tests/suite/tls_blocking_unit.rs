@@ -1097,16 +1097,18 @@ fn acceptor_reports_mixed_named_and_legacy_missing_mask() {
 
 /// The 1 ms computed-cadence floor also applies on the TLS admission routes:
 /// `TlsListener::bind` validates the tick config before building the TLS
-/// configuration or binding the socket.
+/// configuration or binding the socket. The 3 ms net_ticktime at the default
+/// intensity of four computes a 750 us cadence, which a validator that only
+/// rejects exact zero would accept.
 #[test]
-fn tls_bind_rejects_a_zero_tick_interval() {
+fn tls_bind_rejects_a_sub_millisecond_tick_interval() {
     let certs = generate_test_certs();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
     let acceptor_id = acceptor_identity("server@127.0.0.1");
     let opts = TlsAcceptOptions {
         accept_timeout: Duration::from_secs(5),
         tick: erly_dist::blocking::TickConfig {
-            net_ticktime: Duration::ZERO,
+            net_ticktime: Duration::from_millis(3),
             ..Default::default()
         },
         tls: insecure_server_config(&certs),
@@ -1116,7 +1118,7 @@ fn tls_bind_rejects_a_zero_tick_interval() {
     };
     let err = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts)
         .err()
-        .expect("a zero tick interval must fail the TLS bind");
+        .expect("a sub-millisecond tick interval must fail the TLS bind");
     assert!(
         matches!(err, TlsDistBlockingError::InvalidTickConfig { .. }),
         "expected InvalidTickConfig, got: {err}"
@@ -1138,8 +1140,8 @@ fn insecure_connect_opts(addr: SocketAddr) -> erly_dist::blocking::tls::TlsConne
 /// The blocking TLS initiator reports the full missing mask when the peer's
 /// send_challenge strips several mandatory flags (OTP `check_mandatory/3`).
 ///
-/// Fail-when-reverted: reporting only the named `MissingMandatoryFlag` events
-/// loses any unnamed missing bit.
+/// Fail-when-reverted: reporting only the first named `MissingMandatoryFlag`
+/// event loses the second stripped flag (`V4Nc`).
 #[test]
 fn initiator_reports_full_missing_mandatory_flag_set() {
     let certs = generate_test_certs();
@@ -1186,8 +1188,8 @@ fn initiator_reports_full_missing_mandatory_flag_set() {
 /// The blocking TLS acceptor reports the full missing mask when the
 /// initiator's send_name strips several mandatory flags.
 ///
-/// Fail-when-reverted: reporting only the named `MissingMandatoryFlag` events
-/// loses any unnamed missing bit.
+/// Fail-when-reverted: reporting only the first named `MissingMandatoryFlag`
+/// event loses the second stripped flag (`V4Nc`).
 #[test]
 fn acceptor_reports_full_missing_mandatory_flag_set() {
     let certs = generate_test_certs();

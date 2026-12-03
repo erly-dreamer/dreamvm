@@ -53,9 +53,10 @@ use crate::{DistEvent, DistMessage, PreparedDistFrame};
 ///
 /// # Callback panic policy
 ///
-/// A panicking observer is a caller bug. `on_inbound`, `on_outbound`, and
-/// `on_outbound_tick` run directly in the `feed_bytes` / `send` call stack,
-/// so a panic from them propagates to that caller, and the unwind may lose
+/// A panicking observer is a caller bug. `on_inbound` runs directly in the
+/// `feed_bytes` call stack, `on_outbound` in `send`, and `on_outbound_tick`
+/// in `send_tick`, so a panic from them propagates to that caller, and the
+/// unwind may lose
 /// data: the rest of the inbound batch being decoded (already-consumed frames
 /// are gone) and the encoded outbound frame are dropped with it. On a
 /// decode-error publication the connection's terminal failed state is settled

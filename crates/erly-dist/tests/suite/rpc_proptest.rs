@@ -411,8 +411,8 @@ proptest! {
         prop_assert_eq!(&elems[1], &msg, "envelope slot 1 must be the request body");
 
         // A competing pending entry with a different wrapper: the second
-        // wrapper is resolved FIRST, so the reply that resolves `id` cannot
-        // be explained by "the only pending entry".
+        // reply is matched while BOTH calls are still pending, so the
+        // wrapper-keyed selection is exercised before either entry resolves.
         let other_wrapper = Term::Tuple(vec![
             Term::SmallInteger(0x51),
             wrapper.clone(),
