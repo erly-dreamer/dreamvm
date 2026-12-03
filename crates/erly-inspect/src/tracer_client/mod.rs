@@ -83,6 +83,7 @@
 mod client;
 mod error;
 
+#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub(crate) use client::connect_with_timeout;
 pub use client::{TracerClient, TracerClientBuilder, connect, is_idle_timeout};
 pub use error::TracerError;
