@@ -945,6 +945,17 @@ mod tests {
         assert!(!is_umbrella(dir.path(), &project_src("apps_path: nil")));
     }
 
+    #[test]
+    fn umbrella_apps_path_nil_beats_an_existing_apps_dir() {
+        // `apps_path: nil` is not absence: a project keyword list with a nil
+        // `apps_path` is a single app even where a conventional `apps/`
+        // directory exists, because only the no-keywords fallback consults
+        // `apps/`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("apps")).unwrap();
+        assert!(!is_umbrella(dir.path(), &project_src("apps_path: nil")));
+    }
+
     // lexical scan -------------------------------------------------------------
 
     #[test]
@@ -994,13 +1005,13 @@ mod tests {
 
     #[test]
     fn detect_mix_single_app_fallback_dir_name() {
-        // Empty mix.exs -- app name falls back to directory name.
+        // Empty mix.exs -- app name falls back to the directory name.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("mix.exs"), "").unwrap();
         let project = detect_mix(dir.path()).unwrap().unwrap();
         assert_eq!(project.apps.len(), 1);
-        // The tempdir name may be arbitrary; just verify it is non-empty.
-        assert!(!project.apps[0].name.is_empty());
+        let expected = dir.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(project.apps[0].name, expected);
     }
 
     #[test]
