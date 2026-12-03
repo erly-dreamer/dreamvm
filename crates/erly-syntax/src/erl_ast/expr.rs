@@ -272,10 +272,8 @@ pub enum Expr {
     /// atom or variable in the `M` and `F` slots and an integer or
     /// variable in `A`, and `fun F/A` takes a bare atom and integer
     /// (`erl_parse.yrl` `fun_expr` with `atom_or_var` /
-    /// `integer_or_var`). Source-derived ASTs therefore see
-    /// `Expr::Atom` / `Expr::Integer` / `Expr::Var` only; the
-    /// variable case (`fun Mod:handle_call/3` where `Mod` is a
-    /// variable) appears in real OTP stdlib code.
+    /// `integer_or_var`); the variable case (`fun Mod:handle_call/3`
+    /// where `Mod` is a variable) appears in real OTP stdlib code.
     ///
     /// For the two-position form (`{'fun', ANNO, {function, Name, Arity}}`),
     /// OTP emits bare atoms and integers (not wrapped expression nodes),
