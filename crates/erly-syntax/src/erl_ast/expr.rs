@@ -363,6 +363,12 @@ pub enum Expr {
     },
     /// `maybe Body [else ElseClauses] end`. (OTP 25 opt-in feature,
     /// default-enabled in OTP 27.)
+    ///
+    /// The `anno` carries the `maybe` keyword's position. The `else`
+    /// keyword carries its own independent annotation in absform; the
+    /// reader validates it while decoding but does not retain it, so it
+    /// is not projected here. The `else_clauses` clauses keep their own
+    /// positions.
     Maybe {
         /// Body expressions.
         body: Vec<Expr>,

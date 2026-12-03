@@ -949,6 +949,10 @@ fn parse_maybe_expr(term: Term) -> Result<Expr, ParseError> {
             if else_tag.as_str() != "else" {
                 return Err(ParseError::UnknownExpressionTag { tag: else_tag });
             }
+            // The else keyword carries its own independent annotation in
+            // absform. It is validated here so a malformed location still
+            // fails loudly; Expr::Maybe does not project it (see the
+            // variant's rustdoc), so it is deliberately dropped.
             let _else_anno = decode_anno(else_elems.next_field())?;
             let else_clause_terms = expect_list_proper(else_elems.next_field())?;
             let else_clauses = parse_clause_list(else_clause_terms)?;

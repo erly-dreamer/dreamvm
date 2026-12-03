@@ -509,45 +509,54 @@ fn decode_anno_proplist(pairs: Vec<Term>) -> Result<Anno, ParseError> {
     let mut generated = false;
     let mut record = false;
     let mut text: Option<String> = None;
+    let mut location_seen = false;
 
     for pair in pairs {
         let (key, val) = extract_proplist_pair(pair)?;
         match key.as_str() {
-            "location" => match &val {
-                // A scalar location carries no column; per `erl_anno`,
-                // `column/1` is `undefined` for such locations, so any
-                // column accumulated earlier is displaced and dropped.
-                Term::SmallInteger(n) => {
-                    line = decode_anno_line(i64::from(*n))?;
-                    column = None;
+            "location" => {
+                // OTP reads annotations with `lists:keyfind`, so the first
+                // `location` entry wins and any later one is ignored
+                // (`erl_anno:location/1` on `[{location, {4, 9}},
+                // {location, 7}]` is `{4, 9}`).
+                if location_seen {
+                    continue;
                 }
-                Term::Integer(n) => {
-                    line = decode_anno_line(i64::from(*n))?;
-                    column = None;
+                location_seen = true;
+                match &val {
+                    // A scalar location carries no column; per `erl_anno`,
+                    // `column/1` is `undefined` for such locations, so any
+                    // column accumulated earlier is displaced and dropped.
+                    Term::SmallInteger(n) => {
+                        line = decode_anno_line(i64::from(*n))?;
+                        column = None;
+                    }
+                    Term::Integer(n) => {
+                        line = decode_anno_line(i64::from(*n))?;
+                        column = None;
+                    }
+                    Term::BigInt(_) => {
+                        line = decode_anno_line(expect_integer_i64(&val, "line")?)?;
+                        column = None;
+                    }
+                    Term::Tuple(lc) if lc.len() == 2 => {
+                        let lc = expect_tuple_arity(val, 2, "annotation location")?;
+                        let mut it = lc.into_iter();
+                        line = decode_anno_line_term(it.next().unwrap())?;
+                        column = Some(decode_anno_column_term(it.next().unwrap())?);
+                    }
+                    _ => {
+                        return Err(ParseError::BadAnnotation {
+                            source: AnnoError::BadProperty { key: "location" },
+                        });
+                    }
                 }
-                Term::BigInt(_) => {
-                    line = decode_anno_line(expect_integer_i64(&val, "line")?)?;
-                    column = None;
-                }
-                Term::Tuple(lc) if lc.len() == 2 => {
-                    let lc = expect_tuple_arity(val, 2, "annotation location")?;
-                    let mut it = lc.into_iter();
-                    line = decode_anno_line_term(it.next().unwrap())?;
-                    column = Some(decode_anno_column_term(it.next().unwrap())?);
-                }
-                _ => {
-                    return Err(ParseError::BadAnnotation {
-                        source: AnnoError::BadProperty { key: "location" },
-                    });
-                }
-            },
+            }
             "column" => {
                 column = Some(decode_anno_column_term(val)?);
             }
             "file" => {
-                file = Some(expect_string(val).map_err(|_| ParseError::BadAnnotation {
-                    source: AnnoError::BadProperty { key: "file" },
-                })?);
+                file = Some(decode_anno_filename(val)?);
             }
             "generated" => {
                 generated = decode_bool_atom(val, "generated")?;
@@ -556,9 +565,7 @@ fn decode_anno_proplist(pairs: Vec<Term>) -> Result<Anno, ParseError> {
                 record = decode_bool_atom(val, "record")?;
             }
             "text" => {
-                text = Some(expect_string(val).map_err(|_| ParseError::BadAnnotation {
-                    source: AnnoError::BadProperty { key: "text" },
-                })?);
+                text = Some(decode_anno_text(val)?);
             }
             "end_location" => {
                 end_location = Some(decode_end_location(val)?);
@@ -648,6 +655,36 @@ fn decode_end_location(term: Term) -> Result<EndLocation, ParseError> {
             source: AnnoError::BadProperty {
                 key: "end_location",
             },
+        }),
+    }
+}
+
+/// Decode a `file` property value.
+///
+/// OTP's filename domain is `file:name_all()`: a charlist or a binary
+/// (`erl_anno:is_filename/1`). The stored DTO field is a UTF-8 `String`,
+/// so a binary carrying non-UTF-8 bytes surfaces as a typed error rather
+/// than a lossy path; charlists convert codepoint-wise like OTP.
+fn decode_anno_filename(term: Term) -> Result<String, ParseError> {
+    match &term {
+        Term::Binary(_) => expect_string(term),
+        Term::List { .. } | Term::Nil => expect_string(term),
+        other => Err(ParseError::ExpectedString {
+            got: describe(other),
+        }),
+    }
+}
+
+/// Decode a `text` property value.
+///
+/// OTP's text domain is a charlist only (`erl_anno:is_string/1` is
+/// `is_list/1`); a binary is not a valid token text and is rejected with
+/// the property's typed error.
+fn decode_anno_text(term: Term) -> Result<String, ParseError> {
+    match &term {
+        Term::List { .. } | Term::Nil => expect_string(term),
+        _ => Err(ParseError::BadAnnotation {
+            source: AnnoError::BadProperty { key: "text" },
         }),
     }
 }

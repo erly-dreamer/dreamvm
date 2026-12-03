@@ -67,11 +67,12 @@ impl Anno {
 
     /// Set the column.
     ///
-    /// Per `erl_anno`, columns are `pos_integer()`: callers must pass a
-    /// value >= 1. Decoded ANNO terms are validated by the decoder; this
-    /// is a debug-build guard for direct construction.
+    /// This builder is a permissive DTO setter: it stores the value as
+    /// given. Per `erl_anno`, columns are `pos_integer()`; decoded ANNO
+    /// terms are validated by the reader (`AnnoError::BadColumn`), so a
+    /// zero column in a hand-built `Anno` is a construction-contract
+    /// violation, not something the type re-checks.
     pub fn with_column(mut self, column: u32) -> Self {
-        debug_assert!(column > 0, "anno column must be positive, got {column}");
         self.column = Some(column);
         self
     }

@@ -218,6 +218,69 @@ fn anno_negative_line_error() {
 }
 
 #[test]
+fn anno_repeated_location_keeps_the_first() {
+    // OTP reads the location with lists:keyfind, so the first entry
+    // wins and a later one is ignored entirely.
+    let loc = tuple(vec![small_int(4), small_int(9)]);
+    let anno_term = list(vec![
+        tuple(vec![term_atom("location"), loc]),
+        tuple(vec![term_atom("location"), small_int(7)]),
+    ]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    assert_eq!(
+        form,
+        Form::Module {
+            name: Atom::known("m"),
+            anno: Anno::new(4).with_column(9)
+        }
+    );
+}
+
+#[test]
+fn anno_text_rejects_binary_carrier() {
+    // OTP's text domain is a charlist only (is_anno2/2 -> is_string/1);
+    // a binary is not valid token text.
+    let anno_term = list(vec![
+        tuple(vec![term_atom("location"), small_int(1)]),
+        tuple(vec![term_atom("text"), Term::Binary(b"t".to_vec())]),
+    ]);
+    match parse_form(attribute(anno_term, "module", term_atom("m"))) {
+        Err(ParseError::BadAnnotation {
+            source: AnnoError::BadProperty { key: "text" },
+        }) => {}
+        other => panic!("expected BadAnnotation(BadProperty(text)), got {other:?}"),
+    }
+}
+
+#[test]
+fn anno_file_binary_must_be_utf8() {
+    // A filename binary is accepted (file:name_all() admits binaries),
+    // but the stored DTO field is a UTF-8 String, so non-UTF-8 bytes
+    // surface as a typed error instead of a lossy path.
+    let ok = list(vec![
+        tuple(vec![term_atom("location"), small_int(1)]),
+        tuple(vec![term_atom("file"), Term::Binary(b"f.erl".to_vec())]),
+    ]);
+    let form = parse_form(attribute(ok, "module", term_atom("m"))).unwrap();
+    assert_eq!(
+        form,
+        Form::Module {
+            name: Atom::known("m"),
+            anno: Anno::new(1).with_file("f.erl".to_owned())
+        }
+    );
+
+    let bad = list(vec![
+        tuple(vec![term_atom("location"), small_int(1)]),
+        tuple(vec![term_atom("file"), Term::Binary(vec![0xFF])]),
+    ]);
+    match parse_form(attribute(bad, "module", term_atom("m"))) {
+        Err(ParseError::ExpectedString { got: _ }) => {}
+        other => panic!("expected ExpectedString, got {other:?}"),
+    }
+}
+
+#[test]
 fn anno_proplist_scalar_location_clears_earlier_column() {
     // A scalar location carries no column per erl_anno; a column seen
     // earlier in the property list must not leak into the result.
@@ -849,7 +912,7 @@ fn function_form_rejects_clause_arity_mismatch() {
 
 #[test]
 fn spec_name_non_tuple_reports_expected_tuple() {
-    // {attribute, 1, spec, {f, []}} -- the name spec is a bare atom, a
+    // {attribute, 1, spec, {f, []}}: the name spec is a bare atom, a
     // shape error, not a zero-width tuple.
     let value = tuple(vec![term_atom("f"), list(vec![])]);
     let form_term = attribute(small_int(1), "spec", value);
@@ -878,17 +941,39 @@ fn callback_container_error_labels_callback() {
 }
 
 #[test]
+fn callback_arity_error_uses_callback_context() {
+    // A negative arity inside a -callback name-spec reports the
+    // callback's arity context, not the shared spec one.
+    let name_spec = tuple(vec![term_atom("f"), int_i32(-1)]);
+    let value = tuple(vec![name_spec, list(vec![])]);
+    let form_term = attribute(small_int(1), "callback", value);
+    match parse_form(form_term) {
+        Err(ParseError::BadIntegerWidth {
+            context: "callback_arity",
+        }) => {}
+        other => panic!("expected BadIntegerWidth(callback_arity), got {other:?}"),
+    }
+}
+
+#[test]
 fn record_field_typed_wrapper_rejects_wrong_inner_tag() {
     // {attribute, 1, record, {r, [{typed_record_field,
-    //   {var, 2, x}, {atom, 3, t}}]}} -- the inner term must carry the
-    // record_field discriminator, not just the right arity.
-    let inner = tuple(vec![term_atom("var"), small_int(2), term_atom("x")]);
+    //   {ann_type, 2, {atom,2,a}, {atom,2,b}}, {atom, 3, t}}]}}: the
+    // inner term must carry the record_field discriminator, not just a
+    // compatible arity. The pre-fix reader accepted exactly this
+    // ann_type payload as a field named `a` with default `b`.
+    let inner = tuple(vec![
+        term_atom("ann_type"),
+        small_int(2),
+        tuple(vec![term_atom("atom"), small_int(2), term_atom("a")]),
+        tuple(vec![term_atom("atom"), small_int(2), term_atom("b")]),
+    ]);
     let field_type = tuple(vec![term_atom("atom"), small_int(3), term_atom("t")]);
     let field = tuple(vec![term_atom("typed_record_field"), inner, field_type]);
     let value = tuple(vec![term_atom("r"), list(vec![field])]);
     let form_term = attribute(small_int(1), "record", value);
     match parse_form(form_term) {
-        Err(ParseError::UnknownFormTag { tag }) => assert_eq!(tag.as_str(), "var"),
-        other => panic!("expected UnknownFormTag(var), got {other:?}"),
+        Err(ParseError::UnknownFormTag { tag }) => assert_eq!(tag.as_str(), "ann_type"),
+        other => panic!("expected UnknownFormTag(ann_type), got {other:?}"),
     }
 }
