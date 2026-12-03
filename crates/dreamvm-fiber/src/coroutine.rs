@@ -243,10 +243,11 @@ impl ProcessExit {
         }
     }
 
-    /// Abnormal stop with an explicit atom reason (`&str`, `String`, `Atom`, or `OwnedTerm`).
+    /// Stop with an explicit atom reason (`&str`, `String`, `Atom`, or `OwnedTerm`).
     ///
-    /// A process body's exit reason is always an atom name; a non-atom `OwnedTerm`
-    /// maps to `"stopped"`.
+    /// Whether the exit is abnormal follows the reason; `normal` and `shutdown`
+    /// are not. A process body's exit reason is always an atom name; a non-atom
+    /// `OwnedTerm` maps to `"stopped"`.
     #[must_use]
     pub fn stop(reason: impl IntoProcessExitReason) -> Self {
         Self {
