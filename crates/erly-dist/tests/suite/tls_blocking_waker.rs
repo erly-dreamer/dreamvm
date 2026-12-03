@@ -131,8 +131,6 @@ fn wake_interrupts_tls_dist_connection_poll() {
     let elapsed = start.elapsed();
 
     t.join().expect("waker thread panicked");
-    // Server thread may still be running; that's fine -- it holds the conn.
-    drop(server_handle);
 
     assert!(
         result.is_ok(),
@@ -142,4 +140,13 @@ fn wake_interrupts_tls_dist_connection_poll() {
         elapsed < Duration::from_millis(500),
         "TLS poll took {elapsed:?} after wake(); expected < 500ms"
     );
+
+    // Own the peer thread's completion: its poll is bounded at 10s, and the
+    // client's `poll` above returned already, so dropping `client` at scope
+    // end closes the connection and the peer's poll returns promptly. A
+    // detached peer thread would outlive the test holding the connection.
+    drop(client);
+    server_handle
+        .join()
+        .expect("server thread panicked while holding the connection");
 }

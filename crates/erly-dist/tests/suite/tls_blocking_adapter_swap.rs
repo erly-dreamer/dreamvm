@@ -105,7 +105,14 @@ fn build_plaintext_pair() -> (plaintext::DistConnection, plaintext::DistConnecti
     let mut listener =
         plaintext::bind_without_epmd(addr, acceptor_id, COOKIE.to_owned(), accept_opts)
             .expect("bind_without_epmd");
-    let server_handle = thread::spawn(move || listener.accept().expect("plaintext accept"));
+    // Bound the accept so a wedged acceptor cannot hang the suite; the join
+    // below runs regardless of the client outcome, so an acceptor panic or
+    // timeout surfaces even when client setup failed first.
+    let server_handle = thread::spawn(move || {
+        listener
+            .accept_with_timeout(Duration::from_secs(10))
+            .expect("plaintext accept")
+    });
 
     let (client_id, _) = make_id("client@127.0.0.1", HandshakeRole::Initiator);
     let peer = NodeName::parse("server@127.0.0.1").expect("peer name");
@@ -116,9 +123,9 @@ fn build_plaintext_pair() -> (plaintext::DistConnection, plaintext::DistConnecti
         ..Default::default()
     };
 
-    let client_conn =
-        plaintext::connect_at(addr, &client_id, &peer, COOKIE, &connect_opts).expect("connect_at");
+    let client_result = plaintext::connect_at(addr, &client_id, &peer, COOKIE, &connect_opts);
     let server_conn = server_handle.join().expect("plaintext acceptor thread");
+    let client_conn = client_result.expect("connect_at");
 
     (client_conn, server_conn)
 }
@@ -157,7 +164,12 @@ fn build_tls_pair(
 
     let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), accept_opts)
         .expect("TlsListener::bind");
-    let server_handle = thread::spawn(move || listener.accept().expect("tls accept"));
+    // Bounded accept + unconditional join; see the plaintext pair above.
+    let server_handle = thread::spawn(move || {
+        listener
+            .accept_with_timeout(Duration::from_secs(10))
+            .expect("tls accept")
+    });
 
     let (client_id, _) = make_id("client@127.0.0.1", HandshakeRole::Initiator);
     let peer = NodeName::parse("server@127.0.0.1").expect("peer name");
@@ -178,9 +190,9 @@ fn build_tls_pair(
         tls: client_config,
     };
 
-    let client_conn =
-        connect_at(addr, &client_id, &peer, COOKIE, &connect_opts).expect("connect_at");
+    let client_result = connect_at(addr, &client_id, &peer, COOKIE, &connect_opts);
     let server_conn = server_handle.join().expect("tls acceptor thread");
+    let client_conn = client_result.expect("connect_at");
 
     (client_conn, server_conn)
 }

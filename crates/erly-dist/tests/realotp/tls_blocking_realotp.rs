@@ -54,14 +54,29 @@ fn fixtures_dir() -> std::path::PathBuf {
 #[test]
 fn connect_tls_and_rpc_call_returns_node_name() {
     let fixtures = fixtures_dir();
-    if !fixtures.join("ca.pem").exists() {
-        eprintln!(
-            "hint: TLS fixture certs not found under {}; \
-             regenerate via the gen_certs module (see \
+    // The committed fixture set is five files; the config below names all of
+    // them. A missing set is a fixture-integrity failure naming the absent
+    // files -- only an absent external OTP toolchain skips the test (handled
+    // by OtpFixture::start below).
+    let required = [
+        "ca.pem",
+        "server.pem",
+        "server.key",
+        "client.pem",
+        "client.key",
+    ];
+    let missing: Vec<_> = required
+        .iter()
+        .map(|f| fixtures.join(f))
+        .filter(|p| !p.exists())
+        .collect();
+    if !missing.is_empty() {
+        let names: Vec<_> = missing.iter().map(|p| p.display().to_string()).collect();
+        panic!(
+            "TLS fixture certs missing: {}; regenerate via the gen_certs module (see \
              crates/erly-dist/tests/fixtures/tls/README.md)",
-            fixtures.display()
+            names.join(", ")
         );
-        return;
     }
 
     let tls_cfg = OtpTlsConfig {

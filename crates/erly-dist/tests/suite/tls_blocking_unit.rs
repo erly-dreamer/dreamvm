@@ -201,8 +201,14 @@ fn connect_and_accept(
     let mut listener =
         TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
 
-    // Accept in a background thread.
-    let server_handle = thread::spawn(move || listener.accept().expect("TlsListener::accept"));
+    // Accept in a background thread, bounded so a wedged acceptor cannot hang
+    // the suite; the join runs regardless of the client outcome so an acceptor
+    // panic or timeout surfaces even when client setup failed first.
+    let server_handle = thread::spawn(move || {
+        listener
+            .accept_with_timeout(Duration::from_secs(10))
+            .expect("TlsListener::accept")
+    });
 
     // Initiator side.
     let (local_id, _local_node) = local_identity("client@127.0.0.1");
@@ -217,10 +223,9 @@ fn connect_and_accept(
         tls: client_tls,
     };
 
-    let client_conn =
-        connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect_at");
-
+    let client_result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
     let server_conn = server_handle.join().expect("accept thread panicked");
+    let client_conn = client_result.expect("connect_at");
 
     (client_conn, server_conn)
 }
