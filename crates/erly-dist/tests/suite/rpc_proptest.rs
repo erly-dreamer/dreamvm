@@ -372,6 +372,11 @@ proptest! {
     /// `Rpc::server_call` + `Send {wrapper, node, reply}` reply: arbitrary
     /// reply_wrapper and reply terms round-trip cleanly through the server_call
     /// match arm.
+    ///
+    /// The outgoing envelope and a competing pending wrapper are checked
+    /// separately: the reply must be selected by its wrapper term (not by
+    /// being the only pending entry), and the wrapper never rides into the
+    /// envelope's message slot.
     #[test]
     fn server_call_reply_preserved(
         server_name in arb_atom(),
@@ -382,7 +387,32 @@ proptest! {
         reply in arb_term(2),
     ) {
         let mut rpc = Rpc::new(test_local_caller(), false);
-        let (id, _dist_msg) = rpc.server_call(server_name, wrapper.clone(), msg);
+        let (id, dist_msg) = rpc.server_call(server_name.clone(), wrapper.clone(), msg.clone());
+
+        // The outgoing envelope is a RegSend to the named server carrying the
+        // 2-tuple {self_pid, user-msg}; the wrapper stays out of the payload.
+        let DistMessage::RegSend { to_name, message, .. } = &dist_msg else {
+            return Err(TestCaseError::fail(format!(
+                "server_call must emit RegSend, got {dist_msg:?}"
+            )));
+        };
+        prop_assert_eq!(to_name, &server_name);
+        let Term::Tuple(elems) = message else {
+            return Err(TestCaseError::fail("server_call envelope must be a tuple"));
+        };
+        prop_assert_eq!(elems.len(), 2);
+        prop_assert_ne!(&elems[0], &wrapper, "the wrapper is not the payload");
+
+        // A competing pending entry with a different wrapper: a reply keyed
+        // on `wrapper` must resolve OUR id, not the sibling's.
+        let other_wrapper = Term::Tuple(vec![
+            Term::SmallInteger(0x51),
+            wrapper.clone(),
+            Term::SmallInteger(1),
+        ]);
+        let (other_id, _other_msg) =
+            rpc.server_call(server_name, other_wrapper.clone(), msg);
+        prop_assert_ne!(id, other_id);
 
         let self_pid = rpc.self_pid().clone();
         let node_atom = Term::Atom(Atom::from_utf8(b"peer@host").expect("atom"));
@@ -402,6 +432,8 @@ proptest! {
                 format!("expected Ready, got {other:?}")
             )),
         }
+        // The competing entry keeps waiting: selection was wrapper-keyed.
+        prop_assert_eq!(rpc.poll(other_id), Status::Pending);
     }
 
     // ---------------------------------------------------------------------------

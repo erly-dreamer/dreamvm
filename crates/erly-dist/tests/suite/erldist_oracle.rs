@@ -36,10 +36,10 @@
 //!     decode through the resulting `Connection` without erroring.
 
 use erly_dist::{
-    DFlag, DFlags, DistEvent, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
-    PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget, SpawnOption,
+    DFlag, DFlags, DistEvent, DistMessage, Handshake, HandshakeEvent, HandshakeIdentity,
+    HandshakeRole, PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget, SpawnOption,
 };
-use erly_etf::{decode_term, encode_term};
+use erly_etf::{Term, decode_term, encode_term};
 use erly_symbols::NodeName;
 
 const ORACLE_TOML: &str = include_str!("../fixtures/erldist/erldist_oracle.toml");
@@ -228,8 +228,10 @@ fn check_entry(entry: &Entry) {
                 post_events
             );
 
-            // Require at least one DistEvent::Message in the decoded
-            // events. OTP's features_request is RegSend-shaped.
+            // The named event each post_* capture carries is OTP 26+'s
+            // startup `features_request` REG_SEND to rex
+            // ({FromPid, features_request}); exactly one, so a generic
+            // "any decoded message" cannot satisfy the branch.
             let messages: Vec<_> = post_events
                 .iter()
                 .filter_map(|e| match e {
@@ -237,13 +239,54 @@ fn check_entry(entry: &Entry) {
                     _ => None,
                 })
                 .collect();
-            assert!(
-                !messages.is_empty(),
-                "[{}] expected at least one DistEvent::Message in post-handshake decode; \
-                 got events: {:?}",
+            assert_eq!(
+                messages.len(),
+                1,
+                "[{}] expected exactly the startup features_request message; got: {:?}",
                 entry.description,
                 post_events
             );
+            let DistMessage::RegSend {
+                from,
+                to_name,
+                message,
+                ..
+            } = messages[0].as_ref()
+            else {
+                panic!(
+                    "[{}] the startup message must be a RegSend; got {:?}",
+                    entry.description, messages[0]
+                )
+            };
+            let expected_node = from.node();
+            assert_eq!(
+                to_name.as_str(),
+                "rex",
+                "[{}] features_request is addressed to rex",
+                entry.description
+            );
+            assert_eq!(
+                message,
+                &Term::Tuple(vec![
+                    Term::Pid(from.clone()),
+                    Term::Atom(
+                        erly_symbols::Atom::from_utf8(b"features_request").expect("static atom")
+                    ),
+                ]),
+                "[{}] the startup message must be {{FromPid, features_request}} from node {}",
+                entry.description,
+                expected_node
+            );
+
+            // The post_tick scenario is named for the acceptor->peer tick:
+            // its to-peer capture must end with the 4-byte zero tick frame.
+            if entry.description == "post_tick" {
+                let to_peer = hex_decode(&entry.wire_to_peer_hex);
+                assert!(
+                    to_peer.ends_with(&[0, 0, 0, 0]),
+                    "[post_tick] the acceptor-to-peer capture must end with a tick frame"
+                );
+            }
 
             // No BadFrame in the post-handshake events.
             assert!(
@@ -700,6 +743,17 @@ fn check_encode_entry(entry: &Entry) {
     let mut prepared_registered_checked = 0usize;
     for raw in split_dist_frames(residual) {
         let events = conn.feed_bytes(&raw);
+        // Every residual frame must decode cleanly: a BadFrame here would
+        // otherwise just silently skip the frame's coverage instead of
+        // failing the byte-equality oracle.
+        assert!(
+            !events.is_empty()
+                && events
+                    .iter()
+                    .all(|e| matches!(e, DistEvent::Message(_) | DistEvent::Tick)),
+            "[{}] residual frame must decode to a message or a tick; got: {events:?}",
+            entry.description
+        );
         for e in &events {
             if let DistEvent::Message(m) = e {
                 if let erly_dist::DistMessage::RegSend {
@@ -792,6 +846,10 @@ fn check_encode_entry(entry: &Entry) {
         }
     }
 
+    // Every residual frame is either a byte-exact verified message or a
+    // keepalive tick; `messages_checked` alone would let undecodable frames
+    // reduce coverage silently.
+    let frame_count = split_dist_frames(residual).len();
     assert!(
         messages_checked > 0,
         "[{}] expected at least one re-encodable message",
@@ -800,6 +858,12 @@ fn check_encode_entry(entry: &Entry) {
     assert!(
         prepared_registered_checked > 0,
         "[{}] expected OTP's startup registered send",
+        entry.description
+    );
+    assert!(
+        messages_checked >= frame_count - 1,
+        "[{}] frames: {frame_count}, verified messages: {messages_checked}; \\
+         more than one frame went unverified",
         entry.description
     );
 }

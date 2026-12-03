@@ -670,7 +670,7 @@ fn check_entry(entry: &Entry) {
             );
             assert_eq!(*arity, 4u32, "SpawnRequest arity must be 4");
             // arg_list: [result_ref, erlang, node, []]
-            let Term::List { elements, .. } = arg_list else {
+            let Term::List { elements, tail } = arg_list else {
                 panic!("erpc_call arg_list must be a proper list");
             };
             assert_eq!(elements.len(), 4, "erpc_call arg_list has 4 elements");
@@ -687,6 +687,12 @@ fn check_entry(entry: &Entry) {
                 elements[2],
                 Term::Atom(Atom::known("node")),
                 "erpc_call arg_list[2] is function"
+            );
+            assert_eq!(elements[3], Term::Nil, "erpc_call arg_list[3] is args");
+            assert_eq!(
+                *tail,
+                Box::new(Term::Nil),
+                "erpc_call arg_list must be proper"
             );
         }
         "erpc_call_with_group_leader" => {
@@ -819,11 +825,18 @@ fn rpc_oracle_matches_our_state_machine() {
     let oracle: Oracle = toml::from_str(ORACLE_TOML).expect("rpc_oracle.toml parses");
     assert!(!oracle.entry.is_empty(), "oracle should have entries");
 
-    let names: std::collections::HashSet<&str> = oracle
-        .entry
-        .iter()
-        .map(|e| e.description.as_str())
-        .collect();
+    // Duplicate labels would make both the required-scenario coverage and
+    // the per-entry dispatch ambiguous (two entries with the same name: one
+    // of them silently bypasses its intended branch), so the manifest must
+    // keep labels unique.
+    let mut names = std::collections::HashSet::new();
+    for entry in &oracle.entry {
+        assert!(
+            names.insert(entry.description.as_str()),
+            "oracle scenario labels must be unique; duplicate '{}'",
+            entry.description
+        );
+    }
     for required in REQUIRED_SCENARIOS {
         assert!(
             names.contains(required),

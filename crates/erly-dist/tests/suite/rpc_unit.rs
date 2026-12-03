@@ -2155,9 +2155,20 @@ fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
         .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
-    let DistMessage::SpawnRequest { request_id, .. } = &msg else {
+    let DistMessage::SpawnRequest {
+        request_id,
+        arg_list,
+        ..
+    } = &msg
+    else {
         panic!("expected SpawnRequest");
     };
+    // The entry's stored result_ref is the reference embedded in the request
+    // payload (erpc.erl's result clauses match it exactly).
+    let Term::List { elements, .. } = arg_list else {
+        panic!("arg_list must be a list");
+    };
+    let result_ref = elements[0].clone();
 
     // Build a reason tuple with a *different* Reference in slot 0.
     let bogus_ref = Ref::new(Atom::known("fake_node@host"), 1, &[42, 0, 1]).unwrap();
@@ -2170,7 +2181,7 @@ fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
     use erly_dist::MonitorTarget;
     let worker_pid = Pid::new(Atom::known("fake_node@host"), 1, 0, 1);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
-        from: MonitorTarget::Pid(worker_pid),
+        from: MonitorTarget::Pid(worker_pid.clone()),
         to: r.self_pid().clone(),
         ref_: request_id.clone(),
         reason,
@@ -2180,8 +2191,39 @@ fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
         matched, None,
         "MonitorPExit with mismatched result_ref must be dropped"
     );
-    // Pending stays awaiting; a subsequent well-formed reply still resolves it.
+    // Pending stays awaiting; a subsequent well-formed reply must still
+    // resolve it, proving the dropped event did not poison the entry.
     assert_eq!(r.poll(id), Status::Pending);
+
+    let good_reason = Term::Tuple(vec![
+        result_ref,
+        Term::Atom(Atom::known("return")),
+        Term::Atom(Atom::known("ok")),
+    ]);
+    let good_event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason: good_reason,
+    }));
+    assert_eq!(
+        r.on_event(good_event),
+        Some(id),
+        "the subsequent well-formed reply must resolve the still-pending call"
+    );
+    match r.poll(id) {
+        Status::Ready(t) => {
+            // The raw state machine delivers the reason tuple verbatim; the
+            // erpc wrapping happens in ErpcReply::parse above it.
+            let Term::Tuple(elems) = &t else {
+                panic!("expected the reason tuple, got {t:?}");
+            };
+            assert_eq!(elems.len(), 3);
+            assert_eq!(elems[1], Term::Atom(Atom::known("return")));
+            assert_eq!(elems[2], Term::Atom(Atom::known("ok")));
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    }
 }
 
 #[test]
@@ -2603,6 +2645,24 @@ fn on_disconnect_drains_pending_outbound_auto_replies() {
         ref_: mref,
     }));
     let _ = r.on_event(event);
+    // Establish the premise: the synthetic-absence auto-reply is observably
+    // admitted before the disconnect, so the negative assertion below proves
+    // the disconnect cleared a populated queue rather than passing vacuously.
+    let auto_reply = r
+        .take_outbound()
+        .expect("MONITOR_P against self_pid must enqueue an auto-reply");
+    assert!(matches!(auto_reply, DistMessage::MonitorPExit { .. }));
+
+    // Feed a second monitor event so the queue holds an admitted response,
+    // then disconnect without draining it.
+    let monitorer2 = peer_pid("peer@host", 401, 0);
+    let mref2 = fresh_ref_for("peer@host");
+    let second = DistEvent::Message(Box::new(DistMessage::MonitorP {
+        from: monitorer2,
+        to: MonitorTarget::Pid(r.self_pid().clone()),
+        ref_: mref2,
+    }));
+    let _ = r.on_event(second);
 
     // Consumer disconnects before draining the auto-reply; the queue is
     // cleared so a reconnected Rpc does not resurrect stale messages.
