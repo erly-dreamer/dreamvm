@@ -1,6 +1,6 @@
 //! Error type for the async `sys` tokio wrapper.
 //!
-//! Mirrors `erly-sys-blocking::SysClientError`, replacing `DistBlockingError`
+//! Mirrors `crate::sys::blocking::SysClientError`, replacing `DistBlockingError`
 //! with `DistTokioError` and the `BlockingError` impl with the
 //! `From<DriveError<A::Error>>` bound required by `AsyncClient`. Adds the
 //! tokio-only `DriverGone` variant and carries a `ClosedReason` on `NodeDown`.
@@ -82,8 +82,9 @@ pub enum SysTokioClientError {
         key: &'static str,
     },
 
-    /// `sys:change_code/4` returned a documented `{error, Reason}` per its
-    /// type spec. Propagated from `erly_inspect::sys::SysError::ChangeCodeFailed`.
+    /// `sys:change_code/4` or `sys:change_code/5` (explicit timeout)
+    /// returned a documented `{error, Reason}` per its type spec.
+    /// Propagated from `erly_inspect::sys::SysError::ChangeCodeFailed`.
     #[error("{call} failed: {reason:?}")]
     ChangeCodeFailed {
         /// The remote call (`sys:change_code`).

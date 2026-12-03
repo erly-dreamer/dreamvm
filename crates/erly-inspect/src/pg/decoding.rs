@@ -1,4 +1,4 @@
-//! Decoding of `pg` BIF RPC replies.
+//! Decoding of `pg` RPC replies.
 //!
 //! Entry points:
 //! - [`parse_which_groups_reply`]: decodes `which_groups(Scope)` list.
@@ -30,10 +30,10 @@ use crate::pg::types::LeaveOutcome;
 /// deletes a known group's ETS row when its membership drops to empty
 /// (both the local and the non-local branch of
 /// `update_global_view_and_notify/4`; `pg.erl` lines 479 and 523), but
-/// an update arriving for a group whose row is already gone hits the
-/// missing-row branch (`pg.erl` lines 484, 528) and re-inserts the
-/// group as an empty-membership row. The decoder passes through
-/// whatever the ETS match yields without filtering.
+/// a missing row is (re-)inserted with the update's `Add` list
+/// (`pg.erl` lines 484, 528), so a join with an empty pid list can
+/// expose an empty-membership group even on a single node. The decoder
+/// passes through whatever the ETS match yields without filtering.
 ///
 /// **Unknown scope is asymmetric with `get_members` / `get_local_members`.**
 /// `which_groups/1` (`pg.erl` lines 411-413) calls `ets:match` with **no

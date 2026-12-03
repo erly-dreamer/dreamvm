@@ -1,4 +1,4 @@
-//! ETF encoding for `sys` BIF RPC envelopes.
+//! ETF encoding for `sys` RPC envelopes.
 //!
 //! One entry point per public `SysClient` method:
 //!
@@ -338,14 +338,13 @@ pub fn encode_change_code_with_timeout_call(
 /// **Destructive.** Removes a previously-installed debug function from the
 /// target process. Returns `ok`.
 ///
-/// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. A Rust caller
-/// cannot construct a genuine `dbg_fun()` closure to send over the wire (the
-/// same fun-serialization blocker as `sys:install/2,3` and
-/// `sys:replace_state/2,3`), so in practice `func_or_func_id` should carry
-/// the `FuncId` identity chosen when the debug function was installed
-/// (`FuncId :: term()`, sys.erl line 691) -- any term the caller controls.
-/// The encoder does not constrain the shape; OTP structurally matches
-/// whatever value was installed.
+/// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. OTP matches
+/// the value against the installed debug functions, so pass the same fun
+/// that was installed or the `FuncId` it was installed under
+/// (`FuncId :: term()`, sys.erl line 691). An external fun (`fun M:F/A`)
+/// round-trips over ETF as an `Export` term the peer resolves to the
+/// same fun. The encoder does not constrain the shape; OTP structurally
+/// matches whatever value was installed.
 ///
 /// Reference: `lib/stdlib/src/sys.erl::remove/2` spec, lines 724-730.
 pub fn encode_remove_call(name: Term, func_or_func_id: Term) -> RpcEnvelope {

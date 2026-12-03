@@ -1,4 +1,4 @@
-//! RPC envelope encoding for the cprof BIF calls.
+//! RPC envelope encoding for the cprof calls.
 //!
 //! Each function returns an `RpcEnvelope` ready to feed to
 //! `erly_dist::rpc::Rpc::call`. Args follow the OTP wire convention:

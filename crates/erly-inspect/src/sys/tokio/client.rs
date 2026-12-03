@@ -1,4 +1,4 @@
-//! `SysTokioClient` connection type and async BIF wrappers.
+//! `SysTokioClient` connection type and async RPC wrappers.
 
 use std::time::Duration;
 
@@ -62,12 +62,12 @@ impl SysTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
     /// Build a `SysTokioClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`SysTokioClient::connect`] when the caller already holds an
-    /// authenticated `(adapter, rpc, peer_info)` triple: chain several
-    /// client constructors on a single connection without re-running EPMD
-    /// lookup + dist handshake. Also the entry point tests use to drive
+    /// Takes ownership of one already-authenticated
+    /// `(adapter, rpc, peer_info)` triple to wire a non-default
+    /// transport (TLS, bespoke) without re-running EPMD lookup + dist
+    /// handshake. `peer_info` from the `connect` route is the
+    /// handshake-validated remote identity; here it is caller-supplied
+    /// and stored as-is. Also the entry point tests use to drive
     /// the lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
@@ -143,7 +143,7 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
     /// per-entry errors are isolated in the returned `Vec` rather than
     /// aborting the batch.
     ///
-    /// OTP exposes no batched BIF, so the implementation is a sequential
+    /// OTP exposes no batched operation, so the implementation is a sequential
     /// `await` loop over the existing [`get_status`] method. A failure on
     /// one entry (e.g. `{badrpc, noproc}` for a dead process) is stored in
     /// that slot and iteration continues; the caller receives one `Result`
@@ -350,7 +350,7 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
     /// Resumes a previously-suspended sys-behaviour process. Returns
     /// `Ok(())` on the documented `ok` reply. Calling `resume` on a
     /// process that is not currently suspended is a no-op at the OTP
-    /// level (the BIF returns `ok` either way).
+    /// level (the operation returns `ok` either way).
     pub async fn resume(&self, name: Term) -> Result<(), SysTokioClientError> {
         let reply = self.0.run_rpc(encode_resume_call(name)).await?;
         parse_resume_reply(reply, "sys:resume").map_err(Into::into)
@@ -486,12 +486,14 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
     /// Removes a previously-installed debug function from the target
     /// process. Returns `Ok(())` on the documented `ok` reply.
     ///
-    /// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. A Rust
-    /// caller cannot construct a genuine `dbg_fun()` closure to send over
-    /// the wire (the same fun-serialization blocker that keeps
-    /// `sys:install/2,3` and `sys:replace_state/2,3` out of domain), so in
-    /// practice `func_or_func_id` should carry the `FuncId` chosen when the
-    /// debug function was installed -- any term the caller controls.
+    /// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. OTP
+    /// matches the value against the installed debug functions, so pass
+    /// the same fun that was installed or the `FuncId` it was installed
+    /// under. An external fun (`fun M:F/A`) round-trips over ETF as an
+    /// `Export` term the peer resolves to the same fun (installed funs
+    /// are visible in [`SysStatus::debug`](crate::sys::SysStatus::debug));
+    /// the `FuncId` is matched against the debug list. The encoder does
+    /// not constrain the shape.
     ///
     /// Reference: `lib/stdlib/src/sys.erl::remove/2`, lines 724-730.
     pub async fn remove(

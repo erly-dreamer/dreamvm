@@ -1,6 +1,6 @@
 //! Error type for the async cprof tokio wrapper.
 //!
-//! Mirrors `erly-cprof-blocking::CprofClientError`, replacing
+//! Mirrors `erly_inspect::cprof::blocking::CprofClientError`, replacing
 //! `DistBlockingError` with `DistTokioError` and the `BlockingError` impl
 //! with `From<DriveError<A::Error>>` required by `AsyncClient`.
 
@@ -57,7 +57,7 @@ pub enum CprofTokioClientError {
     /// A `cprof:analyse/*` reply of the requested report family (the
     /// `{AllCallCount, ModList}` aggregate or the
     /// `{Mod, ModCallCount, FuncList}` single-module shape) whose inner
-    /// module/function entries could not be parsed by `erly-cprof`. A
+    /// module/function entries could not be parsed by `erly-trace`. A
     /// reply of the wrong top-level or report-family shape surfaces as
     /// [`UnexpectedReply`](CprofTokioClientError::UnexpectedReply)
     /// instead.
@@ -65,7 +65,7 @@ pub enum CprofTokioClientError {
     Decode {
         /// The remote function whose reply could not be decoded.
         call: &'static str,
-        /// The upstream decode error from `erly-cprof`.
+        /// The upstream decode error from `erly-trace`.
         #[source]
         source: CprofError,
     },

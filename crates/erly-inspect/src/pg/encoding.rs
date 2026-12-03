@@ -39,8 +39,8 @@ pub fn default_scope() -> Atom {
 ///
 /// Reply is a list of arbitrary `Term` values (the group names). OTP
 /// returns all rows from the ETS table regardless of member-list
-/// emptiness: an update arriving for a group whose row was already
-/// deleted re-inserts the group as an empty-membership row (see
+/// emptiness: a join with an empty pid list inserts an
+/// empty-membership row even on a single node (see
 /// `parse_which_groups_reply`).
 ///
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
@@ -92,7 +92,7 @@ pub fn encode_get_local_members_call(scope: Atom, group: Term) -> RpcEnvelope {
 
 /// Encode a `pg:join(Scope, Group, Pids)` envelope.
 ///
-/// Adds each pid in `pids` to `Group`. The BIF returns the atom `ok`. A
+/// Adds each pid in `pids` to `Group`. The function returns the atom `ok`. A
 /// process may join a group multiple times and must then leave the same
 /// number of times.
 ///
@@ -130,7 +130,7 @@ pub fn encode_join_call(
 
 /// Encode a `pg:leave(Scope, Group, Pids)` envelope.
 ///
-/// Removes each pid in `pids` from `Group`. The BIF returns `ok` when at
+/// Removes each pid in `pids` from `Group`. The function returns `ok` when at
 /// least one pid was a member (and was removed), or `not_joined` when none of
 /// them were members; the decoder maps this to [`crate::pg::LeaveOutcome`].
 ///

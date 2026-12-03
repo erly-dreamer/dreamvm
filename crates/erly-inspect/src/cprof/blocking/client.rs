@@ -1,4 +1,4 @@
-//! `CprofClient` connection type and BIF wrappers.
+//! `CprofClient` connection type and RPC wrappers.
 
 use std::time::Duration;
 
@@ -65,14 +65,13 @@ impl CprofClient<DistConnection> {
 impl<A: Adapter> CprofClient<A> {
     /// Build a `CprofClient` from caller-supplied parts.
     ///
-    /// Takes ownership of an existing adapter to wire a non-default
-    /// transport (TLS, bespoke), or to chain several client
-    /// constructors over one already-authenticated
-    /// `(adapter, rpc, peer_info)` triple without re-running EPMD
-    /// lookup + dist handshake. `peer_info` is the handshake-validated
-    /// remote identity; it is stored as-is and served by
-    /// [`CprofClient::peer`]. Also the entry point tests use to drive
-    /// the lifecycle through a recording
+    /// Takes ownership of one already-authenticated
+    /// `(adapter, rpc, peer_info)` triple to wire a non-default
+    /// transport (TLS, bespoke) without re-running EPMD lookup + dist
+    /// handshake. `peer_info` from the `connect` route is the
+    /// handshake-validated remote identity; here it is caller-supplied
+    /// and stored as-is (served by [`CprofClient::peer`]). Also the
+    /// entry point tests use to drive the lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
@@ -347,10 +346,9 @@ impl<A: Adapter> CprofClient<A> {
     ///   traffic): the remote may have installed breakpoints before the
     ///   failure, so best-effort stop is attempted.
     /// - Reply decode failures: `stop` is attempted as with the above.
-    /// - Initial adapter send failures (`Adapter` error): custody is
-    ///   still reported as sent (the driver commits the encoded request
-    ///   before the flush that failed), so the cleanup is attempted and
-    ///   its own failure stays silent.
+    /// - Initial adapter send failures (`Adapter` error): whether the
+    ///   request reached the transport is unknown, so the cleanup is
+    ///   attempted and its own failure stays silent.
     ///
     /// The teardown uses the scoped `cprof:stop(scope)`, the counterpart
     /// of the `start(scope)` this sample issued. The `Module`,
@@ -414,7 +412,7 @@ impl<A: Adapter> CprofClient<A> {
                 // best-effort stop to avoid leaving breakpoints installed.
                 //
                 // OTP: `cprof:start/*` installs breakpoints as soon as the
-                // BIF executes on the remote; they persist until
+                // function executes on the remote; they persist until
                 // `cprof:stop/*` or BEAM restart.
                 let request_sent = e.request_sent();
                 let e = e.into_error();

@@ -68,17 +68,18 @@
 //!   [`CprofTokioClient::pause`], [`CprofTokioClient::analyse`],
 //!   [`CprofTokioClient::analyse_limit`],
 //!   [`CprofTokioClient::analyse_module`], [`CprofTokioClient::stop`],
-//!   [`CprofTokioClient::restart`].
+//!   [`CprofTokioClient::stop_scoped`], [`CprofTokioClient::restart`],
+//!   [`CprofTokioClient::restart_scoped`].
 //! - `close` - async shutdown.
 //!
 //! The typed reply types ([`CprofAnalysis`], [`CprofModule`],
-//! [`CprofFunction`]) are re-exported from `erly-cprof` so callers do
+//! [`CprofFunction`]) are re-exported from `erly-trace` so callers do
 //! not need a separate dependency for the common cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-cprof-blocking` - blocking sibling with the same API.
-//! - `erly-cprof` - the sans-io codec shared by both clients.
+//! - `erly_inspect::cprof::blocking` - blocking sibling with the same API.
+//! - `erly_trace::cprof` - the analyse-reply parser shared by both clients.
 //!
 //! ## Runtime stance
 //!
@@ -99,8 +100,8 @@ pub use error::CprofTokioClientError;
 // one dep for the live client and its argument vocabulary.
 pub use crate::cprof::blocking::{CprofScope, WireEncodeError};
 
-// Re-export erly-cprof public types so callers get the full typed
-// output without needing a direct dep on erly-cprof.
+// Re-export erly-trace cprof public types so callers get the full typed
+// output without needing a direct dep on erly-trace.
 pub use crate::deps::erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule};
 
 // Re-export upstream dist / connection types callers compose with.

@@ -1,7 +1,8 @@
 //! Blocking client for the OTP `pg` process-groups module.
 //!
 //! Connects to a BEAM node over the Erlang distribution protocol and
-//! calls `pg` BIFs with typed results. Owns the dist connection; each
+//! calls `pg` module operations with typed results. Owns the dist
+//! connection; each
 //! method is a synchronous round-trip.
 //!
 //! ## Quick start
@@ -55,7 +56,8 @@
 //! shell, except the reply is typed (`Vec<Term>` or `Vec<Pid>` rather
 //! than a raw list).
 //!
-//! If you need async rather than blocking, use `erly-pg-tokio`. If you
+//! If you need async rather than blocking, use `erly_inspect::pg::tokio`
+//! (feature `tokio`). If you
 //! need full protocol control (custom transport, pooling, etc.), use
 //! the [`crate::pg`] codec directly.
 //!
@@ -70,23 +72,24 @@
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
 //! The codec's typed shapes ([`PgError`], [`LeaveOutcome`]) are
-//! re-exported so you do not need a separate `erly-pg` dependency to name
-//! what this client hands back. The codec's helpers
+//! re-exported so you do not need to import from the [`crate::pg`] codec
+//! module to name what this client hands back. The codec's helpers
 //! ([`crate::pg::default_scope`] and the `encode_*` / `parse_*` functions)
-//! are not: reaching for those means taking the `erly-pg` dependency.
+//! are not: reaching for those means using the [`crate::pg`] codec module.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-pg` - the sans-io codec. Use directly if you drive your own
+//! - [`crate::pg`] - the sans-io codec. Use directly if you drive your own
 //!   transport.
-//! - `erly-pg-tokio` - async tokio sibling with the same API shape.
+//! - `erly_inspect::pg::tokio` (feature `tokio`) - async tokio sibling
+//!   with the same API shape.
 //!
 //! ## Runtime stance
 //!
-//! Blocking. The client owns a TCP connection thread. Each method call
-//! blocks until the reply arrives or the configured timeout expires.
-//! [`PgClient`] is not `Clone`; share it via `Arc<Mutex<>>` if multiple
-//! callers need access.
+//! Blocking. The client drives its dist connection synchronously on the
+//! calling thread; each method call blocks until the reply arrives or the
+//! configured timeout expires. [`PgClient`] is not `Clone`; share it via
+//! `Arc<Mutex<>>` if multiple callers need access.
 mod client;
 mod error;
 

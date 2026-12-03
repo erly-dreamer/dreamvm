@@ -1,4 +1,4 @@
-//! `PgClient` connection type and BIF wrappers.
+//! `PgClient` connection type and RPC wrappers.
 
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use crate::pg::blocking::error::PgClientError;
 
 /// A blocking connection to a remote BEAM node for `pg` process groups.
 ///
-/// Wraps the query BIFs (`pg:which_groups/1`, `pg:get_members/2`,
+/// Wraps the query functions (`pg:which_groups/1`, `pg:get_members/2`,
 /// `pg:get_local_members/2`) and the membership mutations (`pg:join/3`,
 /// `pg:leave/3`) via the BEAM distribution protocol.
 ///
@@ -45,13 +45,13 @@ impl PgClient<DistConnection> {
 impl<A: Adapter> PgClient<A> {
     /// Build a `PgClient` from caller-supplied parts.
     ///
-    /// Use this when sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke). It
-    /// bypasses [`PgClient::connect`] when the caller already holds
-    /// an authenticated `(adapter, rpc, peer_info)` triple; chain
-    /// several client constructors on a single connection without
-    /// re-running EPMD lookup + dist handshake. Also the entry point
-    /// tests use to drive the lifecycle through a recording
+    /// Takes ownership of one already-authenticated
+    /// `(adapter, rpc, peer_info)` triple to wire a non-default
+    /// transport (TLS, bespoke) without re-running EPMD lookup + dist
+    /// handshake. `peer_info` from the `connect` route is the
+    /// handshake-validated remote identity; here it is caller-supplied
+    /// and stored as-is. Also the entry point tests use to drive the
+    /// lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))

@@ -1,10 +1,10 @@
 //! Typed request and reply shapes for the OTP `sys` module.
 //!
-//! Encodes `sys` BIF calls as Erlang terms and decodes the typed
+//! Encodes `sys` module calls as Erlang terms and decodes the typed
 //! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
 //! connection management. If you want to call a live OTP process
-//! from Rust, use `erly-sys-blocking` instead, which drives this
-//! codec over a dist connection.
+//! from Rust, use `erly_inspect::sys::blocking` (feature `blocking`)
+//! instead, which drives this codec over a dist connection.
 //!
 //! ## Quick start
 //!
@@ -61,7 +61,7 @@
 //!   [`encode_terminate_call`], [`encode_no_debug_call`],
 //!   [`encode_change_code_call`], [`encode_remove_call`].
 //! - [`name_local`] / [`name_pid`] build the process reference (a
-//!   registered name or a pid) that the BIFs operate on.
+//!   registered name or a pid) that the operations operate on.
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_get_status_reply`], [`parse_get_state_reply`],
@@ -85,11 +85,11 @@
 //! state may legitimately be `{badrpc, Reason}`. Other decoders retain
 //! the peer's badrpc reason term verbatim.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-sys-blocking` - blocking client that owns the dist
-//!   connection and drives this codec. Start here if you want to
-//!   introspect a live OTP process from Rust.
+//! - `erly_inspect::sys::blocking` (feature `blocking`) - blocking
+//!   client that owns the dist connection and drives this codec. Start
+//!   here if you want to introspect a live OTP process from Rust.
 //!
 //! ## Runtime stance
 //!

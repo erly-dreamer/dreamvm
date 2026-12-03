@@ -57,14 +57,14 @@ pub enum CprofClientError {
     /// A `cprof:analyse/*` reply of the requested report family (the
     /// `{AllCallCount, ModList}` aggregate or the
     /// `{Mod, ModCallCount, FuncList}` single-module shape) whose inner
-    /// module/function entries could not be parsed by `erly-cprof`. A
+    /// module/function entries could not be parsed by `erly-trace`. A
     /// reply of the wrong top-level or report-family shape surfaces as
     /// [`UnexpectedReply`](CprofClientError::UnexpectedReply) instead.
     #[error("decode failed for {call}: {source}")]
     Decode {
         /// The remote function whose reply could not be decoded.
         call: &'static str,
-        /// The upstream decode error from `erly-cprof`.
+        /// The upstream decode error from `erly-trace`.
         #[source]
         source: CprofError,
     },

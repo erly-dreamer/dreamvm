@@ -1,8 +1,8 @@
 //! Async tokio client for OTP `sys` queries and mutations.
 //!
 //! Connects to a BEAM node over the Erlang distribution protocol and calls
-//! `sys` BIFs with typed results. Each method is an `async fn` driven over a
-//! tokio dist adapter.
+//! `sys` module operations with typed results. Each method is an `async fn`
+//! driven over a tokio dist adapter.
 //!
 //! ## Quick start
 //!
@@ -43,11 +43,11 @@
 //!
 //! ## Background
 //!
-//! This crate mirrors `erly-sys-blocking` method-for-method. The difference
-//! is runtime: the blocking client owns a thread and blocks on each call;
-//! this client drives the same codec ([`crate::sys`]) over a tokio task and
-//! awaits each call. Use this when your application is already tokio-based
-//! and you want non-blocking BEAM introspection.
+//! This crate mirrors `crate::sys::blocking` method-for-method. The difference
+//! is runtime: the blocking client drives the dist connection synchronously
+//! on the calling thread; this client drives the same codec ([`crate::sys`])
+//! over a tokio task and awaits each call. Use this when your application is
+//! already tokio-based and you want non-blocking BEAM introspection.
 //!
 //! If you are coming from the BEAM side: this is like calling
 //! `rpc:call(Node, sys, get_status, [Name])` from inside a GenServer, where
@@ -70,10 +70,10 @@
 //! The codec types ([`SysStatus`], [`Statistics`], etc.) are re-exported from
 //! [`crate::sys`] so you do not need a separate dependency for the common cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-sys-blocking` - blocking sibling with the same API.
-//! - `erly-sys` - the sans-io codec shared by both clients.
+//! - `erly_inspect::sys::blocking` - blocking sibling with the same API.
+//! - [`crate::sys`] - the sans-io codec shared by both clients.
 //!
 //! ## Runtime stance
 //!
@@ -91,7 +91,8 @@ pub use error::SysTokioClientError;
 // not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment. The codec's `encode_*` / `parse_*` functions
 // and the `name_local` / `name_pid` term builders are not forwarded:
-// reaching for them means taking the `erly-sys` dependency deliberately.
+// reaching for them means using the `crate::sys` codec module
+// deliberately.
 //
 // `DateTime` is here because it is the type of `Statistics::start_time`
 // and `Statistics::current_time`: without it a caller cannot name a

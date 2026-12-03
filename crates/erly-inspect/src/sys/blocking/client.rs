@@ -1,4 +1,4 @@
-//! `SysClient` connection type and BIF wrappers.
+//! `SysClient` connection type and RPC wrappers.
 
 use std::time::Duration;
 
@@ -52,12 +52,12 @@ impl SysClient<DistConnection> {
 impl<A: Adapter> SysClient<A> {
     /// Build a `SysClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`SysClient::connect`] when the caller already holds an
-    /// authenticated `(adapter, rpc, peer_info)` triple: chain several
-    /// client constructors on a single connection without re-running EPMD
-    /// lookup + dist handshake. Also the entry point tests use to drive
+    /// Takes ownership of one already-authenticated
+    /// `(adapter, rpc, peer_info)` triple to wire a non-default
+    /// transport (TLS, bespoke) without re-running EPMD lookup + dist
+    /// handshake. `peer_info` from the `connect` route is the
+    /// handshake-validated remote identity; here it is caller-supplied
+    /// and stored as-is. Also the entry point tests use to drive
     /// the lifecycle through a recording `dreamvm_test_support::otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
@@ -125,7 +125,7 @@ impl<A: Adapter> SysClient<A> {
     /// per-entry errors are isolated in the returned `Vec` rather than
     /// aborting the batch.
     ///
-    /// OTP exposes no batched BIF, so the implementation is a blocking
+    /// OTP exposes no batched operation, so the implementation is a blocking
     /// sequential loop over the existing [`get_status`] method. A failure on
     /// one entry (e.g. `{badrpc, noproc}` for a dead process) is stored in
     /// that slot and iteration continues; the caller receives one `Result`
@@ -323,7 +323,7 @@ impl<A: Adapter> SysClient<A> {
     /// Resumes a previously-suspended sys-behaviour process. Returns
     /// `Ok(())` on the documented `ok` reply. Calling `resume` on a
     /// process that is not currently suspended is a no-op at the OTP
-    /// level (the BIF returns `ok` either way).
+    /// level (the operation returns `ok` either way).
     pub fn resume(&mut self, name: Term) -> Result<(), SysClientError> {
         let reply = self.0.run_rpc(encode_resume_call(name))?;
         parse_resume_reply(reply, "sys:resume").map_err(Into::into)
@@ -454,13 +454,14 @@ impl<A: Adapter> SysClient<A> {
     /// Removes a previously-installed debug function from the target
     /// process. Returns `Ok(())` on the documented `ok` reply.
     ///
-    /// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. A fun
-    /// term is representable on the wire (`erly_etf::Term` has `Export`
-    /// and `NewFun`), but a `dbg_fun` exists only as peer-side state:
-    /// the peer can only match a fun it created itself, and a Rust
-    /// caller has no way to obtain one. In practice `func_or_func_id`
-    /// should carry the `FuncId` chosen when the debug function was
-    /// installed -- any term the caller controls.
+    /// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. OTP
+    /// matches the value against the installed debug functions, so pass
+    /// the same fun that was installed or the `FuncId` it was installed
+    /// under. An external fun (`fun M:F/A`) round-trips over ETF as an
+    /// `Export` term the peer resolves to the same fun (installed funs
+    /// are visible in [`SysStatus::debug`](crate::sys::SysStatus::debug));
+    /// the `FuncId` is matched against the debug list. The encoder does
+    /// not constrain the shape.
     ///
     /// Reference: `lib/stdlib/src/sys.erl::remove/2`, lines 724-730.
     pub fn remove(&mut self, name: Term, func_or_func_id: Term) -> Result<(), SysClientError> {

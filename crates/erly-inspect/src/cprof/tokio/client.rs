@@ -1,4 +1,4 @@
-//! `CprofTokioClient` connection type and async BIF wrappers.
+//! `CprofTokioClient` connection type and async RPC wrappers.
 
 use std::time::Duration;
 
@@ -73,13 +73,13 @@ impl CprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// Build a `CprofTokioClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`CprofTokioClient::connect`] when the caller already
-    /// holds an authenticated `(adapter, rpc, peer_info)` triple, letting
-    /// several client constructors share a single connection without
-    /// re-running EPMD lookup and dist handshake. Also the entry point
-    /// tests use to drive the lifecycle through a recording
+    /// Takes ownership of one already-authenticated
+    /// `(adapter, rpc, peer_info)` triple to wire a non-default
+    /// transport (TLS, bespoke) without re-running EPMD lookup + dist
+    /// handshake. `peer_info` from the `connect` route is the
+    /// handshake-validated remote identity; here it is caller-supplied
+    /// and stored as-is. Also the entry point tests use to drive the
+    /// lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(AsyncClient::spawn(adapter, rpc), peer_info)
@@ -331,9 +331,10 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// 3. `cprof:analyse/0`: collect the data.
     /// 4. `cprof:stop(scope)`: remove this sample's breakpoints.
     ///
-    /// The remote BEAM blocks for `duration` during the sleep step; the
-    /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
-    /// duration` so the deadline is not exhausted by the window itself.
+    /// The remote process running `timer:sleep/1` blocks for `duration`
+    /// (the rest of the peer keeps running); the per-call RPC timeout for
+    /// that step is `DEFAULT_RPC_TIMEOUT + duration` so the deadline is
+    /// not exhausted by the window itself.
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`CprofTokioClientError::InvalidWindow`] without sending any RPC.
@@ -420,7 +421,7 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
                 // original failure instead of masking it with another call.
                 //
                 // OTP: `cprof:start/*` installs breakpoints as soon as the
-                // BIF executes on the remote; they persist until
+                // function executes on the remote; they persist until
                 // `cprof:stop/*` or BEAM restart.
                 if matches!(
                     e,

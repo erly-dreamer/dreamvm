@@ -1,4 +1,4 @@
-//! Decoding of `sys` BIF RPC replies.
+//! Decoding of `sys` RPC replies.
 //!
 //! Entry points:
 //! - [`parse_get_status_reply`]: decodes `{status, Pid, {module, Mod}, [SItem]}`.

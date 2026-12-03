@@ -1,9 +1,10 @@
 //! Typed request and reply shapes for the OTP `pg` process-groups module.
 //!
-//! Encodes `pg` query BIF calls as Erlang terms and decodes the typed
+//! Encodes `pg` query calls as Erlang terms and decodes the typed
 //! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
 //! connection management. If you want to call a live `pg` scope from
-//! Rust, use `erly-pg-blocking` or `erly-pg-tokio` instead, which
+//! Rust, use `erly_inspect::pg::blocking` (feature `blocking`) or
+//! `erly_inspect::pg::tokio` (feature `tokio`) instead, which
 //! drive this codec over a dist connection.
 //!
 //! ## Quick start
@@ -30,7 +31,7 @@
 //! `pg:leave/2`; any node in the cluster can query the membership.
 //!
 //! If you are coming from Rust and have not worked with OTP: `pg` is
-//! roughly Erlang's process-group registry. The BIFs this codec covers:
+//! roughly Erlang's process-group registry. The functions this codec covers:
 //!
 //! - `which_groups/1` lists the group names known to a scope.
 //! - `get_members/2` lists the pids (cluster-wide) joined to a group.
@@ -100,18 +101,18 @@
 //! member-list element was not a pid). `BadRpc` retains the peer's
 //! reason term verbatim without rebuilding its nested storage.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-pg-blocking` - blocking client that owns the dist connection
-//!   and drives this codec. Start here if you want to call a live `pg`
-//!   scope.
-//! - `erly-pg-tokio` - async tokio sibling.
+//! - `erly_inspect::pg::blocking` (feature `blocking`) - blocking
+//!   client that owns the dist connection and drives this codec. Start
+//!   here if you want to call a live `pg` scope.
+//! - `erly_inspect::pg::tokio` (feature `tokio`) - async tokio sibling.
 //!
 //! ## Runtime stance
 //!
 //! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
 //! connection management, no threads, no logging. This crate covers the
-//! `pg` query BIFs (`which_groups`, `get_members`, `get_local_members`)
+//! `pg` query functions (`which_groups`, `get_members`, `get_local_members`)
 //! and the membership mutations (`join`, `leave`).
 mod calls;
 mod decoding;

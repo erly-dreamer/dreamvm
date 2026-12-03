@@ -1,4 +1,4 @@
-//! Typed reply shapes for the `pg` mutation BIFs.
+//! Typed reply shapes for the `pg` mutation functions.
 //!
 //! - [`LeaveOutcome`] -- the `ok | not_joined` result of `pg:leave/2,3`.
 //!

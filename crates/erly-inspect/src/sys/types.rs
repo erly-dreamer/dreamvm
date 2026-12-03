@@ -1,4 +1,4 @@
-//! Typed reply shapes and flag enums for the `sys` BIF family.
+//! Typed reply shapes and flag enums for the `sys` function family.
 //!
 //! - [`SysStatus`] -- the decoded `{status, Pid, {module, Module}, [SItem]}`
 //!   reply from `sys:get_status/1`.

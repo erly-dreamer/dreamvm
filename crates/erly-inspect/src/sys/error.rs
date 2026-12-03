@@ -14,7 +14,7 @@ pub use erly_etf::TermDescription;
 // SysError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by the sans-io codec for the `sys` BIF family.
+/// Errors returned by the sans-io codec for the `sys` function family.
 ///
 /// Covers the failure modes that surface without I/O: decoder-shape
 /// mismatches (`UnexpectedReply`, `BadRpc`), malformed `get_status` items
@@ -85,7 +85,8 @@ pub enum SysError {
         key: &'static str,
     },
 
-    /// `sys:change_code/4` returned a documented `{error, Reason}` per its
+    /// `sys:change_code/4` or `sys:change_code/5` (explicit timeout)
+    /// returned a documented `{error, Reason}` per its
     /// type spec (`Reason :: term()`, sys.erl lines 517-524). Unlike
     /// `supervisor`'s child-mutation failures, OTP does not close the
     /// `Reason` union to a fixed atom set here -- `Module:system_code_change/4`

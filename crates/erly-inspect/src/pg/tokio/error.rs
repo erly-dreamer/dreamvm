@@ -1,6 +1,6 @@
 //! Error type for the async `pg` wrapper.
 //!
-//! Mirrors `erly-pg-blocking::PgClientError`, replacing `DistBlockingError`
+//! Mirrors `erly_inspect::pg::blocking::PgClientError`, replacing `DistBlockingError`
 //! with `DistTokioError` and `BlockingError` with the
 //! `From<DriveError<A::Error>>` bound required by `AsyncClient`.
 

@@ -1,6 +1,6 @@
 //! Async tokio client for OTP `pg` process-groups queries.
 //!
-//! The async counterpart of `erly-pg-blocking`. Wraps the same
+//! The async counterpart of `erly_inspect::pg::blocking`. Wraps the same
 //! sans-io codec ([`crate::pg`]) and exposes the same typed API,
 //! but each method is `async fn` driven over a tokio dist adapter.
 //!
@@ -48,9 +48,10 @@
 //! all pids in a group (`get_members`) or only the local-node members
 //! (`get_local_members`).
 //!
-//! This crate mirrors `erly-pg-blocking` method-for-method. The
-//! difference is runtime: the blocking client owns a thread and blocks
-//! on each call; this client drives the same codec over a tokio task
+//! This crate mirrors `erly_inspect::pg::blocking` method-for-method. The
+//! difference is runtime: the blocking client drives the dist connection
+//! synchronously on the calling thread; this client drives the same codec
+//! over a tokio task
 //! and awaits each call. Use this when your application is already
 //! tokio-based and you want non-blocking `pg` introspection.
 //!
@@ -70,15 +71,15 @@
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
 //! The codec's typed shapes ([`PgError`], [`LeaveOutcome`]) are
-//! re-exported so you do not need a separate `erly-pg` dependency to name
-//! what this client hands back. The codec's helpers
+//! re-exported so you do not need to import from the [`crate::pg`] codec
+//! module to name what this client hands back. The codec's helpers
 //! ([`crate::pg::default_scope`] and the `encode_*` / `parse_*` functions)
-//! are not: reaching for those means taking the `erly-pg` dependency.
+//! are not: reaching for those means using the [`crate::pg`] codec module.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-pg-blocking` - blocking sibling with the same API shape.
-//! - `erly-pg` - the sans-io codec shared by both clients.
+//! - `erly_inspect::pg::blocking` - blocking sibling with the same API shape.
+//! - [`crate::pg`] - the sans-io codec shared by both clients.
 //!
 //! ## Runtime stance
 //!

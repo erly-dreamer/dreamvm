@@ -50,10 +50,10 @@
 //! `cprof` is Erlang/OTP's call-count profiler. While counters are
 //! active it bumps a per-function counter on every call, with near-zero
 //! runtime overhead and no timing or call-graph data. This crate is the
-//! blocking sibling in the cprof family: the sans-io codec
-//! (`erly_trace::cprof`) owns the wire shapes and the analyse-reply parser;
-//! this crate owns the connection lifecycle and the request/reply
-//! round-trip.
+//! blocking sibling in the cprof family: this crate owns the request
+//! builders (`cprof::blocking::wire`), the connection lifecycle, and the
+//! request/reply round-trip; `erly_trace::cprof` (the `erly-trace`
+//! crate) owns the analyse-reply parser.
 //!
 //! If you are coming from the BEAM side: this is the Rust equivalent of
 //! calling `rpc:call(Node, cprof, start, [])` from an Erlang shell, then
@@ -61,8 +61,10 @@
 //! ([`CprofAnalysis`] rather than a raw Erlang term).
 //!
 //! For async profiling use `erly_inspect::cprof::tokio` (feature
-//! `tokio`). For full protocol control (custom transport, pooling)
-//! drive the `erly_trace::cprof` codec directly with your own adapter.
+//! `tokio`). For a custom transport or pooling, implement the
+//! [`Adapter`](crate::cprof::blocking::Adapter) trait and construct the
+//! client via [`CprofClient::with_adapter`]; parse recorded
+//! `cprof:analyse` output offline with `erly_trace::cprof`.
 //!
 //! ## Main entry points
 //!
@@ -115,8 +117,8 @@ pub use error::CprofClientError;
 pub use scope::CprofScope;
 pub use wire::WireEncodeError;
 
-// Re-export erly-cprof public types so callers get the full typed
-// output without needing a direct dep on erly-cprof.
+// Re-export erly-trace cprof public types so callers get the full typed
+// output without needing a direct dep on erly-trace.
 pub use crate::deps::erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule};
 
 // Re-export upstream dist / connection types callers compose with.

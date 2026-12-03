@@ -16,7 +16,7 @@ pub(crate) use erly_etf::describe_term;
 // PgError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by the sans-io codec for the `pg` BIF family.
+/// Errors returned by the sans-io codec for the `pg` function family.
 ///
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), decoder-shape mismatches
@@ -48,12 +48,12 @@ pub enum PgError {
         reason: Box<Term>,
     },
 
-    /// RPC reply was an unexpected shape: a term that is not a list where
-    /// the wire shape demands `[Term]` (for `which_groups`) or `[pid()]`
-    /// (for `get_members` / `get_local_members`), a non-`ok` atom from
-    /// `join`, or a non-`ok` / non-`not_joined` atom from `leave`. A bare
-    /// atom, tuple, or integer where the expected shape is something else
-    /// lands here.
+    /// RPC reply was an unexpected shape: a term that is not a proper
+    /// list where the wire shape demands `[Term]` (for `which_groups`)
+    /// or `[pid()]` (for `get_members` / `get_local_members`), any
+    /// reply other than the atom `ok` from `join`, or any reply other
+    /// than `ok` / `not_joined` from `leave`. A bare atom, tuple, or
+    /// integer where the expected shape is something else lands here.
     ///
     /// Distinct from [`BadRpc`]: that variant fires when the remote call
     /// crashes (nodedown, `{badrpc, Reason}` envelope), including the
