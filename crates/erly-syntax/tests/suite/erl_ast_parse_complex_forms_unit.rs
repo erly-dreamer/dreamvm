@@ -126,7 +126,7 @@ fn function_form_one_clause() {
 
 #[test]
 fn function_form_multiple_clauses() {
-    // {function, 2, bar, 1, [Clause1, Clause2]} -- each clause head
+    // {function, 2, bar, 1, [Clause1, Clause2]}: each clause head
     // binds the declared arity's one pattern.
     let var_pattern = tuple(vec![term_atom("var"), anno(1), term_atom("A")]);
     let clause1 = tuple(vec![
@@ -586,7 +586,8 @@ fn spec_name_spec_wrong_arity_error() {
     let term = attribute(anno(1), "spec", value);
     match parse_form(term) {
         Err(ParseError::WrongArity {
-            form: "spec_name", ..
+            form: "spec_name (local 2-tuple or remote 3-tuple)",
+            ..
         }) => {}
         other => panic!("expected WrongArity for 1-element spec name_spec, got {other:?}"),
     }

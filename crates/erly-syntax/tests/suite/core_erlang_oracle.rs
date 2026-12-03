@@ -10,9 +10,9 @@
 //!     cerl tree shape (catches missing variants, wrongly-tagged decodes, etc.).
 //!
 //! The `.core.txt` outputs are committed reference material for the deferred
-//! text-parser follow-on; they are not asserted here at v0.1.
-//!
-//! Regenerate fixtures with: `cargo xtask gen-core-erlang-oracle`
+//! text-parser follow-on; they are not asserted here at v0.1. The fixtures
+//! are committed in-tree, so a missing output directory means a broken
+//! checkout rather than a missing generation step.
 
 use erly_etf::Term;
 use erly_syntax::core_erlang::{Cerl, Module, VarName, from_term};
@@ -259,7 +259,7 @@ fn load_etf_module(name: &str) -> Option<Module> {
 fn oracle_arith() {
     let name = "arith";
     let Some(module) = load_etf_module(name) else {
-        eprintln!("skipping {name}: fixture not present (run cargo xtask gen-core-erlang-oracle)");
+        eprintln!("skipping {name}: fixture not present in the committed oracle outputs");
         return;
     };
 

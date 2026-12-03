@@ -579,20 +579,17 @@ fn from_term_c_record_in_def() {
     ]);
     let term = module_with_body("m", "f", c_record);
     let module = from_term(&term).expect("c_record module should decode");
-    if let Cerl::Fun(fun) = &module.defs[0].1 {
-        assert!(
-            matches!(fun.body.as_ref(), Cerl::Record(_)),
-            "expected Cerl::Record in fun body, got: {:?}",
-            fun.body
-        );
-        if let Cerl::Record(rec) = fun.body.as_ref() {
-            assert_eq!(rec.es.len(), 1, "expected one c_record_pair in es");
-            assert!(
-                matches!(rec.es[0], Cerl::RecordPair(_)),
-                "expected Cerl::RecordPair as the es element"
-            );
-        }
-    }
+    let Cerl::Fun(fun) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    let Cerl::Record(rec) = fun.body.as_ref() else {
+        panic!("expected Cerl::Record in fun body, got: {:?}", fun.body);
+    };
+    assert_eq!(rec.es.len(), 1, "expected one c_record_pair in es");
+    assert!(
+        matches!(rec.es[0], Cerl::RecordPair(_)),
+        "expected Cerl::RecordPair as the es element"
+    );
 }
 
 /// c_record_pair: {c_record_pair, Anno, Key, Val} -- 4-tuple.
@@ -616,22 +613,24 @@ fn from_term_c_record_pair_in_def() {
     ]);
     let term = module_with_body("m", "f", c_record);
     let module = from_term(&term).expect("c_record_pair inside c_record should decode");
-    if let Cerl::Fun(fun) = &module.defs[0].1
-        && let Cerl::Record(rec) = fun.body.as_ref()
-    {
-        let pair = &rec.es[0];
-        assert!(matches!(pair, Cerl::RecordPair(_)));
-        if let Cerl::RecordPair(rp_node) = pair {
-            assert!(
-                matches!(rp_node.key.as_ref(), Cerl::Literal(_)),
-                "expected key to be Cerl::Literal"
-            );
-            assert!(
-                matches!(rp_node.val.as_ref(), Cerl::Literal(_)),
-                "expected val to be Cerl::Literal"
-            );
-        }
-    }
+    let Cerl::Fun(fun) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    let Cerl::Record(rec) = fun.body.as_ref() else {
+        panic!("expected Cerl::Record in fun body, got: {:?}", fun.body);
+    };
+    let pair = &rec.es[0];
+    let Cerl::RecordPair(rp_node) = pair else {
+        panic!("expected Cerl::RecordPair as the es element, got {pair:?}");
+    };
+    assert!(
+        matches!(rp_node.key.as_ref(), Cerl::Literal(_)),
+        "expected key to be Cerl::Literal"
+    );
+    assert!(
+        matches!(rp_node.val.as_ref(), Cerl::Literal(_)),
+        "expected val to be Cerl::Literal"
+    );
 }
 
 /// c_opaque: {c_opaque, Anno, Val} -- 3-tuple.
@@ -643,7 +642,10 @@ fn from_term_c_opaque_in_def() {
     let c_opaque = Term::Tuple(vec![atom_term("c_opaque"), nil(), opaque_val.clone()]);
     let term = module_with_body("m", "f", c_opaque);
     let module = from_term(&term).expect("c_opaque module should decode");
-    if let Cerl::Fun(fun) = &module.defs[0].1 {
+    let Cerl::Fun(fun) = &module.defs[0].1 else {
+        panic!("def value must be a c_fun, got {:?}", module.defs[0].1);
+    };
+    {
         assert!(
             matches!(fun.body.as_ref(), Cerl::Opaque(_)),
             "expected Cerl::Opaque in fun body, got: {:?}",
@@ -1593,8 +1595,8 @@ fn arity_accepts_u32_max_and_rejects_the_next_value() {
 
 #[test]
 fn alias_binder_must_be_a_c_var() {
-    // {c_alias, [], {c_literal, [], x}, {c_var, [], "A"}} -- cerl.erl
-    // defines the alias binder as a variable; core_lint enforces it.
+    // {c_alias, [], {c_literal, [], x}, {c_var, [], "A"}}: cerl.erl
+    // defines the alias binder as a variable and core_lint enforces it.
     let alias = Term::Tuple(vec![
         atom_term("c_alias"),
         nil(),
@@ -1606,7 +1608,7 @@ fn alias_binder_must_be_a_c_var() {
 
 #[test]
 fn primop_name_must_be_an_atom_literal() {
-    // {c_primop, [], {c_var, [], "foo"}, []} -- the primop name role is
+    // {c_primop, [], {c_var, [], "foo"}, []}: the primop name role is
     // an atom literal per cerl.erl and core_lint.
     let primop = Term::Tuple(vec![atom_term("c_primop"), nil(), c_var_atom("foo"), nil()]);
     assert_bad_shape(&module_with_body("m", "f", primop), "c_primop.name");
@@ -1614,16 +1616,17 @@ fn primop_name_must_be_an_atom_literal() {
 
 #[test]
 fn binary_segment_with_wrong_tag_is_rejected() {
-    // A 7-tuple without the c_bitstr discriminator is not a segment,
-    // even though its shape otherwise fits.
+    // A 7-tuple whose children all decode as valid cerl nodes is still
+    // not a segment without the c_bitstr discriminator. The pre-fix
+    // reader accepted exactly this payload as a c_bitstr.
     let impostor = Term::Tuple(vec![
-        atom_term("c_tuple"),
+        atom_term("c_apply"),
         nil(),
-        nil(),
-        nil(),
-        nil(),
-        nil(),
-        nil(),
+        c_var_atom("V"),
+        proper_list(vec![c_var_atom("S")]),
+        c_var_atom("U"),
+        c_var_atom("T"),
+        c_var_atom("F"),
     ]);
     let segments = proper_list(vec![impostor]);
     let binary = Term::Tuple(vec![atom_term("c_binary"), nil(), segments]);

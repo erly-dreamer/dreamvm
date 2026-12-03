@@ -529,10 +529,10 @@ fn parse_spec_or_callback(
 ) -> Result<Form, ParseError> {
     // Structured-error labels name the declaration actually being read,
     // so a malformed -callback never reports itself as a spec.
-    let (form_label, name_label) = if is_callback {
-        ("callback", "callback_name")
+    let (form_label, name_label, arity_label) = if is_callback {
+        ("callback", "callback_name", "callback_arity")
     } else {
-        ("spec", "spec_name")
+        ("spec", "spec_name", "spec_arity")
     };
 
     // value is a 2-tuple: {NameSpec, [FunctionType, ...]}
@@ -545,7 +545,7 @@ fn parse_spec_or_callback(
         Term::Tuple(elems) if elems.len() == 2 => {
             let mut e = expect_tuple_arity(name_spec, 2, name_label)?;
             let n = expect_atom(e.next_field())?;
-            let a = expect_u32_arity(&e.next_field(), "spec_arity")?;
+            let a = expect_u32_arity(&e.next_field(), arity_label)?;
             let target = if is_callback {
                 SpecTarget::Callback
             } else {
@@ -564,17 +564,23 @@ fn parse_spec_or_callback(
             let mut e = expect_tuple_arity(name_spec, 3, "spec_name")?;
             let module = expect_atom(e.next_field())?;
             let n = expect_atom(e.next_field())?;
-            let a = expect_u32_arity(&e.next_field(), "spec_arity")?;
+            let a = expect_u32_arity(&e.next_field(), arity_label)?;
             (SpecTarget::Remote { module }, n, a)
         }
         other => {
             // A non-tuple name-spec is a shape error, not a zero-width
-            // tuple; report what was actually seen.
+            // tuple; report what was actually seen. The name-spec width
+            // label names both accepted shapes, since a remote spec name
+            // takes three fields.
             return Err(match other {
                 Term::Tuple(e) => ParseError::WrongArity {
                     expected: 2,
                     got: e.len(),
-                    form: name_label,
+                    form: if is_callback {
+                        "callback_name (local 2-tuple)"
+                    } else {
+                        "spec_name (local 2-tuple or remote 3-tuple)"
+                    },
                 },
                 _ => ParseError::ExpectedTuple {
                     got: describe(other),
