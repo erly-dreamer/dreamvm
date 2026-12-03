@@ -7,8 +7,11 @@
 //! The interpreter is a single linear pass over the format string. Unlike
 //! OTP's two-pass `build` (which exists to apportion a `chars_limit` budget
 //! across `~p`/`~s` fields), this renderer works directly: `chars_limit` is
-//! not supported, so the budget machinery is unnecessary and the single
-//! pass produces identical output to OTP for the unlimited case.
+//! not supported, so the apportioning machinery is unnecessary. On the
+//! parent module's documented surface (single-line `~p`, no `chars_limit`)
+//! the pass matches OTP's output; [`MAX_RENDERED_OUTPUT_UNITS`] is this
+//! module's own retained-output policy, applied where OTP would keep
+//! going.
 
 use std::borrow::Cow;
 
@@ -1611,22 +1614,29 @@ fn string_arg(arg: &Term, unicode: bool) -> Result<String, IoLibError> {
     }
 }
 
-/// Decode a binary argument to `~s`/`~ts` into a String.
+/// Decode a binary argument to `~s`/`~ts` and append it to `out`.
 ///
 /// Latin1 (plain `~s`): each byte becomes one char (`binary_to_list`).
 /// Unicode (`~ts`): UTF-8 decode, falling back to the latin1 byte mapping
 /// when the bytes are not valid UTF-8, mirroring OTP's `cdata_to_chars`
 /// binary branch, which catches a failed `unicode:characters_to_list` and
 /// falls back to `binary_to_list`.
-fn decode_string_binary(bytes: &[u8], unicode: bool) -> String {
+fn push_string_binary(bytes: &[u8], unicode: bool, out: &mut String) {
     if unicode {
         match std::str::from_utf8(bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+            Ok(s) => out.push_str(s),
+            Err(_) => out.extend(bytes.iter().map(|&b| b as char)),
         }
     } else {
-        bytes.iter().map(|&b| b as char).collect()
+        out.extend(bytes.iter().map(|&b| b as char));
     }
+}
+
+/// Decode a binary argument to `~s`/`~ts` into an owned String.
+fn decode_string_binary(bytes: &[u8], unicode: bool) -> String {
+    let mut s = String::new();
+    push_string_binary(bytes, unicode, &mut s);
+    s
 }
 
 /// Flatten an Erlang chardata list to a String. Elements are codepoint
@@ -1712,9 +1722,12 @@ fn flatten_chardata_one<'a>(
 fn flatten_chardata_leaf(term: &Term, out: &mut String, unicode: bool) -> Result<(), IoLibError> {
     match term {
         Term::Nil => Ok(()),
-        Term::SmallInteger(v) => char::from_u32(u32::from(*v))
-            .map(|ch| out.push(ch))
-            .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term)),
+        // A `u8` is always a valid Unicode scalar value; the wider
+        // integer arms below carry the real validity checks.
+        Term::SmallInteger(v) => {
+            out.push(*v as char);
+            Ok(())
+        }
         Term::Integer(v) if *v >= 0 => {
             // OTP's `iolist_to_chars/1` (used by plain `~s`, latin1 mode)
             // gates on `C >= 0, C =< 255`. Any integer above 255 fails the
@@ -1759,7 +1772,7 @@ fn flatten_chardata_leaf(term: &Term, out: &mut String, unicode: bool) -> Result
                 .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term))
         }
         Term::Binary(bytes) => {
-            out.push_str(&decode_string_binary(bytes, unicode));
+            push_string_binary(bytes, unicode, out);
             Ok(())
         }
         // `Term::List` is handled by the caller, which walks it through a
