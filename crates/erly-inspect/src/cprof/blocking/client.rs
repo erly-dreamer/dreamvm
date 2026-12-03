@@ -47,9 +47,11 @@ pub struct CprofClient<A: Adapter = DistConnection>(BlockingClient<A, CprofClien
 impl CprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-count profiling.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::blocking::connect`], then synthesises the local
-    /// caller identity for the RPC state machine.
+    /// Validates the local caller identity first (rejecting
+    /// `creation == 0` before any network I/O), performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::blocking::connect`],
+    /// then feeds the validated identity and the negotiated flags to
+    /// the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -63,13 +65,14 @@ impl CprofClient<DistConnection> {
 impl<A: Adapter> CprofClient<A> {
     /// Build a `CprofClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`CprofClient::connect`] when the caller already
-    /// holds an authenticated `(adapter, rpc, peer_info)` triple:
-    /// chain several client constructors on a single connection
-    /// without re-running EPMD lookup + dist handshake. Also the entry
-    /// point tests use to drive the lifecycle through a recording
+    /// Takes ownership of an existing adapter to wire a non-default
+    /// transport (TLS, bespoke), or to chain several client
+    /// constructors over one already-authenticated
+    /// `(adapter, rpc, peer_info)` triple without re-running EPMD
+    /// lookup + dist handshake. `peer_info` is the handshake-validated
+    /// remote identity; it is stored as-is and served by
+    /// [`CprofClient::peer`]. Also the entry point tests use to drive
+    /// the lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
@@ -316,9 +319,10 @@ impl<A: Adapter> CprofClient<A> {
     /// 3. `cprof:analyse/0`: collect the data.
     /// 4. `cprof:stop(scope)`: remove this sample's breakpoints.
     ///
-    /// The remote BEAM blocks for `duration` during the sleep step; the
-    /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
-    /// duration` so the deadline is not exhausted by the window itself.
+    /// The remote process running `timer:sleep/1` blocks for `duration`
+    /// (the rest of the peer keeps running); the per-call RPC timeout for
+    /// that step is `DEFAULT_RPC_TIMEOUT + duration` so the deadline is
+    /// not exhausted by the window itself.
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`CprofClientError::InvalidWindow`] without sending any RPC.
@@ -568,8 +572,8 @@ fn decode_analyse_reply(
 
 /// Compute the per-call timeout for the `timer:sleep/1` leg of `sample`.
 ///
-/// The remote blocks for `duration`; the deadline must include it on top
-/// of the base envelope budget, otherwise any window above 5s would always
-/// trip `RpcTimeout`. This intentionally uses the crate default base rather
-/// than the client's configured default RPC timeout.
+/// The remote sleep worker blocks for `duration`; the deadline must include
+/// it on top of the base envelope budget, otherwise any window above 5s
+/// would always trip `RpcTimeout`. This intentionally uses the crate default
+/// base rather than the client's configured default RPC timeout.
 use crate::cprof::blocking::_internals::{duration_to_ms, sample_sleep_timeout};

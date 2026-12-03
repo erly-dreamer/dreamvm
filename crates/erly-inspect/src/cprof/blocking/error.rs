@@ -136,11 +136,10 @@ impl From<SpawnNotNegotiated> for CprofClientError {
 
 impl From<CprofError> for CprofClientError {
     fn from(e: CprofError) -> Self {
-        // CprofError variants map to Decode (call site supplies the label).
-        // Direct From is used only in contexts where the call is known;
-        // callers pass the label explicitly via Decode { call, source }.
-        // This impl satisfies the brief's "From<CprofError>" requirement and
-        // is usable in contexts where the call label is irrelevant.
+        // `Decode` normally carries the exact call label, which only the
+        // call site knows; such sites construct it directly. This
+        // conversion serves label-agnostic callers by filling in the
+        // generic `cprof:analyse` label.
         CprofClientError::Decode {
             call: "cprof:analyse",
             source: e,

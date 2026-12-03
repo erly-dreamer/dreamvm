@@ -60,9 +60,9 @@
 //! `timer:sleep/1`, then `cprof:analyse/0`, except the reply is typed
 //! ([`CprofAnalysis`] rather than a raw Erlang term).
 //!
-//! For async profiling use `erly-cprof-tokio`. For full protocol
-//! control (custom transport, pooling) drive the `erly_trace::cprof` codec
-//! directly with your own adapter.
+//! For async profiling use `erly_inspect::cprof::tokio` (feature
+//! `tokio`). For full protocol control (custom transport, pooling)
+//! drive the `erly_trace::cprof` codec directly with your own adapter.
 //!
 //! ## Main entry points
 //!
@@ -72,29 +72,33 @@
 //! - [`CprofClient::sample`] - ergonomic one-shot measurement window
 //!   (start, sleep on the remote, analyse, stop).
 //! - [`CprofClient::start`] / [`CprofClient::pause`] /
-//!   [`CprofClient::analyse`] / [`CprofClient::analyse_module`] /
-//!   [`CprofClient::stop`] / [`CprofClient::restart`] - fine-grained
-//!   controls for multi-step passes.
+//!   [`CprofClient::analyse`] / [`CprofClient::analyse_limit`] /
+//!   [`CprofClient::analyse_module`] / [`CprofClient::stop`] /
+//!   [`CprofClient::stop_scoped`] / [`CprofClient::restart`] /
+//!   [`CprofClient::restart_scoped`] - fine-grained controls for
+//!   multi-step passes.
 //! - [`CprofScope`] - the argument vocabulary for `cprof:start/*`.
 //! - `close` / `set_rpc_timeout` / `rpc_timeout` - connection and
 //!   timeout control.
 //!
 //! The codec types ([`CprofAnalysis`], [`CprofModule`], [`CprofError`])
-//! are re-exported so you do not need a separate `erly-cprof`
-//! dependency for the common cases.
+//! are re-exported so you do not need a direct `erly-trace` dependency
+//! for the common cases.
 //!
 //! ## Related crates
 //!
-//! - `erly-cprof` - the sans-io codec. Use directly if you drive your
-//!   own transport or parse recorded `cprof:analyse` output offline.
-//! - `erly-cprof-tokio` - async tokio sibling with the same API shape.
+//! - `erly-trace` (`cprof` module) - the sans-io codec. Use directly if
+//!   you drive your own transport or parse recorded `cprof:analyse`
+//!   output offline.
+//! - `erly_inspect::cprof::tokio` - async tokio sibling with the same
+//!   API shape (feature `tokio`).
 //!
 //! ## Runtime stance
 //!
-//! Blocking. The client owns a TCP connection thread. Each method call
-//! blocks until the reply arrives or the configured timeout expires.
-//! [`CprofClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
-//! multiple callers need access.
+//! Blocking. The client drives its dist connection synchronously on the
+//! calling thread; each method call blocks until the reply arrives or
+//! the configured timeout expires. [`CprofClient`] is not `Clone`;
+//! share it via `Arc<Mutex<>>` if multiple callers need access.
 #[cfg(feature = "blocking")]
 mod client;
 #[cfg(feature = "blocking")]
@@ -139,10 +143,11 @@ pub use crate::deps::erly_erldist_blocking::{DistBlockingError, DistConnection};
 pub use crate::deps::erly_rpc::Rpc;
 pub use erly_symbols::NodeName;
 
-/// Internal encoding helpers and probe seams, exposed for tests only.
+/// Internal encoding helpers and probe seams.
 ///
-/// Production callers should not depend on this module: shape and
-/// signatures may change without notice.
+/// Used by this crate's blocking and Tokio clients, and exposed so
+/// integration tests can drive the same seams. Not a supported
+/// surface: shape and signatures may change without notice.
 #[doc(hidden)]
 pub mod _internals {
     pub use crate::cprof::blocking::wire::{
