@@ -227,7 +227,7 @@ fn channel_close_after_send_surfaces_as_nodedown() {
 ///
 /// The first reply is a well-formed RPC answer the probe parser rejects
 /// (an integer where an atom is expected): the badrpc guard passes it
-/// through and the reply parser surfaces `BadReply` -- the named
+/// through and the reply parser surfaces `BadReply`, the named
 /// decoder-failure branch. The second probe succeeds.
 #[test]
 fn decode_error_connection_remains_usable() {
@@ -286,7 +286,7 @@ fn decode_error_connection_remains_usable() {
 fn connect_with_zero_creation_returns_typed_error() {
     let local = HandshakeIdentity::new(
         NodeName::parse("erly@127.0.0.1").unwrap(),
-        0, // creation == 0 -- invalid for distribution-tier RPC
+        0, // creation == 0: invalid for distribution-tier RPC
         HandshakeRole::Initiator,
         DFlags::default(),
     );

@@ -67,7 +67,7 @@ async fn set_timeout_is_callable() {
 async fn connect_with_zero_creation_returns_typed_error_before_setup() {
     let local = HandshakeIdentity::new(
         NodeName::parse("erly@127.0.0.1").expect("valid node name"),
-        0, // creation == 0 -- invalid for distribution-tier RPC
+        0, // creation == 0: invalid for distribution-tier RPC
         HandshakeRole::Initiator,
         DFlags::default(),
     );

@@ -401,7 +401,7 @@ async fn install_adapter_error_surfaces_as_node_down_not_adapter() {
 /// Adapter that delivers the scripted replies, then panics from `poll`
 /// only once the `install_anchor` request has actually been sent. The
 /// shared `panic_after_n_replies` mock panics on reply count, which can
-/// fire before the client submits the third request -- that fixture's
+/// fire before the client submits the third request, so that fixture's
 /// orphan projection then covers a request that never reached the wire.
 struct PanicAfterInstallSentAdapter {
     sent: Arc<Mutex<Vec<DistMessage>>>,
@@ -522,7 +522,7 @@ async fn install_driver_panic_mid_install_surfaces_driver_gone() {
     //   2. erly_companion:version
     //   3. erly_companion:install_anchor
     // The adapter delivers the first two replies, then panics on the next
-    // poll -- but only after install_anchor has reached the wire, so the
+    // poll, but only after install_anchor has reached the wire, so the
     // orphan projection covers a request that was actually submitted.
     let sent = Arc::new(Mutex::new(Vec::new()));
     let adapter = PanicAfterInstallSentAdapter {
