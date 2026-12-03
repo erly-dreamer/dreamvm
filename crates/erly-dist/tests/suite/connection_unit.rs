@@ -3027,7 +3027,7 @@ fn spawn_request_decode_op29() {
     }
 }
 
-/// Decode op 30: SPAWN_REQUEST_TT (with trace token).
+/// Decode op 30: SPAWN_REQUEST_TT (with trace token and arguments).
 #[test]
 fn spawn_request_tt_decode_op30() {
     let pid_from = make_pid("a@localhost", 1, 0, 1);
@@ -3036,12 +3036,17 @@ fn spawn_request_tt_decode_op30() {
     let module = Atom::known("mod");
     let function = Atom::known("fun");
     let token = Term::Atom(Atom::known("trace_token_val"));
-    let arg_list = Term::Nil;
+    // Non-empty arguments: the arg payload must be compared exactly, not
+    // skipped by the match.
+    let arg_list = Term::List {
+        elements: vec![Term::SmallInteger(7), Term::Atom(Atom::known("arg"))],
+        tail: Box::new(Term::Nil),
+    };
     let opts = Term::Nil;
     let mfa = Term::Tuple(vec![
         Term::Atom(module.clone()),
         Term::Atom(function.clone()),
-        Term::SmallInteger(0),
+        Term::SmallInteger(2),
     ]);
     let ctrl = Term::Tuple(vec![
         Term::SmallInteger(30),
@@ -3058,8 +3063,17 @@ fn spawn_request_tt_decode_op30() {
 
     assert_eq!(events.len(), 1, "expected one event; got {events:?}");
     match msg_of(&events[0]) {
-        DistMessage::SpawnRequest { trace_token, .. } => {
-            assert!(trace_token.is_some(), "trace_token should be Some");
+        DistMessage::SpawnRequest {
+            arg_list: args,
+            trace_token,
+            ..
+        } => {
+            assert_eq!(args, &arg_list, "the argument payload must decode intact");
+            assert_eq!(
+                trace_token.as_ref(),
+                Some(&token),
+                "trace_token should be the exact token for op 30"
+            );
         }
         other => panic!("expected SpawnRequest; got {other:?}"),
     }

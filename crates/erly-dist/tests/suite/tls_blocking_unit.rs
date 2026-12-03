@@ -999,6 +999,130 @@ fn error_display_missing_mandatory_flags() {
     );
 }
 
+/// Mixed missing mask: the peer strips a NAMED mandatory flag (`UnlinkId`)
+/// and an unnamed legacy mandatory flag (`ExtendedReferences`, with the
+/// digest shorthand cleared so expansion cannot recover it). The typed error
+/// must carry BOTH bits, which only the canonical full-mask failure covers.
+///
+/// Fail-when-reverted: a mask built from the named events alone reports only
+/// `UnlinkId`.
+#[test]
+fn initiator_reports_mixed_named_and_legacy_missing_mask() {
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let acceptor_flags = DFlags::default()
+        .clear(DFlag::Mandatory25Digest)
+        .clear(DFlag::ExtendedReferences)
+        .clear(DFlag::UnlinkId);
+    let acceptor_id = HandshakeIdentity::new(
+        NodeName::parse("server@127.0.0.1").expect("valid node name"),
+        1,
+        HandshakeRole::Acceptor,
+        acceptor_flags,
+    );
+    let mut listener = TlsListener::bind(
+        addr,
+        acceptor_id,
+        COOKIE.to_owned(),
+        accept_opts(insecure_server_config(&certs)),
+    )
+    .expect("TlsListener::bind");
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let (local_id, _local_node) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    let err = connect_at(addr, &local_id, &peer, COOKIE, &insecure_connect_opts(addr))
+        .expect_err("peer missing mandatory flags must be rejected");
+    let missing = match err {
+        TlsDistBlockingError::MissingMandatoryFlags { missing } => missing,
+        other => panic!("expected MissingMandatoryFlags, got: {other}"),
+    };
+    assert_eq!(
+        missing.bits(),
+        DFlag::UnlinkId.bits() | DFlag::ExtendedReferences.bits(),
+        "the named and the legacy unnamed missing bit must both be reported; \
+         got missing={:#x}",
+        missing.bits()
+    );
+    let _ = server_handle.join();
+}
+
+/// The acceptor side of the mixed mask: the initiator strips `UnlinkId`
+/// (named) plus `ExtendedReferences` and the digest shorthand (unnamed
+/// legacy), and the acceptor's typed error must carry both bits.
+#[test]
+fn acceptor_reports_mixed_named_and_legacy_missing_mask() {
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut listener = TlsListener::bind(
+        addr,
+        acceptor_id,
+        COOKIE.to_owned(),
+        accept_opts(insecure_server_config(&certs)),
+    )
+    .expect("TlsListener::bind");
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let node = NodeName::parse("client@127.0.0.1").expect("valid node name");
+    let initiator_flags = DFlags::default()
+        .clear(DFlag::Mandatory25Digest)
+        .clear(DFlag::ExtendedReferences)
+        .clear(DFlag::UnlinkId);
+    let local_id = HandshakeIdentity::new(node, 1, HandshakeRole::Initiator, initiator_flags);
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    // The client outcome is not the contract here; the acceptor's typed
+    // result pins the mask.
+    let _ = connect_at(addr, &local_id, &peer, COOKIE, &insecure_connect_opts(addr));
+
+    let server_err = server_handle
+        .join()
+        .expect("accept thread panicked")
+        .expect_err("missing mandatory flags must be rejected");
+    match server_err {
+        TlsDistBlockingError::MissingMandatoryFlags { missing } => {
+            assert_eq!(
+                missing.bits(),
+                DFlag::UnlinkId.bits() | DFlag::ExtendedReferences.bits(),
+                "the named and the legacy unnamed missing bit must both be reported; \
+                 got missing={:#x}",
+                missing.bits()
+            );
+        }
+        other => panic!("expected MissingMandatoryFlags, got: {other}"),
+    }
+}
+
+/// The 1 ms computed-cadence floor also applies on the TLS admission routes:
+/// `TlsListener::bind` validates the tick config before building the TLS
+/// configuration or binding the socket.
+#[test]
+fn tls_bind_rejects_a_zero_tick_interval() {
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(5),
+        tick: erly_dist::blocking::TickConfig {
+            net_ticktime: Duration::ZERO,
+            ..Default::default()
+        },
+        tls: insecure_server_config(&certs),
+        check_ip: false,
+        iface_provider: erly_dist::blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
+    };
+    let err = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts)
+        .err()
+        .expect("a zero tick interval must fail the TLS bind");
+    assert!(
+        matches!(err, TlsDistBlockingError::InvalidTickConfig { .. }),
+        "expected InvalidTickConfig, got: {err}"
+    );
+}
+
 /// Connect options with an insecure client posture pointed at `addr`.
 fn insecure_connect_opts(addr: SocketAddr) -> erly_dist::blocking::tls::TlsConnectOptions {
     erly_dist::blocking::tls::TlsConnectOptions {
@@ -1011,14 +1135,13 @@ fn insecure_connect_opts(addr: SocketAddr) -> erly_dist::blocking::tls::TlsConne
     }
 }
 
-/// The blocking TLS initiator reports the full accumulated missing mask when
-/// the peer's send_challenge strips several mandatory flags, mirroring the
-/// plaintext adapter and OTP `check_mandatory/3`.
+/// The blocking TLS initiator reports the full missing mask when the peer's
+/// send_challenge strips several mandatory flags (OTP `check_mandatory/3`).
 ///
-/// Fail-when-reverted: returning on the first `MissingMandatoryFlag` event
-/// reports only one of the two stripped flags.
+/// Fail-when-reverted: reporting only the named `MissingMandatoryFlag` events
+/// loses any unnamed missing bit.
 #[test]
-fn initiator_accumulates_all_missing_mandatory_flags() {
+fn initiator_reports_full_missing_mandatory_flag_set() {
     let certs = generate_test_certs();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
     // UnlinkId and V4Nc are outside the OTP-25 expand_mandatory_25_flag
@@ -1060,13 +1183,13 @@ fn initiator_accumulates_all_missing_mandatory_flags() {
     let _ = server_handle.join();
 }
 
-/// The blocking TLS acceptor reports the full accumulated missing mask when
-/// the initiator's send_name strips several mandatory flags.
+/// The blocking TLS acceptor reports the full missing mask when the
+/// initiator's send_name strips several mandatory flags.
 ///
-/// Fail-when-reverted: returning on the first `MissingMandatoryFlag` event
-/// reports only one of the two stripped flags.
+/// Fail-when-reverted: reporting only the named `MissingMandatoryFlag` events
+/// loses any unnamed missing bit.
 #[test]
-fn acceptor_accumulates_all_missing_mandatory_flags() {
+fn acceptor_reports_full_missing_mandatory_flag_set() {
     let certs = generate_test_certs();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
     let acceptor_id = acceptor_identity("server@127.0.0.1");

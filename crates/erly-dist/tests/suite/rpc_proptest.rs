@@ -390,7 +390,9 @@ proptest! {
         let (id, dist_msg) = rpc.server_call(server_name.clone(), wrapper.clone(), msg.clone());
 
         // The outgoing envelope is a RegSend to the named server carrying the
-        // 2-tuple {self_pid, user-msg}; the wrapper stays out of the payload.
+        // exact 2-tuple {self_pid, user-msg}; the wrapper stays out of the
+        // payload, and both slots are compared in full so a changed request
+        // body cannot pass.
         let DistMessage::RegSend { to_name, message, .. } = &dist_msg else {
             return Err(TestCaseError::fail(format!(
                 "server_call must emit RegSend, got {dist_msg:?}"
@@ -401,23 +403,43 @@ proptest! {
             return Err(TestCaseError::fail("server_call envelope must be a tuple"));
         };
         prop_assert_eq!(elems.len(), 2);
-        prop_assert_ne!(&elems[0], &wrapper, "the wrapper is not the payload");
+        prop_assert_eq!(
+            &elems[0],
+            &Term::Pid(rpc.self_pid().clone()),
+            "envelope slot 0 must be the caller's self_pid"
+        );
+        prop_assert_eq!(&elems[1], &msg, "envelope slot 1 must be the request body");
 
-        // A competing pending entry with a different wrapper: a reply keyed
-        // on `wrapper` must resolve OUR id, not the sibling's.
+        // A competing pending entry with a different wrapper: the second
+        // wrapper is resolved FIRST, so the reply that resolves `id` cannot
+        // be explained by "the only pending entry".
         let other_wrapper = Term::Tuple(vec![
             Term::SmallInteger(0x51),
             wrapper.clone(),
             Term::SmallInteger(1),
         ]);
         let (other_id, _other_msg) =
-            rpc.server_call(server_name, other_wrapper.clone(), msg);
+            rpc.server_call(server_name, other_wrapper.clone(), msg.clone());
         prop_assert_ne!(id, other_id);
 
         let self_pid = rpc.self_pid().clone();
         let node_atom = Term::Atom(Atom::from_utf8(b"peer@host").expect("atom"));
-        let reply_event = DistEvent::Message(Box::new(DistMessage::Send {
+        let other_reply = Term::Tuple(vec![
+            other_wrapper,
+            node_atom.clone(),
+            Term::SmallInteger(0x51),
+        ]);
+        let other_event = DistEvent::Message(Box::new(DistMessage::Send {
             to: self_pid,
+            message: other_reply,
+            trace_token: None,
+        }));
+        prop_assert_eq!(rpc.on_event(other_event), Some(other_id));
+        // The first call must not have been touched by the sibling's reply.
+        prop_assert_eq!(rpc.poll(id), Status::Pending);
+
+        let reply_event = DistEvent::Message(Box::new(DistMessage::Send {
+            to: rpc.self_pid().clone(),
             message: Term::Tuple(vec![wrapper, node_atom, reply.clone()]),
             trace_token: None,
         }));
@@ -432,8 +454,6 @@ proptest! {
                 format!("expected Ready, got {other:?}")
             )),
         }
-        // The competing entry keeps waiting: selection was wrapper-keyed.
-        prop_assert_eq!(rpc.poll(other_id), Status::Pending);
     }
 
     // ---------------------------------------------------------------------------

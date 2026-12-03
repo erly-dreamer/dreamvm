@@ -379,7 +379,7 @@ async fn mtls_cn_san_handshake_acceptance_rejections_and_ipv6() {
     )
     .await;
     // Both sides must fail, and the acceptor's failure must be the typed
-    // digest mismatch -- not some unrelated error that merely looks like a
+    // digest mismatch, not some unrelated error that merely looks like a
     // rejection.
     let bad_cookie_err =
         bad_cookie_res.expect_err("a wrong cookie must fail the initiator handshake");
@@ -816,18 +816,31 @@ async fn ephemeral_bulk_streams_preserve_same_pair_fifo_and_avoid_hol_blocking()
                 panic!("expected SendSender");
             };
             if to == to_bulk {
+                // Positions 2 and 4 carry the binary tuples; only 1, 3, 5 may
+                // arrive as plain integers.
                 match &message {
-                    Term::SmallInteger(n) => bulk_seq_received.push(*n),
+                    Term::SmallInteger(n) => {
+                        assert!(
+                            matches!(n, 1 | 3 | 5),
+                            "bulk position {n} must be one of the plain-int markers 1/3/5; \
+                             positions 2 and 4 carry the binary tuples"
+                        );
+                        bulk_seq_received.push(*n);
+                    }
                     Term::Tuple(elems) => {
                         let Term::SmallInteger(n) = elems[0] else {
                             panic!("expected seq int");
                         };
+                        assert!(
+                            matches!(n, 2 | 4),
+                            "a bulk tuple arrived at plain-int position {n}"
+                        );
                         let Term::Binary(ref bin) = elems[1] else {
                             panic!("expected bulk binary");
                         };
                         if n == 2 {
                             assert_eq!(bin, &payload_512k);
-                        } else if n == 4 {
+                        } else {
                             assert_eq!(bin, &payload_1m);
                         }
                         bulk_seq_received.push(n);
@@ -1016,7 +1029,24 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
             .await
             .unwrap()
         {
-            if matches!(e, DistEvent::Message(_)) {
+            if let DistEvent::Message(msg) = e
+                && let DistMessage::SendSender { to, message, .. } = *msg
+            {
+                if to == to_a {
+                    assert_eq!(
+                        message,
+                        Term::Atom(Atom::from_static("warmup_a")),
+                        "lane_a warm-up body changed"
+                    );
+                } else if to == to_b {
+                    assert_eq!(
+                        message,
+                        Term::Atom(Atom::from_static("warmup_b")),
+                        "lane_b warm-up body changed"
+                    );
+                } else {
+                    panic!("unexpected warm-up destination: {to:?}");
+                }
                 warm += 1;
             }
         }
@@ -1048,6 +1078,13 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
         })
         .unwrap();
 
+    // The exact bodies the two lanes carry, for the lane classifier below.
+    let body_a = Term::Tuple(vec![
+        Term::Atom(Atom::from_static("dropped_lane_atom")),
+        Term::Binary(vec![0x77u8; 900]),
+    ]);
+    let body_b = Term::Atom(Atom::from_static("unblocked_fast_lane"));
+
     // `lane_b` arrives while every copy of `lane_a`'s data is still held.
     let mut arrivals = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1056,7 +1093,7 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
             Instant::now() < deadline,
             "lane_b was not delivered while lane_a's data was withheld"
         );
-        arrivals.extend(lanes_of(&mut server_conn, &to_a, &to_b).await);
+        arrivals.extend(lanes_of(&mut server_conn, &to_a, &to_b, &body_a, &body_b).await);
     }
     assert_eq!(
         arrivals,
@@ -1067,7 +1104,11 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
     // Release the held datagrams; `lane_a` then arrives too.
     let withheld = held.lock().unwrap().take().expect("still holding");
     for datagram in &withheld {
-        let _ = proxy_sock.send_to(datagram, real_server_addr).await;
+        // A replay failure would silently falsify the lane_a delivery below.
+        proxy_sock
+            .send_to(datagram, real_server_addr)
+            .await
+            .expect("relay replay of the held datagram");
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while arrivals.len() < 2 {
@@ -1075,7 +1116,7 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
             Instant::now() < deadline,
             "lane_a was not delivered after its data was released"
         );
-        arrivals.extend(lanes_of(&mut server_conn, &to_a, &to_b).await);
+        arrivals.extend(lanes_of(&mut server_conn, &to_a, &to_b, &body_a, &body_b).await);
     }
     assert_eq!(arrivals, ["lane_b", "lane_a"]);
 
@@ -1084,17 +1125,22 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
         "the UDP relay must not fail during the test"
     );
     proxy_handle.abort();
+    // Join the relay so no task outlives the test.
+    let _ = proxy_handle.await;
     client_conn.close().await.unwrap();
     server_conn.close().await.unwrap();
 }
 
 /// Which lane each `SendSender` the server polls next belongs to. Both
-/// expected endpoints are matched explicitly: a message addressed to neither
-/// is a routing or protocol failure, not the other lane.
+/// expected endpoints are matched explicitly against their exact message
+/// bodies: a message with the right destination but a changed body, or a
+/// destination outside the two endpoints, is a failure, not the other lane.
 async fn lanes_of(
     server_conn: &mut QuicDistConnection,
     to_a: &Pid,
     to_b: &Pid,
+    body_a: &Term,
+    body_b: &Term,
 ) -> Vec<&'static str> {
     let mut lanes = Vec::new();
     for evt in server_conn
@@ -1103,11 +1149,13 @@ async fn lanes_of(
         .unwrap()
     {
         if let DistEvent::Message(msg) = evt
-            && let DistMessage::SendSender { to, .. } = *msg
+            && let DistMessage::SendSender { to, message, .. } = *msg
         {
             if &to == to_b {
+                assert_eq!(&message, body_b, "lane_b's message body changed");
                 lanes.push("lane_b");
             } else if &to == to_a {
+                assert_eq!(&message, body_a, "lane_a's message body changed");
                 lanes.push("lane_a");
             } else {
                 panic!("unexpected SendSender destination: {to:?}");
@@ -1880,9 +1928,9 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
 
     // Helper: open a raw `quinn::Connection` to `listener`, complete Stream 0
     // distribution handshake, and return
-    // `(quinn::Connection, QuicDistConnection, stream-guard handle)`. The
-    // guard keeps the raw Stream 0 halves open for the leg's duration; the
-    // caller aborts it at leg end so no detached owner outlives the test.
+    // `(quinn::Connection, QuicDistConnection, stream-0 halves)`. The caller
+    // owns the halves: they keep Stream 0 from sending FIN while a leg needs
+    // it open, and dropping them at leg end half-closes it.
     async fn connect_raw_peer(
         pki: &TempPki,
         accept_opts: QuicAcceptOptions,
@@ -1890,7 +1938,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
         quinn::Endpoint,
         quinn::Connection,
         QuicDistConnection,
-        tokio::task::JoinHandle<()>,
+        (quinn::SendStream, quinn::RecvStream),
     ) {
         let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
         let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
@@ -1962,14 +2010,8 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
         })
         .await
         .expect("raw peer handshake must complete within 5s");
-        // Keep `csend` open in a background guard so Stream 0 doesn't send FIN
-        // prematurely. The handle is returned so the owning leg aborts it.
-        let stream_guard = tokio::spawn(async move {
-            let _keep = (csend, crecv);
-            tokio::time::sleep(Duration::from_secs(30)).await;
-        });
         let server_conn = accept_task.await.unwrap();
-        (ep, qconn, server_conn, stream_guard)
+        (ep, qconn, server_conn, (csend, crecv))
     }
 
     // 1. Mid-20B-header truncation/reset while Causal Lane 0 is parked waiting
@@ -1977,7 +2019,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
     //    and surface `DistEvent::Closed` without hanging!
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, _stream0) = connect_raw_peer(&pki, accept_opts).await;
 
         let tok = erly_dist::tokio::quic::BulkTransferToken::new(1, 1);
         let mut lane0 = qconn.open_uni().await.unwrap();
@@ -2009,7 +2051,6 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
             "expected Closed event after mid-header bulk reset, got {events:?}"
         );
-        stream_guard.abort();
         drop(server_conn);
     }
 
@@ -2017,7 +2058,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
     //    waits on `BulkTransferToken` must wake immediately and leave zero hung tasks!
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, _stream0) = connect_raw_peer(&pki, accept_opts).await;
 
         let tok = erly_dist::tokio::quic::BulkTransferToken::new(2, 1);
         let mut lane0 = qconn.open_uni().await.unwrap();
@@ -2046,7 +2087,6 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
         .expect("mid-body bulk reset must NOT wedge causal lane")
         .unwrap();
         assert!(events.iter().any(|e| matches!(e, DistEvent::Closed { .. })));
-        stream_guard.abort();
         drop(server_conn);
     }
 
@@ -2115,7 +2155,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
         let mut accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
         accept_opts.transport.bulk_threshold_bytes = 4 * 1024;
         accept_opts.transport.max_inflight_bulk_bytes = 64 * 1024;
-        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, _stream0) = connect_raw_peer(&pki, accept_opts).await;
 
         let mut enc = erly_dist::Connection::establish(
             DFlags::default()
@@ -2124,7 +2164,11 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             1,
             1,
         );
-        for seq in 1..=2u64 {
+        async fn send_bulk_stream(
+            enc: &mut erly_dist::Connection,
+            qconn: &quinn::Connection,
+            seq: u64,
+        ) {
             let tok = erly_dist::tokio::quic::BulkTransferToken::new(99, seq);
             let frame = enc
                 .send(DistMessage::Send {
@@ -2139,6 +2183,24 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             s.write_all(&frame).await.unwrap();
             let _ = s.finish();
         }
+        // The first 40 KiB reservation is under the 64 KiB budget: the
+        // connection must stay open with no refusal, proving the first
+        // admission succeeded before the cumulative refusal below.
+        send_bulk_stream(&mut enc, &qconn, 1).await;
+        let first_events = server_conn
+            .poll_with_timeout(Duration::from_millis(300))
+            .await
+            .expect("the first reservation must not kill the connection");
+        assert!(
+            !first_events
+                .iter()
+                .any(|e| matches!(e, DistEvent::Closed { .. })),
+            "the first 40 KiB bulk stream must be admitted under the 64 KiB budget; \
+             got {first_events:?}"
+        );
+        // The second 40 KiB reservation crosses the budget and must refuse
+        // the connection.
+        send_bulk_stream(&mut enc, &qconn, 2).await;
 
         let events = server_conn
             .poll_with_timeout(Duration::from_secs(1))
@@ -2162,14 +2224,13 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
                 if *reason == "inbound ephemeral bulk byte budget exceeded" => {}
             other => panic!("expected the bulk byte budget ProtocolViolation, got {other:?}"),
         }
-        stream_guard.abort();
     }
 
     // 5. A unidirectional stream stalled mid-header must NOT head-of-line
     //    block subsequent causal lanes from being accepted and decoded.
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, _stream0) = connect_raw_peer(&pki, accept_opts).await;
 
         let mut stalled = qconn.open_uni().await.unwrap();
         stalled.write_all(&[0x01]).await.unwrap();
@@ -2197,7 +2258,6 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             events.iter().any(|e| matches!(e, DistEvent::Message(_))),
             "expected Message event despite stalled peer uni header, got {events:?}"
         );
-        stream_guard.abort();
         drop((stalled, lane0, server_conn));
     }
 
@@ -2205,7 +2265,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
     //    ProtocolViolation instead of silently abandoning the partial frame.
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, _stream0) = connect_raw_peer(&pki, accept_opts).await;
 
         let mut lane0 = qconn.open_uni().await.unwrap();
         lane0
@@ -2230,7 +2290,6 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             matches!(fatal, QuicDistError::ProtocolViolation { .. }),
             "expected ProtocolViolation, got {fatal:?}"
         );
-        stream_guard.abort();
     }
 
     // 6b. Clean EOF after a complete `DIST_FRAG_HEADER` (with `buf` drained
@@ -2239,7 +2298,7 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
     //     the half-reassembled message.
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, _stream0) = connect_raw_peer(&pki, accept_opts).await;
 
         let mut enc = erly_dist::Connection::establish(DFlags::default(), 1, 1);
         let fragmented = enc
@@ -2278,14 +2337,13 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             matches!(fatal, QuicDistError::ProtocolViolation { .. }),
             "expected ProtocolViolation, got {fatal:?}"
         );
-        stream_guard.abort();
     }
 
     // 7. Trailing bytes after the single frame on an ephemeral bulk stream are
     //    rejected with ProtocolViolation before committing to rendezvous.
     {
         let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-        let (_ep, qconn, mut server_conn, stream_guard) = connect_raw_peer(&pki, accept_opts).await;
+        let (_ep, qconn, mut server_conn, _stream0) = connect_raw_peer(&pki, accept_opts).await;
 
         let tok = erly_dist::tokio::quic::BulkTransferToken::new(77, 1);
         let mut enc = erly_dist::Connection::establish(
@@ -2325,7 +2383,6 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             matches!(fatal, QuicDistError::ProtocolViolation { .. }),
             "expected ProtocolViolation, got {fatal:?}"
         );
-        stream_guard.abort();
     }
 }
 

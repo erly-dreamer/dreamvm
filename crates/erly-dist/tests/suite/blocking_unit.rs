@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use erly_dist::blocking::connect_at;
 use erly_dist::blocking::{
@@ -1061,6 +1061,35 @@ fn error_zero_tick_interval_config() {
     }
 }
 
+/// The 1 ms computed-cadence floor also applies on the accept admission
+/// route: `bind_without_epmd` validates before binding.
+#[test]
+fn error_zero_tick_interval_config_on_bind() {
+    use std::net::TcpListener;
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let addr = probe.local_addr().expect("local_addr");
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::ZERO,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let err = bind_without_epmd(addr, local, COOKIE.to_owned(), opts)
+        .expect_err("a zero tick interval must fail the bind");
+    assert!(
+        matches!(err, DistBlockingError::InvalidTickConfig { .. }),
+        "expected InvalidTickConfig, got: {err}"
+    );
+}
+
 /// WriteBufferFull Display and Error impls.
 #[test]
 fn error_write_buffer_full_display() {
@@ -1957,7 +1986,10 @@ fn tick_interval_calculation() {
 /// `connect` rejects tick_intensity above 1000 (upper bound of 4..=1000).
 #[test]
 fn error_invalid_tick_config_upper_bound() {
-    let (addr, _handle) = spawn_success_harness();
+    // Validation runs before dialing, so no listener is needed; an unrouted
+    // loopback address keeps the test from starting an accept thread this
+    // error path would never connect to.
+    let addr: SocketAddr = "127.0.0.1:1".parse().expect("valid socket addr");
     let opts = ConnectOptions {
         address: Some(addr.ip()),
         tick: TickConfig {
@@ -3123,7 +3155,7 @@ fn allow_simultaneous_rejects_peer_missing_mandatory_flags() {
 /// Fail-when-reverted: without the BadFrame check in the remainder loop, a
 /// malformed pipelined frame is pushed into event_queue as-is; subsequent
 /// `poll` reads see Connection::failed=true and time out rather than signaling
-/// Closed -- which the case-2 arm now rejects.
+/// Closed, which the case-2 arm now rejects.
 #[test]
 fn pipelined_malformed_frame_surfaces_decode_error_not_silent_stall() {
     // Harness: complete the handshake, then send a corrupt dist frame
@@ -3134,7 +3166,7 @@ fn pipelined_malformed_frame_surfaces_decode_error_not_silent_stall() {
     // A dist frame after the handshake uses 4-byte length prefix (Packet4)
     // with the dist header. The frame is COMPLETE but undecodable: a length
     // of 3 followed by 3 body bytes whose first byte is not a dist-frame tag
-    // ('D', 'p', 'E', 'F'). A truncated frame would not work here -- the
+    // ('D', 'p', 'E', 'F'). A truncated frame would not work here because
     // decoder buffers it awaiting the missing continuation bytes and never
     // produces a BadFrame, so no terminal observation could exist.
     let (addr, _handle) = spawn_harness(|mut stream| {
@@ -4146,30 +4178,29 @@ fn up_pending_with_resolver_err_aborts_handshake() {
         reply_frame.extend_from_slice(&reply);
         let _ = stream.write_all(&reply_frame);
 
-        // 6. Drain until EOF and collect anything received. The acceptor's
-        // resolver returns Err before resolve_pending(), so the WriteBytes(ack)
-        // event is never produced and nothing should land here -- the EOF marks
-        // the acceptor closing the stream without sending an ack.
-        stream
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .ok();
+        // 6. Drain until the acceptor closes the stream and collect anything
+        // received. The acceptor's resolver returns Err before
+        // resolve_pending(), so the WriteBytes(ack) event is never produced
+        // and nothing should land here. The drain must end in a CLEAN EOF
+        // (the acceptor closed without writing), not merely in a read timeout
+        // against a socket that is still open.
         let mut tmp = [0u8; 64];
         let mut received_after_reply: Vec<u8> = Vec::new();
+        let eof_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => received_after_reply.extend_from_slice(&tmp[..n]),
-                // The drain's legitimate ends are the acceptor's clean EOF
-                // (Ok(0)) and its own 500 ms read timeout while the acceptor
-                // stays silent; a hard read error is a failed drain, not an
-                // empty one.
                 Err(e)
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    break;
+                    assert!(
+                        Instant::now() < eof_deadline,
+                        "the acceptor never closed the stream: no clean EOF within 5s"
+                    );
                 }
                 Err(e) => panic!("hard read error while draining: {e}"),
             }

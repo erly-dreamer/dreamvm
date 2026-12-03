@@ -194,9 +194,14 @@ fn check_entry(entry: &Entry) {
         }
 
         // -------------------------------------------------------------------
-        // post_*: handshake completes; OTP follows up with a
-        // `features_request` REG_SEND that our Connection should decode
-        // without erroring.
+        // post_*: handshake completes; the committed captures' inbound
+        // traffic ends with OTP 26+'s startup `features_request` REG_SEND
+        // (to rex, `{FromPid, features_request}`), which the Connection must
+        // decode exactly. The `post_send_atom_message` / `post_monitor` /
+        // `post_link` captures contain ONLY that startup frame: the scenario
+        // names describe the probe session, and the named traffic itself is
+        // covered by the codec unit fixtures (send/monitor/link decode
+        // tests) rather than by these captures.
         // -------------------------------------------------------------------
         "post_send_atom_message" | "post_tick" | "post_monitor" | "post_link" => {
             let mut hs = build_acceptor();
@@ -279,12 +284,22 @@ fn check_entry(entry: &Entry) {
             );
 
             // The post_tick scenario is named for the acceptor->peer tick:
-            // its to-peer capture must end with the 4-byte zero tick frame.
+            // its to-peer capture ends at a frame boundary with exactly one
+            // 4-byte zero tick frame after the three acceptor handshake
+            // frames (status, challenge, ack).
             if entry.description == "post_tick" {
                 let to_peer = hex_decode(&entry.wire_to_peer_hex);
-                assert!(
-                    to_peer.ends_with(&[0, 0, 0, 0]),
-                    "[post_tick] the acceptor-to-peer capture must end with a tick frame"
+                let (to_peer_frames, residual) = split_handshake_frames(&to_peer, 3);
+                assert_eq!(
+                    to_peer_frames.len(),
+                    3,
+                    "[post_tick] expected the status + challenge + ack handshake frames"
+                );
+                assert_eq!(to_peer_frames[2][0], b'a', "[post_tick] frame 3 is the ack");
+                assert_eq!(
+                    residual,
+                    &[0, 0, 0, 0],
+                    "[post_tick] the acceptor-to-peer capture must be exactly one tick frame"
                 );
             }
 
@@ -741,6 +756,7 @@ fn check_encode_entry(entry: &Entry) {
 
     let mut messages_checked = 0usize;
     let mut prepared_registered_checked = 0usize;
+    let mut startup_message_checked = false;
     for raw in split_dist_frames(residual) {
         let events = conn.feed_bytes(&raw);
         // Every residual frame must decode cleanly: a BadFrame here would
@@ -756,6 +772,44 @@ fn check_encode_entry(entry: &Entry) {
         );
         for e in &events {
             if let DistEvent::Message(m) = e {
+                // The first message in every encode capture is OTP 26+'s
+                // startup `features_request` REG_SEND to rex; match that
+                // semantic event before any byte comparison, so the byte
+                // equality below can never be satisfied by an unrelated
+                // decoded message.
+                if !startup_message_checked {
+                    startup_message_checked = true;
+                    let DistMessage::RegSend {
+                        from,
+                        to_name,
+                        message,
+                        ..
+                    } = m.as_ref()
+                    else {
+                        panic!(
+                            "[{}] the first decoded message must be the startup RegSend; got {m:?}",
+                            entry.description
+                        )
+                    };
+                    assert_eq!(
+                        to_name.as_str(),
+                        "rex",
+                        "[{}] the startup message is addressed to rex",
+                        entry.description
+                    );
+                    assert_eq!(
+                        message,
+                        &Term::Tuple(vec![
+                            Term::Pid(from.clone()),
+                            Term::Atom(
+                                erly_symbols::Atom::from_utf8(b"features_request")
+                                    .expect("static atom")
+                            ),
+                        ]),
+                        "[{}] the startup message must be {{FromPid, features_request}}",
+                        entry.description
+                    );
+                }
                 if let erly_dist::DistMessage::RegSend {
                     from,
                     to_name,
@@ -847,9 +901,14 @@ fn check_encode_entry(entry: &Entry) {
     }
 
     // Every residual frame is either a byte-exact verified message or a
-    // keepalive tick; `messages_checked` alone would let undecodable frames
-    // reduce coverage silently.
+    // keepalive tick, and the startup features_request was matched before
+    // the byte comparisons ran.
     let frame_count = split_dist_frames(residual).len();
+    assert!(
+        startup_message_checked,
+        "[{}] expected the startup features_request message",
+        entry.description
+    );
     assert!(
         messages_checked > 0,
         "[{}] expected at least one re-encodable message",
