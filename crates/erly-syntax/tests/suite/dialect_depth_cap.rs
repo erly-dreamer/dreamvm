@@ -29,14 +29,12 @@ fn nested_tuple(depth: usize) -> Term {
 
 #[test]
 fn the_default_render_does_not_truncate() {
-    // Past the old ten-level cap, with no `...` anywhere.
-    let term = nested_tuple(64);
+    // Past the old ten-level cap: the whole nested structure renders, not
+    // merely a structure with no ellipsis in it.
+    const DEPTH: usize = 64;
+    let term = nested_tuple(DEPTH);
     let rendered = Dialect::Erlang.term(&term).to_string();
-    assert!(
-        !rendered.contains("..."),
-        "unlimited render should not truncate: {rendered}"
-    );
-    assert_eq!(rendered.matches('{').count(), 64);
+    assert_eq!(rendered, nested_tuple_text(DEPTH));
 }
 
 #[test]
@@ -48,12 +46,10 @@ fn a_deeply_nested_term_renders_on_a_small_stack() {
 
     std::thread::Builder::new()
         .stack_size(128 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             let term = nested_tuple(DEPTH);
             let rendered = Dialect::Erlang.term(&term).to_string();
-            assert!(!rendered.contains("..."));
-            assert_eq!(rendered.matches('{').count(), DEPTH);
-            assert_eq!(rendered.matches('}').count(), DEPTH);
+            assert_eq!(rendered, nested_tuple_text(DEPTH));
         })
         .expect("spawn small-stack renderer")
         .join()
@@ -254,14 +250,24 @@ fn a_very_large_limit_is_still_stack_safe() {
 
     std::thread::Builder::new()
         .stack_size(128 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             let term = nested_tuple(DEPTH);
             let rendered = Dialect::Erlang.term_limited(&term, usize::MAX).to_string();
-            assert!(!rendered.contains("..."));
-            assert_eq!(rendered.matches('{').count(), DEPTH);
-            assert_eq!(rendered.matches('}').count(), DEPTH);
+            // Compare the whole rendering: dropping a leaf would preserve
+            // matching brace counts, so only exact equality establishes
+            // completeness.
+            assert_eq!(rendered, nested_tuple_text(DEPTH));
         })
         .expect("spawn small-stack renderer")
         .join()
         .expect("small-stack renderer completes");
+}
+
+/// The exact rendering of [`nested_tuple`]: `{a, {a, ... {a, a} ...}}`.
+fn nested_tuple_text(depth: usize) -> String {
+    let mut text = "{a, a}".to_string();
+    for _ in 1..depth {
+        text = format!("{{a, {text}}}");
+    }
+    text
 }

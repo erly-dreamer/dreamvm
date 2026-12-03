@@ -165,14 +165,103 @@ fn case_if_every_branch_instruments_nested_branches() {
         sites: vec![InstrumentSite::EveryBranch],
     };
     let result = pass.run(module).unwrap();
+    // Every arm contributes exactly one leading bump: classify/1's case
+    // has three arms and signum/1's if has three, so the fixture total is
+    // six, and each arm's first statement must BE the bump, so neither
+    // a missed arm nor a doubled bump can pass.
     let bumps = count_remote_calls(&result, "cov", "bump");
-    // Every arm contributes exactly one bump: classify/1's case has three
-    // arms and signum/1's if has three, so the fixture total is six. A
-    // lower bound would accept arms silently skipped.
     assert_eq!(
         bumps, 6,
         "EveryBranch must instrument each of the fixture's six arms"
     );
+    let (placed, families) = count_leading_arm_bumps(&result, "cov", "bump");
+    assert_eq!(families, 2, "two branch nodes in the fixture");
+    assert_eq!(placed, 6, "every branch arm must lead with the bump call");
+}
+
+/// Count branch-node arm families whose every arm leads with `m:f(...)`,
+/// and the total number of arms so led.
+fn count_leading_arm_bumps(module: &Module, m: &str, f: &str) -> (usize, usize) {
+    fn in_exprs(exprs: &[Expr], m: &str, f: &str, placed: &mut usize, families: &mut usize) {
+        for e in exprs {
+            in_expr(e, m, f, placed, families);
+        }
+    }
+    fn in_clauses(
+        clauses: &[erly_syntax::erl_ast::Clause],
+        m: &str,
+        f: &str,
+        placed: &mut usize,
+        families: &mut usize,
+    ) {
+        for c in clauses {
+            in_exprs(&c.body, m, f, placed, families);
+        }
+    }
+    fn in_expr(e: &Expr, m: &str, f: &str, placed: &mut usize, families: &mut usize) {
+        match e {
+            Expr::Case {
+                subject, clauses, ..
+            } => {
+                in_expr(subject, m, f, placed, families);
+                *families += 1;
+                *placed += clauses
+                    .iter()
+                    .filter(|c| c.body.len() >= 2 && is_remote_call(&c.body[0], m, f))
+                    .count();
+                in_clauses(clauses, m, f, placed, families);
+            }
+            Expr::If { clauses, .. } => {
+                *families += 1;
+                *placed += clauses
+                    .iter()
+                    .filter(|c| c.body.len() >= 2 && is_remote_call(&c.body[0], m, f))
+                    .count();
+                in_clauses(clauses, m, f, placed, families);
+            }
+            Expr::Receive {
+                clauses,
+                after_clause,
+                ..
+            } => {
+                in_clauses(clauses, m, f, placed, families);
+                if let Some(a) = after_clause {
+                    in_exprs(&a.body, m, f, placed, families);
+                }
+            }
+            Expr::Try {
+                body,
+                of_clauses,
+                catch_clauses,
+                after_body,
+                ..
+            } => {
+                in_exprs(body, m, f, placed, families);
+                in_clauses(of_clauses, m, f, placed, families);
+                in_clauses(catch_clauses, m, f, placed, families);
+                in_exprs(after_body, m, f, placed, families);
+            }
+            Expr::LambdaFun { clauses, .. } | Expr::NamedFun { clauses, .. } => {
+                in_clauses(clauses, m, f, placed, families);
+            }
+            Expr::Block { body, .. } => in_exprs(body, m, f, placed, families),
+            Expr::Tuple { elements, .. } => in_exprs(elements, m, f, placed, families),
+            Expr::Match { expr, .. } => in_expr(expr, m, f, placed, families),
+            Expr::Call { callee, args, .. } => {
+                in_expr(callee, m, f, placed, families);
+                in_exprs(args, m, f, placed, families);
+            }
+            _ => {}
+        }
+    }
+    let mut placed = 0;
+    let mut families = 0;
+    for form in &module.forms {
+        if let Form::Function { clauses, .. } = form {
+            in_clauses(clauses, m, f, &mut placed, &mut families);
+        }
+    }
+    (placed, families)
 }
 
 // ---------------------------------------------------------------------------
@@ -187,8 +276,8 @@ fn guards_desugar_does_not_touch_guard_andalso() {
     let module = load_module(GUARDS_BEAM, "guards");
     let after_m = DesugarBooleanOps::default().run(module.clone()).unwrap();
     // guards.erl keeps every condition in its guard sequences; a body-only
-    // counter cannot see them, so compare the whole module -- guards
-    // included -- and require desugar to be a structural no-op.
+    // counter cannot see them, so compare the whole module (guards
+    // included) and require desugar to be a structural no-op.
     assert_eq!(
         after_m, module,
         "desugar must not touch guards.erl's guard sequences or bodies"
