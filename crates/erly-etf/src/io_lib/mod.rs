@@ -4,7 +4,8 @@
 //! `io_lib:format/2` (the `~` control-sequence interpreter, also called
 //! `fwrite/2`), `io_lib:write/1,2` (the `~w` term form), and the
 //! single-line `~p` pretty form. Pass a term in, get the text OTP would
-//! print on that surface; the identity and layout limits in "Runtime
+//! print on that surface; the multi-line `~p` layout, `chars_limit`
+//! truncation, and runtime identity channels documented in "Runtime
 //! stance and limitations" below are the exceptions.
 //!
 //! This module requires the `io-lib` Cargo feature (and the default
@@ -44,7 +45,9 @@
 //!   control-sequence set is supported (`~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b
 //!   ~x ~X ~# ~+ ~n ~i ~~`) with field-width, precision, pad-char, and
 //!   left-adjust modifiers, the `~*` argument-supplied numeric modifier,
-//!   and the `t` (unicode) and `l` modifiers. Defaults the host printable
+//!   and the `t` (unicode) and `l` modifiers. Map ordering supports `~k`
+//!   (entries render sorted by Erlang term order); the custom-ordering
+//!   `~K` is not supported. Defaults the host printable
 //!   range to [`PrintableRange::Latin1`].
 //! - [`format_chardata`](fn@format_chardata): the OTP-boundary form. Returns
 //!   flattened Erlang chardata and preserves non-scalar integers emitted by
@@ -103,9 +106,7 @@
 //!
 //! Two `io_lib` features are out of scope: the `~p`/`~P` multi-line
 //! column-breaking layout (only the single-line form is rendered), and
-//! `chars_limit` soft truncation. Map ordering supports the `k` modifier
-//! (entries render sorted by Erlang term order); the `K` custom-ordering
-//! form is not supported. The context-free `format` and `write`
+//! `chars_limit` soft truncation. The context-free `format` and `write`
 //! surfaces cannot recover runtime identity channels: pid and port text uses
 //! the creation as a stable marker, while reference text keeps erly-etf's
 //! channel-free ID-word debug form. Use the context-bearing entry points when

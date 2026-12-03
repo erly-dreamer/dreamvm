@@ -65,12 +65,14 @@
 //!
 //! ## Optional modules
 //!
-//! Four modules are feature-gated and off by default; each also requires
-//! the default `std` feature: `consult` parses the `file:consult/1`-
+//! Four modules are feature-gated and off by default. Enabling a module's
+//! feature (`consult`, `ei`, `io-lib`, or `packet`) also enables the
+//! default `std` feature: `consult` parses the `file:consult/1`-
 //! acceptable subset of Erlang source text; `ei` provides the
 //! `erl_interface` (`ei`) text-term parser and printer dialects; `io_lib`
-//! renders terms to text the way OTP's `io_lib` does; `packet` decodes
-//! OTP's `erlang:decode_packet/3` packet grammars.
+//! renders terms to text like OTP's `io_lib`, within the limits its
+//! module docs record; `packet` decodes OTP's `erlang:decode_packet/3`
+//! packet grammars.
 //!
 //! ## Inspecting a term
 //!
@@ -139,9 +141,9 @@
 //! ```
 //!
 //! There is deliberately no `into_atom` or `into_pid`: those payloads
-//! are identity values whose shared part (`Arc`-backed atom and node
-//! names) only costs a refcount bump; `expect_atom` / `expect_pid`
-//! additionally copy a few scalar identity fields and nothing more.
+//! are identity values, so `expect_atom` / `expect_pid` clone the value
+//! and nothing more; a pid clone also copies its id, serial, and
+//! creation scalars.
 //!
 //! ## Related crates
 //!
