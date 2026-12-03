@@ -1,8 +1,8 @@
 //! Blocking client for OTP `sys` queries and mutations.
 //!
 //! Connects to a BEAM node over the Erlang distribution protocol and calls
-//! `sys` BIFs with typed results. Owns the dist connection; each method is a
-//! synchronous round-trip.
+//! `sys` module operations with typed results. Owns the dist connection;
+//! each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
@@ -67,24 +67,25 @@
 //! - `no_debug` - cancels all debugging for the target process.
 //! - `change_code` - hot-code-swap via `Module:system_code_change/4`.
 //! - `remove` - removes a previously-installed debug function by `FuncId`.
-//! - `get_status_many` - batched `get_status` over owned names.
+//! - `get_status_many` - sequential `get_status` over owned names, one
+//!   `Result` per name.
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
-//! The codec types ([`SysStatus`], [`Statistics`], etc.) are re-exported so
-//! you do not need a separate `erly-sys` dependency for the common cases.
+//! The codec types ([`SysStatus`], [`Statistics`], etc.) are re-exported
+//! for the common cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-sys` - the sans-io codec. Use directly if you drive your own
-//!   transport.
+//! - [`crate::sys`] - the sans-io codec. Use directly if you drive your
+//!   own transport.
 //!
 //! ## Runtime stance
 //!
-//! Blocking. The client owns a TCP connection thread. Each method call blocks
-//! until the reply arrives or the configured timeout expires. [`SysClient`]
-//! is not `Clone`; share it via `Arc<Mutex<>>` if multiple callers need
-//! access.
+//! Blocking. The client drives its dist connection synchronously on the
+//! calling thread; each method call blocks until the reply arrives or the
+//! configured timeout expires. [`SysClient`] is not `Clone`; share it via
+//! `Arc<Mutex<>>` if multiple callers need access.
 mod client;
 mod error;
 
@@ -96,7 +97,8 @@ pub use error::SysClientError;
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment. The codec's `encode_*` / `parse_*` functions
 // and the `name_local` / `name_pid` term builders are not forwarded:
-// reaching for them means taking the `erly-sys` dependency deliberately.
+// reaching for them means using the `crate::sys` codec module
+// deliberately.
 //
 // `DateTime` is here because it is the type of `Statistics::start_time`
 // and `Statistics::current_time`: without it a caller cannot name a

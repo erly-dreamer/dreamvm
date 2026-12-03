@@ -454,12 +454,13 @@ impl<A: Adapter> SysClient<A> {
     /// Removes a previously-installed debug function from the target
     /// process. Returns `Ok(())` on the documented `ok` reply.
     ///
-    /// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. A Rust
-    /// caller cannot construct a genuine `dbg_fun()` closure to send over
-    /// the wire (the same fun-serialization blocker that keeps
-    /// `sys:install/2,3` and `sys:replace_state/2,3` out of domain), so in
-    /// practice `func_or_func_id` should carry the `FuncId` chosen when the
-    /// debug function was installed -- any term the caller controls.
+    /// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. A fun
+    /// term is representable on the wire (`erly_etf::Term` has `Export`
+    /// and `NewFun`), but a `dbg_fun` exists only as peer-side state:
+    /// the peer can only match a fun it created itself, and a Rust
+    /// caller has no way to obtain one. In practice `func_or_func_id`
+    /// should carry the `FuncId` chosen when the debug function was
+    /// installed -- any term the caller controls.
     ///
     /// Reference: `lib/stdlib/src/sys.erl::remove/2`, lines 724-730.
     pub fn remove(&mut self, name: Term, func_or_func_id: Term) -> Result<(), SysClientError> {

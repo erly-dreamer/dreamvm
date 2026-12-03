@@ -1,9 +1,10 @@
 //! Error type for the `sys` blocking client.
 //!
-//! Wraps `erly_inspect::sys::SysError` (the sans-io codec error) and adds the four
-//! connection-level failure modes: `Connect`, `Adapter`, `RpcTimeout`,
-//! `NodeDown`. `From<SysError>` flattens decoder errors into the matching
-//! variants so call sites can `?`-propagate naturally.
+//! Adds the connection-level failure modes (`Connect`, `Adapter`,
+//! `RpcTimeout`, `NodeDown`, `ZeroCreation`) on top of the sans-io codec's
+//! failure modes. `From<SysError>` moves each codec variant's fields into
+//! the matching live variant (no wrapping) so call sites can
+//! `?`-propagate naturally.
 
 use std::error::Error as StdError;
 
@@ -81,8 +82,9 @@ pub enum SysClientError {
         key: &'static str,
     },
 
-    /// `sys:change_code/4` returned a documented `{error, Reason}` per its
-    /// type spec. Propagated from `erly_inspect::sys::SysError::ChangeCodeFailed`.
+    /// `sys:change_code/4` or `sys:change_code/5` (explicit timeout)
+    /// returned a documented `{error, Reason}` per its type spec.
+    /// Propagated from `erly_inspect::sys::SysError::ChangeCodeFailed`.
     #[error("{call} failed: {reason:?}")]
     ChangeCodeFailed {
         /// The remote call (`sys:change_code`).
@@ -197,8 +199,9 @@ mod tests {
         };
         let live_err: SysClientError = codec_err.into();
         match live_err {
-            SysClientError::UnexpectedReply { call, .. } => {
+            SysClientError::UnexpectedReply { call, term } => {
                 assert_eq!(call, "sys:get_status");
+                assert_eq!(term, Box::new(atom_term("badrpc")));
             }
             other => panic!("expected UnexpectedReply, got {other:?}"),
         }
@@ -212,8 +215,9 @@ mod tests {
         };
         let live_err: SysClientError = codec_err.into();
         match live_err {
-            SysClientError::BadRpc { call, .. } => {
+            SysClientError::BadRpc { call, reason } => {
                 assert_eq!(call, "sys:get_state");
+                assert_eq!(reason, Box::new(atom_term("nodedown")));
             }
             other => panic!("expected BadRpc, got {other:?}"),
         }
@@ -278,5 +282,6 @@ mod tests {
         let err = SysClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
+        assert!(msg.contains("connection is already closed"), "{msg}");
     }
 }
