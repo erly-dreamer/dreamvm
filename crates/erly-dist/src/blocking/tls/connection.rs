@@ -513,19 +513,23 @@ impl TlsDistConnection {
     ///
     /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], user}}`
     /// `RegSend` to `rex`, where `Tag` is the `[alias | Ref]` shape
-    /// `gen_server` answers, and waits within `timeout` for the reply
-    /// addressed back to this probe's alias and pid. Unrelated application
-    /// messages that arrive during the probe window are preserved in FIFO
-    /// order and delivered by the next `poll`.
+    /// `gen_server` answers, and waits within `timeout` for a reply carrying
+    /// that tag, addressed to the probe's alias or pid (either destination
+    /// correlates). Unrelated application messages that arrive during the
+    /// probe window are preserved in FIFO order and delivered by the next
+    /// `poll`.
     ///
     /// Returns the elapsed round-trip time on success, or:
     /// - `Err(Timeout { HealthCheck })` if no correlated reply arrives
     ///   within `timeout`.
     /// - `Err(HealthCheckMismatch)` if the probe's own reply is a
-    ///   `{badrpc, _}` term (the peer's rex worker failed) or a frame error
-    ///   surfaces during the probe window.
-    /// - `Err(Closed)` if the peer closes the connection during the probe
-    ///   window (the closure event is re-queued for the next `poll`).
+    ///   `{badrpc, _}` term (the peer's rex worker failed).
+    /// - `Err(Closed)` if the connection closes during the probe window
+    ///   (peer drop, transport failure, or a malformed frame, which the
+    ///   driver folds into a closure event); the closure event is re-queued
+    ///   for the next `poll`.
+    /// - Errors from sending the probe itself (encode or socket write
+    ///   failures, including a full write buffer) propagate unchanged.
     pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
         crate::blocking::driver::health_check(

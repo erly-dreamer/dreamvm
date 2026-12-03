@@ -724,10 +724,11 @@ fn try_flush_write_buf<T: BlockingTransport>(
 /// 8. Feeds read bytes through `Connection::feed_bytes`.
 /// 9. Loops until `timeout` elapses or at least one event is ready.
 ///
-/// Returns `Ok(Vec<DistEvent>)`, possibly empty: when `timeout` elapsed
-/// without inbound data, when only the waker fired (a wake-only poll
-/// returns an empty batch so the caller can drain its command queue), or on
-/// the first observation of a terminal condition, whose batch carries
+/// Returns `Ok(Vec<DistEvent>)`. The batch may be empty when `timeout`
+/// elapsed without inbound data, or when only the waker fired (a wake-only
+/// poll returns an empty batch so the caller can drain its command queue).
+/// The first observation of a terminal condition (dead-peer deadline, peer
+/// drop, transport failure, malformed frame) returns a batch carrying
 /// `DistEvent::Closed { .. }`. On later calls the dead-peer deadline check
 /// runs before the closed-state check, so the error is `PeerNotResponding`
 /// when the deadline has expired and `Closed` otherwise.
