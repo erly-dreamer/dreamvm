@@ -1290,3 +1290,25 @@ fn consumed_in_pass_one_kinds_skip_line_validation_in_pass_two() {
         dbgi.types[0].visibility
     );
 }
+
+#[test]
+fn empty_charlist_path_normalizes_to_no_path() {
+    // An empty charlist spells the same empty path as `Nil`; both must
+    // produce `None`, not `Some("")`.
+    let meta = map(vec![
+        kv_pair("module", atom("Elixir.Test")),
+        kv_pair("definitions", nil_term()),
+        kv_pair("attributes", nil_term()),
+        kv_pair("struct", atom("nil")),
+        kv_pair("compile_opts", nil_term()),
+        kv_pair(
+            "file",
+            Term::List {
+                elements: vec![],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+    ]);
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
+    assert_eq!(dbgi.file, None);
+}

@@ -590,6 +590,11 @@ fn decode_binary_or_charlist_path(
         Term::Binary(bytes) => utf8_string(bytes, context).map(Some),
         Term::Nil => Ok(None), // empty list = no path
         Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+            // An empty charlist spells the same empty path as `Nil`; both
+            // normalize to `None` rather than `Some("")`.
+            if elements.is_empty() {
+                return Ok(None);
+            }
             // Charlist: list of codepoint integers. The carrier rule is the
             // shared u32 helper; `char::from_u32` keeps the Unicode scalar
             // validation.
@@ -851,6 +856,18 @@ fn decode_type_vars(term: &Term, reason: &'static str) -> Result<Vec<Atom>, Dbgi
     Ok(vars)
 }
 
+/// The declared type's arity: the var count as `u32`.
+///
+/// A var list longer than `u32::MAX` cannot name a real type arity;
+/// narrowing it silently would misidentify export visibility, so it
+/// surfaces as a typed shape error.
+fn arity_of_vars(vars: &[Atom]) -> Result<u32, DbgiError> {
+    u32::try_from(vars.len()).map_err(|_| DbgiError::UnexpectedShape {
+        reason: "type arity exceeds u32",
+        payload: TermDescription::Integer(vars.len() as i64),
+    })
+}
+
 /// Decode a `:type` attribute payload, determining visibility from the
 /// exported-type set.
 ///
@@ -874,7 +891,7 @@ fn decode_typedef(
             };
             // Element 2 is the declaration-order var list; preserve the names.
             let vars = decode_type_vars(&elems[2], "type vars")?;
-            let arity = vars.len() as u32;
+            let arity = arity_of_vars(&vars)?;
             let is_exported = exported.contains(&(name.clone(), arity));
             let visibility = if is_exported {
                 TypeVisibility::Type
@@ -902,8 +919,7 @@ fn decode_typedef(
 /// The `opaque` payload is `{name, type_expr, [type_vars]}`. Visibility is
 /// always `TypeVisibility::Opaque`. Returns `Err(DbgiError::UnexpectedShape)`
 /// when the payload is malformed.
-fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError> {
-    match &payload {
+fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError> {    match &payload {
         Term::Tuple(elems) if elems.len() == 3 => {
             let name = match &elems[0] {
                 Term::Atom(a) => a.clone(),
@@ -915,7 +931,7 @@ fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError>
                 }
             };
             let vars = decode_type_vars(&elems[2], "opaque type vars")?;
-            let arity = vars.len() as u32;
+            let arity = arity_of_vars(&vars)?;
             Ok(TypeDef {
                 name,
                 arity,
