@@ -3,7 +3,7 @@
 //! Exercises all four `RelApplication` wire forms, mandatory core-app
 //! enforcement, and structural validation of the top-level tuple.
 
-use erly_etf::{BigInt, Sign, Term};
+use erly_etf::{BigInt, BitBinary, Sign, Term};
 use erly_release::{ApplicationStartType, RelSpec, RelWarning, ReleaseError, from_rel_term};
 use erly_symbols::Atom;
 
@@ -93,7 +93,7 @@ fn test_minimal_rel_two_elem_apps() {
     assert_eq!(kernel.name.as_str(), "kernel");
     assert_eq!(kernel.vsn, "9.0");
     assert_eq!(kernel.start_type, ApplicationStartType::Permanent);
-    assert!(kernel.included_apps.is_empty());
+    assert_eq!(kernel.included_apps, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -175,9 +175,14 @@ fn test_app3_with_inc_apps() {
     let spec = from_rel_term(&term).expect("should parse");
     let myapp = spec.applications.last().unwrap();
     assert_eq!(myapp.start_type, ApplicationStartType::Permanent);
-    assert_eq!(myapp.included_apps.len(), 2);
-    assert_eq!(myapp.included_apps[0].as_str(), "mylib");
-    assert_eq!(myapp.included_apps[1].as_str(), "extra_lib");
+    let incs: Vec<&str> = myapp
+        .included_apps
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    assert_eq!(incs, ["mylib", "extra_lib"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -200,8 +205,14 @@ fn test_app4_all_fields() {
     let spec = from_rel_term(&term).expect("should parse");
     let myapp = spec.applications.last().unwrap();
     assert_eq!(myapp.start_type, ApplicationStartType::Load);
-    assert_eq!(myapp.included_apps.len(), 1);
-    assert_eq!(myapp.included_apps[0].as_str(), "mylib");
+    let incs: Vec<&str> = myapp
+        .included_apps
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    assert_eq!(incs, ["mylib"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +506,52 @@ fn test_app4_empty_inc_apps() {
     let spec = from_rel_term(&term).expect("should parse");
     let myapp = spec.applications.last().unwrap();
     assert_eq!(myapp.start_type, ApplicationStartType::None);
-    assert!(myapp.included_apps.is_empty());
+    // The 4-tuple carries an explicit (empty) inclusion override, distinct
+    // from an entry that omits included_apps entirely (which yields None).
+    assert_eq!(myapp.included_apps, Some(vec![]));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: inclusion-override presence
+// ---------------------------------------------------------------------------
+
+/// `{App, Vsn}` and `{App, Vsn, []}` are distinct OTP data: the 2-tuple
+/// defers to the `.app` file's `included_applications`, while the
+/// explicit empty list overrides to none (systools_make `split_app_incl`
+/// records the list; `override_include/3` only checks listed entries).
+#[test]
+fn test_inclusion_override_presence_distinguishes_absence_from_empty() {
+    let absent = rel_term(
+        "myapp",
+        "1.0.0",
+        "14.0",
+        vec![
+            app2("kernel", "9.0"),
+            app2("stdlib", "5.0"),
+            app2("myapp", "3.0"),
+        ],
+    );
+    let overridden = rel_term(
+        "myapp",
+        "1.0.0",
+        "14.0",
+        vec![
+            app2("kernel", "9.0"),
+            app2("stdlib", "5.0"),
+            app3_inc("myapp", "3.0", vec![]),
+        ],
+    );
+
+    let absent = from_rel_term(&absent).expect("should parse");
+    let overridden = from_rel_term(&overridden).expect("should parse");
+    let absent = &absent.applications[2];
+    let overridden = &overridden.applications[2];
+    assert_eq!(absent.included_apps, None, "omitted list stays absent");
+    assert_eq!(
+        overridden.included_apps,
+        Some(vec![]),
+        "explicit empty list is an override"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -570,4 +626,31 @@ fn test_negative_bigint_charlist_rejected() {
         from_rel_term(&term),
         Err(ReleaseError::RelMalformed { .. })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: shape names in tag errors
+// ---------------------------------------------------------------------------
+
+/// A tuple headed by a bit binary names the shape in the tag error
+/// (`bit_binary`, like the relup/appup parsers), not the former
+/// catch-all `unknown`.
+#[test]
+fn test_bit_binary_release_tag_names_the_shape() {
+    let term = Term::Tuple(vec![
+        Term::BitBinary(BitBinary::new(vec![1], 1).unwrap()),
+        Term::Tuple(vec![string_t("myapp"), string_t("1.0")]),
+        Term::Tuple(vec![atom_t("erts"), string_t("14.0")]),
+        list_t(vec![app2("kernel", "9.0"), app2("stdlib", "5.0")]),
+    ]);
+    let err = from_rel_term(&term).unwrap_err();
+    match err {
+        ReleaseError::RelMalformed { detail } => {
+            assert!(
+                detail.contains("element 0 must be atom `release`, got bit_binary"),
+                "shape named in detail: {detail}"
+            );
+        }
+        other => panic!("expected RelMalformed, got {other:?}"),
+    }
 }

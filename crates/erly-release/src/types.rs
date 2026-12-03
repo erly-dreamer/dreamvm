@@ -282,12 +282,14 @@ pub struct RelSpec {
 /// One application entry within a `.rel` application list.
 ///
 /// The `.rel` grammar supports four wire forms:
-/// - `{App, Vsn}` -- two-element tuple; type defaults to `Permanent`, included_apps to `[]`.
+/// - `{App, Vsn}` -- two-element tuple; type defaults to `Permanent`, no
+///   included_apps list.
 /// - `{App, Vsn, Type}` -- three-element tuple with explicit start type.
 /// - `{App, Vsn, IncApps}` -- three-element tuple with included_apps list (no explicit type).
 /// - `{App, Vsn, Type, IncApps}` -- four-element tuple with both.
 ///
-/// `from_rel_term` normalises all four forms into this struct.
+/// `from_rel_term` maps all four forms into this struct, preserving
+/// whether the entry carried an included_apps list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelApplication {
     /// The application name atom.
@@ -296,7 +298,16 @@ pub struct RelApplication {
     pub vsn: String,
     /// The start type (defaults to `Permanent` per OTP spec when not specified).
     pub start_type: ApplicationStartType,
-    /// Applications included by this one (empty when the `.rel` did not specify;
-    /// the `.app` file-derived value is available via `ApplicationDir::app_file_bytes`).
-    pub included_apps: Vec<Atom>,
+    /// The applications included by this one, when the `.rel` entry
+    /// carries an inclusion list.
+    ///
+    /// `None` means the entry did not specify included applications
+    /// (`{App, Vsn}` or `{App, Vsn, Type}`), so the `included_applications`
+    /// of the application's `.app` file apply (as `systools_make`
+    /// `override_include/3` reads them; the `.app` bytes are available via
+    /// `ApplicationDir::app_file_bytes`). `Some(list)` is the explicit
+    /// override, which may be empty: `{App, Vsn, []}` overrides to no
+    /// included applications at all, while `{App, Vsn}` defers to the
+    /// `.app` file.
+    pub included_apps: Option<Vec<Atom>>,
 }

@@ -62,7 +62,7 @@ use erly_symbols::Atom;
 use flate2::read::MultiGzDecoder;
 
 use crate::error::ReleaseError;
-use crate::rel::from_rel_term;
+use crate::rel::from_rel_source_term;
 use crate::types::{ApplicationDir, Release};
 
 // ---------------------------------------------------------------------------
@@ -521,8 +521,9 @@ impl TarWalker {
         let rel_etf_term = erly_etf::consult::parse_term(rel_bytes)
             .map_err(|e| ReleaseError::RelSourceDecode { source: e })?;
 
-        // Parse the .rel term shape.
-        let rel = from_rel_term(&rel_etf_term)?;
+        // Parse the .rel term shape. Source text cannot carry a binary
+        // release name or version: systools' string_p/1 rejects those.
+        let rel = from_rel_source_term(&rel_etf_term)?;
 
         // Candidate classification (classify_releases_entry) establishes the
         // archive directory version before recording any `.rel` candidate,

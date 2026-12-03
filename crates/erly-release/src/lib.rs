@@ -187,7 +187,7 @@ pub use walk::{decompress_if_gzip, decompress_if_gzip_limited, from_tarball_byte
 pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError> {
     let term = erly_etf::consult::parse_term(bytes)
         .map_err(|e| ReleaseError::SourceParse { source: e })?;
-    from_rel_term(&term)
+    crate::rel::from_rel_source_term(&term)
 }
 
 // Re-exports from absorbed modules and sister crates for callers walking BEAMs

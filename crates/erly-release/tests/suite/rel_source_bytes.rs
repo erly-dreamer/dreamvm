@@ -78,5 +78,40 @@ fn parses_rel_with_application_start_types() {
         by_name["other_app"].start_type,
         erly_release::ApplicationStartType::Load
     ));
-    assert_eq!(by_name["my_app"].included_apps.len(), 1);
+    assert_eq!(by_name["my_app"].included_apps.as_ref().unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Tests: string fields must be charlists on the source path
+// ---------------------------------------------------------------------------
+
+/// OTP validates `.rel` release fields with `string_p/1`
+/// (`systools_make.erl` `check_name`/`check_vsn`), so a binary name or
+/// version fails there. `file:consult/1` accepts binary literals, and the
+/// source path must reject them exactly as systools does, even though the
+/// predecoded-term path (`from_rel_term`) accepts binaries as a host-side
+/// normalization.
+#[test]
+fn rejects_binary_release_name_on_source_path() {
+    let src = br#"{release,{<<120>>,"1"},{erts,"16"},[{kernel,"10"},{stdlib,"7"}]}."#;
+    let err = from_rel_source_bytes(src).unwrap_err();
+    match err {
+        ReleaseError::RelMalformed { detail } => {
+            assert!(
+                detail.contains("release name (element 1 field 1) must be a string"),
+                "field role carried: {detail}"
+            );
+        }
+        other => panic!("expected RelMalformed, got {other:?}"),
+    }
+}
+
+/// The same term is valid on the predecoded-term path, where binaries in
+/// the string fields are an accepted host-side normalization.
+#[test]
+fn binary_release_name_still_accepted_on_term_path() {
+    let src = br#"{release,{<<120>>,"1"},{erts,"16"},[{kernel,"10"},{stdlib,"7"}]}."#;
+    let term = erly_etf::consult::parse_term(src).expect("consults");
+    let rel = erly_release::from_rel_term(&term).expect("term path accepts binaries");
+    assert_eq!(rel.name, "x");
 }

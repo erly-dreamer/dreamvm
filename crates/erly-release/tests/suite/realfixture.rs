@@ -275,11 +275,11 @@ fn test_comprehensive_fixture_detailed() {
         .iter()
         .find(|a| a.name.as_str() == "myapp")
         .unwrap();
-    assert!(
-        !myapp_rel.included_apps.is_empty(),
-        "myapp should have included_apps"
-    );
-    assert_eq!(myapp_rel.included_apps[0].as_str(), "mylib");
+    let myapp_incs = myapp_rel
+        .included_apps
+        .as_ref()
+        .expect("myapp should have included_apps");
+    assert_eq!(myapp_incs[0].as_str(), "mylib");
 
     // myapp has 3 BEAMs and an .appup.
     let myapp_atom = erly_symbols::Atom::from_utf8(b"myapp").unwrap();

@@ -58,18 +58,19 @@ fn rel_application_to_term(app: &RelApplication) -> Term {
     let inc_t = list_t(
         app.included_apps
             .iter()
+            .flatten()
             .map(|a| Term::Atom(a.clone()))
             .collect(),
     );
 
     let is_default_type = app.start_type == ApplicationStartType::Permanent;
-    let is_empty_inc = app.included_apps.is_empty();
+    let has_inc_list = app.included_apps.is_some();
 
-    match (is_default_type, is_empty_inc) {
-        (true, true) => Term::Tuple(vec![name_t, vsn_t]),
-        (false, true) => Term::Tuple(vec![name_t, vsn_t, type_t]),
-        (true, false) => Term::Tuple(vec![name_t, vsn_t, inc_t]),
-        (false, false) => Term::Tuple(vec![name_t, vsn_t, type_t, inc_t]),
+    match (is_default_type, has_inc_list) {
+        (true, false) => Term::Tuple(vec![name_t, vsn_t]),
+        (false, false) => Term::Tuple(vec![name_t, vsn_t, type_t]),
+        (true, true) => Term::Tuple(vec![name_t, vsn_t, inc_t]),
+        (false, true) => Term::Tuple(vec![name_t, vsn_t, type_t, inc_t]),
     }
 }
 
@@ -120,7 +121,7 @@ fn arb_rel_application() -> impl Strategy<Value = RelApplication> {
         arb_atom(),
         arb_version_str(),
         arb_start_type(),
-        prop::collection::vec(arb_atom(), 0..=3),
+        prop::option::of(prop::collection::vec(arb_atom(), 0..=3)),
     )
         .prop_map(|(name, vsn, start_type, included_apps)| RelApplication {
             name,
@@ -136,13 +137,13 @@ fn arb_rel_spec() -> impl Strategy<Value = RelSpec> {
         name: Atom::from_utf8(b"kernel").unwrap(),
         vsn: "9.0".to_string(),
         start_type: ApplicationStartType::Permanent,
-        included_apps: vec![],
+        included_apps: None,
     };
     let mandatory_stdlib = RelApplication {
         name: Atom::from_utf8(b"stdlib").unwrap(),
         vsn: "5.0".to_string(),
         start_type: ApplicationStartType::Permanent,
-        included_apps: vec![],
+        included_apps: None,
     };
 
     (
@@ -213,13 +214,13 @@ fn test_round_trip_two_elem_app() {
                 name: Atom::from_utf8(b"kernel").unwrap(),
                 vsn: "9.0".to_string(),
                 start_type: ApplicationStartType::Permanent,
-                included_apps: vec![],
+                included_apps: None,
             },
             RelApplication {
                 name: Atom::from_utf8(b"stdlib").unwrap(),
                 vsn: "5.0".to_string(),
                 start_type: ApplicationStartType::Permanent,
-                included_apps: vec![],
+                included_apps: None,
             },
         ],
         warnings: vec![RelWarning::MissingSasl],
@@ -242,19 +243,19 @@ fn test_round_trip_three_elem_type() {
                 name: Atom::from_utf8(b"kernel").unwrap(),
                 vsn: "9.0".to_string(),
                 start_type: ApplicationStartType::Permanent,
-                included_apps: vec![],
+                included_apps: None,
             },
             RelApplication {
                 name: Atom::from_utf8(b"stdlib").unwrap(),
                 vsn: "5.0".to_string(),
                 start_type: ApplicationStartType::Permanent,
-                included_apps: vec![],
+                included_apps: None,
             },
             RelApplication {
                 name: Atom::from_utf8(b"sasl").unwrap(),
                 vsn: "4.2".to_string(),
                 start_type: ApplicationStartType::Transient,
-                included_apps: vec![],
+                included_apps: None,
             },
         ],
         warnings: vec![],
@@ -275,22 +276,22 @@ fn test_round_trip_three_elem_inc_apps() {
                 name: Atom::from_utf8(b"kernel").unwrap(),
                 vsn: "9.0".to_string(),
                 start_type: ApplicationStartType::Permanent,
-                included_apps: vec![],
+                included_apps: None,
             },
             RelApplication {
                 name: Atom::from_utf8(b"stdlib").unwrap(),
                 vsn: "5.0".to_string(),
                 start_type: ApplicationStartType::Permanent,
-                included_apps: vec![],
+                included_apps: None,
             },
             RelApplication {
                 name: Atom::from_utf8(b"myapp").unwrap(),
                 vsn: "1.0".to_string(),
                 start_type: ApplicationStartType::Permanent,
-                included_apps: vec![
+                included_apps: Some(vec![
                     Atom::from_utf8(b"mylib").unwrap(),
                     Atom::from_utf8(b"extra").unwrap(),
-                ],
+                ]),
             },
         ],
         warnings: vec![RelWarning::MissingSasl],
@@ -311,19 +312,19 @@ fn test_round_trip_four_elem() {
                 name: Atom::from_utf8(b"kernel").unwrap(),
                 vsn: "9.0".to_string(),
                 start_type: ApplicationStartType::Permanent,
-                included_apps: vec![],
+                included_apps: None,
             },
             RelApplication {
                 name: Atom::from_utf8(b"stdlib").unwrap(),
                 vsn: "5.0".to_string(),
                 start_type: ApplicationStartType::Permanent,
-                included_apps: vec![],
+                included_apps: None,
             },
             RelApplication {
                 name: Atom::from_utf8(b"myapp").unwrap(),
                 vsn: "2.0".to_string(),
                 start_type: ApplicationStartType::Load,
-                included_apps: vec![Atom::from_utf8(b"mylib").unwrap()],
+                included_apps: Some(vec![Atom::from_utf8(b"mylib").unwrap()]),
             },
         ],
         warnings: vec![RelWarning::MissingSasl],

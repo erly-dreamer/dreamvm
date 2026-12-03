@@ -41,7 +41,31 @@ use crate::types::{RelApplication, RelSpec, RelWarning};
 /// [`ReleaseError::RelMissingCoreApp`] if either is absent, or
 /// [`ReleaseError::RelMandatoryAppType`] if either is present with a
 /// non-permanent start type.
+///
+/// As a host-side normalization for predecoded terms, the string fields
+/// (release name, release version, ERTS version, application versions)
+/// may be `Term::Binary`; the source-text paths (`from_rel_source_bytes`
+/// and the tarball walker) require charlists, as OTP's
+/// `systools_make:check_rel1/1` does.
 pub fn from_rel_term(term: &Term) -> Result<RelSpec, ReleaseError> {
+    parse_rel_term(term, false)
+}
+
+/// [`from_rel_term`] over a `.rel` term decoded from source text.
+///
+/// OTP validates the release fields with `string_p/1`
+/// (`systools_make.erl` `check_name`/`check_vsn`), so a binary release
+/// name or version is rejected; `erly_etf::consult` never produces a
+/// binary where the source spelled a charlist, but it does accept binary
+/// literals, and those must fail here as they fail in `systools`.
+pub(crate) fn from_rel_source_term(term: &Term) -> Result<RelSpec, ReleaseError> {
+    parse_rel_term(term, true)
+}
+
+/// Parse a `.rel` term, optionally requiring charlists for the four
+/// string fields (release name, release version, ERTS version,
+/// application version).
+fn parse_rel_term(term: &Term, charlist_only: bool) -> Result<RelSpec, ReleaseError> {
     // Top-level must be a 4-tuple {release, {Name, Vsn}, {erts, EVsn}, Apps}.
     let elems = as_tuple(term).ok_or_else(|| ReleaseError::RelMalformed {
         detail: "expected a tuple".into(),
@@ -78,11 +102,15 @@ pub fn from_rel_term(term: &Term) -> Result<RelSpec, ReleaseError> {
             ),
         });
     }
-    let name = decode_string(&name_vsn[0]).map_err(|_| ReleaseError::RelMalformed {
-        detail: "release name (element 1 field 1) must be a string".into(),
+    let name = decode_string_field(&name_vsn[0], charlist_only).ok_or_else(|| {
+        ReleaseError::RelMalformed {
+            detail: "release name (element 1 field 1) must be a string".into(),
+        }
     })?;
-    let vsn = decode_string(&name_vsn[1]).map_err(|_| ReleaseError::RelMalformed {
-        detail: "release version (element 1 field 2) must be a string".into(),
+    let vsn = decode_string_field(&name_vsn[1], charlist_only).ok_or_else(|| {
+        ReleaseError::RelMalformed {
+            detail: "release version (element 1 field 2) must be a string".into(),
+        }
     })?;
 
     // Element 2: {erts, EVsn} -- 2-tuple.
@@ -108,8 +136,10 @@ pub fn from_rel_term(term: &Term) -> Result<RelSpec, ReleaseError> {
             });
         }
     }
-    let erts_vsn = decode_string(&erts_tuple[1]).map_err(|_| ReleaseError::RelMalformed {
-        detail: "ERTS version (element 2 field 2) must be a string".into(),
+    let erts_vsn = decode_string_field(&erts_tuple[1], charlist_only).ok_or_else(|| {
+        ReleaseError::RelMalformed {
+            detail: "ERTS version (element 2 field 2) must be a string".into(),
+        }
     })?;
 
     // Element 3: list of application entries.
@@ -119,8 +149,10 @@ pub fn from_rel_term(term: &Term) -> Result<RelSpec, ReleaseError> {
 
     let mut applications = Vec::with_capacity(app_terms.len());
     for (i, app_term) in app_terms.iter().enumerate() {
-        let app = parse_rel_application(app_term).map_err(|detail| ReleaseError::RelMalformed {
-            detail: format!("application entry {i}: {detail}"),
+        let app = parse_rel_application(app_term, charlist_only).map_err(|detail| {
+            ReleaseError::RelMalformed {
+                detail: format!("application entry {i}: {detail}"),
+            }
         })?;
         applications.push(app);
     }
@@ -168,25 +200,26 @@ pub fn from_rel_term(term: &Term) -> Result<RelSpec, ReleaseError> {
 /// Parse one element of the `.rel` application list.
 ///
 /// Four wire forms are valid:
-/// - `{App, Vsn}` -- 2-tuple; type = Permanent, included_apps = [].
+/// - `{App, Vsn}` -- 2-tuple; type = Permanent, no included_apps list.
 /// - `{App, Vsn, Type}` -- 3-tuple with explicit type atom.
 /// - `{App, Vsn, IncApps}` -- 3-tuple with included_apps list (type = Permanent).
 /// - `{App, Vsn, Type, IncApps}` -- 4-tuple.
-fn parse_rel_application(term: &Term) -> Result<RelApplication, String> {
+fn parse_rel_application(term: &Term, charlist_only: bool) -> Result<RelApplication, String> {
     let elems = as_tuple(term).ok_or_else(|| "expected a tuple".to_string())?;
     match elems.len() {
         2..=4 => {}
         n => return Err(format!("expected 2-, 3-, or 4-tuple, got {n}-tuple")),
     }
     let name = parse_atom(&elems[0]).ok_or_else(|| "field 1 (name) must be an atom".to_string())?;
-    let vsn = decode_string(&elems[1]).map_err(|_| "field 2 (vsn) must be a string".to_string())?;
+    let vsn = decode_string_field(&elems[1], charlist_only)
+        .ok_or_else(|| "field 2 (vsn) must be a string".to_string())?;
 
     match elems.len() {
         2 => Ok(RelApplication {
             name,
             vsn,
             start_type: ApplicationStartType::Permanent,
-            included_apps: vec![],
+            included_apps: None,
         }),
         3 => {
             // Field 3 is either a start_type atom or an included_apps list.
@@ -195,14 +228,14 @@ fn parse_rel_application(term: &Term) -> Result<RelApplication, String> {
                     name,
                     vsn,
                     start_type,
-                    included_apps: vec![],
+                    included_apps: None,
                 })
             } else if let Some(inc_apps) = try_parse_atom_list(&elems[2]) {
                 Ok(RelApplication {
                     name,
                     vsn,
                     start_type: ApplicationStartType::Permanent,
-                    included_apps: inc_apps,
+                    included_apps: Some(inc_apps),
                 })
             } else {
                 Err("field 3 must be a start type atom or an included_apps list".to_string())
@@ -217,7 +250,7 @@ fn parse_rel_application(term: &Term) -> Result<RelApplication, String> {
                 name,
                 vsn,
                 start_type,
-                included_apps,
+                included_apps: Some(included_apps),
             })
         }
     }
@@ -226,6 +259,20 @@ fn parse_rel_application(term: &Term) -> Result<RelApplication, String> {
 // ---------------------------------------------------------------------------
 // Term-shape helpers
 // ---------------------------------------------------------------------------
+
+/// Decode one of the four `.rel` string fields (release name, release
+/// version, ERTS version, application version).
+///
+/// With `charlist_only` (the `.rel` source paths) a binary is rejected:
+/// OTP's `systools_make:string_p/1` accepts only `string()` there, while
+/// the predecoded-term path keeps accepting binaries as a host-side
+/// normalization.
+fn decode_string_field(term: &Term, charlist_only: bool) -> Option<String> {
+    if charlist_only && matches!(term, Term::Binary(_)) {
+        return None;
+    }
+    decode_string(term).ok()
+}
 
 /// Return the elements of a `Term::Tuple`, or `None` for any other shape.
 pub(crate) fn as_tuple(term: &Term) -> Option<&[Term]> {
