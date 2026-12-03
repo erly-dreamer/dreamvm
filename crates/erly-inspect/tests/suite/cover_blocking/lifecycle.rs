@@ -1689,3 +1689,39 @@ fn cleanup_reply_action_failures_survive_as_typed_failure() {
         failures[0]
     );
 }
+
+/// A companion `{error, noproc}` cleanup reply names the cleanup
+/// operation and preserves the peer's reason, instead of surfacing
+/// through the install-failure mapping that blames companion absence.
+#[test]
+fn cleanup_peer_error_names_the_cleanup_operation_and_reason() {
+    let pid = make_pid();
+    let mut replies = require_anchor_begin_replies(&pid);
+    replies.push(get_coverage_reply_for("run", 0, 1));
+    replies.push(Term::Tuple(vec![atom_term("error"), atom_term("noproc")]));
+
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    let err = session
+        .end(CLEANUP_TIMEOUT)
+        .expect_err("a rejected cleanup reply must fail the end");
+    let CoverClientError::AnchorOperationFailed { call, reason } = err else {
+        panic!("expected AnchorOperationFailed, got {err:?}");
+    };
+    assert_eq!(call, "erly_companion:cleanup_anchor/2");
+    assert!(
+        matches!(reason.as_ref(), t if matches!(t, Term::Atom(a) if a.as_str() == "noproc")),
+        "the original reason term must be preserved, got {reason:?}"
+    );
+}

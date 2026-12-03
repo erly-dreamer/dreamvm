@@ -538,12 +538,13 @@ fn blocking_to_tokio_err(e: crate::cover::blocking::CoverClientError) -> CoverTo
             source: Box::new(e),
         },
         // Typed anchor-cleanup outcomes: preserve them as boxed sources so
-        // the disposition (failed actions vs still running) is not lost.
-        BE::CleanupFailed { .. } | BE::CleanupTimeoutStillRunning { .. } => {
-            CoverTokioClientError::Backend {
-                source: Box::new(e),
-            }
-        }
+        // the disposition (failed actions vs still running vs companion
+        // rejection with its reason) is not lost.
+        BE::CleanupFailed { .. }
+        | BE::CleanupTimeoutStillRunning { .. }
+        | BE::AnchorOperationFailed { .. } => CoverTokioClientError::Backend {
+            source: Box::new(e),
+        },
         BE::Adapter { source } => CoverTokioClientError::Backend { source },
         BE::Cluster { source } => CoverTokioClientError::Backend { source },
         // Local timeout and channel-close outcomes carry no reply term, so

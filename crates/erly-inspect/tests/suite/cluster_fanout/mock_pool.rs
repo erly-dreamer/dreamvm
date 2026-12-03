@@ -1036,6 +1036,7 @@ fn health_fingerprints_reports_run_queue_integer_overflow() {
 /// `reset_coverage` request: `code:reset_coverage/1` raises badarg for a
 /// module the peer never covered, so replaying the begin inventory would
 /// fail the peer and discard the snapshot.
+#[cfg(feature = "cover")]
 #[test]
 fn cluster_survey_and_reset_skips_not_covered_modules_in_reset() {
     use erly_inspect::cover::blocking::{
@@ -1107,5 +1108,76 @@ fn cluster_survey_and_reset_skips_not_covered_modules_in_reset() {
             (m.as_str(), f.as_str()) != ("code", "reset_coverage")
         }),
         "the NotCovered module must not be reset"
+    );
+}
+
+/// A fleet anchored teardown dispatches `cleanup_anchor` even with a
+/// caller timeout shorter than the companion's reply window: the fleet
+/// session has no Drop fallback and `end` consumes the session, so
+/// skipping dispatch would leave the peer instrumenting subsequent loads
+/// until disconnect. A short timeout surfaces as the typed cleanup
+/// outcome instead of a skipped teardown.
+#[cfg(feature = "cover")]
+#[test]
+fn cluster_end_dispatches_anchored_cleanup_on_short_timeout() {
+    use erly_inspect::cover::blocking::{
+        AnchorPolicy, ClusterCoverSession, CoverConfig, CoverPath, CoverageMode, ModuleFilter,
+    };
+
+    let peer = node("coverage_b@127.0.0.1");
+    let anchor_pid = Pid::new(
+        Atom::from_utf8(b"coverage_b@127.0.0.1").expect("valid atom"),
+        1,
+        0,
+        1,
+    );
+    let (adapter, sent) = MockAdapter::new(vec![
+        // begin: coverage_support; loaded; system_info; version (loaded);
+        // install_anchor; set_coverage_mode; update_anchor.
+        atom_term("true"),
+        term_list(vec![atom_term("mymod")]),
+        term_list(vec![Term::SmallInteger(b'2'), Term::SmallInteger(b'7')]),
+        Term::SmallInteger(7),
+        Term::Tuple(vec![atom_term("ok"), Term::Pid(anchor_pid)]),
+        atom_term("none"),
+        atom_term("ok"),
+        // end: final get_coverage, then the anchored cleanup.
+        term_list(vec![]),
+        atom_term("ok"),
+    ]);
+    let mut pool = make_pool(vec![Ok(adapter)]);
+    pool.add_peer(peer.clone());
+    drain_until_all_up(
+        &mut pool,
+        std::slice::from_ref(&peer),
+        Duration::from_secs(2),
+    );
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![Atom::known("mymod")]),
+        companion_required_for_form_patch: true,
+    };
+    let session = ClusterCoverSession::begin(
+        &mut pool,
+        mock_local_caller(),
+        config,
+        Duration::from_millis(500),
+    )
+    .expect("begin");
+
+    // Far below the companion's action-scaled cleanup window: the fleet
+    // teardown must still dispatch.
+    let result = session.end(Duration::from_millis(200));
+    assert_eq!(result.success_count(), 1, "end: {result:?}");
+
+    let msgs = sent.lock().unwrap();
+    let (m, f) = extract_call_target(msgs.last().expect("RPCs recorded"));
+    assert_eq!(
+        (m.as_str(), f.as_str()),
+        ("erly_companion", "cleanup_anchor"),
+        "the anchored fleet teardown must dispatch cleanup; got {msgs:?}"
     );
 }

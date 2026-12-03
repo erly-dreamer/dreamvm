@@ -293,7 +293,30 @@ fn args_cleanup_anchor_term(pid: &Pid, action_count: usize) -> Result<Term, Cove
 /// with the offending term.
 fn decode_cleanup_now_reply(reply: Term, elapsed: Duration) -> Result<(), CoverClientError> {
     crate::anchor::_decoding::decode_cleanup_anchor::<std::io::Error>(reply, elapsed)
-        .map_err(anchor_err_to_cover)
+        .map_err(map_cleanup_anchor_error)
+}
+
+/// Map the anchor decoder's cleanup outcomes into the cover error type,
+/// keeping cleanup diagnostics specific to cleanup: the typed failure and
+/// timeout dispositions survive, and a companion `{error, Reason}` (such
+/// as `noproc`) names the cleanup operation and preserves the original
+/// reason instead of surfacing through the install-failure mapping.
+pub(crate) fn map_cleanup_anchor_error(e: AnchorError<std::io::Error>) -> CoverClientError {
+    match e {
+        AnchorError::Companion(CompanionError::CleanupFailed { failures }) => {
+            CoverClientError::CleanupFailed { failures }
+        }
+        AnchorError::Companion(CompanionError::CleanupTimeoutStillRunning { elapsed }) => {
+            CoverClientError::CleanupTimeoutStillRunning { elapsed }
+        }
+        AnchorError::Companion(CompanionError::PeerError { reason }) => {
+            CoverClientError::AnchorOperationFailed {
+                call: "erly_companion:cleanup_anchor/2",
+                reason: Box::new(reason),
+            }
+        }
+        other => anchor_err_to_cover(other),
+    }
 }
 
 /// Probe whether the peer's `erly_companion` supports the form-patch path.
@@ -735,11 +758,13 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// be at least [`min_cleanup_timeout`](crate::anchor::min_cleanup_timeout)
     /// `(action_count)`: the companion's reply window scales with the
     /// registered action count, and a shorter timeout is rejected with a
-    /// typed error before any RPC is sent. Without an anchor, the direct
-    /// teardown runs instead. The `ended` flag is set only after the full
-    /// teardown succeeds, so an error return leaves the `Drop` fallback
-    /// armed: the fire-and-forget anchor cleanup then still runs for
-    /// whatever the explicit path did not reach.
+    /// typed error before the synchronous cleanup is dispatched. The
+    /// final snapshot RPCs still run, and the armed `Drop` fallback still
+    /// sends the fire-and-forget cleanup after the error. Without an
+    /// anchor, the direct teardown runs instead. The `ended` flag is set
+    /// only after the full teardown succeeds, so an error return leaves
+    /// the `Drop` fallback armed: the fire-and-forget anchor cleanup then
+    /// still runs for whatever the explicit path did not reach.
     pub fn end(mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverClientError> {
         let snap = match (self.resolved_path, self.anchor_pid.is_some()) {
             (CoverPath::Native, true) => native_snapshot(

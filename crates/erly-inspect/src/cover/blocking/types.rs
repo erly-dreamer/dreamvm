@@ -64,14 +64,14 @@ pub enum AnchorPolicy {
 /// Which modules to instrument.
 #[derive(Debug, Clone)]
 pub enum ModuleFilter {
-    /// All currently-loaded modules whose *names* are excluded by the
+    /// Every currently-loaded module whose name does NOT match the
     /// standard-application skip set (name equality plus the `cover_`
-    /// prefix; see `is_stdlib_module`). This is a name heuristic, not an
+    /// prefix; see `is_stdlib_module`). The skip targets modules that,
+    /// if instrumented, can feed counter loops or break the coverage
+    /// machinery itself. This is a name heuristic, not an
     /// application-membership check: a stdlib module named differently
     /// from its application (for example `lists` in stdlib) is not
-    /// matched and is instrumented. The skip targets modules that, if
-    /// instrumented, can feed counter loops or break the coverage
-    /// machinery itself.
+    /// matched by the skip set and IS selected for instrumentation.
     All,
     /// Instrument exactly these modules.
     Include(Vec<Atom>),

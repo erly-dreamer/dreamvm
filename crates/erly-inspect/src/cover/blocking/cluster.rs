@@ -32,8 +32,8 @@ use crate::cover::blocking::native::{
 };
 use crate::cover::blocking::path::resolve_path;
 use crate::cover::blocking::session::{
-    ModuleRpcSpec, anchor_err_to_cover, cleanup_actions_for, native_set_coverage_mode_none,
-    pipeline_module_rpcs, probe_companion_present,
+    ModuleRpcSpec, anchor_err_to_cover, cleanup_actions_for, map_cleanup_anchor_error,
+    native_set_coverage_mode_none, pipeline_module_rpcs, probe_companion_present,
 };
 use crate::cover::blocking::types::{
     AnchorPolicy, CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter,
@@ -436,21 +436,11 @@ fn teardown_peer<A: Adapter>(
 ) -> Result<(), CoverClientError> {
     ensure_owner_connection(rpc, cs)?;
     if let Some((ref pid, action_count)) = cs.anchor_pid {
-        // Same pre-dispatch minimum as the single-target `end`: a caller
-        // timeout shorter than the companion's reply window can only
-        // expire locally while the peer keeps running actions. The fleet
-        // session has no Drop fallback, so surface the typed too-short
-        // error instead of a local expiry that hides the disposition.
-        let minimum = crate::anchor::min_cleanup_timeout(action_count);
-        if timeout < minimum {
-            return Err(anchor_err_to_cover(
-                AnchorError::<std::io::Error>::CleanupTimeoutTooShort {
-                    action_count,
-                    provided: timeout,
-                    minimum,
-                },
-            ));
-        }
+        // Dispatch regardless of the caller's timeout: this fleet session
+        // has no Drop fallback and `end` consumes the session, so skipping
+        // the dispatch here would leave an anchored peer instrumenting
+        // subsequent loads until disconnect. A short timeout surfaces as
+        // the typed cleanup outcome instead.
         return cleanup_anchor(rpc, adapter, pid, action_count, timeout);
     }
     match cs.resolved_path {
@@ -1007,7 +997,7 @@ fn cleanup_anchor<A: Adapter>(
 /// dispositions; any other shape is `UnexpectedReply`.
 fn decode_cleanup_reply(reply: Term, elapsed: Duration) -> Result<(), CoverClientError> {
     crate::anchor::_decoding::decode_cleanup_anchor::<std::io::Error>(reply, elapsed)
-        .map_err(anchor_err_to_cover)
+        .map_err(map_cleanup_anchor_error)
 }
 
 fn apply_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {

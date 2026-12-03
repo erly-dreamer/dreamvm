@@ -93,6 +93,19 @@ pub enum CoverClientError {
         elapsed: std::time::Duration,
     },
 
+    /// The peer's companion rejected an anchor operation with
+    /// `{error, Reason}` (for example `noproc` when the anchor process
+    /// is already gone). `call` names the companion operation so cleanup
+    /// diagnostics stay specific to cleanup; the original reason term is
+    /// preserved.
+    #[error("companion error in {call}: {{error, {reason:?}}}")]
+    AnchorOperationFailed {
+        /// The companion operation whose reply failed.
+        call: &'static str,
+        /// The `Reason` term from the `{error, Reason}` reply.
+        reason: Box<Term>,
+    },
+
     /// Adapter-level transport failure.
     ///
     /// The typed source is boxed and preserved so callers can downcast or
