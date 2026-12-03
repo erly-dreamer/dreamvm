@@ -255,11 +255,15 @@ impl DistConnection {
     /// probe window are preserved in FIFO order and delivered by the next
     /// `poll`.
     ///
+    /// Success requires the correlated reply body to be exactly the clean
+    /// `erlang:node/0` result (the peer's node name atom).
+    ///
     /// Returns the elapsed round-trip time on success, or:
     /// - `Err(Timeout { HealthCheck })` if no correlated reply arrives
     ///   within `timeout`.
     /// - `Err(HealthCheckMismatch)` if the probe's own reply is a
-    ///   `{badrpc, _}` term (the peer's rex worker failed).
+    ///   `{badrpc, _}` term (the peer's rex worker failed) or any other
+    ///   body that is not the peer's node name.
     /// - `Err(Closed)` if the connection closes during the probe window
     ///   (peer drop, transport failure, or a malformed frame, which the
     ///   driver folds into a closure event); the closure event is re-queued

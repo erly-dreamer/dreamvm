@@ -312,10 +312,10 @@ where
     /// The timeout is a **reply-wait** deadline: it starts once the driver has
     /// admitted the command (`IssueCall` accepted by the bounded channel and
     /// the pending id assigned) and guards only the wait for the reply
-    /// oneshot. Queueing ahead of that admission is not covered, so the
-    /// caller-visible wall-clock duration can exceed `timeout` when the
-    /// driver's command queue is saturated; admission itself is bounded in
-    /// practice because the driver drains its queue every loop iteration.
+    /// oneshot. Queueing ahead of that admission is not covered, and
+    /// admission itself carries no deadline: the channel send and the
+    /// pending-id wait can extend the caller-visible wall-clock duration
+    /// beyond `timeout` when the driver's command queue is saturated.
     pub async fn run_rpc_with_timeout(
         &self,
         envelope: RpcEnvelope,

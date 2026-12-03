@@ -14,6 +14,12 @@ pub struct TickConfig {
     /// How long without inbound data before the peer is declared dead.
     ///
     /// Default: 60 s. Matches OTP's `net_ticktime`.
+    ///
+    /// Admission enforces a floor on the computed cadence: every validated
+    /// route (plaintext connect / bind, TLS connect / bind) rejects a config
+    /// whose `net_ticktime / tick_intensity` is below 1 ms, because integer
+    /// division rounds toward zero and a zero interval would fire a tick on
+    /// every poll slice.
     pub net_ticktime: Duration,
     /// Divisor controlling how often ticks are sent.
     ///
@@ -108,9 +114,9 @@ impl Clone for TickConfig {
 impl TickConfig {
     /// Compute `tick_interval = net_ticktime / tick_intensity`.
     ///
-    /// This mirrors `dist_util.erl`'s formula. A `tick_intensity` of `0` --
-    /// invalid per the connect / bind validation, but constructible directly
-    /// on this public struct -- degenerates to one tick per `net_ticktime`
+    /// This mirrors `dist_util.erl`'s formula. A `tick_intensity` of `0`
+    /// (invalid per the connect / bind validation, but constructible directly
+    /// on this public struct) degenerates to one tick per `net_ticktime`
     /// rather than a divide-by-zero panic; the validated admission routes
     /// reject it before a connection is ever built.
     pub fn tick_interval(&self) -> Duration {
