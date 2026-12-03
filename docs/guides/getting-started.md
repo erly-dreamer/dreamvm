@@ -18,10 +18,10 @@ asynchronously:
   replies with `QuotaDecision::Allowed { remaining }` or
   `QuotaDecision::Exhausted { available }`.
 - `GrantBurstCredits`: an asynchronous **cast** (`handle_cast`) that adds burst
-  credits and returns as soon as the message is queued.
+  credits and returns as soon as the cast is sent.
 
 In BEAM and DREAM terminology, a **call** waits for a typed reply within an
-explicit `Duration` timeout, while a **cast** queues a fire-and-forget update.
+explicit `Duration` timeout, while a **cast** sends a fire-and-forget update.
 
 ## Prerequisites
 

@@ -13,8 +13,9 @@ Elixir, Erlang, or Gleam processes communicate without adapters:
 
 - **Call (`{'$gen_call', From, Msg}`):** a synchronous request that waits up to
   an explicit `Duration` timeout for a typed reply.
-- **Cast (`{'$gen_cast', Msg}`):** an asynchronous fire-and-forget update that
-  returns once the message is queued.
+- **Cast (`{'$gen_cast', Msg}`):** an asynchronous fire-and-forget update.
+  Success means the send completed, not that the message reached a running
+  mailbox: a destination that is gone drops it, as `!` does.
 - **Info (`Msg`):** a plain term sent with no wrapper envelope (used for timers,
   system notices, and raw `!` / `send` messages).
 

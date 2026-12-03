@@ -94,10 +94,13 @@ pub fn hash_batch(payload: Bytes) -> u64 {
 # fn main() {}
 ```
 
-Dirty typed BIFs stage owned inputs off the scheduler thread and park only the
-calling BEAM process until completion. Borrowed `&str`, `&[u8]`, `&mut BifCtx`,
-and `&mut BifEnv` parameters are rejected at compile time on dirty schedules;
-use owned types such as `String`, `Bytes`, or `Vec<u8>` instead.
+Dirty typed BIFs stage owned inputs off the scheduler thread. A real-time VM
+parks only the calling BEAM process until the job completes; in a bare
+native-function environment or a stepped deterministic-simulation VM the job
+runs inline and the caller joins it synchronously. Borrowed `&str`, `&[u8]`,
+`&mut BifCtx`, and `&mut BifEnv` parameters are rejected at compile time on
+dirty schedules; use owned types such as `String`, `Bytes`, or `Vec<u8>`
+instead.
 
 ## Call back into BEAM on the caller's `Pid` (reentrant `#[bif(typed)]`)
 
@@ -341,6 +344,9 @@ fn clamp_non_negative<'call>(
 }
 # fn main() {}
 ```
+
+`BifVal::as_small` in the example above accepts only immediate small integers;
+a boxed bignum yields `None`, and the BIF reports `BadArg` for it.
 
 Untyped `#[bif]` functions always run on normal scheduler threads (the macro
 rejects `schedule = "..."` without `typed`) and must stay bounded.
