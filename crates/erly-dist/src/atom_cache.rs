@@ -123,7 +123,9 @@ pub fn prime_2039_hash(name_bytes: &[u8]) -> usize {
 /// cache (atoms the peer has taught us) independently, matching the
 /// `erts_atom_cache`'s `out_arr` / `in_arr` layout in `external.h:102-107`.
 /// Also owns reusable per-message `tix` and scratch tables so steady-state
-/// header and body packing allocate zero heap collections per message.
+/// header and body packing of flat (non-nested) terms allocates nothing per
+/// message; the explicit parent stacks that walk nested terms still push one
+/// frame per nesting level onto a growable `Vec`.
 #[derive(Debug)]
 pub struct AtomCache {
     /// Inbound table: index = cache slot, value = atom the peer taught us.
@@ -376,7 +378,8 @@ pub struct AtomCacheStats {
 pub enum AtomCacheError {
     /// The decoder ran out of bytes before finishing a distribution header
     /// or per-ref entry.  `position` is the byte offset (from the start of
-    /// the slice passed to `decode_dist_header`) where the short read began;
+    /// the header slice handed to `decode_dist_header_into`, i.e. the
+    /// bytes immediately after the `'D'` tag) where the short read began;
     /// `needed` is how many additional bytes were required at that point.
     Truncated {
         /// Byte offset where the short read began.
@@ -590,7 +593,7 @@ fn encode_ordered_atoms_header(
     cache: &mut AtomCache,
     attab: &mut Vec<Atom>,
     out: &mut Vec<u8>,
-) -> VecOrStackMeta {
+) -> HeaderEntryMeta {
     let mut meta = [(0u16, false); MAX_ENTRIES_PER_MSG];
     let mut meta_len = 0usize;
     let mut long_atoms = false;
@@ -674,18 +677,21 @@ fn encode_ordered_atoms_header(
         }
     }
 
-    VecOrStackMeta {
+    HeaderEntryMeta {
         meta,
         len: meta_len,
     }
 }
 
-struct VecOrStackMeta {
+/// Fixed-capacity per-entry metadata for an encoded distribution header:
+/// the stack-resident `[(cix, is_new)]` classification of each header
+/// entry. Dereferences to the occupied prefix of the fixed array.
+struct HeaderEntryMeta {
     meta: [(u16, bool); MAX_ENTRIES_PER_MSG],
     len: usize,
 }
 
-impl std::ops::Deref for VecOrStackMeta {
+impl std::ops::Deref for HeaderEntryMeta {
     type Target = [(u16, bool)];
 
     fn deref(&self) -> &Self::Target {
@@ -828,39 +834,6 @@ pub(crate) fn decode_dist_header_into<'c>(
 // Atom collection for outbound encoding
 // ---------------------------------------------------------------------------
 
-/// Walk a term tree and collect all atoms into `out`, preserving first-seen
-/// order and deduplicating.
-///
-/// The walk follows every atom-bearing ETF shape that the cache-aware
-/// encoder substitutes, including structured terms such as Pids, Ports,
-/// References, Exports, and NewFuns.
-#[cfg(test)]
-pub fn collect_atoms(term: &erly_etf::Term, out: &mut Vec<Atom>) {
-    if collect_atom_leaf(term, out) {
-        return;
-    }
-
-    let Some(mut active) = begin_atom_compound(term, out) else {
-        return;
-    };
-    let mut parents = Vec::new();
-
-    loop {
-        if let Some(child) = active.next_child() {
-            if !collect_atom_leaf(child, out)
-                && let Some(child_frame) = begin_atom_compound(child, out)
-            {
-                parents.push(active);
-                active = child_frame;
-            }
-        } else if let Some(parent) = parents.pop() {
-            active = parent;
-        } else {
-            return;
-        }
-    }
-}
-
 enum AtomCollectFrame<'a> {
     Tuple {
         elements: &'a [erly_etf::Term],
@@ -959,128 +932,6 @@ fn is_leaf(term: &erly_etf::Term) -> bool {
             | erly_etf::Term::NativeRecord(_)
             | erly_etf::Term::NewFun(_)
     )
-}
-
-#[cfg(test)]
-fn collect_atom_leaf(term: &erly_etf::Term, out: &mut Vec<Atom>) -> bool {
-    match term {
-        erly_etf::Term::Atom(atom) => push_unique_atom(out, atom),
-        erly_etf::Term::Pid(pid) => push_unique_atom(out, pid.node()),
-        erly_etf::Term::Port(port) => push_unique_atom(out, port.node()),
-        erly_etf::Term::Reference(reference) => push_unique_atom(out, reference.node()),
-        erly_etf::Term::Export(export) => {
-            push_unique_atom(out, &export.module);
-            push_unique_atom(out, &export.function);
-        }
-        erly_etf::Term::Tuple(_)
-        | erly_etf::Term::List { .. }
-        | erly_etf::Term::Map(_)
-        | erly_etf::Term::NativeRecord(_)
-        | erly_etf::Term::NewFun(_) => return false,
-        _ => {}
-    }
-    true
-}
-
-#[cfg(test)]
-fn begin_atom_compound<'a>(
-    term: &'a erly_etf::Term,
-    out: &mut Vec<Atom>,
-) -> Option<AtomCollectFrame<'a>> {
-    match term {
-        erly_etf::Term::Tuple(elements) => {
-            if elements.iter().all(is_leaf) {
-                for element in elements {
-                    let was_leaf = collect_atom_leaf(element, out);
-                    debug_assert!(was_leaf);
-                }
-                None
-            } else {
-                Some(AtomCollectFrame::Tuple { elements, next: 0 })
-            }
-        }
-        erly_etf::Term::List { elements, tail } => {
-            if elements.iter().all(is_leaf) && is_leaf(tail) {
-                for element in elements {
-                    let was_leaf = collect_atom_leaf(element, out);
-                    debug_assert!(was_leaf);
-                }
-                let was_leaf = collect_atom_leaf(tail, out);
-                debug_assert!(was_leaf);
-                None
-            } else {
-                Some(AtomCollectFrame::List {
-                    elements,
-                    tail,
-                    next: 0,
-                    tail_visited: false,
-                })
-            }
-        }
-        erly_etf::Term::Map(pairs) => {
-            if pairs
-                .iter()
-                .all(|(key, value)| is_leaf(key) && is_leaf(value))
-            {
-                for (key, value) in pairs {
-                    let key_was_leaf = collect_atom_leaf(key, out);
-                    let value_was_leaf = collect_atom_leaf(value, out);
-                    debug_assert!(key_was_leaf && value_was_leaf);
-                }
-                None
-            } else {
-                Some(AtomCollectFrame::Map {
-                    pairs,
-                    next: 0,
-                    phase: PairPhase::Key,
-                })
-            }
-        }
-        erly_etf::Term::NativeRecord(record) => {
-            for atom in std::iter::once(&record.module)
-                .chain(std::iter::once(&record.name))
-                .chain(record.fields.iter().map(|(field_name, _)| field_name))
-            {
-                push_unique_atom(out, atom);
-            }
-            if record.fields.iter().all(|(_, value)| is_leaf(value)) {
-                for (_, value) in &record.fields {
-                    let was_leaf = collect_atom_leaf(value, out);
-                    debug_assert!(was_leaf);
-                }
-                None
-            } else {
-                Some(AtomCollectFrame::NativeRecord {
-                    fields: &record.fields,
-                    next: 0,
-                })
-            }
-        }
-        erly_etf::Term::NewFun(fun) => {
-            push_unique_atom(out, &fun.module);
-            push_unique_atom(out, fun.pid.node());
-            if fun.free_vars.iter().all(is_leaf) {
-                for free_var in &fun.free_vars {
-                    let was_leaf = collect_atom_leaf(free_var, out);
-                    debug_assert!(was_leaf);
-                }
-                None
-            } else {
-                Some(AtomCollectFrame::NewFun {
-                    free_vars: &fun.free_vars,
-                    next: 0,
-                })
-            }
-        }
-        _ => unreachable!("leaf terms are handled before compound traversal"),
-    }
-}
-
-#[cfg(test)]
-fn push_unique_atom(out: &mut Vec<Atom>, atom: &Atom) {
-    if !out.iter().any(|existing| existing == atom) {
-        out.push(atom.clone());
-    }
 }
 
 fn push_unique_atom_capped(out: &mut Vec<Atom>, table: &mut [u16; DEDUP_TABLE_CAP], atom: &Atom) {
@@ -1778,14 +1629,11 @@ mod tests {
 
     /// When two distinct atoms in the **same** `encode_dist_header` call hash to
     /// the same vacant slot, the second atom must be treated as a cache miss that
-    /// cannot be installed (same as `OutboundLookup::Full`): it is omitted from
-    /// the header and from `attab`, and the body encoder emits it in full.
-    ///
-    /// Without the fix, the classification loop calls `lookup_outbound` for both
-    /// atoms before `teach_outbound` is ever called (teaching is deferred until
-    /// after the loop).  Both calls return `Miss { cix: 1726 }` and both atoms
-    /// are pushed into `entries` with `is_new = true`.  The decoder then sees
-    /// the same slot marked new twice and raises `DuplicateNewEntry`.
+    /// cannot be installed (same as `OutboundLookup::Full`): the per-message
+    /// claim on the slot skips it, so it is omitted from the header and from
+    /// `attab`, and the body encoder emits it in full. Without that claim, the
+    /// header would mark the same slot as a new entry twice and the decoder
+    /// would raise `DuplicateNewEntry`.
     ///
     /// OTP's `insert_acache_map` (external.c:283-295) handles this identically:
     /// it records each atom in a per-message `cix[]` array using the per-slot
@@ -1793,14 +1641,12 @@ mod tests {
     /// finds `iix >= 0` and is silently skipped, falling back to full wire
     /// encoding.
     ///
-    /// This test FAILS before the fix (the round-trip returns `DuplicateNewEntry`)
-    /// and PASSES after (the second atom is omitted from the header; attab has
-    /// one entry, not two; the decoder succeeds).
+    /// The fixture asserts the header omission, the attab contents, and the
+    /// body encoder's full fallback for the colliding atom.
     #[test]
     fn intra_batch_hash_collision_round_trips() {
-        // atom_67 and atom_164 both hash to slot 1726 under prime_2039_hash.
-        // Verified by the brute-force helper below; hardcoded to avoid running
-        // the search on every test invocation.
+        // atom_67 and atom_164 both hash to slot 1726 under prime_2039_hash;
+        // the assertion below re-verifies the precondition on every run.
         let atom_a = Atom::from_utf8(b"atom_67").unwrap();
         let atom_b = Atom::from_utf8(b"atom_164").unwrap();
 
@@ -1852,22 +1698,16 @@ mod tests {
             "attab must contain exactly one atom (atom_a); got: {:?}",
             encoded.attab
         );
-    }
 
-    /// Brute-force helper used to discover the collision pair above.
-    /// Not run as a test (no `#[test]`); kept here for documentation.
-    #[allow(dead_code)]
-    fn find_collision_pair() -> Option<(String, String, usize)> {
-        let mut slots: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
-        for i in 0u32..10_000 {
-            let name = format!("atom_{}", i);
-            let slot = prime_2039_hash(name.as_bytes());
-            if let Some(prev) = slots.get(&slot) {
-                return Some((prev.clone(), name, slot));
-            }
-            slots.insert(slot, name);
-        }
-        None
+        // The body encoder must emit atom_b in full: encoding a term that
+        // holds atom_b against the header's attab (which excludes atom_b)
+        // must produce the same bytes as encoding it with no cache refs.
+        let body_term = Term::Tuple(vec![Term::Atom(atom_b.clone())]);
+        assert_eq!(
+            encode_term_with_refs(&body_term, &encoded.attab),
+            encode_term_with_refs(&body_term, &[]),
+            "colliding atom must be encoded in full, not as a cache ref"
+        );
     }
 
     #[test]
@@ -1932,7 +1772,8 @@ mod tests {
         ]);
 
         let mut collected = Vec::new();
-        collect_atoms(&term, &mut collected);
+        let mut dedup = [u16::MAX; DEDUP_TABLE_CAP];
+        collect_atoms_capped(&term, &mut collected, &mut dedup);
         assert_eq!(collected, atoms);
 
         let encoded = encode_term_with_refs(&term, &collected);
@@ -2148,12 +1989,13 @@ mod tests {
     }
 
     #[test]
-    fn million_element_flat_tuple_uses_the_width_constant_fast_path() {
+    fn million_element_flat_tuple_encodes_as_large_tuple_ext() {
         let element_count = 1_000_000usize;
         let term = Term::Tuple(vec![Term::SmallInteger(7); element_count]);
 
         let mut atoms = Vec::new();
-        collect_atoms(&term, &mut atoms);
+        let mut dedup = [u16::MAX; DEDUP_TABLE_CAP];
+        collect_atoms_capped(&term, &mut atoms, &mut dedup);
         assert!(atoms.is_empty());
 
         let encoded = encode_term_with_refs(&term, &[]);
@@ -2200,15 +2042,23 @@ mod tests {
         ]);
 
         let mut atoms = Vec::new();
-        collect_atoms(&term, &mut atoms);
+        let mut dedup = [u16::MAX; DEDUP_TABLE_CAP];
+        collect_atoms_capped(&term, &mut atoms, &mut dedup);
 
         assert_eq!(atoms, vec![node, module, function, free]);
 
         let encoded = encode_term_with_refs(&term, &atoms);
-        let atom_cache_ref_tags = encoded.iter().filter(|&&byte| byte == 82u8).count();
-        assert_eq!(
-            atom_cache_ref_tags, 8,
-            "Pid, Port, Reference, Export, and NewFun atom fields must use cache refs"
+        // Structural proof, not a byte scan: a plain decoder has no
+        // ATOM_CACHE_REF tag, so it must reject the encoding; the
+        // cache-resolving decoder must fail without table entries to
+        // resolve and reproduce the term from the full table.
+        assert!(
+            erly_etf::decode_term(&encoded).is_err(),
+            "encoding must contain ATOM_CACHE_REF tags, which plain ETF decoding rejects"
+        );
+        assert!(
+            erly_etf::decode_term_resolving_cache_refs(&encoded, &[]).is_err(),
+            "cache refs must require the translation table to resolve"
         );
 
         let (decoded, rest) = erly_etf::decode_term_resolving_cache_refs(&encoded, &atoms).unwrap();
