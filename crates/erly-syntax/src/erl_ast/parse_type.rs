@@ -140,6 +140,7 @@ pub fn parse_type_constraint(term: &Term) -> Result<TypeConstraint, ParseError> 
     if args_list.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: args_list.len(),
             form: "constraint_args",
         });
@@ -151,6 +152,7 @@ pub fn parse_type_constraint(term: &Term) -> Result<TypeConstraint, ParseError> 
     if var_type_list.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: var_type_list.len(),
             form: "is_subtype_args",
         });
@@ -307,6 +309,7 @@ fn parse_type_op(term: &Term) -> Result<TypeExpr, ParseError> {
     }
     Err(ParseError::WrongArity {
         expected: 4,
+        expected_alt: None,
         got: elems.len(),
         form: "op",
     })
@@ -481,6 +484,7 @@ fn parse_ann_type(term: &Term) -> Result<TypeExpr, ParseError> {
     if pair.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: pair.len(),
             form: "ann_type_pair",
         });
@@ -512,6 +516,7 @@ fn parse_remote_type(term: &Term) -> Result<TypeExpr, ParseError> {
     if components.len() != 3 {
         return Err(ParseError::WrongArity {
             expected: 3,
+            expected_alt: None,
             got: components.len(),
             form: "remote_type_components",
         });
@@ -621,6 +626,7 @@ fn parse_type_range(term: &Term) -> Result<TypeExpr, ParseError> {
     if args.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: args.len(),
             form: "range",
         });
@@ -668,6 +674,7 @@ fn parse_type_binary(term: &Term) -> Result<TypeExpr, ParseError> {
         }
         n => Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: n,
             form: "binary",
         }),
@@ -800,6 +807,7 @@ fn parse_map_type_entry(term: &Term) -> Result<MapTypeEntry, ParseError> {
     if kv_terms.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: kv_terms.len(),
             form: "map_field_entry_args",
         });
@@ -857,6 +865,7 @@ fn parse_type_record_name(term: &Term) -> Result<TypeRecordName, ParseError> {
             if parts.len() != 2 {
                 return Err(ParseError::WrongArity {
                     expected: 2,
+                    expected_alt: None,
                     got: parts.len(),
                     form: "record_name",
                 });
@@ -885,6 +894,7 @@ fn parse_record_field_type(term: &Term) -> Result<MapTypeEntry, ParseError> {
     if kv_terms.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: kv_terms.len(),
             form: "field_type_args",
         });
@@ -929,6 +939,7 @@ fn parse_type_list_proper(term: &Term) -> Result<TypeExpr, ParseError> {
     } else {
         return Err(ParseError::WrongArity {
             expected: 1,
+            expected_alt: None,
             got: args.len(),
             form: "list",
         });
@@ -948,6 +959,7 @@ fn parse_type_nil(term: &Term) -> Result<TypeExpr, ParseError> {
     if !args.is_empty() {
         return Err(ParseError::WrongArity {
             expected: 0,
+            expected_alt: None,
             got: args.len(),
             form: "nil",
         });
@@ -971,6 +983,7 @@ fn parse_type_nonempty_list(term: &Term) -> Result<TypeExpr, ParseError> {
     if args.len() != 1 {
         return Err(ParseError::WrongArity {
             expected: 1,
+            expected_alt: None,
             got: args.len(),
             form: "nonempty_list",
         });
@@ -1015,6 +1028,7 @@ fn parse_type_fun(term: &Term) -> Result<TypeExpr, ParseError> {
         other => {
             return Err(ParseError::WrongArity {
                 expected: 2,
+                expected_alt: None,
                 got: other,
                 form: "fun_type_body",
             });
@@ -1076,6 +1090,7 @@ fn parse_bounded_fun(term: &Term) -> Result<FunctionType, ParseError> {
     if body.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: body.len(),
             form: "bounded_fun",
         });
@@ -1126,6 +1141,7 @@ fn parse_fixed_fun_term(
     if body.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: body.len(),
             form: "fun_fixed",
         });
@@ -1162,6 +1178,7 @@ fn untagged<'a>(
             if elems.len() != total_arity {
                 return Err(ParseError::WrongArity {
                     expected: total_arity,
+                    expected_alt: None,
                     got: elems.len(),
                     form,
                 });
@@ -1183,6 +1200,7 @@ fn tuple_elements<'a>(
         Term::Tuple(elems) if elems.len() == expected_arity => Ok(elems),
         Term::Tuple(elems) => Err(ParseError::WrongArity {
             expected: expected_arity,
+            expected_alt: None,
             got: elems.len(),
             form,
         }),

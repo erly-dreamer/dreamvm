@@ -53,6 +53,9 @@ pub enum ParseError {
     WrongArity {
         /// Expected tuple arity.
         expected: usize,
+        /// A second accepted arity, when the form admits two shapes
+        /// (e.g. a spec name may be a local 2-tuple or a remote 3-tuple).
+        expected_alt: Option<usize>,
         /// Actual tuple arity.
         got: usize,
         /// Form / expression / type tag the tuple claimed.
@@ -259,9 +262,13 @@ impl fmt::Display for ParseError {
             }
             ParseError::WrongArity {
                 expected,
+                expected_alt,
                 got,
                 form,
-            } => write!(f, "{form}: expected arity {expected}, got {got}"),
+            } => match expected_alt {
+                Some(alt) => write!(f, "{form}: expected arity {expected} or {alt}, got {got}"),
+                None => write!(f, "{form}: expected arity {expected}, got {got}"),
+            },
             ParseError::UnknownFormTag { tag } => write!(f, "unknown form tag `{tag}`"),
             ParseError::UnknownExpressionTag { tag } => {
                 write!(f, "unknown expression tag `{tag}`")

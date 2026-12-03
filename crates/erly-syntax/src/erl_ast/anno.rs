@@ -24,6 +24,11 @@ pub struct Anno {
     /// File path when the annotation diverges from the enclosing
     /// module's `-file` (re-set by `-file` directives or `-include`
     /// boundaries).
+    ///
+    /// OTP's filename domain admits binaries of arbitrary bytes
+    /// (`file:name_all()`); this field is a UTF-8 `str`, so the reader
+    /// rejects a non-UTF-8 filename binary with a typed error instead of
+    /// storing a lossy path.
     pub file: Option<Arc<str>>,
     /// Compiler-generated form marker.
     pub generated: bool,

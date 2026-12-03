@@ -374,6 +374,7 @@ fn parse_map_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 3,
+            expected_alt: None,
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -540,6 +541,7 @@ fn parse_record_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 4,
+            expected_alt: None,
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -620,6 +622,7 @@ fn parse_op_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 4,
+            expected_alt: None,
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -781,6 +784,7 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other_len => Err(ParseError::WrongArity {
             expected: 3,
+            expected_alt: None,
             got: other_len,
             form: "fun_body",
         }),
@@ -865,6 +869,7 @@ fn parse_receive_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 3,
+            expected_alt: None,
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -964,6 +969,7 @@ fn parse_maybe_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 3,
+            expected_alt: None,
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -1214,6 +1220,7 @@ fn untagged(
             if elems.len() != total_arity {
                 return Err(ParseError::WrongArity {
                     expected: total_arity,
+                    expected_alt: None,
                     got: elems.len(),
                     form,
                 });

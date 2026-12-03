@@ -335,6 +335,7 @@ fn record_field_inner_tuple_wrong_arity_gives_wrong_arity() {
     match parse_form(term) {
         Err(ParseError::WrongArity {
             expected: 3,
+            expected_alt: None,
             got: 2,
             form: "record_field",
         }) => {}
@@ -566,6 +567,7 @@ fn callback_with_remote_name_spec_error() {
     match parse_form(term) {
         Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: 3,
             form: "callback_name_spec",
         }) => {}
@@ -585,10 +587,13 @@ fn spec_name_spec_wrong_arity_error() {
     let value = tuple(vec![name_spec, list(vec![ft])]);
     let term = attribute(anno(1), "spec", value);
     match parse_form(term) {
-        Err(ParseError::WrongArity {
-            form: "spec_name (local 2-tuple or remote 3-tuple)",
-            ..
-        }) => {}
+        Err(err @ ParseError::WrongArity { .. }) => {
+            assert_eq!(
+                err.to_string(),
+                "spec_name: expected arity 2 or 3, got 1",
+                "the width diagnostic must name both accepted spec name shapes"
+            );
+        }
         other => panic!("expected WrongArity for 1-element spec name_spec, got {other:?}"),
     }
 }

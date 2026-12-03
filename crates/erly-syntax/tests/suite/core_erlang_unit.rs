@@ -1623,7 +1623,7 @@ fn binary_segment_with_wrong_tag_is_rejected() {
         atom_term("c_apply"),
         nil(),
         c_var_atom("V"),
-        proper_list(vec![c_var_atom("S")]),
+        c_var_atom("S"),
         c_var_atom("U"),
         c_var_atom("T"),
         c_var_atom("F"),

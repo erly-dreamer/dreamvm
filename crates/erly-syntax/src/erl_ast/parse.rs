@@ -303,6 +303,7 @@ fn parse_function_form(term: Term) -> Result<Form, ParseError> {
         if clause.patterns.len() != arity as usize {
             return Err(ParseError::WrongArity {
                 expected: arity as usize,
+                expected_alt: None,
                 got: clause.patterns.len(),
                 form: "function_clause",
             });
@@ -445,6 +446,7 @@ fn parse_record_field_inner(
         // A tuple, but the wrong number of elements.
         Term::Tuple(e) => Err(ParseError::WrongArity {
             expected: 3,
+            expected_alt: None,
             got: e.len(),
             form: "record_field",
         }),
@@ -557,6 +559,7 @@ fn parse_spec_or_callback(
             if is_callback {
                 return Err(ParseError::WrongArity {
                     expected: 2,
+                    expected_alt: None,
                     got: 3,
                     form: "callback_name_spec",
                 });
@@ -575,12 +578,9 @@ fn parse_spec_or_callback(
             return Err(match other {
                 Term::Tuple(e) => ParseError::WrongArity {
                     expected: 2,
+                    expected_alt: if is_callback { None } else { Some(3) },
                     got: e.len(),
-                    form: if is_callback {
-                        "callback_name (local 2-tuple)"
-                    } else {
-                        "spec_name (local 2-tuple or remote 3-tuple)"
-                    },
+                    form: name_label,
                 },
                 _ => ParseError::ExpectedTuple {
                     got: describe(other),

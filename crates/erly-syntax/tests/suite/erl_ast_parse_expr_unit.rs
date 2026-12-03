@@ -1833,6 +1833,7 @@ fn error_clause_wrong_arity() {
     match parse_clause(term) {
         Err(ParseError::WrongArity {
             expected: 5,
+            expected_alt: None,
             got: 3,
             form: "clause",
         }) => {}

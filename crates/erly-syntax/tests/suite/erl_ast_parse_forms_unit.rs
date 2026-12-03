@@ -237,6 +237,24 @@ fn anno_repeated_location_keeps_the_first() {
 }
 
 #[test]
+fn anno_repeated_location_validates_every_entry() {
+    // OTP validates each entry (is_anno2/2) while keyfind selects the
+    // first, so a malformed later location is an error even though the
+    // first would have won.
+    let loc = tuple(vec![small_int(4), small_int(9)]);
+    let anno_term = list(vec![
+        tuple(vec![term_atom("location"), loc]),
+        tuple(vec![term_atom("location"), term_atom("bad")]),
+    ]);
+    match parse_form(attribute(anno_term, "module", term_atom("m"))) {
+        Err(ParseError::BadAnnotation {
+            source: AnnoError::BadProperty { key: "location" },
+        }) => {}
+        other => panic!("expected BadAnnotation(BadProperty(location)), got {other:?}"),
+    }
+}
+
+#[test]
 fn anno_text_rejects_binary_carrier() {
     // OTP's text domain is a charlist only (is_anno2/2 -> is_string/1);
     // a binary is not valid token text.
@@ -275,8 +293,10 @@ fn anno_file_binary_must_be_utf8() {
         tuple(vec![term_atom("file"), Term::Binary(vec![0xFF])]),
     ]);
     match parse_form(attribute(bad, "module", term_atom("m"))) {
-        Err(ParseError::ExpectedString { got: _ }) => {}
-        other => panic!("expected ExpectedString, got {other:?}"),
+        Err(ParseError::BadAnnotation {
+            source: AnnoError::BadProperty { key: "file" },
+        }) => {}
+        other => panic!("expected BadAnnotation(BadProperty(file)), got {other:?}"),
     }
 }
 
@@ -693,6 +713,7 @@ fn attribute_wrong_arity() {
     match parse_form(bad) {
         Err(ParseError::WrongArity {
             expected: 4,
+            expected_alt: None,
             got: 3,
             form: "attribute",
         }) => {}
@@ -903,6 +924,7 @@ fn function_form_rejects_clause_arity_mismatch() {
     match parse_form(form_term) {
         Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: 1,
             form: "function_clause",
         }) => {}
@@ -933,10 +955,31 @@ fn callback_container_error_labels_callback() {
     match parse_form(form_term) {
         Err(ParseError::WrongArity {
             expected: 2,
+            expected_alt: None,
             got: 3,
             form: "callback",
         }) => {}
         other => panic!("expected WrongArity(2, 3, callback), got {other:?}"),
+    }
+}
+
+#[test]
+fn spec_name_four_tuple_diagnostic_names_both_widths() {
+    // A 4-tuple name spec fits neither accepted width; the rendered
+    // diagnostic must say both.
+    let name_spec = tuple(vec![
+        term_atom("m"),
+        term_atom("f"),
+        small_int(1),
+        term_atom("extra"),
+    ]);
+    let value = tuple(vec![name_spec, list(vec![])]);
+    let form_term = attribute(small_int(1), "spec", value);
+    match parse_form(form_term) {
+        Err(err @ ParseError::WrongArity { .. }) => {
+            assert_eq!(err.to_string(), "spec_name: expected arity 2 or 3, got 4");
+        }
+        other => panic!("expected WrongArity, got {other:?}"),
     }
 }
 
