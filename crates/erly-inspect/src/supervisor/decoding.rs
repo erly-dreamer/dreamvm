@@ -309,21 +309,31 @@ pub fn parse_count_children_reply(
             "workers" => "workers",
             _ => continue,
         };
+        // First occurrence wins (OTP's proplist lookup convention selects
+        // the first matching property), and a filled slot is skipped
+        // BEFORE the duplicate's value is decoded: a later row with an
+        // invalid value must not fail a reply whose counter was already
+        // decoded.
+        let slot_filled = match key {
+            "specs" => specs.is_some(),
+            "active" => active.is_some(),
+            "supervisors" => supervisors.is_some(),
+            _ => workers.is_some(),
+        };
+        if slot_filled {
+            continue;
+        }
         let value =
             extract_nonneg_int(value_term).ok_or_else(|| SupervisorError::MalformedCountValue {
                 call,
                 key,
                 got: describe_term(value_term),
             })?;
-        // First occurrence wins: OTP's proplist lookup convention selects
-        // the first matching property, so a repeated counter does not
-        // overwrite the value already decoded.
         match key {
-            "specs" if specs.is_none() => specs = Some(value),
-            "active" if active.is_none() => active = Some(value),
-            "supervisors" if supervisors.is_none() => supervisors = Some(value),
-            "workers" if workers.is_none() => workers = Some(value),
-            _ => {}
+            "specs" => specs = Some(value),
+            "active" => active = Some(value),
+            "supervisors" => supervisors = Some(value),
+            _ => workers = Some(value),
         }
     }
 

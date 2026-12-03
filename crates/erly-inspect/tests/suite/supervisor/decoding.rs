@@ -445,11 +445,12 @@ fn count_children_unknown_extra_key_tolerated() {
 
 #[test]
 fn count_children_repeated_key_keeps_first_value() {
-    // First occurrence wins per OTP's proplist lookup convention; a later
-    // row does not overwrite the decoded counter.
+    // First occurrence wins per OTP's proplist lookup convention, and the
+    // filled slot is skipped before the duplicate's value is decoded: a
+    // later row with a non-integer value must not fail the reply.
     let reply = proper_list(vec![
         count_pair("specs", 3),
-        count_pair("specs", 9),
+        Term::Tuple(vec![atom_term("specs"), atom_term("junk")]),
         count_pair("active", 2),
         count_pair("supervisors", 1),
         count_pair("workers", 2),

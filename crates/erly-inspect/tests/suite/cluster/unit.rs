@@ -1002,15 +1002,20 @@ fn count_children_ignores_unknown_key_with_non_integer_value() {
 
 #[test]
 fn count_children_repeated_counter_keeps_first_value() {
-    // A repeated recognized counter keeps its first occurrence, matching
-    // OTP's proplist lookup convention; later rows do not overwrite it.
+    // A repeated recognized counter keeps its first occurrence (OTP's
+    // proplist lookup convention), and the filled slot is skipped before
+    // the duplicate's value is validated: a later {specs, junk} row must
+    // not fail a reply whose counter was already decoded.
     let mut rpc = test_rpc();
     let root = SupervisorRef::Name(Atom::known("kernel_sup"));
     let (_, _, parser) =
         erly_inspect::cluster::app::count_children(&mut rpc, root).expect("count_children");
     let reply = make_list(vec![
         tuple2(Term::Atom(Atom::known("specs")), int(4)),
-        tuple2(Term::Atom(Atom::known("specs")), int(9)),
+        tuple2(
+            Term::Atom(Atom::known("specs")),
+            Term::Atom(Atom::known("junk")),
+        ),
         tuple2(Term::Atom(Atom::known("active")), int(3)),
         tuple2(Term::Atom(Atom::known("supervisors")), int(1)),
         tuple2(Term::Atom(Atom::known("workers")), int(2)),
