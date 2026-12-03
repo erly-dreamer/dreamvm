@@ -845,7 +845,18 @@ fn connect_tracer_stream(
     // host to localhost on failure, since on remote-node deployments
     // that would mask a misconfiguration by connecting to a
     // potentially-unrelated local port.
-    let stream = TcpStream::connect((host, port)).map_err(TraceClientError::TracerListen)?;
+    //
+    // The TCP connect itself is bounded by the same read timeout the
+    // caller configured for the stream: an unresponsive peer must not
+    // stall setup far past the caller's stream budget. `None` keeps the
+    // OS default connect timeout (reads stay unbounded in that case too).
+    // DNS resolution in `to_socket_addrs` stays outside this bound, same
+    // as with a plain `TcpStream::connect((host, port))`.
+    let stream = match read_timeout {
+        Some(bound) => crate::tracer_client::connect_with_timeout((host, port), bound),
+        None => TcpStream::connect((host, port)),
+    }
+    .map_err(TraceClientError::TracerListen)?;
     configure_read_timeout(&stream, read_timeout).map_err(TraceClientError::TracerListen)?;
     Ok(BufReader::new(stream))
 }
@@ -977,6 +988,21 @@ mod tests {
         assert_eq!(
             stream.get_ref().read_timeout().expect("read timeout"),
             read_timeout
+        );
+    }
+
+    #[test]
+    fn tracer_stream_refused_connection_maps_to_tracer_listen() {
+        // A closed localhost port fails fast; the typed error mapping must
+        // survive the bounded-connect path (resolve + connect_timeout).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("listener address").port();
+        drop(listener);
+        let err = connect_tracer_stream("127.0.0.1", port, Some(Duration::from_millis(250)))
+            .expect_err("refused connect must error");
+        assert!(
+            matches!(err, TraceClientError::TracerListen(_)),
+            "expected TracerListen, got {err:?}"
         );
     }
 

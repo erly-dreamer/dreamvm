@@ -286,7 +286,13 @@ impl TracerClientBuilder {
     }
 }
 
-fn connect_with_timeout<A: ToSocketAddrs>(addr: A, timeout: Duration) -> io::Result<TcpStream> {
+/// Connect to `addr`, trying every resolved address with `timeout` applied
+/// to each attempt. Shared by the trace session setup paths, which bound
+/// the tracer-stream connect by the caller's read timeout.
+pub(crate) fn connect_with_timeout<A: ToSocketAddrs>(
+    addr: A,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
     let mut last_error = None;
     for addr in addr.to_socket_addrs()? {
         match TcpStream::connect_timeout(&addr, timeout) {

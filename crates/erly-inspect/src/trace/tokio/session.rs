@@ -762,8 +762,17 @@ async fn connect_tracer_stream(
 ) -> Result<TraceStream, TraceTokioClientError> {
     let host = host.to_owned();
     tokio::task::spawn_blocking(move || {
-        let stream = TcpStream::connect((host.as_str(), port))
-            .map_err(TraceTokioClientError::TracerListen)?;
+        // Same connect-bound contract as the blocking sibling: the TCP
+        // connect is bounded by the caller's read timeout when one is
+        // configured; `None` keeps the OS default. DNS resolution stays
+        // outside that bound.
+        let stream = match read_timeout {
+            Some(bound) => {
+                crate::tracer_client::connect_with_timeout((host.as_str(), port), bound)
+            }
+            None => TcpStream::connect((host.as_str(), port)),
+        }
+        .map_err(TraceTokioClientError::TracerListen)?;
         configure_read_timeout(&stream, read_timeout)
             .map_err(TraceTokioClientError::TracerListen)?;
         Ok(BufReader::new(stream))
