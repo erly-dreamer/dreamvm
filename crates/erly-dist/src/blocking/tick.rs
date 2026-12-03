@@ -108,9 +108,13 @@ impl Clone for TickConfig {
 impl TickConfig {
     /// Compute `tick_interval = net_ticktime / tick_intensity`.
     ///
-    /// This mirrors `dist_util.erl`'s formula.
+    /// This mirrors `dist_util.erl`'s formula. A `tick_intensity` of `0` --
+    /// invalid per the connect / bind validation, but constructible directly
+    /// on this public struct -- degenerates to one tick per `net_ticktime`
+    /// rather than a divide-by-zero panic; the validated admission routes
+    /// reject it before a connection is ever built.
     pub fn tick_interval(&self) -> Duration {
-        self.net_ticktime / self.tick_intensity
+        self.net_ticktime / self.tick_intensity.max(1)
     }
 
     /// Return the current instant per the configured clock source.
@@ -119,5 +123,23 @@ impl TickConfig {
             .as_ref()
             .map(|c| c.now())
             .unwrap_or_else(Instant::now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `tick_interval` divides by a `tick_intensity` of `0` without panicking:
+    /// the invalid divisor (rejected by the connect / bind validation, but
+    /// constructible directly on this public struct) degenerates to one tick
+    /// per `net_ticktime`.
+    #[test]
+    fn tick_interval_with_zero_intensity_degenerates_to_net_ticktime() {
+        let tick = TickConfig {
+            tick_intensity: 0,
+            ..Default::default()
+        };
+        assert_eq!(tick.tick_interval(), tick.net_ticktime);
     }
 }

@@ -117,6 +117,15 @@ impl ConnectOptions {
                 reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
             });
         }
+        // Integer division rounds toward zero, so a tiny `net_ticktime`
+        // computes a zero interval, which would fire a tick on every poll
+        // slice. Same 1ms floor as `BlockingDistState::set_net_ticktime`.
+        if self.tick.tick_interval() < Duration::from_millis(1) {
+            return Err(DistBlockingError::InvalidTickConfig {
+                reason: "net_ticktime / tick_intensity must be at least 1ms; \
+                         increase net_ticktime or decrease tick_intensity",
+            });
+        }
         let warn = self.tick.backpressure_warn_pct;
         let recover = self.tick.backpressure_recover_pct;
         if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
@@ -251,6 +260,15 @@ impl AcceptOptions {
         if !(4..=1000).contains(&intensity) {
             return Err(DistBlockingError::InvalidTickConfig {
                 reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
+            });
+        }
+        // Integer division rounds toward zero, so a tiny `net_ticktime`
+        // computes a zero interval, which would fire a tick on every poll
+        // slice. Same 1ms floor as `BlockingDistState::set_net_ticktime`.
+        if self.tick.tick_interval() < Duration::from_millis(1) {
+            return Err(DistBlockingError::InvalidTickConfig {
+                reason: "net_ticktime / tick_intensity must be at least 1ms; \
+                         increase net_ticktime or decrease tick_intensity",
             });
         }
         let warn = self.tick.backpressure_warn_pct;

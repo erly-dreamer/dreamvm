@@ -1008,9 +1008,13 @@ fn error_handshake_read_timeout() {
 }
 
 /// InvalidTickConfig when tick_intensity is out of range.
+///
+/// Validation runs before dialing (`connect_at` validates first), so the
+/// test needs no listener: an unrouted loopback address keeps it from
+/// starting an accept thread this error path would never connect to.
 #[test]
 fn error_invalid_tick_config() {
-    let (addr, _handle) = spawn_success_harness();
+    let addr: SocketAddr = "127.0.0.1:1".parse().expect("valid socket addr");
     let opts = ConnectOptions {
         address: Some(addr.ip()),
         tick: TickConfig {
@@ -1025,6 +1029,36 @@ fn error_invalid_tick_config() {
         matches!(err, DistBlockingError::InvalidTickConfig { .. }),
         "expected InvalidTickConfig, got: {err}"
     );
+}
+
+/// InvalidTickConfig when `net_ticktime / tick_intensity` computes a zero
+/// tick interval: a zero `net_ticktime`, or one so small the integer
+/// division truncates to zero (which would fire a tick every poll slice).
+#[test]
+fn error_zero_tick_interval_config() {
+    let addr: SocketAddr = "127.0.0.1:1".parse().expect("valid socket addr");
+    for tick in [
+        TickConfig {
+            net_ticktime: Duration::ZERO,
+            ..Default::default()
+        },
+        TickConfig {
+            net_ticktime: Duration::from_nanos(1),
+            ..Default::default()
+        },
+    ] {
+        let opts = ConnectOptions {
+            address: Some(addr.ip()),
+            tick,
+            ..Default::default()
+        };
+        let err = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts)
+            .expect_err("a zero tick interval must fail with InvalidTickConfig");
+        assert!(
+            matches!(err, DistBlockingError::InvalidTickConfig { .. }),
+            "expected InvalidTickConfig, got: {err}"
+        );
+    }
 }
 
 /// WriteBufferFull Display and Error impls.
