@@ -41,8 +41,8 @@ fn check_badrpc<E: std::error::Error + 'static>(
 /// Decode the reply from `erly_companion:version/0`.
 ///
 /// Expected shape: a non-negative integer that fits in `u32`. The shared
-/// checked conversion accepts every integer wire variant -- small integer,
-/// boxed integer, and bigint -- whose value is representable; negative or
+/// checked conversion accepts every integer wire variant (small integer,
+/// boxed integer, bigint) whose value is representable; negative or
 /// out-of-range integers and any other shape are `UnexpectedReply`.
 pub fn decode_version<E: std::error::Error + 'static>(reply: Term) -> Result<u32, AnchorError<E>> {
     check_badrpc(&reply, "erly_companion:version")?;

@@ -104,8 +104,8 @@ impl<'a, A: Adapter> CoverageWatcher<'a, A> {
         &mut self,
         timeout: Duration,
     ) -> Result<CoverageSnapshot, CoverClientError> {
-        let now = Instant::now();
-        if let Some(wait) = wait_before_next_tick(self.last_tick, self.interval, timeout, now) {
+        let wait = wait_for_next_tick(self.last_tick.elapsed(), self.interval, timeout);
+        if !wait.is_zero() {
             std::thread::sleep(wait);
         }
         self.last_tick = Instant::now();
@@ -119,60 +119,62 @@ impl<'a, A: Adapter> CoverageWatcher<'a, A> {
     }
 }
 
-/// How long to sleep before the next interval tick, or `None` when the tick
-/// is already due. An interval extending beyond `Instant`'s representable
-/// range never arrives, so it counts as due rather than panicking on the
-/// addition.
-fn wait_before_next_tick(
-    last_tick: Instant,
-    interval: Duration,
-    timeout: Duration,
-    now: Instant,
-) -> Option<Duration> {
-    let next_tick = last_tick.checked_add(interval)?;
-    if now < next_tick {
-        Some((next_tick - now).min(timeout))
-    } else {
-        None
-    }
+/// How long to sleep before the next interval tick: the interval's
+/// remainder after `elapsed`, clamped to `timeout`. Computed with
+/// saturating subtraction so an interval beyond `Duration`'s useful range
+/// (or any huge value) simply waits the full clamp instead of panicking
+/// on an `Instant` addition.
+fn wait_for_next_tick(elapsed: Duration, interval: Duration, timeout: Duration) -> Duration {
+    interval.saturating_sub(elapsed).min(timeout)
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::wait_before_next_tick;
+    use super::wait_for_next_tick;
 
     #[test]
-    fn interval_beyond_instant_range_is_due_now() {
-        // An interval whose addition would leave Instant's representable
-        // range never arrives: the watcher treats the tick as due instead
-        // of panicking on the arithmetic.
-        let now = std::time::Instant::now();
-        let huge = Duration::from_secs(u64::MAX);
+    fn huge_interval_waits_the_full_timeout() {
+        // An interval whose Instant addition would overflow still waits
+        // the documented clamp: the tick is far in the future, not due.
         assert_eq!(
-            wait_before_next_tick(now, huge, Duration::from_secs(1), now),
-            None
+            wait_for_next_tick(
+                Duration::ZERO,
+                Duration::from_secs(u64::MAX),
+                Duration::from_secs(1)
+            ),
+            Duration::from_secs(1)
         );
     }
 
     #[test]
     fn pending_interval_waits_up_to_timeout() {
-        let now = std::time::Instant::now();
-        let wait =
-            wait_before_next_tick(now, Duration::from_millis(50), Duration::from_secs(5), now)
-                .expect("a pending tick waits");
-        assert!(wait <= Duration::from_millis(50));
-
-        // A tick due now, or a timeout shorter than the remaining interval,
-        // clamps to the timeout.
+        // A pending tick waits its remainder, clamped to the timeout.
         assert_eq!(
-            wait_before_next_tick(now, Duration::ZERO, Duration::from_secs(5), now),
-            None
+            wait_for_next_tick(
+                Duration::ZERO,
+                Duration::from_millis(50),
+                Duration::from_secs(5)
+            ),
+            Duration::from_millis(50)
         );
         assert_eq!(
-            wait_before_next_tick(now, Duration::from_secs(60), Duration::from_millis(10), now),
-            Some(Duration::from_millis(10))
+            wait_for_next_tick(
+                Duration::ZERO,
+                Duration::from_secs(60),
+                Duration::from_millis(10)
+            ),
+            Duration::from_millis(10)
+        );
+        // A tick due now (or an elapsed past the interval) does not wait.
+        assert_eq!(
+            wait_for_next_tick(
+                Duration::from_secs(60),
+                Duration::from_secs(50),
+                Duration::from_secs(5)
+            ),
+            Duration::ZERO
         );
     }
 }

@@ -14,6 +14,10 @@ use erly_inspect::cover::blocking::{
 use erly_symbols::{Atom, Pid, Ref};
 
 const TIMEOUT: Duration = Duration::from_millis(200);
+/// Sized for the companion's action-scaled `cleanup_anchor` reply window:
+/// `end` rejects shorter timeouts before dispatch, so anchored-end tests
+/// pass a generous value (mirroring the anchor suite's convention).
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn a(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
@@ -465,7 +469,10 @@ fn end_sends_final_snapshot_and_cleanup_anchor() {
 
     let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
 
-    let _snap = session.end(TIMEOUT).expect("end");
+    // Sized for the companion's action-scaled cleanup reply window: a
+    // shorter timeout is rejected before dispatch (the peer could not
+    // answer in time and Drop would re-dispatch the same cleanup).
+    let _snap = session.end(CLEANUP_TIMEOUT).expect("end");
 
     let msgs = sent.lock().unwrap();
     // 7 begin + 1 get_coverage + 1 cleanup_anchor
@@ -596,7 +603,8 @@ fn anchor_pid_stashed_flows_to_cleanup_on_end() {
     };
 
     let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
-    session.end(TIMEOUT).expect("end");
+    // Sized for the companion's action-scaled cleanup reply window.
+    session.end(CLEANUP_TIMEOUT).expect("end");
 
     let msgs = sent.lock().unwrap();
     // Verify cleanup_anchor was actually sent (anchor_pid flowed through)
@@ -1540,5 +1548,144 @@ fn drop_unanchored_native_session_dispatches_mode_reset() {
         extract_args(&msgs[3]),
         vec![Term::Atom(a("none"))],
         "the drop must reset the peer's default coverage mode to none"
+    );
+    // The fire-and-forget correlation is retired; nobody polls it.
+    drop(msgs);
+    assert_eq!(
+        rpc._test_pending_count(),
+        0,
+        "the Drop dispatch must cancel its registration"
+    );
+}
+
+/// `end` with a timeout shorter than the companion's action-scaled cleanup
+/// window is rejected before dispatch: the peer could not answer in time,
+/// so a synchronous send would expire locally and `Drop` would re-dispatch
+/// the same cleanup. The error leaves the `Drop` fallback armed, which
+/// still fires the fire-and-forget cleanup.
+#[test]
+fn end_short_cleanup_timeout_rejects_before_dispatch_and_drop_fires() {
+    let pid = make_pid();
+    let mut replies = require_anchor_begin_replies(&pid);
+    // end's final snapshot runs before the cleanup leg; no cleanup reply
+    // is scripted because the guard must prevent that dispatch entirely.
+    replies.push(get_coverage_reply_for("run", 0, 1));
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+
+    let err = session
+        .end(TIMEOUT)
+        .expect_err("a short cleanup timeout must be rejected");
+    assert!(
+        matches!(
+            err,
+            CoverClientError::AnchorRequired {
+                reason: "cleanup_now timeout shorter than companion reply window for action count",
+            }
+        ),
+        "expected the typed too-short error, got {err:?}"
+    );
+
+    // `end` consumed the session, so the armed Drop fallback has already
+    // fired its single fire-and-forget cleanup: the recorded sends are the
+    // 7 begin legs, the final snapshot, and that one dispatch, with no
+    // expired synchronous cleanup attempt ahead of it.
+    let msgs = sent.lock().unwrap();
+    assert_eq!(
+        msgs.len(),
+        9,
+        "7 begin RPCs + 1 snapshot + 1 Drop cleanup expected, got {}",
+        msgs.len()
+    );
+    let (m, f) = extract_mf(&msgs[8]);
+    assert_eq!(
+        (m.as_str(), f.as_str()),
+        ("erly_companion", "cleanup_anchor")
+    );
+}
+
+/// A companion `{error, timeout}` cleanup reply keeps its typed
+/// "still running" disposition instead of collapsing into a shape error.
+#[test]
+fn cleanup_reply_timeout_survives_as_typed_still_running() {
+    let pid = make_pid();
+    let mut replies = require_anchor_begin_replies(&pid);
+    replies.push(get_coverage_reply_for("run", 0, 1));
+    replies.push(Term::Tuple(vec![atom_term("error"), atom_term("timeout")]));
+
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    let err = session
+        .end(CLEANUP_TIMEOUT)
+        .expect_err("an error cleanup reply must fail the end");
+    assert!(
+        matches!(err, CoverClientError::CleanupTimeoutStillRunning { .. }),
+        "expected CleanupTimeoutStillRunning, got {err:?}"
+    );
+}
+
+/// A companion `{error, {action_failures, Fs}}` cleanup reply keeps the
+/// typed per-action failures instead of collapsing into a shape error.
+#[test]
+fn cleanup_reply_action_failures_survive_as_typed_failure() {
+    let pid = make_pid();
+    let mut replies = require_anchor_begin_replies(&pid);
+    replies.push(get_coverage_reply_for("run", 0, 1));
+    let failure = Term::Tuple(vec![atom_term("stop_tracer"), atom_term("notsup")]);
+    replies.push(Term::Tuple(vec![
+        atom_term("error"),
+        Term::Tuple(vec![
+            atom_term("action_failures"),
+            proper_list(vec![failure]),
+        ]),
+    ]));
+
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    let err = session
+        .end(CLEANUP_TIMEOUT)
+        .expect_err("a failed cleanup reply must fail the end");
+    let CoverClientError::CleanupFailed { failures } = err else {
+        panic!("expected CleanupFailed, got {err:?}");
+    };
+    assert_eq!(failures.len(), 1);
+    assert!(
+        matches!(&failures[0].action, t if matches!(t, erly_etf::Term::Atom(a) if a.as_str() == "stop_tracer")),
+        "the failure pair must be preserved: {:?}",
+        failures[0]
     );
 }

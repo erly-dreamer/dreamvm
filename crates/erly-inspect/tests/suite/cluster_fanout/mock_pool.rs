@@ -1026,3 +1026,86 @@ fn health_fingerprints_reports_run_queue_integer_overflow() {
         }
     ));
 }
+
+// ---------------------------------------------------------------------------
+// ClusterCoverSession: reset inventory follows the snapshot
+// ---------------------------------------------------------------------------
+
+/// Native `survey_and_reset` resets exactly what the snapshot reported.
+/// A module the snapshot skipped as NotCovered must not receive a
+/// `reset_coverage` request: `code:reset_coverage/1` raises badarg for a
+/// module the peer never covered, so replaying the begin inventory would
+/// fail the peer and discard the snapshot.
+#[test]
+fn cluster_survey_and_reset_skips_not_covered_modules_in_reset() {
+    use erly_inspect::cover::blocking::{
+        AnchorPolicy, ClusterCoverSession, CoverConfig, CoverPath, CoverageMode, ModuleFilter,
+    };
+
+    let peer = node("coverage_a@127.0.0.1");
+    // begin: coverage_support -> true; loaded -> [mymod];
+    // set_coverage_mode -> previous mode. The snapshot's get_coverage
+    // reply is NotCovered, and no reset reply is scripted: a reset
+    // request for the skipped module would have nothing to consume.
+    let (adapter, sent) = MockAdapter::new(vec![
+        atom_term("true"),
+        term_list(vec![atom_term("mymod")]),
+        atom_term("none"),
+        Term::Tuple(vec![
+            atom_term("badrpc"),
+            Term::Tuple(vec![
+                atom_term("EXIT"),
+                Term::Tuple(vec![atom_term("badarg"), term_list(vec![])]),
+            ]),
+        ]),
+    ]);
+    let mut pool = make_pool(vec![Ok(adapter)]);
+    pool.add_peer(peer.clone());
+    drain_until_all_up(
+        &mut pool,
+        std::slice::from_ref(&peer),
+        Duration::from_secs(2),
+    );
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![Atom::known("mymod")]),
+        companion_required_for_form_patch: true,
+    };
+    let mut session = ClusterCoverSession::begin(
+        &mut pool,
+        mock_local_caller(),
+        config,
+        Duration::from_millis(500),
+    )
+    .expect("begin");
+
+    let result = session.survey_and_reset(Duration::from_millis(500));
+    assert_eq!(result.success_count(), 1, "survey_and_reset: {result:?}");
+    let snap = result.successes.into_iter().next().expect("one peer").1;
+    assert!(
+        snap.modules.is_empty(),
+        "the NotCovered module is skipped, got {:?}",
+        snap.modules
+    );
+
+    // The reset phase must not have issued any reset_coverage request:
+    // the recorded sends are the three begin legs plus the snapshot's
+    // get_coverage, nothing else.
+    let msgs = sent.lock().unwrap();
+    assert_eq!(
+        msgs.len(),
+        4,
+        "3 begin legs + 1 get_coverage expected, got {}",
+        msgs.len()
+    );
+    assert!(
+        msgs.iter().all(|msg| {
+            let (m, f) = extract_call_target(msg);
+            (m.as_str(), f.as_str()) != ("code", "reset_coverage")
+        }),
+        "the NotCovered module must not be reset"
+    );
+}

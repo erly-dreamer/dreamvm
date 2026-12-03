@@ -50,7 +50,7 @@ pub enum AnchorPolicy {
     /// arrays) runs on disconnect. Safe default.
     RequireAnchor,
     /// Install an anchor if the companion can be installed; skip otherwise.
-    /// Any companion-install failure is treated as absence -- the library
+    /// Any companion-install failure is treated as absence: the library
     /// missing, the peer's OTP outside the bundled matrix, a protocol
     /// version mismatch, or a load that did not yield a callable companion.
     /// Other errors (transport, deadline, malformed replies) still surface
@@ -64,9 +64,14 @@ pub enum AnchorPolicy {
 /// Which modules to instrument.
 #[derive(Debug, Clone)]
 pub enum ModuleFilter {
-    /// All currently-loaded user modules, skipping kernel / stdlib / cover
-    /// machinery (the OTP applications that, if instrumented, can feed counter
-    /// loops or break the instrumentation itself).
+    /// All currently-loaded modules whose *names* are excluded by the
+    /// standard-application skip set (name equality plus the `cover_`
+    /// prefix; see `is_stdlib_module`). This is a name heuristic, not an
+    /// application-membership check: a stdlib module named differently
+    /// from its application (for example `lists` in stdlib) is not
+    /// matched and is instrumented. The skip targets modules that, if
+    /// instrumented, can feed counter loops or break the coverage
+    /// machinery itself.
     All,
     /// Instrument exactly these modules.
     Include(Vec<Atom>),

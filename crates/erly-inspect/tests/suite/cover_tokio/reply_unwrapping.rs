@@ -48,6 +48,28 @@ fn extract_mf(msg: &DistMessage) -> (String, String) {
     (m.as_str().to_owned(), f.as_str().to_owned())
 }
 
+/// Extract the RPC argument list from a `RegSend` envelope.
+fn extract_args(msg: &DistMessage) -> Vec<Term> {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request element should be a tuple");
+    };
+    assert!(request.len() >= 4, "request should carry an args element");
+    match &request[3] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil), "args must be proper");
+            elements.clone()
+        }
+        Term::Nil => vec![],
+        other => panic!("expected args list, got {other:?}"),
+    }
+}
+
 fn error_tuple(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("error"), reason])
 }
@@ -484,6 +506,62 @@ async fn snapshot_not_covered_module_skipped() {
     );
     let (m, f) = extract_mf(&messages[3]);
     assert_eq!((m.as_str(), f.as_str()), ("code", "get_coverage"));
+    assert_eq!(
+        extract_args(&messages[3]),
+        vec![
+            Term::Atom(Atom::known("function")),
+            Term::Atom(Atom::known("my_mod"))
+        ],
+        "the coverage request must target my_mod at function level"
+    );
+}
+
+/// Native `snapshot_and_reset` resets exactly what the snapshot reported.
+/// A module the snapshot skipped as NotCovered must not receive a
+/// `reset_coverage` request: `code:reset_coverage/1` raises badarg for a
+/// module the peer never covered.
+#[tokio::test]
+async fn snapshot_and_reset_skips_reset_for_not_covered_module() {
+    let exit_badarg = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("badarg"), Term::Nil]),
+    ]);
+    let replies = vec![
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["my_mod"]),
+        badrpc(exit_badarg),
+        // Deliberately no reset reply: a reset request for the skipped
+        // module would have nothing to consume.
+    ];
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    let mut client = CoverTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    client.begin(native_config_include("my_mod")).await.unwrap();
+
+    let snap = client
+        .snapshot_and_reset()
+        .await
+        .expect("snapshot_and_reset");
+    assert!(
+        snap.modules.is_empty(),
+        "the NotCovered module is skipped, got {:?}",
+        snap.modules
+    );
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        4,
+        "3 begin RPCs + 1 get_coverage expected, got {}",
+        messages.len()
+    );
+    assert!(
+        messages.iter().all(|msg| {
+            let (m, f) = extract_mf(msg);
+            (m.as_str(), f.as_str()) != ("code", "reset_coverage")
+        }),
+        "the NotCovered module must not be reset"
+    );
 }
 
 // ---------------------------------------------------------------------------

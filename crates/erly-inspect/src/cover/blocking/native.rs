@@ -31,8 +31,8 @@ use crate::cover::blocking::types::{
 /// application names (or carries the `cover_` prefix below), because
 /// instrumenting the coverage machinery itself can produce counter
 /// feedback loops or break instrumentation. Modules that merely live in a
-/// standard application but carry a different name are not matched by
-/// this rule.
+/// standard application but carry a different name (stdlib's `lists`, for
+/// example) are not matched by this rule and are instrumented.
 pub const STDLIB_SKIP_SET: &[&str] = &[
     "kernel",
     "stdlib",
@@ -400,7 +400,7 @@ fn is_exit_badarg(term: &Term) -> bool {
 ///
 /// - Function level (`Function` / `FunctionCounters` mode):
 ///   `{{FName :: atom(), Arity :: integer()}, V}` where V is a boolean atom
-///   (`true` / `false`) or an integer count -- the loaded module's own
+///   (`true` / `false`) or an integer count: the loaded module's own
 ///   instrumentation mode decides, not the session's selection. OTP reports
 ///   function-level granularity; there is no per-clause breakdown. The
 ///   decoded value lands on `FunctionCoverage::{hit, call_count}` (with
@@ -742,10 +742,18 @@ mod tests {
             Term::Nil,
             Term::Atom(Atom::known("extra")),
         ]);
-        let reply = Term::Tuple(vec![Term::Atom(Atom::known("badrpc")), inner.clone()]);
+        let expected_reason = Term::Tuple(vec![Term::Atom(Atom::known("EXIT")), inner.clone()]);
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("badrpc")),
+            expected_reason.clone(),
+        ]);
         match parse_coverage_support(reply) {
             Err(CoverClientError::BadRpc { reason, .. }) => {
-                assert_eq!(reason.as_ref(), &inner, "reason term not preserved");
+                assert_eq!(
+                    reason.as_ref(),
+                    &expected_reason,
+                    "reason term not preserved"
+                );
             }
             other => panic!("expected BadRpc, got {other:?}"),
         }
@@ -766,6 +774,47 @@ mod tests {
             decode_bool_or_count(&bad),
             Err(CoverClientError::UnexpectedReply { .. })
         ));
+    }
+
+    #[test]
+    fn get_coverage_mixed_values_decode_regardless_of_configured_mode() {
+        // The session configured Function mode, but the peer answers one
+        // integer count and one boolean (the loaded module's own
+        // instrumentation mode decides the form per module). parse_get_coverage
+        // must decode both without fabricating or rejecting either.
+        let reply = Term::List {
+            elements: vec![
+                Term::Tuple(vec![
+                    Term::Tuple(vec![Term::Atom(Atom::known("run")), Term::SmallInteger(1)]),
+                    Term::SmallInteger(3),
+                ]),
+                Term::Tuple(vec![
+                    Term::Tuple(vec![Term::Atom(Atom::known("skip")), Term::SmallInteger(0)]),
+                    Term::Atom(Atom::known("false")),
+                ]),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::Function,
+            path_used: CoverPath::Native,
+            at: std::time::SystemTime::now(),
+        };
+        parse_get_coverage(
+            CoverageMode::Function,
+            Atom::known("mymod"),
+            reply,
+            &mut snap,
+        )
+        .expect("mixed-value reply decodes");
+        assert_eq!(snap.modules.len(), 1);
+        let functions = &snap.modules[0].functions;
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[0].hit, Some(true));
+        assert_eq!(functions[0].call_count, Some(3));
+        assert_eq!(functions[1].hit, Some(false));
+        assert_eq!(functions[1].call_count, None);
     }
 
     #[test]

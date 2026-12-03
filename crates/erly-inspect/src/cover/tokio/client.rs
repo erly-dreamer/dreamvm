@@ -264,7 +264,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// [`SessionNotBegun`]: CoverTokioClientError::SessionNotBegun
     pub async fn reset(&self) -> Result<(), CoverTokioClientError> {
         self.require_begun("reset")?;
-        self.native_reset().await
+        let modules = self.instrumented.clone();
+        self.native_reset(&modules).await
     }
 
     /// Snapshot + reset in one logical operation. Each phase pipelines a
@@ -272,13 +273,21 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// the reset phase begins, so the operation is not atomic across the
     /// module set.
     ///
+    /// The native reset targets exactly the modules the snapshot reported:
+    /// `code:reset_coverage/1` raises badarg for a module not covered on
+    /// the peer (`lib/kernel/src/code.erl` reset contract), so replaying
+    /// the full pre-instrumentation inventory (which the snapshot phase
+    /// may have narrowed by skipping `NotCovered` modules) would fail on
+    /// entries the peer never covered.
+    ///
     /// Returns [`SessionNotBegun`] if `begin` has not been called.
     ///
     /// [`SessionNotBegun`]: CoverTokioClientError::SessionNotBegun
     pub async fn snapshot_and_reset(&self) -> Result<CoverageSnapshot, CoverTokioClientError> {
         let mode = self.require_begun("snapshot_and_reset")?;
         let snap = self.native_snapshot(mode).await?;
-        self.native_reset().await?;
+        let snap_modules: Vec<Atom> = snap.modules.iter().map(|m| m.module.clone()).collect();
+        self.native_reset(&snap_modules).await?;
         Ok(snap)
     }
 
@@ -421,10 +430,10 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         Ok(snap)
     }
 
-    /// Issue `code:reset_coverage/1` for each instrumented module.
-    async fn native_reset(&self) -> Result<(), CoverTokioClientError> {
+    /// Issue `code:reset_coverage/1` for each listed module.
+    async fn native_reset(&self, modules: &[Atom]) -> Result<(), CoverTokioClientError> {
         let results = join_bounded(
-            self.instrumented.iter().map(|module| {
+            modules.iter().map(|module| {
                 Box::pin(async move {
                     let env = RpcEnvelope {
                         module: Atom::known("code"),
@@ -528,6 +537,13 @@ fn blocking_to_tokio_err(e: crate::cover::blocking::CoverClientError) -> CoverTo
         | BE::ActionCountOverflow(_) => CoverTokioClientError::Backend {
             source: Box::new(e),
         },
+        // Typed anchor-cleanup outcomes: preserve them as boxed sources so
+        // the disposition (failed actions vs still running) is not lost.
+        BE::CleanupFailed { .. } | BE::CleanupTimeoutStillRunning { .. } => {
+            CoverTokioClientError::Backend {
+                source: Box::new(e),
+            }
+        }
         BE::Adapter { source } => CoverTokioClientError::Backend { source },
         BE::Cluster { source } => CoverTokioClientError::Backend { source },
         // Local timeout and channel-close outcomes carry no reply term, so

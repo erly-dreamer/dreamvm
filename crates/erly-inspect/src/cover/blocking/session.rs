@@ -1,9 +1,9 @@
 //! `CoverSession` and `ClusterCoverSession` runtime.
 
 use std::collections::HashSet;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::anchor::{Anchor, AnchorError, CleanupAction};
+use crate::anchor::{Anchor, AnchorError, CleanupAction, CompanionError};
 use crate::deps::erly_erldist::{Adapter, DistMessage};
 use crate::deps::erly_rpc::{PendingId, Rpc, Status, take_badrpc_reason};
 use erly_etf::Term;
@@ -70,9 +70,9 @@ fn send_msg<A: Adapter>(
     if let Err(e) = adapter.send(msg) {
         // `Rpc::call` already inserted the pending entry and its alias-index
         // entry; a rejected send would leave them awaiting in the
-        // caller-owned `Rpc` after this function returns. Cancel -- the same
-        // retirement discipline as the anchor module and the pipeline send
-        // path -- so the correlation is gone before the error surfaces.
+        // caller-owned `Rpc` after this function returns. Cancel, matching the
+        // retirement discipline of the anchor module and the pipeline send
+        // path, so the correlation is gone before the error surfaces.
         rpc.cancel(pending_id);
         return Err(CoverClientError::Adapter {
             source: Box::new(e),
@@ -200,6 +200,14 @@ pub(crate) fn anchor_err_to_cover<E: std::error::Error + Send + Sync + 'static>(
     e: AnchorError<E>,
 ) -> CoverClientError {
     match e {
+        // Cleanup outcomes keep their typed shape: a teardown the peer
+        // reported as failed (or still running) is not an install failure.
+        AnchorError::Companion(CompanionError::CleanupFailed { failures }) => {
+            CoverClientError::CleanupFailed { failures }
+        }
+        AnchorError::Companion(CompanionError::CleanupTimeoutStillRunning { elapsed }) => {
+            CoverClientError::CleanupTimeoutStillRunning { elapsed }
+        }
         AnchorError::Companion(_) => CoverClientError::AnchorRequired {
             reason: "companion library not available or incompatible; anchor install failed",
         },
@@ -278,14 +286,14 @@ fn args_cleanup_anchor_term(pid: &Pid, action_count: usize) -> Result<Term, Cove
     crate::anchor::args_cleanup_anchor(pid, action_count).map_err(CoverClientError::from)
 }
 
-fn decode_cleanup_now_reply(reply: Term) -> Result<(), CoverClientError> {
-    match &reply {
-        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        _ => Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:cleanup_anchor/2",
-            term: erly_etf::describe_term(&reply),
-        }),
-    }
+/// Decode the `cleanup_anchor/2` reply through the anchor module's
+/// decoder, lifting the typed cleanup outcomes into the cover error type.
+/// `ok` succeeds; `{error, {action_failures, Fs}}` and `{error, timeout}`
+/// keep their typed dispositions; any other shape is `UnexpectedReply`
+/// with the offending term.
+fn decode_cleanup_now_reply(reply: Term, elapsed: Duration) -> Result<(), CoverClientError> {
+    crate::anchor::_decoding::decode_cleanup_anchor::<std::io::Error>(reply, elapsed)
+        .map_err(anchor_err_to_cover)
 }
 
 /// Probe whether the peer's `erly_companion` supports the form-patch path.
@@ -518,9 +526,11 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
             Err(setup_err) => {
                 // Best-effort cleanup: undo the anchor. The reply is ignored;
                 // the peer-side anchor will also clean up on nodedown if this
-                // call does not reach it.
+                // call does not reach it. Unguarded dispatch: a skipped call
+                // here would leave the lease alive with no local record and
+                // no Drop fallback to follow.
                 if let Some((ref pid, action_count)) = anchor_pid {
-                    let _ = cleanup_anchor_now(rpc, adapter, pid, action_count, timeout);
+                    let _ = dispatch_cleanup_anchor(rpc, adapter, pid, action_count, timeout);
                 }
                 Err(setup_err)
             }
@@ -680,8 +690,8 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// The native reset targets exactly the modules the snapshot reported:
     /// `code:reset_coverage/1` raises `badarg` for a module not covered on
     /// the peer (`lib/kernel/src/code.erl` reset contract), so replaying the
-    /// full pre-instrumentation inventory -- which the snapshot phase may
-    /// have narrowed by skipping `NotCovered` modules -- would fail on
+    /// full pre-instrumentation inventory (which the snapshot phase may
+    /// have narrowed by skipping `NotCovered` modules) would fail on
     /// entries the peer never covered.
     pub fn snapshot_and_reset(
         &mut self,
@@ -721,11 +731,15 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     ///
     /// When an anchor is registered, its recipe is the one authoritative
     /// teardown: `cleanup_anchor_now` runs the registered reset/uncover
-    /// actions synchronously and the reply confirms them. Without an
-    /// anchor, the direct teardown runs instead. The `ended` flag is set
-    /// only after the full teardown succeeds, so an error return leaves
-    /// the `Drop` fallback armed: the fire-and-forget anchor cleanup then
-    /// still runs for whatever the explicit path did not reach.
+    /// actions synchronously and the reply confirms them. `timeout` must
+    /// be at least [`min_cleanup_timeout`](crate::anchor::min_cleanup_timeout)
+    /// `(action_count)`: the companion's reply window scales with the
+    /// registered action count, and a shorter timeout is rejected with a
+    /// typed error before any RPC is sent. Without an anchor, the direct
+    /// teardown runs instead. The `ended` flag is set only after the full
+    /// teardown succeeds, so an error return leaves the `Drop` fallback
+    /// armed: the fire-and-forget anchor cleanup then still runs for
+    /// whatever the explicit path did not reach.
     pub fn end(mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverClientError> {
         let snap = match (self.resolved_path, self.anchor_pid.is_some()) {
             (CoverPath::Native, true) => native_snapshot(
@@ -998,6 +1012,40 @@ fn cleanup_anchor_now<A: Adapter>(
     action_count: usize,
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
+    // The companion's reply window scales with the registered action
+    // count; a shorter caller timeout can only expire locally while the
+    // peer keeps running actions. Reject before dispatch (mirroring
+    // `Anchor::cleanup_now`) so `end` never burns the wire budget on a
+    // reply that cannot arrive and then re-dispatches the same cleanup
+    // from `Drop`. `end`'s error leaves the `Drop` fallback armed.
+    let minimum = crate::anchor::min_cleanup_timeout(action_count);
+    if timeout < minimum {
+        return Err(anchor_err_to_cover(
+            AnchorError::<std::io::Error>::CleanupTimeoutTooShort {
+                action_count,
+                provided: timeout,
+                minimum,
+            },
+        ));
+    }
+    dispatch_cleanup_anchor(rpc, adapter, pid, action_count, timeout)
+}
+
+/// Dispatch `cleanup_anchor` and decode the reply through the anchor
+/// decoder, so the typed cleanup outcomes (`{error, timeout}`,
+/// `{error, {action_failures, _}}`) survive instead of collapsing into a
+/// shallow shape error.
+///
+/// No minimum preflight: this is also `begin`'s best-effort rollback
+/// dispatch, where a skipped call would leave the peer-side lease alive
+/// with no local record and no `Drop` fallback to follow.
+fn dispatch_cleanup_anchor<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    pid: &Pid,
+    action_count: usize,
+    timeout: Duration,
+) -> Result<(), CoverClientError> {
     let args = args_cleanup_anchor_term(pid, action_count)?;
     let (pending_id, msg) = rpc.call(
         Atom::known("erly_companion"),
@@ -1005,6 +1053,7 @@ fn cleanup_anchor_now<A: Adapter>(
         args,
     );
     send_msg(rpc, adapter, pending_id, msg)?;
+    let start = Instant::now();
     let reply = drive_pending(
         adapter,
         rpc,
@@ -1012,7 +1061,8 @@ fn cleanup_anchor_now<A: Adapter>(
         timeout,
         "erly_companion:cleanup_anchor/2",
     )?;
-    decode_cleanup_now_reply(reply)
+    let elapsed = start.elapsed();
+    decode_cleanup_now_reply(reply, elapsed)
 }
 
 // ---------------------------------------------------------------------------

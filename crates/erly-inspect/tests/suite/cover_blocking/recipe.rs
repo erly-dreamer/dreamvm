@@ -13,6 +13,8 @@ use erly_inspect::cover::blocking::{
 use erly_symbols::{Atom, Pid};
 
 const TIMEOUT: Duration = Duration::from_millis(200);
+/// Sized for the companion's action-scaled `cleanup_anchor` reply window.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn a(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
@@ -219,7 +221,8 @@ fn watch_end_runs_session_cleanup() {
         .expect("begin");
 
     let watcher = session.watch(Duration::from_millis(1));
-    watcher.end(TIMEOUT).expect("watcher end");
+    // Sized for the companion's action-scaled cleanup reply window.
+    watcher.end(CLEANUP_TIMEOUT).expect("watcher end");
 
     let msgs = sent.lock().unwrap();
     let last = extract_mf(msgs.last().expect("RPCs present"));

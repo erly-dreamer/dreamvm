@@ -52,8 +52,8 @@ fn send_msg<A: Adapter>(
     if let Err(e) = adapter.send(msg) {
         // `Rpc::call` already inserted the pending entry and its alias-index
         // entry; a rejected send would leave them awaiting in the
-        // worker-owned `Rpc`. Cancel -- the same retirement discipline as the
-        // anchor module and the single-target session -- so the correlation
+        // worker-owned `Rpc`. Cancel, matching the retirement discipline of the
+        // anchor module and the single-target session, so the correlation
         // is gone before the error surfaces.
         rpc.cancel(pending_id);
         return Err(CoverClientError::Adapter {
@@ -119,6 +119,12 @@ fn next_warm_poll_timeout<'a>(
 // ---------------------------------------------------------------------------
 
 struct PeerCoverState {
+    /// The `self_pid` of the pool worker's `Rpc` on the connection this
+    /// state was recorded under. The pool creates a fresh `Rpc` per
+    /// connection, so a mismatch against the current callback's
+    /// `rpc.self_pid()` means the peer reconnected after `begin` and the
+    /// recorded inventory/anchor lease belongs to a previous generation.
+    owner_pid: Pid,
     /// Stashed anchor pid and registered action count.
     anchor_pid: Option<(Pid, usize)>,
     instrumented: Vec<Atom>,
@@ -192,6 +198,10 @@ where
             pool.fan_out(
                 move |node, adapter, rpc| {
                     let mut cs = PeerCoverState {
+                        // Recorded under this connection: the callback's
+                        // `Rpc` is the pool worker's owner for exactly one
+                        // connection generation.
+                        owner_pid: rpc.self_pid().clone(),
                         anchor_pid: None,
                         instrumented: Vec::new(),
                         resolved_path: CoverPath::Native,
@@ -326,7 +336,22 @@ where
                         .get(node)
                         .map(|cs| {
                             let snap = peer_snapshot(rpc, adapter, cs, timeout)?;
-                            peer_reset(rpc, adapter, cs, timeout)?;
+                            // Reset exactly the modules the snapshot
+                            // reported: `code:reset_coverage/1` raises
+                            // badarg for a module the peer never covered,
+                            // and the snapshot phase may have narrowed the
+                            // inventory by skipping NotCovered modules.
+                            match cs.resolved_path {
+                                CoverPath::Native => {
+                                    let snap_modules: Vec<Atom> =
+                                        snap.modules.iter().map(|m| m.module.clone()).collect();
+                                    native_reset(rpc, adapter, &snap_modules, timeout)?;
+                                }
+                                CoverPath::FormPatch => {
+                                    fp_reset(rpc, adapter, &cs.form_patch_states, timeout)?
+                                }
+                                CoverPath::Auto => unreachable!("resolved_path is never Auto"),
+                            }
                             Ok(snap)
                         })
                         .unwrap_or_else(|| {
@@ -409,7 +434,23 @@ fn teardown_peer<A: Adapter>(
     cs: &PeerCoverState,
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
+    ensure_owner_connection(rpc, cs)?;
     if let Some((ref pid, action_count)) = cs.anchor_pid {
+        // Same pre-dispatch minimum as the single-target `end`: a caller
+        // timeout shorter than the companion's reply window can only
+        // expire locally while the peer keeps running actions. The fleet
+        // session has no Drop fallback, so surface the typed too-short
+        // error instead of a local expiry that hides the disposition.
+        let minimum = crate::anchor::min_cleanup_timeout(action_count);
+        if timeout < minimum {
+            return Err(anchor_err_to_cover(
+                AnchorError::<std::io::Error>::CleanupTimeoutTooShort {
+                    action_count,
+                    provided: timeout,
+                    minimum,
+                },
+            ));
+        }
         return cleanup_anchor(rpc, adapter, pid, action_count, timeout);
     }
     match cs.resolved_path {
@@ -443,6 +484,10 @@ where
         let cfg = config.clone();
         let result = pool.with_peer(&node, move |adapter, rpc| {
             let mut cs = PeerCoverState {
+                // Recorded under this connection: the callback's `Rpc` is
+                // the pool worker's owner for exactly one connection
+                // generation.
+                owner_pid: rpc.self_pid().clone(),
                 anchor_pid: None,
                 instrumented: Vec::new(),
                 resolved_path: CoverPath::Native,
@@ -849,6 +894,7 @@ fn peer_snapshot<A: Adapter>(
     cs: &PeerCoverState,
     timeout: Duration,
 ) -> Result<CoverageSnapshot, CoverClientError> {
+    ensure_owner_connection(rpc, cs)?;
     match cs.resolved_path {
         CoverPath::Native => native_snapshot(rpc, adapter, cs, timeout),
         CoverPath::FormPatch => fp_snapshot(rpc, adapter, &cs.form_patch_states, cs.mode, timeout),
@@ -856,17 +902,24 @@ fn peer_snapshot<A: Adapter>(
     }
 }
 
-fn peer_reset<A: Adapter>(
-    rpc: &mut Rpc,
-    adapter: &mut A,
-    cs: &PeerCoverState,
-    timeout: Duration,
-) -> Result<(), CoverClientError> {
-    match cs.resolved_path {
-        CoverPath::Native => native_reset(rpc, adapter, cs, timeout),
-        CoverPath::FormPatch => fp_reset(rpc, adapter, &cs.form_patch_states, timeout),
-        CoverPath::Auto => unreachable!("resolved_path is never Auto"),
+/// Reject peer state recorded under an earlier connection.
+///
+/// The pool gives every connection a fresh worker-owned `Rpc`, so the
+/// recorded `owner_pid` names the connection generation `begin` ran
+/// under. A mismatch means the peer reconnected since then: the recorded
+/// inventory and anchor lease describe the previous node, and operating
+/// on them would, for example, clear a replacement node's coverage mode
+/// or snapshot modules it never instrumented.
+fn ensure_owner_connection(rpc: &Rpc, cs: &PeerCoverState) -> Result<(), CoverClientError> {
+    if rpc.self_pid() != &cs.owner_pid {
+        return Err(CoverClientError::Cluster {
+            source: Box::from(
+                "peer reconnected since begin; recorded cover state is stale \
+                 for this connection",
+            ),
+        });
     }
+    Ok(())
 }
 
 // erly-no-badrpc-check: the `match` here is on the Result returned by
@@ -901,13 +954,13 @@ fn native_snapshot<A: Adapter>(
 fn native_reset<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
-    cs: &PeerCoverState,
+    modules: &[Atom],
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
     pipeline_module_rpcs(
         rpc,
         adapter,
-        &cs.instrumented,
+        modules,
         ModuleRpcSpec::code("reset_coverage", "code:reset_coverage/1"),
         timeout,
         args_reset_coverage,
@@ -929,6 +982,7 @@ fn cleanup_anchor<A: Adapter>(
         args,
     );
     send_msg(rpc, adapter, pending_id, msg)?;
+    let start = Instant::now();
     let mut reply = drive_pending(
         adapter,
         rpc,
@@ -936,19 +990,24 @@ fn cleanup_anchor<A: Adapter>(
         timeout,
         "erly_companion:cleanup_anchor/2",
     )?;
+    let elapsed = start.elapsed();
+    // Decode through the anchor decoder so the typed cleanup outcomes
+    // (`{error, timeout}`, `{error, {action_failures, _}}`) survive.
     if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
             call: "erly_companion:cleanup_anchor/2",
             reason: Box::new(reason),
         });
     }
-    match &reply {
-        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        _ => Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:cleanup_anchor/2",
-            term: erly_etf::describe_term(&reply),
-        }),
-    }
+    decode_cleanup_reply(reply, elapsed)
+}
+
+/// Lift the anchor decoder's typed cleanup outcomes into the cover error
+/// type. `ok` succeeds; the `{error, _}` failures keep their typed
+/// dispositions; any other shape is `UnexpectedReply`.
+fn decode_cleanup_reply(reply: Term, elapsed: Duration) -> Result<(), CoverClientError> {
+    crate::anchor::_decoding::decode_cleanup_anchor::<std::io::Error>(reply, elapsed)
+        .map_err(anchor_err_to_cover)
 }
 
 fn apply_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
@@ -1294,6 +1353,7 @@ mod begin_peer_retry_classification {
         let (mut adapter, _sent) = MockAdapter::new(replies);
 
         let mut cs = PeerCoverState {
+            owner_pid: rpc.self_pid().clone(),
             anchor_pid: None,
             instrumented: Vec::new(),
             resolved_path: CoverPath::Native,
@@ -1511,6 +1571,7 @@ mod drive_pending_classification {
         let (mut adapter, sent) = MockAdapter::new(replies);
         let mut rpc = test_rpc();
         let mut cs = PeerCoverState {
+            owner_pid: rpc.self_pid().clone(),
             anchor_pid: None,
             instrumented: Vec::new(),
             resolved_path: CoverPath::FormPatch,
@@ -1564,5 +1625,50 @@ mod drive_pending_classification {
             Term::Integer(1),
             "cluster rollback cleanup_anchor must carry non-zero action_count"
         );
+    }
+}
+
+#[cfg(test)]
+mod owner_connection_guard {
+    use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_rpc};
+    use erly_symbols::{Atom, Pid};
+
+    use super::*;
+
+    fn state_with_owner(owner_pid: Pid) -> PeerCoverState {
+        PeerCoverState {
+            owner_pid,
+            anchor_pid: None,
+            instrumented: Vec::new(),
+            resolved_path: CoverPath::FormPatch,
+            mode: CoverageMode::Function,
+            form_patch_states: Vec::new(),
+        }
+    }
+
+    /// Survey operations must reject state recorded for an earlier
+    /// connection: after a same-name reconnect the recorded inventory and
+    /// anchor lease describe the previous node.
+    #[test]
+    fn snapshot_rejects_state_from_an_older_connection() {
+        let mut rpc = mock_rpc();
+        let (mut adapter, _sent) = MockAdapter::new(vec![]);
+        let cs = state_with_owner(Pid::new(Atom::known("other@127.0.0.1"), 1, 0, 1));
+        let err = peer_snapshot(&mut rpc, &mut adapter, &cs, Duration::from_millis(50))
+            .expect_err("stale state must be rejected");
+        assert!(
+            matches!(err, CoverClientError::Cluster { .. }),
+            "expected the stale-state error, got {err:?}"
+        );
+    }
+
+    /// The same state recorded under the current connection is fresh.
+    #[test]
+    fn snapshot_accepts_state_from_the_current_connection() {
+        let mut rpc = mock_rpc();
+        let (mut adapter, _sent) = MockAdapter::new(vec![]);
+        let cs = state_with_owner(rpc.self_pid().clone());
+        peer_snapshot(&mut rpc, &mut adapter, &cs, Duration::from_millis(50))
+            .expect("state from the current connection is fresh");
     }
 }

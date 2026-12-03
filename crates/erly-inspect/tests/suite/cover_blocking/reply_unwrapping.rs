@@ -182,6 +182,13 @@ fn adapter_error_surfaces_on_send_failure() {
         matches!(err, CoverClientError::Adapter { .. }),
         "expected Adapter error, got {err:?}"
     );
+    // The rejected send's correlation must be retired: the caller-owned
+    // `Rpc` holds no awaiting pending entry after the error.
+    assert_eq!(
+        rpc._test_pending_count(),
+        0,
+        "a rejected send must cancel its registration"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -67,6 +67,32 @@ pub enum CoverClientError {
         reason: &'static str,
     },
 
+    /// The peer's anchor cleanup reply arrived and reported that one or
+    /// more registered actions failed. All registered actions were
+    /// attempted; each failure is reported as an
+    /// [`ActionFailure`](crate::anchor::ActionFailure) pair and the peer's
+    /// anchor process has exited. The session's `Drop` fallback still
+    /// fires after this error, mirroring every other `end()` failure.
+    #[error(
+        "anchor cleanup completed with {count} action failure(s)",
+        count = failures.len()
+    )]
+    CleanupFailed {
+        /// The per-action failures the peer reported.
+        failures: Vec<crate::anchor::ActionFailure>,
+    },
+
+    /// The anchor cleanup reply window expired before the anchor
+    /// responded; the peer may still be running actions. The session's
+    /// `Drop` fallback still fires after this error.
+    #[error(
+        "anchor cleanup reply timeout: peer may still be running actions (elapsed: {elapsed:?})"
+    )]
+    CleanupTimeoutStillRunning {
+        /// Approximate elapsed time at the point the timeout fired.
+        elapsed: std::time::Duration,
+    },
+
     /// Adapter-level transport failure.
     ///
     /// The typed source is boxed and preserved so callers can downcast or
