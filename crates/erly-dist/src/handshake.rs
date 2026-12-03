@@ -2144,9 +2144,11 @@ fn missing_mandatory_flags(peer_flags: DFlags) -> Option<DFlags> {
 
 /// Build the events for a mandatory-flag rejection: a per-flag
 /// [`HandshakeEvent::MissingMandatoryFlag`] for each *named* missing flag, then
-/// either a [`HandshakeEvent::FlagNegotiationFailed`] (when a named flag is
-/// among the missing) or a terminal [`HandshakeEvent::Closed`] (when only
-/// legacy unnamed bits are missing, so the adapter still sees a terminal event).
+/// a [`HandshakeEvent::FlagNegotiationFailed`] diagnostic when a named flag is
+/// among the missing, and in every case the canonical terminal
+/// [`HandshakeEvent::Closed`] carrying `DistError::MandatoryFlagsMissing` with
+/// the FULL missing mask (named and unnamed bits together), so adapters can
+/// report the complete set without accumulating the per-flag events.
 fn mandatory_failure_events(missing: DFlags, peer_offered: DFlags) -> Vec<HandshakeEvent> {
     let mut events = Vec::new();
     let mut first_named = None;
@@ -2158,17 +2160,15 @@ fn mandatory_failure_events(missing: DFlags, peer_offered: DFlags) -> Vec<Handsh
             }
         }
     }
-    match first_named {
-        Some(flag) => events.push(HandshakeEvent::FlagNegotiationFailed {
+    if let Some(flag) = first_named {
+        events.push(HandshakeEvent::FlagNegotiationFailed {
             missing: flag,
             peer_offered,
-        }),
-        None => events.push(HandshakeEvent::Closed {
-            reason: CloseReason::ProtocolError(Box::new(DistError::MandatoryFlagsMissing {
-                missing,
-            })),
-        }),
+        });
     }
+    events.push(HandshakeEvent::Closed {
+        reason: CloseReason::ProtocolError(Box::new(DistError::MandatoryFlagsMissing { missing })),
+    });
     events
 }
 

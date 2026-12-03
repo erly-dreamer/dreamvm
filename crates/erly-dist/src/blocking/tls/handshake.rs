@@ -21,7 +21,7 @@ use crate::blocking::internal::deadline_after;
 use crate::blocking::{
     TickConfig, accept_before_deadline, check_ip_for_peer_with_provider, is_timeout_error,
 };
-use crate::{DFlags, Framing, Handshake, HandshakeEvent, MAX_HANDSHAKE_FRAME_LEN};
+use crate::{Framing, Handshake, HandshakeEvent, MAX_HANDSHAKE_FRAME_LEN};
 use erly_epmd::blocking::{AddressFamily, PortResponse};
 use erly_symbols::NodeName;
 
@@ -294,10 +294,6 @@ fn run_initiator_dist_handshake(
         };
 
         let mut events: VecDeque<_> = handshake.feed_bytes(&read_buf[..n]).into();
-        // Accumulate every MissingMandatoryFlag in this batch; report the full
-        // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
-        // Mirrors the plaintext blocking adapter.
-        let mut missing_flags = DFlags::from_bits(0);
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
@@ -322,14 +318,12 @@ fn run_initiator_dist_handshake(
                 HandshakeEvent::UnsupportedVersion { peer_supports } => {
                     return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
                 }
-                HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
-                }
-                HandshakeEvent::FlagNegotiationFailed { .. } => {
-                    return Err(TlsDistBlockingError::MissingMandatoryFlags {
-                        missing: missing_flags,
-                    });
-                }
+                // MissingMandatoryFlag / FlagNegotiationFailed are per-flag
+                // diagnostics; the canonical terminal Closed below carries the
+                // FULL missing mask (named and unnamed bits together), which
+                // the arm maps to the typed error.
+                HandshakeEvent::MissingMandatoryFlag { .. }
+                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 HandshakeEvent::Closed { reason } => {
                     // A `not_allowed` status from the acceptor surfaces as
                     // `ProtocolError(PeerStatusNotAllowed)`; route it to the
@@ -337,11 +331,23 @@ fn run_initiator_dist_handshake(
                     // through `CloseReason`. Mirrors the plaintext sibling's
                     // `map_close_reason` (crate::blocking::handshake.rs).
                     // OTP `dist_util.erl:1055-1057` raises
-                    // `{recv_status_failed, not_allowed}`.
-                    if let crate::CloseReason::ProtocolError(err) = &reason
-                        && matches!(err.as_ref(), crate::DistError::PeerStatusNotAllowed)
-                    {
-                        return Err(TlsDistBlockingError::PeerStatusNotAllowed);
+                    // `{recv_status_failed, not_allowed}`. A mandatory-flag
+                    // rejection surfaces as the canonical
+                    // `ProtocolError(MandatoryFlagsMissing { missing })` with
+                    // the full mask; surface it as the typed
+                    // `MissingMandatoryFlags` instead of a bare close.
+                    if let crate::CloseReason::ProtocolError(err) = &reason {
+                        match err.as_ref() {
+                            crate::DistError::PeerStatusNotAllowed => {
+                                return Err(TlsDistBlockingError::PeerStatusNotAllowed);
+                            }
+                            crate::DistError::MandatoryFlagsMissing { missing } => {
+                                return Err(TlsDistBlockingError::MissingMandatoryFlags {
+                                    missing: *missing,
+                                });
+                            }
+                            _ => {}
+                        }
                     }
                     return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
                 }
@@ -352,10 +358,8 @@ fn run_initiator_dist_handshake(
                 // adapter always claims the takeover (resolve_alive(true) ->
                 // "strue" -> AwaitingChallenge). Unlike the plaintext blocking
                 // adapter, whose `ConnectOptions::alive_resolution` knob lets
-                // the caller decline, no such knob exists here yet -- the
-                // erly TLS acceptor never sends "alive" (up_pending is not
-                // wired into `run_acceptor_dist_handshake`), so this arm only
-                // fires against a foreign acceptor running OTP's
+                // the caller decline, no such knob exists here yet, so this
+                // arm only fires against a foreign acceptor running OTP's
                 // simultaneous-connect flow.
                 HandshakeEvent::StatusAlive { .. } => {
                     let resolve_events = handshake.resolve_alive(true);
@@ -660,10 +664,6 @@ fn run_acceptor_dist_handshake(
     let mut handshake = Handshake::accept(local.clone(), cookie, framing);
 
     let events = handshake.feed_bytes(&full_frame);
-    // Accumulate every MissingMandatoryFlag in this batch; report the full
-    // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
-    // Mirrors the plaintext blocking adapter.
-    let mut missing_flags = DFlags::from_bits(0);
     for event in events {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
@@ -677,21 +677,23 @@ fn run_acceptor_dist_handshake(
                     .map_err(|e| hs_write_err(e, TimeoutStage::AcceptHandshakeWrite))?;
             }
             HandshakeEvent::Closed { reason } => {
+                // The canonical mandatory-flag rejection carries the FULL
+                // missing mask; surface it as the typed error (see the
+                // initiator loop above).
+                if let crate::CloseReason::ProtocolError(err) = &reason
+                    && let crate::DistError::MandatoryFlagsMissing { missing } = err.as_ref()
+                {
+                    return Err(TlsDistBlockingError::MissingMandatoryFlags { missing: *missing });
+                }
                 return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
             }
             HandshakeEvent::AuthFailed { stage } => {
                 return Err(TlsDistBlockingError::AuthFailed { stage });
             }
-            HandshakeEvent::MissingMandatoryFlag { flag } => {
-                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
-            }
-            // FlagNegotiationFailed: terminal event after the per-flag
-            // MissingMandatoryFlag sequence; report the full accumulated set.
-            HandshakeEvent::FlagNegotiationFailed { .. } => {
-                return Err(TlsDistBlockingError::MissingMandatoryFlags {
-                    missing: missing_flags,
-                });
-            }
+            // Per-flag diagnostics; the canonical Closed above carries the
+            // full mask.
+            HandshakeEvent::MissingMandatoryFlag { .. }
+            | HandshakeEvent::FlagNegotiationFailed { .. } => {}
             // UnsupportedVersion: the peer sent a legacy 'n' (OTP 22 or older)
             // send_name.  The state machine transitions to Failed and emits
             // Closed immediately after, but surface this as a typed error here
@@ -770,10 +772,6 @@ fn run_acceptor_dist_handshake(
         };
 
         let events = handshake.feed_bytes(&read_buf[..n]);
-        // Accumulate every MissingMandatoryFlag in this batch; report the full
-        // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
-        // Mirrors the plaintext blocking adapter.
-        let mut missing_flags = DFlags::from_bits(0);
         for event in events {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
@@ -798,15 +796,20 @@ fn run_acceptor_dist_handshake(
                 HandshakeEvent::UnsupportedVersion { peer_supports } => {
                     return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
                 }
-                HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
-                }
-                HandshakeEvent::FlagNegotiationFailed { .. } => {
-                    return Err(TlsDistBlockingError::MissingMandatoryFlags {
-                        missing: missing_flags,
-                    });
-                }
+                // Per-flag diagnostics; the canonical Closed below carries
+                // the full mask (see the initiator loop above).
+                HandshakeEvent::MissingMandatoryFlag { .. }
+                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 HandshakeEvent::Closed { reason } => {
+                    // The canonical mandatory-flag rejection carries the
+                    // FULL missing mask; surface it as the typed error.
+                    if let crate::CloseReason::ProtocolError(err) = &reason
+                        && let crate::DistError::MandatoryFlagsMissing { missing } = err.as_ref()
+                    {
+                        return Err(TlsDistBlockingError::MissingMandatoryFlags {
+                            missing: *missing,
+                        });
+                    }
                     return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
                 }
                 HandshakeEvent::StatusAlive { .. }
@@ -957,7 +960,6 @@ fn handle_dynamic_peer_name_tls(
     // Feed the assignment back into the state machine. assign_dynamic_peer
     // transitions from AwaitingDynamicNameAssignment to AwaitingStatus and
     // emits the WriteBytes frames the acceptor must send to the initiator.
-    let mut missing_flags = DFlags::from_bits(0);
     for event in handshake.assign_dynamic_peer(name, creation) {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
@@ -971,22 +973,23 @@ fn handle_dynamic_peer_name_tls(
                     .map_err(|e| hs_write_err(e, TimeoutStage::AcceptHandshakeWrite))?;
             }
             HandshakeEvent::Closed { reason } => {
+                // The canonical mandatory-flag rejection carries the FULL
+                // missing mask (see the initiator loop above).
+                if let crate::CloseReason::ProtocolError(err) = &reason
+                    && let crate::DistError::MandatoryFlagsMissing { missing } = err.as_ref()
+                {
+                    return Err(TlsDistBlockingError::MissingMandatoryFlags { missing: *missing });
+                }
                 return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
             }
             HandshakeEvent::AuthFailed { stage } => {
                 return Err(TlsDistBlockingError::AuthFailed { stage });
             }
-            HandshakeEvent::MissingMandatoryFlag { flag } => {
-                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
-            }
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
             }
-            HandshakeEvent::FlagNegotiationFailed { .. } => {
-                return Err(TlsDistBlockingError::MissingMandatoryFlags {
-                    missing: missing_flags,
-                });
-            }
+            HandshakeEvent::MissingMandatoryFlag { .. }
+            | HandshakeEvent::FlagNegotiationFailed { .. } => {}
             other => unreachable!(
                 "assign_dynamic_peer cannot emit {other:?}; \
                  sans-io contract: WriteBytes or terminal errors only"
