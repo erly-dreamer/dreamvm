@@ -1187,7 +1187,12 @@ fn send_blocking_timeout_when_peer_never_reads() {
     };
     let mut filled = false;
     for _ in 0..512 {
-        if conn.send(make_msg()).is_err() {
+        // Only the typed watermark refusal proves the buffer is genuinely
+        // full; a hard transport error would end the test's premise.
+        if matches!(
+            conn.send(make_msg()),
+            Err(DistBlockingError::WriteBufferFull { .. })
+        ) {
             filled = true;
             break;
         }
@@ -1197,17 +1202,15 @@ fn send_blocking_timeout_when_peer_never_reads() {
         "a peer that never reads must eventually fill the write buffer"
     );
 
-    // Now send_blocking with a short deadline should time out.
+    // send_blocking waits out a full buffer rather than refusing it (it never
+    // returns WriteBufferFull), so a short deadline must land on the
+    // documented Timeout { stage: Write }.
     let short_deadline = std::time::Instant::now() + Duration::from_millis(100);
-    let result = conn.send_blocking(make_msg(), short_deadline);
-    match result {
+    match conn.send_blocking(make_msg(), short_deadline) {
         Err(DistBlockingError::Timeout {
             stage: TimeoutStage::Write,
         }) => {}
-        Err(DistBlockingError::WriteBufferFull { .. }) => {
-            // Also acceptable: the buffer was already full before we even started.
-        }
-        other => panic!("expected Timeout(Write) or WriteBufferFull, got: {other:?}"),
+        other => panic!("expected Timeout(Write), got: {other:?}"),
     }
 }
 
@@ -1715,7 +1718,11 @@ fn acceptor_already_pending_silent_close() {
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         stream.write_all(&send_name_frame).expect("write send_name");
         let mut buf = [0u8; 64];
-        stream.read(&mut buf).unwrap_or(0)
+        // Preserve the read result: only a successful Ok(0) is evidence of
+        // the silent close; mapping an error to zero would fake the EOF.
+        stream
+            .read(&mut buf)
+            .expect("the silent close must arrive as a clean EOF, not a read error")
     });
 
     let err = listener
@@ -2155,13 +2162,18 @@ fn acceptor_rejects_legacy_n_packet_with_peer_version_too_old() {
     );
 }
 
-/// Acceptor with `AllowSimultaneous` decision rejects a legacy `'n'`
-/// send_name frame with `PeerVersionTooOld`.
+/// A legacy `'n'` send_name frame is rejected with `PeerVersionTooOld` even
+/// when the accept predicate would allow simultaneous connect.
 ///
-/// Covers the `run_manual_acceptor_handshake_inner` path, which bypasses
-/// the `Handshake` state machine and must perform the version check itself.
+/// Routing note: the acceptor predispatch (`send_name_peer`) cannot parse a
+/// legacy frame into a modern node name, so it defaults to
+/// `AcceptDecision::Accept` and this rejection comes from the `Handshake`
+/// state machine. The AllowSimultaneous manual path never sees legacy frames
+/// through the listener dispatch; `blocking::handshake`'s
+/// `manual_acceptor_rejects_legacy_n_before_the_state_machine` covers that
+/// guard at its own boundary.
 #[test]
-fn allow_simultaneous_rejects_legacy_n_packet() {
+fn legacy_n_packet_rejected_under_allow_simultaneous_predicate() {
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),
         HARNESS_CREATION,
@@ -3098,19 +3110,20 @@ fn allow_simultaneous_rejects_peer_missing_mandatory_flags() {
 /// processing should surface `DecodeAfterHandshake` rather than returning
 /// Ok(conn) with a silently broken connection.
 ///
-/// The test is best-effort: if the OS delivers the malformed bytes in a
-/// separate TCP segment (after the 4096-byte read buffer is consumed by the
-/// handshake), they arrive on the first `poll` rather than in the remainder.
-/// In that case `connect_at` returns Ok and the first poll returns the error --
-/// both outcomes are correct; only "silently returns Ok and never signals Closed"
-/// is wrong.
+/// The test is best-effort about WHERE the malformed bytes land: if the OS
+/// delivers them in a separate TCP segment (after the 4096-byte read buffer is
+/// consumed by the handshake), they arrive on the first `poll` rather than in
+/// the remainder. In that case `connect_at` returns Ok and the first poll must
+/// still produce the terminal observation (a `DecodeAfterHandshake` error or a
+/// `Closed` event); a plain no-event timeout is the silent stall this test
+/// catches. The bytes were written before the handshake completed, so by the
+/// time the post-connect poll runs the socket is readable and the observation
+/// is deterministic.
 ///
 /// Fail-when-reverted: without the BadFrame check in the remainder loop, a
 /// malformed pipelined frame is pushed into event_queue as-is; subsequent
-/// `poll` reads see Connection::failed=true and timeout rather than signaling
-/// Closed. The test cannot distinguish the Ok-then-immediate-error path from
-/// the pre-fix Ok-then-stall path in all OS configs, so it accepts both
-/// immediate-error-from-connect and Ok-then-error-from-first-poll as valid.
+/// `poll` reads see Connection::failed=true and time out rather than signaling
+/// Closed -- which the case-2 arm now rejects.
 #[test]
 fn pipelined_malformed_frame_surfaces_decode_error_not_silent_stall() {
     // Harness: complete the handshake, then send a corrupt dist frame
@@ -3119,9 +3132,11 @@ fn pipelined_malformed_frame_surfaces_decode_error_not_silent_stall() {
     // as remainder bytes.
     //
     // A dist frame after the handshake uses 4-byte length prefix (Packet4)
-    // with the dist header. We send a length field of 0x00_00_00_FF (255 bytes)
-    // but only provide 3 bytes of body -- this is truncated AND the body bytes
-    // are not a valid dist header, so Connection::feed_bytes returns BadFrame.
+    // with the dist header. The frame is COMPLETE but undecodable: a length
+    // of 3 followed by 3 body bytes whose first byte is not a dist-frame tag
+    // ('D', 'p', 'E', 'F'). A truncated frame would not work here -- the
+    // decoder buffers it awaiting the missing continuation bytes and never
+    // produces a BadFrame, so no terminal observation could exist.
     let (addr, _handle) = spawn_harness(|mut stream| {
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -3159,13 +3174,12 @@ fn pipelined_malformed_frame_surfaces_decode_error_not_silent_stall() {
         let ack_digest = test_digest(COOKIE, initiator_challenge);
         let ack_frame = build_challenge_ack(&ack_digest);
 
-        // Construct a malformed dist frame (4-byte Packet4 length + 3 garbage bytes).
-        // The length field claims 255 bytes of body but we only send 3, making
-        // the frame truncated. Combined with a non-zero passthrough byte, this
-        // is guaranteed to produce a BadFrame from Connection::feed_bytes.
+        // Construct a malformed dist frame: a complete 3-byte body whose
+        // leading byte is not a dist-frame tag, so Connection::feed_bytes
+        // fails it immediately as a BadFrame.
         let mut malformed = Vec::new();
-        malformed.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF]); // Packet4 length = 255
-        malformed.extend_from_slice(&[0xDE, 0xAD, 0xBE]); // 3 garbage body bytes
+        malformed.extend_from_slice(&[0x00, 0x00, 0x00, 0x03]); // Packet4 length = 3
+        malformed.extend_from_slice(&[0x01, 0x02, 0x03]); // unknown tag 0x01
 
         // Send challenge_ack and malformed frame concatenated in one write
         // to maximise the chance they arrive in the same TCP segment (and thus
@@ -3195,17 +3209,17 @@ fn pipelined_malformed_frame_surfaces_decode_error_not_silent_stall() {
 
     // Case 1: malformed bytes arrived in the remainder -- connect_at returns Err.
     // Case 2: malformed bytes arrived in a separate TCP segment -- connect_at
-    //         returns Ok and the first poll returns Err (the fix ensures Closed
-    //         is signaled promptly rather than waiting for dead-peer timeout).
+    //         returns Ok and the first poll returns Err or a Closed event.
+    // Either way the terminal observation is required: the malformed bytes
+    // were written before the handshake completed, so by the time poll runs
+    // the socket is readable and a plain no-event timeout is exactly the
+    // silent stall this test exists to catch.
     match connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts) {
         Err(DistBlockingError::DecodeAfterHandshake { .. }) => {
             // Case 1: remainder path caught the BadFrame immediately. Test passed.
         }
         Ok(mut conn) => {
-            // Case 2: bytes arrived late. Poll should surface Closed (not timeout).
-            // Use a generous timeout (500ms) well within net_ticktime (500ms),
-            // but any Closed or DecodeAfterHandshake means the fix is working.
-            // Pre-fix: poll would time out without emitting Closed (silently stall).
+            // Case 2: bytes arrived on the first poll instead of the remainder.
             let result = conn.poll(Duration::from_millis(400));
             match result {
                 Ok(events) if events.iter().any(|e| matches!(e, DistEvent::Closed { .. })) => {
@@ -3215,11 +3229,7 @@ fn pipelined_malformed_frame_surfaces_decode_error_not_silent_stall() {
                     // Case 2b: Err directly from poll.
                 }
                 other => {
-                    // The result is acceptable as long as it's not a plain Ok([])
-                    // timeout with no events. But with net_ticktime = 500ms and
-                    // the harness holding the socket open, this is ambiguous --
-                    // log but don't fail hard on this specific OS-scheduling case.
-                    let _ = other; // OS-dependent timing; cannot assert hard here.
+                    panic!("expected a terminal decode error or Closed event, got: {other:?}")
                 }
             }
         }
@@ -4149,7 +4159,19 @@ fn up_pending_with_resolver_err_aborts_handshake() {
             match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => received_after_reply.extend_from_slice(&tmp[..n]),
-                Err(_) => break,
+                // The drain's legitimate ends are the acceptor's clean EOF
+                // (Ok(0)) and its own 500 ms read timeout while the acceptor
+                // stays silent; a hard read error is a failed drain, not an
+                // empty one.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => panic!("hard read error while draining: {e}"),
             }
         }
         received_after_reply
@@ -4545,67 +4567,16 @@ fn error_too_many_pending_handshakes() {
 
 // --- HandshakeFrameTooLarge ---
 
-/// The initiator handshake returns `HandshakeFrameTooLarge` when the
-/// acceptor sends a status frame whose declared length exceeds
-/// `MAX_HANDSHAKE_FRAME_LEN` (64 KiB).
+/// `HandshakeFrameTooLarge` Display reports the declared length and cap.
 ///
-/// Precondition: a scripted acceptor that drains the send_name frame, then
-/// sends a status frame with a 2-byte length prefix set to 0xFFFF (65535
-/// bytes), which exceeds the 64 KiB cap.
+/// The wire path that would produce this error is not reachable from the
+/// blocking adapter: Packet2 framing caps a declared length at `u16::MAX`
+/// (65535), below the 64 KiB (65536) state-machine cap, and Packet4 framing
+/// (where the cap is reachable) is not used by the plaintext handshake. The
+/// variant is retained in the error enum and its Display path is exercised
+/// via a direct constructor.
 #[test]
 fn error_handshake_frame_too_large() {
-    // Harness: drain send_name, then send a status frame whose length prefix
-    // declares 0xFFFF bytes. The state machine reads the prefix and raises
-    // HandshakeFrameTooLarge before allocating a 65 KiB buffer.
-    let (addr, _handle) = spawn_harness(|mut stream| {
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-
-        // Drain send_name frame.
-        let mut len_buf = [0u8; 2];
-        if stream.read_exact(&mut len_buf).is_err() {
-            return Vec::new();
-        }
-        let flen = u16::from_be_bytes(len_buf) as usize;
-        let mut fbuf = vec![0u8; flen];
-        let _ = stream.read_exact(&mut fbuf);
-
-        // Send a frame with length prefix 0xFFFF (65535 bytes), which
-        // exceeds MAX_HANDSHAKE_FRAME_LEN (64 * 1024 = 65536 -- note:
-        // 0xFFFF = 65535, which is ≤ 65536, so use a separate approach).
-        //
-        // The sans-io cap is `frame_len > MAX_HANDSHAKE_FRAME_LEN` where
-        // MAX_HANDSHAKE_FRAME_LEN = 64 * 1024 = 65536. A u16 prefix maxes
-        // out at 65535, which does NOT exceed 65536. The state machine uses
-        // a 4-byte length for some frames. Let's check what framing the
-        // initiator uses: Packet2 = 2-byte prefix. The recv_status frame is
-        // also Packet2 on the initiator side. With a 2-byte prefix the
-        // maximum declarable length is 65535, which is < 65536 (the cap),
-        // so HandshakeFrameTooLarge cannot be triggered via the Packet2
-        // initiator path with a u16 length field.
-        //
-        // Instead: the acceptor path (DistListener) accepts incoming connections
-        // and reads the send_name frame with a 2-byte prefix (max 65535 bytes),
-        // which is under the cap. The HandshakeFrameTooLarge check fires in
-        // the sans-io state machine for ACCEPTOR frames too. On the acceptor
-        // path the send_name frame is read manually before the state machine
-        // so it doesn't go through the cap check. The cap is checked by the
-        // state machine when IT reads; for Packet2 the u16 max is under the cap.
-        //
-        // In short: HandshakeFrameTooLarge is not reachable from the Packet2
-        // (u16-prefixed) handshake framing because u16::MAX < MAX_HANDSHAKE_FRAME_LEN.
-        // It IS reachable from Packet4 framing, which is not currently used
-        // by either the initiator or the acceptor in the blocking adapter.
-        //
-        // This test is therefore documented as deferred: the variant exists
-        // in the error enum for future-proofing and the Display path is
-        // exercised via a direct constructor below.
-        let _ = stream; // harness exits cleanly
-        Vec::new()
-    });
-
-    // Exercise the Display path directly (the code path that would produce
-    // the error from the wire is not reachable via Packet2 framing).
     let err = DistBlockingError::HandshakeFrameTooLarge {
         len: 70_000,
         max: 65_536,
@@ -4613,9 +4584,6 @@ fn error_handshake_frame_too_large() {
     let s = err.to_string();
     assert!(s.contains("70000"), "Display must include len; got: {s:?}");
     assert!(s.contains("65536"), "Display must include max; got: {s:?}");
-
-    // The harness addr is unused in this test (spawned harness exits cleanly).
-    let _ = addr;
 }
 
 // --- BadAliveReply ---
