@@ -1883,3 +1883,32 @@ binop_test!(binop_ge, ">=", BinOpKind::Ge);
 binop_test!(binop_gt, ">", BinOpKind::Gt);
 binop_test!(binop_exact_ne, "=/=", BinOpKind::ExactNe);
 binop_test!(binop_eq, "==", BinOpKind::Eq);
+
+// ---------------------------------------------------------------------------
+// Nested discriminators
+// ---------------------------------------------------------------------------
+
+#[test]
+fn record_init_rejects_wrong_nested_tag() {
+    // {record, 1, r, [{map_field_assoc, 1, k, v}]}: an arity-4 tuple
+    // with the wrong discriminator must be rejected, not silently
+    // decoded as a record-field initializer.
+    let field = tuple(vec![
+        term_atom("map_field_assoc"),
+        small_int(1),
+        term_atom("k"),
+        term_atom("v"),
+    ]);
+    let term = tuple(vec![
+        term_atom("record"),
+        small_int(1),
+        term_atom("r"),
+        list(vec![field]),
+    ]);
+    match parse_expr(term) {
+        Err(ParseError::UnknownExpressionTag { tag }) => {
+            assert_eq!(tag.as_str(), "map_field_assoc");
+        }
+        other => panic!("expected UnknownExpressionTag(map_field_assoc), got {other:?}"),
+    }
+}

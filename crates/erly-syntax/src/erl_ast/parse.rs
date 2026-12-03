@@ -292,9 +292,22 @@ fn parse_function_form(term: Term) -> Result<Form, ParseError> {
     let name = expect_atom(rest.next_field())?;
     let arity = expect_u32_arity(&rest.next_field(), "function_arity")?;
     let clause_terms = expect_list_proper(rest.next_field())?;
+    if clause_terms.is_empty() {
+        return Err(ParseError::ExpectedNonEmptyList { form: "function" });
+    }
     let mut clauses = Vec::with_capacity(clause_terms.len());
     for c in clause_terms {
-        clauses.push(parse_clause(c)?);
+        let clause = parse_clause(c)?;
+        // The declared arity fixes every clause head length; a clause
+        // with a different pattern count is malformed absform.
+        if clause.patterns.len() != arity as usize {
+            return Err(ParseError::WrongArity {
+                expected: arity as usize,
+                got: clause.patterns.len(),
+                form: "function_clause",
+            });
+        }
+        clauses.push(clause);
     }
     Ok(Form::Function {
         name,
@@ -411,16 +424,14 @@ fn parse_record_field_inner(
     match &term {
         Term::Tuple(elems) if elems.len() == 3 => {
             // {record_field, ANNO, {atom, _, Name}} -- no default
-            let mut e = expect_tuple_arity(term, 3, "record_field")?;
-            e.next_field(); // "record_field" tag
+            let mut e = expect_tagged_tuple(term, "record_field", 3)?;
             let anno = decode_anno(e.next_field())?;
             let name = parse_atom_name_term(e.next_field())?;
             Ok((name, None, anno))
         }
         Term::Tuple(elems) if elems.len() == 4 => {
             // {record_field, ANNO, {atom, _, Name}, DefaultExpr}
-            let mut e = expect_tuple_arity(term, 4, "record_field")?;
-            e.next_field(); // "record_field" tag
+            let mut e = expect_tagged_tuple(term, "record_field", 4)?;
             let anno = decode_anno(e.next_field())?;
             let name = parse_atom_name_term(e.next_field())?;
             let default_expr = parse_expr(e.next_field())?;
@@ -516,15 +527,23 @@ fn parse_spec_or_callback(
     is_callback: bool,
     value: Term,
 ) -> Result<Form, ParseError> {
+    // Structured-error labels name the declaration actually being read,
+    // so a malformed -callback never reports itself as a spec.
+    let (form_label, name_label) = if is_callback {
+        ("callback", "callback_name")
+    } else {
+        ("spec", "spec_name")
+    };
+
     // value is a 2-tuple: {NameSpec, [FunctionType, ...]}
-    let mut outer = expect_tuple_arity(value, 2, "spec")?;
+    let mut outer = expect_tuple_arity(value, 2, form_label)?;
     let name_spec = outer.next_field();
     let ft_list_term = outer.next_field();
 
     // Decode the name-spec tuple.
     let (target, name, arity) = match &name_spec {
         Term::Tuple(elems) if elems.len() == 2 => {
-            let mut e = expect_tuple_arity(name_spec, 2, "spec_name")?;
+            let mut e = expect_tuple_arity(name_spec, 2, name_label)?;
             let n = expect_atom(e.next_field())?;
             let a = expect_u32_arity(&e.next_field(), "spec_arity")?;
             let target = if is_callback {
@@ -549,14 +568,17 @@ fn parse_spec_or_callback(
             (SpecTarget::Remote { module }, n, a)
         }
         other => {
-            return Err(ParseError::WrongArity {
-                expected: 2,
-                got: if let Term::Tuple(e) = other {
-                    e.len()
-                } else {
-                    0
+            // A non-tuple name-spec is a shape error, not a zero-width
+            // tuple; report what was actually seen.
+            return Err(match other {
+                Term::Tuple(e) => ParseError::WrongArity {
+                    expected: 2,
+                    got: e.len(),
+                    form: name_label,
                 },
-                form: "spec_name_spec",
+                _ => ParseError::ExpectedTuple {
+                    got: describe(other),
+                },
             });
         }
     };

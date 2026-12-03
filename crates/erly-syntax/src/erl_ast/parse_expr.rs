@@ -19,7 +19,7 @@ use crate::erl_ast::decode_helpers::{
     expect_tuple_arity, expect_u32_arity, parse_atom_name_term, parse_record_field_init_name,
     parse_record_name_term, tuple_tag,
 };
-use crate::erl_ast::error::ParseError;
+use crate::erl_ast::error::{ParseError, TermDescription};
 use crate::erl_ast::expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, Qualifier,
     ReceiveAfter, RecordFieldInit, UnaryOpKind,
@@ -1196,6 +1196,10 @@ fn parse_map_field_pattern(term: Term) -> Result<(Box<Expr>, Box<Expr>, Anno), P
 
 /// Strip the tag atom from a tagged tuple and return the remaining elements.
 /// `total_arity` includes the tag.
+///
+/// Every caller passes the absform tag as `form`, so the tag itself is
+/// validated here: each nested form's discriminator is enforced at its
+/// admission boundary, not assumed from the dispatch that led here.
 fn untagged(
     mut term: Term,
     total_arity: usize,
@@ -1210,8 +1214,26 @@ fn untagged(
                     form,
                 });
             }
+            // Validate the discriminator before stripping it.
+            match elems.first() {
+                Some(Term::Atom(a)) if a.as_str() == form => {}
+                Some(Term::Atom(a)) => {
+                    let tag = a.clone();
+                    return Err(ParseError::UnknownExpressionTag { tag });
+                }
+                Some(other) => {
+                    return Err(ParseError::ExpectedAtom {
+                        got: describe(other),
+                    });
+                }
+                None => {
+                    return Err(ParseError::ExpectedTuple {
+                        got: TermDescription::Tuple { arity: 0 },
+                    });
+                }
+            }
             let mut fields = std::mem::take(elems).into_iter();
-            let _ = fields.next(); // consume the tag
+            let _ = fields.next(); // consume the validated tag
             Ok(TupleFields::from_iter(fields))
         }
         other => Err(ParseError::ExpectedTuple {

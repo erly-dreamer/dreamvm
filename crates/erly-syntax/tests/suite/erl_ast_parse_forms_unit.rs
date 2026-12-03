@@ -289,7 +289,7 @@ fn anno_rejects_oversized_bigint_line() {
 fn file_attribute_rejects_oversized_bigint_line() {
     // The -file line goes through the shared i64 conversion; an
     // oversized magnitude must surface as BadIntegerWidth.
-    let value = tuple(vec![term_atom("f.erl"), bigint(vec![0xff; 16])]);
+    let value = tuple(vec![Term::Binary(b"f.erl".to_vec()), bigint(vec![0xff; 16])]);
     let form_term = attribute(small_int(1), "file", value);
     match parse_form(form_term) {
         Err(ParseError::BadIntegerWidth { context: "file_line" }) => {}
@@ -773,5 +773,114 @@ fn native_record_falls_through_to_dedicated_variant_not_wild() {
         Form::NativeRecord { .. } => {}
         Form::WildAttribute { .. } => panic!("native_record fell through to WildAttribute"),
         other => panic!("unexpected form: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Role contracts: discriminators and cross-field consistency
+// ---------------------------------------------------------------------------
+
+/// Build `{clause, ANNO, Patterns, Guards, Body}`.
+fn clause_term(anno: Term, patterns: Vec<Term>, body: Vec<Term>) -> Term {
+    tuple(vec![
+        term_atom("clause"),
+        anno,
+        list(patterns),
+        list(vec![]),
+        list(body),
+    ])
+}
+
+fn var_pattern(anno: Term, name: &str) -> Term {
+    tuple(vec![term_atom("var"), anno, term_atom(name)])
+}
+
+fn atom_body(anno: Term, a: &str) -> Term {
+    tuple(vec![term_atom("atom"), anno, term_atom(a)])
+}
+
+#[test]
+fn function_form_rejects_empty_clause_list() {
+    let form_term = tuple(vec![
+        term_atom("function"),
+        small_int(1),
+        term_atom("f"),
+        small_int(0),
+        list(vec![]),
+    ]);
+    match parse_form(form_term) {
+        Err(ParseError::ExpectedNonEmptyList { form: "function" }) => {}
+        other => panic!("expected ExpectedNonEmptyList(function), got {other:?}"),
+    }
+}
+
+#[test]
+fn function_form_rejects_clause_arity_mismatch() {
+    // Declared arity 2, but the clause head binds one pattern.
+    let clause = clause_term(
+        small_int(2),
+        vec![var_pattern(small_int(2), "A")],
+        vec![atom_body(small_int(2), "ok")],
+    );
+    let form_term = tuple(vec![
+        term_atom("function"),
+        small_int(1),
+        term_atom("f"),
+        small_int(2),
+        list(vec![clause]),
+    ]);
+    match parse_form(form_term) {
+        Err(ParseError::WrongArity {
+            expected: 2,
+            got: 1,
+            form: "function_clause",
+        }) => {}
+        other => panic!("expected WrongArity(2, 1, function_clause), got {other:?}"),
+    }
+}
+
+#[test]
+fn spec_name_non_tuple_reports_expected_tuple() {
+    // {attribute, 1, spec, {f, []}} -- the name spec is a bare atom, a
+    // shape error, not a zero-width tuple.
+    let value = tuple(vec![term_atom("f"), list(vec![])]);
+    let form_term = attribute(small_int(1), "spec", value);
+    match parse_form(form_term) {
+        Err(ParseError::ExpectedTuple { got }) => {
+            assert_eq!(got.to_string(), "atom(f)");
+        }
+        other => panic!("expected ExpectedTuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn callback_container_error_labels_callback() {
+    // A malformed -callback container must report the callback kind,
+    // not the shared decoder's spec label.
+    let value = tuple(vec![term_atom("f"), list(vec![]), term_atom("extra")]);
+    let form_term = attribute(small_int(1), "callback", value);
+    match parse_form(form_term) {
+        Err(ParseError::WrongArity {
+            expected: 2,
+            got: 3,
+            form: "callback",
+        }) => {}
+        other => panic!("expected WrongArity(2, 3, callback), got {other:?}"),
+    }
+}
+
+#[test]
+fn record_field_typed_wrapper_rejects_wrong_inner_tag() {
+    // {attribute, 1, record, {r, [{typed_record_field,
+    //   {var, 2, x}, {atom, 3, t}}]}} -- the inner term must carry the
+    // record_field discriminator, not just the right arity.
+    let inner = tuple(vec![term_atom("var"), small_int(2), term_atom("x")]);
+    let field_type = tuple(vec![term_atom("atom"), small_int(3), term_atom("t")]);
+    let field = tuple(vec![term_atom("typed_record_field"), inner, field_type]);
+    let value = tuple(vec![term_atom("r"), list(vec![field])]);
+    let form_term = attribute(small_int(1), "record", value);
+    match parse_form(form_term) {
+        Err(ParseError::UnknownFormTag { tag }) => assert_eq!(tag.as_str(), "var"),
+        other => panic!("expected UnknownFormTag(var), got {other:?}"),
     }
 }
