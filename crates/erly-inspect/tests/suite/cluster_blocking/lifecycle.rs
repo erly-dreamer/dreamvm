@@ -11,6 +11,7 @@ use erly_etf::Term;
 use erly_symbols::NodeName;
 
 use erly_inspect::cluster::blocking::{ClusterClient, ClusterClientError};
+use erly_inspect::cluster::{ReplyParseError, SessionError};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -223,18 +224,33 @@ fn channel_close_after_send_surfaces_as_nodedown() {
 }
 
 /// A decode error leaves the connection usable for subsequent calls.
+///
+/// The first reply is a well-formed RPC answer the probe parser rejects
+/// (an integer where an atom is expected): the badrpc guard passes it
+/// through and the reply parser surfaces `BadReply` -- the named
+/// decoder-failure branch. The second probe succeeds.
 #[test]
 fn decode_error_connection_remains_usable() {
-    // `probe` expects an atom; give it a tuple -> triggers BadReply.
-    let bad = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // `probe` expects an atom; an integer reaches the reply parser and
+    // triggers the decoder branch, not the `{badrpc, _}` envelope path.
+    let bad = Term::SmallInteger(123);
     // Second reply: valid probe atom.
     let good = probe_reply();
     let (mut live, sent) = build_live_with_replies(vec![bad, good]);
 
     let first = live.probe();
+    let Err(ClusterClientError::Cluster { call, source }) = &first else {
+        panic!("first probe with bad reply should fail with the mapped error, got {first:?}");
+    };
+    assert_eq!(*call, "probe");
     assert!(
-        first.is_err(),
-        "first probe with bad reply should fail, got {first:?}"
+        matches!(
+            source,
+            SessionError::BadReply {
+                reason: ReplyParseError::UnexpectedShape { context: "node reply", .. }
+            }
+        ),
+        "expected the decoder-failure branch, got {source:?}"
     );
 
     let second = live.probe();

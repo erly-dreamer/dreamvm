@@ -85,7 +85,7 @@ fn load_companion_on_peer(
     };
     let args = Term::List {
         elements: vec![
-            Term::Atom(companion_module),
+            Term::Atom(companion_module.clone()),
             filename,
             Term::Binary(beam.bytes.to_vec()),
         ],
@@ -108,11 +108,13 @@ fn load_companion_on_peer(
             rpc.on_event(event);
         }
         if let Status::Ready(reply) = rpc.poll(id) {
-            // {module, erly_companion} is the success shape.
+            // {module, erly_companion} is the success shape; the acknowledged
+            // module must be the one this helper requested.
             match reply {
                 Term::Tuple(ref elems)
                     if elems.len() == 2
-                        && matches!(&elems[0], Term::Atom(a) if a.as_str() == "module") =>
+                        && matches!(&elems[0], Term::Atom(a) if a.as_str() == "module")
+                        && matches!(&elems[1], Term::Atom(m) if m == &companion_module) =>
                 {
                     return;
                 }
@@ -517,17 +519,19 @@ fn ets_first_keys_against_real_otp_with_companion() {
                 rpc.on_event(event);
             }
             if let Status::Ready(reply) = rpc.poll(id) {
-                // OTP returns a charlist, e.g. [50, 55] for "27".
+                // OTP returns a charlist, e.g. [50, 55] for "27". The whole
+                // list representation must be a proper charlist before it is
+                // parsed: a non-Nil tail or a non-integer element is a wire
+                // surprise, not silently filtered text.
                 let major_str = match &reply {
-                    Term::List { elements, .. } => {
+                    Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
                         let chars: Vec<u8> = elements
                             .iter()
-                            .filter_map(|t| {
-                                if let Term::SmallInteger(n) = t {
-                                    Some(*n)
-                                } else {
-                                    None
-                                }
+                            .map(|t| match t {
+                                Term::SmallInteger(n) => *n,
+                                other => panic!(
+                                    "unexpected element in otp_release charlist: {other:?}"
+                                ),
                             })
                             .collect();
                         String::from_utf8(chars).unwrap_or_default()

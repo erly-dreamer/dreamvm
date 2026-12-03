@@ -315,10 +315,13 @@ fn reload_covworker_retry(fixture: &OtpFixture, tmpdir: &str, attempt_short_pref
                 continue;
             }
             Ok(Some(reply)) => {
-                // {module, covworker} -> success.
+                // {module, covworker} -> success; the acknowledged module
+                // must be the one this helper requested.
                 match &reply {
                     Term::Tuple(elems) if elems.len() == 2 => {
-                        if matches!(&elems[0], Term::Atom(atom) if atom.as_str() == "module") {
+                        if matches!(&elems[0], Term::Atom(atom) if atom.as_str() == "module")
+                            && matches!(&elems[1], Term::Atom(m) if m.as_str() == "covworker")
+                        {
                             return;
                         }
                         panic!("reload_covworker_retry: unexpected reply: {reply:?}");

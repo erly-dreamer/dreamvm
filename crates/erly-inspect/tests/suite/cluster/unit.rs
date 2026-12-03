@@ -98,10 +98,20 @@ fn assert_badrpc(err: ReplyParseError, context: &'static str, reason: &str) {
 }
 
 fn charlist(s: &str) -> Term {
+    // Encode Unicode scalar values, not UTF-8 bytes: an Erlang charlist is
+    // a list of codepoints, so one character is one list element. ASCII
+    // inputs (the common case here) keep their byte values; the dedicated
+    // above-Latin-1 test pins the multi-byte case.
     make_list(
-        s.as_bytes()
-            .iter()
-            .map(|byte| Term::SmallInteger(*byte))
+        s.chars()
+            .map(|ch| {
+                let codepoint = ch as u32;
+                if codepoint <= u8::MAX as u32 {
+                    Term::SmallInteger(codepoint as u8)
+                } else {
+                    Term::Integer(codepoint as i32)
+                }
+            })
             .collect(),
     )
 }
@@ -2815,6 +2825,28 @@ mod session_companion_tests {
             matches!(result, Err(SessionError::Timeout)),
             "expected Timeout, got {result:?}"
         );
+        // The timeout must have fired on the ETS leg, not the probe leg:
+        // both the probe and the ETS request must have reached the wire,
+        // otherwise the test would pass without exercising the shared
+        // deadline handoff between the two round trips.
+        {
+            let sent_lock = sent.lock().expect("sent lock");
+            let calls = sent_calls(&sent_lock);
+            assert_eq!(
+                calls.len(),
+                2,
+                "probe and ETS requests must both be submitted, got {calls:?}"
+            );
+            assert_eq!(
+                calls[1],
+                (
+                    "erly_companion".to_owned(),
+                    "ets_first_keys".to_owned(),
+                    vec![Term::Atom(Atom::known("my_table")), Term::SmallInteger(10)]
+                ),
+                "the deadline must expire while awaiting the ETS reply"
+            );
+        }
         // Shared deadline: elapsed approaches `total_timeout`. Two
         // independent deadlines would push elapsed to ~total_timeout +
         // probe_delay (a fresh budget on the ets call). Allow generous

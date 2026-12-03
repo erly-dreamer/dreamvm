@@ -6,6 +6,7 @@ use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_local_caller};
 use erly_dist::pool::blocking::{
     ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy, SkipReason,
 };
+use erly_dist::DistMessage;
 use erly_etf::{BigInt, Sign, Term};
 use erly_inspect::cluster::fanout::{FleetError, FleetSession, NodeDownReason, WhereisTarget};
 use erly_inspect::cluster::{ClusterError, ReplyParseError, SessionError, TermDescription};
@@ -17,6 +18,33 @@ use erly_symbols::{Atom, NodeName, Pid};
 
 fn node(s: &str) -> NodeName {
     NodeName::parse(s).expect("valid node name in test")
+}
+
+/// Extract the RPC call target `(module, function)` from a `RegSend`
+/// envelope (`{'$gen_call', From, {call, M, F, A, Gleader}}`).
+fn extract_call_target(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is tuple");
+    };
+    assert!(request.len() >= 3);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (m.as_str().to_owned(), f.as_str().to_owned())
 }
 
 fn healthy_adapter() -> MockAdapter {
@@ -538,6 +566,16 @@ fn whereis_anywhere_no_peers_all_skipped() {
             break;
         }
     }
+    // Precondition for the NoPeers assertion below: all three named peers
+    // must actually be Failed (Connecting peers are equally exempt from
+    // dispatch under `fan_out_wait_connecting = false`, so an unproven
+    // state would let NoPeers pass without the intended setup).
+    let peers = pool.peers();
+    assert_eq!(peers.len(), 3);
+    assert!(
+        peers.iter().all(|s| matches!(s.state, PeerState::Failed { .. })),
+        "all three peers must be Failed before the fleet call, got: {peers:?}"
+    );
     // All three peers are Failed -> skipped in fan_out; no closure ran.
     let _ = local;
     let mut fleet = FleetSession::new(&mut pool);
@@ -658,6 +696,16 @@ fn partition_view_no_peers_all_skipped() {
             break;
         }
     }
+    // Precondition for the NoPeers assertion below: all three named peers
+    // must actually be Failed (Connecting peers are equally exempt from
+    // dispatch under `fan_out_wait_connecting = false`, so an unproven
+    // state would let NoPeers pass without the intended setup).
+    let peers = pool.peers();
+    assert_eq!(peers.len(), 3);
+    assert!(
+        peers.iter().all(|s| matches!(s.state, PeerState::Failed { .. })),
+        "all three peers must be Failed before the fleet call, got: {peers:?}"
+    );
     let _ = local;
     let mut fleet = FleetSession::new(&mut pool);
     let result = fleet.partition_view(Duration::from_millis(100));
@@ -840,14 +888,17 @@ fn cluster_topology_returns_nodes_connected_views() {
     let n2 = node("topology_b@127.0.0.1");
     let n3 = node("topology_c@127.0.0.1");
 
-    let mut pool = make_pool(vec![
-        Ok(scripted_adapter(vec![term_list(vec![atom_term(
-            "topology_c@127.0.0.1",
-        )])])),
-        Ok(scripted_adapter(vec![term_list(vec![atom_term(
-            "topology_c@127.0.0.1",
-        )])])),
-    ]);
+    // Keep each scripted adapter's send record: the view assertions below
+    // are only meaningful when the recorded request actually selected the
+    // connected-node route (`erlang:nodes(connected)`), which the mock's
+    // reply synthesis alone cannot distinguish from `erlang:nodes/0`.
+    let (adapter1, sent1) = MockAdapter::new(vec![term_list(vec![atom_term(
+        "topology_c@127.0.0.1",
+    )])]);
+    let (adapter2, sent2) = MockAdapter::new(vec![term_list(vec![atom_term(
+        "topology_c@127.0.0.1",
+    )])]);
+    let mut pool = make_pool(vec![Ok(adapter1), Ok(adapter2)]);
     pool.add_peer(n1.clone());
     pool.add_peer(n2.clone());
     drain_until_all_up(&mut pool, &[n1.clone(), n2.clone()], Duration::from_secs(2));
@@ -873,6 +924,42 @@ fn cluster_topology_returns_nodes_connected_views() {
         Some(&vec![n3]),
         "second scripted peer should report connected nodes"
     );
+
+    // Each recorded fleet request selected `erlang:nodes(connected)`, not
+    // the plain visible-nodes `erlang:nodes/0` call.
+    for (name, sent) in [("topology_a", &sent1), ("topology_b", &sent2)] {
+        let messages = sent.lock().unwrap();
+        assert_eq!(
+            messages.len(),
+            1,
+            "{name}: exactly one fleet request expected"
+        );
+        let (module, function) = extract_call_target(&messages[0]);
+        assert_eq!(
+            (module.as_str(), function.as_str()),
+            ("erlang", "nodes"),
+            "{name}: fleet topology must call erlang:nodes"
+        );
+        assert!(
+            matches!(
+                &messages[0],
+                DistMessage::RegSend { message: Term::Tuple(envelope), .. }
+                    if envelope.len() == 3
+                        && matches!(
+                            &envelope[2],
+                            Term::Tuple(request) if request.len() >= 3
+                                && matches!(
+                                    &request[3],
+                                    Term::List { elements, tail }
+                                        if matches!(**tail, Term::Nil)
+                                            && elements.len() == 1
+                                            && matches!(&elements[0], Term::Atom(a) if a.as_str() == "connected")
+                                )
+                        )
+            ),
+            "{name}: expected the connected selector in the request args"
+        );
+    }
 }
 
 #[test]
