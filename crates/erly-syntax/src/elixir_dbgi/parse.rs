@@ -5,7 +5,7 @@ use erly_symbols::Atom;
 
 use crate::elixir_dbgi::decode_helpers::{
     describe, expect_atom, expect_list, expect_map, expect_tuple, expect_u32, map_take,
-    map_take_required, meta_file, meta_line, term_to_u32, utf8_string,
+    map_take_required, meta_file, meta_line, utf8_string,
 };
 use crate::elixir_dbgi::error::{DbgiError, TermDescription};
 use crate::elixir_dbgi::types::{
@@ -189,7 +189,7 @@ fn decode_definition(term: Term) -> Result<Definition, DbgiError> {
     let na_elems = expect_tuple(it.next().unwrap(), 2, "definition {name,arity}")?;
     let mut na_it = na_elems.into_iter();
     let name = expect_atom(na_it.next().unwrap(), "definition name")?;
-    let arity = expect_u32(na_it.next().unwrap(), "definition arity")?;
+    let arity = expect_u32(na_it.next().as_ref().unwrap(), "definition arity")?;
 
     // Kind
     let kind_atom = expect_atom(it.next().unwrap(), "definition kind")?;
@@ -475,10 +475,10 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
                 "spec" | "type" | "opaque" | "callback" => {}
                 _ => continue,
             }
-            let line = term_to_u32(&elems[1]).ok_or_else(|| DbgiError::UnexpectedShape {
-                reason: "absform attribute line not a non-negative integer that fits u32",
-                payload: describe(&elems[1]),
-            })?;
+            let line = expect_u32(
+                &elems[1],
+                "absform attribute line not a non-negative integer that fits u32",
+            )?;
             let payload = elems[3].clone();
 
             match kind {
@@ -560,10 +560,7 @@ fn collect_export_type_names(
                 payload: describe(&kv[0]),
             });
         };
-        let arity = term_to_u32(&kv[1]).ok_or_else(|| DbgiError::UnexpectedShape {
-            reason: context,
-            payload: describe(&kv[1]),
-        })?;
+        let arity = expect_u32(&kv[1], context)?;
         out.insert((name.clone(), arity));
     }
     Ok(())
@@ -593,24 +590,15 @@ fn decode_binary_or_charlist_path(
         Term::Binary(bytes) => utf8_string(bytes, context).map(Some),
         Term::Nil => Ok(None), // empty list = no path
         Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
-            // Charlist: list of codepoint integers.
+            // Charlist: list of codepoint integers. The carrier rule is the
+            // shared u32 helper; `char::from_u32` keeps the Unicode scalar
+            // validation.
             let mut chars = String::with_capacity(elements.len());
             for e in elements {
-                let cp = match e {
-                    Term::SmallInteger(n) => u32::from(*n),
-                    Term::Integer(n) if *n >= 0 => {
-                        u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
-                            reason: "charlist path: codepoint integer overflow",
-                            payload: TermDescription::Integer((*n).into()),
-                        })?
-                    }
-                    other => {
-                        return Err(DbgiError::UnexpectedShape {
-                            reason: "charlist path: element not a non-negative integer",
-                            payload: describe(other),
-                        });
-                    }
-                };
+                let cp = expect_u32(
+                    e,
+                    "charlist path: element not a non-negative integer that fits u32",
+                )?;
                 let ch = char::from_u32(cp).ok_or(DbgiError::UnexpectedShape {
                     reason: "charlist path: invalid Unicode codepoint",
                     payload: TermDescription::Integer(cp.into()),
@@ -648,11 +636,10 @@ fn decode_deprecated_list(term: Term) -> Result<Vec<DeprecatedEntry>, DbgiError>
                                 });
                             }
                         };
-                        let arity =
-                            term_to_u32(&na[1]).ok_or_else(|| DbgiError::UnexpectedShape {
-                                reason: "deprecated entry: arity not a non-negative integer",
-                                payload: describe(&na[1]),
-                            })?;
+                        let arity = expect_u32(
+                            &na[1],
+                            "deprecated entry: arity not a non-negative integer",
+                        )?;
                         (name, arity)
                     }
                     _ => {
@@ -747,10 +734,10 @@ fn decode_fun_arity_list(term: Term) -> Result<Vec<FunArity>, DbgiError> {
                         });
                     }
                 };
-                let arity = term_to_u32(&elems[1]).ok_or_else(|| DbgiError::UnexpectedShape {
-                    reason: "unreachable entry: arity not a non-negative integer",
-                    payload: describe(&elems[1]),
-                })?;
+                let arity = expect_u32(
+                    &elems[1],
+                    "unreachable entry: arity not a non-negative integer",
+                )?;
                 out.push(FunArity { name, arity });
             }
             other => {
@@ -794,10 +781,7 @@ fn decode_spec(payload: Term, line: u32) -> Result<Spec, DbgiError> {
                             });
                         }
                     };
-                    let arity = term_to_u32(&na[1]).ok_or_else(|| DbgiError::UnexpectedShape {
-                        reason: "spec arity not a non-negative integer",
-                        payload: describe(&na[1]),
-                    })?;
+                    let arity = expect_u32(&na[1], "spec arity not a non-negative integer")?;
                     Ok(Spec {
                         name,
                         arity,
@@ -974,10 +958,7 @@ fn decode_callback(payload: Term, line: u32) -> Result<Callback, DbgiError> {
                             });
                         }
                     };
-                    let arity = term_to_u32(&na[1]).ok_or_else(|| DbgiError::UnexpectedShape {
-                        reason: "callback arity not a non-negative integer",
-                        payload: describe(&na[1]),
-                    })?;
+                    let arity = expect_u32(&na[1], "callback arity not a non-negative integer")?;
                     let is_macro = name.as_str().starts_with("MACRO-");
                     Ok(Callback {
                         name,

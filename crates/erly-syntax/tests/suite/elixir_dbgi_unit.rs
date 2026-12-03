@@ -1034,10 +1034,7 @@ fn bigint_carrier_values_fit_u32_fields() {
     // that arrives in a `BigInt` carrier (outside the 32-bit wire forms)
     // but fits `u32` is representable and must decode, not surface
     // UnexpectedShape.
-    let big_five = Term::BigInt(erly_etf::BigInt {
-        sign: erly_etf::Sign::Positive,
-        digits: vec![5],
-    });
+    let big_five = bigint_term(5);
     let def = tuple(vec![
         tuple(vec![atom("foo"), big_five.clone()]),
         atom("def"),
@@ -1049,6 +1046,20 @@ fn bigint_carrier_values_fit_u32_fields() {
         .expect("a fitting BigInt carrier must decode");
     assert_eq!(dbgi.definitions[0].arity, 5);
     assert_eq!(dbgi.definitions[0].line, Some(5));
+
+    // The charlist path shares the carrier rule: a BigInt codepoint that
+    // fits u32 decodes like the same SmallInteger would.
+    let meta = map(vec![
+        kv_pair("module", atom("Elixir.Test")),
+        kv_pair("definitions", nil_term()),
+        kv_pair("attributes", nil_term()),
+        kv_pair("struct", atom("nil")),
+        kv_pair("compile_opts", nil_term()),
+        kv_pair("file", list(vec![bigint_term(97)])),
+    ]);
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1"))
+        .expect("a fitting BigInt charlist codepoint must decode");
+    assert_eq!(dbgi.file.as_deref(), Some("a"));
 }
 
 #[test]
@@ -1060,7 +1071,7 @@ fn bigint_carrier_above_u32_returns_unexpected_shape() {
         digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0x01],
     });
     let def = tuple(vec![
-        tuple(vec![atom("foo"), big_huge]),
+        tuple(vec![atom("foo"), big_huge.clone()]),
         atom("def"),
         list(vec![tuple(vec![atom("line"), u32_term(1)])]),
         list(vec![simple_clause(1)]),
@@ -1070,6 +1081,22 @@ fn bigint_carrier_above_u32_returns_unexpected_shape() {
     assert!(
         matches!(result, Err(DbgiError::UnexpectedShape { .. })),
         "a BigInt above u32::MAX must return UnexpectedShape, got {result:?}"
+    );
+
+    // The charlist path shares the carrier rule: a BigInt codepoint above
+    // u32::MAX is rejected there too.
+    let meta = map(vec![
+        kv_pair("module", atom("Elixir.Test")),
+        kv_pair("definitions", nil_term()),
+        kv_pair("attributes", nil_term()),
+        kv_pair("struct", atom("nil")),
+        kv_pair("compile_opts", nil_term()),
+        kv_pair("file", list(vec![big_huge])),
+    ]);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "a BigInt charlist codepoint above u32::MAX must be rejected, got {result:?}"
     );
 }
 

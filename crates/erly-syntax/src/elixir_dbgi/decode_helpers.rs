@@ -42,19 +42,19 @@ pub(crate) fn expect_atom(term: Term, context: &'static str) -> Result<Atom, Dbg
 /// `BigInt`): [`erly_etf::term_to_u64`] reads the logical value and this
 /// helper narrows it to the `u32` domain. `None` for any other term
 /// shape, a negative value, or a magnitude above `u32::MAX`.
-pub(crate) fn term_to_u32(term: &Term) -> Option<u32> {
+fn term_to_u32(term: &Term) -> Option<u32> {
     erly_etf::term_to_u64(term).and_then(|value| u32::try_from(value).ok())
 }
 
 /// Extract a non-negative integer that fits `u32` from a term.
 ///
-/// All three integer wire carriers are accepted (see [`term_to_u32`]);
+/// All three integer wire carriers are accepted (see [`term_to_u32`]):
 /// any other shape, a negative value, or a magnitude above `u32::MAX`
-/// surfaces `UnexpectedShape`.
-pub(crate) fn expect_u32(term: Term, context: &'static str) -> Result<u32, DbgiError> {
-    term_to_u32(&term).ok_or(DbgiError::UnexpectedShape {
+/// surfaces `UnexpectedShape` carrying `describe(term)`.
+pub(crate) fn expect_u32(term: &Term, context: &'static str) -> Result<u32, DbgiError> {
+    term_to_u32(term).ok_or_else(|| DbgiError::UnexpectedShape {
         reason: context,
-        payload: describe(&term),
+        payload: describe(term),
     })
 }
 
@@ -152,7 +152,7 @@ pub(crate) fn expect_tuple(
 ///   no-line-information case rather than `0`.
 /// - Returns `Err(UnexpectedShape)` when the `:line` key is present but its
 ///   value is not a non-negative integer that fits in `u32` (across all
-///   three integer wire carriers, see [`term_to_u32`]). A malformed value
+///   three integer wire carriers, see [`expect_u32`]). A malformed value
 ///   is not coerced to `0`.
 pub(crate) fn meta_line(meta: &[Term]) -> Result<Option<u32>, DbgiError> {
     for entry in meta {
@@ -161,12 +161,11 @@ pub(crate) fn meta_line(meta: &[Term]) -> Result<Option<u32>, DbgiError> {
             && let Term::Atom(k) = &kv[0]
             && k.as_str() == "line"
         {
-            return term_to_u32(&kv[1])
-                .map(Some)
-                .ok_or(DbgiError::UnexpectedShape {
-                    reason: "meta :line value not a non-negative integer that fits u32",
-                    payload: describe(&kv[1]),
-                });
+            return expect_u32(
+                &kv[1],
+                "meta :line value not a non-negative integer that fits u32",
+            )
+            .map(Some);
         }
     }
     Ok(None)
