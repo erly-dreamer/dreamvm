@@ -111,10 +111,10 @@ mod print;
 mod type_expr;
 
 // Types this crate hands back inside its own AST nodes and errors:
-// `parse_forms` takes `&[Term]`, `Expr::Float` carries an `EtfFloat`,
-// `TypeExpr::BigInteger` a `BigInt`, every name is an `Atom`, and
-// `ParseError::BadAtomInForm` carries an `AtomError`. Naming them from
-// this root spares consumers a dependency on `erly-etf` /
+// `parse_forms` takes an owned form-list `Term`, `Expr::Float` carries
+// an `EtfFloat`, `TypeExpr::BigInteger` a `BigInt`, every name is an
+// `Atom`, and `ParseError::BadAtomInForm` carries an `AtomError`. Naming
+// them from this root spares consumers a dependency on `erly-etf` /
 // `erly-symbols` they otherwise have no reason to take.
 pub use erly_etf::{BigInt, EtfFloat, Term};
 pub use erly_symbols::{Atom, AtomError};

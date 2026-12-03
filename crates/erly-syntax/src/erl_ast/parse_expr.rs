@@ -6,8 +6,9 @@
 //! lambdas, case / if / receive / try / maybe blocks.
 //!
 //! Both feed the form parser's [`parse_forms`](crate::erl_ast::parse_forms)
-//! entry point and are re-exported from the crate root so callers
-//! building their own form dispatch can reach them at the same path.
+//! entry point; they are also re-exported as `#[doc(hidden)]` items under
+//! `crate::erl_ast` (not the crate root) so integration tests can reach
+//! them without wrapping expressions in full form shapes.
 
 use erly_etf::Term;
 use erly_symbols::Atom;

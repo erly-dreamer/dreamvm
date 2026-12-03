@@ -77,27 +77,32 @@ pub enum Expr {
         /// Source position.
         anno: Anno,
     },
-    /// Integer literal that exceeds `i64::MAX`. Carries the wire-shape
-    /// `BigInt` from `erly-etf` because its construction cost was
-    /// already paid at ETF decode; callers needing arithmetic
-    /// convert at the boundary.
+    /// Integer literal carried in the wire-shape `BigInt` from
+    /// `erly-etf`. The variant is selected by the ETF term carrier
+    /// (the value decoded as a big-integer wire form), not by
+    /// magnitude, so it can hold values that also fit `i64`; callers
+    /// needing arithmetic convert at the boundary.
     BigInteger {
         /// Big-integer value.
         value: BigInt,
         /// Source position.
         anno: Anno,
     },
-    /// Float literal. Carries `EtfFloat` so equality and hashing are
-    /// bit-equal (NaN-stable) per the ETF wire-shape contract.
+    /// Float literal. Carries `EtfFloat`, whose `PartialEq`/`Eq`
+    /// compare bit-equal per the ETF wire-shape contract. `EtfFloat`
+    /// construction enforces finite values, so NaN and infinities
+    /// cannot appear here.
     Float {
         /// Float value.
         value: EtfFloat,
         /// Source position.
         anno: Anno,
     },
-    /// Character literal. Stored as a 32-bit codepoint; the OTP
-    /// scanner accepts codepoints that Rust's `char` rejects
-    /// (surrogates, values above `0x10FFFF`).
+    /// Character literal. Stored as a 32-bit codepoint. This carrier is
+    /// the typed term boundary, not OTP's source scanner: `erl_scan`
+    /// only produces valid Unicode scalar values (the `?UNICODE` guard
+    /// in `erl_scan.erl`), but a hand-built absform term can carry any
+    /// `u32`, and this field preserves it verbatim.
     Char {
         /// Codepoint value.
         value: u32,
@@ -260,13 +265,17 @@ pub enum Expr {
     /// `fun M:F/A` or `fun F/A` reference. `module = None` for the
     /// local-fun shape (`fun F/A`).
     ///
-    /// Each position is an `Expr` rather than a bare scalar because the
-    /// absform grammar allows any expression in the `Module`, `Function`,
-    /// and `Arity` slots of `{'fun', ANNO, {function, Rep(M), Rep(F),
-    /// Rep(A)}}`. The common case is `Expr::Atom` / `Expr::Integer`
-    /// (constant fun refs); the variable case (`fun Mod:handle_call/3`
-    /// where `Mod` is a variable) appears in real OTP stdlib code and
-    /// surfaces as `Expr::Var` in the module slot.
+    /// Each position is an `Expr` rather than a bare scalar so the
+    /// typed tree stays total over absform terms (a hand-built Dbgi
+    /// term can carry any expression shape in these slots). The
+    /// compiler's source grammar is narrower: `fun M:F/A` takes an
+    /// atom or variable in the `M` and `F` slots and an integer or
+    /// variable in `A`, and `fun F/A` takes a bare atom and integer
+    /// (`erl_parse.yrl` `fun_expr` with `atom_or_var` /
+    /// `integer_or_var`). Source-derived ASTs therefore see
+    /// `Expr::Atom` / `Expr::Integer` / `Expr::Var` only; the
+    /// variable case (`fun Mod:handle_call/3` where `Mod` is a
+    /// variable) appears in real OTP stdlib code.
     ///
     /// For the two-position form (`{'fun', ANNO, {function, Name, Arity}}`),
     /// OTP emits bare atoms and integers (not wrapped expression nodes),
@@ -472,10 +481,13 @@ pub struct MapEntry {
 /// Whether a map entry uses `=>` or `:=`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MapEntryKind {
-    /// `K => V`. Permitted in both expression and pattern positions
-    /// for map *construction* (only).
+    /// `K => V` (association). Legal in map construction (`#{K => V}`)
+    /// and map updates (`M#{K => V}`); `erl_lint` rejects it in map
+    /// patterns (`illegal_map_assoc_in_pattern`).
     Assoc,
-    /// `K := V`. Required for map patterns and map updates.
+    /// `K := V` (exact). Legal in map patterns and map updates (where
+    /// it requires the key to exist); `erl_lint` rejects it in map
+    /// construction (`illegal_map_construction`).
     Exact,
 }
 
