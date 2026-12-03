@@ -510,3 +510,40 @@ fn round_trip_branch_nested_in_expression_positions() {
         "deep round trip must restore the original tree exactly"
     );
 }
+
+#[test]
+fn round_trip_case_subject_nested_branch() {
+    // `case (case X of ..) of ..` nests a branch node in the subject, an
+    // expression position the forward walkers instrument. The inverse
+    // must recurse into the subject or the inner bumps survive.
+    let inner = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(1),
+        }),
+        clauses: vec![Clause {
+            patterns: vec![atom_expr("ok")],
+            guards: vec![],
+            body: vec![atom_expr("one")],
+            anno: Anno::new(1),
+        }],
+        anno: Anno::new(1),
+    };
+    let original = simple_module(vec![Expr::Case {
+        subject: Box::new(inner.clone()),
+        clauses: vec![Clause {
+            patterns: vec![atom_expr("one")],
+            guards: vec![],
+            body: vec![atom_expr("two")],
+            anno: Anno::new(1),
+        }],
+        anno: Anno::new(1),
+    }]);
+
+    let restored = instrument_uninstrument(original.clone());
+    assert_eq!(
+        first_body(&restored),
+        first_body(&original),
+        "a branch nested in the case subject must round-trip exactly"
+    );
+}

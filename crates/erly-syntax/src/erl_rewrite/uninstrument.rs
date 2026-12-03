@@ -8,8 +8,16 @@
 //!
 //! Round-trip guarantee: `Uninstrument::run(Instrument::run(m))` == `m` for
 //! any module that contained no calls to the configured `M:F` before
-//! instrumentation. On that path `Instrument` always prepends to a non-empty
-//! body, so removing bumps yields the original non-empty body.
+//! instrumentation, with one documented exception. On the normal path
+//! `Instrument` always prepends to a non-empty body, so removing bumps
+//! yields the original non-empty body. The exception: Instrument wraps a
+//! comprehension head in a line-0 single-expression block, and the inverse
+//! unwraps that shape, so a user-authored comprehension head that is itself
+//! a single-expression block annotated at line 0 is indistinguishable from
+//! the wrapper and is unwrapped too. Source-carried positions always have
+//! a real line, so the guarantee holds for every module the OTP scanner
+//! produced from source; only hand-annotated line-0 block heads fall
+//! outside it.
 //!
 //! Collision handling: if every expression in some clause body is a call to
 //! the configured bump `M:F` (the user's source genuinely calls the same
@@ -130,7 +138,10 @@ impl Uninstrument {
                 clauses,
                 anno,
             } => Ok(Expr::Case {
-                subject,
+                // The subject is an expression position the forward walkers
+                // descend into: `case (case X of ..) of ..` nests a branch
+                // node there and its bumps must be stripped too.
+                subject: Box::new(self.uninstrument_expr(*subject, func)?),
                 clauses: self.uninstrument_clauses(clauses, func)?,
                 anno,
             }),
@@ -514,10 +525,12 @@ impl Uninstrument {
     /// so the head's line gets a bump. Strip the bumps and unwrap our synthetic
     /// wrapper back to the bare head expression.
     ///
-    /// A user-authored `begin ... end` head carries a real source line, so we
-    /// only unwrap the line-0 single-expr block that Instrument introduces; a
-    /// genuine block is left as a block (with bumps stripped) to preserve the
-    /// round-trip in both directions.
+    /// A line-0 single-expression block is our wrapper's exact shape, and the
+    /// two are structurally indistinguishable, so such a head is always
+    /// unwrapped, including a user-authored block the source scanner
+    /// annotated at line 0. Genuine blocks carrying a real source line are
+    /// left as blocks (with bumps stripped), preserving the round trip; see
+    /// the module-level guarantee for the narrowed exception this implies.
     fn uninstrument_comprehension_head(
         &self,
         head: Expr,
