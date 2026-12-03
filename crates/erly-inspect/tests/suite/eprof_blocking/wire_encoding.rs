@@ -371,8 +371,8 @@ fn read_file_encodes_file_read_file_with_charlist_path() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn delete_file_encodes_file_delete_with_binary_path() {
-    let path = b"/tmp/erly_inspect::eprof::blocking.log";
+fn delete_file_encodes_file_delete_with_string_path() {
+    let path = "/tmp/erly_inspect::eprof::blocking.log";
     let env = encode_delete_file_call(path);
     assert_eq!(env.module.as_str(), "file");
     assert_eq!(env.function.as_str(), "delete");
@@ -380,10 +380,49 @@ fn delete_file_encodes_file_delete_with_binary_path() {
         Term::List { elements, tail } => {
             assert_eq!(elements.len(), 1);
             assert!(matches!(tail.as_ref(), Term::Nil));
-            assert_eq!(elements[0], Term::Binary(path.to_vec()));
+            // The path travels as a codepoint charlist, not a binary.
+            assert!(
+                matches!(&elements[0], Term::List { elements, tail }
+                    if matches!(tail.as_ref(), Term::Nil)
+                        && elements.first() == Some(&Term::SmallInteger(b'/'))),
+                "expected a charlist path, got {:?}",
+                elements[0]
+            );
         }
         other => panic!("expected List, got {other:?}"),
     }
+}
+
+#[test]
+fn delete_file_path_encoding_matches_log_encoding() {
+    // Write (eprof:log/1) and cleanup (file:delete/1) address the same
+    // generated filename; both must carry the same codepoint-charlist
+    // representation so cleanup cannot target a different native filename
+    // than the file the session created when the path has non-ASCII
+    // scalars ('é' is one list element, not two UTF-8 bytes).
+    let path = "/tmp/erly_eprof_l\u{e9}og.log";
+    let delete = encode_delete_file_call(path);
+    let log = encode_log_call(path);
+    assert_eq!(delete.args, log.args, "delete must encode like log");
+    let Term::List { elements, tail } = &delete.args else {
+        panic!("expected List args, got {:?}", delete.args);
+    };
+    assert!(matches!(tail.as_ref(), Term::Nil));
+    let expected: Vec<Term> = vec![Term::List {
+        elements: path
+            .chars()
+            .map(|ch| {
+                let cp = ch as u32;
+                if cp <= u8::MAX as u32 {
+                    Term::SmallInteger(cp as u8)
+                } else {
+                    Term::Integer(cp as i32)
+                }
+            })
+            .collect(),
+        tail: Box::new(Term::Nil),
+    }];
+    assert_eq!(*elements, expected);
 }
 
 // ---------------------------------------------------------------------------

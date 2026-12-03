@@ -362,6 +362,16 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// selector (`cprof.erl` `stop/0` = `tr({'_','_','_'}, false)` +
     /// `tr(on_load, false)`).
     ///
+    /// # Cancellation
+    ///
+    /// The stop dispatch is part of this future, after the awaited
+    /// analysis. Dropping the future before it completes skips the stop,
+    /// leaving the sample's breakpoints and counters installed on the
+    /// peer; recover by calling [`stop_scoped`](CprofTokioClient::stop_scoped)
+    /// (or [`stop`](CprofTokioClient::stop) for `All`) with the same
+    /// scope. Keep the future alive to completion when the teardown must
+    /// be attempted.
+    ///
     /// A failed stop after a successful analysis surfaces as the returned
     /// error: the teardown could not be confirmed, so the scope's state
     /// is unknown to the caller (OTP may have already removed the

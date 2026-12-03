@@ -77,7 +77,13 @@ pub enum EprofScope {
 /// A trace-pattern filter for `eprof:start_profiling/2`.
 ///
 /// Maps to the `Pattern :: trace_pattern_mfa()` argument:
-/// `{Module, Function, Arity}` with `'_'` allowed in any position.
+/// `{Module, Function, Arity}`. OTP accepts a *specified prefix* followed
+/// by wildcard components (`{M,'_','_'}`, `{M,F,'_'}`, `{M,F,A}`,
+/// `{'_','_','_'}`); a specified component after a wildcard (for example
+/// `{'_', f, a}`) is rejected by the peer with `badarg`, which surfaces as
+/// a typed `EprofClientError::BadRpc`. The fields are public for
+/// structural completeness; prefer the constructors below, which only
+/// build supported shapes.
 ///
 /// Use [`EprofPattern::ANY`] to match all MFAs (OTP's default behaviour).
 /// Use [`EprofPattern::module`] to restrict which functions accumulate

@@ -17,6 +17,53 @@ fn build_live(replies: Vec<Term>) -> (EprofClient<MockAdapter>, Arc<Mutex<Vec<Di
     (live, sent)
 }
 
+/// Extract the RPC call target `(module, function)` from a `RegSend`
+/// envelope (`{'$gen_call', From, {call, M, F, Args, Gleader}}`).
+fn extract_mf(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request element should be a tuple");
+    };
+    let Term::Atom(m) = &request[1] else {
+        panic!("M should be an atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F should be an atom");
+    };
+    (m.as_str().to_owned(), f.as_str().to_owned())
+}
+
+/// Extract the RPC argument list from a `RegSend` envelope.
+fn extract_args(msg: &DistMessage) -> Vec<Term> {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request element should be a tuple");
+    };
+    assert!(request.len() >= 4, "request should carry an args element");
+    match &request[3] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil), "args must be proper");
+            elements.clone()
+        }
+        Term::Nil => vec![],
+        other => panic!("expected args list, got {other:?}"),
+    }
+}
+
 /// A plausible peer-side pid for start receipts (the value is never
 /// inspected beyond `Term::Pid`).
 fn pid_term() -> Term {
@@ -460,7 +507,7 @@ fn analyze_procs_ok_with_procs_file_returns_procs_mode_analysis() {
         read_file_procs_ok_reply(), // file:read_file -> {ok, Binary}
         atom_term("ok"),            // file:delete -> ok
     ];
-    let (mut live, _) = build_live(replies);
+    let (mut live, sent) = build_live(replies);
     let result = live.analyze_procs();
     assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
     let analysis = result.unwrap();
@@ -468,6 +515,21 @@ fn analyze_procs_ok_with_procs_file_returns_procs_mode_analysis() {
         analysis.mode(),
         EprofMode::Procs,
         "analyze_procs must return Procs mode"
+    );
+    // The Procs mode answer is only meaningful for a request that actually
+    // selected `eprof:analyze(procs, [])`.
+    let messages = sent.lock().unwrap();
+    let analyze = messages
+        .iter()
+        .find(|msg| {
+            let (m, f) = extract_mf(msg);
+            (m.as_str(), f.as_str()) == ("eprof", "analyze")
+        })
+        .expect("an analyze request must have been sent");
+    assert_eq!(
+        extract_args(analyze),
+        vec![Term::Atom(Atom::known("procs")), Term::Nil],
+        "analyze_procs must select the procs mode on the wire"
     );
     assert_eq!(
         analysis.processes().len(),

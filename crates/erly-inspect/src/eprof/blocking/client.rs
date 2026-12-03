@@ -739,7 +739,7 @@ impl<A: Adapter> EprofClient<A> {
             // orphaned report. A duplicate delete after a successful
             // collection is harmless (`file:delete` on a missing name is
             // an ignored `{error, enoent}`).
-            let _ = self.0.run_rpc(encode_delete_file_call(path.as_bytes()));
+            let _ = self.0.run_rpc(encode_delete_file_call(&path));
         }
         (profiling_acquired, result)
     }
@@ -786,7 +786,7 @@ impl<A: Adapter> EprofClient<A> {
         let read_result = self.0.run_rpc(encode_read_file_call(&path));
 
         // Best-effort cleanup: delete the temp file regardless of read outcome.
-        let _ = self.0.run_rpc(encode_delete_file_call(path.as_bytes()));
+        let _ = self.0.run_rpc(encode_delete_file_call(&path));
 
         let bytes = crate::file::parse_read_file_reply(read_result?, None)
             .map_err(EprofClientError::FileRead)?;

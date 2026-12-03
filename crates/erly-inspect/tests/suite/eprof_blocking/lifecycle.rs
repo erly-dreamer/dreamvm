@@ -87,7 +87,7 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
 #[test]
 fn fine_grained_sequence_sends_envelopes_in_order() {
     let replies = vec![
-        // start: {ok, Pid} -- use {ok, ok} to avoid pid construction
+        // start: {ok, Pid} -- the fresh-start shape OTP's eprof returns.
         Term::Tuple(vec![atom_term("ok"), pid_term()]),
         atom_term("ok"), // log -> ok
         // start_profiling: self-heal start first (already_started ok), then profiling.

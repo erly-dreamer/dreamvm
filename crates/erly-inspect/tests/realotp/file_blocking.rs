@@ -109,34 +109,50 @@ fn file_live_against_real_otp() {
     );
 
     // The same read against a path OTP resolves rather than one we created.
-    // Only the shape is asserted: an empty `/etc/hostname` is legal.
-    let host_info = live
-        .read_file_info("/etc/hostname")
-        .expect("read_file_info /etc/hostname");
-    eprintln!("read_file_info /etc/hostname: {host_info:?}");
-    assert_eq!(
-        host_info.file_type,
-        Some(FileType::Regular),
-        "/etc/hostname should be a regular file"
-    );
-    let host_bytes = live
-        .read_file("/etc/hostname")
-        .expect("read_file /etc/hostname");
-    assert_eq!(
-        host_info
-            .size
-            .expect("OTP should report /etc/hostname size") as usize,
-        host_bytes.len(),
-        "size from read_file_info should match bytes read"
-    );
-    // /etc/hostname is owned by root (uid 0) on every distribution we
-    // know of. links is 1 for a regular file with no hardlinks. mode
-    // is non-zero permission bits (POSIX file mode word). inode is
-    // non-zero on any real filesystem. major_device / minor_device
-    // vary, but the *encoded value* must be a u64-decodeable integer
-    // -- read_file_info will already have failed if the positional
-    // decoder misaligned, so simply touching the field through the
-    // struct API exercises the position.
+    // Only the shape is asserted: an empty `/etc/hostname` is legal. The
+    // host-file prerequisite is conditional: the readiness sentinel above
+    // treats a Posix miss as "the RPC path works", so this host may
+    // legitimately not ship `/etc/hostname` and the RPC prerequisite alone
+    // cannot promise it.
+    match live.read_file_info("/etc/hostname") {
+        Err(FileClientError::Codec(FileError::Posix { reason, .. })) => {
+            eprintln!("skipping /etc/hostname section: read_file_info returned {reason:?}");
+        }
+        Err(other) => panic!("read_file_info /etc/hostname failed: {other:?}"),
+        Ok(host_info) => {
+            eprintln!("read_file_info /etc/hostname: {host_info:?}");
+            assert_eq!(
+                host_info.file_type,
+                Some(FileType::Regular),
+                "/etc/hostname should be a regular file"
+            );
+            let host_bytes = live
+                .read_file("/etc/hostname")
+                .expect("read_file /etc/hostname");
+            assert_eq!(
+                host_info
+                    .size
+                    .expect("OTP should report /etc/hostname size") as usize,
+                host_bytes.len(),
+                "size from read_file_info should match bytes read"
+            );
+            assert_host_file_shape(&host_info);
+        }
+    }
+
+    live.close();
+}
+
+/// Field-level invariants for the host-resolved `/etc/hostname` read.
+///
+/// /etc/hostname is owned by root (uid 0) on every distribution we know
+/// of. links is 1 for a regular file with no hardlinks. mode is non-zero
+/// permission bits (POSIX file mode word). inode is non-zero on any real
+/// filesystem. major_device / minor_device vary, but the *encoded value*
+/// must be a u64-decodeable integer -- read_file_info will already have
+/// failed if the positional decoder misaligned, so simply touching the
+/// field through the struct API exercises the position.
+fn assert_host_file_shape(info: &erly_inspect::file::FileInfo) {
     assert!(
         matches!(info.access.as_ref(), Some(Access::Read | Access::ReadWrite)),
         "/etc/hostname should be at least readable; got {:?}",
@@ -165,8 +181,6 @@ fn file_live_against_real_otp() {
         "  uid={:?} gid={:?} mode={:?} major_device={:?} minor_device={:?}",
         info.uid, info.gid, info.mode, info.major_device, info.minor_device
     );
-
-    live.close();
 }
 
 #[test]

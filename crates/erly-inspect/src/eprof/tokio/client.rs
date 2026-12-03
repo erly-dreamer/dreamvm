@@ -725,10 +725,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             // orphaned report. A duplicate delete after a successful
             // collection is harmless (`file:delete` on a missing name is
             // an ignored `{error, enoent}`).
-            let _ = self
-                .0
-                .run_rpc(encode_delete_file_call(path.as_bytes()))
-                .await;
+            let _ = self.0.run_rpc(encode_delete_file_call(&path)).await;
         }
         (profiling_acquired, result)
     }
@@ -769,10 +766,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         let read_result = self.0.run_rpc(encode_read_file_call(&path)).await;
 
         // Best-effort cleanup: delete the temp file regardless of read outcome.
-        let _ = self
-            .0
-            .run_rpc(encode_delete_file_call(path.as_bytes()))
-            .await;
+        let _ = self.0.run_rpc(encode_delete_file_call(&path)).await;
 
         let bytes = crate::file::parse_read_file_reply(read_result?, None)
             .map_err(EprofTokioClientError::FileRead)?;

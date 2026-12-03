@@ -25,13 +25,29 @@ fn assert_unexpected<T>(result: Result<T, FileError>) {
     );
 }
 
+/// Encode a non-negative integer at its natural wire width: the declared
+/// `u64` domain must survive, so values beyond `i32` go out as `BigInt`
+/// rather than being truncated by a cast.
+fn nonneg_integer_term(value: u64) -> Term {
+    if value <= u8::MAX as u64 {
+        Term::SmallInteger(value as u8)
+    } else if value <= i32::MAX as u64 {
+        Term::Integer(value as i32)
+    } else {
+        Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: value.to_le_bytes().to_vec(),
+        })
+    }
+}
+
 fn file_info_tuple(size: u64, file_type: &str, access: &str, year: u16) -> Term {
     // {file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
     //  MajorDevice, MinorDevice, Inode, Uid, Gid}
     let time = make_time_tuple(year, 1, 1, 0, 0, 0);
     Term::Tuple(vec![
         atom_term("file_info"),
-        Term::Integer(size as i32),
+        nonneg_integer_term(size),
         atom_term(file_type),
         atom_term(access),
         time.clone(),
@@ -441,6 +457,16 @@ fn list_dir_non_charlist_filename_is_invalid() {
 // ---------------------------------------------------------------------------
 // parse_read_file_info_reply -- happy paths
 // ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_info_size_beyond_i32_decodes_exactly() {
+    // A declared u64 size must survive the fixture encoding: values above
+    // the boxed-i32 range go out as BigInt and decode to the exact value.
+    let big: u64 = 5_000_000_000;
+    let reply = ok_reply(file_info_tuple(big, "regular", "read", 2024));
+    let info = parse_read_file_info_reply(reply).expect("large file info");
+    assert_eq!(info.size, Some(big));
+}
 
 #[test]
 fn read_file_info_ok_regular_file() {

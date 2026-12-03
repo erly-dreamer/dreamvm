@@ -238,11 +238,17 @@ pub fn encode_analyze_procs_call() -> RpcEnvelope {
 /// the report and ignores the reply (best-effort cleanup). OTP's
 /// `file:delete/1` returns `ok` or `{error, Reason}` on its own; the
 /// deletion result is never inspected here.
-pub fn encode_delete_file_call(file_path: &[u8]) -> RpcEnvelope {
+///
+/// `file_path` is encoded with the same codepoint-charlist representation
+/// as the `eprof:log/1` write and the `file:read_file/1` read of the same
+/// generated filename: cleanup must address the file the session actually
+/// created, which on a peer using native filename encoding differs from a
+/// UTF-8 binary whenever the path carries non-ASCII scalars.
+pub fn encode_delete_file_call(file_path: &str) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("file"),
         function: Atom::known("delete"),
-        args: one_arg(Term::Binary(file_path.to_vec())),
+        args: one_arg(string_term(file_path)),
         label: "file:delete/1",
     }
 }
