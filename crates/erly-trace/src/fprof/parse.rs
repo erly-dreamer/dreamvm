@@ -631,6 +631,10 @@ fn term_to_u32(term: &Term) -> Option<u32> {
     match term {
         Term::SmallInteger(n) => Some(*n as u32),
         Term::Integer(n) if *n >= 0 => Some(*n as u32),
+        // A value that fits u32 but exceeds i32 can only arrive boxed
+        // (erly-etf's Integer is i32); timestamp components and drop
+        // counts are u32 domains, so a fitting BigInt is in range.
+        Term::BigInt(b) => bigint_to_i64(b).and_then(|v| u32::try_from(v).ok()),
         _ => None,
     }
 }
@@ -658,7 +662,7 @@ fn term_to_i64_or_field_shape(
 }
 
 /// Decode a `BigInt` as an `i64`. Returns `None` when the magnitude
-/// exceeds `i64::MAX` (overflow). Mirrors the equivalent in
+/// exceeds the i64 range. Mirrors the equivalent in
 /// `erly-trace`'s `events` module for consistent handling of large monotonic
 /// timestamps.
 fn bigint_to_i64(b: &BigInt) -> Option<i64> {
@@ -679,11 +683,15 @@ fn bigint_to_i64(b: &BigInt) -> Option<i64> {
             }
         }
         Sign::Negative => {
-            // Two's complement: -(val) where val fits if val <= 2^63.
-            if val > (i64::MAX as u64) + 1 {
-                None
-            } else {
+            // -(magnitude). The magnitude 2^63 maps to i64::MIN
+            // directly; negating the i64 cast of that magnitude would
+            // overflow because the cast already lands on i64::MIN.
+            if val == (i64::MAX as u64) + 1 {
+                Some(i64::MIN)
+            } else if val <= i64::MAX as u64 {
                 Some(-(val as i64))
+            } else {
+                None
             }
         }
     }
@@ -1506,6 +1514,60 @@ mod tests {
         assert!(
             matches!(err, FprofError::FrameShape { .. }),
             "expected FrameShape, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn bigint_to_i64_handles_signed_lower_endpoint() {
+        // Magnitude 2^63 with a negative sign is exactly i64::MIN; the
+        // conversion must return it directly instead of negating the
+        // already-converted lower endpoint (which overflows).
+        let b = BigInt {
+            sign: Sign::Negative,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0x80], // LE 2^63
+        };
+        assert_eq!(bigint_to_i64(&b), Some(i64::MIN));
+        // One step larger in magnitude is out of range.
+        let b = BigInt {
+            sign: Sign::Negative,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0x81],
+        };
+        assert_eq!(bigint_to_i64(&b), None);
+        // Just inside stays representable through the negation path.
+        let b = BigInt {
+            sign: Sign::Negative,
+            digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F], // -(2^63 - 1)
+        };
+        assert_eq!(bigint_to_i64(&b), Some(i64::MIN + 1));
+    }
+
+    #[test]
+    fn timestamp_components_accept_fitting_bigint_terms() {
+        // erly-etf's Integer is i32, so a timestamp component in
+        // (i32::MAX, u32::MAX] can only arrive boxed. A {Mega, Sec, Us}
+        // tuple carrying such a component is inside the u32 domains
+        // and must decode as a NowStyle timestamp rather than falling
+        // through to FieldShape.
+        let u32_max = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0xFF, 0xFF, 0xFF, 0xFF], // u32::MAX
+        });
+        let term = Term::Tuple(vec![Term::SmallInteger(0), u32_max, Term::SmallInteger(0)]);
+        match parse_timestamp(&term, 3).expect("u32::MAX seconds fit the u32 component domain") {
+            Timestamp::NowStyle { seconds, .. } => assert_eq!(seconds, u32::MAX),
+            other => panic!("expected NowStyle, got {other:?}"),
+        }
+
+        // Beyond u32::MAX stays out of range: the tuple falls through
+        // to the typed FieldShape error instead of truncating.
+        let over = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0, 0, 0, 0, 1], // 2^32
+        });
+        let term = Term::Tuple(vec![Term::SmallInteger(0), over, Term::SmallInteger(0)]);
+        assert!(
+            matches!(parse_timestamp(&term, 3), Err(FprofError::FieldShape { .. })),
+            "seconds above u32::MAX must not truncate"
         );
     }
 }

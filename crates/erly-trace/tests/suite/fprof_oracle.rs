@@ -450,6 +450,16 @@ fn event_to_seq_entry(
 
 /// Parse an MFA string of the form `"module:function/arity"` back to
 /// `Mfa`. Returns `None` if the string does not match that shape.
+///
+/// This is the inverse of the probe's plain `M:F/A` rendering, which
+/// concatenates raw atom names without quoting. It is exact for the
+/// committed corpus, whose module atoms contain no `:` (the arity is
+/// split on the *last* `/`, so unquoted fun names containing `/`,
+/// such as `-run/0-fun-0-`, round-trip). A module atom containing a
+/// colon would be ambiguous under this rendering and cannot be
+/// recovered; the comparison at the use site fails loud (a wrong
+/// split misses the analysis entry and reports the oracle values as
+/// ours=0) rather than silently misattributing timings.
 fn parse_mfa(s: &str) -> Option<Mfa> {
     use erly_symbols::Atom;
 

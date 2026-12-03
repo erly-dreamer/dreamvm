@@ -331,6 +331,26 @@ fn supplementary_plane_hex_escape_roundtrips() {
 }
 
 #[test]
+fn zero_padded_hex_escape_roundtrips() {
+    // Leading zeros never change the escape's value: OTP's scanner
+    // collects every hex digit and validates the resulting integer
+    // against the scalar range (erl_scan.erl scan_hex_end), so
+    // `\x{00000041}` (8 digits, value 65) decodes exactly like
+    // `\x{41}`. Validation is value-based, not spelling-width-based.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "'\\x{00000041}':f/0  1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    let analysis = parse(&text).unwrap();
+    let row = &analysis.processes()[0].rows()[0];
+    assert_eq!(row.mfa.module.as_str(), "A");
+    assert_eq!(row.mfa.function.as_str(), "f");
+}
+
+#[test]
 fn two_digit_hex_escape_roundtrips() {
     // The `\xHH` two-hex-digit form (lib/stdlib/src/erl_scan.erl:1740-1743)
     // decodes to a single byte 0-255. io_lib's `unicode_as_latin1` emitter

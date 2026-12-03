@@ -746,10 +746,12 @@ fn decode_hex_escape(chars: &mut std::str::Chars<'_>) -> Result<char, ()> {
                 match chars.next() {
                     Some('}') if digits > 0 => return char::from_u32(val).ok_or(()),
                     Some(d) if d.is_ascii_hexdigit() => {
-                        // Guard against overflow before shifting.
-                        if digits >= 8 && val > 0 {
-                            return Err(());
-                        }
+                        // Value-based validation like OTP's scanner
+                        // (erl_scan.erl scan_hex_end: collect every
+                        // hex digit, then check the resulting integer
+                        // is a valid scalar). Leading zeros never
+                        // change the value, and the checked arithmetic
+                        // catches genuine overflow on any spelling.
                         val = val
                             .checked_mul(16)
                             .and_then(|v| v.checked_add(d.to_digit(16).unwrap()))
