@@ -31,10 +31,16 @@
 //! );
 //!
 //! // Hand `outbound` to your dist adapter, then feed each inbound
-//! // DistEvent to the state machine until it reports a match.
+//! // DistEvent to the state machine until it reports a match. Drain
+//! // `take_outbound` after every event: the state machine may owe the
+//! // peer an automatic reply on the caller's behalf (today only a
+//! // `MONITOR_P_EXIT { noproc }` answer against our synthesised pid).
 //! while let Some(event) = next_peer_event() {
 //!     if rpc.on_event(event).is_some() {
 //!         break;
+//!     }
+//!     while let Some(reply) = rpc.take_outbound() {
+//!         // hand `reply` to your dist adapter
 //!     }
 //! }
 //!
@@ -47,20 +53,25 @@
 //!
 //! ## Background
 //!
-//! OTP's `rpc` module offers two ways to invoke code on a remote node:
+//! OTP's `rpc` module offers two wire shapes for invoking code on a remote
+//! node:
 //!
-//! - **The legacy rex path** (`rpc:call/4,5`, `rpc:cast/4`, `rpc:block_call/4,5`)
-//!   routes the request through the `rex` gen_server registered on every node.
-//!   The request lands as a `{'$gen_call', From, {call, M, F, A, GL}}` tuple;
-//!   the reply arrives as a message to the caller's alias.
-//! - **The modern erpc path** (`erpc:call/4`, `erpc:cast/4`) uses
-//!   `spawn_request` to spawn a short-lived worker on the remote node that
-//!   runs the function and exits with the result. Requires the underlying
-//!   dist handshake to have negotiated `DFLAG_SPAWN`.
+//! - **The modern erpc path** (`erpc:call/4`, `erpc:cast/4`, and the
+//!   `rpc:call/4,5` and `rpc:cast/4` wrappers, which delegate to `erpc` from
+//!   OTP 23 on) spawns a short-lived worker on the remote node that runs the
+//!   function and exits with the result. Requires the underlying dist
+//!   handshake to have negotiated `DFLAG_SPAWN`.
+//! - **The legacy rex path** (`rpc:block_call/4,5`, which still routes
+//!   through the `rex` gen_server in today's OTP, and the raw
+//!   `{'$gen_call', From, {call, M, F, A, GL}}` envelope every `rex`
+//!   accepts) lands the request as a gen_server call to the `rex` server
+//!   registered on every node; the reply arrives as a message to the
+//!   caller's alias.
 //!
-//! From OTP 23 onward, `rpc:call` itself delegates to `erpc:call`, so the
-//! modern path is the one exercised by today's `rpc:call` user surface. Both
-//! wire shapes are still reachable; this crate exposes them as separate verbs.
+//! [`Rpc`] exposes both: the `call` / `cast` / `block_call` verbs speak the
+//! legacy rex envelope (usable against any BEAM node's `rex`, including
+//! pre-OTP-23 nodes, hidden nodes, and C nodes), while the `erpc_call` /
+//! `erpc_cast` verbs speak the modern path.
 //!
 //! If you are coming from Rust and have not worked with BEAM distribution:
 //! every wire value below is an Erlang term, modelled here by
@@ -72,8 +83,8 @@
 //!
 //! - [`Rpc`] - the state machine. Construct once per local caller identity;
 //!   drive request/reply cycles via `call` / `cast` / `poll` / `on_event`.
-//! - [`LocalCaller`] - the local node name and EPMD-assigned creation the
-//!   state machine claims on the wire.
+//! - [`LocalCaller`] - the local node name and registration-assigned
+//!   creation the state machine claims on the wire.
 //! - [`PendingId`] - opaque handle to a pending call, returned by every
 //!   call-shape encoder and passed to [`Rpc::poll`].
 //! - [`Status`] - the result of polling a pending call: still in flight,
@@ -81,8 +92,8 @@
 //! - [`ErpcReply`] - typed decoding of the worker exit reason for erpc calls.
 //! - [`GenServerTarget`] / [`GleaderSlot`] / [`ErpcOptions`] - per-verb knobs.
 //! - [`RpcEnvelope`] - shared envelope type returned by sibling BIF-codec
-//!   crates (`erly-supervisor`, `erly-net-kernel`, ...) for direct feed into
-//!   [`Rpc::call`].
+//!   modules (`erly-inspect`'s `net_kernel`, `global`, `supervisor`, ...)
+//!   for direct feed into [`Rpc::call`].
 //! - [`is_badrpc`] - borrow OTP's `{badrpc, Reason}` envelope reason.
 //! - [`take_badrpc_reason`] - move the reason from an owned envelope.
 //!
@@ -92,8 +103,9 @@
 //!   (`DistMessage` / `DistEvent` / `Connection`).
 //! - `crate::blocking` / `crate::tokio` - runtime clients that
 //!   drive a dist connection end-to-end.
-//! - `erly-supervisor` / `erly-net-kernel` / `erly-global` - sibling
-//!   BIF-codec crates whose encoders return [`RpcEnvelope`].
+//! - `erly-inspect` - sibling BIF-codec modules (`net_kernel`, `global`,
+//!   `supervisor`, `sys`, `system_info`, ...) whose encoders return
+//!   [`RpcEnvelope`].
 //!
 //! ## Runtime stance
 //!

@@ -15,19 +15,20 @@ use erly_symbols::NodeName;
 /// pass pids in themselves.
 ///
 /// `creation` is [`NonZeroU32`], enforcing at the type level that RPC
-/// over distribution requires the EPMD-assigned creation: `creation == 0`
-/// is the pre-distribution / local-encoding marker (see the asymmetric
-/// [`erly_symbols::Pid`] case) and is not a valid distribution-tier
-/// identity. [`Rpc::new`] is therefore infallible.
+/// over distribution uses the negotiated, non-zero creation:
+/// `creation == 0` is the pre-distribution / local-encoding marker (see the
+/// asymmetric [`erly_symbols::Pid`] case) and is not a valid
+/// distribution-tier identity. [`Rpc::new`] is therefore infallible.
 ///
 /// [`Rpc::new`]: crate::rpc::Rpc::new
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LocalCaller {
     /// The full node name (`name@host` format) for the local node.
     pub node: NodeName,
-    /// The creation counter assigned by EPMD at registration time.
-    /// Non-zero by construction; see the type-level doc for the
-    /// protocol reasoning.
+    /// The creation counter assigned at registration time: by EPMD for a
+    /// static node name, or by the accepting peer's dynamic-name assigner
+    /// on a `DFLAG_NAME_ME` connection. Non-zero by construction; see the
+    /// type-level doc for the protocol reasoning.
     pub creation: NonZeroU32,
 }
 
@@ -54,9 +55,9 @@ impl LocalCaller {
 ///
 /// Every `-blocking` and `-tokio` client wrapper ends up carrying this
 /// in a variant of its own error enum -- the blocking side through
-/// `crate::blocking::rpc::BlockingError::from_zero_creation`, the tokio side by calling
+/// [`crate::blocking::rpc::BlockingError`], the tokio side by calling
 /// `LocalCaller::try_from` in its constructor -- so every one of them
-/// owes a root re-export:
+/// re-exports [`Rpc`](crate::rpc::Rpc) and this type at its root:
 ///
 /// ```ignore
 /// pub use erly_dist::rpc::{Rpc, ZeroCreation};
@@ -65,9 +66,8 @@ impl LocalCaller {
 /// [`Rpc`](crate::rpc::Rpc) rides along because the wrappers' `with_adapter` constructor
 /// takes it. Without the re-exports a consumer who matches the variant
 /// has to depend on this crate purely to spell a type the wrapper
-/// handed them, which `cargo xtask check-reexports` fails on. The
-/// obligation is structural, not per-crate, so it is recorded here
-/// rather than left for each wrapper to rediscover.
+/// handed them. The obligation is structural, not per-crate, so it is
+/// recorded here rather than left for each wrapper to rediscover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZeroCreation;
 

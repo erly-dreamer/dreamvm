@@ -9,12 +9,13 @@ use erly_symbols::Atom;
 
 /// A fully-encoded RPC call ready to hand to [`crate::rpc::Rpc::call`].
 ///
-/// Each sibling BIF-codec crate (for example `erly-net-kernel`,
-/// `erly-global`, `erly-supervisor`) exposes encoder functions that return
-/// this type. The caller feeds it directly to `Rpc::call`:
+/// Each sibling BIF-codec module (for example `erly-inspect`'s
+/// `net_kernel`, `sys`, and `system_info` modules) exposes encoder
+/// functions that return this type. The caller feeds it directly to
+/// `Rpc::call`:
 ///
 /// ```ignore
-/// let env = erly_net_kernel::encode_get_state_call();
+/// let env = erly_inspect::net_kernel::encode_get_state_call();
 /// let (id, msg) = rpc.call(env.module, env.function, env.args);
 /// ```
 ///
@@ -64,11 +65,14 @@ impl RpcCast for RpcEnvelope {
     }
 }
 
-/// Borrowed stateless RPC call envelope carrying an argument list (`Vec<Term>`).
+/// Stateless RPC call envelope with owned `module` / `function` atoms and
+/// an owned argument list (`Vec<Term>`).
 ///
-/// Used by [`QueryCall`] codecs whose arguments are built as a `Vec<Term>`
-/// rather than a pre-wrapped [`Term`] list. Converts into the wire
-/// [`RpcEnvelope`] via [`RpcCallEnvelope::into_wire_envelope`] or [`From`].
+/// What is borrowed is the producing query, not this value: [`QueryCall`]
+/// codecs encode from `&self` into an owned `RpcCallEnvelope` when their
+/// arguments are built as a `Vec<Term>` rather than a pre-wrapped [`Term`]
+/// list. Converts into the wire [`RpcEnvelope`] via
+/// [`RpcCallEnvelope::into_wire_envelope`] or [`From`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpcCallEnvelope {
     /// The module to invoke on the remote node.
@@ -83,7 +87,7 @@ pub struct RpcCallEnvelope {
 pub type StatelessRpcEnvelope = RpcCallEnvelope;
 
 impl RpcCallEnvelope {
-    /// Construct a new borrowed-query RPC envelope.
+    /// Construct a new stateless RPC call envelope.
     pub fn new(module: Atom, function: Atom, args: Vec<Term>) -> Self {
         Self {
             module,

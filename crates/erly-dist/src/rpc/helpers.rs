@@ -12,14 +12,15 @@ use erly_etf::Term;
 /// Returns `Some(&reason)` when `term` is a 2-tuple whose first element is
 /// the atom `badrpc`; `None` in all other cases.
 ///
-/// Reference: `lib/kernel/src/rpc.erl` `execute_call/3` (lines 306-323) and
-/// `rpcify_exception/1` (lines 540-563). These are the two sites that produce
-/// `{badrpc, Reason}` on the callee side; every `rpc:call` result can carry
-/// this envelope.
+/// Reference: `lib/kernel/src/rpc.erl` -- `execute_call/3` (lines 305-323,
+/// the `rex` worker's callee-side wrapper) and the caller-side `?RPCIFY`
+/// macro with `rpcify_exception/2` (lines 540-561), both of which produce
+/// `{badrpc, Reason}` reply terms.
 ///
 /// # When to call
 ///
-/// `{badrpc, _}` is emitted by OTP's `rpc:call` at the **callee side**, then
+/// `{badrpc, _}` is produced by OTP's `rpc:call` on both sides -- by `rex`'s
+/// worker on the callee, and by caller-side exception normalisation -- then
 /// flows back through the dist transport as an ordinary reply term. The
 /// check therefore belongs at the reply-decoding layer, AFTER the RPC has
 /// completed successfully at the transport level:
@@ -35,9 +36,10 @@ use erly_etf::Term;
 /// Transport-level errors (nodedown observed by the dist layer, adapter I/O
 /// failure, RPC timeout) surface via the `?` on `run_rpc` and never reach
 /// `is_badrpc`: they are produced before any reply term exists. The check
-/// is purely for the "RPC completed and the callee returned `{badrpc, _}`"
+/// is purely for the "RPC completed and the reply is `{badrpc, _}`"
 /// case, which is OTP's way of signalling a remote-side exception, undef,
-/// system_limit, nodedown observed at the rex worker, etc.
+/// system_limit, nodedown observed at the rex worker, caller-side
+/// normalisation, etc.
 ///
 /// Call `is_badrpc` BEFORE any pattern match on the reply's success shape.
 /// A `{badrpc, _}` envelope is structurally a 2-tuple and will silently
@@ -80,10 +82,12 @@ pub fn is_badrpc(term: &Term) -> Option<&Term> {
 
 /// Move the reason out of an owned `{badrpc, Reason}` reply.
 ///
-/// This is the consuming companion to [`is_badrpc`]. It returns `None`
-/// without modifying any term that is not the exact OTP envelope shape.
-/// Decoders that own their reply should prefer this helper when they retain
-/// the reason in an error, avoiding a deep [`Term`] clone.
+/// This is the consuming companion to [`is_badrpc`]. On success the input
+/// is mutated: the reason is moved out and the tuple is drained to the
+/// 1-tuple `{badrpc}`. Returns `None` without modifying any term that is
+/// not the exact OTP envelope shape. Decoders that own their reply should
+/// prefer this helper when they retain the reason in an error, avoiding a
+/// deep [`Term`] clone.
 ///
 /// ```
 /// use erly_etf::Term;
