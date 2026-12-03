@@ -16,9 +16,14 @@
 //! let <ChildSpecs> = [#{ ... }]
 //! in  {ok, {SupFlags, ChildSpecs}}
 //! ```
-//! The extractor threads a `HashMap<&VarName, &Cerl>` environment through
-//! `c_let` nodes and resolves `c_var` references into their bound values
-//! before matching.
+//! The extractor threads a `HashMap<VarName, Cerl>` environment through
+//! `c_let` nodes. Right-hand sides are resolved eagerly and deeply at
+//! the binding: Core Erlang is SSA, so every free variable of a binding
+//! is already bound there, and capturing those values gives each stored
+//! binding its lexical meaning. A later rebinding of the same name
+//! cannot be read through it. A body that is a bare variable is followed
+//! to its binding, so an aliased return (`R = case ... end, R`) is
+//! analysed like the shape it names.
 //!
 //! ## Literal and mixed child specs
 //!
@@ -32,14 +37,14 @@
 //! gets no OTP defaults for absent keys. The extractor never fabricates
 //! values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::childspec::types::{
     ChildSpec, ChildType, Completeness, Modules, Resolved, RestartType, Shutdown, StartMfa,
     SupervisorChildSpecs,
 };
 use crate::core_erlang::{
-    CCase, CClause, CLet, CLiteral, CMap, CMapPair, CSeq, CTuple, CValues, CVar, Cerl,
+    CCase, CClause, CCons, CLet, CLiteral, CMap, CMapPair, CSeq, CTuple, CValues, CVar, Cerl,
     FunctionName, Module, VarName,
 };
 use erly_etf::Term;
@@ -103,15 +108,16 @@ struct ExtractCtx {
     found_sup_shape: bool,
 }
 
+/// The let-binding environment: owned keys and owned values, since a
+/// stored value is resolved deeply at its binding and outlives the
+/// node it came from.
+type Env = HashMap<VarName, Cerl>;
+
 /// Put `name` back the way it was before a `c_let` shadowed it.
-fn restore_binding<'a>(
-    env: &mut HashMap<&'a VarName, &'a Cerl>,
-    name: &'a VarName,
-    previous: Option<&'a Cerl>,
-) {
+fn restore_binding(env: &mut Env, name: &VarName, previous: Option<Cerl>) {
     match previous {
         Some(previous) => {
-            env.insert(name, previous);
+            env.insert(name.clone(), previous);
         }
         None => {
             env.remove(name);
@@ -190,7 +196,7 @@ impl ExtractCtx {
         self.analyse_with_env(node, &mut HashMap::new());
     }
 
-    fn analyse_with_env<'a>(&mut self, node: &'a Cerl, env: &mut HashMap<&'a VarName, &'a Cerl>) {
+    fn analyse_with_env(&mut self, node: &Cerl, env: &mut Env) {
         match node {
             // let <Vars> = Rhs in Body -- extend the environment and recurse.
             Cerl::Let(CLet {
@@ -223,8 +229,13 @@ impl ExtractCtx {
                 // all of its values before installing any), so a later
                 // rebinding of the aliased name cannot be read through it.
                 if let [Cerl::Var(CVar { name, .. })] = vars.as_slice() {
-                    let value = resolve(env, arg.as_ref());
-                    let saved = env.insert(name, value);
+                    // Core Erlang is SSA: every free variable of the
+                    // right-hand side is bound here, so resolving deeply
+                    // now captures the binding's lexical meaning and a
+                    // later rebinding of the same name cannot be read
+                    // through the stored value.
+                    let value = resolve_deep(env, arg.as_ref(), 0);
+                    let saved = env.insert(name.clone(), value);
                     self.analyse_with_env(body, env);
                     restore_binding(env, name, saved);
                 } else {
@@ -233,16 +244,18 @@ impl ExtractCtx {
                     // is masked out of the environment so an outer binding
                     // of the same name cannot be read through the let.
                     let values = match arg.as_ref() {
-                        Cerl::Values(CValues { es, .. }) if es.len() == vars.len() => {
-                            Some(es.iter().map(|e| resolve(env, e)).collect::<Vec<_>>())
-                        }
+                        Cerl::Values(CValues { es, .. }) if es.len() == vars.len() => Some(
+                            es.iter()
+                                .map(|e| resolve_deep(env, e, 0))
+                                .collect::<Vec<_>>(),
+                        ),
                         _ => None,
                     };
-                    let mut saved: Vec<(&VarName, Option<&Cerl>)> = Vec::new();
+                    let mut saved: Vec<(&VarName, Option<Cerl>)> = Vec::new();
                     for (i, v) in vars.iter().enumerate() {
                         if let Cerl::Var(CVar { name, .. }) = v {
-                            let old = match values.as_ref().map(|es| es[i]) {
-                                Some(value) => env.insert(name, value),
+                            let old = match values.as_ref().map(|es| es[i].clone()) {
+                                Some(value) => env.insert(name.clone(), value),
                                 None => env.remove(name),
                             };
                             saved.push((name, old));
@@ -271,7 +284,7 @@ impl ExtractCtx {
                         }
                         let mut bound = Vec::new();
                         collect_pattern_vars(pats, &mut bound);
-                        let mut saved: Vec<(&VarName, Option<&Cerl>)> =
+                        let mut saved: Vec<(&VarName, Option<Cerl>)> =
                             Vec::with_capacity(bound.len());
                         for name in bound {
                             let old = env.remove(name);
@@ -380,6 +393,23 @@ impl ExtractCtx {
                 }
             }
 
+            // A body that is a bare variable resolves to its binding; the
+            // bound value may be the supervisor return, as in
+            // `R = case Arg of ... end, erlang:put(result, R), R`. An
+            // unresolved or alias-chain variable has nothing more to
+            // analyse statically.
+            Cerl::Var(_) => {
+                let Cerl::Var(CVar { name, .. }) = node else {
+                    unreachable!("matched a Var arm on a non-var node");
+                };
+                let bound = env.get(name).cloned();
+                if let Some(value) = bound
+                    && !matches!(value, Cerl::Var(_))
+                {
+                    self.analyse_with_env(&value, env);
+                }
+            }
+
             // do Arg, Body -- the OTP compiler emits c_seq when the first
             // expression in a clause body is side-effect-only (no export
             // variables). `v3_core.erl:cexprs` wraps the body as:
@@ -408,7 +438,7 @@ impl ExtractCtx {
     ///   literal siblings, mark Partial for any non-literal element, continue.
     /// - Anything else: the list is entirely non-literal (helper call, variable).
     ///   Mark Partial and keep the already-extracted specs from other branches.
-    fn extract_child_list<'a>(&mut self, node: &'a Cerl, env: &HashMap<&'a VarName, &'a Cerl>) {
+    fn extract_child_list<'a>(&mut self, node: &'a Cerl, env: &'a Env) {
         match node {
             // A c_literal carrying the full child list -- all elements were
             // literal, so the compiler folded them to a single Term::List.
@@ -438,7 +468,7 @@ impl ExtractCtx {
     ///
     /// Sibling elements continue to be processed regardless -- a single dynamic
     /// element does not suppress the literal neighbours.
-    fn extract_cons_spine<'a>(&mut self, mut node: &'a Cerl, env: &HashMap<&'a VarName, &'a Cerl>) {
+    fn extract_cons_spine<'a>(&mut self, mut node: &'a Cerl, env: &'a Env) {
         // A rebinding such as `L = [X | L]` would otherwise revisit the same
         // cons forever.
         let mut seen = std::collections::HashSet::new();
@@ -497,11 +527,7 @@ impl ExtractCtx {
     ///   each element that is a literal yields `Known`, else `Unknown`.
     ///
     /// Returns `None` for any other shape (variable, call, unrecognised node).
-    fn extract_one_spec_from_cerl<'a>(
-        &self,
-        node: &'a Cerl,
-        env: &HashMap<&'a VarName, &'a Cerl>,
-    ) -> Option<ChildSpec> {
+    fn extract_one_spec_from_cerl<'a>(&self, node: &'a Cerl, env: &'a Env) -> Option<ChildSpec> {
         // Resolve the incoming node through env: the compiler hands this
         // function SSA variables, not the nodes they name.
         let node = resolve(env, node);
@@ -535,7 +561,7 @@ impl ExtractCtx {
         &self,
         base: &'a Cerl,
         pairs: &'a [Cerl],
-        env: &HashMap<&'a VarName, &'a Cerl>,
+        env: &'a Env,
     ) -> Option<ChildSpec> {
         // Build a key->Option<&Term> map from the cerl pairs. Keys and values
         // each get env-resolved: a `Cerl::Var` bound to a literal atom key
@@ -675,11 +701,7 @@ impl ExtractCtx {
     /// Fields are positional: `{Id, Start, Restart, Shutdown, Type, Modules}`.
     /// Each element that is a `Cerl::Literal` contributes `Known(value)`;
     /// a non-literal element contributes `Unknown`.
-    fn extract_partial_tuple_cerl<'a>(
-        &self,
-        es: &'a [Cerl],
-        env: &HashMap<&'a VarName, &'a Cerl>,
-    ) -> ChildSpec {
+    fn extract_partial_tuple_cerl<'a>(&self, es: &'a [Cerl], env: &'a Env) -> ChildSpec {
         // Each element gets env-resolved first; a `Cerl::Var` bound to a
         // literal in the let-chain becomes Known, a Var bound to a Call
         // (or unresolved) stays Unknown.
@@ -1028,15 +1050,76 @@ fn count_term_list_spine(term: &Term) -> Option<usize> {
 /// `VarName::Integer(2)`); the OTP compiler SSA-names any non-literal
 /// compound expression via a `c_let` wrapper using a numeric id, so the
 /// integer-named case is the common one in supervisor `init/1` bodies.
-fn resolve<'a>(env: &HashMap<&VarName, &'a Cerl>, node: &'a Cerl) -> &'a Cerl {
-    // One step suffices: a `c_let` resolves an aliased value when it binds
-    // it, so a stored value is never a variable bound at that point.
+fn resolve<'a>(env: &'a Env, node: &'a Cerl) -> &'a Cerl {
+    // One step suffices: stored values are resolved deeply at their
+    // binding (see `resolve_deep`), so a lookup never hands back a
+    // variable that has a binding of its own.
     if let Cerl::Var(CVar { name, .. }) = node
-        && let Some(&bound) = env.get(name)
+        && let Some(bound) = env.get(name)
     {
         return bound;
     }
     node
+}
+
+/// Bound above which `resolve_deep` stops substituting and hands the
+/// remaining spine back as-is. A hand-assembled input deeper than this
+/// keeps late read-time resolution for its innermost elements instead of
+/// recursing without bound.
+const MAX_DEEP_RESOLVE_DEPTH: usize = 128;
+
+/// Resolve `node`'s variable references against `env`, capturing the
+/// values each name had where the binding was created.
+///
+/// Core Erlang is SSA: every free variable of a `c_let` right-hand side
+/// is bound before the binding, so resolving eagerly gives each stored
+/// value its lexical meaning and a later rebinding of the same name
+/// cannot be read through it. Cons, tuple, and values spines are
+/// substituted element-wise; deeper shapes are returned verbatim.
+/// Alias chains are followed with a seen-set, so a hand-assembled cycle
+/// terminates and leaves the variable in place.
+fn resolve_deep(env: &Env, node: &Cerl, depth: usize) -> Cerl {
+    if depth >= MAX_DEEP_RESOLVE_DEPTH {
+        return node.clone();
+    }
+    match node {
+        Cerl::Var(var) => {
+            let mut seen = HashSet::new();
+            seen.insert(var.name.clone());
+            let mut current = env.get(&var.name).cloned();
+            while let Some(bound) = current {
+                match bound {
+                    Cerl::Var(next) if seen.insert(next.name.clone()) => {
+                        current = env.get(&next.name).cloned();
+                    }
+                    resolved => return resolved,
+                }
+            }
+            node.clone()
+        }
+        Cerl::Cons(cons) => Cerl::Cons(CCons {
+            anno: cons.anno.clone(),
+            hd: Box::new(resolve_deep(env, &cons.hd, depth + 1)),
+            tl: Box::new(resolve_deep(env, &cons.tl, depth + 1)),
+        }),
+        Cerl::Tuple(tuple) => Cerl::Tuple(CTuple {
+            anno: tuple.anno.clone(),
+            es: tuple
+                .es
+                .iter()
+                .map(|e| resolve_deep(env, e, depth + 1))
+                .collect(),
+        }),
+        Cerl::Values(values) => Cerl::Values(CValues {
+            anno: values.anno.clone(),
+            es: values
+                .es
+                .iter()
+                .map(|e| resolve_deep(env, e, depth + 1))
+                .collect(),
+        }),
+        other => other.clone(),
+    }
 }
 
 /// True when the clause body is a `primop 'match_fail'(...)`.
@@ -1516,8 +1599,8 @@ mod tests {
             anno: Vec::new(),
             name: spec_map_name.clone(),
         });
-        let mut env: HashMap<&VarName, &Cerl> = HashMap::new();
-        env.insert(&spec_map_name, &map_node);
+        let mut env: Env = HashMap::new();
+        env.insert(spec_map_name.clone(), map_node.clone());
 
         let ctx = ExtractCtx::default();
         let spec = ctx
@@ -1562,9 +1645,9 @@ mod tests {
             anno: Vec::new(),
             name: spec_tuple_name.clone(),
         });
-        let mut env: HashMap<&VarName, &Cerl> = HashMap::new();
-        env.insert(&spec_tuple_name, &tuple_node);
-        env.insert(&id_name, &id_term);
+        let mut env: Env = HashMap::new();
+        env.insert(spec_tuple_name.clone(), tuple_node.clone());
+        env.insert(id_name.clone(), id_term.clone());
 
         let ctx = ExtractCtx::default();
         let spec = ctx
@@ -1700,7 +1783,7 @@ mod tests {
         // pre-env-threading behaviour; it must still hold for unresolvable
         // vars.
         let head = ssa_var("Unbound");
-        let env: HashMap<&VarName, &Cerl> = HashMap::new();
+        let env: Env = HashMap::new();
         let ctx = ExtractCtx::default();
         assert!(ctx.extract_one_spec_from_cerl(&head, &env).is_none());
     }
@@ -1714,7 +1797,7 @@ mod tests {
     }
 
     fn partial_map(base: Cerl, es: Vec<Cerl>) -> ChildSpec {
-        let env: HashMap<&VarName, &Cerl> = HashMap::new();
+        let env: Env = HashMap::new();
         ExtractCtx::default()
             .extract_partial_map_cerl(&base, &es, &env)
             .expect("map projects")
@@ -1889,7 +1972,7 @@ mod tests {
     #[test]
     fn exact_pair_on_an_absent_key_yields_no_child() {
         // `#{}#{shutdown := I, id => ghost}` raises badkey on `shutdown`.
-        let env: HashMap<&VarName, &Cerl> = HashMap::new();
+        let env: Env = HashMap::new();
         let base = empty_map_base();
         let ctx = ExtractCtx::default();
         let missing = [
@@ -2041,5 +2124,62 @@ mod tests {
 
         assert!(!ctx.found_sup_shape);
         assert!(ctx.specs.is_empty());
+    }
+
+    #[test]
+    fn bound_return_variable_is_analysed() {
+        // `R = case Arg of Clauses end, R`: the return is a bare
+        // variable bound to the case node, so the extractor must
+        // analyse the shape the variable names.
+        let case_node = Cerl::Case(CCase {
+            anno: Vec::new(),
+            arg: Box::new(ssa_var("Arg")),
+            clauses: vec![clause_with(literal_supervisor_return(proper_term_list(
+                vec![child_map("worker")],
+            )))],
+        });
+        let body = let_one("R", case_node, ssa_var("R"));
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&body);
+
+        assert!(ctx.found_sup_shape, "the bound return must be analysed");
+        assert_eq!(ctx.specs.len(), 1);
+        assert_eq!(ctx.completeness, Completeness::Complete);
+    }
+
+    #[test]
+    fn binding_resolves_in_its_defining_scope() {
+        // let X = #{id => old} in let L = [X] in let X = #{id => new} in
+        // {ok, {#{}, L}}. L's binding captured X's value where L was
+        // bound, so the child keeps `old`, not the later rebinding.
+        let aliased_list = Cerl::Cons(CCons {
+            anno: Vec::new(),
+            hd: Box::new(ssa_var("X")),
+            tl: Box::new(lit_term(Term::Nil)),
+        });
+        let root = let_one(
+            "X",
+            lit_term(child_map("old")),
+            let_one(
+                "L",
+                aliased_list,
+                let_one(
+                    "X",
+                    lit_term(child_map("new")),
+                    cerl_supervisor_return(ssa_var("L")),
+                ),
+            ),
+        );
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&root);
+
+        assert_eq!(ctx.specs.len(), 1);
+        // child_map("old") is #{id => old}, so the spec's id is the atom.
+        assert_eq!(
+            ctx.specs[0].id,
+            Resolved::Known(Term::Atom(Atom::known("old"))),
+            "the child list must resolve X where L was bound"
+        );
+        assert_eq!(ctx.completeness, Completeness::Complete);
     }
 }
