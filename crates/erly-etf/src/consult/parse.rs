@@ -64,30 +64,22 @@ fn parse_terms_with_encoding_scan_limit(
 pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError> {
     let tokens = tokenize(bytes, Some(FILE_ENCODING_SCAN_LIMIT))?;
     let mut parser = Parser::new(&tokens);
-    let terms = parser.parse_terms()?;
-    match terms.len() {
-        0 => Err(ParseError {
+    if parser.peek().is_none() {
+        return Err(ParseError {
             line: 1,
             col: 1,
             kind: ParseErrorKind::EmptyInput,
-        }),
-        1 => {
-            // There must be no remaining tokens after the single term.
-            if parser.pos < parser.tokens.len() {
-                let t = &parser.tokens[parser.pos];
-                Err(ParseError {
-                    line: t.line,
-                    col: t.col,
-                    kind: ParseErrorKind::TrailingContent,
-                })
-            } else {
-                Ok(terms.into_iter().next().unwrap())
-            }
-        }
-        // More than one term means trailing content for `parse_term`.
-        _ => Err(ParseError {
-            line: 1,
-            col: 1,
+        });
+    }
+    let term = parser.parse_term_expr()?;
+    parser.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
+    match parser.peek() {
+        None => Ok(term),
+        // The single-term contract ends at the period. Anything after it is
+        // trailing content, reported at its first token.
+        Some(t) => Err(ParseError {
+            line: t.line,
+            col: t.col,
             kind: ParseErrorKind::TrailingContent,
         }),
     }

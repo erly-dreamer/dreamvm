@@ -9,8 +9,10 @@ use thiserror::Error;
 /// A parse failure with source position.
 ///
 /// `line` and `col` are 1-indexed character columns from the start of the
-/// input. They point to the offending token or character. `col` counts
-/// Unicode characters, not bytes, matching OTP's `erl_scan` column
+/// input. They point to the offending token or character; when the input
+/// ends unexpectedly there is no offending token, so the position is the
+/// start of the last token in the input (1:1 for empty input). `col`
+/// counts Unicode characters, not bytes, matching OTP's `erl_scan` column
 /// semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -99,9 +101,9 @@ pub enum ParseErrorKind {
     /// `<<Value:Size/unit:Unit>>` names its own output size in source, so a
     /// short literal can request an arbitrarily large binary
     /// (`<<1:100000000>>` is eighteen source bytes and 12.5 MB of output).
-    /// The bound is a correctness cap per `CONTRIBUTING.md` (resilience
-    /// discipline): hitting it means something
-    /// upstream has gone wrong. `bits` is what the segment asked for,
+    /// The bound is this parser's deliberate resource cap, stricter than
+    /// OTP's limit: valid source can hit it, so the error reports the
+    /// policy, not a fault. `bits` is what the segment asked for,
     /// `limit` is what the parser will build.
     ///
     /// `bits` is a `u128` because it is `Size * Unit` read from source and
