@@ -80,10 +80,11 @@ pub enum EprofScope {
 /// `{Module, Function, Arity}`. OTP accepts a *specified prefix* followed
 /// by wildcard components (`{M,'_','_'}`, `{M,F,'_'}`, `{M,F,A}`,
 /// `{'_','_','_'}`); a specified component after a wildcard (for example
-/// `{'_', f, a}`) is rejected by the peer with `badarg`, which surfaces as
-/// a typed `EprofClientError::BadRpc`. The fields are public for
-/// structural completeness; prefer the constructors below, which only
-/// build supported shapes.
+/// `{'_', f, a}`) is rejected by the peer with `badarg` after eprof has
+/// already changed tracing state. The clients refuse such patterns before
+/// sending anything, so the `EprofClientError::BadRpc` claim does not
+/// apply to them. The fields are public for structural completeness;
+/// prefer the constructors below, which only build supported shapes.
 ///
 /// Use [`EprofPattern::ANY`] to match all MFAs (OTP's default behaviour).
 /// Use [`EprofPattern::module`] to restrict which functions accumulate
@@ -191,16 +192,18 @@ impl EprofPattern {
 ///
 /// Returns the static reason when `pattern` violates the prefix rule.
 pub fn pattern_prefix_violation(pattern: &EprofPattern) -> Option<&'static str> {
-    match (&pattern.module, &pattern.function, &pattern.arity) {
-        (PatternPart::Any, PatternPart::Atom(_), _) => {
-            Some("function specified with a wildcard module")
-        }
-        (PatternPart::Any, _, PatternArity::Exact(_)) => {
-            Some("arity specified with a wildcard module")
-        }
-        (_, PatternPart::Any, PatternArity::Exact(_)) => {
-            Some("arity specified with a wildcard function")
-        }
+    // On the wire, wildcard means the atom `'_'`; the `Any` variant and a
+    // literal `_` atom are the same wildcard and are treated alike.
+    let is_wildcard = |part: &PatternPart| match part {
+        PatternPart::Any => true,
+        PatternPart::Atom(a) => a.as_str() == "_",
+    };
+    let module_wild = is_wildcard(&pattern.module);
+    let function_wild = is_wildcard(&pattern.function);
+    match (module_wild, function_wild, &pattern.arity) {
+        (true, false, _) => Some("function specified with a wildcard module"),
+        (true, true, PatternArity::Exact(_)) => Some("arity specified with a wildcard module"),
+        (false, true, PatternArity::Exact(_)) => Some("arity specified with a wildcard function"),
         _ => None,
     }
 }

@@ -1476,3 +1476,30 @@ async fn start_profiling_rejects_wildcard_prefix_pattern_without_sending() {
         "a rejected pattern must not reach the wire"
     );
 }
+
+/// The literal `_` spelling built through `EprofPattern::mfa` is the same
+/// wildcard as `Any` and is rejected through `start_profiling` and
+/// `sample` before any RPC.
+#[tokio::test]
+async fn wildcard_atom_patterns_are_rejected_through_start_and_sample() {
+    let (live, sent) = build_live_with_sent(vec![]);
+    let pattern = EprofPattern::mfa(Atom::known("_"), Atom::known("f"), 1);
+
+    let err = live
+        .start_profiling(&EprofScope::Empty, &pattern)
+        .await
+        .expect_err("{'_', f, 1} must be rejected");
+    assert!(matches!(err, EprofTokioClientError::InvalidPattern(_)));
+
+    let err = live
+        .sample(&EprofScope::Empty, &pattern, Duration::from_millis(10))
+        .await
+        .expect_err("sample must reject {'_', f, 1} before any RPC");
+    assert!(matches!(err, EprofTokioClientError::InvalidPattern(_)));
+
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        0,
+        "rejected patterns must not reach the wire"
+    );
+}

@@ -1159,7 +1159,9 @@ fn sample_refused_profile_does_not_stop_a_foreign_server() {
 
 /// A pattern OTP's `trace_pattern` rejects (specified component after a
 /// wildcard) is refused client-side before any RPC: the peer would only
-/// reject it inside the eprof server after changing tracing state.
+/// reject it inside the eprof server after changing tracing state. The
+/// atom `_` is the same wildcard as the `Any` variant and is treated
+/// alike.
 #[test]
 fn start_profiling_rejects_wildcard_prefix_pattern_without_sending() {
     use erly_inspect::eprof::blocking::{PatternArity, PatternPart};
@@ -1181,5 +1183,29 @@ fn start_profiling_rejects_wildcard_prefix_pattern_without_sending() {
         sent.lock().unwrap().len(),
         0,
         "a rejected pattern must not reach the wire"
+    );
+}
+
+/// The same rejection for the literal `_` spelling built through
+/// `EprofPattern::mfa`, for both `start_profiling` and `sample`.
+#[test]
+fn wildcard_atom_patterns_are_rejected_through_start_and_sample() {
+    let (mut live, sent) = build_live(vec![]);
+    let pattern = EprofPattern::mfa(Atom::known("_"), Atom::known("f"), 1);
+
+    let err = live
+        .start_profiling(&EprofScope::Empty, &pattern)
+        .expect_err("{'_', f, 1} must be rejected");
+    assert!(matches!(err, EprofClientError::InvalidPattern(_)));
+
+    let err = live
+        .sample(&EprofScope::Empty, &pattern, Duration::from_millis(10))
+        .expect_err("sample must reject {'_', f, 1} before any RPC");
+    assert!(matches!(err, EprofClientError::InvalidPattern(_)));
+
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        0,
+        "rejected patterns must not reach the wire"
     );
 }
