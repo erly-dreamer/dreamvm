@@ -153,3 +153,22 @@ fn connect_timeout_is_one_budget_across_all_addresses() {
          {bound:?} budget",
     );
 }
+
+/// The shared connect budget is overflow-safe: an unrepresentable caller
+/// timeout (Duration::MAX) must surface the typed empty-address error
+/// instead of panicking on the clock arithmetic.
+#[test]
+fn connect_budget_handles_unrepresentable_timeout() {
+    let result = TracerClient::builder()
+        .connect_timeout(Duration::MAX)
+        .connect(ResolvedAddrs(Vec::new()));
+
+    match result {
+        Err(TracerError::Io(error)) => {
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "no addresses to connect");
+        }
+        Ok(_) => panic!("expected connect to reject an empty address list"),
+        Err(error) => panic!("unexpected error variant: {error:?}"),
+    }
+}

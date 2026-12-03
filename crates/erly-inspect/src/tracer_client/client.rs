@@ -295,18 +295,42 @@ impl TracerClientBuilder {
 /// later attempt gets whatever remains, so a peer resolving to several
 /// unresponsive addresses cannot consume multiples of the configured
 /// bound.
+///
+/// Address resolution happens before the budget starts, so DNS stays
+/// outside the bound, and the budget is tracked by subtracting elapsed
+/// time rather than forming `Instant::now() + timeout`, which would
+/// panic for an unrepresentable caller timeout.
 pub(crate) fn connect_with_timeout<A: ToSocketAddrs>(
     addr: A,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
-    let deadline = std::time::Instant::now() + timeout;
+    let addresses = addr.to_socket_addrs()?;
+    let start = std::time::Instant::now();
+    connect_budgeted(addresses, timeout, start, |addr, budget| {
+        TcpStream::connect_timeout(addr, budget)
+    })
+}
+
+/// Try every resolved address under one shared `timeout` budget: attempt
+/// `n` gets whatever remains after the earlier attempts, so a peer
+/// resolving to several unresponsive addresses cannot consume multiples
+/// of the configured bound.
+fn connect_budgeted<I, T, F>(
+    addresses: I,
+    timeout: Duration,
+    start: std::time::Instant,
+    mut attempt: F,
+) -> io::Result<T>
+where
+    I: IntoIterator<Item = std::net::SocketAddr>,
+    F: FnMut(&std::net::SocketAddr, Duration) -> io::Result<T>,
+{
     let mut last_error = None;
-    for addr in addr.to_socket_addrs()? {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
+    for addr in addresses {
+        let Some(budget) = remaining_budget(start.elapsed(), timeout) else {
             break;
-        }
-        match TcpStream::connect_timeout(&addr, remaining) {
+        };
+        match attempt(&addr, budget) {
             Ok(stream) => return Ok(stream),
             Err(error) => last_error = Some(error),
         }
@@ -314,6 +338,14 @@ pub(crate) fn connect_with_timeout<A: ToSocketAddrs>(
 
     Err(last_error
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no addresses to connect")))
+}
+
+/// The budget for the next connect attempt: what remains of `timeout`
+/// after `elapsed`, or `None` when the budget is spent. `checked_sub`
+/// keeps an unrepresentable caller timeout from panicking on the clock
+/// arithmetic.
+fn remaining_budget(elapsed: Duration, timeout: Duration) -> Option<Duration> {
+    timeout.checked_sub(elapsed)
 }
 
 impl TracerClient<TcpStream> {
@@ -361,4 +393,102 @@ pub fn is_idle_timeout(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
     )
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    use super::{connect_budgeted, remaining_budget};
+
+    /// The second attempt receives exactly what remains of the shared
+    /// budget after the first attempt consumed part of it.
+    #[test]
+    fn second_attempt_gets_the_remaining_budget() {
+        let addresses = [
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            SocketAddr::from(([127, 0, 0, 1], 2)),
+        ];
+        let timeout = Duration::from_millis(150);
+        let start = Instant::now();
+        let mut budgets = Vec::new();
+        let result: io::Result<&'static str> =
+            connect_budgeted(addresses, timeout, start, |addr, budget| {
+                budgets.push((addr.to_string(), budget));
+                if budgets.len() == 1 {
+                    // First attempt consumes a controlled 50 ms slice.
+                    std::thread::sleep(Duration::from_millis(50));
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "first"));
+                }
+                Ok("second")
+            });
+
+        result.expect("the second attempt must succeed");
+        assert_eq!(budgets.len(), 2);
+        // The first attempt gets (almost) the full budget; the loop's own
+        // entry time shaves microseconds.
+        assert!(
+            budgets[0].1 <= timeout && budgets[0].1 >= timeout - Duration::from_millis(10),
+            "the first attempt gets the full budget, got {:?}",
+            budgets[0].1
+        );
+        // The second budget is the remainder after the first attempt's
+        // ~50 ms consumption: bounded below by the full timeout minus the
+        // total elapsed time (it was computed no later than now) and
+        // above by the timeout minus the controlled sleep.
+        let consumed = start.elapsed();
+        assert!(
+            budgets[1].1 >= timeout.saturating_sub(consumed),
+            "the second attempt must get the remaining budget, got {:?}",
+            budgets
+        );
+        assert!(budgets[1].1 <= timeout - Duration::from_millis(40));
+    }
+
+    /// A spent budget stops the attempts: later addresses are not tried,
+    /// and the first failure is surfaced.
+    #[test]
+    fn spent_budget_stops_the_attempts() {
+        let addresses = [
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            SocketAddr::from(([127, 0, 0, 1], 2)),
+        ];
+        let start = Instant::now();
+        let mut calls = 0;
+        let result: io::Result<&'static str> = connect_budgeted(
+            addresses,
+            Duration::from_millis(50),
+            start,
+            |_addr, _budget| {
+                calls += 1;
+                std::thread::sleep(Duration::from_millis(60));
+                Err(io::Error::new(io::ErrorKind::TimedOut, "slow"))
+            },
+        );
+
+        let err = result.expect_err("the budget is spent");
+        assert_eq!(err.to_string(), "slow");
+        assert_eq!(calls, 1, "no attempt may run past a spent budget");
+    }
+
+    /// An unrepresentable caller timeout cannot panic the arithmetic.
+    #[test]
+    fn huge_timeout_yields_the_full_budget() {
+        assert_eq!(
+            remaining_budget(Duration::ZERO, Duration::MAX),
+            Some(Duration::MAX)
+        );
+        // A budget still in hand subtracts normally.
+        assert_eq!(
+            remaining_budget(Duration::from_secs(1), Duration::MAX),
+            Some(Duration::MAX - Duration::from_secs(1))
+        );
+        // A spent budget returns None rather than underflowing.
+        assert_eq!(
+            remaining_budget(Duration::MAX, Duration::from_secs(1)),
+            None
+        );
+    }
 }
