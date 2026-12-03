@@ -278,7 +278,7 @@ impl Vm {
     ) -> Result<DifferentialOutcome, TestVmError> {
         let dream = match self.call_with_timeout(module, function, args, timeout) {
             Ok(value) => OracleCallOutcome::Value(value),
-            Err(TestVmError::Eval(EvalError::Raised { class, reason })) => {
+            Err(TestVmError::Eval(EvalError::Raised { class, reason, .. })) => {
                 OracleCallOutcome::Raised { class, reason }
             }
             Err(TestVmError::Eval(EvalError::Undef { .. })) => OracleCallOutcome::Raised {
@@ -356,7 +356,11 @@ impl Vm {
         match diff.dream {
             OracleCallOutcome::Value(value) => Ok(value),
             OracleCallOutcome::Raised { class, reason } => {
-                Err(TestVmError::Eval(EvalError::Raised { class, reason }))
+                Err(TestVmError::Eval(EvalError::Raised {
+                    class,
+                    reason,
+                    stacktrace: OwnedTerm::nil(),
+                }))
             }
         }
     }
@@ -379,7 +383,7 @@ impl Vm {
                 .eval_erl(erl_expr, &[])
         }) {
             Ok(value) => OracleCallOutcome::Value(value),
-            Err(TestVmError::Eval(EvalError::Raised { class, reason })) => {
+            Err(TestVmError::Eval(EvalError::Raised { class, reason, .. })) => {
                 OracleCallOutcome::Raised { class, reason }
             }
             Err(TestVmError::Eval(EvalError::Undef { .. })) => OracleCallOutcome::Raised {

@@ -18,7 +18,7 @@ fn eval_errors_follow_the_raised_exception() {
     // A raised reason arrives as the exact term.
     let reason = OwnedTerm::encode(&(atom("bad"), 1_i64)).expect("reason");
     let raised = node.eval_blocking::<_, OwnedTerm>("erlang", "error", &[reason], TIMEOUT);
-    let Err(EvalError::Raised { class, reason }) = raised else {
+    let Err(EvalError::Raised { class, reason, .. }) = raised else {
         panic!("expected a raise, got {raised:?}");
     };
     assert_eq!(class.as_str(), "error");
@@ -27,7 +27,7 @@ fn eval_errors_follow_the_raised_exception() {
     // exit(timeout) from the callee is a raise, not an eval deadline.
     let exited = node.eval_blocking::<_, OwnedTerm>("erlang", "exit", &[atom("timeout")], TIMEOUT);
     assert!(
-        matches!(&exited, Err(EvalError::Raised { class, reason })
+        matches!(&exited, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "exit" && reason.as_atom() == Some(atom("timeout"))),
         "{exited:?}"
     );
@@ -416,7 +416,7 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
     // 1. Direct host eval on first-call autoloaded self-deleting module.
     let eval_res = node.eval_blocking::<OwnedTerm, OwnedTerm>("auto_sd_eval", "call", &[], TIMEOUT);
     assert!(
-        matches!(&eval_res, Err(EvalError::Raised { class, reason })
+        matches!(&eval_res, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "autoloaded self-deleting node eval must surface Raised error:undef, got {eval_res:?}"
     );
@@ -432,7 +432,7 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
         },
     );
     assert!(
-        matches!(&bounded_res, Err(BoundedEvalError::Eval(EvalError::Raised { class, reason }))
+        matches!(&bounded_res, Err(BoundedEvalError::Eval(EvalError::Raised { class, reason, .. }))
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "autoloaded self-deleting bounded eval must surface Raised error:undef, got {bounded_res:?}"
     );
@@ -445,7 +445,7 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
         TIMEOUT,
     );
     assert!(
-        matches!(&direct_bif, Err(EvalError::Raised { class, reason })
+        matches!(&direct_bif, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "erlang:error(undef) must stay Raised, got {direct_bif:?}"
     );
@@ -482,12 +482,12 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
     let (f_eval, f_apply, f_imp_eval, f_imp_proc, f_direct_bif) =
         rx.recv_timeout(TIMEOUT).expect("fiber reports");
     assert!(
-        matches!(&f_eval, Err(FiberApplyError::Caught { class, reason })
+        matches!(&f_eval, Err(FiberApplyError::Caught { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "autoloaded self-deleting fiber.eval must surface Caught error:undef, got {f_eval:?}"
     );
     assert!(
-        matches!(&f_apply, Err(FiberApplyError::Caught { class, reason })
+        matches!(&f_apply, Err(FiberApplyError::Caught { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "autoloaded self-deleting fiber.apply_caught must surface Caught error:undef, got {f_apply:?}"
     );
@@ -502,7 +502,7 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
         "autoloaded self-deleting invoke_process_import must surface Raised, got {f_imp_proc:?}"
     );
     assert!(
-        matches!(&f_direct_bif, Err(FiberApplyError::Caught { class, reason })
+        matches!(&f_direct_bif, Err(FiberApplyError::Caught { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "fiber.apply_caught(erlang, error, [undef]) must stay Caught, got {f_direct_bif:?}"
     );
@@ -561,7 +561,7 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
     let eval_spoof =
         node.eval_blocking::<OwnedTerm, OwnedTerm>("spoofed_undef_probe", "f", &[], TIMEOUT);
     assert!(
-        matches!(&eval_spoof, Err(EvalError::Raised { class, reason })
+        matches!(&eval_spoof, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "spoofed undef stacktrace in eval_blocking must stay Raised, got {eval_spoof:?}"
     );
@@ -575,7 +575,7 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
         },
     );
     assert!(
-        matches!(&bounded_spoof, Err(BoundedEvalError::Eval(EvalError::Raised { class, reason }))
+        matches!(&bounded_spoof, Err(BoundedEvalError::Eval(EvalError::Raised { class, reason, .. }))
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "spoofed undef stacktrace in eval_bounded_blocking must stay Raised, got {bounded_spoof:?}"
     );
@@ -670,12 +670,12 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
     ) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
 
     assert!(
-        matches!(&f_eval_spoof, Err(FiberApplyError::Caught { class, reason })
+        matches!(&f_eval_spoof, Err(FiberApplyError::Caught { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "spoofed undef in fiber.eval must stay Caught, got {f_eval_spoof:?}"
     );
     assert!(
-        matches!(&f_apply_spoof, Err(FiberApplyError::Caught { class, reason })
+        matches!(&f_apply_spoof, Err(FiberApplyError::Caught { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "spoofed undef in fiber.apply_caught must stay Caught, got {f_apply_spoof:?}"
     );
@@ -726,7 +726,7 @@ fn over_arity_fiber_apply_caught_and_eval_preserve_system_limit() {
 
     let node_res = node.eval_blocking::<i64, OwnedTerm>("erlang", "abs", &long_args, TIMEOUT);
     assert!(
-        matches!(&node_res, Err(EvalError::Raised { class, reason })
+        matches!(&node_res, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("system_limit"))),
         "1024-arg eval_blocking must report error:system_limit, got {node_res:?}"
     );
@@ -743,12 +743,12 @@ fn over_arity_fiber_apply_caught_and_eval_preserve_system_limit() {
 
     let (caught, evaled) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
     assert!(
-        matches!(&caught, Err(FiberApplyError::Caught { class, reason })
+        matches!(&caught, Err(FiberApplyError::Caught { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("system_limit"))),
         "1024-arg fiber.apply_caught must report Caught(error, system_limit), got {caught:?}"
     );
     assert!(
-        matches!(&evaled, Err(FiberApplyError::Caught { class, reason })
+        matches!(&evaled, Err(FiberApplyError::Caught { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("system_limit"))),
         "1024-arg fiber.eval must report Caught(error, system_limit), got {evaled:?}"
     );

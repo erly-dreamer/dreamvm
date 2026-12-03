@@ -3873,10 +3873,7 @@ fn has_stitched_trace_extras(env: &InterpTurnEnv<'_, '_>) -> bool {
     cold.shadow_ring
         .as_deref()
         .is_some_and(|r| r.include_in_beam_stacktrace && (!r.head.is_empty() || !r.tail.is_empty()))
-        || cold
-            .boundary_stack
-            .iter()
-            .any(|bm| !bm.suppress_in_beam_trace)
+        || !cold.caller_frames.is_empty()
 }
 
 /// The trace a raise at `pc` keeps: `{CATCH_VAL, Class, Frames}`, where
@@ -3886,18 +3883,23 @@ fn has_stitched_trace_extras(env: &InterpTurnEnv<'_, '_>) -> bool {
 /// ([`build_stacktrace`]).
 fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom: u32) -> RawWord {
     let depth = backtrace_depth(env);
-    let frames = gather_trace_frames(env, Some(pc), depth.max(1));
+    let max_frames = depth.max(1);
+    let frames = gather_trace_frames(env, Some(pc), max_frames);
     // Code the code server does not hold cannot be found again later, and a
     // frame packs its module version into the bits above its instruction.
-    // Armed `ShadowRing` or cross-language `boundary_stack` frames also materialize
+    // Armed `ShadowRing` or cross-language `caller_frames` also materialize
     // immediately so caught and uncaught stacktraces retain the full stitched chain.
     if has_stitched_trace_extras(env)
         || !frames
             .iter()
             .all(|&(mod_id, _)| mod_id.is_some_and(|id| id < RAW_TRACE_MOD_LIMIT))
     {
-        let symbolic = resolve_trace_frames(env, &frames);
-        let list = alloc_symbolic_frames(env, symbolic);
+        let symbolic = if depth == 0 {
+            Vec::new()
+        } else {
+            resolve_trace_frames(env, &frames)
+        };
+        let list = alloc_symbolic_frames_capped(env, symbolic, depth);
         return alloc_tuple_gc(env, &[RawWord::CATCH_VAL, RawWord::atom(class_atom), list]);
     }
     let raw = halloc_tuple(env, &raw_trace_elements(&frames));
@@ -3923,15 +3925,28 @@ fn build_symbolic_trace(
     pc: Option<usize>,
     max_frames: usize,
 ) -> RawWord {
+    if max_frames == 0 {
+        return RawWord::nil();
+    }
     let frames = gather_trace_frames(env, pc, max_frames);
     let symbolic = resolve_trace_frames(env, &frames);
-    alloc_symbolic_frames(env, symbolic)
+    alloc_symbolic_frames_capped(env, symbolic, max_frames)
 }
 
 /// A recorded stack frame: the module version its code is in (`None` for the
 /// running code when the code server does not hold it) and the instruction it
 /// reports, the raise site or the call a continuation returns past.
 type TraceFrame = (Option<u32>, u32);
+
+fn is_rust_home_placeholder(env: &InterpTurnEnv<'_, '_>) -> bool {
+    *env.active_mod_id == u32::MAX
+        && env.module.name_atom == dreamvm_core_word::ATOM_ERLANG
+        && env
+            .module
+            .functions
+            .first()
+            .is_some_and(|f| f.fun_atom == dreamvm_core_word::ATOM_UNDEFINED && f.arity == 0)
+}
 
 /// The frames a raise at `pc` reports, innermost first, at most `max_frames`:
 /// the running function, then each BEAM continuation's caller.
@@ -3940,6 +3955,9 @@ fn gather_trace_frames(
     pc: Option<usize>,
     max_frames: usize,
 ) -> Vec<TraceFrame> {
+    if is_rust_home_placeholder(env) {
+        return Vec::new();
+    }
     let running_id = env
         .code_server
         .and_then(|cs| cs.get_by_id(*env.active_mod_id))
@@ -4062,12 +4080,29 @@ fn is_apply_entry(env: &InterpTurnEnv<'_, '_>, fun_atom: u32) -> bool {
 
 /// The symbolic `[{M, F, A, Location}]` list of `frames`, innermost first
 /// (`erts_build_mfa_item`, beam_common.c), interleaved with `ShadowRing` elided
-/// tail-call frames and `BoundaryMarker` cross-language transitions when armed.
+/// tail-call frames and `caller_frames` cross-language transitions when armed.
 fn alloc_symbolic_frames(env: &mut InterpTurnEnv<'_, '_>, mfas: Vec<FrameDesc>) -> RawWord {
-    if !has_stitched_trace_extras(env) {
-        return alloc_plain_symbolic_frames(env, mfas);
+    let max_frames = backtrace_depth(env);
+    alloc_symbolic_frames_capped(env, mfas, max_frames)
+}
+
+fn alloc_symbolic_frames_capped(
+    env: &mut InterpTurnEnv<'_, '_>,
+    mfas: Vec<FrameDesc>,
+    max_frames: usize,
+) -> RawWord {
+    if max_frames == 0 {
+        return RawWord::nil();
     }
-    alloc_stitched_symbolic_frames(env, mfas)
+    if !has_stitched_trace_extras(env) {
+        let capped = if mfas.len() > max_frames {
+            mfas.into_iter().take(max_frames).collect()
+        } else {
+            mfas
+        };
+        return alloc_plain_symbolic_frames(env, capped);
+    }
+    alloc_stitched_symbolic_frames(env, mfas, max_frames)
 }
 
 fn alloc_plain_symbolic_frames(env: &mut InterpTurnEnv<'_, '_>, mfas: Vec<FrameDesc>) -> RawWord {
@@ -4130,6 +4165,7 @@ enum StitchedTraceItem {
 fn alloc_stitched_symbolic_frames(
     env: &mut InterpTurnEnv<'_, '_>,
     mfas: Vec<FrameDesc>,
+    max_frames: usize,
 ) -> RawWord {
     let shadow_data = env
         .cold_suspended
@@ -4137,40 +4173,15 @@ fn alloc_stitched_symbolic_frames(
         .and_then(|c| c.shadow_ring.as_deref())
         .filter(|r| r.include_in_beam_stacktrace)
         .map(dreamvm_core_actor::ShadowRing::ordered_frames);
-    let boundaries: Vec<dreamvm_core_actor::BoundaryMarker> =
-        env.cold_suspended.as_deref().map_or_else(Vec::new, |c| {
-            c.boundary_stack
-                .iter()
-                .copied()
-                .filter(|bm| !bm.suppress_in_beam_trace)
-                .collect()
-        });
-    // Also collect any outer BEAM continuations parked beneath Rust frames!
-    let mut outer_beam_frames: Vec<FrameDesc> = Vec::new();
-    if let (Some(cold), Some(cs)) = (env.cold_suspended.as_deref(), env.code_server) {
-        for sc in cold.suspended_continuations.iter().rev() {
-            if let dreamvm_core_actor::ExecutionHome::Beam(ref outer_beam) = sc.parked_home {
-                let outer_mod = cs
-                    .get_by_id(outer_beam.active_mod_id)
-                    .unwrap_or(&outer_beam.module);
-                for cf in outer_beam.call_frames.iter().rev() {
-                    if cf.ret_dst == CALL_FRAME_BEAM_MARKER {
-                        let call_pc = cf.ret_pc.saturating_sub(1);
-                        let cm = cs.get_by_id(cf.caller_mod_id).unwrap_or(outer_mod);
-                        if let Some(f) = cm.function_containing_pc(call_pc) {
-                            let loc = frame_location(env.atoms, cm, call_pc, f.func_info_pc);
-                            outer_beam_frames.push((cm.name_atom, f.fun_atom, f.arity, loc));
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     let mut seq: Vec<StitchedTraceItem> = Vec::new();
+    let mut real_or_boundary_count = 0usize;
     let mut mfa_iter = mfas.into_iter();
-    if let Some(first) = mfa_iter.next() {
+    if let Some(first) = mfa_iter.next()
+        && real_or_boundary_count < max_frames
+    {
         seq.push(StitchedTraceItem::Real(first));
+        real_or_boundary_count += 1;
     }
     if let Some((head, dropped, tail)) = shadow_data {
         // Note: if the most-recently recorded tail frame duplicates `first`'s MFA or only one
@@ -4188,13 +4199,88 @@ fn alloc_stitched_symbolic_frames(
         }
     }
     for rest in mfa_iter {
+        if real_or_boundary_count >= max_frames {
+            break;
+        }
         seq.push(StitchedTraceItem::Real(rest));
+        real_or_boundary_count += 1;
     }
-    for bm in boundaries.into_iter().rev() {
-        seq.push(StitchedTraceItem::Boundary(bm));
-    }
-    for ob in outer_beam_frames {
-        seq.push(StitchedTraceItem::Real(ob));
+    // Walk `caller_frames` newest-to-oldest (`iter().rev()`) so multi-hop
+    // `BEAM <-> Native <-> BEAM` chains emit in exact interleaved stack order!
+    if let Some(cold) = env.cold_suspended.as_deref() {
+        if is_rust_home_placeholder(env)
+            && real_or_boundary_count < max_frames
+            && let Some(dreamvm_core_actor::ParkedActivation::Beam(b)) = cold.caller_frames.last()
+        {
+            let (m, f, a) = b.call_site.callee_mfa;
+            seq.push(StitchedTraceItem::Real((m, f, a, None)));
+            real_or_boundary_count += 1;
+        }
+        for act in cold.caller_frames.iter().rev() {
+            if real_or_boundary_count >= max_frames {
+                break;
+            }
+            match act {
+                dreamvm_core_actor::ParkedActivation::Native(n) => {
+                    if !n.suppress_in_beam_trace {
+                        seq.push(StitchedTraceItem::Boundary(n.boundary_marker()));
+                        real_or_boundary_count += 1;
+                    }
+                }
+                dreamvm_core_actor::ParkedActivation::Beam(b) => {
+                    let outer_mod = env
+                        .code_server
+                        .and_then(|cs| cs.get_by_id(b.beam.active_mod_id))
+                        .unwrap_or(&b.beam.module);
+                    if matches!(
+                        b.call_site.completion,
+                        dreamvm_core_actor::CallSiteCompletion::NextInsn { .. }
+                    ) {
+                        let cm = env
+                            .code_server
+                            .and_then(|cs| cs.get_by_id(b.call_site.caller_mod_id))
+                            .unwrap_or(outer_mod);
+                        if let Some(f) = cm.function_containing_pc(b.call_site.call_pc) {
+                            let loc =
+                                frame_location(env.atoms, cm, b.call_site.call_pc, f.func_info_pc);
+                            seq.push(StitchedTraceItem::Real((
+                                cm.name_atom,
+                                f.fun_atom,
+                                f.arity,
+                                loc,
+                            )));
+                            real_or_boundary_count += 1;
+                        }
+                    }
+                    for cf in b.beam.call_frames.iter().rev() {
+                        if real_or_boundary_count >= max_frames {
+                            break;
+                        }
+                        if cf.ret_dst == CALL_FRAME_BEAM_MARKER {
+                            let call_pc = cf.ret_pc.saturating_sub(1);
+                            let cm = match env
+                                .code_server
+                                .and_then(|cs| cs.get_by_id(cf.caller_mod_id))
+                            {
+                                Some(m) => m,
+                                None if cf.caller_mod_id == b.beam.active_mod_id => outer_mod,
+                                None => continue,
+                            };
+                            if let Some(f) = cm.function_containing_pc(call_pc) {
+                                let loc = frame_location(env.atoms, cm, call_pc, f.func_info_pc);
+                                seq.push(StitchedTraceItem::Real((
+                                    cm.name_atom,
+                                    f.fun_atom,
+                                    f.arity,
+                                    loc,
+                                )));
+                                real_or_boundary_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut list = RawWord::nil();
@@ -4805,26 +4891,50 @@ fn exec_call_fun_impl<'code>(
                     let reason = RawWord::atom(atoms.intern("callback_closed"));
                     return raise_call_fun_error(env, pc, *reds, returns, reason);
                 };
+                let cur_depth = env
+                    .cold_suspended
+                    .as_deref()
+                    .map_or(0, |c| c.caller_frames.len());
+                if cur_depth >= dreamvm_core_actor::MAX_ACTIVATION_DEPTH {
+                    let reason = RawWord::atom(atoms.intern("system_limit"));
+                    return raise_call_fun_error(env, pc, *reds, returns, reason);
+                }
+                let arity_n = (call_arity as usize).min(env.regs.len());
+                let mut orig_args: dreamvm_core_heap::ProcWordVec =
+                    Vec::with_capacity_in(arity_n, OriginAlloc::new());
+                orig_args.extend_from_slice(&env.regs[..arity_n]);
+                if let Some(drop_w) = tail_dealloc {
+                    let keep = env.saved_words.len().saturating_sub(drop_w);
+                    env.saved_words.truncate(keep);
+                    env.clamp_young_stack_watermark();
+                    is_tail = true;
+                }
+                let completion = if is_tail {
+                    dreamvm_core_actor::CallSiteCompletion::TailReturn
+                } else {
+                    dreamvm_core_actor::CallSiteCompletion::NextInsn {
+                        ret_pc: (pc + 1) as u32,
+                    }
+                };
                 let mod_atom = (packed >> 32) as u32;
                 let fun_atom = atoms.intern(callable.name());
                 let cold = env
                     .cold_suspended
                     .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty);
-                cold.pending_async_fun_start = Some(dreamvm_core_actor::PendingAsyncFunStart {
-                    factory: *factory,
-                    mod_atom,
-                    fun_atom,
-                    arity: call_arity,
-                    is_tail,
-                    tail_dealloc,
-                    call_pc: pc as u32,
+                cold.staged_native_entry = Some(dreamvm_core_actor::StagedNativeEntry {
+                    call_site: dreamvm_core_actor::CommittedCallSite {
+                        callee_mfa: (mod_atom, fun_atom, call_arity),
+                        caller_mod_id: *env.active_mod_id,
+                        call_pc: pc as u32,
+                        completion,
+                        site_kind: dreamvm_core_actor::NativeCallSiteKind::CapturedFun,
+                        orig_args,
+                    },
+                    payload: dreamvm_core_actor::NativeEntryPayload::AsyncFun { factory: *factory },
                 });
                 *env.pc = pc as u32;
                 *env.reductions_left = *reds;
-                Err(TurnOutcome {
-                    kind: dreamvm_core_actor::TurnKind::Trap,
-                    payload: dreamvm_core_actor::ASYNC_NATIVE_FUN_TRAP_PAYLOAD,
-                })
+                Err(TurnOutcome::ENTER_NATIVE)
             }
         };
     }
@@ -5526,47 +5636,120 @@ fn park_or_finish_yielding_bif(
     }
 }
 
-/// Resumes a `BeamHome` caller after its same-pid async `NativeCallable` (`node.fun_async`)
-/// finishes (`ColdSuspendedState.pending_async_fun_resume`).
-pub(crate) fn resume_async_native_fun(
+/// Applies a completed or raised native activation's [`dreamvm_core_actor::AsyncFunOutcome`]
+/// directly onto a restored [`dreamvm_core_actor::BeamHome`] (`call_site`), advancing `pc`
+/// (`NextInsn`), popping `call_frames` (`TailReturn`), or raising/unwinding to the innermost
+/// active `CatchFrame` without requiring any per-turn interpreter resume flag.
+pub(crate) fn apply_native_outcome_to_beam(
     env: &mut InterpTurnEnv<'_, '_>,
-    reds: &mut u32,
     kctx: Option<&mut KernelTurnCtx<'_>>,
-) -> Option<Result<Option<usize>, TurnOutcome>> {
-    let resume = env
-        .cold_suspended
-        .as_mut()?
-        .pending_async_fun_resume
-        .take()?;
-    Some(match resume {
-        dreamvm_core_actor::AsyncFunResume::Returned {
-            val,
-            mut is_tail,
-            tail_dealloc,
-            call_pc,
-        } => {
-            if let Some(drop_w) = tail_dealloc {
-                let keep = env.saved_words.len().saturating_sub(drop_w);
-                env.saved_words.truncate(keep);
-                is_tail = true;
-            }
+    call_site: &dreamvm_core_actor::CommittedCallSite,
+    outcome: dreamvm_core_actor::AsyncFunOutcome,
+) -> Result<usize, TurnOutcome> {
+    let call_pc = call_site.call_pc as usize;
+    let is_tail = matches!(
+        call_site.completion,
+        dreamvm_core_actor::CallSiteCompletion::TailReturn
+    );
+    let mut reds = *env.reductions_left;
+    match outcome {
+        dreamvm_core_actor::AsyncFunOutcome::Returned(val) => {
+            env.reserve_x_regs(1);
             let val_w = val.materialize_into(env.heap);
             if exceeds_max_heap_kill(env) {
-                *env.pc = call_pc;
-                *env.reductions_left = *reds;
-                return Some(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)));
+                *env.pc = call_site.call_pc;
+                return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
             }
-            finish_bif_call_return(env, call_pc as usize, reds, val_w, is_tail, kctx)
+            match finish_bif_call_return(env, call_pc, &mut reds, val_w, is_tail, kctx) {
+                Ok(Some(next_pc)) => {
+                    *env.pc = next_pc as u32;
+                    *env.reductions_left = reds;
+                    Ok(next_pc)
+                }
+                Ok(None) => {
+                    let next_pc = call_pc + 1;
+                    *env.pc = next_pc as u32;
+                    *env.reductions_left = reds;
+                    Ok(next_pc)
+                }
+                Err(out) => Err(out),
+            }
         }
-        dreamvm_core_actor::AsyncFunResume::Raised {
+        dreamvm_core_actor::AsyncFunOutcome::Raised {
             class_atom,
             reason,
-            call_pc,
+            stacktrace,
+            error_info_module,
         } => {
+            env.reserve_x_regs(4);
             let reason_w = reason.materialize_into(env.heap);
-            raise_beam_error(env, call_pc as usize, *reds, class_atom, reason_w).map(Some)
+            let res = if let Some(st_det) = stacktrace {
+                // Path 2: Internal `BeamRaised` rethrow — preserve symbolic `X2` trace verbatim!
+                let base = env.saved_words.len();
+                env.saved_words.push(reason_w);
+                let st_w = st_det.materialize_into(env.heap);
+                let r_reloc = env.saved_words.pop().unwrap_or(reason_w);
+                debug_assert_eq!(env.saved_words.len(), base);
+                raise_or_unwind(env, call_pc, reds, class_atom, r_reloc, Some(st_w))
+            } else {
+                // Native-origin exception (`BifErr`, `Codec`, or `{rust_panic, MsgBin}`):
+                let (callee_m, callee_f, _) = call_site.callee_mfa;
+                match (class_atom, call_site.site_kind) {
+                    (
+                        ATOM_ERROR,
+                        dreamvm_core_actor::NativeCallSiteKind::ExportBif {
+                            error_info_module: site_em,
+                        },
+                    ) => {
+                        let em = error_info_module
+                            .or(site_em)
+                            .or_else(|| error_info_module_for(env.atoms, callee_m, reason_w));
+                        raise_bif_error_frames(
+                            env,
+                            call_pc,
+                            reds,
+                            reason_w,
+                            (callee_m, callee_f),
+                            &call_site.orig_args,
+                            em,
+                            None,
+                            is_tail,
+                        )
+                    }
+                    (ATOM_ERROR, dreamvm_core_actor::NativeCallSiteKind::PrivateNifStub) => {
+                        raise_bif_error_frames(
+                            env,
+                            call_pc,
+                            reds,
+                            reason_w,
+                            (callee_m, callee_f),
+                            &call_site.orig_args,
+                            None,
+                            None,
+                            is_tail,
+                        )
+                    }
+                    _ => {
+                        if is_tail {
+                            let base = env.saved_words.len();
+                            env.saved_words.push(reason_w);
+                            let trace = build_symbolic_trace(env, None, backtrace_depth(env));
+                            let r_reloc = env.saved_words.pop().unwrap_or(reason_w);
+                            debug_assert_eq!(env.saved_words.len(), base);
+                            raise_or_unwind(env, call_pc, reds, class_atom, r_reloc, Some(trace))
+                        } else {
+                            raise_or_unwind(env, call_pc, reds, class_atom, reason_w, None)
+                        }
+                    }
+                }
+            };
+            if let Ok(handler_pc) = res {
+                *env.pc = handler_pc as u32;
+                *env.reductions_left = reds;
+            }
+            res
         }
-    })
+    }
 }
 
 /// Resumes the BIF call the process is parked in, before its next
@@ -9475,7 +9658,10 @@ pub fn execute_beam_mfa(
             TurnOutcomeView::Fault(code) => {
                 return Some(BeamExecResult::Fault { actor, code });
             }
-            TurnOutcomeView::WaitingRecv | TurnOutcomeView::WaitingTimer(_) => {
+            TurnOutcomeView::WaitingRecv
+            | TurnOutcomeView::WaitingTimer(_)
+            | TurnOutcomeView::WaitingNative
+            | TurnOutcomeView::EnterNative => {
                 return Some(BeamExecResult::Fault { actor, code: 999 });
             }
         }

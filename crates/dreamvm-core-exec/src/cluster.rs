@@ -46,7 +46,9 @@ use crate::interp::{
     GcRoots, InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full,
     next_otp_heap_size, run_turn_with_kernel,
 };
-use crate::polyglot::{poll_polyglot_home_turn, try_resume_suspended_continuation};
+use crate::polyglot::{
+    PolyglotTurnScratch, poll_polyglot_home_turn, try_resume_suspended_continuation,
+};
 
 /// Ordered side-effect emitted during an actor turn (`Send`, `AliasSend`, `Link`, `Unlink`,
 /// `Monitor`, `Demonitor`, `Exit`), preserving strict OTP 21+ causal signal order.
@@ -1948,7 +1950,7 @@ pub fn try_eval_kernel_bif<'code>(
         ("process_info", 1) | ("process_info", 2) => {
             Some(eval_process_info(env, kctx, pc, reds, arity))
         }
-        ("hibernate", 3) => Some(eval_hibernate(env, pc, reds)),
+        ("hibernate", 3) => Some(eval_hibernate(env, kctx, pc, reds)),
         ("list_to_port", 1) => {
             // `make_internal_port(num)`: the number names the port, live or not.
             let port = parse_port_text(env.heap, env.regs[0]).and_then(RawWord::port_from_number);
@@ -3369,14 +3371,22 @@ fn self_holds_old_code(env: &InterpTurnEnv<'_, '_>, mod_atom: u32) -> bool {
             env.call_frames,
             env.catch_frames,
         ) || env.cold_suspended.as_ref().is_some_and(|cold| {
-            cold.suspended_continuations.iter().any(|sc| {
-                matches!(&sc.parked_home, ExecutionHome::Beam(beam) if cs.check_process_code(
-                    mod_atom,
-                    CodeGen::Old,
-                    Some(beam.active_mod_id),
-                    &beam.call_frames,
-                    &beam.catch_frames,
-                ))
+            cold.caller_frames.iter().any(|act| match act {
+                dreamvm_core_actor::ParkedActivation::Beam(b) => {
+                    let active_id = matches!(
+                        b.call_site.completion,
+                        dreamvm_core_actor::CallSiteCompletion::NextInsn { .. }
+                    )
+                    .then_some(b.beam.active_mod_id);
+                    cs.check_process_code(
+                        mod_atom,
+                        CodeGen::Old,
+                        active_id,
+                        &b.beam.call_frames,
+                        &b.beam.catch_frames,
+                    )
+                }
+                dreamvm_core_actor::ParkedActivation::Native(_) => false,
             })
         })
     })
@@ -5638,6 +5648,10 @@ fn drain_quiescent_in_turn_messages(env: &mut InterpTurnEnv<'_, '_>, kctx: &Kern
     if !kctx.events.is_empty()
         || *kctx.gates != 0
         || dreamvm_core_heap::quota::has_active_isolate_quota()
+        || env
+            .cold_suspended
+            .as_deref()
+            .is_some_and(|c| !c.call_waits.is_empty())
     {
         return;
     }
@@ -7490,19 +7504,7 @@ fn eval_one_process_info_item(
             None => Some(RawWord::nil()),
         };
     }
-    // A Rust home runs no BEAM code: what describes BEAM execution comes from its
-    // published telemetry, as for any process that is not answering for itself.
-    const BEAM_EXECUTION_ITEMS: &[&str] = &[
-        "current_function",
-        "current_location",
-        "current_stacktrace",
-        "backtrace",
-        "catchlevel",
-        "last_calls",
-        "stack_size",
-    ];
-    let own_state = target == env.self_pid
-        && !(kctx.answering_for_rust_home && BEAM_EXECUTION_ITEMS.contains(&key_str));
+    let own_state = target == env.self_pid;
     let val_w = if own_state {
         match key_str {
             // A sensitive process shows no messages, dictionary or stack
@@ -7525,7 +7527,28 @@ fn eval_one_process_info_item(
             }
             "heap_size" => RawWord::small(env.heap.young.len() as i64),
             "total_heap_size" => RawWord::small(env.heap.total_heap_words() as i64),
-            "stack_size" => RawWord::small(env.stack_words() as i64),
+            "stack_size" => {
+                let top_words = if kctx.answering_for_rust_home {
+                    0
+                } else {
+                    env.stack_words()
+                };
+                let parked_words: usize = env.cold_suspended.as_ref().map_or(0, |c| {
+                    c.caller_frames
+                        .iter()
+                        .map(|f| match f {
+                            dreamvm_core_actor::ParkedActivation::Beam(b) => {
+                                dreamvm_core_actor::stack_words(
+                                    &b.beam.saved_words,
+                                    &b.beam.call_frames,
+                                )
+                            }
+                            dreamvm_core_actor::ParkedActivation::Native(_) => 0,
+                        })
+                        .sum()
+                });
+                RawWord::small((top_words + parked_words) as i64)
+            }
             "garbage_collection" => {
                 let (min_bv, min_h) = env
                     .cold_suspended
@@ -7607,6 +7630,36 @@ fn eval_one_process_info_item(
                     RawWord::nil(),
                 ],
             ),
+            "current_location" if kctx.answering_for_rust_home => {
+                let native_mfa = env
+                    .cold_suspended
+                    .as_deref()
+                    .and_then(|c| match c.caller_frames.last() {
+                        Some(dreamvm_core_actor::ParkedActivation::Beam(b)) => {
+                            let (m, f, a) = b.call_site.callee_mfa;
+                            Some((m, f, i64::from(a)))
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        kctx.dir
+                            .slot_for_pid(target)
+                            .and_then(|s| s.current_mfa())
+                            .map(|(m, f, ar)| (m, f, i64::from(ar.max(0))))
+                    });
+                match native_mfa {
+                    Some((m, f, ar)) => alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(m),
+                            RawWord::atom(f),
+                            RawWord::small(ar),
+                            RawWord::nil(),
+                        ],
+                    ),
+                    None => RawWord::atom(ATOM_UNDEFINED),
+                }
+            }
             "current_location" => match env.module.function_containing_pc(pc as u32) {
                 Some(f) => {
                     let loc = crate::beam_ops::frame_location(
@@ -7650,7 +7703,20 @@ fn eval_one_process_info_item(
                 None => RawWord::atom(ATOM_UNDEFINED),
             },
             // The number of active catches (`p->catches`).
-            "catchlevel" => RawWord::small(env.catch_frames.len() as i64),
+            "catchlevel" => {
+                let parked_catches: usize = env.cold_suspended.as_ref().map_or(0, |c| {
+                    c.caller_frames
+                        .iter()
+                        .map(|f| match f {
+                            dreamvm_core_actor::ParkedActivation::Beam(b) => {
+                                b.beam.catch_frames.len()
+                            }
+                            dreamvm_core_actor::ParkedActivation::Native(_) => 0,
+                        })
+                        .sum()
+                });
+                RawWord::small((env.catch_frames.len() + parked_catches) as i64)
+            }
             // `false` until `process_flag(save_calls, N)` gives the process a buffer;
             // then its calls, oldest first: `{M, F, A}`, `send`, `'receive'` or `timeout`.
             "last_calls" => {
@@ -7721,6 +7787,31 @@ fn eval_one_process_info_item(
                     })
                     .into(),
             ),
+            "current_function" if kctx.answering_for_rust_home => {
+                let native_mfa = env
+                    .cold_suspended
+                    .as_deref()
+                    .and_then(|c| match c.caller_frames.last() {
+                        Some(dreamvm_core_actor::ParkedActivation::Beam(b)) => {
+                            let (m, f, a) = b.call_site.callee_mfa;
+                            Some((m, f, i64::from(a)))
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        kctx.dir
+                            .slot_for_pid(target)
+                            .and_then(|s| s.current_mfa())
+                            .map(|(m, f, ar)| (m, f, i64::from(ar)))
+                    });
+                match native_mfa {
+                    Some((m, f, ar)) => alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(m), RawWord::atom(f), RawWord::small(ar)],
+                    ),
+                    None => RawWord::atom(ATOM_UNDEFINED),
+                }
+            }
             "current_function" => {
                 // A process in `erlang:hibernate/3` is reported there until it wakes, though
                 // its pc already names the function it will resume in. One in
@@ -7870,7 +7961,31 @@ fn eval_one_process_info_item(
             }
             "status" => RawWord::atom(atoms.intern(self_status)),
             "initial_call" => initial_call_word(env, kctx.dir, target, atoms),
-            "backtrace" => crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil()),
+            "backtrace" if is_sensitive(env) => {
+                crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil())
+            }
+            "backtrace" => {
+                let top_view =
+                    (!kctx.answering_for_rust_home).then_some(crate::backtrace::StackView {
+                        module: env.module,
+                        pc: pc as u32,
+                        call_frames: env.call_frames,
+                        saved_words: env.saved_words,
+                    });
+                let empty_frames: &[dreamvm_core_actor::ParkedActivation] = &[];
+                let caller_frames = env
+                    .cold_suspended
+                    .as_deref()
+                    .map_or(empty_frames, |c| &c.caller_frames);
+                let dump = crate::backtrace::render_backtrace_with_caller_frames(
+                    top_view.as_ref(),
+                    caller_frames,
+                    env.code_server,
+                    env.heap,
+                    atoms,
+                );
+                crate::beam_ops::alloc_binary_gc(env, dump.as_bytes()).unwrap_or(RawWord::nil())
+            }
             "memory" => {
                 let words = env.heap.young.len() + env.heap.old.len() + env.saved_words.len();
                 let rust_bytes = kctx
@@ -8280,33 +8395,60 @@ fn hibernated_without_stack(env: &InterpTurnEnv<'_, '_>) -> bool {
         .is_some_and(|c| c.hibernated == Some(Hibernation::DiscardStack))
 }
 
+/// Bounded `<= 256`-cons walk matching OTP 29.1.2 `hibernate_3` (`bif.c`):
+/// - Proper list of `0..=256` elements (`MAX_ARG + 1`): `Ok(args)`
+/// - `257+` proper elements OR `256` cons cells ending in a non-nil tail: `Err(true)` (`system_limit`)
+/// - `< 256` cons cells ending in a non-nil tail (or non-list): `Err(false)` (`badarg`)
+fn unpack_hibernate_args(heap: &RegionOwner, list: RawWord) -> Result<Vec<RawWord>, bool> {
+    if list.is_nil() {
+        return Ok(Vec::new());
+    }
+    if list.tag() != TAG_CONS {
+        return Err(false);
+    }
+    let limit = MAX_ARG + 1;
+    heap.with_turn_read(list, |read, _| {
+        let mut out = Vec::with_capacity(16);
+        let mut cur = list;
+        while cur.tag() == TAG_CONS {
+            if out.len() >= limit {
+                return Some(Err(true));
+            }
+            let (h, t) = read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+            out.push(h.raw());
+            cur = t.raw();
+        }
+        if cur.is_nil() {
+            Some(Ok(out))
+        } else if out.len() >= limit {
+            Some(Err(true))
+        } else {
+            Some(Err(false))
+        }
+    })
+    .flatten()
+    .unwrap_or(Err(false))
+}
+
 fn eval_hibernate<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
+    kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
     reds: &mut u32,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    let (Some(m_atom), Some(f_atom), Some(args)) = (
-        env.regs[0].as_atom(),
-        env.regs[1].as_atom(),
-        unpack_proper_list(env.heap, env.regs[2]),
-    ) else {
+    let (r0, r1, r2) = (env.regs[0], env.regs[1], env.regs[2]);
+    let raise_hib_err = |env: &mut InterpTurnEnv<'_, 'code>,
+                         reds: &mut u32,
+                         is_system_limit: bool|
+     -> Result<RawWord, Result<usize, TurnOutcome>> {
         *reds = reds.saturating_sub(1);
-        return Err(raise_beam_error(
-            env,
-            pc,
-            *reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
-    };
-    // `hibernate_3` (`bif.c`) counts at most `MAX_ARG + 1` elements, so one more argument
-    // than any function takes still hibernates; a longer list is `system_limit`.
-    if args.len() > MAX_ARG + 1 {
-        *reds = reds.saturating_sub(1);
-        let (r0, r1, r2) = (env.regs[0], env.regs[1], env.regs[2]);
-        let reason = RawWord::atom(env.atoms.map_or(ATOM_BADARG, |a| a.intern("system_limit")));
+        let reason = if is_system_limit {
+            RawWord::atom(env.atoms.map_or(ATOM_BADARG, |a| a.intern("system_limit")))
+        } else {
+            RawWord::atom(ATOM_BADARG)
+        };
         let hibernate = env.atoms.map_or(ATOM_UNDEFINED, |a| a.intern("hibernate"));
-        return Err(crate::beam_ops::raise_bif_error_with_frame(
+        Err(crate::beam_ops::raise_bif_error_with_frame(
             env,
             pc,
             *reds,
@@ -8315,8 +8457,15 @@ fn eval_hibernate<'code>(
             hibernate,
             &[r0, r1, r2],
             Some("erl_erts_errors"),
-        ));
-    }
+        ))
+    };
+    let (Some(m_atom), Some(f_atom)) = (r0.as_atom(), r1.as_atom()) else {
+        return raise_hib_err(env, reds, false);
+    };
+    let args = match unpack_hibernate_args(env.heap, r2) {
+        Ok(args) => args,
+        Err(is_system_limit) => return raise_hib_err(env, reds, is_system_limit),
+    };
     let resolve = |m: u32, f: u32, arity: usize| -> Option<(u32, &'code CodeModule, u32)> {
         let arity = u8::try_from(arity).ok()?;
         if let Some(cs) = env.code_server {
@@ -8331,7 +8480,8 @@ fn eval_hibernate<'code>(
         }
     };
     // A BIF has no code to resume in: the process wakes in `erlang:apply/3`,
-    // which calls it, as OTP wakes straight into the BIF.
+    // which calls it, as OTP wakes straight into the BIF. Missing or unloaded
+    // modules also wake in `erlang:apply/3` (never autoloading pre-sleep!).
     let is_bif = env.atoms.is_some_and(|a| {
         u8::try_from(args.len()).is_ok_and(|n| crate::beam_ops::is_bif_export(a, m_atom, f_atom, n))
     });
@@ -8341,27 +8491,14 @@ fn eval_hibernate<'code>(
         resolve(m_atom, f_atom, args.len())
     };
     let mut args = args;
-    if resolved.is_none()
-        && !is_bif
-        && args.len() <= MAX_ARG
-        && let Some(cs) = env.code_server
-        && cs.has_autoload_candidate(m_atom)
-    {
-        *reds = 0;
-        *env.pc = pc as u32;
-        *env.reductions_left = 0;
-        return Err(Err(TurnOutcome {
-            kind: dreamvm_core_actor::TurnKind::Trap,
-            payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
-        }));
-    }
     if resolved.is_none() {
         // OTP resumes a hibernated process with `erlang:apply(M, F, Args)`
-        // (`beam_run_process`), so a missing function is only `undef` once it wakes.
+        // (`beam_run_process`), so an unloaded or missing function autoloads or raises
+        // `undef` only once a message wakes the process.
         let apply = env.atoms.map(|a| a.intern("apply"));
         resolved = apply.and_then(|apply| resolve(dreamvm_core_word::ATOM_ERLANG, apply, 3));
         if resolved.is_some() {
-            args = vec![env.regs[0], env.regs[1], env.regs[2]];
+            args = vec![r0, r1, r2];
         }
     }
     let Some((target_mod_id, target_mod, entry_pc)) = resolved else {
@@ -8374,6 +8511,61 @@ fn eval_hibernate<'code>(
             RawWord::atom(ATOM_UNDEF),
         ));
     };
+
+    // Discard any outer cross-language activations (`caller_frames`) and in-flight
+    // `call_waits` on this owning scheduler OS thread BEFORE compacting the heap!
+    if let Some(cold) = env.cold_suspended.as_deref_mut() {
+        let abandoned_waits =
+            core::mem::replace(&mut cold.call_waits, Vec::new_in(OriginAlloc::new()));
+        for entry in abandoned_waits {
+            if entry.timer_token.is_some() {
+                let _ = env.timer_wheel.cancel(entry.timer_token);
+            }
+            cold.active_aliases.retain(|&r| r != entry.alias_ref);
+            if let Some(pos) = cold
+                .outbound_monitors
+                .iter()
+                .position(|m| m.monitor_ref == entry.mon_ref)
+            {
+                let _ = cold.outbound_monitors.swap_remove(pos);
+                cold.flushed_monitors.insert(entry.mon_ref);
+                cold.prio_monitors.retain(|&r| r != entry.mon_ref);
+                kctx.events.push(KernelTurnEvent::Demonitor {
+                    target: entry.target_pid,
+                    monitor_ref: entry.mon_ref,
+                });
+            }
+        }
+        let mut abandoned_frames =
+            core::mem::replace(&mut cold.caller_frames, Vec::new_in(OriginAlloc::new()));
+        for act in &mut abandoned_frames {
+            if let dreamvm_core_actor::ParkedActivation::Native(n) = act {
+                match &mut n.native {
+                    ExecutionHome::RustFuture(fh) => fh.cancel_sleep_timer(env.timer_wheel),
+                    ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+                    _ => {}
+                }
+            }
+        }
+        let origin_slot = kctx
+            .dir
+            .slot_for_pid(env.self_pid)
+            .map_or(0, |s| s.native_origin_slot());
+        crate::polyglot::drop_contained(origin_slot, abandoned_frames);
+        if let Some(cs) = env.code_server {
+            let _ = crate::trace_ops::settle_and_park_profile_on_enter_native(
+                cold,
+                env.heap,
+                cs,
+                env.self_pid,
+            );
+        }
+        cold.return_trace_frames.clear();
+        cold.call_time_cursors.clear();
+        cold.call_memory_cursors.clear();
+        cold.active_wake_pending = false;
+    }
+    *kctx.gates &= !gate_bits::SUSPENDED_CONT;
 
     *reds = reds.saturating_sub(1);
     env.reserve_x_regs(args.len());
@@ -8736,7 +8928,7 @@ pub struct SchedulerShard {
     fregs: [f64; NUM_F_REGS],
     outbox: Vec<OutboundMsg>,
     turn_events: Vec<KernelTurnEvent>,
-    expired_pids: Vec<RawWord>,
+    expired_timers: Vec<dreamvm_core_actor::ExpiredTimer>,
     on_load_waiters: Vec<(u32, u32)>,
     autoload_waiters: Vec<(u32, u32)>,
     load_binary_waiters: Vec<(u32, u32)>,
@@ -8831,7 +9023,7 @@ impl SchedulerShard {
             fregs: [0.0; NUM_F_REGS],
             outbox: Vec::new(),
             turn_events: Vec::new(),
-            expired_pids: Vec::new(),
+            expired_timers: Vec::new(),
             on_load_waiters: Vec::new(),
             autoload_waiters: Vec::new(),
             load_binary_waiters: Vec::new(),
@@ -9409,14 +9601,14 @@ impl SchedulerShard {
             SpawnTarget::RustFiber(fib) => Ok(Actor::new_with_home(
                 req.pid,
                 HomeTag::RustFiber,
-                ExecutionHome::RustFiber(fib),
+                ExecutionHome::RustFiber(Box::new(dreamvm_core_actor::FiberHome::new(fib))),
                 req.young_cap,
                 req.old_cap,
             )),
-            SpawnTarget::RustThread(bridge) => Ok(Actor::new_with_home(
+            SpawnTarget::RustThread(th) => Ok(Actor::new_with_home(
                 req.pid,
                 HomeTag::RustThread,
-                ExecutionHome::RustThread(Box::new(ThreadHomeHandle { bridge })),
+                ExecutionHome::RustThread(th),
                 req.young_cap,
                 req.old_cap,
             )),
@@ -9869,6 +10061,11 @@ impl SchedulerShard {
                     .unwrap_or(&beam.module);
                 m.current_mfa(actor.hot.pc)
                     .map(|(m_atom, f_atom, arity)| (m_atom, f_atom, i16::from(arity)))
+            } else if let Some(dreamvm_core_actor::ParkedActivation::Beam(b)) =
+                cold.and_then(|c| c.caller_frames.last())
+            {
+                let (m_atom, f_atom, arity) = b.call_site.callee_mfa;
+                Some((m_atom, f_atom, i16::from(arity)))
             } else {
                 let mod_a = self.atoms.intern("dreamvm_native");
                 let fn_a = self.dir.native_type_name(actor.hot.pid).unwrap_or_else(|| {
@@ -9885,7 +10082,12 @@ impl SchedulerShard {
             ps.set_current_mfa(cur_mfa);
             ps.cur_mod_pc.store(mod_pc_key, Ordering::Relaxed);
         }
-        if let ExecutionHome::Beam(beam) = &actor.exec.home {
+        let has_parked_beam = cold.is_some_and(|c| {
+            c.caller_frames
+                .iter()
+                .any(|f| matches!(f, dreamvm_core_actor::ParkedActivation::Beam(_)))
+        });
+        if matches!(actor.exec.home, ExecutionHome::Beam(_)) || has_parked_beam {
             let mut bloom = 0u64;
             let mut top_caller = u64::MAX;
             let mut exact_mods = [u32::MAX; 8];
@@ -9903,14 +10105,36 @@ impl SchedulerShard {
                     overflow = true;
                 }
             };
-            for frame in beam.call_frames.iter().rev() {
-                push_mod(frame.caller_mod_id);
-                if top_caller == u64::MAX && frame.caller_mod_id != beam.active_mod_id {
-                    top_caller = (u64::from(frame.caller_mod_id) << 32) | u64::from(frame.ret_pc);
+            if let ExecutionHome::Beam(beam) = &actor.exec.home {
+                for frame in beam.call_frames.iter().rev() {
+                    push_mod(frame.caller_mod_id);
+                    if top_caller == u64::MAX && frame.caller_mod_id != beam.active_mod_id {
+                        top_caller =
+                            (u64::from(frame.caller_mod_id) << 32) | u64::from(frame.ret_pc);
+                    }
+                }
+                for catch in beam.catch_frames.iter() {
+                    push_mod(catch.mod_id);
                 }
             }
-            for catch in beam.catch_frames.iter() {
-                push_mod(catch.mod_id);
+            if let Some(c) = cold {
+                for act in c.caller_frames.iter().rev() {
+                    if let dreamvm_core_actor::ParkedActivation::Beam(b) = act {
+                        if matches!(
+                            b.call_site.completion,
+                            dreamvm_core_actor::CallSiteCompletion::NextInsn { .. }
+                        ) {
+                            push_mod(b.beam.active_mod_id);
+                            push_mod(b.call_site.caller_mod_id);
+                        }
+                        for frame in b.beam.call_frames.iter().rev() {
+                            push_mod(frame.caller_mod_id);
+                        }
+                        for catch in b.beam.catch_frames.iter() {
+                            push_mod(catch.mod_id);
+                        }
+                    }
+                }
             }
             for (i, &m) in exact_mods.iter().enumerate() {
                 if ps.parked_frame_mods[i].load(Ordering::Relaxed) != m {
@@ -9948,7 +10172,7 @@ impl SchedulerShard {
         }
         let waiting = matches!(
             actor.hot.status,
-            ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
+            ActorStatus::WaitingRecv | ActorStatus::WaitingTimer | ActorStatus::WaitingNative
         );
         let parked_on_port = cold.is_some_and(|c| c.parked_on_busy_port);
         let suspended_bit = if actor.hot.status == ActorStatus::Suspended || parked_on_port {
@@ -10079,7 +10303,16 @@ impl SchedulerShard {
                             items,
                             arity,
                         } if matches!(actor.exec.home, ExecutionHome::Beam(_))
-                            || matches!(arity, 1 | 2 | SET_SAVE_CALLS_ASK) =>
+                            || matches!(
+                                arity,
+                                1 | 2
+                                    | SET_SAVE_CALLS_ASK
+                                    | DEBUGGER_INSPECT_ASK
+                                    | TRACE_INFO_ASK
+                                    | SHADOW_STACK_INSPECT_ASK
+                                    | LINEAGE_INSPECT_ASK
+                                    | CAUSAL_CONTEXT_INSPECT_ASK
+                            ) =>
                         {
                             let ask = ProcessInfoAsk {
                                 requester,
@@ -10231,6 +10464,9 @@ impl SchedulerShard {
                 // reductions in a scheduling of its own, which `erts_schedule` still
                 // adds to its reductions before scheduling it out.
                 if actor.hot.status != ActorStatus::Runnable {
+                    if actor.hot.status == ActorStatus::WaitingNative {
+                        flush_receive_traces(actor, &self.dir, &self.code_server, &self.atoms);
+                    }
                     let slice = CONTEXT_REDS as u32;
                     let (left, past) = bill_between_turns(actor, slice);
                     let spent = u64::from(slice - left).saturating_add(past);
@@ -10247,6 +10483,14 @@ impl SchedulerShard {
             batch.clear();
             if self.drain_signals.capacity() < batch.capacity() {
                 self.drain_signals = batch;
+            }
+            let qlen = self
+                .slots
+                .get(slot_idx as usize)
+                .and_then(Option::as_ref)
+                .map_or(0, |a| a.exec.mailbox.unread_len(a.hot.msg_head) as u32);
+            if let Some(Some(ps)) = self.slot_arcs.get(idx) {
+                ps.finish_folding_signals(qlen);
             }
         }
         if let Some(pid) = self
@@ -10535,11 +10779,6 @@ impl SchedulerShard {
                 .then(|| crate::beam_ops::enter_real_turn_bif_sampling(initial_bif_tick));
             let outcome = if active_beam_loaded
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
-                && !actor
-                    .exec
-                    .cold_suspended
-                    .as_deref()
-                    .is_some_and(|c| c.pending_async_fun_resume.is_some())
                 // Every process's calls hit `meta` and `call_count` breakpoints at
                 // interpreter call seams only.
                 && !self.code_server.has_every_process_breakpoints()
@@ -10697,20 +10936,30 @@ impl SchedulerShard {
                             AsyncPoll::Fault(code) => TurnOutcome::fault(code),
                         }
                     }
-                    _ => poll_polyglot_home_turn(
-                        self.sched_id,
-                        actor,
-                        &self.code_server,
-                        &self.atoms,
-                        &self.dir,
-                        &mut self.timer_wheel,
-                        &mut self.turn_events,
-                        &self.flight_ring,
-                        &self.local_flight_ring,
-                        &mut self.flight_seq,
-                        turn_in_ns,
-                        &mut self_term,
-                    ),
+                    _ => {
+                        let mut scratch = PolyglotTurnScratch {
+                            xregs: &mut self.xregs,
+                            fregs: &mut self.fregs,
+                            outbox: &mut self.outbox,
+                            default_young_cap: self.default_young_cap,
+                            default_old_cap: self.default_old_cap,
+                        };
+                        poll_polyglot_home_turn(
+                            self.sched_id,
+                            actor,
+                            &self.code_server,
+                            &self.atoms,
+                            &self.dir,
+                            &mut self.timer_wheel,
+                            &mut self.turn_events,
+                            &self.flight_ring,
+                            &self.local_flight_ring,
+                            &mut self.flight_seq,
+                            turn_in_ns,
+                            &mut self_term,
+                            &mut scratch,
+                        )
+                    }
                 }
             };
             let (next_bif_tick, last_bif_info) = match bif_turn_guard {
@@ -10955,18 +11204,28 @@ impl SchedulerShard {
                 // Check if this `BeamHome` completion returns into a same-pid Rust continuation!
                 let mut resume_events = Vec::new();
                 let resumed = if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                    let mut scratch = PolyglotTurnScratch {
+                        xregs: &mut self.xregs,
+                        fregs: &mut self.fregs,
+                        outbox: &mut self.outbox,
+                        default_young_cap: self.default_young_cap,
+                        default_old_cap: self.default_old_cap,
+                    };
                     try_resume_suspended_continuation(
                         self.sched_id,
                         actor,
                         false,
                         ret_val.0,
+                        &self.code_server,
                         &self.atoms,
                         &self.dir,
+                        &mut self.timer_wheel,
                         &mut resume_events,
                         &self.flight_ring,
                         &self.local_flight_ring,
                         &mut self.flight_seq,
                         turn_in_ns,
+                        &mut scratch,
                     )
                 } else {
                     false
@@ -11042,18 +11301,28 @@ impl SchedulerShard {
                 if self_term.is_none() {
                     let mut resume_events = Vec::new();
                     let resumed = if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        let mut scratch = PolyglotTurnScratch {
+                            xregs: &mut self.xregs,
+                            fregs: &mut self.fregs,
+                            outbox: &mut self.outbox,
+                            default_young_cap: self.default_young_cap,
+                            default_old_cap: self.default_old_cap,
+                        };
                         try_resume_suspended_continuation(
                             self.sched_id,
                             actor,
                             true,
                             code as u64,
+                            &self.code_server,
                             &self.atoms,
                             &self.dir,
+                            &mut self.timer_wheel,
                             &mut resume_events,
                             &self.flight_ring,
                             &self.local_flight_ring,
                             &mut self.flight_seq,
                             turn_in_ns,
+                            &mut scratch,
                         )
                     } else {
                         false
@@ -11185,56 +11454,6 @@ impl SchedulerShard {
                 {
                     self.park_on_code_op(slot_idx);
                     self.load_binary_waiters.push((lbin_mod, slot_idx));
-                } else if outcome.payload == dreamvm_core_actor::ASYNC_NATIVE_FUN_TRAP_PAYLOAD {
-                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
-                        && let Some(start) = actor
-                            .exec
-                            .cold_suspended
-                            .as_mut()
-                            .and_then(|c| c.pending_async_fun_start.take())
-                    {
-                        let outcome_slot = Arc::new(Mutex::new(None));
-                        let fh = (start.factory)(
-                            actor.hot.pid,
-                            Arc::clone(&self.dir),
-                            Arc::clone(&outcome_slot),
-                        );
-                        let prev_tag = actor.hot.home_tag;
-                        actor.hot.home_tag = HomeTag::RustAsync;
-                        actor.hot.gates |= gate_bits::SUSPENDED_CONT;
-                        let prev_home =
-                            core::mem::replace(&mut actor.exec.home, ExecutionHome::RustFuture(fh));
-                        let cold = actor.cold_mut();
-                        cold.boundary_stack
-                            .push(dreamvm_core_actor::BoundaryMarker {
-                                mod_atom: start.mod_atom,
-                                fun_atom: start.fun_atom,
-                                arity: start.arity,
-                                kind: dreamvm_core_actor::BoundaryKind::Callback,
-                                home_tag: prev_tag as u8,
-                                suppress_in_beam_trace: false,
-                                _pad: [0; 4],
-                            });
-                        cold.async_fun_beam_stack
-                            .push(dreamvm_core_actor::AsyncFunBeamFrame {
-                                outcome_slot,
-                                is_tail: start.is_tail,
-                                tail_dealloc: start.tail_dealloc,
-                                call_pc: start.call_pc,
-                            });
-                        cold.suspended_continuations.push(
-                            dreamvm_core_actor::SuspendedContinuation {
-                                parked_home_tag: prev_tag,
-                                parked_home: prev_home,
-                                catch_exceptions: true,
-                            },
-                        );
-                        actor.hot.status = ActorStatus::Runnable;
-                        self.run_queue.push_back(slot_idx);
-                    }
-                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
-                        self.sync_pid_slot_telemetry(actor, slot_idx);
-                    }
                 } else if outcome.payload == crate::beam_ops::DIRTY_NIF_WAIT_TRAP {
                     // `DirtyNifDone` wakes a parked caller; a job that finished during
                     // the parking turn left its completion for this check.
@@ -11384,6 +11603,128 @@ impl SchedulerShard {
                     self.run_queue.push_back(slot_idx);
                 }
             }
+            TurnOutcomeView::EnterNative => {
+                if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                    && let Some(staged) = actor
+                        .exec
+                        .cold_suspended
+                        .as_mut()
+                        .and_then(|c| c.staged_native_entry.take())
+                {
+                    let (new_tag, new_home, outcome_slot) = match staged.payload {
+                        dreamvm_core_actor::NativeEntryPayload::AsyncFun { factory } => {
+                            let slot = Arc::new(Mutex::new(None));
+                            let mut fh =
+                                (factory)(actor.hot.pid, Arc::clone(&self.dir), Arc::clone(&slot));
+                            fh.outcome_slot = Some(Arc::clone(&slot));
+                            (
+                                HomeTag::RustAsync,
+                                ExecutionHome::RustFuture(fh),
+                                Some(slot),
+                            )
+                        }
+                        dreamvm_core_actor::NativeEntryPayload::ReadyHome {
+                            home_tag,
+                            mut home,
+                            outcome_slot,
+                        } => {
+                            if let ExecutionHome::RustThread(th) = &mut home {
+                                th.bridge.attach_scheduler();
+                            } else if let ExecutionHome::RustFuture(fh) = &mut home {
+                                fh.set_pid(actor.hot.pid);
+                            }
+                            (home_tag, home, outcome_slot)
+                        }
+                    };
+                    let aux = ((staged.call_site.callee_mfa.0 as u64) << 32)
+                        | (staged.call_site.callee_mfa.1 as u64);
+                    self.local_flight_ring.record_local(
+                        &mut self.flight_seq,
+                        self.sched_id,
+                        pid,
+                        new_tag as u8,
+                        dreamvm_core_actor::DescheduleReason::None,
+                        FlightKind::BoundaryCross,
+                        actor.hot.reds,
+                        aux,
+                        turn_in_ns,
+                    );
+                    if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+                        && !Arc::ptr_eq(&self.local_flight_ring, &self.flight_ring)
+                    {
+                        self.flight_ring.record(
+                            self.sched_id,
+                            pid,
+                            new_tag as u8,
+                            FlightKind::BoundaryCross,
+                            actor.hot.reds,
+                            aux,
+                        );
+                    }
+                    let saved_profile_currents =
+                        if let Some(cold) = actor.exec.cold_suspended.as_deref_mut() {
+                            crate::trace_ops::settle_and_park_profile_on_enter_native(
+                                cold,
+                                &mut actor.exec.heap,
+                                &self.code_server,
+                                pid,
+                            )
+                        } else {
+                            Vec::new_in(OriginAlloc::new())
+                        };
+                    let return_trace_frames = actor
+                        .exec
+                        .cold_suspended
+                        .as_deref_mut()
+                        .map(|c| {
+                            core::mem::replace(
+                                &mut c.return_trace_frames,
+                                Vec::new_in(OriginAlloc::new()),
+                            )
+                        })
+                        .unwrap_or_else(|| Vec::new_in(OriginAlloc::new()));
+                    let prev_home = core::mem::replace(&mut actor.exec.home, new_home);
+                    if let ExecutionHome::Beam(beam) = prev_home {
+                        actor.hot.home_tag = new_tag;
+                        actor.hot.gates |= gate_bits::SUSPENDED_CONT;
+                        actor.hot.x.fill(RawWord::nil());
+                        actor.hot.x_live = 0;
+                        actor.exec.x_ext = Vec::new_in(OriginAlloc::new()).into_boxed_slice();
+                        actor.cold_mut().caller_frames.push(
+                            dreamvm_core_actor::ParkedActivation::Beam(
+                                dreamvm_core_actor::ParkedBeamActivation {
+                                    beam,
+                                    return_trace_frames,
+                                    saved_profile_currents,
+                                    call_site: staged.call_site,
+                                    outcome_slot,
+                                },
+                            ),
+                        );
+                    }
+                    actor.hot.status = ActorStatus::Runnable;
+                    self.run_queue.push_back(slot_idx);
+                }
+                if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+                    self.sync_pid_slot_telemetry(actor, slot_idx);
+                }
+            }
+            TurnOutcomeView::WaitingNative => {
+                if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                    actor.hot.status = ActorStatus::WaitingNative;
+                }
+                if self.profile.is_some()
+                    && self.slots.get(slot_idx as usize).is_some_and(|a| {
+                        a.as_ref()
+                            .is_some_and(|a| a.hot.status != ActorStatus::Runnable)
+                    })
+                {
+                    self.emit_profile_proc(slot_idx, false);
+                }
+                if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+                    self.sync_pid_slot_telemetry(actor, slot_idx);
+                }
+            }
             TurnOutcomeView::WaitingRecv => {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
                     actor.hot.status = ActorStatus::WaitingRecv;
@@ -11473,6 +11814,23 @@ impl SchedulerShard {
                     (r, dreamvm_core_actor::WaitBucket::RunQueueWait)
                 }
                 TurnOutcomeView::Trap => {
+                    if post_status == ActorStatus::Runnable {
+                        (
+                            dreamvm_core_actor::DescheduleReason::Yield,
+                            dreamvm_core_actor::WaitBucket::RunQueueWait,
+                        )
+                    } else {
+                        (
+                            dreamvm_core_actor::DescheduleReason::TrapOffload,
+                            dreamvm_core_actor::WaitBucket::TrapOffloadWait,
+                        )
+                    }
+                }
+                TurnOutcomeView::EnterNative => (
+                    dreamvm_core_actor::DescheduleReason::Yield,
+                    dreamvm_core_actor::WaitBucket::RunQueueWait,
+                ),
+                TurnOutcomeView::WaitingNative => {
                     if post_status == ActorStatus::Runnable {
                         (
                             dreamvm_core_actor::DescheduleReason::Yield,
@@ -12093,6 +12451,7 @@ impl SchedulerShard {
                     ..
                 }
                 | SignalEnvelope::AliasExit { .. }
+                | SignalEnvelope::WakeActivation { .. }
         );
         if !fast_sig
             || (self.dir.monitor_flags.get()
@@ -12223,7 +12582,9 @@ impl SchedulerShard {
                 *payload_opt = None;
                 return true;
             }
-            if (actor.hot.gates & (gate_bits::TRACE_SEND_RECV | gate_bits::TRACE_PROCS)) != 0 {
+            if (actor.hot.gates & (gate_bits::TRACE_SEND_RECV | gate_bits::TRACE_PROCS)) != 0
+                || actor.has_active_call_waits()
+            {
                 return false;
             }
             let (accepted, auto_demon_target) = actor.consume_or_check_alias_defer_flush(alias_ref);
@@ -12922,7 +13283,7 @@ impl SchedulerShard {
                 }
             }
             if let Some(cold) = actor.exec.cold_suspended.as_deref() {
-                for bm in cold.boundary_stack.iter().rev() {
+                for bm in cold.project_boundary_markers().into_iter().rev() {
                     stitched_stack.push(format!(
                         "{{dreamvm_boundary, {}, {}:{}/{}}}",
                         bm.kind.as_str(),
@@ -12972,16 +13333,25 @@ impl SchedulerShard {
                 },
             );
         }
-        // A thread home parked under a same-pid apply waits for it too.
-        let parked = actor
-            .exec
-            .cold_suspended
-            .iter()
-            .flat_map(|cold| &cold.suspended_continuations)
-            .map(|sc| &sc.parked_home);
-        for home in std::iter::once(&actor.exec.home).chain(parked) {
-            if let ExecutionHome::RustThread(th) = home {
-                th.bridge.notify_actor_terminated();
+        // Retire all active `call_waits`, native sleep timers, and parked/active `ThreadBridge`s
+        // on this owning scheduler OS thread before tearing down the process.
+        dreamvm_core_actor::cancel_all_call_waits(&mut actor, &self.dir, &mut self.timer_wheel);
+        match &mut actor.exec.home {
+            ExecutionHome::RustFuture(fh) => fh.cancel_sleep_timer(&mut self.timer_wheel),
+            ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+            _ => {}
+        }
+        if let Some(cold) = actor.exec.cold_suspended.as_deref_mut() {
+            for act in &mut cold.caller_frames {
+                if let dreamvm_core_actor::ParkedActivation::Native(n) = act {
+                    match &mut n.native {
+                        ExecutionHome::RustFuture(fh) => {
+                            fh.cancel_sleep_timer(&mut self.timer_wheel);
+                        }
+                        ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+                        _ => {}
+                    }
+                }
             }
         }
         let pid = actor.hot.pid;
@@ -13095,7 +13465,11 @@ impl SchedulerShard {
         } else {
             Vec::new()
         };
-        drop(actor);
+        let origin_slot = self
+            .dir
+            .slot_for_pid(pid)
+            .map_or(0, |s| s.native_origin_slot());
+        crate::polyglot::drop_contained(origin_slot, actor);
         for linked_pid in links {
             let _ = self.dir.send_signal(
                 linked_pid,
@@ -13247,9 +13621,9 @@ impl SchedulerShard {
         {
             self.timer_wheel.set_origin(origin);
         }
-        self.expired_pids.clear();
+        self.expired_timers.clear();
         self.timer_wheel
-            .advance_to(target_ms, &mut self.expired_pids);
+            .advance_tagged_to(target_ms, &mut self.expired_timers);
         self.dir.shards[self.sched_id as usize]
             .set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
         if self.dir.debug_freezes.has_active_leases() {
@@ -13265,47 +13639,89 @@ impl SchedulerShard {
                 }
             }
         }
-        for i in 0..self.expired_pids.len() {
-            let pid = self.expired_pids[i];
+        let expired_batch = core::mem::take(&mut self.expired_timers);
+        for ev in &expired_batch {
+            let pid = ev.pid;
+            let Some(slot_idx) = self.local_index(pid) else {
+                continue;
+            };
             let mut timer_woke_slot: Option<u32> = None;
-            if let Some(slot_idx) = self.local_index(pid)
-                && let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
-                && actor.hot.pid == pid
-            {
-                if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
-                    actor.hot.active_timer = TimerToken::NONE;
-                    fh.notify_timer_fired();
-                    if matches!(
-                        actor.hot.status,
-                        ActorStatus::WaitingTimer | ActorStatus::WaitingRecv
-                    ) {
+            match ev.kind {
+                dreamvm_core_actor::TIMER_KIND_NATIVE_SLEEP => {
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                        && actor.hot.pid == pid
+                    {
+                        let mut matched_act_id = None;
+                        if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home
+                            && (fh.activation_id as u32) == ev.aux
+                        {
+                            fh.notify_timer_fired();
+                            matched_act_id = Some(fh.activation_id);
+                        } else if let Some(cold) = actor.exec.cold_suspended.as_deref_mut() {
+                            for act in &mut cold.caller_frames {
+                                if let dreamvm_core_actor::ParkedActivation::Native(n) = act
+                                    && let ExecutionHome::RustFuture(fh) = &mut n.native
+                                    && (fh.activation_id as u32) == ev.aux
+                                {
+                                    fh.notify_timer_fired();
+                                    matched_act_id = Some(fh.activation_id);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(act_id) = matched_act_id
+                            && actor.wake_activation(act_id, &mut self.timer_wheel)
+                        {
+                            self.run_queue.push_back(slot_idx);
+                            timer_woke_slot = Some(slot_idx);
+                        }
+                    }
+                }
+                dreamvm_core_actor::TIMER_KIND_CALL_DEADLINE => {
+                    // OTP post-timeout reply check: drain and fold any queued signals for `slot_idx`
+                    // FIRST so a reply or `'DOWN'` already in `PidSlot` wins the deadline tie-break!
+                    self.drain_signals_for_slot(slot_idx);
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                        && actor.hot.pid == pid
+                        && dreamvm_core_actor::retire_call_wait_timeout(
+                            actor,
+                            ev.aux,
+                            &self.dir,
+                            &mut self.timer_wheel,
+                        )
+                    {
+                        self.run_queue.push_back(slot_idx);
+                        timer_woke_slot = Some(slot_idx);
+                    }
+                }
+                _ => {
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                        && actor.hot.pid == pid
+                        && actor.hot.status == ActorStatus::WaitingTimer
+                    {
+                        actor.hot.active_timer = TimerToken::NONE;
+                        actor.invalidate_reply_alias();
+                        let is_beam_wait_timeout = match &actor.exec.home {
+                            ExecutionHome::Beam(beam) => {
+                                let m = self
+                                    .code_server
+                                    .get_by_id(beam.active_mod_id)
+                                    .unwrap_or(&beam.module);
+                                m.insns.get(actor.hot.pc as usize).is_some_and(|insn| {
+                                    insn.op_byte() == dreamvm_core_code::Opcode::BWaitTimeout as u8
+                                })
+                            }
+                            _ => false,
+                        };
+                        if is_beam_wait_timeout {
+                            actor.hot.pc = actor.hot.pc.saturating_add(1);
+                        } else {
+                            actor.exec.mailbox.push_back(RawWord::atom(ATOM_TIMEOUT));
+                        }
                         actor.hot.status = ActorStatus::Runnable;
                         self.run_queue.push_back(slot_idx);
                         timer_woke_slot = Some(slot_idx);
                     }
-                } else if actor.hot.status == ActorStatus::WaitingTimer {
-                    actor.hot.active_timer = TimerToken::NONE;
-                    actor.invalidate_reply_alias();
-                    let is_beam_wait_timeout = match &actor.exec.home {
-                        ExecutionHome::Beam(beam) => {
-                            let m = self
-                                .code_server
-                                .get_by_id(beam.active_mod_id)
-                                .unwrap_or(&beam.module);
-                            m.insns.get(actor.hot.pc as usize).is_some_and(|insn| {
-                                insn.op_byte() == dreamvm_core_code::Opcode::BWaitTimeout as u8
-                            })
-                        }
-                        _ => false,
-                    };
-                    if is_beam_wait_timeout {
-                        actor.hot.pc = actor.hot.pc.saturating_add(1);
-                    } else {
-                        actor.exec.mailbox.push_back(RawWord::atom(ATOM_TIMEOUT));
-                    }
-                    actor.hot.status = ActorStatus::Runnable;
-                    self.run_queue.push_back(slot_idx);
-                    timer_woke_slot = Some(slot_idx);
                 }
             }
             if let Some(slot_idx) = timer_woke_slot {
@@ -13317,6 +13733,9 @@ impl SchedulerShard {
                 );
             }
         }
+        let mut reuse_timers = expired_batch;
+        reuse_timers.clear();
+        self.expired_timers = reuse_timers;
         if self.is_offline() {
             self.evacuate_offline_run_queue();
         }
@@ -14001,9 +14420,10 @@ impl SimCluster {
                 };
                 if let Some(cold) = actor.exec.cold_suspended.as_ref()
                     && (cold.parked_bif.is_some()
-                        || !cold.suspended_continuations.is_empty()
+                        || !cold.caller_frames.is_empty()
+                        || cold.staged_native_entry.is_some()
                         || cold.pending_service_step.is_some()
-                        || cold.pending_fiber_outcome.is_some())
+                        || !cold.call_waits.is_empty())
                 {
                     return Err(SnapshotActorError::TransientSuspensionActive { pid });
                 }
@@ -15433,7 +15853,7 @@ impl SimCluster {
     }
 
     /// OTP `erlang:check_process_code/2` across all `SimCluster` shards: checks `IP`,
-    /// `call_frames`, and `catch_frames` (including parked `suspended_continuations`).
+    /// `call_frames`, and `catch_frames` (including parked `caller_frames`).
     pub fn check_process_code(&mut self, pid: RawWord, mod_name: &str, code_gen: CodeGen) -> bool {
         for shard in &mut self.shards {
             shard.drain_spawns_and_signals();
@@ -15542,17 +15962,22 @@ fn actor_holds_code_gen(cs: &CodeServer, actor: &Actor, mod_atom: u32, code_gen:
         return true;
     }
     if let Some(cold) = actor.exec.cold_suspended.as_ref() {
-        for sc in &cold.suspended_continuations {
-            if let ExecutionHome::Beam(beam) = &sc.parked_home
-                && cs.check_process_code(
+        for act in &cold.caller_frames {
+            if let dreamvm_core_actor::ParkedActivation::Beam(b) = act {
+                let active_id = matches!(
+                    b.call_site.completion,
+                    dreamvm_core_actor::CallSiteCompletion::NextInsn { .. }
+                )
+                .then_some(b.beam.active_mod_id);
+                if cs.check_process_code(
                     mod_atom,
                     code_gen,
-                    Some(beam.active_mod_id),
-                    &beam.call_frames,
-                    &beam.catch_frames,
-                )
-            {
-                return true;
+                    active_id,
+                    &b.beam.call_frames,
+                    &b.beam.catch_frames,
+                ) {
+                    return true;
+                }
             }
         }
     }
@@ -15801,6 +16226,14 @@ impl PoolWorkerSpawner {
                         Duration::from_millis(wait_ms),
                         dir_c.statistics.msacc_enabled(),
                     );
+                }
+                for idx in 0..shard.slots.len() {
+                    if let Some(actor) = shard.slots.get_mut(idx).and_then(Option::take) {
+                        let origin_slot = dir_c
+                            .slot_for_pid(actor.hot.pid)
+                            .map_or(0, |s| s.native_origin_slot());
+                        crate::polyglot::drop_contained(origin_slot, actor);
+                    }
                 }
                 shard.slots.clear();
                 if let Some(subs) = dir_c.subsystems() {
@@ -16457,15 +16890,22 @@ impl MultiSchedulerPool {
         // never exits, so its pid rolls back without a stale watch entry.
         self.watch_result(pid);
         let bridge = Arc::new(ThreadBridge::new());
+        let act_id = bridge.activation_id;
         let dir_wake = Arc::clone(&self.dir);
         let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = dir_wake.send_signal(pid, SignalEnvelope::PollHome);
+            let _ = dir_wake.send_signal(
+                pid,
+                SignalEnvelope::WakeActivation {
+                    activation_id: act_id,
+                },
+            );
         });
 
+        let handle = Box::new(ThreadHomeHandle::new(Arc::clone(&bridge)));
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
-            target: SpawnTarget::RustThread(Arc::clone(&bridge)),
+            target: SpawnTarget::RustThread(handle),
             initial_link: None,
             initial_remote_link: None,
             initial_monitor: None,
@@ -16497,7 +16937,12 @@ impl MultiSchedulerPool {
                     .drain_idle_completed
                     .store(true, Ordering::Release);
                 permit.release_on_drain_idle();
-                let _ = dir_done.send_signal(pid, SignalEnvelope::PollHome);
+                let _ = dir_done.send_signal(
+                    pid,
+                    SignalEnvelope::WakeActivation {
+                        activation_id: act_id,
+                    },
+                );
             })
             .expect("spawn ThreadHome OS thread");
 
@@ -17179,13 +17624,19 @@ fn eval_erts_internal_process_display(
         return RawWord::atom(atoms.intern("badopt"));
     }
     if target == env.self_pid {
-        let dump = crate::backtrace::render_backtrace(
-            &crate::backtrace::StackView {
+        let empty_frames: &[dreamvm_core_actor::ParkedActivation] = &[];
+        let caller_frames = env
+            .cold_suspended
+            .as_deref()
+            .map_or(empty_frames, |c| &c.caller_frames);
+        let dump = crate::backtrace::render_backtrace_with_caller_frames(
+            Some(&crate::backtrace::StackView {
                 module: env.module,
                 pc: pc as u32,
                 call_frames: env.call_frames,
                 saved_words: env.saved_words,
-            },
+            }),
+            caller_frames,
             env.code_server,
             env.heap,
             atoms,
@@ -17619,12 +18070,32 @@ fn answer_process_info(
     let self_status = match actor.hot.status {
         ActorStatus::Suspended => "suspended",
         _ if parked_on_port => "suspended",
-        ActorStatus::WaitingRecv | ActorStatus::WaitingTimer => "waiting",
+        ActorStatus::WaitingRecv | ActorStatus::WaitingTimer | ActorStatus::WaitingNative => {
+            "waiting"
+        }
         _ => "runnable",
     };
     if !matches!(actor.exec.home, ExecutionHome::Beam(_)) {
         return;
     }
+    let active_native_mfa = rust_home.then(|| {
+        actor
+            .exec
+            .cold_suspended
+            .as_deref()
+            .and_then(|c| match c.caller_frames.last() {
+                Some(dreamvm_core_actor::ParkedActivation::Beam(b)) => Some(b.call_site.callee_mfa),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                let m = scope.atoms.intern("dreamvm_native");
+                let f = scope
+                    .dir
+                    .native_type_name(actor.hot.pid)
+                    .unwrap_or_else(|| scope.atoms.intern("async"));
+                (m, f, 0)
+            })
+    });
     // OTP builds the reply off the target's heap (`handle_process_info`,
     // erl_proc_sig_queue.c): here building it must not collect the target, so its
     // allocations go to heap fragments, discarded once the reply is detached.
@@ -17642,7 +18113,12 @@ fn answer_process_info(
         let result = if ask.arity == TRACE_INFO_ASK {
             crate::trace_ops::answer_trace_info(env, kctx.dir, items_w)
         } else if ask.arity == DEBUGGER_INSPECT_ASK {
-            crate::erl_debugger::answer_inspection(env, items_w, self_status == "suspended")
+            crate::erl_debugger::answer_inspection(
+                env,
+                items_w,
+                self_status == "suspended",
+                active_native_mfa,
+            )
         } else if ask.arity == SHADOW_STACK_INSPECT_ASK {
             Some(crate::dream_debug::build_shadow_stack_map(
                 env,
@@ -17757,9 +18233,9 @@ fn answer_copy_literals(
         Some(area) => {
             let answered = with_signal_env(actor, &mut scope, |env, kctx| {
                 clear_x_regs_at_wait(env);
-                let needs_gc = |env: &InterpTurnEnv<'_, '_>| {
-                    env.heap
-                        .references_literal_area(&GcRoots::gather(env).words, &area)
+                let needs_gc = |env: &mut InterpTurnEnv<'_, '_>| {
+                    let roots = GcRoots::gather(env);
+                    env.heap.references_literal_area(&roots.words, &area)
                 };
                 let answer = match phase {
                     CopyLiteralsPhase::Init => {
@@ -17924,21 +18400,31 @@ fn collect_on_request(
     Some((reclaimed, killed, events))
 }
 
-/// Writes a scheduled BEAM process's stack dump for `process_display/2`.
+/// Writes a scheduled process's stack dump for `process_display/2`.
 fn display_backtrace_of(actor: &Actor, code_server: &CodeServer, atoms: &AtomTable) {
-    let ExecutionHome::Beam(beam) = &actor.exec.home else {
-        return;
+    let empty_frames: &[dreamvm_core_actor::ParkedActivation] = &[];
+    let caller_frames = actor
+        .exec
+        .cold_suspended
+        .as_deref()
+        .map_or(empty_frames, |c| &c.caller_frames);
+    let top_view = match &actor.exec.home {
+        ExecutionHome::Beam(beam) => {
+            let module = code_server
+                .get_by_id(beam.active_mod_id)
+                .unwrap_or(&beam.module);
+            Some(crate::backtrace::StackView {
+                module,
+                pc: actor.hot.pc,
+                call_frames: &beam.call_frames,
+                saved_words: &beam.saved_words,
+            })
+        }
+        _ => None,
     };
-    let module = code_server
-        .get_by_id(beam.active_mod_id)
-        .unwrap_or(&beam.module);
-    let dump = crate::backtrace::render_backtrace(
-        &crate::backtrace::StackView {
-            module,
-            pc: actor.hot.pc,
-            call_frames: &beam.call_frames,
-            saved_words: &beam.saved_words,
-        },
+    let dump = crate::backtrace::render_backtrace_with_caller_frames(
+        top_view.as_ref(),
+        caller_frames,
         Some(code_server),
         &actor.exec.heap,
         atoms,

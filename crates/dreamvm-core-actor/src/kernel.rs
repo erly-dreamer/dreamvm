@@ -1611,6 +1611,11 @@ pub enum SignalEnvelope {
     DirtyNifDone,
     /// Per-actor `SHADOW_STACK` / `DEBUG_BREAK` gate mutation (`dreamvm_debug`).
     DebugControl(DebugControlOp),
+    /// Wakes a specific native activation (`(pid, activation_id)`) without clearing
+    /// `parked_on_busy_port` or cancelling a child BEAM `active_timer`.
+    WakeActivation {
+        activation_id: u64,
+    },
     PollHome,
 }
 
@@ -1663,7 +1668,7 @@ pub enum SpawnTarget {
     RustFuture(Box<crate::homes::AsyncFutureHome>),
     RustService(Box<dyn crate::homes::ServiceHomeObj>),
     RustFiber(Box<dyn crate::homes::FiberCoroutine>),
-    RustThread(Arc<crate::homes::ThreadBridge>),
+    RustThread(Box<crate::homes::ThreadHomeHandle>),
 }
 
 pub use dreamvm_core_heap::MaxHeapSize;
@@ -1847,6 +1852,7 @@ struct SlotBifTimers {
 pub struct PidSlot {
     state: AtomicU32,
     has_signals: AtomicBool,
+    folding_signals: AtomicBool,
     /// The scheduler whose dirty list holds this slot, plus one; `0` for none.
     dirty_queued: AtomicU32,
     /// Where the process runs: its scheduler and its index there, as
@@ -1928,6 +1934,7 @@ impl PidSlot {
         Self {
             state: AtomicU32::new(0),
             has_signals: AtomicBool::new(false),
+            folding_signals: AtomicBool::new(false),
             dirty_queued: AtomicU32::new(0),
             route: AtomicU64::new(0),
             inbox: Mutex::new(SlotInbox {
@@ -2307,6 +2314,19 @@ impl PidSlot {
         self.has_signals.load(Ordering::Acquire)
     }
 
+    #[inline(always)]
+    pub fn is_folding_signals(&self) -> bool {
+        self.folding_signals.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn finish_folding_signals(&self, msg_queue_len: u32) {
+        if self.msg_queue_len.load(Ordering::Relaxed) != msg_queue_len {
+            self.msg_queue_len.store(msg_queue_len, Ordering::Release);
+        }
+        self.folding_signals.store(false, Ordering::Release);
+    }
+
     /// Number of queued signals currently awaiting drain in this slot's inbox.
     #[inline(always)]
     pub fn pending_signal_len(&self) -> u32 {
@@ -2420,6 +2440,9 @@ impl PidSlot {
             return;
         }
         let mut guard = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.signals.is_empty() {
+            self.folding_signals.store(true, Ordering::Release);
+        }
         self.pending_signals.store(0, Ordering::Release);
         self.has_signals.store(false, Ordering::Release);
         out.append(&mut guard.signals);
@@ -5518,6 +5541,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::Suspend(
                     SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
                 )
+                | SignalEnvelope::WakeActivation { .. }
                 | SignalEnvelope::PollHome => {}
                 // An exiting process copies nothing; ERTS answers `ok` (`handle_cla`).
                 SignalEnvelope::CopyLiterals {
@@ -6385,6 +6409,465 @@ fn admit_queued_alias_reply(actor: &Actor, alias_ref: u64) -> bool {
         .unwrap_or(true)
 }
 
+/// Registers a shard-owned `CallWaitEntry` (`[alias | Ref]` + `mon_ref` + optional deadline wheel
+/// timer) on `actor` and returns the detached `{'$gen_call', {Pid, [alias | Ref]}, Req}` envelope
+/// so the caller's turn loop can emit ordered `Monitor` + `Send` turn events (`trace_home_sends`,
+/// `SEQ_CAUSAL`, and distributed routing).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_call_wait_submission(
+    actor: &mut Actor,
+    wheel: &mut LocalTimerWheel,
+    atom_gen_call: u32,
+    atom_alias: u32,
+    activation_id: u64,
+    alias_ref: u64,
+    mon_ref: u64,
+    target_pid: RawWord,
+    req_payload: DetachedTerm,
+    timeout_ms: Option<u64>,
+    sink: crate::homes::CallWaitSink,
+) -> DetachedTerm {
+    actor.register_alias(alias_ref);
+    actor.register_outbound_monitor(mon_ref, target_pid);
+    let call_det = {
+        let heap = &mut actor.exec.heap;
+        let mark = heap.young_mark();
+        let req_w = req_payload.materialize_into(heap);
+        heap.reserve_young(10);
+        let ref_w = alloc_local_ref_on_owner(heap, alias_ref);
+        let cons_idx = heap.alloc_young(2);
+        heap.young[cons_idx] = RawWord::atom(atom_alias);
+        heap.young[cons_idx + 1] = ref_w;
+        let tag_w = RawWord::direct(TAG_CONS, SPACE_YOUNG, cons_idx);
+
+        let from_idx = heap.alloc_young(3);
+        heap.young[from_idx] = RawWord::tuple_header(2);
+        heap.young[from_idx + 1] = actor.hot.pid;
+        heap.young[from_idx + 2] = tag_w;
+        let from_w = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, from_idx);
+
+        let call_idx = heap.alloc_young(4);
+        heap.young[call_idx] = RawWord::tuple_header(3);
+        heap.young[call_idx + 1] = RawWord::atom(atom_gen_call);
+        heap.young[call_idx + 2] = from_w;
+        heap.young[call_idx + 3] = req_w;
+        let call_w = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
+        let det = DetachedTerm::from_owner(heap, call_w);
+        heap.rewind_young(mark);
+        det
+    };
+    actor.hot.young_top = actor.exec.heap.young_used() as u32;
+    actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+
+    let cold = actor.cold_mut();
+    let seq = cold.next_call_wait_seq;
+    cold.next_call_wait_seq = cold.next_call_wait_seq.wrapping_add(1);
+    let timer_token = timeout_ms.map_or(crate::TimerToken::NONE, |ms| {
+        wheel.schedule_tagged(ms, actor.hot.pid.0, crate::TIMER_KIND_CALL_DEADLINE, seq)
+    });
+    actor
+        .cold_mut()
+        .call_waits
+        .push(crate::homes::CallWaitEntry {
+            seq,
+            atom_alias,
+            alias_ref,
+            mon_ref,
+            target_pid,
+            activation_id,
+            timer_token,
+            sink,
+        });
+    call_det
+}
+
+/// Retires all `CallWaitEntry`s belonging to `activation_id` (used when a native activation
+/// finishes or unwinds while a background `PendingRequest` is still registered), returning
+/// `(target_pid, mon_ref)` pairs that must be emitted as ordered `Demonitor` turn events.
+pub fn cancel_call_waits_for_activation_in_turn(
+    actor: &mut Actor,
+    activation_id: u64,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) -> Vec<(RawWord, u64)> {
+    let mut removed = Vec::new();
+    if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+        let mut i = 0;
+        while i < cold.call_waits.len() {
+            if cold.call_waits[i].activation_id == activation_id {
+                removed.push(cold.call_waits.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let mut demonitors = Vec::new();
+    for entry in removed {
+        if entry.timer_token.is_some() {
+            let _ = wheel.cancel(entry.timer_token);
+        }
+        actor.deactivate_alias(entry.alias_ref);
+        if let Some(pair) =
+            take_call_wait_monitor_for_turn(actor, dir, entry.mon_ref, entry.target_pid)
+        {
+            demonitors.push(pair);
+        }
+    }
+    demonitors
+}
+
+fn take_call_wait_monitor_for_turn(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    entry_mon_ref: u64,
+    target_pid: RawWord,
+) -> Option<(RawWord, u64)> {
+    if actor.remove_outbound_monitor(entry_mon_ref).is_some() {
+        actor.mark_monitor_flushed(entry_mon_ref);
+        let _ = actor.take_prio_monitor(entry_mon_ref);
+        if target_pid.is_nil() {
+            if let Some(subs) = dir.subsystems() {
+                subs.dist_demonitor_remote(actor.hot.pid, entry_mon_ref);
+            }
+            None
+        } else {
+            Some((target_pid, entry_mon_ref))
+        }
+    } else {
+        None
+    }
+}
+
+fn cleanup_call_wait_monitor(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    entry_mon_ref: u64,
+    target_pid: RawWord,
+) {
+    if let Some((target, mon_ref)) =
+        take_call_wait_monitor_for_turn(actor, dir, entry_mon_ref, target_pid)
+    {
+        let _ = dir.send_signal(
+            target,
+            SignalEnvelope::Demonitor {
+                observer: actor.hot.pid,
+                monitor_ref: mon_ref,
+            },
+        );
+    }
+}
+
+/// Retires a `CallWaitEntry` whose `TIMER_KIND_CALL_DEADLINE` expired (`aux == seq`).
+///
+/// Callers MUST drain and fold `actor`'s `PidSlot` signals first so any reply or `'DOWN'`
+/// already queued at deadline expiry wins the OTP post-timeout tie-break!
+pub fn retire_call_wait_timeout(
+    actor: &mut Actor,
+    seq: u32,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) -> bool {
+    let entry = {
+        let Some(cold) = actor.exec.cold_suspended.as_mut() else {
+            return false;
+        };
+        let Some(pos) = cold.call_waits.iter().position(|e| e.seq == seq) else {
+            return false;
+        };
+        cold.call_waits.remove(pos)
+    };
+    actor.deactivate_alias(entry.alias_ref);
+    cleanup_call_wait_monitor(actor, dir, entry.mon_ref, entry.target_pid);
+    let act_id = entry.activation_id;
+    entry.deliver(crate::homes::CallWaitOutcome::Timeout, actor);
+    actor.wake_activation(act_id, wheel)
+}
+
+/// Retires a cancelled `PendingRequest` (`RetiredRequest`) on `actor` during a turn, cancelling
+/// its timer, deactivating its alias, flushing any racing `'DOWN'`, and returning
+/// `Some((target_pid, mon_ref))` so the caller queues an ordered `Demonitor` turn event behind
+/// any `Monitor` / `Send` emitted earlier in the same turn.
+pub fn retire_cancelled_call_wait_in_turn(
+    actor: &mut Actor,
+    req: crate::homes::RetiredRequest,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) -> Option<(RawWord, u64)> {
+    if let Some(cold) = actor.exec.cold_suspended.as_mut()
+        && let Some(pos) = cold
+            .call_waits
+            .iter()
+            .position(|e| e.alias_ref == req.alias_ref)
+    {
+        let entry = cold.call_waits.remove(pos);
+        if entry.timer_token.is_some() {
+            let _ = wheel.cancel(entry.timer_token);
+        }
+    }
+    actor.deactivate_alias(req.alias_ref);
+    let demonitor = take_call_wait_monitor_for_turn(actor, dir, req.mon_ref, req.target_pid);
+    flush_monitor_down_from_mailbox(actor, req.mon_ref);
+    demonitor
+}
+
+/// Cancels all in-flight `CallWaitEntry`s on `actor` (used by `terminate_actor` and `hibernate/3`).
+pub fn cancel_all_call_waits(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) {
+    let entries = match actor.exec.cold_suspended.as_mut() {
+        Some(cold) if !cold.call_waits.is_empty() => {
+            core::mem::replace(&mut cold.call_waits, Vec::new_in(OriginAlloc::new()))
+        }
+        _ => return,
+    };
+    for entry in entries {
+        if entry.timer_token.is_some() {
+            let _ = wheel.cancel(entry.timer_token);
+        }
+        actor.deactivate_alias(entry.alias_ref);
+        cleanup_call_wait_monitor(actor, dir, entry.mon_ref, entry.target_pid);
+    }
+}
+
+fn match_call_wait_reply_tag(
+    payload: &DetachedTerm,
+    expected_alias_ref: Option<u64>,
+    call_waits: &[crate::homes::CallWaitEntry],
+) -> Option<usize> {
+    payload.with_read(|read, bw| {
+        let root = bw.raw();
+        if root.tag() != TAG_TUPLE {
+            return None;
+        }
+        let s = read.space_slice(root.0);
+        let idx = root.ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
+            return None;
+        }
+        let tag_bw = read.tuple_element_1based(bw, 1)?;
+        let decode_ref = |w: RawWord| -> Option<u64> {
+            if w.tag() != TAG_BOXED {
+                return None;
+            }
+            let rs = read.space_slice(w.0);
+            let ri = w.ptr_index();
+            dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)
+        };
+        let (ref_id, cons_head_atom) = if let Some(id) = decode_ref(tag_bw.raw()) {
+            (id, None)
+        } else {
+            let (head, tail) = read.as_cons(tag_bw)?;
+            let atom_id = head.as_atom()?;
+            (decode_ref(tail.raw())?, Some(atom_id))
+        };
+        if let Some(exp) = expected_alias_ref
+            && exp != ref_id
+        {
+            return None;
+        }
+        call_waits
+            .iter()
+            .position(|e| e.alias_ref == ref_id && cons_head_atom.is_none_or(|a| a == e.atom_alias))
+    })
+}
+
+fn detach_second_tuple_elem_owned(
+    actor: &mut Actor,
+    payload: DetachedTerm,
+) -> Option<DetachedTerm> {
+    if let Some(imm) = payload.with_read(|read, bw| {
+        let elem = read.tuple_element_1based(bw, 2)?.raw();
+        (!elem.is_direct_ptr() && elem.tag() != TAG_OVERFLOW).then_some(elem)
+    }) {
+        drop(payload);
+        return Some(DetachedTerm::immediate(imm));
+    }
+    let budget = with_current_isolate_quota(|acct| acct.remaining_total_bytes() / 8);
+    let heap = &mut actor.exec.heap;
+    let mark = heap.young_mark();
+    let tup_w = payload.materialize_into(heap);
+    let reply_w = heap
+        .with_turn_read(tup_w, |read, bw| {
+            read.tuple_element_1based(bw, 2).map(|e| e.raw())
+        })
+        .flatten()?;
+    let det_res = match budget {
+        Some(max_words) => DetachedTerm::from_owner_within(heap, reply_w, max_words).ok(),
+        None => Some(DetachedTerm::from_owner(heap, reply_w)),
+    };
+    heap.rewind_young(mark);
+    actor.hot.young_top = actor.exec.heap.young_used() as u32;
+    actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+    if det_res.is_none() {
+        let _ = with_current_isolate_quota(|acct| {
+            acct.record_total_bytes_refusal(8, acct.total_live_bytes());
+        });
+        actor.cold_mut().isolate_quota_refused = true;
+    }
+    det_res
+}
+
+fn apply_intercepted_reply_tokens(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    from_is_proc: bool,
+    seq_token: Option<DetachedSeqTraceToken>,
+    causal_token: Option<Box<crate::observability::CausalToken>>,
+) {
+    if let Some(tok) = seq_token {
+        let cur_clock = actor
+            .exec
+            .cold_suspended
+            .as_ref()
+            .map_or(0, |c| c.seq_trace_clock);
+        install_seq_token(actor, dir, tok.serial.max(cur_clock), tok.serial, &tok);
+    } else if from_is_proc && let Some(c) = actor.exec.cold_suspended.as_mut() {
+        c.seq_token = None;
+        if c.causal_token.is_none() {
+            actor.hot.gates &= !crate::gate_bits::SEQ_CAUSAL;
+        }
+    }
+    if let Some(ctok) = causal_token {
+        actor.hot.gates |= crate::gate_bits::SEQ_CAUSAL;
+        actor.cold_mut().causal_token = Some(ctok);
+    } else if from_is_proc && let Some(c) = actor.exec.cold_suspended.as_mut() {
+        c.causal_token = None;
+        if c.seq_token.is_none() {
+            actor.hot.gates &= !crate::gate_bits::SEQ_CAUSAL;
+        }
+    }
+}
+
+#[cold]
+fn try_intercept_call_wait_signal(
+    actor: &mut Actor,
+    sig_slot: &mut Option<SignalEnvelope>,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) -> Option<SignalFoldResult> {
+    let sig = sig_slot.as_ref()?;
+    match sig {
+        SignalEnvelope::Down { monitor_ref, .. } => {
+            let pos = actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .and_then(|c| c.call_waits.iter().position(|e| e.mon_ref == *monitor_ref))?;
+            let Some(SignalEnvelope::Down { reason, .. }) = sig_slot.take() else {
+                unreachable!();
+            };
+            let entry = actor.cold_mut().call_waits.remove(pos);
+            actor.deactivate_alias(entry.alias_ref);
+            let _ = actor.remove_outbound_monitor(entry.mon_ref);
+            let _ = actor.take_prio_monitor(entry.mon_ref);
+            if entry.timer_token.is_some() {
+                let _ = wheel.cancel(entry.timer_token);
+            }
+            let act_id = entry.activation_id;
+            entry.deliver(crate::homes::CallWaitOutcome::Down(reason), actor);
+            let woke = actor.wake_activation(act_id, wheel);
+            Some(SignalFoldResult::KeepRunning { woke })
+        }
+        SignalEnvelope::AliasReply {
+            alias_ref, payload, ..
+        }
+        | SignalEnvelope::CausalAliasReply {
+            alias_ref, payload, ..
+        } => {
+            let pos = actor.exec.cold_suspended.as_ref().and_then(|c| {
+                match_call_wait_reply_tag(payload, Some(*alias_ref), &c.call_waits)
+            })?;
+            let (payload, seq_token, causal_token) = match sig_slot.take() {
+                Some(SignalEnvelope::AliasReply {
+                    payload, seq_token, ..
+                }) => (payload, seq_token, None),
+                Some(SignalEnvelope::CausalAliasReply {
+                    payload,
+                    seq_token,
+                    causal_token,
+                    ..
+                }) => (payload, seq_token, Some(causal_token)),
+                _ => unreachable!(),
+            };
+            apply_intercepted_reply_tokens(actor, dir, true, seq_token, causal_token);
+            let entry = actor.cold_mut().call_waits.remove(pos);
+            actor.deactivate_alias(entry.alias_ref);
+            cleanup_call_wait_monitor(actor, dir, entry.mon_ref, entry.target_pid);
+            if entry.timer_token.is_some() {
+                let _ = wheel.cancel(entry.timer_token);
+            }
+            let act_id = entry.activation_id;
+            match detach_second_tuple_elem_owned(actor, payload) {
+                Some(reply_det) => {
+                    entry.deliver(crate::homes::CallWaitOutcome::Reply(reply_det), actor);
+                }
+                None => {
+                    entry.deliver(
+                        crate::homes::CallWaitOutcome::Down(DetachedTerm::immediate(
+                            RawWord::atom(dir.atom_killed),
+                        )),
+                        actor,
+                    );
+                }
+            }
+            let woke = actor.wake_activation(act_id, wheel);
+            Some(SignalFoldResult::KeepRunning { woke })
+        }
+        SignalEnvelope::Message { payload, .. }
+        | SignalEnvelope::TracedMessage { payload, .. }
+        | SignalEnvelope::CausalMessage { payload, .. } => {
+            let pos = actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .and_then(|c| match_call_wait_reply_tag(payload, None, &c.call_waits))?;
+            let (from, payload, seq_token, causal_token) = match sig_slot.take() {
+                Some(SignalEnvelope::Message { from, payload }) => (from, payload, None, None),
+                Some(SignalEnvelope::TracedMessage {
+                    from,
+                    payload,
+                    seq_token,
+                }) => (from, payload, Some(seq_token), None),
+                Some(SignalEnvelope::CausalMessage {
+                    from,
+                    payload,
+                    seq_token,
+                    causal_token,
+                }) => (from, payload, seq_token, Some(causal_token)),
+                _ => unreachable!(),
+            };
+            let from_is_proc = !from.is_nil() && from.as_port().is_none();
+            apply_intercepted_reply_tokens(actor, dir, from_is_proc, seq_token, causal_token);
+            let entry = actor.cold_mut().call_waits.remove(pos);
+            actor.deactivate_alias(entry.alias_ref);
+            cleanup_call_wait_monitor(actor, dir, entry.mon_ref, entry.target_pid);
+            if entry.timer_token.is_some() {
+                let _ = wheel.cancel(entry.timer_token);
+            }
+            let act_id = entry.activation_id;
+            match detach_second_tuple_elem_owned(actor, payload) {
+                Some(reply_det) => {
+                    entry.deliver(crate::homes::CallWaitOutcome::Reply(reply_det), actor);
+                }
+                None => {
+                    entry.deliver(
+                        crate::homes::CallWaitOutcome::Down(DetachedTerm::immediate(
+                            RawWord::atom(dir.atom_killed),
+                        )),
+                        actor,
+                    );
+                }
+            }
+            let woke = actor.wake_activation(act_id, wheel);
+            Some(SignalFoldResult::KeepRunning { woke })
+        }
+        _ => None,
+    }
+}
+
 /// Folds one inbound `SignalEnvelope` into `actor` in exact OTP arrival order.
 pub fn fold_signal_into_actor(
     actor: &mut Actor,
@@ -6398,6 +6881,16 @@ pub fn fold_signal_into_actor(
     ) {
         return SignalFoldResult::KeepRunning { woke: false };
     }
+
+    let sig = if actor.has_active_call_waits() {
+        let mut sig_slot = Some(sig);
+        if let Some(res) = try_intercept_call_wait_signal(actor, &mut sig_slot, dir, wheel) {
+            return res;
+        }
+        sig_slot.expect("unintercepted signal remains in slot")
+    } else {
+        sig
+    };
 
     match sig {
         SignalEnvelope::Message { from, payload } => {
@@ -7036,6 +7529,10 @@ pub fn fold_signal_into_actor(
                 RawWord::atom(dreamvm_core_word::ATOM_TRUE),
             );
             SignalFoldResult::KeepRunning { woke: false }
+        }
+        SignalEnvelope::WakeActivation { activation_id } => {
+            let woke = actor.wake_activation(activation_id, wheel);
+            SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::PollHome => {
             // The resume of a sender parked on a busy port arrives as `PollHome`.
@@ -8229,6 +8726,7 @@ mod message_copy_tests {
         assert!(!dir.statistics.scheduler_wall_time_enabled());
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn alias_ref_generation_prevents_cross_delivery_across_slot_reuse() {
         let dir = PidSlotDirectory::new(1, 1, 2, 3);

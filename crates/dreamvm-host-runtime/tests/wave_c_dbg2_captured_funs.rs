@@ -1,6 +1,6 @@
 //! End-to-end Wave C `Batch DBG-2` (Part 2) integration suite for First-Class Captured Rust Funs:
 //! - `HDR_CLOSURE` `CLOSURE_FLAG_NATIVE_FUN` (`0` `.beam` wrappers, full `0..=255` arity).
-//! - All 5 constructors (`node.fun` / `cx.fun`, `node.fun_async` same-pid `SuspendedContinuation`
+//! - All 5 constructors (`node.fun` / `cx.fun`, `node.fun_async` same-pid `ActivationStack`
 //!   reentry with Tokio `.await` + `cx.apply_caught` preserving `self()`/`pdict`/JIT eligibility,
 //!   `node.fun_mut` with `callback_busy` while running + `callback_poisoned` on panic,
 //!   `node.fun_once` with pre-consume `badarity`/`badarg` + `callback_consumed`, and

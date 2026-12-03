@@ -299,16 +299,20 @@ pub mod port_trace;
 pub mod system_monitor;
 pub mod trace_registry;
 
+#[cfg(feature = "beam")]
+pub use homes::ParkedBeamActivation;
 pub use homes::{
-    ASYNC_NATIVE_FUN_TRAP_PAYLOAD, ActivePendingCall, ApplyBeam, ApplyOutcome, AsyncDriverCommand,
-    AsyncFunBeamFrame, AsyncFunOutcome, AsyncFunResume, AsyncFutureHome, AsyncHandle,
-    BeamApplyRequest, BeamDecode, BeamEncode, BoundaryOutcome, BoxedAsyncFunFactory, CallAction,
-    CastAction, FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute,
-    MigrationError, PendingAsyncFunStart, PendingRequest, ProcessEffect, RequestCancelCell,
-    RetiredRequest, SentTo, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep,
-    SpawnRefusal, SuspendedContinuation, TerminateReport, ThreadBridge, ThreadCtx,
-    ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer,
-    decode_from_owner, rust_panic_exit_reason,
+    ApplyBeam, ApplyOutcome, AsyncDriverCommand, AsyncFunOutcome, AsyncFutureHome, AsyncHandle,
+    AsyncRecv, BeamApplyRequest, BeamDecode, BeamEncode, BoundaryOutcome, BoxedAsyncFunFactory,
+    CallAction, CallSiteCompletion, CallWaitEntry, CallWaitErr, CallWaitOutcome, CallWaitSink,
+    CastAction, CaughtBeamException, CommittedCallSite, FiberCoroutine, FiberCtx, FiberHome,
+    FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute, MAX_ACTIVATION_DEPTH, MigrationError,
+    NativeCallSiteKind, NativeEntryPayload, ParkedActivation, ParkedNativeActivation,
+    PendingRequest, ProcessEffect, RecvFilter, RequestCancelCell, RetiredRequest,
+    SavedProfileCurrent, SentTo, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep,
+    SpawnRefusal, StagedNativeEntry, TerminateReport, ThreadBridge, ThreadCtx, ThreadHomeHandle,
+    ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer, alloc_activation_id,
+    decode_from_owner, is_sys_or_parent_exit_word, rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CopyLiteralsPhase,
@@ -320,13 +324,15 @@ pub use kernel::{
     PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
     SignalEnvelope, SignalFoldResult, SlabCustody, SpawnMemOpts, SpawnTarget, SuspendSignal,
     TermTooLarge, alias_gen_tag, alias_matches_generation, alias_matches_pid, alloc_kernel_ref_id,
-    alloc_local_ref_on_owner, alloc_local_ref_parts_on_owner, enqueue_down_object_tuple,
+    alloc_local_ref_on_owner, alloc_local_ref_parts_on_owner, cancel_all_call_waits,
+    cancel_call_waits_for_activation_in_turn, enqueue_down_object_tuple,
     enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
     enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
     fold_signal_into_actor, mod_id_bloom_mask, monitor_node_when_not_alive, pack_alias_ref_id,
-    pack_alias_ref_id_ext, pack_alias_ref_id_for_pid, pack_proc_flags, read_local_ref_id,
-    read_local_ref_parts, release_suspend_on_exit, send_tagged_reply, unpack_alias_ref_gen,
-    unpack_alias_ref_id,
+    pack_alias_ref_id_ext, pack_alias_ref_id_for_pid, pack_proc_flags,
+    prepare_call_wait_submission, read_local_ref_id, read_local_ref_parts, release_suspend_on_exit,
+    retire_call_wait_timeout, retire_cancelled_call_wait_in_turn, send_tagged_reply,
+    unpack_alias_ref_gen, unpack_alias_ref_id,
 };
 pub use observability::{
     ActorWaitProfile, BoundaryKind, BoundaryMarker, CAUSAL_FLAG_CRASH_REPORT,
@@ -353,6 +359,11 @@ pub enum TurnKind {
     WaitingTimer = 3,
     Trap = 4,
     Fault = 5,
+    /// Post-writeback committed entry into a same-pid native activation (`raw = 8`,
+    /// leaving `6..=7` free for JIT-internal `MODULE_SWITCH` and `INTERP_FALLBACK`).
+    EnterNative = 8,
+    /// Native activation parked without an active `RecvDemand` on `Actor::mailbox` (`raw = 9`).
+    WaitingNative = 9,
 }
 
 /// 16-byte register-returned turn outcome (`ScalarPair(u64, u64)` -> returned directly
@@ -374,6 +385,8 @@ pub enum TurnOutcomeView {
     WaitingTimer(u64),
     Trap,
     Fault(u32),
+    EnterNative,
+    WaitingNative,
 }
 
 impl TurnOutcome {
@@ -387,6 +400,14 @@ impl TurnOutcome {
     };
     pub const TRAP: Self = Self {
         kind: TurnKind::Trap,
+        payload: 0,
+    };
+    pub const ENTER_NATIVE: Self = Self {
+        kind: TurnKind::EnterNative,
+        payload: 0,
+    };
+    pub const WAITING_NATIVE: Self = Self {
+        kind: TurnKind::WaitingNative,
         payload: 0,
     };
 
@@ -423,6 +444,8 @@ impl TurnOutcome {
             TurnKind::WaitingTimer => TurnOutcomeView::WaitingTimer(self.payload),
             TurnKind::Trap => TurnOutcomeView::Trap,
             TurnKind::Fault => TurnOutcomeView::Fault(self.payload as u32),
+            TurnKind::EnterNative => TurnOutcomeView::EnterNative,
+            TurnKind::WaitingNative => TurnOutcomeView::WaitingNative,
         }
     }
 }
@@ -434,6 +457,20 @@ impl TurnOutcome {
 pub const WHEEL_SLOTS: usize = 4096;
 pub const WHEEL_MASK: usize = WHEEL_SLOTS - 1;
 const NO_FREE: u32 = u32::MAX;
+
+/// Standard `ActorHot::active_timer` (`receive ... after` or `AsyncActorBody::WaitTimerMs`).
+pub const TIMER_KIND_ACTOR_RECV: u8 = 0;
+/// Activation-scoped `AsyncFutureHome::sleep_timer` (`aux = activation_id as u32`).
+pub const TIMER_KIND_NATIVE_SLEEP: u8 = 1;
+/// Shard-owned `CallWaitEntry::timer_token` (`aux = call_wait_seq`).
+pub const TIMER_KIND_CALL_DEADLINE: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExpiredTimer {
+    pub pid: RawWord,
+    pub kind: u8,
+    pub aux: u32,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
@@ -473,8 +510,10 @@ pub struct TimerEntry {
     pub target_pid: u64,
     pub generation: u32,
     pub next_free: u32,
-    pub active: u32,
-    pub _pad: u32,
+    pub active: u8,
+    pub kind: u8,
+    pub _pad: u16,
+    pub aux: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<TimerEntry>() == 32);
@@ -599,6 +638,31 @@ impl LocalTimerWheel {
     /// Arms a timer that fires at wheel millisecond `deadline_ms`.
     #[inline(always)]
     pub fn schedule_at(&mut self, deadline_ms: u64, target_pid: u64) -> TimerToken {
+        self.schedule_tagged_at(deadline_ms, target_pid, TIMER_KIND_ACTOR_RECV, 0)
+    }
+
+    /// Arms a tagged timer (`TIMER_KIND_*`) that fires once `delay_ms` has passed from now.
+    #[inline(always)]
+    pub fn schedule_tagged(
+        &mut self,
+        delay_ms: u64,
+        target_pid: u64,
+        kind: u8,
+        aux: u32,
+    ) -> TimerToken {
+        let deadline_ms = self.deadline_after(delay_ms);
+        self.schedule_tagged_at(deadline_ms, target_pid, kind, aux)
+    }
+
+    /// Arms a tagged timer (`TIMER_KIND_*`) that fires at wheel millisecond `deadline_ms`.
+    #[inline(always)]
+    pub fn schedule_tagged_at(
+        &mut self,
+        deadline_ms: u64,
+        target_pid: u64,
+        kind: u8,
+        aux: u32,
+    ) -> TimerToken {
         self.active_count = self.active_count.saturating_add(1);
         // Branchless `cmov` update via Rust `1.88` `select_unpredictable`.
         self.next_deadline_hint_ms = select_unpredictable(
@@ -625,7 +689,9 @@ impl LocalTimerWheel {
                 generation: next_gen,
                 next_free: NO_FREE,
                 active: 1,
+                kind,
                 _pad: 0,
+                aux,
             };
             TimerToken::pack(slot, free_idx, next_gen)
         } else {
@@ -636,7 +702,9 @@ impl LocalTimerWheel {
                 generation: 1,
                 next_free: NO_FREE,
                 active: 1,
+                kind,
                 _pad: 0,
+                aux,
             });
             TimerToken::pack(slot, idx, 1)
         }
@@ -695,6 +763,14 @@ impl LocalTimerWheel {
     }
 
     pub fn advance_to(&mut self, target_ms: u64, expired_pids: &mut Vec<RawWord>) {
+        self.advance_with(target_ms, |ev| expired_pids.push(ev.pid));
+    }
+
+    pub fn advance_tagged_to(&mut self, target_ms: u64, expired: &mut Vec<ExpiredTimer>) {
+        self.advance_with(target_ms, |ev| expired.push(ev));
+    }
+
+    fn advance_with(&mut self, target_ms: u64, mut on_expire: impl FnMut(ExpiredTimer)) {
         if target_ms < self.current_ms
             || (target_ms == self.current_ms && self.next_deadline_hint_ms > target_ms)
         {
@@ -708,7 +784,7 @@ impl LocalTimerWheel {
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    self.expire_bucket((word_idx << 6) | bit, target_ms, expired_pids);
+                    self.expire_bucket((word_idx << 6) | bit, target_ms, &mut on_expire);
                 }
             }
         } else {
@@ -719,7 +795,7 @@ impl LocalTimerWheel {
             for tick in first_tick..=target_ms {
                 let slot = (tick as usize) & WHEEL_MASK;
                 if self.non_empty_mask[slot >> 6] & (1u64 << (slot & 63)) != 0 {
-                    self.expire_bucket(slot, target_ms, expired_pids);
+                    self.expire_bucket(slot, target_ms, &mut on_expire);
                 }
             }
         }
@@ -732,7 +808,12 @@ impl LocalTimerWheel {
     }
 
     /// Fires every active entry in `slot` whose deadline is at or before `target_ms`.
-    fn expire_bucket(&mut self, slot: usize, target_ms: u64, expired_pids: &mut Vec<RawWord>) {
+    fn expire_bucket(
+        &mut self,
+        slot: usize,
+        target_ms: u64,
+        on_expire: &mut impl FnMut(ExpiredTimer),
+    ) {
         let bucket = &mut self.buckets[slot];
         let mut expired_in_bucket = 0u32;
         for (idx, entry) in bucket.entries.iter_mut().enumerate() {
@@ -741,7 +822,11 @@ impl LocalTimerWheel {
                 entry.next_free = bucket.free_head;
                 bucket.free_head = idx as u32;
                 expired_in_bucket += 1;
-                expired_pids.push(RawWord(entry.target_pid));
+                on_expire(ExpiredTimer {
+                    pid: RawWord(entry.target_pid),
+                    kind: entry.kind,
+                    aux: entry.aux,
+                });
             }
         }
         if expired_in_bucket > 0 {
@@ -1219,47 +1304,52 @@ impl MailboxQueue {
         }
     }
 
-    /// Puts back `msgs`, which a Rust home took from this mailbox but has not
-    /// received, in order ahead of the ordinary unread messages and behind any
-    /// priority ones.
+    /// Scans unread messages in FIFO order for the first entry matching `pred`.
     ///
-    /// A same-pid BEAM apply receives from the process's whole unread mailbox,
-    /// including mail its Rust home buffered for a later `recv`.
-    pub fn return_unread(&mut self, msg_head: u32, save_cursor: &mut u32, msgs: &[RawWord]) {
-        if msgs.is_empty() {
-            return;
+    /// On match, removes that entry with its causal/seq tokens and resets `*save_cursor = 0`.
+    /// On miss, sets `*save_cursor` to the unread tail so `SchedulerShard`'s `WaitingRecv`
+    /// park sleeps without spinning until a new message arrives.
+    pub fn pop_matching_with_causal(
+        &mut self,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+        mut pred: impl FnMut(RawWord) -> bool,
+    ) -> Option<(RawWord, MessageCausalToken)> {
+        if self.unread_count == 0 {
+            self.prio_count = 0;
+            *msg_head = self.entries.len() as u32;
+            *save_cursor = 0;
+            self.reclaim_if_drained(msg_head);
+            return None;
         }
-        let mut ins_abs = msg_head as usize;
-        let mut seen_prio = 0usize;
-        while ins_abs < self.entries.len() && seen_prio < self.prio_count as usize {
-            if self.entries[ins_abs] != MAILBOX_TOMBSTONE {
-                seen_prio += 1;
-            }
-            ins_abs += 1;
+        let mut h = *msg_head as usize;
+        while self.entries.get(h) == Some(&MAILBOX_TOMBSTONE) {
+            h += 1;
         }
-        let n = msgs.len();
-        self.entries.extend_from_slice(msgs);
-        self.entries[ins_abs..].rotate_right(n);
-        self.unread_count = self.unread_count.saturating_add(n as u32);
-        self.note_grown();
-        if let Some(side) = self.side.as_mut() {
-            for (idx, _) in &mut side.seq_tokens {
-                if (*idx as usize) >= ins_abs {
-                    *idx = idx.saturating_add(n as u32);
-                }
-            }
-            for (idx, _) in &mut side.causal_tokens {
-                if (*idx as usize) >= ins_abs {
-                    *idx = idx.saturating_add(n as u32);
-                }
-            }
-        }
-        for m in self.active_markers_mut() {
-            if (m.abs_idx as usize) >= ins_abs {
-                m.abs_idx = m.abs_idx.saturating_add(n as u32);
+        *msg_head = h as u32;
+        for abs in h..self.entries.len() {
+            let w = self.entries[abs];
+            if w != MAILBOX_TOMBSTONE && pred(w) {
+                let mut rel = (abs - h) as u32;
+                let (_, ctok) = self.remove_at_cursor_with_seq_and_causal(msg_head, &mut rel);
+                *save_cursor = 0;
+                return Some((w, ctok));
             }
         }
-        *save_cursor = 0;
+        *save_cursor = (self.entries.len() as u32).saturating_sub(*msg_head);
+        None
+    }
+
+    /// Returns whether any unread mailbox message satisfies `pred`.
+    pub fn has_matching(&self, msg_head: u32, mut pred: impl FnMut(RawWord) -> bool) -> bool {
+        if self.unread_count == 0 {
+            return false;
+        }
+        self.entries
+            .get(msg_head as usize..)
+            .into_iter()
+            .flatten()
+            .any(|&w| w != MAILBOX_TOMBSTONE && pred(w))
     }
 
     #[inline(always)]
@@ -1612,6 +1702,9 @@ pub enum ActorStatus {
     /// Held by `erlang:suspend_process/1,2`; the status it left is kept in
     /// [`ColdSuspendedState::suspend_prior_status`] until the last suspender resumes it.
     Suspended = 5,
+    /// Parked in a native activation with no active `RecvDemand` on `Actor::mailbox`;
+    /// arriving mailbox messages stay queued without waking the actor.
+    WaitingNative = 6,
 }
 
 const _: () = assert!(core::mem::size_of::<ActorStatus>() == 1);
@@ -2449,6 +2542,12 @@ impl FlushedMonitorSet {
     }
 
     #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.small.is_empty() && self.large.as_ref().is_none_or(|tbl| tbl.ring_len == 0)
+    }
+
+    #[inline]
     pub fn insert(&mut self, mon_ref: u64) {
         if mon_ref == FLUSHED_EMPTY || mon_ref == FLUSHED_TOMB {
             if !self.small.contains(&mon_ref) {
@@ -2694,7 +2793,16 @@ pub struct ColdSuspendedState {
     pub min_bin_vheap_size: u64,
     /// Set while the process waits in `erlang:hibernate/0,3`; cleared when it wakes.
     pub hibernated: Option<Hibernation>,
-    pub suspended_continuations: Vec<SuspendedContinuation, OriginAlloc<Processes>>,
+    /// Unified cross-language caller activation stack (`ParkedBeamActivation` <-> `ParkedNativeActivation`).
+    pub caller_frames: Vec<ParkedActivation, OriginAlloc<Processes>>,
+    /// Staged native activation entry produced by a BEAM call site and committed after engine writeback.
+    pub staged_native_entry: Option<StagedNativeEntry>,
+    /// Pre-mailbox `$gen_call` waiters owned by native activations on this actor.
+    pub call_waits: Vec<CallWaitEntry, OriginAlloc<Processes>>,
+    /// Monotonic sequence counter tagging `TIMER_KIND_CALL_DEADLINE` wheel entries.
+    pub next_call_wait_seq: u32,
+    /// Records a `WakeActivation` arriving while an internal/port wait held the top native frame.
+    pub active_wake_pending: bool,
     pub exit_term: Option<DetachedTerm>,
     pub trace_flags: u32,
     pub tracer_pid: Option<RawWord>,
@@ -2778,8 +2886,6 @@ pub struct ColdSuspendedState {
     /// A BIF that yielded its turn (OTP's `BIF_TRAP`); it resumes before this
     /// process's next instruction.
     pub parked_bif: Option<ParkedBif>,
-    /// A same-pid apply's outcome, handed to the fiber on its next turn.
-    pub pending_fiber_outcome: Option<crate::homes::BoundaryOutcome>,
     /// Links to processes on other nodes, one per remote pid, as OTP keeps one
     /// link per pair (`process_info(_, links)` lists each).
     pub remote_links: Vec<RemoteLink, OriginAlloc<Processes>>,
@@ -2787,16 +2893,8 @@ pub struct ColdSuspendedState {
     pub shadow_ring: Option<Box<observability::ShadowRing>>,
     /// Raised stacktrace depth while `SHADOW_STACK` is armed.
     pub shadow_backtrace_depth: Option<u32>,
-    /// Cross-language transition frames (`Rust <-> BEAM`) for stitched stacktraces.
-    pub boundary_stack: Vec<observability::BoundaryMarker>,
     /// Single-step skip `(mod_id, pc)` after resuming from a CoW line breakpoint.
     pub cow_step_skip: Option<(u32, u32)>,
-    /// Staged same-pid async `NativeCallable` start (`node.fun_async`).
-    pub pending_async_fun_start: Option<homes::PendingAsyncFunStart>,
-    /// Active stack of `BeamHome` callers waiting on same-pid async `NativeCallable`s.
-    pub async_fun_beam_stack: Vec<homes::AsyncFunBeamFrame>,
-    /// Pending resumption action delivered back into `BeamHome` when `node.fun_async` finishes.
-    pub pending_async_fun_resume: Option<homes::AsyncFunResume>,
     /// Armed 64-bit `CausalToken` (`gate_bits::SEQ_CAUSAL`), `None` (`0 B` heap) when unarmed.
     pub causal_token: Option<Box<observability::CausalToken>>,
     /// Bounded 16-slot `StateLineageRing` (`gate_bits::STATE_LINEAGE`), `None` (`0 B` heap) when unarmed.
@@ -2844,7 +2942,11 @@ impl ColdSuspendedState {
                 fullsweep_after: None,
                 min_bin_vheap_size: 46_422,
                 hibernated: None,
-                suspended_continuations: Vec::new_in(OriginAlloc::new()),
+                caller_frames: Vec::new_in(OriginAlloc::new()),
+                staged_native_entry: None,
+                call_waits: Vec::new_in(OriginAlloc::new()),
+                next_call_wait_seq: 1,
+                active_wake_pending: false,
                 exit_term: None,
                 trace_flags: 0,
                 tracer_pid: None,
@@ -2882,15 +2984,10 @@ impl ColdSuspendedState {
                 suspend_timer_left: None,
                 pending_service_step: None,
                 parked_bif: None,
-                pending_fiber_outcome: None,
                 remote_links: Vec::new_in(OriginAlloc::new()),
                 shadow_ring: None,
                 shadow_backtrace_depth: None,
-                boundary_stack: Vec::new(),
                 cow_step_skip: None,
-                pending_async_fun_start: None,
-                async_fun_beam_stack: Vec::new(),
-                pending_async_fun_resume: None,
                 causal_token: None,
                 state_lineage: None,
                 grain_chain_id: None,
@@ -2899,17 +2996,131 @@ impl ColdSuspendedState {
         )
     }
 
+    /// Projects [`observability::BoundaryMarker`] frames in oldest-to-newest order from `caller_frames`.
+    #[must_use]
+    pub fn project_boundary_markers(&self) -> Vec<observability::BoundaryMarker> {
+        #[cfg(feature = "beam")]
+        {
+            let mut out: Vec<observability::BoundaryMarker> = self
+                .caller_frames
+                .iter()
+                .filter_map(|f| match f {
+                    ParkedActivation::Native(n) => Some(n.boundary_marker()),
+                    ParkedActivation::Beam(_) => None,
+                })
+                .collect();
+            if let Some(ParkedActivation::Beam(b)) = self.caller_frames.last() {
+                let kind = match b.call_site.site_kind {
+                    homes::NativeCallSiteKind::CapturedFun => observability::BoundaryKind::Callback,
+                    homes::NativeCallSiteKind::ExportBif { .. }
+                    | homes::NativeCallSiteKind::PrivateNifStub => observability::BoundaryKind::Bif,
+                };
+                out.push(observability::BoundaryMarker {
+                    mod_atom: b.call_site.callee_mfa.0,
+                    fun_atom: b.call_site.callee_mfa.1,
+                    arity: b.call_site.callee_mfa.2,
+                    kind,
+                    home_tag: HomeTag::RustAsync as u8,
+                    suppress_in_beam_trace: false,
+                    _pad: [0; 4],
+                });
+            }
+            out
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            self.caller_frames
+                .iter()
+                .map(|ParkedActivation::Native(n)| n.boundary_marker())
+                .collect()
+        }
+    }
+
+    /// Returns `true` when every field of `self` is in its default quiescent state, allowing
+    /// [`Actor::reclaim_cold_if_quiescent`] to drop the cold box back to `None`.
+    #[must_use]
+    pub fn is_quiescent(&self) -> bool {
+        self.bound_scheduler == 0
+            && self.priority == ProcessPriority::Normal
+            && !self.woke_into_bif
+            && !self.system_process
+            && self.explicit_unalias_aliases.is_empty()
+            && !self.parked_on_busy_port
+            && !self.parked_on_code_op
+            && !self.parked_on_internal_wait
+            && self.last_fault_pc == 0
+            && self.fault_code == 0
+            && self.reductions_overdraft == 0
+            && self.virtual_reds == 0
+            && !self.collect_when_scheduled
+            && self.literal_copy_reds == 0
+            && self.outbound_monitors.is_empty()
+            && self.flushed_monitors.is_empty()
+            && self.active_aliases.is_empty()
+            && self.monitor_reply_demonitor.is_empty()
+            && self.monitor_tags.is_empty()
+            && self.max_heap == kernel::MaxHeapSize::DEFAULT
+            && !self.off_heap_message_queue
+            && self.min_heap_size == 233
+            && self.fullsweep_after.is_none()
+            && self.min_bin_vheap_size == 46_422
+            && self.hibernated.is_none()
+            && self.caller_frames.is_empty()
+            && self.staged_native_entry.is_none()
+            && self.call_waits.is_empty()
+            && !self.active_wake_pending
+            && self.exit_term.is_none()
+            && self.trace_flags == 0
+            && self.tracer_pid.is_none()
+            && self.return_trace_frames.is_empty()
+            && self.call_time_cursors.is_empty()
+            && self.call_memory_cursors.is_empty()
+            && self.seq_trace_clock == 0
+            && self.seq_trace_lastcnt == 0
+            && self.seq_reset_epoch == 0
+            && self.seq_token.is_none()
+            && self.error_handler.is_none()
+            && self.save_calls == 0
+            && self.last_calls.is_empty()
+            && self.prio_links.is_empty()
+            && self.prio_remote_links.is_empty()
+            && self.prio_monitors.is_empty()
+            && self.session_tracers.is_empty()
+            && !self.sensitive
+            && self.pending_gc_traces.is_empty()
+            && self.pending_receive_traces.is_empty()
+            && !self.gc_delayed
+            && self.max_heap_reached.is_none()
+            && !self.isolate_quota_refused
+            && self.process_info_wait.is_none()
+            && self.process_info_reply.is_none()
+            && self.trace_change_wait.is_none()
+            && !self.dirty_nif_done
+            && !self.parked_on_dirty_nif
+            && self.dirty_slot.is_none()
+            && self.suspendees.is_empty()
+            && self.suspended_by.is_empty()
+            && self.suspend_timer_left.is_none()
+            && self.pending_service_step.is_none()
+            && self.parked_bif.is_none()
+            && self.remote_links.is_empty()
+            && self.shadow_ring.is_none()
+            && self.shadow_backtrace_depth.is_none()
+            && self.cow_step_skip.is_none()
+            && self.causal_token.is_none()
+            && self.state_lineage.is_none()
+            && self.grain_chain_id.is_none()
+    }
+
     /// Clones all BEAM-valid cold actor metadata for [`ActorSliceCheckpoint`], or returns
-    /// `None` if an uncloneable native continuation (`ParkedBif`, `SuspendedContinuation`,
-    /// `TraceChangeWait`, or same-pid async Rust closure) is currently parked on this actor.
+    /// `None` if an uncloneable native continuation (`ParkedBif`, `ParkedActivation`,
+    /// `TraceChangeWait`, or active `CallWaitEntry`) is currently parked on this actor.
     pub fn try_clone_for_checkpoint(&self) -> Option<Box<Self, OriginAlloc<Processes>>> {
-        if !self.suspended_continuations.is_empty()
+        if !self.caller_frames.is_empty()
+            || self.staged_native_entry.is_some()
+            || !self.call_waits.is_empty()
             || self.pending_service_step.is_some()
             || self.parked_bif.is_some()
-            || self.pending_fiber_outcome.is_some()
-            || self.pending_async_fun_start.is_some()
-            || !self.async_fun_beam_stack.is_empty()
-            || self.pending_async_fun_resume.is_some()
             || self.trace_change_wait.is_some()
             || self.parked_on_dirty_nif
         {
@@ -2951,7 +3162,11 @@ impl ColdSuspendedState {
                 fullsweep_after: self.fullsweep_after,
                 min_bin_vheap_size: self.min_bin_vheap_size,
                 hibernated: self.hibernated,
-                suspended_continuations: Vec::new_in(OriginAlloc::new()),
+                caller_frames: Vec::new_in(OriginAlloc::new()),
+                staged_native_entry: None,
+                call_waits: Vec::new_in(OriginAlloc::new()),
+                next_call_wait_seq: self.next_call_wait_seq,
+                active_wake_pending: false,
                 exit_term: self.exit_term.clone(),
                 trace_flags: self.trace_flags,
                 tracer_pid: self.tracer_pid,
@@ -2989,15 +3204,10 @@ impl ColdSuspendedState {
                 suspend_timer_left: self.suspend_timer_left,
                 pending_service_step: None,
                 parked_bif: None,
-                pending_fiber_outcome: None,
                 remote_links: clone_proc_vec(&self.remote_links),
                 shadow_ring: self.shadow_ring.clone(),
                 shadow_backtrace_depth: self.shadow_backtrace_depth,
-                boundary_stack: self.boundary_stack.clone(),
                 cow_step_skip: self.cow_step_skip,
-                pending_async_fun_start: None,
-                async_fun_beam_stack: Vec::new(),
-                pending_async_fun_resume: None,
                 causal_token: self.causal_token.clone(),
                 state_lineage: self.state_lineage.clone(),
                 grain_chain_id: self.grain_chain_id,
@@ -3077,7 +3287,7 @@ pub enum ExecutionHome {
     RustAsync(Box<dyn AsyncActorBody>),
     RustFuture(Box<AsyncFutureHome>),
     RustService(Box<dyn ServiceHomeObj>),
-    RustFiber(Box<dyn FiberCoroutine>),
+    RustFiber(Box<FiberHome>),
     RustThread(Box<ThreadHomeHandle>),
 }
 
@@ -3342,9 +3552,22 @@ impl Actor {
                 return true;
             }
             self.exec.cold_suspended.as_ref().is_some_and(|cold| {
-                cold.suspended_continuations
-                    .iter()
-                    .any(|sc| matches!(&sc.parked_home, ExecutionHome::Beam(beam) if holds(beam)))
+                cold.caller_frames.iter().any(|frame| match frame {
+                    ParkedActivation::Beam(b) => {
+                        let returns_to_caller = matches!(
+                            b.call_site.completion,
+                            homes::CallSiteCompletion::NextInsn { .. }
+                        );
+                        (returns_to_caller && b.call_site.caller_mod_id == mod_id)
+                            || dreamvm_core_code::CodeServer::frames_hold_mod_id(
+                                mod_id,
+                                returns_to_caller.then_some(b.beam.active_mod_id),
+                                &b.beam.call_frames,
+                                &b.beam.catch_frames,
+                            )
+                    }
+                    ParkedActivation::Native(_) => false,
+                })
             })
         }
         #[cfg(not(feature = "beam"))]
@@ -3720,21 +3943,21 @@ impl Actor {
     }
 
     /// The native kind and park state to publish for this actor, or `None` for a BEAM
-    /// process. A native home parked under a same-pid BEAM apply is still native.
+    /// process. A native home parked under a same-pid BEAM apply is still native, whereas
+    /// a BEAM process temporarily inside a native callback or reentrant BIF remains BEAM.
     #[must_use]
     pub fn native_state(&self) -> Option<(kernel::NativeKind, kernel::NativePending)> {
         use kernel::{NativeKind, NativePending};
-        let suspended = (self.hot.gates & gate_bits::SUSPENDED_CONT) != 0;
-        let home = if suspended {
-            &self
-                .exec
-                .cold_suspended
-                .as_ref()?
-                .suspended_continuations
-                .first()?
-                .parked_home
-        } else {
-            &self.exec.home
+        let root_frame = self
+            .exec
+            .cold_suspended
+            .as_ref()
+            .and_then(|c| c.caller_frames.first());
+        let (home, suspended) = match root_frame {
+            #[cfg(feature = "beam")]
+            Some(ParkedActivation::Beam(_)) => return None,
+            Some(ParkedActivation::Native(n)) => (&n.native, true),
+            None => (&self.exec.home, false),
         };
         let kind = match home {
             #[cfg(feature = "beam")]
@@ -3749,7 +3972,7 @@ impl Actor {
             NativePending::Trap
         } else if matches!(
             self.hot.status,
-            ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
+            ActorStatus::WaitingRecv | ActorStatus::WaitingTimer | ActorStatus::WaitingNative
         ) {
             NativePending::Await
         } else {
@@ -3878,8 +4101,74 @@ impl Actor {
 
     #[inline(always)]
     pub fn is_scheduler_pinned(&self) -> bool {
-        matches!(self.hot.home_tag, HomeTag::RustFiber)
+        (self.hot.gates & gate_bits::SUSPENDED_CONT) != 0
+            || matches!(self.hot.home_tag, HomeTag::RustFiber)
             || matches!(self.exec.home, ExecutionHome::RustFiber(_))
+    }
+
+    /// Whether this actor currently owns any in-flight `CallWaitEntry`s.
+    #[inline(always)]
+    #[must_use]
+    pub fn has_active_call_waits(&self) -> bool {
+        self.exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| !c.call_waits.is_empty())
+    }
+
+    /// Activation identifier of the currently active native frame, or `None` when running BEAM.
+    #[inline]
+    #[must_use]
+    pub fn active_activation_id(&self) -> Option<u64> {
+        match &self.exec.home {
+            #[cfg(feature = "beam")]
+            ExecutionHome::Beam(_) => None,
+            ExecutionHome::RustAsync(_) | ExecutionHome::RustService(_) => Some(0),
+            ExecutionHome::RustFuture(fh) => Some(fh.activation_id),
+            ExecutionHome::RustFiber(fib) => Some(fib.activation_id),
+            ExecutionHome::RustThread(th) => Some(th.bridge.activation_id),
+        }
+    }
+
+    /// Delivers a shard-managed `$gen_call` outcome to the target `FiberHome` activation.
+    pub fn deliver_fiber_call_outcome(&mut self, activation_id: u64, outcome: CallWaitOutcome) {
+        if let ExecutionHome::RustFiber(fib) = &mut self.exec.home
+            && fib.activation_id == activation_id
+        {
+            fib.call_outcome = Some(outcome);
+            return;
+        }
+        if let Some(cold) = self.exec.cold_suspended.as_mut() {
+            for frame in &mut cold.caller_frames {
+                match frame {
+                    ParkedActivation::Native(n)
+                        if n.activation_id == activation_id
+                            && matches!(n.native, ExecutionHome::RustFiber(_)) =>
+                    {
+                        if let ExecutionHome::RustFiber(fib) = &mut n.native {
+                            fib.call_outcome = Some(outcome);
+                        }
+                        return;
+                    }
+                    ParkedActivation::Native(_) => {}
+                    #[cfg(feature = "beam")]
+                    ParkedActivation::Beam(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Reclaims `self.exec.cold_suspended` back to `None` once all cold state is quiescent.
+    pub fn reclaim_cold_if_quiescent(&mut self) {
+        if self
+            .exec
+            .cold_suspended
+            .as_deref()
+            .is_some_and(ColdSuspendedState::is_quiescent)
+        {
+            self.exec.cold_suspended = None;
+            self.hot.cold_flag = 0;
+        }
     }
 
     #[inline(always)]
@@ -3965,9 +4254,9 @@ impl Actor {
                 beam.ic_table.fill(0);
             }
             if let Some(cold) = self.exec.cold_suspended.as_mut() {
-                for sc in &mut cold.suspended_continuations {
-                    if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
-                        beam.ic_table.fill(0);
+                for frame in &mut cold.caller_frames {
+                    if let ParkedActivation::Beam(b) = frame {
+                        b.beam.ic_table.fill(0);
                     }
                 }
             }
@@ -4045,13 +4334,15 @@ impl Actor {
 
         let cont_start = roots.len();
         if let Some(cold) = self.exec.cold_suspended.as_mut() {
-            for sc in &mut cold.suspended_continuations {
-                push_home_roots(&mut sc.parked_home, &mut roots);
+            for frame in &mut cold.caller_frames {
+                push_parked_activation_roots(frame, &mut roots);
+            }
+            if let Some(staged) = cold.staged_native_entry.as_ref() {
+                roots.extend_from_slice(&staged.call_site.orig_args);
             }
         }
         let cont_end = roots.len();
 
-        let cold_start = roots.len();
         let mut seq_label_slot: Option<usize> = None;
         let mut parked_slot: Option<usize> = None;
         let mut step_slot: Option<(usize, usize)> = None;
@@ -4062,13 +4353,6 @@ impl Actor {
                 // A token that arrived over distribution names a remote sender, a
                 // boxed external pid on this heap.
                 roots.push(tok.sender);
-            }
-            match cold.pending_fiber_outcome {
-                Some(crate::homes::BoundaryOutcome::Returned(w)) => roots.push(w),
-                Some(crate::homes::BoundaryOutcome::Caught { class, reason }) => {
-                    roots.extend([class, reason]);
-                }
-                None => {}
             }
             if let Some(parked) = cold.parked_bif.as_ref() {
                 parked_slot = Some(roots.len());
@@ -4098,21 +4382,19 @@ impl Actor {
         write_back_home_roots(&mut self.exec.home, &roots[..home_end], &mut cur);
         if let Some(cold) = self.exec.cold_suspended.as_mut() {
             let mut ccur = cont_start;
-            for sc in &mut cold.suspended_continuations {
-                write_back_home_roots(&mut sc.parked_home, &roots[..cont_end], &mut ccur);
+            for frame in &mut cold.caller_frames {
+                write_back_parked_activation_roots(frame, &roots[..cont_end], &mut ccur);
             }
-            let mut dcur = cold_start;
+            if let Some(staged) = cold.staged_native_entry.as_mut() {
+                let n = staged.call_site.orig_args.len();
+                staged
+                    .call_site
+                    .orig_args
+                    .copy_from_slice(&roots[ccur..ccur + n]);
+            }
             if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
                 tok.label = roots[slot_idx];
                 tok.sender = roots[slot_idx + 1];
-                dcur = slot_idx + 2;
-            }
-            match cold.pending_fiber_outcome.as_mut() {
-                Some(crate::homes::BoundaryOutcome::Returned(w)) => *w = roots[dcur],
-                Some(crate::homes::BoundaryOutcome::Caught { class, reason }) => {
-                    (*class, *reason) = (roots[dcur], roots[dcur + 1]);
-                }
-                None => {}
             }
             if let (Some(at), Some(parked)) = (parked_slot, cold.parked_bif.as_mut()) {
                 parked.write_back_roots(&roots[at..]);
@@ -4424,6 +4706,59 @@ impl Actor {
         true
     }
 
+    /// Wakes a specific native activation (`(pid, activation_id)`) without disturbing a
+    /// child `BeamHome`'s `active_timer` or clearing `parked_on_busy_port`.
+    pub fn wake_activation(&mut self, activation_id: u64, wheel: &mut LocalTimerWheel) -> bool {
+        if self.active_activation_id() == Some(activation_id) {
+            if self.exec.cold_suspended.as_ref().is_some_and(|c| {
+                c.parked_on_busy_port || c.parked_on_code_op || c.parked_on_internal_wait
+            }) {
+                self.cold_mut().active_wake_pending = true;
+                return false;
+            }
+            match self.hot.status {
+                ActorStatus::WaitingNative | ActorStatus::WaitingRecv => {
+                    self.hot.status = ActorStatus::Runnable;
+                    return true;
+                }
+                ActorStatus::WaitingTimer => {
+                    if self.hot.active_timer.is_some() {
+                        let _ = wheel.cancel(self.hot.active_timer);
+                        self.hot.active_timer = TimerToken::NONE;
+                    }
+                    self.hot.status = ActorStatus::Runnable;
+                    return true;
+                }
+                ActorStatus::Suspended => {
+                    if let Some(cold) = self.exec.cold_suspended.as_mut() {
+                        cold.suspend_prior_status = ActorStatus::Runnable;
+                        cold.suspend_timer_left = None;
+                    }
+                    return false;
+                }
+                ActorStatus::Runnable => {
+                    self.cold_mut().active_wake_pending = true;
+                    return false;
+                }
+                ActorStatus::Completed | ActorStatus::Faulted => return false,
+            }
+        }
+        if let Some(cold) = self.exec.cold_suspended.as_mut() {
+            for frame in &mut cold.caller_frames {
+                match frame {
+                    ParkedActivation::Native(n) if n.activation_id == activation_id => {
+                        n.wake_pending = true;
+                        break;
+                    }
+                    ParkedActivation::Native(_) => {}
+                    #[cfg(feature = "beam")]
+                    ParkedActivation::Beam(_) => {}
+                }
+            }
+        }
+        false
+    }
+
     /// A message arrived for a suspended process that was waiting in a receive: it
     /// resumes runnable, and a paused `after` timer no longer applies.
     #[cold]
@@ -4450,18 +4785,97 @@ impl Actor {
     }
 }
 
-fn push_home_roots(home: &mut ExecutionHome, roots: &mut Vec<RawWord>) {
+pub fn push_boundary_outcome_roots(outcome: &Option<BoundaryOutcome>, roots: &mut Vec<RawWord>) {
+    match outcome {
+        Some(BoundaryOutcome::Returned(w)) => roots.push(*w),
+        Some(BoundaryOutcome::Caught {
+            class,
+            reason,
+            stacktrace,
+        }) => roots.extend([*class, *reason, *stacktrace]),
+        None => {}
+    }
+}
+
+pub fn write_back_boundary_outcome_roots(
+    outcome: &mut Option<BoundaryOutcome>,
+    roots: &[RawWord],
+    cursor: &mut usize,
+) {
+    match outcome {
+        Some(BoundaryOutcome::Returned(w)) => {
+            *w = roots[*cursor];
+            *cursor += 1;
+        }
+        Some(BoundaryOutcome::Caught {
+            class,
+            reason,
+            stacktrace,
+        }) => {
+            *class = roots[*cursor];
+            *reason = roots[*cursor + 1];
+            *stacktrace = roots[*cursor + 2];
+            *cursor += 3;
+        }
+        None => {}
+    }
+}
+
+pub fn push_parked_activation_roots(frame: &mut ParkedActivation, roots: &mut Vec<RawWord>) {
+    match frame {
+        #[cfg(feature = "beam")]
+        ParkedActivation::Beam(b) => {
+            roots.extend_from_slice(&b.beam.saved_words);
+            roots.extend_from_slice(&b.call_site.orig_args);
+        }
+        ParkedActivation::Native(n) => {
+            push_home_roots(&mut n.native, roots);
+            push_boundary_outcome_roots(&n.pending_resume, roots);
+        }
+    }
+}
+
+pub fn write_back_parked_activation_roots(
+    frame: &mut ParkedActivation,
+    roots: &[RawWord],
+    cursor: &mut usize,
+) {
+    match frame {
+        #[cfg(feature = "beam")]
+        ParkedActivation::Beam(b) => {
+            let ns = b.beam.saved_words.len();
+            b.beam
+                .saved_words
+                .copy_from_slice(&roots[*cursor..*cursor + ns]);
+            *cursor += ns;
+            let na = b.call_site.orig_args.len();
+            b.call_site
+                .orig_args
+                .copy_from_slice(&roots[*cursor..*cursor + na]);
+            *cursor += na;
+        }
+        ParkedActivation::Native(n) => {
+            write_back_home_roots(&mut n.native, roots, cursor);
+            write_back_boundary_outcome_roots(&mut n.pending_resume, roots, cursor);
+        }
+    }
+}
+
+pub fn push_home_roots(home: &mut ExecutionHome, roots: &mut Vec<RawWord>) {
     match home {
         #[cfg(feature = "beam")]
         ExecutionHome::Beam(beam) => roots.extend_from_slice(&beam.saved_words),
         ExecutionHome::RustAsync(body) => roots.extend_from_slice(body.pinned_roots_mut()),
         ExecutionHome::RustFuture(fh) => roots.extend_from_slice(&fh.pinned_roots),
-        ExecutionHome::RustFiber(fib) => roots.extend_from_slice(fib.pinned_roots_mut()),
+        ExecutionHome::RustFiber(fib) => {
+            roots.extend_from_slice(fib.coro.pinned_roots_mut());
+            push_boundary_outcome_roots(&fib.pending_resume, roots);
+        }
         ExecutionHome::RustService(_) | ExecutionHome::RustThread(_) => {}
     }
 }
 
-fn write_back_home_roots(home: &mut ExecutionHome, roots: &[RawWord], cursor: &mut usize) {
+pub fn write_back_home_roots(home: &mut ExecutionHome, roots: &[RawWord], cursor: &mut usize) {
     match home {
         #[cfg(feature = "beam")]
         ExecutionHome::Beam(beam) => {
@@ -4483,10 +4897,11 @@ fn write_back_home_roots(home: &mut ExecutionHome, roots: &[RawWord], cursor: &m
             *cursor += n;
         }
         ExecutionHome::RustFiber(fib) => {
-            let slice = fib.pinned_roots_mut();
+            let slice = fib.coro.pinned_roots_mut();
             let n = slice.len();
             slice.copy_from_slice(&roots[*cursor..*cursor + n]);
             *cursor += n;
+            write_back_boundary_outcome_roots(&mut fib.pending_resume, roots, cursor);
         }
         ExecutionHome::RustService(_) | ExecutionHome::RustThread(_) => {}
     }

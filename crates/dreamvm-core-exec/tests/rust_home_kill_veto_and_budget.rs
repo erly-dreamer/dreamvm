@@ -50,7 +50,7 @@ struct ParkedFiberBody {
 
 impl FiberCoroutine for ParkedFiberBody {
     fn resume(&mut self, ctx: &mut FiberCtx<'_>) -> FiberStep {
-        if let Some(_msg) = ctx.next_message {
+        if let Some(_msg) = ctx.try_pop_message() {
             self.post_kill_resumed.store(true, Ordering::SeqCst);
             return FiberStep::Done(RawWord::small(888));
         }
@@ -221,7 +221,7 @@ struct BudgetMsgWorker {
 impl FiberCoroutine for BudgetMsgWorker {
     fn resume(&mut self, ctx: &mut FiberCtx<'_>) -> FiberStep {
         // Simulate 2 reductions per message step (1_000 messages = 2_000-reduction budget turn).
-        if let Some(w) = ctx.next_message {
+        if let Some(w) = ctx.try_pop_message() {
             let v = w.as_small().unwrap();
             assert_eq!(v, self.received as i64);
             self.sum += v;

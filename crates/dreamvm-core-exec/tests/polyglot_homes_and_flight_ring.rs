@@ -87,7 +87,7 @@ impl FiberCoroutine for RootedAccumulatorFiber {
                     let _garbage = (k, k + 1, k + 2).encode_to_owner(ctx.heap);
                 }
                 let _stats = ctx.heap.collect_minor(&mut self.roots, None);
-                // Invoke a real `.beam` function on our SAME `Pid` (`SuspendedContinuation`)!
+                // Invoke a real `.beam` function on our SAME `Pid` (`ActivationStack`)!
                 let (a, b): (i64, i64) = decode_from_owner(ctx.heap, self.roots[0]).unwrap();
                 self.stage = 2;
                 FiberStep::ApplyBeam {
@@ -95,14 +95,13 @@ impl FiberCoroutine for RootedAccumulatorFiber {
                     fun_name: "beam_self_and_calc".to_owned(),
                     args: vec![RawWord::small(a + b)],
                     catch_exceptions: false,
-                    unread: Vec::new(),
                 }
             }
             2 => {
                 if let Some(BoundaryOutcome::Returned(ret_w)) = ctx.apply_outcome {
                     let (called_pid, doubled): (RawWord, i64) =
                         decode_from_owner(ctx.heap, ret_w).unwrap();
-                    // Same-pid `SuspendedContinuation`: `self()` inside `.beam` MUST equal `ctx.self_pid`!
+                    // Same-pid `ActivationStack`: `self()` inside `.beam` MUST equal `ctx.self_pid`!
                     assert_eq!(called_pid, ctx.self_pid);
                     self.beam_sum = doubled;
                 }
@@ -177,16 +176,21 @@ beam_may_crash(X) ->
 
 %% Deliberately replies AFTER receiving an explicit `release_reply` trigger so the test can
 %% deterministically drop `PendingRequest` BEFORE the late alias reply is sent!
+reply({_To, [alias | Alias] = Tag}, Reply) when is_reference(Alias) ->
+    Alias ! {Tag, Reply};
+reply({To, Tag}, Reply) ->
+    To ! {Tag, Reply}.
+
 slow_gen_server_loop() ->
     receive
-        {'$gen_call', {_Client, AliasOrTag}, {slow_op, Val}} ->
+        {'$gen_call', From, {slow_op, Val}} ->
             receive
                 release_late_reply ->
-                    AliasOrTag ! {AliasOrTag, {late_reply_should_vanish, Val}}
+                    reply(From, {late_reply_should_vanish, Val})
             end,
             slow_gen_server_loop();
-        {'$gen_call', {_Client, AliasOrTag}, {fast_op, Val}} ->
-            AliasOrTag ! {AliasOrTag, {ok, Val + 500}},
+        {'$gen_call', From, {fast_op, Val}} ->
+            reply(From, {ok, Val + 500}),
             slow_gen_server_loop();
         stop ->
             ok
@@ -441,9 +445,9 @@ crash_receiver_loop(Rem) ->
                     vec![DetachedTerm::immediate(RawWord::small(0))],
                 )
                 .await;
-            let (err_class, err_reason) = caught.expect_err("expected caught zero_forbidden");
-            assert_eq!(err_class, RawWord::atom(ATOM_ERROR));
-            assert_eq!(err_reason.as_atom(), Some(atom_zero_err));
+            let exc = caught.expect_err("expected caught zero_forbidden");
+            assert_eq!(exc.class, RawWord::atom(ATOM_ERROR));
+            assert_eq!(exc.reason.as_atom(), Some(atom_zero_err));
 
             handle.send(
                 SentTo::Process(slow_srv),

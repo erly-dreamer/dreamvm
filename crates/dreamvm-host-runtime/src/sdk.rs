@@ -491,6 +491,8 @@ pub enum EvalError {
         class: ExceptionClass,
         /// The exact exception reason.
         reason: OwnedTerm,
+        /// Symbolic BEAM stacktrace (`[]` when none).
+        stacktrace: OwnedTerm,
     },
     /// Argument failed `BeamEncode`.
     #[error("argument encode error: {0}")]
@@ -3715,11 +3717,6 @@ struct TypedGenServerHome<S: TypedGenServer> {
     suspended: bool,
     /// What [`TypedGenServer::trap_exit`] answered once at start.
     trap_exit: bool,
-    /// Mail that arrived while suspended, then mail that arrived before it was
-    /// all handled after the resume, in arrival order.
-    deferred: VecDeque<DetachedTerm>,
-    /// Wakes this service for mail it deferred while suspended.
-    wake: crate::raw_gen_server::WakeMarker,
     /// The callback continuation waiting on a same-pid import.
     pending_import: Option<PendingTypedImport<S>>,
     /// The message that callback handles, for a stop's report.
@@ -3937,14 +3934,6 @@ fn reply_message(heap: &mut RegionOwner, tag: RawWord, reply: RawWord) -> Detach
 }
 
 impl<S: TypedGenServer> TypedGenServerHome<S> {
-    /// Once resumed with deferred mail left, wakes this process for the next
-    /// deferred message (`sys.erl` leaves it in the mailbox in order).
-    fn wake_for_deferred(&mut self) {
-        if !self.suspended && !self.deferred.is_empty() {
-            self.wake.send(&self.node.core.inner, self.raw_pid);
-        }
-    }
-
     /// Arms the receive timeout: its tick arrives after `after` unless a
     /// message comes first and cancels it.
     fn arm_timeout(&mut self, after: Duration) -> Result<(), String> {
@@ -4375,7 +4364,6 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             .filter(|&parent| parent != self_pid)
             .map(|parent| (parent, self.node.core.inner.atoms.intern("EXIT")));
         if self.suspended && !is_parent_exit(heap, msg, parent_exit) {
-            self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
             return ServiceTurnStep::YieldMore;
         }
         let timed_out = match self.timeout_tick(heap, msg) {
@@ -4758,6 +4746,21 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         .or_else(|| Some(format!("{det:?}")))
     }
 
+    fn accepts_message(&self, heap: &RegionOwner, msg: RawWord) -> bool {
+        if !self.suspended {
+            return true;
+        }
+        let inner = &self.node.core.inner;
+        let system = inner.atoms.intern("system");
+        let exit = inner.atoms.intern("EXIT");
+        let parent = self
+            .trap_exit
+            .then_some(self.parent)
+            .flatten()
+            .filter(|&p| p != self.raw_pid);
+        dreamvm_core_actor::is_sys_or_parent_exit_word(heap, msg, parent, system, exit)
+    }
+
     fn take_flushed_monitors(&mut self) -> Vec<u64> {
         self.monitors.take_flushed()
     }
@@ -4778,27 +4781,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     ) -> ServiceTurnStep {
         let owner = self.owner.clone();
         dreamvm_resources::core_resource::with_core_resource_owner(owner, || {
-            let wake = self.wake.take(heap, &self.node.core.inner.atoms, msg);
-            // After `sys:resume`, mail deferred while suspended runs first, one
-            // message per step, ahead of mail that arrived since.
-            let step = if self.suspended || self.deferred.is_empty() {
-                if wake {
-                    ServiceTurnStep::YieldMore
-                } else {
-                    self.step_one(self_pid, msg, atom_gen_call, atom_gen_cast, heap)
-                }
-            } else {
-                if !wake {
-                    self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
-                }
-                let oldest = self
-                    .deferred
-                    .pop_front()
-                    .expect("deferred mail is not empty")
-                    .materialize_into(heap);
-                self.step_one(self_pid, oldest, atom_gen_call, atom_gen_cast, heap)
-            };
-            self.wake_for_deferred();
+            let step = self.step_one(self_pid, msg, atom_gen_call, atom_gen_cast, heap);
             self.sent.flush(outbound, alias_outbound);
             step
         })
@@ -4890,7 +4873,6 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 Handled::Detached,
             );
             let step = self.finish_turn(service, result, heap, self_pid, &handled);
-            self.wake_for_deferred();
             self.sent.flush(outbound, alias_outbound);
             step
         })
@@ -5478,8 +5460,6 @@ where
                     parent,
                     suspended: false,
                     trap_exit,
-                    deferred: VecDeque::new(),
-                    wake: crate::raw_gen_server::WakeMarker::new(),
                     sent: crate::raw_gen_server::TurnSends::default(),
                     sensitive_hint: false,
                     inspect_fn: None,
@@ -5594,8 +5574,6 @@ where
             parent,
             suspended: false,
             trap_exit: S::trap_exit(),
-            deferred: VecDeque::new(),
-            wake: crate::raw_gen_server::WakeMarker::new(),
             sent: crate::raw_gen_server::TurnSends::default(),
             sensitive_hint: false,
             inspect_fn,
@@ -5956,6 +5934,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
     };
     let atom_gen_call = inner.atoms.intern("$gen_call");
     let atom_gen_cast = inner.atoms.intern("$gen_cast");
+    let atom_system = inner.atoms.intern("system");
     let atom_exit = inner.atoms.intern("EXIT");
     static ATOM_ALIAS_KEY: dreamvm_nif::core_codec::CachedAtomKey =
         dreamvm_nif::core_codec::CachedAtomKey::new("alias");
@@ -5967,14 +5946,15 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
 
     let mut state = SerializedState::new(initial_service, hibernation);
     let mut suspended = false;
-    let mut deferred_msgs: VecDeque<DetachedTerm> = VecDeque::new();
     let mut timeout_deadline: Option<(Duration, Instant)> = None;
 
     loop {
-        let wait_ev = if !suspended && let Some(det) = deferred_msgs.pop_front() {
-            WaitEvent::Msg(det)
-        } else if suspended {
-            WaitEvent::Msg(core_ctx.recv_raw().await)
+        let wait_ev = if suspended {
+            WaitEvent::Msg(
+                core_ctx
+                    .recv_sys_or_parent_exit(parent_exit.map(|(p, _)| p), atom_system, atom_exit)
+                    .await,
+            )
         } else {
             if state.idle_wait() == Some(Duration::ZERO) {
                 state.hibernate_now();
@@ -6231,7 +6211,6 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
         }
 
         if suspended && !is_parent_exit(&heap, msg, parent_exit) {
-            deferred_msgs.push_back(msg_det);
             continue;
         }
         timeout_deadline = None;
@@ -10666,6 +10645,7 @@ impl Node {
             .map_err(|_| EvalError::Raised {
                 class: ExceptionClass::Error,
                 reason: OwnedTerm::from_atom(Atom::known("badfile")),
+                stacktrace: OwnedTerm::nil(),
             })?;
         let name_id = code_mod.name_atom;
         let mod_name = self
@@ -10714,6 +10694,7 @@ impl Node {
             return Err(EvalError::Raised {
                 class: ExceptionClass::Error,
                 reason: OwnedTerm::from_atom(Atom::known(reason)),
+                stacktrace: OwnedTerm::nil(),
             });
         }
         Ok(Atom::from_utf8(mod_name.as_bytes()).unwrap_or_else(|_| Atom::known("ok")))
@@ -11640,9 +11621,11 @@ fn map_eval_to_import_error(
             arity: registration.arity,
         },
         EvalError::Timeout => ImportError::Timeout,
-        EvalError::Raised { class, reason } => {
-            ImportError::Raised(BeamException::new(class, reason))
-        }
+        EvalError::Raised {
+            class,
+            reason,
+            stacktrace,
+        } => ImportError::Raised(BeamException::with_stacktrace(class, reason, stacktrace)),
         EvalError::Encode(e) => ImportError::Encode(e),
         EvalError::Decode { error, .. } => ImportError::Decode(error),
         EvalError::ResultDecode(f) => ImportError::ResultDecode(f),

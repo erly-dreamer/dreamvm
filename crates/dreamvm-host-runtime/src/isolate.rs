@@ -2435,7 +2435,9 @@ impl VmIsolate {
                     let pid_str = format!("<0.{slot_idx}.0>");
                     let state = match actor.hot.status {
                         ActorStatus::Runnable => "Scheduled",
-                        ActorStatus::WaitingRecv | ActorStatus::WaitingTimer => "Waiting",
+                        ActorStatus::WaitingRecv
+                        | ActorStatus::WaitingTimer
+                        | ActorStatus::WaitingNative => "Waiting",
                         ActorStatus::Suspended => "Suspended",
                         ActorStatus::Completed | ActorStatus::Faulted => "Exiting",
                     }

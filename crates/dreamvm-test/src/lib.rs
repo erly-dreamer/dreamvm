@@ -1733,7 +1733,7 @@ pub fn replay(
                 DEFAULT_CALL_TIMEOUT,
             ) {
                 Ok(value) => harness::ExecOutcome::Value(owned_to_etf_term(&value)?),
-                Err(EvalError::Raised { class, reason }) => harness::ExecOutcome::Exception {
+                Err(EvalError::Raised { class, reason, .. }) => harness::ExecOutcome::Exception {
                     class: class.as_str().to_owned(),
                     reason: owned_to_etf_term(&reason)?,
                 },

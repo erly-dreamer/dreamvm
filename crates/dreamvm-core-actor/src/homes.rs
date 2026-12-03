@@ -403,14 +403,37 @@ impl FlatMapFieldCache {
 }
 
 // ============================================================================
-// 2. Same-Pid `SuspendedContinuation` (`apply` / `apply_caught`)
+// 2. Unified Cross-Language `ActivationStack` & `CallWait` (`apply` / `#[bif]`)
 // ============================================================================
 
-/// Result delivered back to a suspended Rust home when its same-pid `.beam` call completes.
+/// Maximum nested cross-language activation depth (`BEAM <-> Native`) on one `Actor`.
+pub const MAX_ACTIVATION_DEPTH: usize = 64;
+
+static NEXT_ACTIVATION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a non-zero monotonic activation identifier for a native execution frame.
+#[inline]
+pub fn alloc_activation_id() -> u64 {
+    NEXT_ACTIVATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Result delivered back to a suspended Rust activation when its same-pid `.beam` call completes.
 #[derive(Clone, Debug)]
 pub enum BoundaryOutcome {
     Returned(RawWord),
-    Caught { class: RawWord, reason: RawWord },
+    Caught {
+        class: RawWord,
+        reason: RawWord,
+        stacktrace: RawWord,
+    },
+}
+
+/// Detached caught BEAM exception preserving class, reason, and symbolic `X2` stacktrace.
+#[derive(Clone, Debug)]
+pub struct CaughtBeamException {
+    pub class: RawWord,
+    pub reason: DetachedTerm,
+    pub stacktrace: DetachedTerm,
 }
 
 /// Request from a Rust home to invoke a `.beam` `M:F(Args)` on the **exact same `Pid`**.
@@ -422,25 +445,104 @@ pub struct BeamApplyRequest {
     pub catch_exceptions: bool,
 }
 
-/// Parked Rust home frame stored in `ColdSuspendedState` (`gate_bits::SUSPENDED_CONT`)
-/// while `.beam` frames execute on top of the same `Actor` `Pid`.
-pub struct SuspendedContinuation {
-    pub parked_home_tag: HomeTag,
-    pub parked_home: ExecutionHome,
-    pub catch_exceptions: bool,
+/// How a parked `BeamHome` resumes once its child native activation returns normally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallSiteCompletion {
+    NextInsn { ret_pc: u32 },
+    TailReturn,
 }
 
-/// Trap payload signaling `SchedulerShard` to park the active `BeamHome` and enter a
-/// same-pid async Captured Rust Fun (`node.fun_async`).
-pub const ASYNC_NATIVE_FUN_TRAP_PAYLOAD: u64 = 0xD3EA_AF00_0000_0001;
+/// Call-site origin kind governing fresh native-error `[M, F, Args, Info]` stacktrace framing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeCallSiteKind {
+    ExportBif {
+        error_info_module: Option<&'static str>,
+    },
+    PrivateNifStub,
+    CapturedFun,
+}
 
-/// Outcome written by an async Captured Rust Fun before its `AsyncFutureHome` completes.
+/// Committed BEAM call-site metadata saved when entering a same-pid native activation.
+pub struct CommittedCallSite {
+    pub callee_mfa: (u32, u32, u8),
+    pub caller_mod_id: u32,
+    pub call_pc: u32,
+    pub completion: CallSiteCompletion,
+    pub site_kind: NativeCallSiteKind,
+    /// GC-rooted raw argument words for fresh native-origin `[M, F, Args, Info]` frames.
+    pub orig_args: dreamvm_core_heap::ProcWordVec,
+}
+
+/// Saved `(session, call_time_current, call_memory_current)` cursor state for a parked
+/// `BeamHome`, preventing native or child `apply` time/allocations from being charged to
+/// the parent MFA.
+pub type SavedProfileCurrent = (Option<i64>, Option<(u32, u32, u8)>, Option<(u32, u32, u8)>);
+
+/// Parked `BeamHome` caller frame on [`crate::ColdSuspendedState::caller_frames`].
+#[cfg(feature = "beam")]
+pub struct ParkedBeamActivation {
+    pub beam: crate::BeamHome,
+    /// Moved via `mem::take` so child BEAM activations starting at `call_depth == 0`
+    /// never collide with outer `return_from` / `exception_from` / `Profile` hooks.
+    pub return_trace_frames: Vec<crate::ReturnTraceHook, crate::OriginAlloc<crate::Processes>>,
+    /// Saved `call_time` / `call_memory` active MFAs settled before entering the native frame.
+    pub saved_profile_currents: Vec<SavedProfileCurrent, crate::OriginAlloc<crate::Processes>>,
+    pub call_site: CommittedCallSite,
+    /// Optional completion slot written by an async/reentrant native callee before completing.
+    pub outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
+}
+
+/// Parked native (`Async`, `Fiber`, `Thread`, `Service`) caller frame on
+/// [`crate::ColdSuspendedState::caller_frames`].
+pub struct ParkedNativeActivation {
+    pub activation_id: u64,
+    pub home_tag: HomeTag,
+    pub native: ExecutionHome,
+    pub mfa: (u32, u32, u8),
+    pub boundary_kind: crate::BoundaryKind,
+    pub suppress_in_beam_trace: bool,
+    pub wake_pending: bool,
+    pub catch_beam_exceptions: bool,
+    /// Owned child return or symbolic `X2` exception awaiting consumption on the
+    /// native activation's next turn (traced by `Actor::with_all_roots` & `GcRoots`).
+    pub pending_resume: Option<BoundaryOutcome>,
+}
+
+impl ParkedNativeActivation {
+    #[inline]
+    #[must_use]
+    pub const fn boundary_marker(&self) -> crate::BoundaryMarker {
+        crate::BoundaryMarker {
+            mod_atom: self.mfa.0,
+            fun_atom: self.mfa.1,
+            arity: self.mfa.2,
+            kind: self.boundary_kind,
+            home_tag: self.home_tag as u8,
+            suppress_in_beam_trace: self.suppress_in_beam_trace,
+            _pad: [0; 4],
+        }
+    }
+}
+
+/// One parked caller frame on [`crate::ColdSuspendedState::caller_frames`].
+pub enum ParkedActivation {
+    #[cfg(feature = "beam")]
+    Beam(ParkedBeamActivation),
+    Native(ParkedNativeActivation),
+}
+
+/// Outcome written by a same-pid native activation (`Node::fun_async` or reentrant `#[bif]`)
+/// before returning to its parked `BeamHome` caller.
 #[derive(Clone, Debug)]
 pub enum AsyncFunOutcome {
     Returned(crate::DetachedTerm),
     Raised {
         class_atom: u32,
         reason: crate::DetachedTerm,
+        /// Present when rethrowing a caught `BeamRaised` (`X2` preserved verbatim);
+        /// `None` when raising a fresh native-origin exception or panic.
+        stacktrace: Option<crate::DetachedTerm>,
+        error_info_module: Option<&'static str>,
     },
 }
 
@@ -454,42 +556,28 @@ pub type BoxedAsyncFunFactory = Box<
         + Send,
 >;
 
-/// Staged async `NativeCallable` invocation waiting for `SchedulerShard` to swap `BeamHome` -> `RustFuture`.
-pub struct PendingAsyncFunStart {
-    pub factory: BoxedAsyncFunFactory,
-    pub mod_atom: u32,
-    pub fun_atom: u32,
-    pub arity: u8,
-    pub is_tail: bool,
-    pub tail_dealloc: Option<usize>,
-    pub call_pc: u32,
+/// Native execution home payload staged during a BEAM turn and committed on `SchedulerShard`
+/// strictly after engine register/frame writeback completes.
+pub enum NativeEntryPayload {
+    AsyncFun {
+        factory: BoxedAsyncFunFactory,
+    },
+    ReadyHome {
+        home_tag: HomeTag,
+        home: ExecutionHome,
+        outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
+    },
 }
 
-/// Return metadata saved when a `BeamHome` suspends into a same-pid async `NativeCallable`.
-pub struct AsyncFunBeamFrame {
-    pub outcome_slot: Arc<Mutex<Option<AsyncFunOutcome>>>,
-    pub is_tail: bool,
-    pub tail_dealloc: Option<usize>,
-    pub call_pc: u32,
-}
-
-/// Resumption action executed on `BeamHome` when its same-pid async `NativeCallable` finishes.
-pub enum AsyncFunResume {
-    Returned {
-        val: crate::DetachedTerm,
-        is_tail: bool,
-        tail_dealloc: Option<usize>,
-        call_pc: u32,
-    },
-    Raised {
-        class_atom: u32,
-        reason: crate::DetachedTerm,
-        call_pc: u32,
-    },
+/// Turn-context staged transition from `BeamHome` into a same-pid native activation,
+/// committed on `SchedulerShard` when the turn exits with [`crate::TurnKind::EnterNative`].
+pub struct StagedNativeEntry {
+    pub call_site: CommittedCallSite,
+    pub payload: NativeEntryPayload,
 }
 
 // ============================================================================
-// 3. Home 1 — `AsyncFutureHome` + Drop-Safe `PendingRequest` (`RequestCancelCell`)
+// 3. Home 1 — `AsyncFutureHome` + Demand-Driven `RecvDemand` + `CallWait`
 // ============================================================================
 
 const REQ_STATE_QUEUED: u8 = 0;
@@ -504,12 +592,70 @@ pub struct RetiredRequest {
     pub target_pid: RawWord,
 }
 
+/// Error outcome of a shard-managed `$gen_call` (`CallWaitEntry`).
+#[derive(Clone, Debug)]
+pub enum CallWaitErr {
+    Down(DetachedTerm),
+    Timeout,
+}
+
+/// Outcome delivered to a [`CallWaitSink`] when a shard-owned `CallWaitEntry` retires.
+#[derive(Clone, Debug)]
+pub enum CallWaitOutcome {
+    Reply(DetachedTerm),
+    Down(DetachedTerm),
+    Timeout,
+}
+
+/// Destination sink notified when a shard-owned [`CallWaitEntry`] completes or times out.
+pub enum CallWaitSink {
+    Async(Arc<RequestCancelCell>),
+    Fiber { activation_id: u64 },
+    Thread(Arc<ThreadBridge>),
+}
+
+/// Shard-owned pre-mailbox `$gen_call` waiter stored in [`crate::ColdSuspendedState::call_waits`].
+pub struct CallWaitEntry {
+    pub seq: u32,
+    pub atom_alias: u32,
+    pub alias_ref: u64,
+    pub mon_ref: u64,
+    pub target_pid: RawWord,
+    pub activation_id: u64,
+    pub timer_token: crate::TimerToken,
+    pub sink: CallWaitSink,
+}
+
+impl CallWaitEntry {
+    pub fn deliver(self, outcome: CallWaitOutcome, actor: &mut crate::Actor) {
+        match self.sink {
+            CallWaitSink::Async(cell) => match outcome {
+                CallWaitOutcome::Reply(val) => {
+                    let _ = cell.complete_ok(val);
+                }
+                CallWaitOutcome::Down(reason) => {
+                    let _ = cell.complete_down(reason);
+                }
+                CallWaitOutcome::Timeout => {
+                    let _ = cell.complete_timeout();
+                }
+            },
+            CallWaitSink::Fiber { activation_id } => {
+                actor.deliver_fiber_call_outcome(activation_id, outcome);
+            }
+            CallWaitSink::Thread(bridge) => {
+                bridge.push_call_outcome(outcome);
+            }
+        }
+    }
+}
+
 pub struct RequestCancelCell {
     state: AtomicU8,
     pub alias_ref: u64,
     pub mon_ref: u64,
     pub target_pid: RawWord,
-    reply_slot: Mutex<Option<Result<DetachedTerm, DetachedTerm>>>,
+    reply_slot: Mutex<Option<Result<DetachedTerm, CallWaitErr>>>,
     retired_sink: Arc<Mutex<Vec<RetiredRequest>>>,
     external_poke: Option<Waker>,
 }
@@ -517,7 +663,7 @@ pub struct RequestCancelCell {
 impl RequestCancelCell {
     /// Transitions a queued `StartCall` to `ACTIVE`. Returns `false` if the
     /// `PendingRequest` was already dropped before the driver admitted it.
-    pub(crate) fn try_activate(&self) -> bool {
+    pub fn try_activate(&self) -> bool {
         self.state
             .compare_exchange(
                 REQ_STATE_QUEUED,
@@ -539,7 +685,13 @@ impl RequestCancelCell {
             )
             .is_ok()
         {
-            *self.reply_slot.lock().unwrap() = Some(Ok(val));
+            *self
+                .reply_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Ok(val));
+            if let Some(poke) = &self.external_poke {
+                poke.wake_by_ref();
+            }
             true
         } else {
             false
@@ -557,7 +709,37 @@ impl RequestCancelCell {
             )
             .is_ok()
         {
-            *self.reply_slot.lock().unwrap() = Some(Err(reason));
+            *self
+                .reply_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Err(CallWaitErr::Down(reason)));
+            if let Some(poke) = &self.external_poke {
+                poke.wake_by_ref();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn complete_timeout(&self) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                REQ_STATE_ACTIVE,
+                REQ_STATE_COMPLETED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            *self
+                .reply_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Err(CallWaitErr::Timeout));
+            if let Some(poke) = &self.external_poke {
+                poke.wake_by_ref();
+            }
             true
         } else {
             false
@@ -576,10 +758,16 @@ pub struct PendingRequest {
 }
 
 impl Future for PendingRequest {
-    type Output = Result<DetachedTerm, DetachedTerm>;
+    type Output = Result<DetachedTerm, CallWaitErr>;
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(res) = self.cell.reply_slot.lock().unwrap().take() {
+        if let Some(res) = self
+            .cell
+            .reply_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             Poll::Ready(res)
         } else {
             Poll::Pending
@@ -618,11 +806,15 @@ impl Drop for PendingRequest {
                         )
                         .is_ok()
                     {
-                        self.cell.retired_sink.lock().unwrap().push(RetiredRequest {
-                            alias_ref: self.cell.alias_ref,
-                            mon_ref: self.cell.mon_ref,
-                            target_pid: self.cell.target_pid,
-                        });
+                        self.cell
+                            .retired_sink
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(RetiredRequest {
+                                alias_ref: self.cell.alias_ref,
+                                mon_ref: self.cell.mon_ref,
+                                target_pid: self.cell.target_pid,
+                            });
                         if let Some(poke) = &self.cell.external_poke {
                             poke.wake_by_ref();
                         }
@@ -635,12 +827,13 @@ impl Drop for PendingRequest {
     }
 }
 
-/// Wakes an async home's actor: an outside waker (a Tokio timer or I/O
-/// readiness) asks the actor's scheduler to poll the future again.
+/// Wakes a specific native activation (`(pid, activation_id)`) without clobbering
+/// outer/inner BEAM timers or `parked_on_busy_port`.
 struct AsyncTaskWaker {
     dir: Arc<crate::kernel::PidSlotDirectory>,
     /// The actor's pid word; it follows [`AsyncFutureHome::set_pid`].
     pid: AtomicU64,
+    activation_id: u64,
 }
 
 impl Wake for AsyncTaskWaker {
@@ -651,7 +844,9 @@ impl Wake for AsyncTaskWaker {
     fn wake_by_ref(self: &Arc<Self>) {
         let _ = self.dir.send_signal(
             RawWord(self.pid.load(Ordering::Acquire)),
-            crate::kernel::SignalEnvelope::PollHome,
+            crate::kernel::SignalEnvelope::WakeActivation {
+                activation_id: self.activation_id,
+            },
         );
     }
 }
@@ -692,6 +887,67 @@ pub enum ProcessEffect {
     },
 }
 
+/// Demand filter registered by an active receive future on [`AsyncFutureHome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecvFilter {
+    /// Matches any unread mailbox message in FIFO order.
+    Any,
+    /// Matches only OTP `{system, From, Req}` or `{'EXIT', Parent, Reason}` while `sys:suspend` is active.
+    SysOrParentExit {
+        parent: Option<RawWord>,
+        atom_system: u32,
+        atom_exit: u32,
+    },
+}
+
+impl RecvFilter {
+    #[inline]
+    pub fn matches(self, heap: &RegionOwner, msg: RawWord) -> bool {
+        match self {
+            Self::Any => true,
+            Self::SysOrParentExit {
+                parent,
+                atom_system,
+                atom_exit,
+            } => is_sys_or_parent_exit_word(heap, msg, parent, atom_system, atom_exit),
+        }
+    }
+}
+
+/// Returns `true` when `msg` is `{system, {_, _}, _}` or `{'EXIT', Parent, _}`.
+pub fn is_sys_or_parent_exit_word(
+    heap: &RegionOwner,
+    msg: RawWord,
+    parent: Option<RawWord>,
+    atom_system: u32,
+    atom_exit: u32,
+) -> bool {
+    if msg.tag() != TAG_TUPLE {
+        return false;
+    }
+    heap.with_turn_read(msg, |read, bw| {
+        let s = read.space_slice(msg.0);
+        let idx = msg.ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 3 {
+            return Some(false);
+        }
+        let tag_atom = s.get(idx + 1)?.as_atom()?;
+        if tag_atom == atom_system {
+            let from_bw = read.tuple_element_1based(bw, 2)?;
+            return Some(read.tuple_element_1based(from_bw, 2).is_some());
+        }
+        if let Some(p) = parent
+            && tag_atom == atom_exit
+        {
+            return Some(s.get(idx + 2) == Some(&p));
+        }
+        Some(false)
+    })
+    .flatten()
+    .unwrap_or(false)
+}
+
 pub enum AsyncDriverCommand {
     /// A message to `to`: a pid, or the process a registered name named.
     Send {
@@ -707,6 +963,7 @@ pub enum AsyncDriverCommand {
     StartCall {
         target: RawWord,
         req_payload: DetachedTerm,
+        timeout_ms: Option<u64>,
         cell: Arc<RequestCancelCell>,
     },
     ApplyBeam {
@@ -724,11 +981,29 @@ pub enum AsyncDriverCommand {
     },
 }
 
+/// Turn-scoped actor mailbox + heap lent into `AsyncSharedMailbox` ONLY while
+/// `AsyncFutureHome::poll_future_with_mailbox` runs on the owning scheduler shard,
+/// enabling zero-eager-drain synchronous `try_recv` and single-dequeue `AsyncRecv::poll`
+/// in 100% `#![forbid(unsafe_code)]` Rust.
+struct TurnMailboxCustody {
+    mailbox: crate::MailboxQueue,
+    heap: RegionOwner,
+    msg_head: u32,
+    save_cursor: u32,
+    popped_traces: Vec<(RawWord, crate::MessageCausalToken)>,
+}
+
 struct AsyncSharedMailbox {
     self_pid: RawWord,
     commands: VecDeque<AsyncDriverCommand>,
-    inbound_msgs: VecDeque<DetachedTerm>,
-    waiting_for_msg: bool,
+    turn_custody: Option<TurnMailboxCustody>,
+    recv_next: u64,
+    recv_demands: Vec<(u64, RecvFilter)>,
+    external_ready_ids: Vec<u64>,
+    external_mailbox_empty: bool,
+    external_try_pop_filter: Option<RecvFilter>,
+    external_try_pop_done: bool,
+    external_try_pop_result: Option<DetachedTerm>,
     sleeps: SleepRequests,
     /// Next monotonic ID assigned to a same-pid [`ApplyBeam`] future.
     apply_next: u64,
@@ -745,6 +1020,12 @@ struct AsyncSharedMailbox {
     /// Completed [`AsyncHandle::pdict`] results by sequence; an abandoned
     /// future's entry stays until the actor ends.
     pdict_results: Vec<(u64, Option<DetachedTerm>)>,
+    /// Tracks an unsatisfied `AsyncRecv::poll` from the current turn even if a
+    /// `poll_fn` wrapper dropped the temporary `AsyncRecv` before returning `Pending`.
+    turn_unsatisfied_recv: Option<RecvFilter>,
+    /// `Arc::strong_count(&waker_state)` recorded if the last `AsyncRecv` dropped in-turn,
+    /// allowing detection of a subsequent external future cloning `cx.waker()`.
+    turn_waker_count_at_recv_drop: Option<usize>,
     /// Set when the body runs on a caller's executor rather than the scheduler.
     external: Option<ExternalSide>,
 }
@@ -766,6 +1047,8 @@ struct ExternalSide {
     waker: Option<Waker>,
     /// Schedules a turn so the driver drains newly queued commands.
     poke: Waker,
+    /// Synchronizes synchronous `try_recv()` calls made from an external host executor.
+    try_pop_cvar: Arc<Condvar>,
     /// The body returned; the scheduler-side future completes.
     finished: bool,
     /// The actor is gone; the body can no longer use its process.
@@ -782,7 +1065,14 @@ pub struct AsyncHandle {
 
 impl AsyncHandle {
     pub fn self_pid(&self) -> RawWord {
-        self.inner.lock().unwrap().self_pid
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .self_pid
+    }
+
+    pub fn activation_id(&self) -> u64 {
+        self.waker_state.activation_id
     }
 
     /// Queues `command` for the driver; an external home also asks for a turn.
@@ -794,7 +1084,7 @@ impl AsyncHandle {
     /// a turn so its driver sees the change.
     fn update_and_poke(&self, update: impl FnOnce(&mut AsyncSharedMailbox)) {
         let poke = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             update(&mut g);
             g.external.as_ref().map(|side| side.poke.clone())
         };
@@ -818,7 +1108,13 @@ impl AsyncHandle {
     /// Registers the caller's waker on an external home; the next scheduler
     /// turn of this home, or its termination, wakes it.
     pub fn set_external_waker(&self, waker: &Waker) {
-        if let Some(side) = self.inner.lock().unwrap().external.as_mut() {
+        if let Some(side) = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .external
+            .as_mut()
+        {
             side.waker = Some(waker.clone());
         }
     }
@@ -827,7 +1123,7 @@ impl AsyncHandle {
     pub fn is_closed(&self) -> bool {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .external
             .as_ref()
             .is_some_and(|side| side.closed)
@@ -836,31 +1132,117 @@ impl AsyncHandle {
     /// Ends an external home normally once its body has returned. Commands
     /// queued before it still run first.
     pub fn finish(&self) {
-        let poke = self.inner.lock().unwrap().external.as_mut().map(|side| {
-            side.finished = true;
-            side.poke.clone()
-        });
+        let poke = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .external
+            .as_mut()
+            .map(|side| {
+                side.finished = true;
+                side.poke.clone()
+            });
         if let Some(poke) = poke {
             poke.wake();
         }
     }
 
-    /// The next mailbox message already delivered to this home, without waiting.
+    /// Pops the next unread message directly from `Actor::mailbox` without waiting.
     pub fn try_recv(&self) -> Option<DetachedTerm> {
-        self.inner.lock().unwrap().inbound_msgs.pop_front()
+        self.try_recv_filtered(RecvFilter::Any)
     }
 
-    pub fn recv(&self) -> impl Future<Output = DetachedTerm> + '_ {
-        core::future::poll_fn(|_cx| {
-            let mut g = self.inner.lock().unwrap();
-            if let Some(msg) = g.inbound_msgs.pop_front() {
-                g.waiting_for_msg = false;
-                Poll::Ready(msg)
-            } else {
-                g.waiting_for_msg = true;
-                Poll::Pending
+    fn try_recv_filtered(&self, filter: RecvFilter) -> Option<DetachedTerm> {
+        let (poke, cvar, pid) = {
+            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(custody) = g.turn_custody.as_mut() {
+                let heap_ref = &custody.heap;
+                let (msg, ctok) = custody.mailbox.pop_matching_with_causal(
+                    &mut custody.msg_head,
+                    &mut custody.save_cursor,
+                    |w| filter.matches(heap_ref, w),
+                )?;
+                custody.popped_traces.push((msg, ctok));
+                return Some(DetachedTerm::from_owner(&mut custody.heap, msg));
             }
+            let pid = g.self_pid;
+            let side = g.external.as_ref()?;
+            if side.closed {
+                return None;
+            }
+            let slot = self.waker_state.dir.slot_for_pid(pid)?;
+            let (sched_id, _, _) = pid.as_pid()?;
+            let worker_live = self
+                .waker_state
+                .dir
+                .shards
+                .get(sched_id as usize)
+                .is_some_and(|sh| sh.is_worker_started());
+            let bits = slot.proc_flags_bits.load(Ordering::Acquire);
+            if !worker_live
+                || !self.waker_state.dir.is_alive(pid)
+                || (bits & crate::PROC_FLAG_SUSPENDED) != 0
+                || (g.external_mailbox_empty
+                    && slot.msg_queue_len.load(Ordering::Acquire) == 0
+                    && !slot.has_pending_signals()
+                    && !slot.is_folding_signals())
+            {
+                return None;
+            }
+            let pair = (side.poke.clone(), Arc::clone(&side.try_pop_cvar), pid);
+            g.external_try_pop_filter = Some(filter);
+            g.external_try_pop_done = false;
+            g.external_try_pop_result = None;
+            pair
+        };
+        poke.wake();
+        let slot = self.waker_state.dir.slot_for_pid(pid);
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        while !g.external_try_pop_done
+            && !g.external.as_ref().is_some_and(|side| side.closed)
+            && self.waker_state.dir.is_alive(pid)
+            && slot.as_ref().is_some_and(|s| {
+                (s.proc_flags_bits.load(Ordering::Acquire) & crate::PROC_FLAG_SUSPENDED) == 0
+            })
+        {
+            g = cvar
+                .wait_timeout(g, Duration::from_millis(2))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        g.external_try_pop_filter = None;
+        g.external_try_pop_done = false;
+        g.external_try_pop_result.take()
+    }
+
+    /// Awaits the next unread mailbox message via explicit `RecvDemand` (dropped futures
+    /// disarm demand without popping).
+    pub fn recv(&self) -> AsyncRecv<'_> {
+        self.recv_filtered(RecvFilter::Any)
+    }
+
+    /// Awaits only OTP `{system, From, Req}` or `{'EXIT', Parent, Reason}` messages while
+    /// `sys:suspend` is active, leaving all other mailbox messages untouched in FIFO order.
+    pub fn recv_sys_or_parent_exit(
+        &self,
+        parent: Option<RawWord>,
+        atom_system: u32,
+        atom_exit: u32,
+    ) -> AsyncRecv<'_> {
+        self.recv_filtered(RecvFilter::SysOrParentExit {
+            parent,
+            atom_system,
+            atom_exit,
         })
+    }
+
+    pub fn recv_filtered(&self, filter: RecvFilter) -> AsyncRecv<'_> {
+        AsyncRecv {
+            handle: self,
+            filter,
+            id: None,
+            finished: false,
+        }
     }
 
     /// Waits `delay_ms` on the scheduler's timer wheel. Each sleep is timed
@@ -874,11 +1256,21 @@ impl AsyncHandle {
         }
     }
 
-    /// Starts an OTP `$gen_call` (`{'$gen_call', {self(), AliasRef}, req}`) backed by a
-    /// Drop-safe `PendingRequest` (`monitor` + one-shot `alias`).
+    /// Starts an OTP `$gen_call` (`{'$gen_call', {self(), [alias | AliasRef]}, req}`)
+    /// backed by a shard-owned `CallWaitEntry` (`monitor` + one-shot `alias`).
     pub fn call_gen_server(&self, target: RawWord, req_payload: DetachedTerm) -> PendingRequest {
+        self.call_gen_server_timeout(target, req_payload, None)
+    }
+
+    /// [`Self::call_gen_server`] with an optional shard-managed `LocalTimerWheel` deadline.
+    pub fn call_gen_server_timeout(
+        &self,
+        target: RawWord,
+        req_payload: DetachedTerm,
+        timeout_ms: Option<u64>,
+    ) -> PendingRequest {
         let (self_pid, external_poke) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 g.self_pid,
                 g.external.as_ref().map(|side| side.poke.clone()),
@@ -893,10 +1285,17 @@ impl AsyncHandle {
             retired_sink: Arc::clone(&self.retired_sink),
             external_poke,
         });
-        self.push_command(AsyncDriverCommand::StartCall {
-            target,
-            req_payload,
-            cell: Arc::clone(&cell),
+        self.update_and_poke(|g| {
+            if g.recv_demands.is_empty() {
+                g.turn_unsatisfied_recv = None;
+                g.turn_waker_count_at_recv_drop = None;
+            }
+            g.commands.push_back(AsyncDriverCommand::StartCall {
+                target,
+                req_payload,
+                timeout_ms,
+                cell: Arc::clone(&cell),
+            });
         });
         PendingRequest { cell }
     }
@@ -917,6 +1316,10 @@ impl AsyncHandle {
                 // The sequence rides the command, so overlapping futures keep
                 // their own pairing.
                 self.update_and_poke(|g| {
+                    if g.recv_demands.is_empty() {
+                        g.turn_unsatisfied_recv = None;
+                        g.turn_waker_count_at_recv_drop = None;
+                    }
                     let taken = g.pdict_next;
                     g.pdict_next += 1;
                     g.commands.push_back(AsyncDriverCommand::Pdict {
@@ -928,7 +1331,7 @@ impl AsyncHandle {
                 });
                 return Poll::Pending;
             };
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let at = g.pdict_results.iter().position(|(s, _)| *s == seq);
             match at {
                 Some(at) => {
@@ -941,7 +1344,7 @@ impl AsyncHandle {
     }
 
     /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via
-    /// `SuspendedContinuation`; an exception's reason is the result.
+    /// `ParkedNativeActivation`; an uncaught exception's reason is the result.
     pub fn apply_beam(
         &self,
         mod_name: &str,
@@ -952,7 +1355,7 @@ impl AsyncHandle {
         async move {
             match apply.await {
                 Ok(value) => value,
-                Err((_, reason)) => reason,
+                Err(caught) => caught.reason,
             }
         }
     }
@@ -1005,6 +1408,131 @@ impl AsyncHandle {
     }
 }
 
+/// Demand-driven receive future created by [`AsyncHandle::recv`].
+///
+/// Dequeues at most one message from `Actor::mailbox` when polled ready. Dropping the
+/// future before completion disarms its `RecvDemand` without popping any message.
+pub struct AsyncRecv<'a> {
+    handle: &'a AsyncHandle,
+    filter: RecvFilter,
+    id: Option<u64>,
+    finished: bool,
+}
+
+impl Future for AsyncRecv<'_> {
+    type Output = DetachedTerm;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<DetachedTerm> {
+        let filter = self.filter;
+        let try_external_pop = {
+            let mut g = self
+                .handle
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(custody) = g.turn_custody.as_mut() {
+                let heap_ref = &custody.heap;
+                if let Some((msg, ctok)) = custody.mailbox.pop_matching_with_causal(
+                    &mut custody.msg_head,
+                    &mut custody.save_cursor,
+                    |w| filter.matches(heap_ref, w),
+                ) {
+                    custody.popped_traces.push((msg, ctok));
+                    let det = DetachedTerm::from_owner(&mut custody.heap, msg);
+                    if let Some(id) = self.id
+                        && let Some(pos) = g.recv_demands.iter().position(|(did, _)| *did == id)
+                    {
+                        g.recv_demands.remove(pos);
+                    }
+                    g.turn_unsatisfied_recv = None;
+                    g.turn_waker_count_at_recv_drop = None;
+                    self.finished = true;
+                    return Poll::Ready(det);
+                }
+            }
+            if g.external.is_some() {
+                let marked_ready = self
+                    .id
+                    .and_then(|id| g.external_ready_ids.iter().position(|&rid| rid == id))
+                    .map(|pos| {
+                        g.external_ready_ids.swap_remove(pos);
+                    })
+                    .is_some();
+                marked_ready || self.id.is_none()
+            } else {
+                false
+            }
+        };
+        if try_external_pop && let Some(det) = self.handle.try_recv_filtered(filter) {
+            if let Some(id) = self.id {
+                let mut g = self
+                    .handle
+                    .inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(pos) = g.recv_demands.iter().position(|(did, _)| *did == id) {
+                    g.recv_demands.remove(pos);
+                }
+                if let Some(pos) = g.external_ready_ids.iter().position(|&rid| rid == id) {
+                    g.external_ready_ids.swap_remove(pos);
+                }
+            }
+            self.finished = true;
+            return Poll::Ready(det);
+        }
+        let mut poke = None;
+        {
+            let mut g = self
+                .handle
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            g.turn_unsatisfied_recv = Some(filter);
+            g.turn_waker_count_at_recv_drop = None;
+            if let Some(id) = self.id {
+                if let Some((_, existing)) = g.recv_demands.iter_mut().find(|(did, _)| *did == id) {
+                    *existing = filter;
+                } else {
+                    g.recv_demands.push((id, filter));
+                    poke = g.external.as_ref().map(|side| side.poke.clone());
+                }
+            } else {
+                let id = g.recv_next;
+                g.recv_next += 1;
+                self.id = Some(id);
+                g.recv_demands.push((id, filter));
+                poke = g.external.as_ref().map(|side| side.poke.clone());
+            }
+        }
+        if let Some(poke) = poke {
+            poke.wake();
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for AsyncRecv<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.id.filter(|_| !self.finished) else {
+            return;
+        };
+        let mut g = self
+            .handle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = g.recv_demands.iter().position(|(did, _)| *did == id) {
+            g.recv_demands.remove(pos);
+        }
+        if let Some(pos) = g.external_ready_ids.iter().position(|&rid| rid == id) {
+            g.external_ready_ids.swap_remove(pos);
+        }
+        if g.recv_demands.is_empty() && g.turn_unsatisfied_recv.is_some() {
+            g.turn_waker_count_at_recv_drop = Some(Arc::strong_count(&self.handle.waker_state));
+        }
+    }
+}
+
 /// A sleep of an async home's body; see [`AsyncHandle::sleep_ms`].
 pub struct Sleep<'a> {
     handle: &'a AsyncHandle,
@@ -1024,11 +1552,19 @@ impl Future for Sleep<'_> {
                 armed = g.sleeps.next_id;
                 g.sleeps.next_id += 1;
                 g.sleeps.armed.push((armed, delay_ms));
+                if g.recv_demands.is_empty() {
+                    g.turn_unsatisfied_recv = None;
+                    g.turn_waker_count_at_recv_drop = None;
+                }
             });
             self.id = Some(armed);
             return Poll::Pending;
         };
-        let mut g = self.handle.inner.lock().unwrap();
+        let mut g = self
+            .handle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(at) = g.sleeps.fired.iter().position(|&fired| fired == id) else {
             return Poll::Pending;
         };
@@ -1044,7 +1580,11 @@ impl Drop for Sleep<'_> {
         let Some(id) = self.id.filter(|_| !self.fired) else {
             return;
         };
-        let mut g = self.handle.inner.lock().unwrap();
+        let mut g = self
+            .handle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(at) = g.sleeps.fired.iter().position(|&fired| fired == id) {
             g.sleeps.fired.swap_remove(at);
         } else {
@@ -1067,12 +1607,16 @@ pub struct ApplyBeam<'a> {
 }
 
 impl Future for ApplyBeam<'_> {
-    type Output = Result<DetachedTerm, (RawWord, DetachedTerm)>;
+    type Output = ApplyOutcome;
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(command) = self.command.take() {
             let mut assigned = 0;
             self.handle.update_and_poke(|g| {
+                if g.recv_demands.is_empty() {
+                    g.turn_unsatisfied_recv = None;
+                    g.turn_waker_count_at_recv_drop = None;
+                }
                 assigned = g.apply_next;
                 g.apply_next += 1;
                 g.apply_queue.push_back((assigned, command));
@@ -1083,7 +1627,11 @@ impl Future for ApplyBeam<'_> {
         let Some(id) = self.id else {
             return Poll::Pending;
         };
-        let mut g = self.handle.inner.lock().unwrap();
+        let mut g = self
+            .handle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(pos) = g.apply_results.iter().position(|(rid, _)| *rid == id) {
             let (_, result) = g.apply_results.swap_remove(pos);
             drop(g);
@@ -1100,7 +1648,11 @@ impl Drop for ApplyBeam<'_> {
         let Some(id) = self.id.filter(|_| !self.finished) else {
             return;
         };
-        let mut g = self.handle.inner.lock().unwrap();
+        let mut g = self
+            .handle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(pos) = g.apply_results.iter().position(|(rid, _)| *rid == id) {
             let _ = g.apply_results.swap_remove(pos);
             return;
@@ -1119,26 +1671,23 @@ impl Drop for ApplyBeam<'_> {
     }
 }
 
-pub struct ActivePendingCall {
-    pub alias_ref: u64,
-    pub mon_ref: u64,
-    pub target_pid: RawWord,
-    pub cell: Arc<RequestCancelCell>,
-}
-
 /// Home 1 (`HomeTag::RustAsync`): standard Rust `Future` state machine executing directly
 /// inside an `Actor` slot.
 pub struct AsyncFutureHome {
+    pub activation_id: u64,
     future: Pin<Box<dyn Future<Output = RawWord> + Send>>,
     waker_state: Arc<AsyncTaskWaker>,
     shared: Arc<Mutex<AsyncSharedMailbox>>,
     pub retired_sink: Arc<Mutex<Vec<RetiredRequest>>>,
-    pub active_calls: Vec<ActivePendingCall>,
     pub pinned_roots: Vec<RawWord>,
     /// `(deadline_ms, id)` of the body's sleeps that have not fired.
     sleeps: Vec<(u64, u64)>,
-    /// The deadline the actor's one wheel timer is armed for.
+    /// Dedicated wheel timer token for this activation's sleeps (distinct from `ActorHot::active_timer`).
+    pub sleep_timer: crate::TimerToken,
+    /// The deadline `sleep_timer` is currently armed for.
     armed_deadline: Option<u64>,
+    /// Optional completion slot when this `AsyncFutureHome` backs a same-pid callback or reentrant BIF.
+    pub outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
 }
 
 impl AsyncFutureHome {
@@ -1147,7 +1696,20 @@ impl AsyncFutureHome {
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
     {
-        Self::build(pid, dir, false, factory)
+        Self::build(pid, dir, false, None, factory)
+    }
+
+    pub fn new_with_outcome<F, Fut>(
+        pid: RawWord,
+        dir: Arc<crate::kernel::PidSlotDirectory>,
+        outcome_slot: Arc<Mutex<Option<AsyncFunOutcome>>>,
+        factory: F,
+    ) -> Self
+    where
+        F: FnOnce(AsyncHandle) -> Fut,
+        Fut: Future<Output = RawWord> + Send + 'static,
+    {
+        Self::build(pid, dir, false, Some(outcome_slot), factory)
     }
 
     /// A home whose body is polled by a caller's executor through the returned
@@ -1159,13 +1721,13 @@ impl AsyncFutureHome {
         dir: Arc<crate::kernel::PidSlotDirectory>,
     ) -> (Self, AsyncHandle) {
         let mut caller_handle = None;
-        let home = Self::build(pid, dir, true, |handle| {
+        let home = Self::build(pid, dir, true, None, |handle| {
             let shared = Arc::clone(&handle.inner);
             caller_handle = Some(handle);
             core::future::poll_fn(move |_cx| {
                 let finished = shared
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .external
                     .as_ref()
                     .is_some_and(|side| side.finished);
@@ -1186,21 +1748,30 @@ impl AsyncFutureHome {
         pid: RawWord,
         dir: Arc<crate::kernel::PidSlotDirectory>,
         external: bool,
+        outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
         factory: F,
     ) -> Self
     where
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
     {
+        let activation_id = alloc_activation_id();
         let waker_state = Arc::new(AsyncTaskWaker {
             dir,
             pid: AtomicU64::new(pid.0),
+            activation_id,
         });
         let shared = Arc::new(Mutex::new(AsyncSharedMailbox {
             self_pid: pid,
             commands: VecDeque::new(),
-            inbound_msgs: VecDeque::new(),
-            waiting_for_msg: false,
+            turn_custody: None,
+            recv_next: 0,
+            recv_demands: Vec::new(),
+            external_ready_ids: Vec::new(),
+            external_mailbox_empty: true,
+            external_try_pop_filter: None,
+            external_try_pop_done: false,
+            external_try_pop_result: None,
             sleeps: SleepRequests::default(),
             apply_next: 0,
             apply_queue: VecDeque::new(),
@@ -1208,9 +1779,12 @@ impl AsyncFutureHome {
             apply_results: Vec::new(),
             pdict_next: 0,
             pdict_results: Vec::new(),
+            turn_unsatisfied_recv: None,
+            turn_waker_count_at_recv_drop: None,
             external: external.then(|| ExternalSide {
                 waker: None,
                 poke: Waker::from(Arc::clone(&waker_state)),
+                try_pop_cvar: Arc::new(Condvar::new()),
                 finished: false,
                 closed: false,
             }),
@@ -1223,20 +1797,26 @@ impl AsyncFutureHome {
         };
         let fut = Box::pin(factory(handle));
         Self {
+            activation_id,
             future: fut,
             waker_state,
             shared,
             retired_sink,
-            active_calls: Vec::new(),
             pinned_roots: Vec::new(),
             sleeps: Vec::new(),
+            sleep_timer: crate::TimerToken::NONE,
             armed_deadline: None,
+            outcome_slot,
         }
     }
 
     /// Whether a caller's executor, not the scheduler, polls this home's body.
     pub fn is_external(&self) -> bool {
-        self.shared.lock().unwrap().external.is_some()
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .external
+            .is_some()
     }
 
     /// Wakes the caller polling an external body, after a scheduler turn
@@ -1245,7 +1825,7 @@ impl AsyncFutureHome {
         let waker = self
             .shared
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .external
             .as_mut()
             .and_then(|side| side.waker.take());
@@ -1256,11 +1836,14 @@ impl AsyncFutureHome {
 
     pub fn set_pid(&mut self, pid: RawWord) {
         self.waker_state.pid.store(pid.0, Ordering::Release);
-        self.shared.lock().unwrap().self_pid = pid;
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .self_pid = pid;
     }
 
-    pub fn deliver_apply_outcome(&mut self, res: Result<DetachedTerm, (RawWord, DetachedTerm)>) {
-        let mut g = self.shared.lock().unwrap();
+    pub fn deliver_apply_outcome(&mut self, res: ApplyOutcome) {
+        let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(id) = g.apply_running.take() {
             g.apply_results.push((id, res));
         }
@@ -1268,7 +1851,7 @@ impl AsyncFutureHome {
 
     /// Whether another same-pid [`ApplyBeam`] request is queued behind the active one.
     pub fn has_pending_apply(&self) -> bool {
-        let g = self.shared.lock().unwrap();
+        let g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         g.apply_running.is_none() && !g.apply_queue.is_empty()
     }
 
@@ -1277,30 +1860,33 @@ impl AsyncFutureHome {
     pub fn deliver_pdict_value(&mut self, seq: u64, previous: Option<DetachedTerm>) {
         self.shared
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .pdict_results
             .push((seq, previous));
     }
 
-    /// The actor's wheel timer fired; the next turn fires the sleeps now due.
+    /// The activation's dedicated sleep wheel timer fired; the next turn fires due sleeps.
     pub fn notify_timer_fired(&mut self) {
+        self.sleep_timer = crate::TimerToken::NONE;
         self.armed_deadline = None;
     }
 
+    /// Cancels `sleep_timer` on `wheel` if armed (e.g. when the activation completes or drops).
+    pub fn cancel_sleep_timer(&mut self, wheel: &mut crate::LocalTimerWheel) {
+        if self.sleep_timer.is_some() {
+            let _ = wheel.cancel(self.sleep_timer);
+            self.sleep_timer = crate::TimerToken::NONE;
+            self.armed_deadline = None;
+        }
+    }
+
     /// Times the sleeps the body armed, forgets those it dropped, and fires
-    /// those due by `wheel`'s clock. While `arm` holds, `timer`, the actor's one
-    /// wheel timer, is kept for the earliest sleep left; otherwise it is
-    /// cancelled, as before a same-pid apply, whose BEAM code may need it.
-    /// Returns whether a sleep fired.
-    pub fn settle_sleeps(
-        &mut self,
-        wheel: &mut crate::LocalTimerWheel,
-        timer: &mut crate::TimerToken,
-        pid: RawWord,
-        arm: bool,
-    ) -> bool {
+    /// those due by `wheel`'s clock using this activation's own `sleep_timer`
+    /// (`TIMER_KIND_NATIVE_SLEEP`, leaving `ActorHot::active_timer` untouched across
+    /// nested `apply_beam` calls!). Returns whether a sleep fired.
+    pub fn settle_sleeps(&mut self, wheel: &mut crate::LocalTimerWheel, pid: RawWord) -> bool {
         let now = u64::try_from(wheel.now().as_millis()).unwrap_or(u64::MAX);
-        let mut g = self.shared.lock().unwrap();
+        let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let requests = &mut g.sleeps;
         for (id, delay_ms) in requests.armed.drain(..) {
             self.sleeps.push((wheel.deadline_after(delay_ms), id));
@@ -1319,32 +1905,91 @@ impl AsyncFutureHome {
         });
         let fired = requests.fired.len() > fired_before;
         drop(g);
-        let earliest = arm
-            .then(|| self.sleeps.iter().map(|&(deadline, _)| deadline).min())
-            .flatten();
+        let earliest = self.sleeps.iter().map(|&(deadline, _)| deadline).min();
         if earliest != self.armed_deadline {
-            if timer.is_some() {
-                let _ = wheel.cancel(*timer);
+            if self.sleep_timer.is_some() {
+                let _ = wheel.cancel(self.sleep_timer);
             }
-            *timer = earliest.map_or(crate::TimerToken::NONE, |deadline| {
-                wheel.schedule_at(deadline, pid.0)
+            self.sleep_timer = earliest.map_or(crate::TimerToken::NONE, |deadline| {
+                wheel.schedule_tagged_at(
+                    deadline,
+                    pid.0,
+                    crate::TIMER_KIND_NATIVE_SLEEP,
+                    self.activation_id as u32,
+                )
             });
             self.armed_deadline = earliest;
         }
         fired
     }
 
-    pub fn push_inbound_msg(&mut self, msg: DetachedTerm) {
-        self.shared.lock().unwrap().inbound_msgs.push_back(msg);
+    /// Returns the first currently armed `RecvFilter` on this activation, if any.
+    pub fn active_recv_demand(&self) -> Option<RecvFilter> {
+        let g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        g.recv_demands
+            .first()
+            .map(|&(_, f)| f)
+            .or(g.turn_unsatisfied_recv)
     }
 
-    /// Takes the mailbox messages the body has not received yet, oldest first.
-    pub fn take_inbound_msgs(&mut self) -> Vec<DetachedTerm> {
-        self.shared.lock().unwrap().inbound_msgs.drain(..).collect()
+    /// Whether an external (`with_process`) caller has ready `RecvDemand`s to wake for.
+    pub fn has_external_ready(&self) -> bool {
+        !self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .external_ready_ids
+            .is_empty()
+    }
+
+    /// Satisfies any external (`with_process`) `try_recv` pop request and marks ready `recv`
+    /// demands without popping `Actor::mailbox` until `AsyncRecv::poll` commits!
+    pub fn satisfy_external_recv_demands(
+        &mut self,
+        mailbox: &mut crate::MailboxQueue,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+        heap: &mut RegionOwner,
+        popped_traces: &mut Vec<(RawWord, crate::MessageCausalToken)>,
+    ) {
+        let mut cvar_to_notify = None;
+        {
+            let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.external.is_none() {
+                return;
+            }
+            if let Some(filter) = g.external_try_pop_filter.take() {
+                let heap_ref = &*heap;
+                if let Some((msg, ctok)) =
+                    mailbox.pop_matching_with_causal(msg_head, save_cursor, |w| {
+                        filter.matches(heap_ref, w)
+                    })
+                {
+                    popped_traces.push((msg, ctok));
+                    g.external_try_pop_result = Some(DetachedTerm::from_owner(heap, msg));
+                }
+                g.external_try_pop_done = true;
+                cvar_to_notify = g.external.as_ref().map(|s| Arc::clone(&s.try_pop_cvar));
+            }
+            let heap_ref = &*heap;
+            let mut ready = Vec::new();
+            for &(id, filter) in &g.recv_demands {
+                if !g.external_ready_ids.contains(&id)
+                    && mailbox.has_matching(*msg_head, |w| filter.matches(heap_ref, w))
+                {
+                    ready.push(id);
+                }
+            }
+            g.external_ready_ids.extend(ready);
+            g.external_mailbox_empty = !mailbox.has_unread(*msg_head);
+        }
+        if let Some(cvar) = cvar_to_notify {
+            cvar.notify_all();
+        }
     }
 
     pub fn drain_commands(&mut self) -> Vec<AsyncDriverCommand> {
-        let mut g = self.shared.lock().unwrap();
+        let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let mut commands: Vec<_> = g
             .commands
             .drain(..)
@@ -1368,20 +2013,95 @@ impl AsyncFutureHome {
         self.future.as_mut().poll(&mut cx)
     }
 
-    pub fn has_buffered_inbound(&self) -> bool {
-        !self.shared.lock().unwrap().inbound_msgs.is_empty()
+    /// Polls `self.future` while lending turn-scoped custody of `(mailbox, heap, msg_head, save_cursor)`
+    /// into `self.shared` via a panic-safe RAII guard, so `AsyncHandle::try_recv` and `AsyncRecv::poll`
+    /// dequeue directly from `Actor::mailbox` ONLY on explicit demand.
+    pub fn poll_future_with_mailbox(
+        &mut self,
+        mailbox: &mut crate::MailboxQueue,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+        heap: &mut RegionOwner,
+        popped_traces: &mut Vec<(RawWord, crate::MessageCausalToken)>,
+    ) -> Poll<RawWord> {
+        struct CustodyGuard<'a> {
+            shared: &'a Mutex<AsyncSharedMailbox>,
+            mailbox: &'a mut crate::MailboxQueue,
+            heap: &'a mut RegionOwner,
+            msg_head: &'a mut u32,
+            save_cursor: &'a mut u32,
+            popped_traces: &'a mut Vec<(RawWord, crate::MessageCausalToken)>,
+        }
+        impl Drop for CustodyGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(mut custody) = g.turn_custody.take() {
+                    *self.mailbox = custody.mailbox;
+                    *self.heap = custody.heap;
+                    *self.msg_head = custody.msg_head;
+                    *self.save_cursor = custody.save_cursor;
+                    self.popped_traces.append(&mut custody.popped_traces);
+                }
+            }
+        }
+
+        {
+            let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            g.turn_unsatisfied_recv = None;
+            g.turn_waker_count_at_recv_drop = None;
+            g.turn_custody = Some(TurnMailboxCustody {
+                mailbox: core::mem::take(mailbox),
+                heap: core::mem::replace(heap, RegionOwner::with_capacity(0, 0)),
+                msg_head: *msg_head,
+                save_cursor: *save_cursor,
+                popped_traces: Vec::new(),
+            });
+        }
+        let _guard = CustodyGuard {
+            shared: &self.shared,
+            mailbox,
+            heap,
+            msg_head,
+            save_cursor,
+            popped_traces,
+        };
+        let poll_res = {
+            let waker = Waker::from(Arc::clone(&self.waker_state));
+            let mut cx = Context::from_waker(&waker);
+            self.future.as_mut().poll(&mut cx)
+        };
+        {
+            let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(drop_waker_count) = g.turn_waker_count_at_recv_drop.take()
+                && g.recv_demands.is_empty()
+                && Arc::strong_count(&self.waker_state) >= drop_waker_count
+            {
+                g.turn_unsatisfied_recv = None;
+            }
+        }
+        poll_res
     }
 }
 
 impl Drop for AsyncFutureHome {
     /// The actor is gone: an external body learns its process closed.
     fn drop(&mut self) {
-        let waker = self.shared.lock().ok().and_then(|mut g| {
-            g.external.as_mut().and_then(|side| {
-                side.closed = true;
-                side.waker.take()
+        let (waker, cvar) = self
+            .shared
+            .lock()
+            .ok()
+            .map(|mut g| {
+                if let Some(side) = g.external.as_mut() {
+                    side.closed = true;
+                    (side.waker.take(), Some(Arc::clone(&side.try_pop_cvar)))
+                } else {
+                    (None, None)
+                }
             })
-        });
+            .unwrap_or((None, None));
+        if let Some(cvar) = cvar {
+            cvar.notify_all();
+        }
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -1675,6 +2395,29 @@ pub fn rust_panic_exit_reason(
 /// across steps, never raw heap words. The argument words of a returned
 /// [`ServiceTurnStep::ApplyBeam`] stay valid until the runtime starts the apply.
 pub trait ServiceHomeObj: Send {
+    /// Whether this service has non-mailbox continuation work queued (e.g. `handle_continue`).
+    fn has_pending_work(&self) -> bool {
+        false
+    }
+
+    /// Optional pre-mailbox continuation step (e.g. `handle_continue`) executed before
+    /// inspecting `Actor::mailbox`.
+    fn step_pending(
+        &mut self,
+        _self_pid: RawWord,
+        _heap: &mut RegionOwner,
+        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> Option<ServiceTurnStep> {
+        None
+    }
+
+    /// Selective `RecvDemand` predicate consulted before popping `msg` from `Actor::mailbox`
+    /// (used while `sys:suspend` is active so non-`sys` messages stay in `Actor::mailbox`).
+    fn accepts_message(&self, _heap: &RegionOwner, _msg: RawWord) -> bool {
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn step_message(
         &mut self,
@@ -1923,24 +2666,35 @@ pub enum MigrationError {
 
 pub enum FiberStep {
     Yield,
+    /// Active `RecvDemand` armed on `Actor::mailbox`.
     WaitRecv,
+    /// Parked waiting on a non-mailbox event (`Sleep`, `CallWait`, or external wake).
+    WaitNative,
+    /// Starts a shard-managed OTP `$gen_call` (`CallWaitEntry`) on this fiber's `activation_id`.
+    StartCall {
+        target: RawWord,
+        req_payload: DetachedTerm,
+        timeout_ms: Option<u64>,
+    },
     ApplyBeam {
         mod_name: String,
         fun_name: String,
         args: Vec<RawWord>,
         catch_exceptions: bool,
-        /// Mail the fiber took but has not received, oldest first; the apply
-        /// receives it ahead of the rest of the mailbox.
-        unread: Vec<RawWord>,
     },
     Done(RawWord),
 }
 
 pub struct FiberCtx<'a> {
     pub self_pid: RawWord,
+    pub activation_id: u64,
     pub heap: &'a mut RegionOwner,
-    pub next_message: Option<RawWord>,
+    pub mailbox: &'a mut crate::MailboxQueue,
+    pub msg_head: &'a mut u32,
+    pub save_cursor: &'a mut u32,
+    pub popped_traces: &'a mut Vec<(RawWord, crate::MessageCausalToken)>,
     pub apply_outcome: Option<BoundaryOutcome>,
+    pub call_outcome: Option<CallWaitOutcome>,
     pub outbound: &'a mut Vec<(RawWord, DetachedTerm)>,
     /// Present while the process is traced with `send`: a fiber that delivers
     /// a message itself, rather than through `outbound`, records a copy here.
@@ -1982,6 +2736,16 @@ impl SentTo {
 }
 
 impl<'a> FiberCtx<'a> {
+    /// Pops the oldest unread message directly from `Actor::mailbox` on explicit demand.
+    #[inline]
+    pub fn try_pop_message(&mut self) -> Option<RawWord> {
+        let (msg, ctok) = self
+            .mailbox
+            .pop_front_with_causal(self.msg_head, self.save_cursor)?;
+        self.popped_traces.push((msg, ctok));
+        Some(msg)
+    }
+
     pub fn send(&mut self, target_pid: RawWord, word: RawWord) {
         let det = DetachedTerm::from_owner(self.heap, word);
         self.outbound.push((target_pid, det));
@@ -2002,6 +2766,42 @@ pub trait FiberCoroutine: Send + 'static {
 
     fn pinned_roots_mut(&mut self) -> &mut [RawWord] {
         &mut []
+    }
+}
+
+/// Execution wrapper for [`FiberCoroutine`] carrying its `activation_id`, GC-rooted
+/// `pending_resume`, and shard-delivered `$gen_call` outcome.
+pub struct FiberHome {
+    pub activation_id: u64,
+    pub coro: Box<dyn FiberCoroutine>,
+    pub pending_resume: Option<BoundaryOutcome>,
+    pub call_outcome: Option<CallWaitOutcome>,
+    pub outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
+}
+
+impl FiberHome {
+    pub fn new(coro: Box<dyn FiberCoroutine>) -> Self {
+        Self {
+            activation_id: alloc_activation_id(),
+            coro,
+            pending_resume: None,
+            call_outcome: None,
+            outcome_slot: None,
+        }
+    }
+
+    pub fn new_with_id(
+        activation_id: u64,
+        coro: Box<dyn FiberCoroutine>,
+        outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
+    ) -> Self {
+        Self {
+            activation_id,
+            coro,
+            pending_resume: None,
+            call_outcome: None,
+            outcome_slot,
+        }
     }
 }
 
@@ -2037,7 +2837,7 @@ impl ThreadTierPool {
     }
 
     pub fn try_acquire(self: &Arc<Self>) -> Option<ThreadPermit> {
-        let mut g = self.mtx.lock().unwrap();
+        let mut g = self.mtx.lock().unwrap_or_else(PoisonError::into_inner);
         if *g >= self.max_threads {
             return None;
         }
@@ -2054,7 +2854,7 @@ impl ThreadTierPool {
     /// without panicking until a permit becomes available.
     pub fn acquire_timeout(self: &Arc<Self>, timeout: Duration) -> Option<ThreadPermit> {
         let deadline = Instant::now().checked_add(timeout);
-        let mut g = self.mtx.lock().unwrap();
+        let mut g = self.mtx.lock().unwrap_or_else(PoisonError::into_inner);
         while *g >= self.max_threads {
             g = match deadline {
                 Some(deadline) => {
@@ -2062,9 +2862,12 @@ impl ThreadTierPool {
                     if rem.is_zero() {
                         return None;
                     }
-                    self.cvar.wait_timeout(g, rem).unwrap().0
+                    self.cvar
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
                 }
-                None => self.cvar.wait(g).unwrap(),
+                None => self.cvar.wait(g).unwrap_or_else(PoisonError::into_inner),
             };
         }
         *g += 1;
@@ -2076,7 +2879,7 @@ impl ThreadTierPool {
     }
 
     fn release_after_drain(&self) {
-        let mut g = self.mtx.lock().unwrap();
+        let mut g = self.mtx.lock().unwrap_or_else(PoisonError::into_inner);
         *g = g.saturating_sub(1);
         self.active.store(*g, Ordering::Release);
         self.cvar.notify_one();
@@ -2117,22 +2920,31 @@ pub enum ThreadOutboundEffect {
         payload: DetachedTerm,
     },
     Effect(ProcessEffect),
+    /// Starts a shard-managed OTP `$gen_call` (`CallWaitEntry`) for this thread activation.
+    StartCall {
+        target: RawWord,
+        req_payload: DetachedTerm,
+        timeout_ms: Option<u64>,
+    },
+    /// Reads, or with `value` replaces, `key` in the actor's process dictionary without `apply`.
+    Pdict {
+        key: RawWord,
+        value: Option<DetachedTerm>,
+    },
     /// Run `M:F(Args)` as this process; the thread waits for the outcome.
     ApplyBeam {
         mod_name: String,
         fun_name: String,
         args: Vec<DetachedTerm>,
         catch_exceptions: bool,
-        /// Mail the thread took but has not received, oldest first; the apply
-        /// receives it ahead of the rest of the mailbox.
-        unread: Vec<DetachedTerm>,
     },
     FinishedOk(DetachedTerm),
     FinishedExit(DetachedTerm),
+    FinishedOutcome(AsyncFunOutcome),
 }
 
-/// A same-pid apply's result: the return value, or a caught `(Class, Reason)`.
-pub type ApplyOutcome = Result<DetachedTerm, (RawWord, DetachedTerm)>;
+/// A same-pid apply's result: the return value, or a caught `(Class, Reason, Stacktrace)`.
+pub type ApplyOutcome = Result<DetachedTerm, CaughtBeamException>;
 
 /// Extracts the local monitor reference ID if `msg` is a 5-tuple
 /// `{'DOWN', LocalRef(mon_ref), _, _, _}`.
@@ -2162,21 +2974,29 @@ fn extract_down_monitor_ref(msg: &DetachedTerm) -> Option<u64> {
     dreamvm_core_word::decode_vm_local_ref_id(hdr, w1)
 }
 
-/// What the scheduler hands its thread: mailbox messages, apply outcomes, and
-/// private monitor references retired by the thread that must be dropped at the
-/// bridge if a racing `'DOWN'` arrives before `Demonitor` runs.
+/// Demand-driven inbox state between the scheduler shard and a dedicated `ThreadHome` worker.
 #[derive(Default)]
 struct ThreadInbox {
     messages: VecDeque<DetachedTerm>,
+    recv_demand: bool,
+    try_pop_pending: bool,
+    try_pop_done: bool,
+    probe_pending: bool,
+    probe_reply: Option<usize>,
+    pdict_done: bool,
+    pdict_reply: Option<DetachedTerm>,
+    call_outcome: Option<CallWaitOutcome>,
     apply_outcome: Option<ApplyOutcome>,
     retired_monitors: HashSet<u64>,
 }
 
 pub struct ThreadBridge {
+    pub activation_id: u64,
     to_thread: Mutex<ThreadInbox>,
     to_thread_cvar: Condvar,
     from_thread: Mutex<VecDeque<ThreadOutboundEffect>>,
     actor_killed: AtomicBool,
+    scheduler_attached: AtomicBool,
     pub drain_idle_completed: AtomicBool,
 }
 
@@ -2188,13 +3008,119 @@ impl Default for ThreadBridge {
 
 impl ThreadBridge {
     pub fn new() -> Self {
+        Self::new_with_id(alloc_activation_id())
+    }
+
+    pub fn new_with_id(activation_id: u64) -> Self {
         Self {
+            activation_id,
             to_thread: Mutex::new(ThreadInbox::default()),
             to_thread_cvar: Condvar::new(),
             from_thread: Mutex::new(VecDeque::new()),
             actor_killed: AtomicBool::new(false),
+            scheduler_attached: AtomicBool::new(false),
             drain_idle_completed: AtomicBool::new(false),
         }
+    }
+
+    /// Marks this bridge as driven by a live scheduler shard (`Actor` installed).
+    pub fn attach_scheduler(&self) {
+        self.scheduler_attached.store(true, Ordering::Release);
+    }
+
+    /// Returns whether the thread currently has an active `RecvDemand` on `Actor::mailbox`.
+    pub fn has_recv_demand(&self) -> bool {
+        self.to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv_demand
+    }
+
+    /// Satisfies any pending `probe_mailbox_len`, `try_recv`, or blocking `recv_demand`
+    /// directly from `Actor::mailbox` under `to_thread` mutex, leaving all unclaimed
+    /// messages in `Actor::mailbox`. Returns `true` if `recv_demand` remains armed.
+    pub fn satisfy_mailbox_demands(
+        &self,
+        mailbox: &mut crate::MailboxQueue,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+        heap: &mut RegionOwner,
+        popped_traces: &mut Vec<(RawWord, crate::MessageCausalToken)>,
+    ) -> bool {
+        let mut g = self
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut notify = false;
+
+        if g.probe_pending {
+            let mut count = mailbox.unread_len(*msg_head);
+            for m in &g.messages {
+                if !g.retired_monitors.is_empty()
+                    && let Some(mon_ref) = extract_down_monitor_ref(m)
+                    && g.retired_monitors.contains(&mon_ref)
+                {
+                    continue;
+                }
+                count = count.saturating_add(1);
+            }
+            g.probe_pending = false;
+            g.probe_reply = Some(count);
+            notify = true;
+        }
+
+        let pop_one_filtered = |g: &mut ThreadInbox,
+                                mailbox: &mut crate::MailboxQueue,
+                                msg_head: &mut u32,
+                                save_cursor: &mut u32,
+                                heap: &mut RegionOwner,
+                                popped_traces: &mut Vec<(RawWord, crate::MessageCausalToken)>|
+         -> Option<DetachedTerm> {
+            while let Some((msg, ctok)) = mailbox.pop_front_with_causal(msg_head, save_cursor) {
+                let det = DetachedTerm::from_owner(heap, msg);
+                if !g.retired_monitors.is_empty()
+                    && let Some(mon_ref) = extract_down_monitor_ref(&det)
+                    && g.retired_monitors.remove(&mon_ref)
+                {
+                    continue;
+                }
+                popped_traces.push((msg, ctok));
+                return Some(det);
+            }
+            None
+        };
+
+        if g.try_pop_pending {
+            if g.messages.is_empty()
+                && let Some(det) =
+                    pop_one_filtered(&mut g, mailbox, msg_head, save_cursor, heap, popped_traces)
+            {
+                g.messages.push_back(det);
+            }
+            g.try_pop_pending = false;
+            g.try_pop_done = true;
+            notify = true;
+        }
+
+        if g.recv_demand && g.messages.is_empty() {
+            if let Some(det) =
+                pop_one_filtered(&mut g, mailbox, msg_head, save_cursor, heap, popped_traces)
+            {
+                g.messages.push_back(det);
+                g.recv_demand = false;
+                notify = true;
+            }
+        } else if g.recv_demand && !g.messages.is_empty() {
+            g.recv_demand = false;
+            notify = true;
+        }
+
+        let still_demanding = g.recv_demand;
+        drop(g);
+        if notify {
+            self.to_thread_cvar.notify_all();
+        }
+        still_demanding
     }
 
     pub fn push_to_thread(&self, msg: DetachedTerm) {
@@ -2209,6 +3135,7 @@ impl ThreadBridge {
             return;
         }
         g.messages.push_back(msg);
+        g.recv_demand = false;
         self.to_thread_cvar.notify_one();
     }
 
@@ -2257,6 +3184,27 @@ impl ThreadBridge {
             .len()
     }
 
+    /// Completes the thread's pending [`ThreadCtx::call_gen_server`].
+    pub fn push_call_outcome(&self, outcome: CallWaitOutcome) {
+        self.to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .call_outcome = Some(outcome);
+        self.to_thread_cvar.notify_all();
+    }
+
+    /// Completes the thread's pending [`ThreadCtx::pdict`].
+    pub fn push_pdict_reply(&self, previous: Option<DetachedTerm>) {
+        let mut g = self
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.pdict_reply = previous;
+        g.pdict_done = true;
+        drop(g);
+        self.to_thread_cvar.notify_all();
+    }
+
     /// Completes the thread's pending [`ThreadCtx::apply_beam`].
     pub fn push_apply_outcome(&self, outcome: ApplyOutcome) {
         self.to_thread
@@ -2271,6 +3219,13 @@ impl ThreadBridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push_back(eff);
+    }
+
+    /// Returns `true` if the actor has terminated or the VM shut down this bridge.
+    #[inline]
+    #[must_use]
+    pub fn is_actor_terminated(&self) -> bool {
+        self.actor_killed.load(Ordering::Acquire)
     }
 
     /// Publishes the actor's end to a thread waiting on this bridge. The flag
@@ -2294,28 +3249,6 @@ impl ThreadBridge {
             .unwrap_or_else(PoisonError::into_inner)
             .drain(..)
             .collect()
-    }
-
-    /// Takes back the messages handed to the thread that it has not received,
-    /// dropping any retired private `'DOWN'` messages still sitting in the inbox.
-    pub fn take_messages(&self) -> Vec<DetachedTerm> {
-        let mut g = self
-            .to_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if g.retired_monitors.is_empty() {
-            return g.messages.drain(..).collect();
-        }
-        let mut out = Vec::with_capacity(g.messages.len());
-        while let Some(msg) = g.messages.pop_front() {
-            if let Some(mon_ref) = extract_down_monitor_ref(&msg)
-                && g.retired_monitors.remove(&mon_ref)
-            {
-                continue;
-            }
-            out.push(msg);
-        }
-        out
     }
 }
 
@@ -2347,11 +3280,21 @@ impl ThreadCtx {
         self.pid
     }
 
+    #[inline(always)]
+    pub fn activation_id(&self) -> u64 {
+        self.bridge.activation_id
+    }
+
+    #[inline(always)]
+    pub fn is_cancelled(&self) -> bool {
+        self.bridge.is_actor_terminated()
+    }
+
     pub fn send(&self, to: SentTo, payload: DetachedTerm) {
         self.bridge
             .from_thread
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .push_back(ThreadOutboundEffect::Send { to, payload });
         (self.wake_sched)();
     }
@@ -2360,7 +3303,7 @@ impl ThreadCtx {
         self.bridge
             .from_thread
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .push_back(ThreadOutboundEffect::AliasSend { alias_ref, payload });
         (self.wake_sched)();
     }
@@ -2377,7 +3320,7 @@ impl ThreadCtx {
         self.bridge
             .from_thread
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .push_back(ThreadOutboundEffect::Effect(effect));
         (self.wake_sched)();
     }
@@ -2411,34 +3354,232 @@ impl ThreadCtx {
         self.bridge.retired_monitor_count()
     }
 
-    /// Waits up to `timeout` for the next inbound message, returning `None` if
-    /// the deadline expires or the actor terminates. An unrepresentable
-    /// far-future `timeout` (`Instant::now().checked_add(timeout).is_none()`)
-    /// waits until a message arrives or the actor terminates without panicking.
-    pub fn recv_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
-        let deadline = Instant::now().checked_add(timeout);
+    /// Non-destructively queries the unread message count on `Actor::mailbox` without
+    /// popping any messages.
+    pub fn probe_mailbox_len(&self) -> usize {
+        {
+            let mut g = self
+                .bridge
+                .to_thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                return 0;
+            }
+            if !self.bridge.scheduler_attached.load(Ordering::Acquire) {
+                return g.messages.len();
+            }
+            g.probe_pending = true;
+            g.probe_reply = None;
+        }
+        (self.wake_sched)();
         let mut g = self
             .bridge
             .to_thread
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         loop {
-            if let Some(msg) = g.messages.pop_front() {
-                if !g.retired_monitors.is_empty()
-                    && let Some(mon_ref) = extract_down_monitor_ref(&msg)
-                    && g.retired_monitors.remove(&mon_ref)
-                {
-                    continue;
-                }
+            if let Some(len) = g.probe_reply.take() {
+                return len;
+            }
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                g.probe_pending = false;
+                return 0;
+            }
+            g = self
+                .bridge
+                .to_thread_cvar
+                .wait(g)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Reads, or with `value` replaces, `key` in the actor's process dictionary.
+    pub fn pdict(&self, key: RawWord, value: Option<DetachedTerm>) -> Option<Option<DetachedTerm>> {
+        {
+            let mut g = self
+                .bridge
+                .to_thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.bridge.actor_killed.load(Ordering::Acquire)
+                || !self.bridge.scheduler_attached.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            g.pdict_done = false;
+            g.pdict_reply = None;
+        }
+        self.bridge
+            .from_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(ThreadOutboundEffect::Pdict { key, value });
+        (self.wake_sched)();
+        let mut g = self
+            .bridge
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if g.pdict_done {
+                g.pdict_done = false;
+                return Some(g.pdict_reply.take());
+            }
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                return None;
+            }
+            g = self
+                .bridge
+                .to_thread_cvar
+                .wait(g)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Performs a shard-managed OTP `$gen_call` (`CallWaitEntry`) without popping
+    /// unrelated mailbox messages.
+    pub fn call_gen_server(
+        &self,
+        target: RawWord,
+        req_payload: DetachedTerm,
+        timeout_ms: Option<u64>,
+    ) -> Option<CallWaitOutcome> {
+        {
+            let mut g = self
+                .bridge
+                .to_thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                return None;
+            }
+            g.call_outcome = None;
+        }
+        self.bridge
+            .from_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(ThreadOutboundEffect::StartCall {
+                target,
+                req_payload,
+                timeout_ms,
+            });
+        (self.wake_sched)();
+        let mut g = self
+            .bridge
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(outcome) = g.call_outcome.take() {
+                return Some(outcome);
+            }
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                return None;
+            }
+            g = self
+                .bridge
+                .to_thread_cvar
+                .wait(g)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn pop_ready_msg(g: &mut ThreadInbox) -> Option<DetachedTerm> {
+        while let Some(msg) = g.messages.pop_front() {
+            if !g.retired_monitors.is_empty()
+                && let Some(mon_ref) = extract_down_monitor_ref(&msg)
+                && g.retired_monitors.remove(&mon_ref)
+            {
+                continue;
+            }
+            return Some(msg);
+        }
+        None
+    }
+
+    /// Synchronously tries to pop at most one ready message from `Actor::mailbox` without blocking.
+    pub fn try_recv(&self) -> Option<DetachedTerm> {
+        {
+            let mut g = self
+                .bridge
+                .to_thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(msg) = Self::pop_ready_msg(&mut g) {
+                return Some(msg);
+            }
+            if self.bridge.actor_killed.load(Ordering::Acquire)
+                || !self.bridge.scheduler_attached.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            g.try_pop_pending = true;
+            g.try_pop_done = false;
+        }
+        (self.wake_sched)();
+        let mut g = self
+            .bridge
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while !g.try_pop_done && !self.bridge.actor_killed.load(Ordering::Acquire) {
+            g = self
+                .bridge
+                .to_thread_cvar
+                .wait(g)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        g.try_pop_pending = false;
+        g.try_pop_done = false;
+        Self::pop_ready_msg(&mut g)
+    }
+
+    /// Waits up to `timeout` for the next inbound message on explicit `RecvDemand`,
+    /// returning `None` if the deadline expires or the actor terminates without leaving
+    /// unclaimed messages outside `Actor::mailbox`.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
+        if timeout.is_zero() {
+            return self.try_recv();
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        {
+            let mut g = self
+                .bridge
+                .to_thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(msg) = Self::pop_ready_msg(&mut g) {
                 return Some(msg);
             }
             if self.bridge.actor_killed.load(Ordering::Acquire) {
+                return None;
+            }
+            g.recv_demand = true;
+        }
+        if self.bridge.scheduler_attached.load(Ordering::Acquire) {
+            (self.wake_sched)();
+        }
+        let mut g = self
+            .bridge
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(msg) = Self::pop_ready_msg(&mut g) {
+                g.recv_demand = false;
+                return Some(msg);
+            }
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                g.recv_demand = false;
                 return None;
             }
             g = match deadline {
                 Some(deadline) => {
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
+                        g.recv_demand = false;
                         return None;
                     }
                     self.bridge
@@ -2455,35 +3596,37 @@ impl ThreadCtx {
             };
         }
     }
-}
 
-impl ThreadCtx {
     /// Runs `M:F(Args)` as this process on its scheduler, blocking this thread
-    /// until it returns; `None` once the process has ended. `unread` is mail
-    /// the caller took but has not received, oldest first: the apply receives
-    /// it, then the messages still waiting for this thread, then the mailbox.
+    /// until it returns; `None` once the process has ended.
     pub fn apply_beam(
         &self,
         mod_name: String,
         fun_name: String,
         args: Vec<DetachedTerm>,
         catch_exceptions: bool,
-        unread: Vec<DetachedTerm>,
     ) -> Option<ApplyOutcome> {
-        self.bridge.to_thread.lock().unwrap().apply_outcome = None;
+        self.bridge
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply_outcome = None;
         self.bridge
             .from_thread
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .push_back(ThreadOutboundEffect::ApplyBeam {
                 mod_name,
                 fun_name,
                 args,
                 catch_exceptions,
-                unread,
             });
         (self.wake_sched)();
-        let mut g = self.bridge.to_thread.lock().unwrap();
+        let mut g = self
+            .bridge
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(outcome) = g.apply_outcome.take() {
                 return Some(outcome);
@@ -2491,13 +3634,45 @@ impl ThreadCtx {
             if self.bridge.actor_killed.load(Ordering::Acquire) {
                 return None;
             }
-            g = self.bridge.to_thread_cvar.wait(g).unwrap();
+            g = self
+                .bridge
+                .to_thread_cvar
+                .wait(g)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
 
 pub struct ThreadHomeHandle {
     pub bridge: Arc<ThreadBridge>,
+    pub outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
+}
+
+impl ThreadHomeHandle {
+    pub fn new(bridge: Arc<ThreadBridge>) -> Self {
+        bridge.attach_scheduler();
+        Self {
+            bridge,
+            outcome_slot: None,
+        }
+    }
+
+    pub fn with_outcome(
+        bridge: Arc<ThreadBridge>,
+        outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
+    ) -> Self {
+        bridge.attach_scheduler();
+        Self {
+            bridge,
+            outcome_slot,
+        }
+    }
+}
+
+impl Drop for ThreadHomeHandle {
+    fn drop(&mut self) {
+        self.bridge.notify_actor_terminated();
+    }
 }
 
 #[cfg(test)]

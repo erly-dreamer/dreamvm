@@ -68,7 +68,7 @@ fn assert_contract(vm: &Vm, check: &str, target: &ProcessHandle) {
         .eval_blocking(MODULE, check, &[target.pid()], TIMEOUT)
     {
         Ok(outcome) => outcome,
-        Err(EvalError::Raised { class, reason }) => {
+        Err(EvalError::Raised { class, reason, .. }) => {
             panic!(
                 "{MODULE}:{check} raised {class:?}:{:?}",
                 readable(vm, reason)

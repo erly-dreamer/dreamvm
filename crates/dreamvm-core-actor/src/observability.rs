@@ -13,7 +13,7 @@ pub const DEFAULT_SCHED_FLIGHT_RING_SLOTS: usize = 65_536;
 
 /// Per-actor observability and continuation gate flags stored in `ActorHot.gates` (`0x0C`).
 pub mod gate_bits {
-    /// Actor has a parked Rust `SuspendedContinuation` underneath an active `BeamHome` frame.
+    /// Actor has parked caller frames on `ColdSuspendedState::caller_frames`.
     pub const SUSPENDED_CONT: u32 = 1 << 0;
     /// Call-entry tracing active on this actor.
     pub const TRACE_CALLS: u32 = 1 << 1;
@@ -1545,7 +1545,7 @@ impl ShadowRing {
     }
 }
 
-/// Cross-language transition kind recorded on `ColdSuspendedState.boundary_stack`.
+/// Cross-language transition kind projected from `ColdSuspendedState::caller_frames`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum BoundaryKind {
@@ -1554,6 +1554,7 @@ pub enum BoundaryKind {
     Eval = 3,
     Service = 4,
     Callback = 5,
+    Bif = 6,
 }
 
 impl BoundaryKind {
@@ -1565,6 +1566,7 @@ impl BoundaryKind {
             Self::Eval => "eval",
             Self::Service => "service",
             Self::Callback => "callback",
+            Self::Bif => "bif",
         }
     }
 }

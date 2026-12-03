@@ -46,13 +46,34 @@ pub struct BeamException {
     pub class: ExceptionClass,
     /// Structured BEAM value raised as the exception reason.
     pub reason: crate::core_codec::OwnedTerm,
+    /// Symbolic BEAM stacktrace (`[]` when none).
+    pub stacktrace: crate::core_codec::OwnedTerm,
 }
 
 impl BeamException {
-    /// Construct a [`BeamException`] from its exception class and structured reason term.
+    /// Construct a [`BeamException`] from its exception class and structured reason term
+    /// with an empty symbolic stacktrace (`[]`).
     #[must_use]
-    pub const fn new(class: ExceptionClass, reason: crate::core_codec::OwnedTerm) -> Self {
-        Self { class, reason }
+    pub fn new(class: ExceptionClass, reason: crate::core_codec::OwnedTerm) -> Self {
+        Self {
+            class,
+            reason,
+            stacktrace: crate::core_codec::OwnedTerm::nil(),
+        }
+    }
+
+    /// Construct a [`BeamException`] carrying a symbolic BEAM `stacktrace`.
+    #[must_use]
+    pub const fn with_stacktrace(
+        class: ExceptionClass,
+        reason: crate::core_codec::OwnedTerm,
+        stacktrace: crate::core_codec::OwnedTerm,
+    ) -> Self {
+        Self {
+            class,
+            reason,
+            stacktrace,
+        }
     }
 
     /// Return the raised reason as an [`Atom`](erly_symbols::Atom) when it is an atom.

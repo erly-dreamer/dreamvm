@@ -29,7 +29,7 @@ fn caller() -> tokio::runtime::Runtime {
 
 /// `true` when `err` is `error:undef`.
 fn is_undef(err: &EvalError) -> bool {
-    matches!(err, EvalError::Raised { class, reason }
+    matches!(err, EvalError::Raised { class, reason, .. }
         if class.to_string() == "error" && reason.as_atom() == Some(atom("undef")))
 }
 
@@ -50,7 +50,7 @@ fn async_apply_resolves_bifs_unloaded_modules_and_undef() {
                 .apply_caught::<_, OwnedTerm>("erlang", "error", &[atom("boom")])
                 .await
             {
-                Err(EvalError::Raised { class, reason }) => {
+                Err(EvalError::Raised { class, reason, .. }) => {
                     assert_eq!(class.to_string(), "error");
                     assert_eq!(reason.as_atom(), Some(atom("boom")));
                 }
@@ -147,7 +147,7 @@ fn fiber_apply_resolves_bifs_unloaded_modules_and_undef() {
     let (abs, boom, queue, undef) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
     assert_eq!(abs.unwrap(), 5);
     match boom {
-        Err(FiberApplyError::Caught { class, reason }) => {
+        Err(FiberApplyError::Caught { class, reason, .. }) => {
             assert_eq!(class.to_string(), "error");
             assert_eq!(reason.as_atom(), Some(atom("boom")));
         }

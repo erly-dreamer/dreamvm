@@ -9,7 +9,7 @@ use core::hint::cold_path;
 use dreamvm_core_actor::MaxHeapReached;
 use dreamvm_core_actor::system_monitor::GcWatch;
 use dreamvm_core_actor::{
-    ColdSuspendedState, ExecutionHome, LocalTimerWheel, MailboxQueue, OutboundMsg, TurnOutcome,
+    ColdSuspendedState, LocalTimerWheel, MailboxQueue, OutboundMsg, TurnOutcome,
 };
 use dreamvm_core_bif::{
     Bif1Id, Bif2Id, Bif3Id, BifErr, RegionOwnerBifExt, bif_binary_part, bif_bs_get_binary_bytes,
@@ -241,15 +241,6 @@ pub fn run_turn_with_kernel_osr_tracked(
     }
     // A BIF that yielded its last turn (`BIF_TRAP`) resumes before anything else.
     if let Some(resumed) = crate::beam_ops::resume_parked_bif(env, &mut reds, kctx.as_deref_mut()) {
-        match resumed {
-            Ok(Some(next_pc)) => pc = next_pc,
-            Ok(None) => pc += 1,
-            Err(out) => return out,
-        }
-    }
-    if let Some(resumed) =
-        crate::beam_ops::resume_async_native_fun(env, &mut reds, kctx.as_deref_mut())
-    {
         match resumed {
             Ok(Some(next_pc)) => pc = next_pc,
             Ok(None) => pc += 1,
@@ -3010,12 +3001,19 @@ fn gc_turn_roots_impl(
     }
 
     // Zero-allocation in-place root scanning (`0` `Global` `Vec<RawWord>` allocations on the
-    // common path!). Only if a rare parked BIF is active do we pull its tiny root list.
+    // common path!). Only if a rare parked BIF or cross-language activation stack is active do we
+    // pull its root list.
     let mut parked_roots: Vec<RawWord> = env
         .cold_suspended
         .as_ref()
         .and_then(|c| c.parked_bif.as_ref())
         .map_or_else(Vec::new, |p| p.gc_roots().collect());
+    let mut caller_frame_roots: Vec<RawWord> = Vec::new();
+    if let Some(cold) = env.cold_suspended.as_deref_mut() {
+        for frame in &mut cold.caller_frames {
+            dreamvm_core_actor::push_parked_activation_roots(frame, &mut caller_frame_roots);
+        }
+    }
 
     {
         let regs = &mut env.regs[..window];
@@ -3024,6 +3022,7 @@ fn gc_turn_roots_impl(
         let msg_head = *env.msg_head;
         let cold_suspended = &mut *env.cold_suspended;
         let parked_slice = &mut parked_roots[..];
+        let caller_frame_slice = &mut caller_frame_roots[..];
 
         let visit = |relocate: &mut dyn FnMut(&mut RawWord)| {
             for r in regs.iter_mut() {
@@ -3033,20 +3032,16 @@ fn gc_turn_roots_impl(
                 relocate(r);
             }
             mailbox.visit_live_roots_mut(msg_head, relocate);
-            if let Some(cold) = cold_suspended.as_deref_mut() {
-                for sc in &mut cold.suspended_continuations {
-                    if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
-                        for r in &mut beam.saved_words {
-                            relocate(r);
-                        }
-                    }
-                }
-                if let Some(tok) = cold.seq_token.as_mut() {
-                    relocate(&mut tok.label);
-                    relocate(&mut tok.sender);
-                }
+            if let Some(cold) = cold_suspended.as_deref_mut()
+                && let Some(tok) = cold.seq_token.as_mut()
+            {
+                relocate(&mut tok.label);
+                relocate(&mut tok.sender);
             }
             for r in parked_slice.iter_mut() {
+                relocate(r);
+            }
+            for r in caller_frame_slice.iter_mut() {
                 relocate(r);
             }
         };
@@ -3076,6 +3071,19 @@ fn gc_turn_roots_impl(
         && let Some(parked) = cold.parked_bif.as_mut()
     {
         parked.write_back_roots(&parked_roots);
+    }
+    if !caller_frame_roots.is_empty()
+        && let Some(cold) = env.cold_suspended.as_deref_mut()
+    {
+        let mut cur = 0usize;
+        for frame in &mut cold.caller_frames {
+            dreamvm_core_actor::write_back_parked_activation_roots(
+                frame,
+                &caller_frame_roots,
+                &mut cur,
+            );
+        }
+        debug_assert_eq!(cur, caller_frame_roots.len());
     }
 
     // Update `young_stack_watermark`:
@@ -3315,7 +3323,7 @@ pub(crate) struct GcRoots {
 }
 
 impl GcRoots {
-    pub(crate) fn gather(env: &InterpTurnEnv<'_, '_>) -> Self {
+    pub(crate) fn gather(env: &mut InterpTurnEnv<'_, '_>) -> Self {
         let window = env.x_window.min(MAX_X_REGS);
         let mut words = Vec::with_capacity(window + env.saved_words.len() + 16);
         words.extend_from_slice(&env.regs[..window]);
@@ -3331,11 +3339,9 @@ impl GcRoots {
         let cold_start = words.len();
         let mut seq_label_slot: Option<usize> = None;
         let mut parked_slot: Option<usize> = None;
-        if let Some(cold) = env.cold_suspended.as_ref() {
-            for sc in &cold.suspended_continuations {
-                if let ExecutionHome::Beam(beam) = &sc.parked_home {
-                    words.extend_from_slice(&beam.saved_words);
-                }
+        if let Some(cold) = env.cold_suspended.as_deref_mut() {
+            for frame in &mut cold.caller_frames {
+                dreamvm_core_actor::push_parked_activation_roots(frame, &mut words);
             }
             if let Some(tok) = cold.seq_token.as_ref() {
                 seq_label_slot = Some(words.len());
@@ -3374,14 +3380,10 @@ impl GcRoots {
             .write_back_live_roots(*env.msg_head, &roots[self.mb_start..self.mb_end]);
         env.heap
             .write_back_meta_roots(&roots[self.meta_start..self.meta_end]);
-        if let Some(cold) = env.cold_suspended.as_mut() {
+        if let Some(cold) = env.cold_suspended.as_deref_mut() {
             let mut cur = self.cold_start;
-            for sc in &mut cold.suspended_continuations {
-                if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
-                    let n = beam.saved_words.len();
-                    beam.saved_words.copy_from_slice(&roots[cur..cur + n]);
-                    cur += n;
-                }
+            for frame in &mut cold.caller_frames {
+                dreamvm_core_actor::write_back_parked_activation_roots(frame, roots, &mut cur);
             }
             if let (Some(slot_idx), Some(tok)) = (self.seq_label_slot, cold.seq_token.as_mut()) {
                 tok.label = roots[slot_idx];

@@ -61,7 +61,6 @@ impl FiberCoroutine for ApplyingFiber {
             fun_name: "park".to_owned(),
             args: Vec::new(),
             catch_exceptions: true,
-            unread: Vec::new(),
         }
     }
 }

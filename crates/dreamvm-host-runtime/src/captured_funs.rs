@@ -3,7 +3,7 @@
 //!
 //! Provides five explicit closure constructors with honest Rust bounds:
 //! 1. [`Node::fun`] / [`AsyncCtx::fun`] / [`ServiceContext::fun`]: `Fn + Send + Sync + 'static`
-//! 2. [`Node::fun_async`]: same-pid async `SuspendedContinuation` reentry preserving caller
+//! 2. [`Node::fun_async`]: same-pid async cross-language activation preserving caller
 //!    `Pid`, process dictionary, and Cranelift JIT eligibility on child `.beam` calls
 //! 3. [`Node::fun_mut`]: `FnMut + Send + 'static` (`!Sync` state safe; short custody take without
 //!    holding a `Mutex` across user code, `error:callback_busy` when called while its body
@@ -161,7 +161,7 @@ impl CallbackError {
                 }
             }
             Self::Eval(eval_err) => match eval_err {
-                EvalError::Raised { class, reason } => {
+                EvalError::Raised { class, reason, .. } => {
                     let class_atom = match class {
                         ExceptionClass::Error => ATOM_ERROR,
                         ExceptionClass::Exit => ATOM_EXIT,
@@ -192,38 +192,76 @@ impl CallbackError {
 
     fn into_async_outcome(self, inner: &CoreNodeInner) -> AsyncFunOutcome {
         let mut temp = RegionOwner::with_capacity(64, 8);
+        if let Self::Eval(EvalError::Raised {
+            class,
+            reason,
+            stacktrace,
+        }) = self
+        {
+            let class_atom = match class {
+                ExceptionClass::Error => ATOM_ERROR,
+                ExceptionClass::Exit => ATOM_EXIT,
+                ExceptionClass::Throw => ATOM_THROW,
+            };
+            let reason_w = inner
+                .encode_on(&reason, &mut temp)
+                .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
+            let reason_det = DetachedTerm::from_owner(&mut temp, reason_w);
+            let trace_w = inner
+                .encode_on(&stacktrace, &mut temp)
+                .unwrap_or(RawWord::nil());
+            let trace_det = DetachedTerm::from_owner(&mut temp, trace_w);
+            return AsyncFunOutcome::Raised {
+                class_atom,
+                reason: reason_det,
+                stacktrace: Some(trace_det),
+                error_info_module: None,
+            };
+        }
         match self.into_callable_result(&mut temp, inner) {
             NativeCallableResult::Raised { class_atom, reason } => AsyncFunOutcome::Raised {
                 class_atom,
                 reason: DetachedTerm::from_owner(&mut temp, reason),
+                stacktrace: None,
+                error_info_module: None,
             },
             NativeCallableResult::Busy => AsyncFunOutcome::Raised {
                 class_atom: ATOM_ERROR,
                 reason: DetachedTerm::immediate(RawWord::atom(inner.atoms.intern("callback_busy"))),
+                stacktrace: None,
+                error_info_module: None,
             },
             NativeCallableResult::Consumed => AsyncFunOutcome::Raised {
                 class_atom: ATOM_ERROR,
                 reason: DetachedTerm::immediate(RawWord::atom(
                     inner.atoms.intern("callback_consumed"),
                 )),
+                stacktrace: None,
+                error_info_module: None,
             },
             NativeCallableResult::Poisoned => AsyncFunOutcome::Raised {
                 class_atom: ATOM_ERROR,
                 reason: DetachedTerm::immediate(RawWord::atom(
                     inner.atoms.intern("callback_poisoned"),
                 )),
+                stacktrace: None,
+                error_info_module: None,
             },
             NativeCallableResult::Unavailable => AsyncFunOutcome::Raised {
                 class_atom: ATOM_ERROR,
                 reason: DetachedTerm::immediate(RawWord::atom(
                     inner.atoms.intern("callback_unavailable"),
                 )),
+                stacktrace: None,
+                error_info_module: None,
             },
             _ => AsyncFunOutcome::Raised {
                 class_atom: ATOM_ERROR,
                 reason: DetachedTerm::immediate(RawWord::atom(
                     inner.atoms.intern("callback_closed"),
                 )),
+                stacktrace: None,
+                error_info_module: None,
             },
         }
     }
@@ -644,7 +682,7 @@ impl CallbackCtx {
         self.core.sleep(duration).await;
     }
 
-    /// Calls `M:F(Args)` on **this exact `Pid`** (`SuspendedContinuation`, JIT-eligible).
+    /// Calls `M:F(Args)` on **this exact `Pid`** (Cranelift JIT-eligible).
     ///
     /// # Errors
     ///
@@ -1033,6 +1071,8 @@ where
                                         reason: DetachedTerm::immediate(RawWord::atom(
                                             inner_arc.atoms.intern("system_limit"),
                                         )),
+                                        stacktrace: None,
+                                        error_info_module: None,
                                     },
                                 }
                             }
@@ -1646,6 +1686,8 @@ impl NativeCallableObj for ScopedProxyCallable {
                             reason: DetachedTerm::immediate(RawWord::atom(
                                 inner_arc.atoms.intern("callback_closed"),
                             )),
+                            stacktrace: None,
+                            error_info_module: None,
                         };
                     };
                     match reply {
@@ -1660,6 +1702,8 @@ impl NativeCallableObj for ScopedProxyCallable {
                                     reason: DetachedTerm::immediate(RawWord::atom(
                                         inner_arc.atoms.intern("system_limit"),
                                     )),
+                                    stacktrace: None,
+                                    error_info_module: None,
                                 };
                             };
                             if let Some(ov_ref) = ov {
@@ -1683,6 +1727,8 @@ impl NativeCallableObj for ScopedProxyCallable {
                             AsyncFunOutcome::Raised {
                                 class_atom: ATOM_ERROR,
                                 reason,
+                                stacktrace: None,
+                                error_info_module: None,
                             }
                         }
                         ScopeReply::Busy => AsyncFunOutcome::Raised {
@@ -1690,12 +1736,16 @@ impl NativeCallableObj for ScopedProxyCallable {
                             reason: DetachedTerm::immediate(RawWord::atom(
                                 inner_arc.atoms.intern("callback_busy"),
                             )),
+                            stacktrace: None,
+                            error_info_module: None,
                         },
                         ScopeReply::Closed => AsyncFunOutcome::Raised {
                             class_atom: ATOM_ERROR,
                             reason: DetachedTerm::immediate(RawWord::atom(
                                 inner_arc.atoms.intern("callback_closed"),
                             )),
+                            stacktrace: None,
+                            error_info_module: None,
                         },
                     }
                 },
@@ -1916,7 +1966,7 @@ impl Node {
     }
 
     /// Creates an async BEAM-callable Rust closure that executes on the **invoking actor's own
-    /// `Pid`** via `SuspendedContinuation`, preserving `self()`, `pdict`, and Cranelift JIT
+    /// `Pid`**, preserving `self()`, `pdict`, and Cranelift JIT
     /// eligibility across `.await` points and child `CallbackCtx::apply*` calls.
     ///
     /// # Errors

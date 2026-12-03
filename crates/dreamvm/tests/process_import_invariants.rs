@@ -149,7 +149,7 @@ fn process_failure(error: impl std::fmt::Display) -> ProcessExit {
 
 fn check_caught(error: EvalError) -> Result<(), io::Error> {
     match error {
-        EvalError::Raised { class, reason } => {
+        EvalError::Raised { class, reason, .. } => {
             let reason: Atom = reason
                 .decode()
                 .map_err(|err| io::Error::other(format!("exception reason: {err}")))?;

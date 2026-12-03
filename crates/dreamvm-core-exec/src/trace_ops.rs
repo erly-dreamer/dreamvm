@@ -1323,6 +1323,90 @@ pub fn schedule_time_break(
     }
 }
 
+/// Settles elapsed `call_time` and `call_memory` onto the outgoing `BeamHome` MFAs and
+/// parks their active cursor identities so child `apply` frames never double-charge time
+/// or heap allocations to the parent MFA.
+pub fn settle_and_park_profile_on_enter_native(
+    cold: &mut dreamvm_core_actor::ColdSuspendedState,
+    heap: &mut dreamvm_core_heap::RegionOwner,
+    cs: &dreamvm_core_code::CodeServer,
+    pid: RawWord,
+) -> Vec<
+    dreamvm_core_actor::SavedProfileCurrent,
+    dreamvm_core_heap::OriginAlloc<dreamvm_core_heap::Processes>,
+> {
+    let mut saved = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+    if cold.call_time_cursors.is_empty() && cold.call_memory_cursors.is_empty() {
+        return saved;
+    }
+    let now = profile_clock_ns();
+    for cursor in cold.call_time_cursors.iter_mut() {
+        if let Some(current) = cursor.current.take() {
+            if let Some(p) = profile_of(Some(cs), cursor.session, current, false) {
+                p.accumulate(pid, 0, now.saturating_sub(cursor.mark));
+            }
+            saved.push((cursor.session, Some(current), None));
+        }
+        cursor.mark = now;
+    }
+    let alloc = heap.allocated_words();
+    for cursor in cold.call_memory_cursors.iter_mut() {
+        if let Some(current) = cursor.current.take() {
+            if let Some(p) = profile_of(Some(cs), cursor.session, current, true) {
+                p.accumulate(pid, 0, alloc.saturating_sub(cursor.mark));
+            }
+            if let Some(entry) = saved.iter_mut().find(|e| e.0 == cursor.session) {
+                entry.2 = Some(current);
+            } else {
+                saved.push((cursor.session, None, Some(current)));
+            }
+        }
+        cursor.mark = alloc;
+    }
+    saved
+}
+
+/// Restores the outer `BeamHome`'s active `call_time` / `call_memory` cursor identities
+/// and rebases their marks to the current clock and heap allocation counter.
+pub fn restore_and_rebase_profile_on_exit_native(
+    cold: &mut dreamvm_core_actor::ColdSuspendedState,
+    heap: &mut dreamvm_core_heap::RegionOwner,
+    saved: &[dreamvm_core_actor::SavedProfileCurrent],
+) {
+    if saved.is_empty() && cold.call_time_cursors.is_empty() && cold.call_memory_cursors.is_empty()
+    {
+        return;
+    }
+    let now = profile_clock_ns();
+    let alloc = heap.allocated_words();
+    for cursor in cold.call_time_cursors.iter_mut() {
+        cursor.mark = now;
+    }
+    for cursor in cold.call_memory_cursors.iter_mut() {
+        cursor.mark = alloc;
+    }
+    for &(session, time_cur, mem_cur) in saved {
+        if let Some(tc) = time_cur
+            && let Some(cursor) = cold
+                .call_time_cursors
+                .iter_mut()
+                .find(|c| c.session == session)
+        {
+            cursor.current = Some(tc);
+            cursor.mark = now;
+        }
+        if let Some(mc) = mem_cur
+            && let Some(cursor) = cold
+                .call_memory_cursors
+                .iter_mut()
+                .find(|c| c.session == session)
+        {
+            cursor.current = Some(mc);
+            cursor.mark = alloc;
+        }
+    }
+}
+
 /// Who takes a call event: the process's tracer in a session that call traces
 /// it, with its flags, or a meta trace's own tracer.
 #[derive(Clone, Copy)]

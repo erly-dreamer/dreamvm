@@ -348,7 +348,7 @@ impl<'a> CoreServiceCtx<'a> {
         self.inner.decode_on(self.heap, word)
     }
 
-    /// Schedules a same-pid `.beam` `M:F(Args)` call via `SuspendedContinuation`!
+    /// Schedules a same-pid `.beam` `M:F(Args)` call via `ParkedNativeActivation`!
     pub fn request_apply_beam<A: NifBeamEncode>(
         &mut self,
         mod_name: &str,

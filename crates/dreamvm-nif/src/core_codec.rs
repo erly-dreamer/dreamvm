@@ -4229,6 +4229,13 @@ impl OwnedTerm {
         })
     }
 
+    /// Construct an [`OwnedTerm`] holding the empty list `[]`.
+    #[allow(clippy::missing_panics_doc)]
+    #[must_use]
+    pub fn nil() -> Self {
+        Self::encode(&Vec::<i64>::new()).expect("empty list encoding into OwnedTerm is infallible")
+    }
+
     /// Construct an [`OwnedTerm`] holding a signed 64-bit integer.
     #[allow(clippy::missing_panics_doc)]
     #[must_use]

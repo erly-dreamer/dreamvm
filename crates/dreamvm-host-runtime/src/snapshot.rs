@@ -2814,6 +2814,7 @@ fn encode_actor_meta(out: &mut Vec<u8>, a: &ActorBootRecord) {
         ActorStatus::Suspended => 3,
         ActorStatus::Completed => 4,
         ActorStatus::Faulted => 5,
+        ActorStatus::WaitingNative => 6,
     });
     write_bool(out, a.trap_exit);
     write_u32(out, a.gates);
@@ -2942,6 +2943,7 @@ fn decode_actor_meta(
         3 => ActorStatus::Suspended,
         4 => ActorStatus::Completed,
         5 => ActorStatus::Faulted,
+        6 => ActorStatus::WaitingNative,
         v => {
             return Err(SnapshotDecodeError::CorruptPayload(format!(
                 "bad ActorStatus {v}"

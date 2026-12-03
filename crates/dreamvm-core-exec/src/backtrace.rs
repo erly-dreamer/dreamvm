@@ -132,6 +132,134 @@ pub fn render_backtrace(
     out
 }
 
+/// Renders a unified process backtrace spanning the active frame (if BEAM) and any
+/// parked cross-language activations on `ColdSuspendedState::caller_frames`.
+pub fn render_backtrace_with_caller_frames(
+    top: Option<&StackView<'_>>,
+    caller_frames: &[dreamvm_core_actor::ParkedActivation],
+    code_server: Option<&CodeServer>,
+    heap: &RegionOwner,
+    atoms: &AtomTable,
+) -> String {
+    if caller_frames.is_empty()
+        && let Some(stack) = top
+    {
+        return render_backtrace(stack, code_server, heap, atoms);
+    }
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let name = |a: u32| quote_atom(&atoms.resolve(a).unwrap_or_default());
+    if let Some(stack) = top {
+        let _ = writeln!(
+            out,
+            "Program counter: {:#018x} ({})",
+            stack.pc,
+            location(stack.module, stack.pc, atoms)
+        );
+        let mut frame_end = stack.saved_words.len();
+        for frame in stack.call_frames.iter().rev() {
+            let base = (frame.saved_base as usize).min(frame_end);
+            for (y, &word) in stack.saved_words[base..frame_end].iter().rev().enumerate() {
+                let _ = writeln!(out, "y({y})     {}", render_word(heap, atoms, word));
+            }
+            frame_end = base;
+            let caller = code_server
+                .and_then(|cs| cs.get_by_id(frame.caller_mod_id))
+                .map_or_else(
+                    || "<unknown module>".to_owned(),
+                    |m| location(m, frame.ret_pc, atoms),
+                );
+            let _ = writeln!(
+                out,
+                "\n{depth:#018x} Return addr {:#018x} ({caller})",
+                frame.ret_pc
+            );
+            depth += 1;
+        }
+        for (y, &word) in stack.saved_words[..frame_end].iter().rev().enumerate() {
+            let _ = writeln!(out, "y({y})     {}", render_word(heap, atoms, word));
+        }
+    } else if let Some(dreamvm_core_actor::ParkedActivation::Beam(b)) = caller_frames.last() {
+        let (m, f, a) = b.call_site.callee_mfa;
+        let _ = writeln!(
+            out,
+            "Program counter: {:#018x} ({}:{}/{a})",
+            0,
+            name(m),
+            name(f)
+        );
+    } else {
+        let _ = writeln!(out, "Program counter: {:#018x} (<native>)", 0);
+    }
+
+    for act in caller_frames.iter().rev() {
+        match act {
+            dreamvm_core_actor::ParkedActivation::Native(n) => {
+                let (m, f, a) = n.mfa;
+                let _ = writeln!(
+                    out,
+                    "\n{depth:#018x} Return addr {:#018x} ([native] {}:{}/{a})",
+                    0,
+                    name(m),
+                    name(f)
+                );
+                depth += 1;
+            }
+            dreamvm_core_actor::ParkedActivation::Beam(b) => {
+                let outer_mod = code_server
+                    .and_then(|cs| cs.get_by_id(b.beam.active_mod_id))
+                    .unwrap_or(&b.beam.module);
+                if let dreamvm_core_actor::CallSiteCompletion::NextInsn { ret_pc } =
+                    b.call_site.completion
+                {
+                    let cm = code_server
+                        .and_then(|cs| cs.get_by_id(b.call_site.caller_mod_id))
+                        .unwrap_or(outer_mod);
+                    let _ = writeln!(
+                        out,
+                        "\n{depth:#018x} Return addr {:#018x} ({})",
+                        ret_pc,
+                        location(cm, ret_pc, atoms)
+                    );
+                    depth += 1;
+                }
+                let mut frame_end = b.beam.saved_words.len();
+                for frame in b.beam.call_frames.iter().rev() {
+                    let base = (frame.saved_base as usize).min(frame_end);
+                    for (y, &word) in b.beam.saved_words[base..frame_end].iter().rev().enumerate() {
+                        let _ = writeln!(out, "y({y})     {}", render_word(heap, atoms, word));
+                    }
+                    frame_end = base;
+                    let caller = code_server
+                        .and_then(|cs| cs.get_by_id(frame.caller_mod_id))
+                        .or_else(|| {
+                            (frame.caller_mod_id == b.beam.active_mod_id).then_some(outer_mod)
+                        })
+                        .map_or_else(
+                            || "<unknown module>".to_owned(),
+                            |m| location(m, frame.ret_pc, atoms),
+                        );
+                    let _ = writeln!(
+                        out,
+                        "\n{depth:#018x} Return addr {:#018x} ({caller})",
+                        frame.ret_pc
+                    );
+                    depth += 1;
+                }
+                for (y, &word) in b.beam.saved_words[..frame_end].iter().rev().enumerate() {
+                    let _ = writeln!(out, "y({y})     {}", render_word(heap, atoms, word));
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n{depth:#018x} Return addr {:#018x} (<terminate process normally>)",
+        0
+    );
+    out
+}
+
 fn location(module: &CodeModule, pc: u32, atoms: &AtomTable) -> String {
     let name = |a: u32| quote_atom(&atoms.resolve(a).unwrap_or_default());
     match module.function_containing_pc(pc) {

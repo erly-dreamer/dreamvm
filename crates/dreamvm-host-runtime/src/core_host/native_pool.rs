@@ -19,17 +19,19 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, BoundaryOutcome,
-    ColdSuspendedState, DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel,
-    OriginMonitor, PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory, ProcessEffect,
-    ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadOutboundEffect,
-    TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, rust_panic_exit_reason,
+    ALIAS_REF_FLAG, Actor, ActorStatus, AsyncDriverCommand, BoundaryOutcome, CallWaitSink,
+    CaughtBeamException, ColdSuspendedState, DetachedTerm, ExecutionHome, ExpiredTimer, FiberCtx,
+    FiberHome, FiberStep, HomeTag, LocalTimerWheel, OriginMonitor, PROC_FLAG_TRAP_EXIT,
+    PendingSpawn, PidSlotDirectory, ProcessEffect, ServiceTurnStep, SignalEnvelope,
+    SignalFoldResult, SpawnTarget, TIMER_KIND_ACTOR_RECV, TIMER_KIND_CALL_DEADLINE,
+    TIMER_KIND_NATIVE_SLEEP, ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome,
+    alloc_kernel_ref_id, cancel_all_call_waits, fold_signal_into_actor, pack_alias_ref_id_for_pid,
+    prepare_call_wait_submission, retire_call_wait_timeout, retire_cancelled_call_wait_in_turn,
+    rust_panic_exit_reason,
 };
-use dreamvm_core_heap::{OriginAlloc, Processes, TurnRead};
+use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_ERROR, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, AtomTable,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    ATOM_ERROR, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, AtomTable, RawWord,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwnerRegistry};
 use dreamvm_resources::native_panic::CaughtDispatch;
@@ -70,7 +72,7 @@ struct NativeShardState {
     rr_cursor: usize,
     drained_spawns: Vec<PendingSpawn, OriginAlloc<Processes>>,
     drained_signals: Vec<SignalEnvelope, OriginAlloc<Processes>>,
-    expired_timers: Vec<RawWord>,
+    expired_timers: Vec<ExpiredTimer>,
 }
 
 impl NativeShardState {
@@ -132,25 +134,147 @@ impl NativeShardState {
     fn advance_timers_to(&mut self, now_ms: u64) {
         self.expired_timers.clear();
         self.timer_wheel
-            .advance_to(now_ms, &mut self.expired_timers);
+            .advance_tagged_to(now_ms, &mut self.expired_timers);
         let expired = core::mem::take(&mut self.expired_timers);
-        for &pid in &expired {
-            if let Some((sc, generation, slot_idx)) = pid.as_pid()
-                && sc == self.sched_id
-                && let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
-                && actor.hot.pid.as_pid().map(|(_, g, _)| g) == Some(generation)
-            {
-                actor.hot.active_timer = TimerToken::NONE;
-                if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
-                    fh.notify_timer_fired();
+        for exp in &expired {
+            let pid = exp.pid;
+            let Some((sc, generation, slot_idx)) = pid.as_pid() else {
+                continue;
+            };
+            if sc != self.sched_id {
+                continue;
+            }
+            match exp.kind {
+                TIMER_KIND_NATIVE_SLEEP => {
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                        && actor.hot.pid.as_pid().map(|(_, g, _)| g) == Some(generation)
+                        && let ExecutionHome::RustFuture(fh) = &mut actor.exec.home
+                        && (fh.activation_id as u32) == exp.aux
+                    {
+                        let act_id = fh.activation_id;
+                        fh.sleep_timer = TimerToken::NONE;
+                        fh.notify_timer_fired();
+                        let _ = actor.wake_activation(act_id, &mut self.timer_wheel);
+                    }
                 }
-                // A suspended process stays held; it runs once resumed.
-                actor.wake_from_park();
+                TIMER_KIND_CALL_DEADLINE => {
+                    // OTP tie-break: drain queued signals first so an already-sent reply or DOWN
+                    // wins over the expiring deadline.
+                    self.drain_signals_for_slot(slot_idx as usize);
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                        && actor.hot.pid.as_pid().map(|(_, g, _)| g) == Some(generation)
+                    {
+                        let _ = retire_call_wait_timeout(
+                            actor,
+                            exp.aux,
+                            &self.dir,
+                            &mut self.timer_wheel,
+                        );
+                    }
+                }
+                _ => {
+                    let _ = TIMER_KIND_ACTOR_RECV;
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                        && actor.hot.pid.as_pid().map(|(_, g, _)| g) == Some(generation)
+                    {
+                        actor.hot.active_timer = TimerToken::NONE;
+                        actor.wake_from_park();
+                    }
+                }
             }
         }
         let mut reuse = expired;
         reuse.clear();
         self.expired_timers = reuse;
+    }
+
+    fn drain_signals_for_slot(&mut self, slot_idx: usize) {
+        let Some(actor_pid) = self
+            .slots
+            .get(slot_idx)
+            .and_then(|s| s.as_ref().map(|a| a.hot.pid))
+        else {
+            return;
+        };
+        let Some(ps) = self
+            .dir
+            .shards
+            .get(self.sched_id as usize)
+            .and_then(|sh| sh.slot_arc(slot_idx as u32))
+        else {
+            return;
+        };
+        self.drained_signals.clear();
+        ps.drain_into(&mut self.drained_signals);
+        let killed_flag = ps.is_killed();
+        if self.drained_signals.is_empty() && !killed_flag {
+            let qlen = self
+                .slots
+                .get(slot_idx)
+                .and_then(Option::as_ref)
+                .map_or(0, |a| a.exec.mailbox.unread_len(a.hot.msg_head) as u32);
+            ps.finish_folding_signals(qlen);
+            return;
+        }
+        let mut signals =
+            core::mem::replace(&mut self.drained_signals, Vec::new_in(OriginAlloc::new()));
+        signals.reverse();
+        let mut term_reason: Option<DetachedTerm> = None;
+        let mut unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>> =
+            Vec::new_in(OriginAlloc::new());
+        while let Some(sig) = signals.pop() {
+            if let Some(Some(actor)) = self.slots.get_mut(slot_idx) {
+                match sig {
+                    SignalEnvelope::PollHome => {
+                        actor.wake_from_park();
+                        continue;
+                    }
+                    SignalEnvelope::WakeActivation { activation_id } => {
+                        let _ = actor.wake_activation(activation_id, &mut self.timer_wheel);
+                        continue;
+                    }
+                    other => {
+                        match fold_signal_into_actor(actor, other, &self.dir, &mut self.timer_wheel)
+                        {
+                            SignalFoldResult::KeepRunning { woke } => {
+                                if woke {
+                                    actor.wake_from_park();
+                                }
+                            }
+                            SignalFoldResult::Terminate { reason } => {
+                                term_reason = Some(reason);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Signals queued behind the one that ended the process are answered
+        // as signals to an exited process (`erts_proc_sig_handle_exit`).
+        if term_reason.is_some() {
+            while let Some(sig) = signals.pop() {
+                unfolded.push(sig);
+            }
+        }
+        signals.clear();
+        if self.drained_signals.capacity() < signals.capacity() {
+            self.drained_signals = signals;
+        }
+        if term_reason.is_none() && killed_flag {
+            term_reason = Some(DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
+        }
+        if let Some(reason) = term_reason {
+            ps.finish_folding_signals(0);
+            self.terminate_slot_with_unfolded(slot_idx, actor_pid, false, reason, unfolded);
+        } else {
+            let qlen = self
+                .slots
+                .get(slot_idx)
+                .and_then(Option::as_ref)
+                .map_or(0, |a| a.exec.mailbox.unread_len(a.hot.msg_head) as u32);
+            ps.finish_folding_signals(qlen);
+        }
     }
 
     fn drain_spawns_and_signals(&mut self) {
@@ -166,74 +290,7 @@ impl NativeShardState {
 
         let len = self.slots.len();
         for slot_idx in 0..len {
-            let Some(actor_pid) = self
-                .slots
-                .get(slot_idx)
-                .and_then(|s| s.as_ref().map(|a| a.hot.pid))
-            else {
-                continue;
-            };
-            let Some(ps) = self
-                .dir
-                .shards
-                .get(self.sched_id as usize)
-                .and_then(|sh| sh.slot_arc(slot_idx as u32))
-            else {
-                continue;
-            };
-            self.drained_signals.clear();
-            ps.drain_into(&mut self.drained_signals);
-            let killed_flag = ps.is_killed();
-            if self.drained_signals.is_empty() && !killed_flag {
-                continue;
-            }
-            let mut signals =
-                core::mem::replace(&mut self.drained_signals, Vec::new_in(OriginAlloc::new()));
-            signals.reverse();
-            let mut term_reason: Option<DetachedTerm> = None;
-            let mut unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>> =
-                Vec::new_in(OriginAlloc::new());
-            while let Some(sig) = signals.pop() {
-                if let Some(Some(actor)) = self.slots.get_mut(slot_idx) {
-                    if matches!(sig, SignalEnvelope::PollHome) {
-                        actor.wake_from_park();
-                        continue;
-                    }
-                    match fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel) {
-                        SignalFoldResult::KeepRunning { woke } => {
-                            if woke
-                                || matches!(
-                                    actor.exec.home,
-                                    ExecutionHome::RustFuture(_) | ExecutionHome::RustThread(_)
-                                )
-                            {
-                                actor.wake_from_park();
-                            }
-                        }
-                        SignalFoldResult::Terminate { reason } => {
-                            term_reason = Some(reason);
-                            break;
-                        }
-                    }
-                }
-            }
-            // Signals queued behind the one that ended the process are answered
-            // as signals to an exited process (`erts_proc_sig_handle_exit`).
-            if term_reason.is_some() {
-                while let Some(sig) = signals.pop() {
-                    unfolded.push(sig);
-                }
-            }
-            signals.clear();
-            if self.drained_signals.capacity() < signals.capacity() {
-                self.drained_signals = signals;
-            }
-            if term_reason.is_none() && killed_flag {
-                term_reason = Some(DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
-            }
-            if let Some(reason) = term_reason {
-                self.terminate_slot_with_unfolded(slot_idx, actor_pid, false, reason, unfolded);
-            }
+            self.drain_signals_for_slot(slot_idx);
         }
     }
 
@@ -263,16 +320,14 @@ impl NativeShardState {
             SpawnTarget::RustFiber(coro) => Actor::new_with_home(
                 req.pid,
                 HomeTag::RustFiber,
-                ExecutionHome::RustFiber(coro),
+                ExecutionHome::RustFiber(Box::new(FiberHome::new(coro))),
                 req.young_cap,
                 req.old_cap,
             ),
-            SpawnTarget::RustThread(bridge) => Actor::new_with_home(
+            SpawnTarget::RustThread(th) => Actor::new_with_home(
                 req.pid,
                 HomeTag::RustThread,
-                ExecutionHome::RustThread(Box::new(dreamvm_core_actor::ThreadHomeHandle {
-                    bridge,
-                })),
+                ExecutionHome::RustThread(th),
                 req.young_cap,
                 req.old_cap,
             ),
@@ -441,6 +496,7 @@ impl NativeShardState {
             let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
             let out = poll_native_home_turn(
                 actor,
+                &self.dir,
                 &self.atoms,
                 &mut self.timer_wheel,
                 &mut events,
@@ -501,17 +557,50 @@ impl NativeShardState {
                 });
                 self.terminate_slot(slot_idx, actor_pid, false, reason);
             }
-            TurnKind::Yield | TurnKind::Trap => {
+            TurnKind::Yield | TurnKind::Trap | TurnKind::EnterNative => {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx) {
                     actor.hot.status = ActorStatus::Runnable;
                 }
             }
             TurnKind::WaitingRecv => {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx) {
-                    if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
+                    let wake_pending = actor
+                        .exec
+                        .cold_suspended
+                        .as_mut()
+                        .is_some_and(|c| core::mem::replace(&mut c.active_wake_pending, false));
+                    let heap_ref = &actor.exec.heap;
+                    let has_matching = match &actor.exec.home {
+                        ExecutionHome::RustService(svc) => actor
+                            .exec
+                            .mailbox
+                            .has_matching(actor.hot.msg_head, |w| svc.accepts_message(heap_ref, w)),
+                        ExecutionHome::RustFuture(fh) => fh.active_recv_demand().is_some_and(|f| {
+                            actor
+                                .exec
+                                .mailbox
+                                .has_matching(actor.hot.msg_head, |w| f.matches(heap_ref, w))
+                        }),
+                        _ => actor.exec.mailbox.has_unread(actor.hot.msg_head),
+                    };
+                    if wake_pending || has_matching {
                         actor.hot.status = ActorStatus::Runnable;
                     } else {
                         actor.hot.status = ActorStatus::WaitingRecv;
+                    }
+                }
+            }
+            TurnKind::WaitingNative => {
+                if let Some(Some(actor)) = self.slots.get_mut(slot_idx) {
+                    let wake_pending = actor
+                        .exec
+                        .cold_suspended
+                        .as_mut()
+                        .is_some_and(|c| core::mem::replace(&mut c.active_wake_pending, false));
+                    if wake_pending {
+                        actor.hot.status = ActorStatus::Runnable;
+                    } else {
+                        actor.hot.status = ActorStatus::WaitingNative;
                     }
                 }
             }
@@ -522,6 +611,18 @@ impl NativeShardState {
                 }
             }
         }
+        if let Some(Some(actor)) = self.slots.get(slot_idx)
+            && let Some(ps) = self
+                .dir
+                .shards
+                .get(self.sched_id as usize)
+                .and_then(|sh| sh.slot_arc(slot_idx as u32))
+        {
+            let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
+            if ps.msg_queue_len.load(Ordering::Relaxed) != qlen {
+                ps.msg_queue_len.store(qlen, Ordering::Release);
+            }
+        }
         true
     }
 
@@ -529,11 +630,12 @@ impl NativeShardState {
     /// home's host thread learns its process is gone, and each pid leaves the
     /// directory, so nothing can deliver to it any more.
     fn retire_residents(&mut self) {
-        for actor in self.slots.drain(..).flatten() {
+        for mut actor in self.slots.drain(..).flatten() {
+            let pid = actor.hot.pid;
+            cancel_all_call_waits(&mut actor, &self.dir, &mut self.timer_wheel);
             if let ExecutionHome::RustThread(th) = &actor.exec.home {
                 th.bridge.notify_actor_terminated();
             }
-            let pid = actor.hot.pid;
             drop_actor_contained(actor);
             self.dir.release_pid(pid);
         }
@@ -581,6 +683,13 @@ impl NativeShardState {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
             actor.hot.active_timer = TimerToken::NONE;
         }
+        if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home
+            && fh.sleep_timer.is_some()
+        {
+            let _ = self.timer_wheel.cancel(fh.sleep_timer);
+            fh.sleep_timer = TimerToken::NONE;
+        }
+        cancel_all_call_waits(&mut actor, &self.dir, &mut self.timer_wheel);
         if let ExecutionHome::RustThread(th) = &actor.exec.home {
             th.bridge.notify_actor_terminated();
         }
@@ -700,6 +809,7 @@ fn dispose_panic_payload(payload: Box<dyn core::any::Any + Send>) {
 /// process with `{rust_panic, Message}`; the scheduler thread keeps running.
 fn poll_native_home_turn(
     actor: &mut Actor,
+    dir: &PidSlotDirectory,
     atoms: &AtomTable,
     timer_wheel: &mut LocalTimerWheel,
     events: &mut Vec<LocalTurnEvent>,
@@ -709,7 +819,7 @@ fn poll_native_home_turn(
     // panic too, and that panic is contained the same way.
     let _caught = CaughtDispatch::new();
     let turn = catch_unwind(AssertUnwindSafe(|| {
-        drive_home_turn(actor, atoms, timer_wheel, events, self_term_out)
+        drive_home_turn(actor, dir, atoms, timer_wheel, events, self_term_out)
     }));
     turn.unwrap_or_else(|payload| {
         *self_term_out = Some(rust_panic_exit_reason(
@@ -724,6 +834,7 @@ fn poll_native_home_turn(
 
 fn drive_home_turn(
     actor: &mut Actor,
+    dir: &PidSlotDirectory,
     atoms: &AtomTable,
     timer_wheel: &mut LocalTimerWheel,
     events: &mut Vec<LocalTurnEvent>,
@@ -732,30 +843,48 @@ fn drive_home_turn(
     let pid = actor.hot.pid;
     let atom_gen_call = atoms.intern("$gen_call");
     let atom_gen_cast = atoms.intern("$gen_cast");
+    let atom_alias = atoms.intern("alias");
 
-    drain_retired_requests(actor, events);
+    if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+        cold.active_wake_pending = false;
+    }
+
+    struct PendingStartCall {
+        act_id: u64,
+        alias_ref: u64,
+        mon_ref: u64,
+        target: RawWord,
+        req_payload: DetachedTerm,
+        timeout_ms: Option<u64>,
+        sink: CallWaitSink,
+    }
+
+    let mut pending_start_calls: Vec<PendingStartCall> = Vec::new();
 
     let outcome = match &mut actor.exec.home {
         ExecutionHome::RustFuture(fh) => {
-            while let Some(msg) = actor
-                .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            {
-                if try_match_pending_call(
+            let act_id = fh.activation_id;
+            let mut popped_traces = Vec::new();
+            let poll_res = if fh.is_external() {
+                let res = fh.poll_future();
+                fh.satisfy_external_recv_demands(
+                    &mut actor.exec.mailbox,
+                    &mut actor.hot.msg_head,
+                    &mut actor.hot.save_cursor,
                     &mut actor.exec.heap,
-                    &mut fh.active_calls,
-                    msg,
-                    events,
-                    &mut actor.exec.cold_suspended,
-                ) {
-                    continue;
-                }
-                let det = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
-                fh.push_inbound_msg(det);
-            }
+                    &mut popped_traces,
+                );
+                res
+            } else {
+                fh.poll_future_with_mailbox(
+                    &mut actor.exec.mailbox,
+                    &mut actor.hot.msg_head,
+                    &mut actor.hot.save_cursor,
+                    &mut actor.exec.heap,
+                    &mut popped_traces,
+                )
+            };
 
-            let poll_res = fh.poll_future();
             let cmds = fh.drain_commands();
             let mut pdict_answered = false;
             let mut apply_answered = false;
@@ -775,46 +904,19 @@ fn drive_home_turn(
                     AsyncDriverCommand::StartCall {
                         target,
                         req_payload,
+                        timeout_ms,
                         cell,
                     } => {
                         let alias_ref = cell.alias_ref;
                         let mon_ref = cell.mon_ref;
-                        let cold = actor
-                            .exec
-                            .cold_suspended
-                            .get_or_insert_with(ColdSuspendedState::new_empty);
-                        cold.active_aliases.push(alias_ref);
-                        cold.outbound_monitors
-                            .push(OriginMonitor::by_id(mon_ref, target));
-                        events.push(LocalTurnEvent::Effect(ProcessEffect::Monitor {
-                            target,
-                            monitor_ref: mon_ref,
-                        }));
-                        let req_w = req_payload.materialize_into(&mut actor.exec.heap);
-                        let alias_w = alloc_local_ref_on_owner(&mut actor.exec.heap, alias_ref);
-                        actor.exec.heap.reserve_young(7);
-                        let from_idx = actor.exec.heap.young_top;
-                        actor.exec.heap.young[from_idx] = RawWord::tuple_header(2);
-                        actor.exec.heap.young[from_idx + 1] = pid;
-                        actor.exec.heap.young[from_idx + 2] = alias_w;
-                        let from_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, from_idx);
-                        let call_idx = from_idx + 3;
-                        actor.exec.heap.young[call_idx] = RawWord::tuple_header(3);
-                        actor.exec.heap.young[call_idx + 1] = RawWord::atom(atom_gen_call);
-                        actor.exec.heap.young[call_idx + 2] = from_tup;
-                        actor.exec.heap.young[call_idx + 3] = req_w;
-                        actor.exec.heap.young_top = call_idx + 4;
-                        let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
-                        let det = DetachedTerm::from_owner(&mut actor.exec.heap, env_tup);
-                        events.push(LocalTurnEvent::Send {
-                            target,
-                            payload: det,
-                        });
-                        fh.active_calls.push(ActivePendingCall {
+                        pending_start_calls.push(PendingStartCall {
+                            act_id,
                             alias_ref,
                             mon_ref,
-                            target_pid: target,
-                            cell,
+                            target,
+                            req_payload,
+                            timeout_ms,
+                            sink: CallWaitSink::Async(cell),
                         });
                     }
                     AsyncDriverCommand::ApplyBeam {
@@ -844,10 +946,11 @@ fn drive_home_turn(
                             }
                         }
                         if catch_exceptions {
-                            fh.deliver_apply_outcome(Err((
-                                RawWord::atom(ATOM_ERROR),
-                                DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)),
-                            )));
+                            fh.deliver_apply_outcome(Err(CaughtBeamException {
+                                class: RawWord::atom(ATOM_ERROR),
+                                reason: DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)),
+                                stacktrace: DetachedTerm::immediate(RawWord::nil()),
+                            }));
                             apply_answered = true;
                         } else {
                             *self_term_out =
@@ -867,29 +970,45 @@ fn drive_home_turn(
                     }
                 }
             }
-            let slept = fh.settle_sleeps(timer_wheel, &mut actor.hot.active_timer, pid, true);
+            let slept = fh.settle_sleeps(timer_wheel, pid);
+            if fh.is_external() {
+                fh.satisfy_external_recv_demands(
+                    &mut actor.exec.mailbox,
+                    &mut actor.hot.msg_head,
+                    &mut actor.hot.save_cursor,
+                    &mut actor.exec.heap,
+                    &mut popped_traces,
+                );
+            }
             // An external body polls on its caller's executor; it consumes the
             // messages and completions delivered in this turn.
             fh.wake_external();
             match poll_res {
-                Poll::Ready(ret_val) => TurnOutcome::completed(ret_val),
+                Poll::Ready(ret_val) => {
+                    fh.cancel_sleep_timer(timer_wheel);
+                    TurnOutcome::completed(ret_val)
+                }
                 Poll::Pending => {
-                    // A scheduler-polled body runs again for what this turn
-                    // answered; an external one is woken instead.
                     let answered = pdict_answered || apply_answered || slept;
-                    if fh.has_pending_apply()
-                        || ((answered || fh.has_buffered_inbound()) && !fh.is_external())
-                    {
+                    let heap_ref = &actor.exec.heap;
+                    let demand = fh.active_recv_demand();
+                    let has_matching = demand.is_some_and(|f| {
+                        actor
+                            .exec
+                            .mailbox
+                            .has_matching(actor.hot.msg_head, |w| f.matches(heap_ref, w))
+                    });
+                    if fh.has_pending_apply() || ((answered || has_matching) && !fh.is_external()) {
                         TurnOutcome::YIELD
-                    } else {
+                    } else if demand.is_some() {
                         TurnOutcome::WAITING_RECV
+                    } else {
+                        TurnOutcome::WAITING_NATIVE
                     }
                 }
             }
         }
         ExecutionHome::RustService(svc) => {
-            // A step the service returned when it resumed from an apply runs
-            // before its next mailbox message.
             let pending = actor
                 .exec
                 .cold_suspended
@@ -899,14 +1018,28 @@ fn drive_home_turn(
             let mut alias_outbound = Vec::new();
             let step = if let Some(step) = pending {
                 step
+            } else if let Some(step) = svc.step_pending(
+                pid,
+                &mut actor.exec.heap,
+                &mut outbound,
+                &mut alias_outbound,
+            ) {
+                step
             } else {
-                let Some(msg) = actor
-                    .exec
-                    .mailbox
-                    .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-                else {
+                let heap_ref = &actor.exec.heap;
+                let Some((msg, _ctok)) = actor.exec.mailbox.pop_matching_with_causal(
+                    &mut actor.hot.msg_head,
+                    &mut actor.hot.save_cursor,
+                    |w| svc.accepts_message(heap_ref, w),
+                ) else {
                     return TurnOutcome::WAITING_RECV;
                 };
+                let is_sens = actor
+                    .exec
+                    .cold_suspended
+                    .as_deref()
+                    .is_some_and(|c| c.sensitive);
+                svc.set_sensitive_hint(is_sens);
                 svc.step_message(
                     pid,
                     msg,
@@ -930,6 +1063,7 @@ fn drive_home_turn(
                         BoundaryOutcome::Caught {
                             class: RawWord::atom(ATOM_ERROR),
                             reason: RawWord::atom(ATOM_UNDEF),
+                            stacktrace: RawWord::nil(),
                         },
                         &mut actor.exec.heap,
                         &mut outbound,
@@ -960,7 +1094,13 @@ fn drive_home_turn(
                 None => TurnOutcome::YIELD,
                 Some(ServiceTurnStep::WaitForMessage) => TurnOutcome::WAITING_RECV,
                 Some(ServiceTurnStep::YieldMore) => {
-                    if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
+                    let heap_ref = &actor.exec.heap;
+                    if svc.has_pending_work()
+                        || actor
+                            .exec
+                            .mailbox
+                            .has_matching(actor.hot.msg_head, |w| svc.accepts_message(heap_ref, w))
+                    {
                         TurnOutcome::YIELD
                     } else {
                         TurnOutcome::WAITING_RECV
@@ -985,32 +1125,27 @@ fn drive_home_turn(
             }
         }
         ExecutionHome::RustFiber(fib) => {
-            // A fiber resuming from an apply takes its outcome, not mail.
-            let apply_outcome = actor
-                .exec
-                .cold_suspended
-                .as_mut()
-                .and_then(|cold| cold.pending_fiber_outcome.take());
-            let next_message = if apply_outcome.is_some() {
-                None
-            } else {
-                actor
-                    .exec
-                    .mailbox
-                    .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            };
+            let act_id = fib.activation_id;
+            let apply_outcome = fib.pending_resume.take();
+            let call_outcome = fib.call_outcome.take();
             let mut outbound = Vec::new();
+            let mut popped_traces = Vec::new();
             let step = {
                 let mut fctx = FiberCtx {
                     self_pid: pid,
+                    activation_id: act_id,
                     heap: &mut actor.exec.heap,
                     cold: &mut actor.exec.cold_suspended,
-                    next_message,
+                    mailbox: &mut actor.exec.mailbox,
+                    msg_head: &mut actor.hot.msg_head,
+                    save_cursor: &mut actor.hot.save_cursor,
+                    popped_traces: &mut popped_traces,
                     apply_outcome,
+                    call_outcome,
                     outbound: &mut outbound,
                     traced_sends: None,
                 };
-                fib.resume(&mut fctx)
+                fib.coro.resume(&mut fctx)
             };
             for (target, payload) in outbound {
                 events.push(LocalTurnEvent::Send { target, payload });
@@ -1024,20 +1159,33 @@ fn drive_home_turn(
                         TurnOutcome::WAITING_RECV
                     }
                 }
+                FiberStep::WaitNative => TurnOutcome::WAITING_NATIVE,
+                FiberStep::StartCall {
+                    target,
+                    req_payload,
+                    timeout_ms,
+                } => {
+                    let alias_ref = pack_alias_ref_id_for_pid(pid, true, false);
+                    let mon_ref = alloc_kernel_ref_id();
+                    pending_start_calls.push(PendingStartCall {
+                        act_id,
+                        alias_ref,
+                        mon_ref,
+                        target,
+                        req_payload,
+                        timeout_ms,
+                        sink: CallWaitSink::Fiber {
+                            activation_id: act_id,
+                        },
+                    });
+                    TurnOutcome::WAITING_NATIVE
+                }
                 FiberStep::ApplyBeam {
                     mod_name,
                     fun_name,
                     args,
                     catch_exceptions,
-                    unread,
                 } => {
-                    // The fiber's set-aside mail goes back to the mailbox for its
-                    // next receive.
-                    actor.exec.mailbox.return_unread(
-                        actor.hot.msg_head,
-                        &mut actor.hot.save_cursor,
-                        &unread,
-                    );
                     // This pool runs no BEAM code, so it answers the apply
                     // itself; the fiber takes the answer on its next turn.
                     let host_call = mod_name == "__dreamvm_host";
@@ -1059,6 +1207,7 @@ fn drive_home_turn(
                         _ if catch_exceptions => BoundaryOutcome::Caught {
                             class: RawWord::atom(ATOM_ERROR),
                             reason: RawWord::atom(ATOM_UNDEF),
+                            stacktrace: RawWord::nil(),
                         },
                         _ => {
                             *self_term_out =
@@ -1066,25 +1215,22 @@ fn drive_home_turn(
                             return TurnOutcome::fault(FAULT_EXIT);
                         }
                     };
-                    actor
-                        .exec
-                        .cold_suspended
-                        .get_or_insert_with(ColdSuspendedState::new_empty)
-                        .pending_fiber_outcome = Some(answer);
+                    fib.pending_resume = Some(answer);
                     TurnOutcome::YIELD
                 }
                 FiberStep::Done(val) => TurnOutcome::completed(val),
             }
         }
         ExecutionHome::RustThread(th) => {
-            while let Some(msg) = actor
-                .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            {
-                let det = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
-                th.bridge.push_to_thread(det);
-            }
+            let act_id = th.bridge.activation_id;
+            let mut popped_traces = Vec::new();
+            let mut has_recv_demand = th.bridge.satisfy_mailbox_demands(
+                &mut actor.exec.mailbox,
+                &mut actor.hot.msg_head,
+                &mut actor.hot.save_cursor,
+                &mut actor.exec.heap,
+                &mut popped_traces,
+            );
             for eff in th.bridge.drain_from_thread() {
                 match eff {
                     ThreadOutboundEffect::Send { to, payload } => {
@@ -1112,28 +1258,45 @@ fn drive_home_turn(
                         }
                         events.push(LocalTurnEvent::Effect(effect));
                     }
-                    // This pool runs no BEAM code, so nothing can be applied, and
-                    // the thread's set-aside mail goes back to the mailbox ahead
-                    // of what it has not taken yet.
-                    ThreadOutboundEffect::ApplyBeam { unread, .. } => {
-                        let unread: Vec<RawWord> = unread
-                            .into_iter()
-                            .chain(th.bridge.take_messages())
-                            .map(|m| m.materialize_into(&mut actor.exec.heap))
-                            .collect();
-                        actor.exec.mailbox.return_unread(
-                            actor.hot.msg_head,
-                            &mut actor.hot.save_cursor,
-                            &unread,
+                    ThreadOutboundEffect::Pdict { key, value } => {
+                        let prev = dreamvm_core_actor::exchange_pdict_entry(
+                            &mut actor.exec.cold_suspended,
+                            &mut actor.exec.heap,
+                            key,
+                            value,
                         );
-                        th.bridge.push_apply_outcome(Err((
-                            RawWord::atom(ATOM_ERROR),
-                            DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)),
-                        )));
+                        th.bridge.push_pdict_reply(prev);
+                    }
+                    ThreadOutboundEffect::StartCall {
+                        target,
+                        req_payload,
+                        timeout_ms,
+                    } => {
+                        let alias_ref = pack_alias_ref_id_for_pid(pid, true, false);
+                        let mon_ref = alloc_kernel_ref_id();
+                        pending_start_calls.push(PendingStartCall {
+                            act_id,
+                            alias_ref,
+                            mon_ref,
+                            target,
+                            req_payload,
+                            timeout_ms,
+                            sink: CallWaitSink::Thread(Arc::clone(&th.bridge)),
+                        });
+                    }
+                    ThreadOutboundEffect::ApplyBeam { .. } => {
+                        th.bridge.push_apply_outcome(Err(CaughtBeamException {
+                            class: RawWord::atom(ATOM_ERROR),
+                            reason: DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)),
+                            stacktrace: DetachedTerm::immediate(RawWord::nil()),
+                        }));
                     }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
                         let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
                         return TurnOutcome::completed(ret_w);
+                    }
+                    ThreadOutboundEffect::FinishedOutcome(_) => {
+                        return TurnOutcome::completed(RawWord::atom(ATOM_OK));
                     }
                     ThreadOutboundEffect::FinishedExit(reason_det) => {
                         *self_term_out = Some(reason_det);
@@ -1141,7 +1304,18 @@ fn drive_home_turn(
                     }
                 }
             }
-            TurnOutcome::WAITING_RECV
+            has_recv_demand |= th.bridge.satisfy_mailbox_demands(
+                &mut actor.exec.mailbox,
+                &mut actor.hot.msg_head,
+                &mut actor.hot.save_cursor,
+                &mut actor.exec.heap,
+                &mut popped_traces,
+            );
+            if has_recv_demand {
+                TurnOutcome::WAITING_RECV
+            } else {
+                TurnOutcome::WAITING_NATIVE
+            }
         }
         ExecutionHome::RustAsync(body) => {
             let mut outbox = Vec::new();
@@ -1180,153 +1354,68 @@ fn drive_home_turn(
         _ => TurnOutcome::fault(FAULT_EXIT),
     };
 
-    drain_retired_requests(actor, events);
+    for call in pending_start_calls {
+        let PendingStartCall {
+            act_id,
+            alias_ref,
+            mon_ref,
+            target,
+            req_payload,
+            timeout_ms,
+            sink,
+        } = call;
+        let env_det = prepare_call_wait_submission(
+            actor,
+            timer_wheel,
+            atom_gen_call,
+            atom_alias,
+            act_id,
+            alias_ref,
+            mon_ref,
+            target,
+            req_payload,
+            timeout_ms,
+            sink,
+        );
+        events.push(LocalTurnEvent::Effect(ProcessEffect::Monitor {
+            target,
+            monitor_ref: mon_ref,
+        }));
+        events.push(LocalTurnEvent::Send {
+            target,
+            payload: env_det,
+        });
+    }
+
+    drain_retired_requests(actor, dir, timer_wheel, events);
+    actor.reclaim_cold_if_quiescent();
     outcome
 }
 
-fn try_match_pending_call(
-    heap: &mut dreamvm_core_heap::RegionOwner,
-    active_calls: &mut Vec<ActivePendingCall>,
-    msg: RawWord,
+fn drain_retired_requests(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    timer_wheel: &mut LocalTimerWheel,
     events: &mut Vec<LocalTurnEvent>,
-    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
-) -> bool {
-    if active_calls.is_empty() || msg.tag() != TAG_TUPLE {
-        return false;
-    }
-
-    enum CallMatch {
-        Reply { call_idx: usize, reply_w: RawWord },
-        Down { call_idx: usize, reason_w: RawWord },
-    }
-
-    let matched = heap
-        .with_turn_read(msg, |read, _| {
-            let s = read.space_slice(msg.0);
-            let idx = msg.ptr_index();
-            let hdr = s.get(idx)?.0;
-            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                return None;
-            }
-            let arity = RawWord::header_payload(hdr);
-            if arity == 2 {
-                let ref_id = local_ref_id(read, *s.get(idx + 1)?)?;
-                let pos = active_calls.iter().position(|c| c.alias_ref == ref_id)?;
-                return Some(CallMatch::Reply {
-                    call_idx: pos,
-                    reply_w: *s.get(idx + 2)?,
-                });
-            }
-            if arity == 5 && s.get(idx + 1)?.as_atom() == Some(ATOM_DOWN) {
-                let ref_id = local_ref_id(read, *s.get(idx + 2)?)?;
-                let pos = active_calls.iter().position(|c| c.mon_ref == ref_id)?;
-                return Some(CallMatch::Down {
-                    call_idx: pos,
-                    reason_w: *s.get(idx + 5)?,
-                });
-            }
-            None
-        })
-        .flatten();
-
-    match matched {
-        Some(CallMatch::Reply { call_idx, reply_w }) => {
-            let call = active_calls.swap_remove(call_idx);
-            let det = DetachedTerm::from_owner(heap, reply_w);
-            let _ = call.cell.complete_ok(det);
-            if let Some(c) = cold.as_mut() {
-                c.outbound_monitors
-                    .retain(|m| m.monitor_ref != call.mon_ref);
-                c.flushed_monitors.insert(call.mon_ref);
-            }
-            events.push(LocalTurnEvent::Effect(ProcessEffect::Demonitor {
-                target: call.target_pid,
-                monitor_ref: call.mon_ref,
-            }));
-            true
-        }
-        Some(CallMatch::Down { call_idx, reason_w }) => {
-            let call = active_calls.swap_remove(call_idx);
-            let det = DetachedTerm::from_owner(heap, reason_w);
-            let _ = call.cell.complete_down(det);
-            if let Some(c) = cold.as_mut() {
-                c.active_aliases.retain(|&r| r != call.alias_ref);
-                c.outbound_monitors
-                    .retain(|m| m.monitor_ref != call.mon_ref);
-            }
-            true
-        }
-        None => false,
-    }
-}
-
-/// The id of the local reference `word` points at, or `None` for any other term.
-fn local_ref_id(read: &TurnRead<'_, '_>, word: RawWord) -> Option<u64> {
-    if word.tag() != TAG_BOXED {
-        return None;
-    }
-    let s = read.space_slice(word.0);
-    let idx = word.ptr_index();
-    dreamvm_core_word::decode_vm_local_ref_id(s.get(idx)?.0, s.get(idx + 1)?.0)
-}
-
-fn flush_alias_reply_from_mailbox(actor: &mut Actor, alias_ref: u64) {
-    let start = actor.hot.msg_head as usize;
-    for abs_idx in start..actor.exec.mailbox.entries.len() {
-        let msg = actor.exec.mailbox.entries[abs_idx];
-        if msg.tag() != TAG_TUPLE {
-            continue;
-        }
-        let is_match = actor
-            .exec
-            .heap
-            .with_turn_read(msg, |read, _| {
-                let s = read.space_slice(msg.0);
-                let idx = msg.ptr_index();
-                let hdr = s.get(idx)?.0;
-                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
-                    return Some(false);
-                }
-                Some(local_ref_id(read, *s.get(idx + 1)?) == Some(alias_ref))
-            })
-            .flatten()
-            .unwrap_or(false);
-        if is_match {
-            let mut cur = (abs_idx - start) as u32;
-            actor
-                .exec
-                .mailbox
-                .remove_at_cursor(&mut actor.hot.msg_head, &mut cur);
-            break;
-        }
-    }
-}
-
-fn drain_retired_requests(actor: &mut Actor, events: &mut Vec<LocalTurnEvent>) {
+) {
     let retired_list = if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
-        let list: Vec<_> = fh
-            .retired_sink
+        fh.retired_sink
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain(..)
-            .collect();
-        for r in &list {
-            fh.active_calls.retain(|c| c.alias_ref != r.alias_ref);
-        }
-        list
+            .collect()
     } else {
         Vec::new()
     };
     for r in retired_list {
-        let _ = actor.deactivate_alias(r.alias_ref);
-        let _ = actor.remove_outbound_monitor(r.mon_ref);
-        actor.mark_monitor_flushed(r.mon_ref);
-        let _ = flush_monitor_down_from_mailbox(actor, r.mon_ref);
-        flush_alias_reply_from_mailbox(actor, r.alias_ref);
-        events.push(LocalTurnEvent::Effect(ProcessEffect::Demonitor {
-            target: r.target_pid,
-            monitor_ref: r.mon_ref,
-        }));
+        if let Some((target, monitor_ref)) =
+            retire_cancelled_call_wait_in_turn(actor, r, dir, timer_wheel)
+        {
+            events.push(LocalTurnEvent::Effect(ProcessEffect::Demonitor {
+                target,
+                monitor_ref,
+            }));
+        }
     }
 }
 
@@ -1375,6 +1464,7 @@ impl NativeActorPool {
             workers: Vec::with_capacity(count),
         };
         for i in 0..count {
+            let _ = pool.dir.shards[i].mark_worker_started();
             let dir_c = Arc::clone(&pool.dir);
             let atoms_c = Arc::clone(&pool.atoms);
             let owners_c = Arc::clone(&pool.owners);
@@ -1403,8 +1493,11 @@ impl NativeActorPool {
                         let wait_ms = shard
                             .timer_wheel
                             .earliest_active_deadline()
-                            .map(|d| d.saturating_sub(now_ms).clamp(1, 5))
+                            .map(|d| d.saturating_sub(now_ms).min(5))
                             .unwrap_or(5);
+                        if wait_ms == 0 {
+                            continue;
+                        }
                         dir_c.shards[i].park(
                             Duration::from_millis(wait_ms),
                             dir_c.statistics.msacc_enabled(),

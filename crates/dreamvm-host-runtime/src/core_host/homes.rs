@@ -9,7 +9,7 @@ use core::num::NonZeroU32;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 #[cfg(feature = "fiber")]
 use std::sync::atomic::AtomicU64;
@@ -708,8 +708,8 @@ pub(crate) enum CorePoolBackend {
 struct FiberWakeInner {
     stopped: bool,
     worker: Option<JoinHandle<()>>,
-    active: HashMap<u64, (Instant, u64)>,
-    deadlines: BinaryHeap<Reverse<(Instant, u64, u64)>>,
+    active: HashMap<(u64, u64), (Instant, u64)>,
+    deadlines: BinaryHeap<Reverse<(Instant, u64, u64, u64)>>,
 }
 
 #[cfg(feature = "fiber")]
@@ -736,8 +736,9 @@ impl FiberWakeQueue {
 
     fn compact_deadlines(g: &mut FiberWakeInner) {
         if g.deadlines.len() > g.active.len().saturating_mul(2).saturating_add(64) {
-            g.deadlines
-                .retain(|Reverse((when, id, pid))| g.active.get(pid) == Some(&(*when, *id)));
+            g.deadlines.retain(|Reverse((when, id, pid, act_id))| {
+                g.active.get(&(*pid, *act_id)) == Some(&(*when, *id))
+            });
         }
     }
 
@@ -745,6 +746,7 @@ impl FiberWakeQueue {
         self: &Arc<Self>,
         deadline: Instant,
         pid: RawWord,
+        activation_id: u64,
         dir: &Arc<PidSlotDirectory>,
     ) -> Result<(), std::io::Error> {
         let mut g = self
@@ -757,8 +759,9 @@ impl FiberWakeQueue {
                 "fiber wake queue stopped",
             ));
         }
+        let key = (pid.0, activation_id);
         if g.active
-            .get(&pid.0)
+            .get(&key)
             .is_some_and(|&(existing, _)| existing == deadline)
         {
             return Ok(());
@@ -772,19 +775,20 @@ impl FiberWakeQueue {
             g.worker = Some(join);
         }
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
-        g.active.insert(pid.0, (deadline, id));
-        g.deadlines.push(Reverse((deadline, id, pid.0)));
+        g.active.insert(key, (deadline, id));
+        g.deadlines
+            .push(Reverse((deadline, id, pid.0, activation_id)));
         Self::compact_deadlines(&mut g);
         self.cvar.notify_one();
         Ok(())
     }
 
-    pub(crate) fn cancel(&self, pid: RawWord) {
+    pub(crate) fn cancel(&self, pid: RawWord, activation_id: u64) {
         let mut g = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.active.remove(&pid.0).is_some() {
+        if g.active.remove(&(pid.0, activation_id)).is_some() {
             Self::compact_deadlines(&mut g);
         }
     }
@@ -795,22 +799,24 @@ impl FiberWakeQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !g.stopped {
-            while let Some(&Reverse((when, id, pid_raw))) = g.deadlines.peek() {
-                if g.active.get(&pid_raw) == Some(&(when, id)) {
+            while let Some(&Reverse((when, id, pid_raw, act_id))) = g.deadlines.peek() {
+                if g.active.get(&(pid_raw, act_id)) == Some(&(when, id)) {
                     break;
                 }
                 g.deadlines.pop();
             }
             let now = Instant::now();
-            if let Some(&Reverse((when, id, pid_raw))) = g.deadlines.peek() {
+            if let Some(&Reverse((when, id, pid_raw, act_id))) = g.deadlines.peek() {
                 if when <= now {
                     g.deadlines.pop();
-                    if g.active.get(&pid_raw) == Some(&(when, id)) {
-                        g.active.remove(&pid_raw);
+                    if g.active.get(&(pid_raw, act_id)) == Some(&(when, id)) {
+                        g.active.remove(&(pid_raw, act_id));
                         drop(g);
                         let _ = dir.send_signal(
                             RawWord(pid_raw),
-                            dreamvm_core_actor::SignalEnvelope::PollHome,
+                            dreamvm_core_actor::SignalEnvelope::WakeActivation {
+                                activation_id: act_id,
+                            },
                         );
                         g = self
                             .state
@@ -1773,8 +1779,19 @@ impl CoreNodeInner {
         }
     }
 
-    /// A raised BEAM exception of `class` (an atom id) with `reason`.
+    /// A raised BEAM exception of `class` (an atom id) with `reason` (and empty stacktrace).
+    #[cfg(feature = "beam-core")]
     pub(crate) fn raised(&self, class: Option<u32>, reason: &DetachedTerm) -> EvalError {
+        self.raised_with_stacktrace(class, reason, None)
+    }
+
+    /// A raised BEAM exception of `class` (an atom id) with `reason` and optional `stacktrace`.
+    pub(crate) fn raised_with_stacktrace(
+        &self,
+        class: Option<u32>,
+        reason: &DetachedTerm,
+        stacktrace: Option<&DetachedTerm>,
+    ) -> EvalError {
         let class = class
             .and_then(|id| self.atom_name(id))
             .map_or(ExceptionClass::Error, |name| {
@@ -1783,6 +1800,9 @@ impl CoreNodeInner {
         EvalError::Raised {
             class,
             reason: self.owned_term(reason),
+            stacktrace: stacktrace.map_or_else(dreamvm_nif::core_codec::OwnedTerm::nil, |st| {
+                self.owned_term(st)
+            }),
         }
     }
 
@@ -2435,26 +2455,29 @@ impl CoreNodeInner {
 /// before reusing its `MailboxQueue`.
 pub struct CoreCallFuture<'a, Resp> {
     ctx: &'a CoreAsyncCtx,
-    state: CallFutureState<'a>,
+    state: CallFutureState,
     _marker: core::marker::PhantomData<fn() -> Resp>,
 }
 
-enum CallFutureState<'a> {
+enum CallFutureState {
     ImmediateErr(Option<CallError>),
     InFlight {
         pending: PendingRequest,
-        timeout: CallTimeout<'a>,
+        timeout: CallTimeout,
     },
     Done,
 }
 
 /// What ends a call that has no reply yet.
-enum CallTimeout<'a> {
-    /// A timer on this process's scheduler, as `gen:call`'s `receive ... after`.
-    Timer(Pin<Box<dyn Future<Output = ()> + Send + 'a>>),
+enum CallTimeout {
+    /// Managed by `ColdSuspendedState::call_waits` on this process's `LocalTimerWheel`
+    /// (`TIMER_KIND_CALL_DEADLINE`), including OTP's post-timeout signal-drain tie-break.
+    WheelManaged,
+    /// Unbounded (`Duration::MAX` / `infinity`).
+    Infinite,
     /// A host thread's own clock; its executor polls again at the deadline.
     ///
-    /// Blocking host calls use this rather than [`Self::Timer`]: a cancelled
+    /// Blocking host calls use this rather than [`Self::WheelManaged`]: a cancelled
     /// scheduler timer still leaves its timer-wheel bucket's allocation behind,
     /// so a completed blocking call would retain memory it never needed. A
     /// Tokio timeout is no substitute, because a caller-supplied current-thread
@@ -2486,13 +2509,18 @@ where
                                 .decode_detached(&det)
                                 .map_err(|e| CallError::decode(this.ctx.inner.owned_term(&det), e)),
                         ),
-                        Err(down_reason) => Poll::Ready(Err(CallError::ServerDown(
-                            this.ctx.inner.owned_term(&down_reason),
-                        ))),
+                        Err(dreamvm_core_actor::CallWaitErr::Down(down_reason)) => {
+                            Poll::Ready(Err(CallError::ServerDown(
+                                this.ctx.inner.owned_term(&down_reason),
+                            )))
+                        }
+                        Err(dreamvm_core_actor::CallWaitErr::Timeout) => {
+                            Poll::Ready(Err(CallError::Timeout))
+                        }
                     };
                 }
                 let timed_out = match timeout {
-                    CallTimeout::Timer(sleep) => sleep.as_mut().poll(cx).is_ready(),
+                    CallTimeout::WheelManaged | CallTimeout::Infinite => false,
                     CallTimeout::Deadline(deadline) => Instant::now() >= *deadline,
                 };
                 if timed_out {
@@ -2509,7 +2537,7 @@ where
 
 /// Execution context for Home 1 (`CoreProcessSpec::async_fn`): async Rust future
 /// sharing a first-class `Actor` `Pid`, `MailboxQueue`, `LocalTimerWheel`,
-/// one-shot aliases, and same-pid `.beam` `SuspendedContinuation`.
+/// one-shot aliases, and same-pid `.beam` `ActivationStack` calls.
 #[derive(Clone)]
 pub struct CoreAsyncCtx {
     handle: AsyncHandle,
@@ -2776,6 +2804,19 @@ impl CoreAsyncCtx {
         self.handle.recv().await
     }
 
+    /// Awaits only OTP `{system, From, Req}` or `{'EXIT', Parent, Reason}` messages while
+    /// `sys:suspend` is active, leaving all other mailbox messages untouched in FIFO order.
+    pub(crate) async fn recv_sys_or_parent_exit(
+        &self,
+        parent: Option<RawWord>,
+        atom_system: u32,
+        atom_exit: u32,
+    ) -> DetachedTerm {
+        self.handle
+            .recv_sys_or_parent_exit(parent, atom_system, atom_exit)
+            .await
+    }
+
     /// The next message already in this actor's mailbox, without waiting.
     pub fn try_recv_raw(&self) -> Option<DetachedTerm> {
         self.handle.try_recv()
@@ -2840,9 +2881,16 @@ impl CoreAsyncCtx {
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        let timer =
-            || CallTimeout::Timer(Box::pin(self.handle.sleep_ms(duration_to_ms_ceil(timeout))));
-        self.start_call(target.into(), req, timer)
+        if timeout == Duration::MAX {
+            self.start_call(target.into(), req, None, CallTimeout::Infinite)
+        } else {
+            self.start_call(
+                target.into(),
+                req,
+                Some(duration_to_ms_ceil(timeout)),
+                CallTimeout::WheelManaged,
+            )
+        }
     }
 
     /// [`Self::call`] bounded by a host thread's `deadline` instead of a
@@ -2857,14 +2905,15 @@ impl CoreAsyncCtx {
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        self.start_call(target, req, || CallTimeout::Deadline(deadline))
+        self.start_call(target, req, None, CallTimeout::Deadline(deadline))
     }
 
     fn start_call<'a, Req, Resp>(
         &'a self,
         dst: ProcessDest,
         req: &Req,
-        timeout: impl FnOnce() -> CallTimeout<'a>,
+        wheel_timeout_ms: Option<u64>,
+        timeout: CallTimeout,
     ) -> CoreCallFuture<'a, Resp>
     where
         Req: NifBeamEncode,
@@ -2908,18 +2957,17 @@ impl CoreAsyncCtx {
                 };
             }
         };
-        let pending = self.handle.call_gen_server(target_raw, req_payload);
+        let pending =
+            self.handle
+                .call_gen_server_timeout(target_raw, req_payload, wheel_timeout_ms);
         CoreCallFuture {
             ctx: self,
-            state: CallFutureState::InFlight {
-                pending,
-                timeout: timeout(),
-            },
+            state: CallFutureState::InFlight { pending, timeout },
             _marker: core::marker::PhantomData,
         }
     }
 
-    /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via `SuspendedContinuation`!
+    /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via `ParkedNativeActivation`!
     pub async fn apply<A, Resp>(
         &self,
         module: &str,
@@ -2979,7 +3027,11 @@ impl CoreAsyncCtx {
             .await
         {
             Ok(det) => self.inner.decode_reply(&det),
-            Err((class_w, reason_det)) => Err(self.inner.raised(class_w.as_atom(), &reason_det)),
+            Err(caught) => Err(self.inner.raised_with_stacktrace(
+                caught.class.as_atom(),
+                &caught.reason,
+                Some(&caught.stacktrace),
+            )),
         }
     }
     /// Invokes a `.beam` `M:F(Args)` with a pre-packed [`dreamvm_nif::imports::ImportArgPack`]
@@ -3010,7 +3062,11 @@ impl CoreAsyncCtx {
             .await
         {
             Ok(det) => self.inner.decode_reply(&det),
-            Err((class_w, reason_det)) => Err(self.inner.raised(class_w.as_atom(), &reason_det)),
+            Err(caught) => Err(self.inner.raised_with_stacktrace(
+                caught.class.as_atom(),
+                &caught.reason,
+                Some(&caught.stacktrace),
+            )),
         }
     }
 
@@ -3061,9 +3117,11 @@ impl CoreAsyncCtx {
                 .await
             {
                 Ok(det) => self.inner.decode_reply_detailed(&det),
-                Err((class_w, reason_det)) => {
-                    Err(self.inner.raised(class_w.as_atom(), &reason_det))
-                }
+                Err(caught) => Err(self.inner.raised_with_stacktrace(
+                    caught.class.as_atom(),
+                    &caught.reason,
+                    Some(&caught.stacktrace),
+                )),
             }
         }
     }
@@ -3080,8 +3138,6 @@ pub struct CoreThreadCtx<'a> {
     raw_ctx: &'a mut ThreadCtx,
     inner: Arc<CoreNodeInner>,
     owner: CoreResourceOwner,
-    unread_stash: VecDeque<DetachedTerm>,
-    local_pdict: HashMap<String, DetachedTerm>,
 }
 
 impl CoreThreadCtx<'_> {
@@ -3112,45 +3168,16 @@ impl CoreThreadCtx<'_> {
         V: NifBeamEncode,
         Prev: for<'turn> NifBeamDecode<'turn>,
     {
-        #[cfg(feature = "beam-core")]
-        if !matches!(self.inner.backend, CorePoolBackend::Native(_)) {
-            let key_atom = Atom::from_utf8(key.as_bytes()).map_err(|_| {
-                CallError::Encode(dreamvm_nif::core_codec::CoreEncodeError::AtomTooLong)
-            })?;
-            let key_det = self
-                .inner
-                .encode_detached(&key_atom)
-                .map_err(CallError::Encode)?;
-            let val_det = self.inner.encode_detached(val).map_err(CallError::Encode)?;
-            let mut unread = Vec::with_capacity(self.unread_stash.len());
-            while let Some(m) = self.unread_stash.pop_front() {
-                unread.push(m);
-            }
-            let outcome = self.raw_ctx.apply_beam(
-                "erlang".to_owned(),
-                "put".to_owned(),
-                vec![key_det, val_det],
-                true,
-                unread,
-            );
-            match outcome {
-                Some(Ok(det)) => {
-                    if det.as_atom() == Some(dreamvm_core_word::ATOM_UNDEFINED) {
-                        return Ok(None);
-                    }
-                    return self
-                        .inner
-                        .decode_detached(&det)
-                        .map(Some)
-                        .map_err(|e| CallError::decode(self.inner.owned_term(&det), e));
-                }
-                Some(Err(_)) | None => {
-                    return Err(CallError::VmStopped);
-                }
-            }
-        }
-        let encoded = self.inner.encode_detached(val).map_err(CallError::Encode)?;
-        match self.local_pdict.insert(key.to_owned(), encoded) {
+        let _ = Atom::from_utf8(key.as_bytes()).map_err(|_| {
+            CallError::Encode(dreamvm_nif::core_codec::CoreEncodeError::AtomTooLong)
+        })?;
+        let val_det = self.inner.encode_detached(val).map_err(CallError::Encode)?;
+        let key_w = RawWord::atom(self.inner.atoms.intern(key));
+        let prev_opt = self
+            .raw_ctx
+            .pdict(key_w, Some(val_det))
+            .ok_or(CallError::VmStopped)?;
+        match prev_opt {
             Some(old) => self
                 .inner
                 .decode_detached(&old)
@@ -3165,38 +3192,13 @@ impl CoreThreadCtx<'_> {
     where
         V: for<'turn> NifBeamDecode<'turn>,
     {
-        #[cfg(feature = "beam-core")]
-        if !matches!(self.inner.backend, CorePoolBackend::Native(_)) {
-            let Some(atom_id) = lookup_atom_existing(&self.inner.atoms, key) else {
-                return Ok(None);
-            };
-            let key_det = DetachedTerm::immediate(RawWord::atom(atom_id));
-            let mut unread = Vec::with_capacity(self.unread_stash.len());
-            while let Some(m) = self.unread_stash.pop_front() {
-                unread.push(m);
-            }
-            let outcome = self.raw_ctx.apply_beam(
-                "erlang".to_owned(),
-                "get".to_owned(),
-                vec![key_det],
-                true,
-                unread,
-            );
-            return match outcome {
-                Some(Ok(det)) => {
-                    if det.as_atom() == Some(dreamvm_core_word::ATOM_UNDEFINED) {
-                        Ok(None)
-                    } else {
-                        self.inner.decode_detached(&det).map(Some)
-                    }
-                }
-                Some(Err(_)) | None => Ok(None),
-            };
-        }
-        match self.local_pdict.get(key) {
-            Some(det) => self.inner.decode_detached(det).map(Some),
-            None => Ok(None),
-        }
+        let Some(atom_id) = lookup_atom_existing(&self.inner.atoms, key) else {
+            return Ok(None);
+        };
+        let Some(Some(det)) = self.raw_ctx.pdict(RawWord::atom(atom_id), None) else {
+            return Ok(None);
+        };
+        self.inner.decode_detached(&det).map(Some)
     }
 
     /// Registers `name` for this OS-thread actor.
@@ -3216,25 +3218,14 @@ impl CoreThreadCtx<'_> {
         }
     }
 
-    fn finish_call_demonitor(&mut self, target_raw: RawWord, mon_ref: u64) {
-        // Retire `mon_ref` at the scheduler bridge before submitting `Demonitor`:
-        // any racing `'DOWN'` is dropped at the bridge (or on receive), and once
-        // the scheduler executes `Demonitor` it reclaims the retired record
-        // without requiring caller `recv` calls or mailbox sync tokens.
-        self.raw_ctx.retire_monitor(target_raw, mon_ref);
-    }
-
     #[cfg(test)]
     fn retired_call_monitor_count(&self) -> usize {
         self.raw_ctx.retired_monitor_count()
     }
 
-    /// Explicitly named blocking round-trip probe returning buffered message count.
+    /// Explicitly named blocking round-trip probe returning unread mailbox message count.
     pub fn probe(&mut self) -> usize {
-        while let Some(m) = self.raw_ctx.recv_timeout(Duration::ZERO) {
-            self.unread_stash.push_back(m);
-        }
-        self.unread_stash.len()
+        self.raw_ctx.probe_mailbox_len()
     }
 
     /// Sends a `BeamEncode` message to `target`.
@@ -3288,11 +3279,13 @@ impl CoreThreadCtx<'_> {
         }
     }
 
-    /// Blocks up to `timeout` waiting for a raw `DetachedTerm`.
+    /// Synchronously pops at most one ready `DetachedTerm` from `Actor::mailbox` without blocking.
+    pub fn try_recv_raw(&mut self) -> Option<DetachedTerm> {
+        self.raw_ctx.try_recv()
+    }
+
+    /// Blocks up to `timeout` waiting for a raw `DetachedTerm` via explicit `RecvDemand`.
     pub fn recv_raw(&mut self, timeout: Duration) -> Option<DetachedTerm> {
-        if let Some(stashed) = self.unread_stash.pop_front() {
-            return Some(stashed);
-        }
         self.raw_ctx.recv_timeout(timeout)
     }
 
@@ -3318,8 +3311,8 @@ impl CoreThreadCtx<'_> {
         &self.inner
     }
 
-    /// Synchronous OTP `$gen_call` from this OS-thread actor, preserving any
-    /// unrelated messages that arrive while waiting.
+    /// Synchronous OTP `$gen_call` from this OS-thread actor via shard-owned `CallWaitEntry`,
+    /// leaving unrelated mailbox messages untouched in `Actor::mailbox`.
     pub fn call<Req, Resp>(
         &mut self,
         target: impl Into<ProcessDest>,
@@ -3330,6 +3323,9 @@ impl CoreThreadCtx<'_> {
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(CallError::VmStopped);
+        }
         let dst = target.into();
         self.inner
             .check_dest_owner(&dst)
@@ -3340,58 +3336,21 @@ impl CoreThreadCtx<'_> {
         if target_raw == self.raw_ctx.self_pid() {
             return Err(CallError::CallingSelf);
         }
-        let tag_ref_id = alloc_kernel_ref_id();
-        let req_w = self
-            .inner
-            .encode_on(req, &mut self.raw_ctx.local_heap)
-            .map_err(CallError::Encode)?;
-        let tag_w = alloc_local_ref_on_owner(&mut self.raw_ctx.local_heap, tag_ref_id);
-        let atom_gen_call = self.inner.atoms.intern("$gen_call");
-        self.raw_ctx.local_heap.reserve_young(7);
-        let from_idx = self.raw_ctx.local_heap.young_top;
-        self.raw_ctx.local_heap.young[from_idx] = RawWord::tuple_header(2);
-        self.raw_ctx.local_heap.young[from_idx + 1] = self.raw_ctx.self_pid();
-        self.raw_ctx.local_heap.young[from_idx + 2] = tag_w;
-        let from_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, from_idx);
-        let call_idx = from_idx + 3;
-        self.raw_ctx.local_heap.young[call_idx] = RawWord::tuple_header(3);
-        self.raw_ctx.local_heap.young[call_idx + 1] = RawWord::atom(atom_gen_call);
-        self.raw_ctx.local_heap.young[call_idx + 2] = from_tup;
-        self.raw_ctx.local_heap.young[call_idx + 3] = req_w;
-        self.raw_ctx.local_heap.young_top = call_idx + 4;
-        let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
-        let env_det = DetachedTerm::from_owner(&mut self.raw_ctx.local_heap, env_tup);
-        let mon_ref = self.raw_ctx.monitor(target_raw);
-        self.raw_ctx.send(SentTo::Process(target_raw), env_det);
-
-        let deadline = dreamvm_core_actor::instant_after(timeout);
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                self.finish_call_demonitor(target_raw, mon_ref);
-                return Err(CallError::Timeout);
+        let req_det = self.inner.encode_detached(req).map_err(CallError::Encode)?;
+        let timeout_ms = (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout));
+        match self
+            .raw_ctx
+            .call_gen_server(target_raw, req_det, timeout_ms)
+        {
+            Some(dreamvm_core_actor::CallWaitOutcome::Reply(reply_det)) => self
+                .inner
+                .decode_detached(&reply_det)
+                .map_err(|e| CallError::decode(self.inner.owned_term(&reply_det), e)),
+            Some(dreamvm_core_actor::CallWaitOutcome::Down(reason_det)) => {
+                Err(CallError::ServerDown(self.inner.owned_term(&reason_det)))
             }
-            let Some(msg_det) = self.raw_ctx.recv_timeout(rem) else {
-                self.finish_call_demonitor(target_raw, mon_ref);
-                return Err(CallError::Timeout);
-            };
-            let matched =
-                match_sync_call_msg(&mut self.raw_ctx.local_heap, &msg_det, tag_ref_id, mon_ref);
-            match matched {
-                Some(SyncCallMatch::Reply(reply_det)) => {
-                    self.finish_call_demonitor(target_raw, mon_ref);
-                    return self
-                        .inner
-                        .decode_detached(&reply_det)
-                        .map_err(|e| CallError::decode(self.inner.owned_term(&reply_det), e));
-                }
-                Some(SyncCallMatch::Down(reason_det)) => {
-                    return Err(CallError::ServerDown(self.inner.owned_term(&reason_det)));
-                }
-                None => {
-                    self.unread_stash.push_back(msg_det);
-                }
-            }
+            Some(dreamvm_core_actor::CallWaitOutcome::Timeout) => Err(CallError::Timeout),
+            None => Err(CallError::VmStopped),
         }
     }
 
@@ -3455,13 +3414,15 @@ impl CoreThreadCtx<'_> {
                 function.to_owned(),
                 det_args,
                 catch_exceptions,
-                // The apply receives the mail this thread set aside first.
-                self.unread_stash.drain(..).collect(),
             )
             .ok_or(EvalError::VmStopped)?;
         match outcome {
             Ok(det) => self.inner.decode_reply(&det),
-            Err((class, reason)) => Err(self.inner.raised(class.as_atom(), &reason)),
+            Err(caught) => Err(self.inner.raised_with_stacktrace(
+                caught.class.as_atom(),
+                &caught.reason,
+                Some(&caught.stacktrace),
+            )),
         }
     }
 
@@ -3487,17 +3448,15 @@ impl CoreThreadCtx<'_> {
         let det_args = import_pack_to_detached_terms(args).ok_or(EvalError::VmStopped)?;
         let outcome = self
             .raw_ctx
-            .apply_beam(
-                module.to_owned(),
-                function.to_owned(),
-                det_args,
-                true,
-                self.unread_stash.drain(..).collect(),
-            )
+            .apply_beam(module.to_owned(), function.to_owned(), det_args, true)
             .ok_or(EvalError::VmStopped)?;
         match outcome {
             Ok(det) => self.inner.decode_reply(&det),
-            Err((class, reason)) => Err(self.inner.raised(class.as_atom(), &reason)),
+            Err(caught) => Err(self.inner.raised_with_stacktrace(
+                caught.class.as_atom(),
+                &caught.reason,
+                Some(&caught.stacktrace),
+            )),
         }
     }
 
@@ -3541,12 +3500,15 @@ impl CoreThreadCtx<'_> {
                 mfa.function.as_str().to_owned(),
                 det_args,
                 true,
-                self.unread_stash.drain(..).collect(),
             )
             .ok_or(EvalError::VmStopped)?;
         match outcome {
             Ok(det) => self.inner.decode_reply_detailed(&det),
-            Err((class, reason)) => Err(self.inner.raised(class.as_atom(), &reason)),
+            Err(caught) => Err(self.inner.raised_with_stacktrace(
+                caught.class.as_atom(),
+                &caught.reason,
+                Some(&caught.stacktrace),
+            )),
         }
     }
 }
@@ -3636,66 +3598,42 @@ impl<F: Future> Future for EnterTokio<F> {
     }
 }
 
-enum SyncCallMatch {
-    Reply(DetachedTerm),
-    Down(DetachedTerm),
-}
-
-fn match_sync_call_msg(
+fn match_down_msg(
     heap: &mut RegionOwner,
     msg_det: &DetachedTerm,
-    expected_tag_ref: u64,
     expected_mon_ref: u64,
-) -> Option<SyncCallMatch> {
+) -> Option<DetachedTerm> {
     let msg_w = msg_det.materialize_into(heap);
     if msg_w.tag() != TAG_TUPLE {
         return None;
     }
-    enum RawMatch {
-        Reply(RawWord),
-        Down(RawWord),
-    }
-    let found = heap
+    let reason_w = heap
         .with_turn_read(msg_w, |read, _| {
             let s = read.space_slice(msg_w.0);
             let idx = msg_w.ptr_index();
             let hdr = s.get(idx)?.0;
-            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE
+                || RawWord::header_payload(hdr) != 5
+                || s.get(idx + 1)?.as_atom() != Some(ATOM_DOWN)
+            {
                 return None;
             }
-            let arity = RawWord::header_payload(hdr);
-            if arity == 2 {
-                let tag_w = *s.get(idx + 1)?;
-                if tag_w.tag() != TAG_BOXED {
-                    return None;
-                }
-                let rs = read.space_slice(tag_w.0);
-                let ri = tag_w.ptr_index();
-                if dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)
-                    == Some(expected_tag_ref)
-                {
-                    return Some(RawMatch::Reply(*s.get(idx + 2)?));
-                }
-            } else if arity == 5 && s.get(idx + 1)?.as_atom() == Some(ATOM_DOWN) {
-                let ref_w = *s.get(idx + 2)?;
-                if ref_w.tag() != TAG_BOXED {
-                    return None;
-                }
-                let rs = read.space_slice(ref_w.0);
-                let ri = ref_w.ptr_index();
-                if dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)
-                    == Some(expected_mon_ref)
-                {
-                    return Some(RawMatch::Down(*s.get(idx + 5)?));
-                }
+            let ref_w = *s.get(idx + 2)?;
+            if ref_w.tag() != TAG_BOXED {
+                return None;
             }
-            None
+            let rs = read.space_slice(ref_w.0);
+            let ri = ref_w.ptr_index();
+            if dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)
+                == Some(expected_mon_ref)
+            {
+                Some(*s.get(idx + 5)?)
+            } else {
+                None
+            }
         })
         .flatten()?;
-    Some(match found {
-        RawMatch::Reply(w) => SyncCallMatch::Reply(DetachedTerm::from_owner(heap, w)),
-        RawMatch::Down(w) => SyncCallMatch::Down(DetachedTerm::from_owner(heap, w)),
-    })
+    Some(DetachedTerm::from_owner(heap, reason_w))
 }
 
 // ============================================================================
@@ -3732,18 +3670,18 @@ impl CoreFiberCtx<'_, '_> {
         self.raw_ctx.heap
     }
 
-    /// Takes the newly popped mailbox `RawWord` for this turn, if any.
+    /// Takes the next unread mailbox `RawWord` on explicit demand, if any.
     #[inline(always)]
     pub fn take_raw_message(&mut self) -> Option<RawWord> {
-        self.raw_ctx.next_message.take()
+        self.raw_ctx.try_pop_message()
     }
 
-    /// Takes and decodes the newly popped mailbox message, if present.
+    /// Takes and decodes the next unread mailbox message on explicit demand, if present.
     pub fn take_message<M>(&mut self) -> Option<Result<M, CoreDecodeError>>
     where
         M: for<'turn> NifBeamDecode<'turn>,
     {
-        let raw = self.raw_ctx.next_message.take()?;
+        let raw = self.raw_ctx.try_pop_message()?;
         Some(self.inner.decode_on(self.raw_ctx.heap, raw))
     }
 
@@ -3854,12 +3792,7 @@ enum StackfulWaitState {
     Sleeping {
         deadline: Instant,
     },
-    WaitingCall {
-        target_raw: RawWord,
-        tag_ref_id: u64,
-        mon_ref: u64,
-        deadline: Instant,
-    },
+    WaitingCallOutcome,
     WaitingApplyBeam {
         module: String,
         function: String,
@@ -3893,8 +3826,8 @@ struct StackfulFiberDriver {
     coro: PinnedCoroutine,
     inner: Arc<CoreNodeInner>,
     self_pid: Option<RawWord>,
+    activation_id: Option<u64>,
     on_init: Option<FiberInitCallback>,
-    unread_stash: VecDeque<DetachedTermSlab>,
     monitored_targets: HashMap<u64, RawWord>,
     wait_state: StackfulWaitState,
 }
@@ -3902,8 +3835,8 @@ struct StackfulFiberDriver {
 #[cfg(feature = "fiber")]
 impl Drop for StackfulFiberDriver {
     fn drop(&mut self) {
-        if let Some(pid) = self.self_pid {
-            self.inner.wake_queue.cancel(pid);
+        if let (Some(pid), Some(act_id)) = (self.self_pid, self.activation_id) {
+            self.inner.wake_queue.cancel(pid, act_id);
         }
         #[cfg(feature = "beam-core")]
         if let StackfulWaitState::WaitingEvalIsolated { runner_pid, .. } = self.wait_state {
@@ -4011,7 +3944,12 @@ impl StackfulFiberDriver {
         if self
             .inner
             .wake_queue
-            .schedule(next_poll, raw_ctx.self_pid, &self.inner.dir)
+            .schedule(
+                next_poll,
+                raw_ctx.self_pid,
+                raw_ctx.activation_id,
+                &self.inner.dir,
+            )
             .is_err()
         {
             self.inner.kill_raw(runner_pid);
@@ -4027,7 +3965,7 @@ impl StackfulFiberDriver {
             arity,
             deadline,
         };
-        Ok(FiberStep::WaitRecv)
+        Ok(FiberStep::WaitNative)
     }
 
     fn fiber_send(
@@ -4107,7 +4045,6 @@ impl StackfulFiberDriver {
             fun_name: "raise_exit".to_owned(),
             args: vec![reason_w],
             catch_exceptions: false,
-            unread: Vec::new(),
         }
     }
 
@@ -4346,6 +4283,7 @@ impl FiberCoroutine for StackfulFiberDriver {
 
         if self.cached_owner.is_none() {
             self.self_pid = Some(raw_ctx.self_pid);
+            self.activation_id = Some(raw_ctx.activation_id);
             let cpid = CorePid::from_raw(raw_ctx.self_pid).unwrap_or_else(|| CorePid::new(0, 1));
             let owner = self.inner.owners.owner_for(cpid);
             let beam_enabled = {
@@ -4381,54 +4319,6 @@ impl FiberCoroutine for StackfulFiberDriver {
             self.cached_owner = Some((owner, guard));
         }
 
-        // Process any newly arrived message on `raw_ctx.next_message`.
-        if let Some(msg_w) = raw_ctx.next_message.take() {
-            let msg_det = DetachedTerm::from_owner(raw_ctx.heap, msg_w);
-            if let StackfulWaitState::WaitingCall {
-                target_raw,
-                tag_ref_id,
-                mon_ref,
-                ..
-            } = self.wait_state
-            {
-                match match_sync_call_msg(raw_ctx.heap, &msg_det, tag_ref_id, mon_ref) {
-                    Some(SyncCallMatch::Reply(reply_det)) => {
-                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
-                        raw_ctx.flush_monitor(mon_ref);
-                        let _ = self.inner.dir.send_signal(
-                            target_raw,
-                            dreamvm_core_actor::SignalEnvelope::Demonitor {
-                                observer: raw_ctx.self_pid,
-                                monitor_ref: mon_ref,
-                            },
-                        );
-                        if let Some(slab) = detached_term_to_slab(&reply_det) {
-                            self.wait_state = StackfulWaitState::Ready(FiberResume::CallResult(
-                                Ok(Box::new(slab)),
-                            ));
-                        } else {
-                            self.wait_state = StackfulWaitState::Ready(FiberResume::CallResult(
-                                Err(FiberCallError::VmStopped),
-                            ));
-                        }
-                    }
-                    Some(SyncCallMatch::Down(reason_det)) => {
-                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
-                        self.wait_state = StackfulWaitState::Ready(FiberResume::CallResult(Err(
-                            FiberCallError::ServerDown(self.inner.owned_term(&reason_det)),
-                        )));
-                    }
-                    None => {
-                        if let Some(slab) = detached_term_to_slab(&msg_det) {
-                            self.unread_stash.push_back(slab);
-                        }
-                    }
-                }
-            } else if let Some(slab) = detached_term_to_slab(&msg_det) {
-                self.unread_stash.push_back(slab);
-            }
-        }
-
         // Resolve the current wait state into a concrete `FiberResume` (or park again).
         let mut next_resume: FiberResume =
             match core::mem::replace(&mut self.wait_state, StackfulWaitState::Initial) {
@@ -4447,20 +4337,35 @@ impl FiberCoroutine for StackfulFiberDriver {
                     }
                 }
                 StackfulWaitState::WaitingRecv { deadline } => {
-                    if let Some(slab) = self.unread_stash.pop_front() {
+                    if let Some(msg_w) = raw_ctx.try_pop_message() {
                         if deadline.is_some() {
-                            self.inner.wake_queue.cancel(raw_ctx.self_pid);
+                            self.inner
+                                .wake_queue
+                                .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
                         }
-                        FiberResume::Message(Box::new(slab))
+                        match raw_word_to_slab_on_owner(raw_ctx.heap, msg_w) {
+                            Some(slab) => FiberResume::Message(Box::new(slab)),
+                            None => {
+                                let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
+                                return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                            }
+                        }
                     } else if let Some(dl) = deadline {
                         if Instant::now() >= dl {
-                            self.inner.wake_queue.cancel(raw_ctx.self_pid);
+                            self.inner
+                                .wake_queue
+                                .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
                             FiberResume::TimedOut
                         } else {
                             if self
                                 .inner
                                 .wake_queue
-                                .schedule(dl, raw_ctx.self_pid, &self.inner.dir)
+                                .schedule(
+                                    dl,
+                                    raw_ctx.self_pid,
+                                    raw_ctx.activation_id,
+                                    &self.inner.dir,
+                                )
                                 .is_err()
                             {
                                 let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
@@ -4476,66 +4381,49 @@ impl FiberCoroutine for StackfulFiberDriver {
                 }
                 StackfulWaitState::Sleeping { deadline } => {
                     if Instant::now() >= deadline {
-                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
+                        self.inner
+                            .wake_queue
+                            .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
                         FiberResume::Slept
                     } else {
                         if self
                             .inner
                             .wake_queue
-                            .schedule(deadline, raw_ctx.self_pid, &self.inner.dir)
+                            .schedule(
+                                deadline,
+                                raw_ctx.self_pid,
+                                raw_ctx.activation_id,
+                                &self.inner.dir,
+                            )
                             .is_err()
                         {
                             let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
                             return self.emit_raise_exit_step(raw_ctx.heap, reason);
                         }
                         self.wait_state = StackfulWaitState::Sleeping { deadline };
-                        return FiberStep::WaitRecv;
+                        return FiberStep::WaitNative;
                     }
                 }
-                StackfulWaitState::WaitingCall {
-                    target_raw,
-                    tag_ref_id,
-                    mon_ref,
-                    deadline,
-                } => {
-                    if Instant::now() >= deadline {
-                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
-                        raw_ctx.flush_monitor(mon_ref);
-                        let _ = self.inner.dir.send_signal(
-                            target_raw,
-                            dreamvm_core_actor::SignalEnvelope::Demonitor {
-                                observer: raw_ctx.self_pid,
-                                monitor_ref: mon_ref,
-                            },
-                        );
-                        FiberResume::CallResult(Err(FiberCallError::Timeout))
-                    } else {
-                        if self
-                            .inner
-                            .wake_queue
-                            .schedule(deadline, raw_ctx.self_pid, &self.inner.dir)
-                            .is_err()
-                        {
-                            raw_ctx.flush_monitor(mon_ref);
-                            let _ = self.inner.dir.send_signal(
-                                target_raw,
-                                dreamvm_core_actor::SignalEnvelope::Demonitor {
-                                    observer: raw_ctx.self_pid,
-                                    monitor_ref: mon_ref,
-                                },
-                            );
-                            let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
-                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                StackfulWaitState::WaitingCallOutcome => match raw_ctx.call_outcome.take() {
+                    Some(dreamvm_core_actor::CallWaitOutcome::Reply(reply_det)) => {
+                        match detached_term_to_slab(&reply_det) {
+                            Some(slab) => FiberResume::CallResult(Ok(Box::new(slab))),
+                            None => FiberResume::CallResult(Err(FiberCallError::VmStopped)),
                         }
-                        self.wait_state = StackfulWaitState::WaitingCall {
-                            target_raw,
-                            tag_ref_id,
-                            mon_ref,
-                            deadline,
-                        };
-                        return FiberStep::WaitRecv;
                     }
-                }
+                    Some(dreamvm_core_actor::CallWaitOutcome::Down(reason_det)) => {
+                        FiberResume::CallResult(Err(FiberCallError::ServerDown(
+                            self.inner.owned_term(&reason_det),
+                        )))
+                    }
+                    Some(dreamvm_core_actor::CallWaitOutcome::Timeout) => {
+                        FiberResume::CallResult(Err(FiberCallError::Timeout))
+                    }
+                    None => {
+                        self.wait_state = StackfulWaitState::WaitingCallOutcome;
+                        return FiberStep::WaitNative;
+                    }
+                },
                 StackfulWaitState::WaitingApplyBeam {
                     module,
                     function,
@@ -4595,6 +4483,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                                         dreamvm_fiber::FiberApplyError::Caught {
                                             class: ExceptionClass::from_class_str(&cls_str),
                                             reason: self.inner.owned_term(&reason),
+                                            stacktrace: dreamvm_nif::core_codec::OwnedTerm::nil(),
                                         },
                                     ))
                                 }
@@ -4611,7 +4500,11 @@ impl FiberCoroutine for StackfulFiberDriver {
                             }
                         }
                     }
-                    Some(dreamvm_core_actor::BoundaryOutcome::Caught { class, reason }) => {
+                    Some(dreamvm_core_actor::BoundaryOutcome::Caught {
+                        class,
+                        reason,
+                        stacktrace,
+                    }) => {
                         if catch_exceptions {
                             let cls_str = class
                                 .as_atom()
@@ -4619,9 +4512,11 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 .unwrap_or_else(|| "error".to_owned());
                             let _ = (&module, &function, arity);
                             let reason = DetachedTerm::from_owner(raw_ctx.heap, reason);
+                            let stacktrace = DetachedTerm::from_owner(raw_ctx.heap, stacktrace);
                             FiberResume::ApplyResult(Err(dreamvm_fiber::FiberApplyError::Caught {
                                 class: ExceptionClass::from_class_str(&cls_str),
                                 reason: self.inner.owned_term(&reason),
+                                stacktrace: self.inner.owned_term(&stacktrace),
                             }))
                         } else {
                             return self.emit_raise_exit_step(raw_ctx.heap, reason);
@@ -4641,7 +4536,9 @@ impl FiberCoroutine for StackfulFiberDriver {
                     deadline,
                 } => {
                     if let Some(done) = self.inner.take_completed_record(runner_pid) {
-                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
+                        self.inner
+                            .wake_queue
+                            .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
                         if let Some(target_args) = pending_target {
                             let resolved = done
                                 .normal_return
@@ -4698,10 +4595,13 @@ impl FiberCoroutine for StackfulFiberDriver {
                             FiberResume::ApplyResult(Err(dreamvm_fiber::FiberApplyError::Caught {
                                 class: ExceptionClass::from_class_str(&cls_str),
                                 reason: self.inner.owned_term(&reason_det),
+                                stacktrace: dreamvm_nif::core_codec::OwnedTerm::nil(),
                             }))
                         }
                     } else if Instant::now() >= deadline {
-                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
+                        self.inner
+                            .wake_queue
+                            .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
                         self.inner.kill_raw(runner_pid);
                         self.inner.discard_eval_runner(runner_pid);
                         FiberResume::ApplyResult(Err(dreamvm_fiber::FiberApplyError::Timeout))
@@ -4710,7 +4610,12 @@ impl FiberCoroutine for StackfulFiberDriver {
                         if self
                             .inner
                             .wake_queue
-                            .schedule(next_poll, raw_ctx.self_pid, &self.inner.dir)
+                            .schedule(
+                                next_poll,
+                                raw_ctx.self_pid,
+                                raw_ctx.activation_id,
+                                &self.inner.dir,
+                            )
                             .is_err()
                         {
                             self.inner.kill_raw(runner_pid);
@@ -4726,7 +4631,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                             arity,
                             deadline,
                         };
-                        return FiberStep::WaitRecv;
+                        return FiberStep::WaitNative;
                     }
                 }
                 StackfulWaitState::Done(val) => return FiberStep::Done(val),
@@ -4741,13 +4646,23 @@ impl FiberCoroutine for StackfulFiberDriver {
                 FiberStepOutcome::Yielded(desire_box) => match *desire_box {
                     FiberDesire::TryRecv => {
                         self.notify_init_ready();
-                        let opt = self.unread_stash.pop_front().map(Box::new);
+                        let opt = raw_ctx
+                            .try_pop_message()
+                            .and_then(|w| raw_word_to_slab_on_owner(raw_ctx.heap, w))
+                            .map(Box::new);
                         next_resume = FiberResume::MaybeMessage(opt);
                     }
                     FiberDesire::Recv { deadline } => {
                         self.notify_init_ready();
-                        if let Some(slab) = self.unread_stash.pop_front() {
-                            next_resume = FiberResume::Message(Box::new(slab));
+                        if let Some(msg_w) = raw_ctx.try_pop_message() {
+                            match raw_word_to_slab_on_owner(raw_ctx.heap, msg_w) {
+                                Some(slab) => next_resume = FiberResume::Message(Box::new(slab)),
+                                None => {
+                                    let reason =
+                                        RawWord::atom(self.inner.atoms.intern("system_limit"));
+                                    return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                                }
+                            }
                         } else if let Some(dl) = deadline {
                             if Instant::now() >= dl {
                                 next_resume = FiberResume::TimedOut;
@@ -4755,7 +4670,12 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 if self
                                     .inner
                                     .wake_queue
-                                    .schedule(dl, raw_ctx.self_pid, &self.inner.dir)
+                                    .schedule(
+                                        dl,
+                                        raw_ctx.self_pid,
+                                        raw_ctx.activation_id,
+                                        &self.inner.dir,
+                                    )
                                     .is_err()
                                 {
                                     let reason =
@@ -4778,14 +4698,19 @@ impl FiberCoroutine for StackfulFiberDriver {
                             if self
                                 .inner
                                 .wake_queue
-                                .schedule(deadline, raw_ctx.self_pid, &self.inner.dir)
+                                .schedule(
+                                    deadline,
+                                    raw_ctx.self_pid,
+                                    raw_ctx.activation_id,
+                                    &self.inner.dir,
+                                )
                                 .is_err()
                             {
                                 let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
                                 return self.emit_raise_exit_step(raw_ctx.heap, reason);
                             }
                             self.wait_state = StackfulWaitState::Sleeping { deadline };
-                            return FiberStep::WaitRecv;
+                            return FiberStep::WaitNative;
                         }
                     }
                     FiberDesire::Send { dest, payload } => {
@@ -4852,73 +4777,19 @@ impl FiberCoroutine for StackfulFiberDriver {
                             next_resume = FiberResume::CallResult(Err(FiberCallError::CallingSelf));
                             continue;
                         }
-                        let tag_ref_id = alloc_kernel_ref_id();
-                        let mut temp = RegionOwner::with_capacity(32, 8);
-                        let Some(req_w) = slab_to_raw_word_on_owner(&mut temp, &req) else {
+                        let Some(req_payload) = slab_to_detached_term(&req) else {
                             next_resume = FiberResume::CallResult(Err(FiberCallError::VmStopped));
                             continue;
                         };
-                        let tag_w = alloc_local_ref_on_owner(&mut temp, tag_ref_id);
-                        let atom_gen_call = self.inner.atoms.intern("$gen_call");
-                        temp.reserve_young(7);
-                        let from_idx = temp.young_top;
-                        temp.young[from_idx] = RawWord::tuple_header(2);
-                        temp.young[from_idx + 1] = raw_ctx.self_pid;
-                        temp.young[from_idx + 2] = tag_w;
-                        let from_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, from_idx);
-                        let call_idx = from_idx + 3;
-                        temp.young[call_idx] = RawWord::tuple_header(3);
-                        temp.young[call_idx + 1] = RawWord::atom(atom_gen_call);
-                        temp.young[call_idx + 2] = from_tup;
-                        temp.young[call_idx + 3] = req_w;
-                        temp.young_top = call_idx + 4;
-                        let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
-                        let env_det = DetachedTerm::from_owner(&mut temp, env_tup);
-                        let mon_ref = alloc_kernel_ref_id();
-                        if !self.inner.dir.send_signal(
-                            target_raw,
-                            dreamvm_core_actor::SignalEnvelope::Monitor {
-                                observer: raw_ctx.self_pid,
-                                monitor_ref: mon_ref,
-                                named_target_atom: 0,
-                            },
-                        ) {
-                            next_resume = FiberResume::CallResult(Err(FiberCallError::ServerDown(
-                                OwnedTerm::from_atom(Atom::known("noproc")),
-                            )));
-                            continue;
-                        }
-                        let deadline = deadline
-                            .unwrap_or_else(|| dreamvm_core_actor::instant_after(Duration::MAX));
-                        if self
-                            .inner
-                            .wake_queue
-                            .schedule(deadline, raw_ctx.self_pid, &self.inner.dir)
-                            .is_err()
-                        {
-                            raw_ctx.flush_monitor(mon_ref);
-                            let _ = self.inner.dir.send_signal(
-                                target_raw,
-                                dreamvm_core_actor::SignalEnvelope::Demonitor {
-                                    observer: raw_ctx.self_pid,
-                                    monitor_ref: mon_ref,
-                                },
-                            );
-                            let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
-                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
-                        }
-                        if let Some(traced) = raw_ctx.traced_sends.as_deref_mut() {
-                            traced.push((SentTo::Process(target_raw), env_det.clone()));
-                        }
-                        let _ = self.inner.send_detached(target_raw, env_det);
-
-                        self.wait_state = StackfulWaitState::WaitingCall {
-                            target_raw,
-                            tag_ref_id,
-                            mon_ref,
-                            deadline,
+                        let timeout_ms = deadline.map(|dl| {
+                            duration_to_ms_ceil(dl.saturating_duration_since(Instant::now()))
+                        });
+                        self.wait_state = StackfulWaitState::WaitingCallOutcome;
+                        return FiberStep::StartCall {
+                            target: target_raw,
+                            req_payload,
+                            timeout_ms,
                         };
-                        return FiberStep::WaitRecv;
                     }
                     FiberDesire::Link { target } => {
                         next_resume =
@@ -4960,7 +4831,6 @@ impl FiberCoroutine for StackfulFiberDriver {
                             fun_name: "set_trap_exit".to_owned(),
                             args: vec![arg],
                             catch_exceptions: true,
-                            unread: Vec::new(),
                         };
                     }
                     FiberDesire::Register { name } => {
@@ -4989,19 +4859,6 @@ impl FiberCoroutine for StackfulFiberDriver {
                             ));
                             continue 'step_loop;
                         };
-                        // The apply receives the mail this fiber set aside first.
-                        let Some(unread) = self
-                            .unread_stash
-                            .iter()
-                            .map(|slab| slab_to_raw_word_on_owner(raw_ctx.heap, slab))
-                            .collect::<Option<Vec<_>>>()
-                        else {
-                            next_resume = FiberResume::ApplyResult(Err(
-                                dreamvm_fiber::FiberApplyError::VmStopped,
-                            ));
-                            continue 'step_loop;
-                        };
-                        self.unread_stash.clear();
                         #[cfg(feature = "beam-core")]
                         let wrap_caught = catch_exceptions
                             && self.inner.exported("__dreamvm_host", "apply_caught", 3);
@@ -5032,7 +4889,6 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 fun_name: "apply_caught".to_owned(),
                                 args: vec![mod_w, fun_w, args_list],
                                 catch_exceptions: true,
-                                unread,
                             };
                         }
                         return FiberStep::ApplyBeam {
@@ -5040,7 +4896,6 @@ impl FiberCoroutine for StackfulFiberDriver {
                             fun_name: function,
                             args: raw_args,
                             catch_exceptions,
-                            unread,
                         };
                     }
                     FiberDesire::EvalIsolated {
@@ -5428,8 +5283,8 @@ impl CoreProcessSpec {
                     coro,
                     inner,
                     self_pid: None,
+                    activation_id: None,
                     on_init,
-                    unread_stash: VecDeque::new(),
                     monitored_targets: HashMap::new(),
                     wait_state: StackfulWaitState::Initial,
                 }))
@@ -6264,9 +6119,7 @@ fn make_birth_observer_home(
                     if msg_det.as_atom() == Some(dreamvm_core_word::ATOM_OK) {
                         return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
                     }
-                    if let Some(SyncCallMatch::Down(reason)) =
-                        match_sync_call_msg(&mut heap, &msg_det, u64::MAX, mon_ref)
-                    {
+                    if let Some(reason) = match_down_msg(&mut heap, &msg_det, mon_ref) {
                         let owned = inner_bg.owned_term(&reason);
                         state_bg.publish_outcome(owned);
                         return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
@@ -6440,8 +6293,8 @@ impl CoreNode {
                 let cohort = self.inner.atoms.intern("thread");
                 let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
                 match self.start_thread_home(raw_pid, origin_slot, account, body, finalizer) {
-                    Ok(bridge) => (
-                        SpawnTarget::RustThread(bridge),
+                    Ok(handle) => (
+                        SpawnTarget::RustThread(handle),
                         128,
                         128,
                         "dreamvm_native",
@@ -6560,16 +6413,25 @@ impl CoreNode {
         account: dreamvm_alloc::NativeAccount,
         body: ThreadBodyFn,
         finalizer: Option<ThreadFinalizerFn>,
-    ) -> Result<Arc<ThreadBridge>, CoreSpawnError> {
+    ) -> Result<Box<dreamvm_core_actor::ThreadHomeHandle>, CoreSpawnError> {
         let mut permit = self
             .inner
             .thread_pool
             .acquire_timeout(self.inner.thread_acquire_timeout)
             .ok_or(CoreSpawnError::ThreadPoolExhausted)?;
         let bridge = Arc::new(ThreadBridge::new());
+        let handle = Box::new(dreamvm_core_actor::ThreadHomeHandle::new(Arc::clone(
+            &bridge,
+        )));
+        let act_id = bridge.activation_id;
         let wake_dir = Arc::clone(&self.inner.dir);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = wake_dir.send_signal(pid, dreamvm_core_actor::SignalEnvelope::PollHome);
+            let _ = wake_dir.send_signal(
+                pid,
+                dreamvm_core_actor::SignalEnvelope::WakeActivation {
+                    activation_id: act_id,
+                },
+            );
         });
         let inner = Arc::clone(&self.inner);
         let thread_bridge = Arc::clone(&bridge);
@@ -6593,8 +6455,6 @@ impl CoreNode {
                     raw_ctx: &mut tctx,
                     inner: Arc::clone(&inner),
                     owner: owner_handle.clone(),
-                    unread_stash: VecDeque::new(),
-                    local_pdict: HashMap::new(),
                 };
                 let ran = catch_unwind(AssertUnwindSafe(|| {
                     let _caught = CaughtDispatch::new();
@@ -6624,9 +6484,12 @@ impl CoreNode {
                     .drain_idle_completed
                     .store(true, Ordering::Release);
                 permit.release_on_drain_idle();
-                let _ = inner
-                    .dir
-                    .send_signal(pid, dreamvm_core_actor::SignalEnvelope::PollHome);
+                let _ = inner.dir.send_signal(
+                    pid,
+                    dreamvm_core_actor::SignalEnvelope::WakeActivation {
+                        activation_id: act_id,
+                    },
+                );
             })
             .map_err(|err| CoreSpawnError::ThreadSpawnFailed {
                 kind: err.kind(),
@@ -6652,7 +6515,7 @@ impl CoreNode {
         for done in finished {
             let _ = done.join();
         }
-        Ok(bridge)
+        Ok(handle)
     }
 
     /// Spawns a [`CoreTypedService`] actor (optionally registered under `name`),
@@ -6734,6 +6597,25 @@ impl CoreNode {
             inner: Box<dyn ServiceHomeObj>,
         }
         impl ServiceHomeObj for GuardedSvc {
+            fn has_pending_work(&self) -> bool {
+                self.inner.has_pending_work()
+            }
+
+            fn step_pending(
+                &mut self,
+                self_pid: RawWord,
+                heap: &mut RegionOwner,
+                outbound: &mut Vec<(RawWord, DetachedTerm)>,
+                alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+            ) -> Option<dreamvm_core_actor::ServiceTurnStep> {
+                self.inner
+                    .step_pending(self_pid, heap, outbound, alias_outbound)
+            }
+
+            fn accepts_message(&self, heap: &RegionOwner, msg: RawWord) -> bool {
+                self.inner.accepts_message(heap, msg)
+            }
+
             fn step_message(
                 &mut self,
                 self_pid: RawWord,
@@ -6965,9 +6847,7 @@ impl CoreNode {
                 let Some(msg_det) = next.await else {
                     return Err(WaitError::Timeout);
                 };
-                if let Some(SyncCallMatch::Down(reason)) =
-                    match_sync_call_msg(&mut heap, &msg_det, u64::MAX, mon_ref)
-                {
+                if let Some(reason) = match_down_msg(&mut heap, &msg_det, mon_ref) {
                     return Ok(ctx.inner.owned_term(&reason));
                 }
             }
@@ -7017,8 +6897,11 @@ impl CoreNode {
                         if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
                             return Poll::Ready(match res {
                                 Ok(det) => Ok(det),
-                                Err(down_reason) => {
+                                Err(dreamvm_core_actor::CallWaitErr::Down(down_reason)) => {
                                     Err(CallError::ServerDown(ctx.inner.owned_term(&down_reason)))
+                                }
+                                Err(dreamvm_core_actor::CallWaitErr::Timeout) => {
+                                    Err(CallError::Timeout)
                                 }
                             });
                         }
@@ -7079,9 +6962,12 @@ impl CoreNode {
                             if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
                                 return Poll::Ready(match res {
                                     Ok(det) => Ok(det),
-                                    Err(down_reason) => Err(CallError::ServerDown(
-                                        ctx.inner.owned_term(&down_reason),
-                                    )),
+                                    Err(dreamvm_core_actor::CallWaitErr::Down(down_reason)) => Err(
+                                        CallError::ServerDown(ctx.inner.owned_term(&down_reason)),
+                                    ),
+                                    Err(dreamvm_core_actor::CallWaitErr::Timeout) => {
+                                        Err(CallError::Timeout)
+                                    }
                                 });
                             }
                             if Instant::now() >= deadline {
@@ -10240,18 +10126,18 @@ mod custody_unit_tests {
         let pid = RawWord::local_pid(0, 7, 1);
         let dl = Instant::now() + Duration::from_secs(60);
         for _ in 0..10 {
-            q.schedule(dl, pid, &dir).unwrap();
+            q.schedule(dl, pid, 1, &dir).unwrap();
         }
         {
             let g = q.state.lock().unwrap();
             assert_eq!(g.active.len(), 1);
             assert_eq!(g.deadlines.len(), 1);
         }
-        q.cancel(pid);
+        q.cancel(pid, 1);
         assert!(q.state.lock().unwrap().active.is_empty());
         q.shutdown_and_join();
         let err = q
-            .schedule(dl, pid, &dir)
+            .schedule(dl, pid, 1, &dir)
             .expect_err("stopped wake queue must refuse new deadlines");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
         assert!(q.state.lock().unwrap().worker.is_none());
@@ -10706,8 +10592,8 @@ mod custody_unit_tests {
             coro,
             inner: Arc::clone(&vm.node().inner),
             self_pid: None,
+            activation_id: None,
             on_init: None,
-            unread_stash: VecDeque::new(),
             monitored_targets: HashMap::new(),
             wait_state: StackfulWaitState::Initial,
         };
@@ -10752,20 +10638,29 @@ mod custody_unit_tests {
             coro,
             inner: Arc::clone(&vm.node().inner),
             self_pid: None,
+            activation_id: None,
             on_init: None,
-            unread_stash: VecDeque::new(),
             monitored_targets: HashMap::new(),
             wait_state: StackfulWaitState::Initial,
         };
         let mut heap = RegionOwner::with_capacity(32, 8);
         let mut cold = None;
+        let mut mailbox = dreamvm_core_actor::MailboxQueue::new();
+        let mut msg_head = 0;
+        let mut save_cursor = 0;
+        let mut popped_traces = Vec::new();
         let mut outbound = Vec::new();
         let mut fctx = FiberCtx {
             self_pid: RawWord::local_pid(0, 1, 0),
+            activation_id: 1,
             heap: &mut heap,
             cold: &mut cold,
-            next_message: None,
+            mailbox: &mut mailbox,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            popped_traces: &mut popped_traces,
             apply_outcome: None,
+            call_outcome: None,
             outbound: &mut outbound,
             traced_sends: None,
         };
@@ -10785,6 +10680,7 @@ mod custody_unit_tests {
         fctx.apply_outcome = Some(dreamvm_core_actor::BoundaryOutcome::Caught {
             class: RawWord::atom(dreamvm_core_word::ATOM_ERROR),
             reason: RawWord::atom(dreamvm_core_word::ATOM_UNDEF),
+            stacktrace: RawWord::nil(),
         });
         let step = driver.resume(&mut fctx);
         assert!(
@@ -11684,8 +11580,6 @@ mod custody_unit_tests {
             raw_ctx: &mut tctx,
             inner: Arc::clone(&inner),
             owner,
-            unread_stash: VecDeque::new(),
-            local_pdict: HashMap::new(),
         };
 
         let make_down = |mon_ref: u64| -> DetachedTerm {

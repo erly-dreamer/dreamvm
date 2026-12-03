@@ -149,10 +149,9 @@ arities `0..=255`):
 
 - `node.fun` / `cx.fun` / `node.fun_arity`: `Fn + Send + Sync + 'static` for
   concurrent and recursive calls across any number of processes;
-- `node.fun_async`: async closure running on the invoking caller's exact `Pid`
-  via `SuspendedContinuation`, preserving `self()`, the process dictionary, and
-  Cranelift JIT eligibility on child `CallbackCtx::apply` and `apply_caught`
-  calls across `.await` points;
+- `node.fun_async`: async closure running on the invoking caller's exact `Pid`,
+  preserving `self()`, the process dictionary, and Cranelift JIT eligibility on
+  child `CallbackCtx::apply` and `apply_caught` calls across `.await` points;
 - `node.fun_mut`: `FnMut + Send + 'static` (supporting `!Sync` captures) via a
   short custody swap without holding a `Mutex` across user code, raising
   `error:callback_busy` when called while its body is running (from any

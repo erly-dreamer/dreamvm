@@ -101,7 +101,7 @@ pub enum FiberDesire {
         /// Local process name.
         name: String,
     },
-    /// Execute a `.beam` `M:F(Args)` on this fiber's **own** PID (`SuspendedContinuation`).
+    /// Execute a `.beam` `M:F(Args)` on this fiber's **own** PID (`ParkedNativeActivation`).
     ApplyBeam {
         /// Target module name.
         module: String,

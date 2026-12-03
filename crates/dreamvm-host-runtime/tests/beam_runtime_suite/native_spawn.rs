@@ -262,7 +262,7 @@ fn unknown_native_type_raises_and_registers_nothing() {
         ],
         Duration::from_secs(5),
     );
-    let Err(EvalError::Raised { class, reason }) = outcome else {
+    let Err(EvalError::Raised { class, reason, .. }) = outcome else {
         panic!("an unknown type raises, got {outcome:?}");
     };
     assert_eq!(class.as_str(), "error");

@@ -206,7 +206,7 @@ fn assert_like_otp(check: &str) {
             .eval_blocking(APPLICATION, check, &[] as &[i64], TIMEOUT)
         {
             Ok(outcome) => outcome,
-            Err(EvalError::Raised { class, reason }) => {
+            Err(EvalError::Raised { class, reason, .. }) => {
                 panic!("{check} raised {class:?}:{:?}", readable(&vm, reason))
             }
             Err(error) => panic!("{check} fails: {error:?}"),

@@ -1,38 +1,63 @@
-//! Scheduler execution glue for the DREAM polyglot Rust process homes
-//! (`AsyncFutureHome`, including the external home behind `with_process`, `ServiceHome`,
-//! `FiberHome`, and `ThreadHome`), Drop-safe `PendingRequest` retirement, and same-pid Rust -> BEAM
-//! `SuspendedContinuation` (`apply` / `apply_caught`).
+//! Scheduler execution glue for DREAM polyglot Rust process homes and cross-language
+//! activations (`AsyncFutureHome`, `ServiceHome`, `FiberHome`, and `ThreadHome`),
+//! demand-driven `RecvDemand` mailbox access, shard-owned `CallWait` `$gen_call` routing,
+//! and the unified `ColdSuspendedState::caller_frames` activation stack.
 
 use core::task::Poll;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use dreamvm_core_actor::{
-    ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, ColdSuspendedState,
-    DescheduleReason, DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing,
-    HomeTag, LocalTimerWheel, OriginMonitor, PidSlotDirectory, ProcessEffect, SentTo,
-    ServiceTurnStep, SuspendedContinuation, TerminateReport, ThreadOutboundEffect, TurnOutcome,
-    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, gate_bits, rust_panic_exit_reason,
+    Actor, AsyncDriverCommand, AsyncFunOutcome, BeamHome, BoundaryKind, BoundaryOutcome,
+    CallWaitSink, CaughtBeamException, ColdSuspendedState, DescheduleReason, DetachedTerm,
+    ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag, LocalTimerWheel,
+    OutboundMsg, ParkedActivation, ParkedNativeActivation, PidSlotDirectory, ProcessEffect, SentTo,
+    ServiceTurnStep, TerminateReport, ThreadOutboundEffect, TurnOutcome, XRegFile,
+    alloc_activation_id, alloc_local_ref_on_owner, cancel_call_waits_for_activation_in_turn,
+    gate_bits, prepare_call_wait_submission, retire_cancelled_call_wait_in_turn,
+    rust_panic_exit_reason,
 };
-use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION};
+use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION, NUM_F_REGS};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::{OriginAlloc, Processes};
-use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_ERROR, AtomTable, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_TUPLE,
-};
+use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, AtomTable, RawWord, SPACE_YOUNG, TAG_CONS};
 use dreamvm_resources::native_panic::CaughtDispatch;
 
-use crate::cluster::KernelTurnEvent;
+use crate::cluster::{KernelTurnCtx, KernelTurnEvent};
+use crate::interp::InterpTurnEnv;
 
-/// Drives one scheduler turn for non-BEAM/non-legacy-`RustAsync` polyglot homes.
+/// Shared scheduler scratch passed into polyglot turn & boundary-resume helpers so
+/// resuming a `ParkedBeamActivation` never allocates an 8 KiB `XRegFile` on the stack.
+pub struct PolyglotTurnScratch<'a> {
+    pub xregs: &'a mut XRegFile,
+    pub fregs: &'a mut [f64; NUM_F_REGS],
+    pub outbox: &'a mut Vec<OutboundMsg>,
+    pub default_young_cap: usize,
+    pub default_old_cap: usize,
+}
+
+/// Drops `value` inside `CaughtDispatch` + `enter_origin_slot(origin_slot)` + `catch_unwind`
+/// so a panicking user `Drop` on a `Future`, closure capture, or RAII guard can never unwind
+/// a scheduler worker thread.
+pub(crate) fn drop_contained<T>(origin_slot: u16, value: T) {
+    let _caught = CaughtDispatch::new();
+    let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+        dispose_panic_payload(payload);
+    }
+}
+
+fn dispose_panic_payload(payload: Box<dyn core::any::Any + Send>) {
+    if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        core::mem::forget(nested);
+    }
+}
+
+/// Drives one turn of a Rust execution home on `actor`.
 ///
-/// A Rust panic inside the home's callbacks exits only this process, with
-/// `{rust_panic, Message}`, as a crashing `gen_server` callback exits its
-/// server. Links and monitors observe that reason; the scheduler keeps running.
-///
-/// A process traced with `send` reports each message the home sent this turn
-/// to its tracers, as a BEAM process's `!` does.
+/// A Rust panic inside a root native process exits that process with `{rust_panic, Message}`;
+/// a Rust panic inside a same-pid native activation (`caller_frames.last()` is `Beam`)
+/// unwinds cleanly back to the outer BEAM caller as `error:{rust_panic, Message}`.
 #[allow(clippy::too_many_arguments)]
 pub fn poll_polyglot_home_turn(
     sched_id: u16,
@@ -47,8 +72,8 @@ pub fn poll_polyglot_home_turn(
     local_seq: &mut u64,
     now_ns: u64,
     self_term_out: &mut Option<DetachedTerm>,
+    scratch: &mut PolyglotTurnScratch<'_>,
 ) -> TurnOutcome {
-    // A panic while an apply outcome was delivered selected this exit.
     if let Some(reason) = actor.take_exit_term() {
         *self_term_out = Some(reason);
         return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
@@ -60,14 +85,15 @@ pub fn poll_polyglot_home_turn(
     let mut direct_sends = Vec::new();
     let mut named_sends = Vec::new();
     let send_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
+    let caught_guard = CaughtDispatch::new();
     let turn = catch_unwind(AssertUnwindSafe(|| {
-        let _caught = CaughtDispatch::new();
         let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
         drive_home_turn(
             sched_id,
             actor,
             code_server,
             atoms,
+            dir,
             timer_wheel,
             events,
             flight_ring,
@@ -77,27 +103,46 @@ pub fn poll_polyglot_home_turn(
             self_term_out,
             send_traced.then_some(&mut direct_sends),
             &mut named_sends,
+            scratch,
         )
     }));
     let outcome = turn.unwrap_or_else(|payload| {
         let panic_det = rust_panic_exit_reason(&mut actor.exec.heap, atoms, &*payload);
-        if let Some(frame) = actor
+        dispose_panic_payload(payload);
+        cleanup_active_native_home_before_exit(actor, dir, timer_wheel, events);
+        let has_beam_caller = actor
             .exec
             .cold_suspended
             .as_deref()
-            .and_then(|c| c.async_fun_beam_stack.last())
-            && matches!(actor.exec.home, ExecutionHome::RustFuture(_))
-        {
-            *frame.outcome_slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(dreamvm_core_actor::AsyncFunOutcome::Raised {
+            .and_then(|c| c.caller_frames.last())
+            .is_some_and(|f| matches!(f, ParkedActivation::Beam(_)));
+        if has_beam_caller {
+            return resume_beam_caller_from_native(
+                sched_id,
+                actor,
+                code_server,
+                atoms,
+                dir,
+                timer_wheel,
+                events,
+                flight_ring,
+                local_ring,
+                local_seq,
+                now_ns,
+                self_term_out,
+                scratch,
+                AsyncFunOutcome::Raised {
                     class_atom: ATOM_ERROR,
                     reason: panic_det,
-                });
-            return TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK));
+                    stacktrace: None,
+                    error_info_module: None,
+                },
+            );
         }
         *self_term_out = Some(panic_det);
         TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
     });
+    drop(caught_guard);
     if send_traced {
         trace_home_sends(
             actor,
@@ -176,6 +221,30 @@ pub fn poll_polyglot_home_turn(
     outcome
 }
 
+fn cleanup_active_native_home_before_exit(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    timer_wheel: &mut LocalTimerWheel,
+    events: &mut Vec<KernelTurnEvent>,
+) {
+    let act_id = actor.active_activation_id();
+    if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
+        fh.cancel_sleep_timer(timer_wheel);
+    } else if let ExecutionHome::RustThread(th) = &actor.exec.home {
+        th.bridge.notify_actor_terminated();
+    }
+    if let Some(id) = act_id {
+        for (target, monitor_ref) in
+            cancel_call_waits_for_activation_in_turn(actor, id, dir, timer_wheel)
+        {
+            events.push(KernelTurnEvent::Demonitor {
+                target,
+                monitor_ref,
+            });
+        }
+    }
+}
+
 /// `send` trace events for the messages a home sent in its turn: each ahead
 /// of its `Send` or `AliasSend` event from `first_event` on, as a BEAM send
 /// queues them, then those of the messages a fiber delivered itself.
@@ -245,8 +314,6 @@ fn trace_home_sends(
     }
 }
 
-/// Queues a Rust home's send to `to` as its `Send` event, noting the event of
-/// a send to a registered name so its trace event can name it.
 fn push_home_send(
     events: &mut Vec<KernelTurnEvent>,
     named_sends: &mut Vec<(usize, u32)>,
@@ -262,8 +329,6 @@ fn push_home_send(
     events.push(KernelTurnEvent::Send { target, payload });
 }
 
-/// Queues a service step's `outbound` sends as its `Send` events, noting those
-/// `names` says went to a registered name.
 fn push_service_sends(
     events: &mut Vec<KernelTurnEvent>,
     named_sends: &mut Vec<(usize, u32)>,
@@ -278,15 +343,99 @@ fn push_service_sends(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_popped_mailbox_traces(
+    sched_id: u16,
+    pid: RawWord,
+    home_tag_u8: u8,
+    reds: u32,
+    gates: &mut u32,
+    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+    heap: &RegionOwner,
+    popped_traces: &[(RawWord, dreamvm_core_actor::MessageCausalToken)],
+    flight_ring: &FlightRing,
+    local_ring: &FlightRing,
+    local_seq: &mut u64,
+    now_ns: u64,
+    mirror_flight: bool,
+) {
+    for (msg, ctok) in popped_traces {
+        crate::provenance::apply_received_causal_token(gates, cold, ctok.clone());
+        let msg_fp32 = crate::provenance::fingerprint_word_32(heap, *msg);
+        local_ring.record_local(
+            local_seq,
+            sched_id,
+            pid,
+            home_tag_u8,
+            DescheduleReason::None,
+            FlightKind::Recv,
+            reds,
+            u64::from(msg_fp32),
+            now_ns,
+        );
+        if mirror_flight {
+            flight_ring.record(
+                sched_id,
+                pid,
+                home_tag_u8,
+                FlightKind::Recv,
+                reds,
+                u64::from(msg_fp32),
+            );
+        }
+    }
+}
+
 /// A same-pid apply a Rust home asked for in this turn.
 struct SamePidApply {
     mod_name: String,
     fun_name: String,
     args: Vec<RawWord>,
     catch_exceptions: bool,
-    /// Mail the Rust home took but has not received, oldest first; the apply
-    /// receives it ahead of the rest of the mailbox.
-    unread: Vec<RawWord>,
+}
+
+enum NativeDone {
+    Raw(RawWord),
+    Outcome(AsyncFunOutcome),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call_wait_events(
+    actor: &mut Actor,
+    timer_wheel: &mut LocalTimerWheel,
+    events: &mut Vec<KernelTurnEvent>,
+    atom_gen_call: u32,
+    atom_alias: u32,
+    activation_id: u64,
+    alias_ref: u64,
+    mon_ref: u64,
+    target: RawWord,
+    req_payload: DetachedTerm,
+    timeout_ms: Option<u64>,
+    sink: CallWaitSink,
+) {
+    let call_det = prepare_call_wait_submission(
+        actor,
+        timer_wheel,
+        atom_gen_call,
+        atom_alias,
+        activation_id,
+        alias_ref,
+        mon_ref,
+        target,
+        req_payload,
+        timeout_ms,
+        sink,
+    );
+    events.push(KernelTurnEvent::Monitor {
+        target,
+        monitor_ref: mon_ref,
+        named_target_atom: 0,
+    });
+    events.push(KernelTurnEvent::Send {
+        target,
+        payload: call_det,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -295,6 +444,7 @@ fn drive_home_turn(
     actor: &mut Actor,
     code_server: &CodeServer,
     atoms: &AtomTable,
+    dir: &PidSlotDirectory,
     timer_wheel: &mut LocalTimerWheel,
     events: &mut Vec<KernelTurnEvent>,
     flight_ring: &FlightRing,
@@ -304,68 +454,74 @@ fn drive_home_turn(
     self_term_out: &mut Option<DetachedTerm>,
     traced_sends: Option<&mut Vec<(SentTo, DetachedTerm)>>,
     named_sends: &mut Vec<(usize, u32)>,
+    scratch: &mut PolyglotTurnScratch<'_>,
 ) -> TurnOutcome {
     let pid = actor.hot.pid;
     let atom_gen_call = atoms.intern("$gen_call");
     let atom_gen_cast = atoms.intern("$gen_cast");
+    let atom_alias = atoms.intern("alias");
     let mirror_flight = (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0
         && !std::ptr::eq(local_ring, flight_ring);
 
-    // 1. Retire any `Drop`-cancelled `PendingRequest`s BEFORE inspecting `MailboxQueue`!
-    drain_retired_pending_requests(actor, events);
+    // Clear any stale pre-turn `active_wake_pending` before polling the top activation;
+    // any wakeup recorded *during* polling sets it fresh and forces `TurnOutcome::YIELD`.
+    if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+        cold.active_wake_pending = false;
+    }
+
+    struct PendingStartCall {
+        act_id: u64,
+        alias_ref: u64,
+        mon_ref: u64,
+        target: RawWord,
+        req_payload: DetachedTerm,
+        timeout_ms: Option<u64>,
+        sink: CallWaitSink,
+    }
 
     let mut apply_req: Option<SamePidApply> = None;
+    let mut native_done: Option<NativeDone> = None;
+    let mut pending_start_calls: Vec<PendingStartCall> = Vec::new();
 
-    let outcome = match &mut actor.exec.home {
+    let mut outcome = match &mut actor.exec.home {
         ExecutionHome::RustFuture(fh) => {
-            // 2. Drain unread mailbox entries into either active `PendingRequest`s or `fh.inbound_msgs`.
-            while let Some((msg, ctok)) = actor
-                .exec
-                .mailbox
-                .pop_front_with_causal(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            {
-                crate::provenance::apply_received_causal_token(
-                    &mut actor.hot.gates,
-                    &mut actor.exec.cold_suspended,
-                    ctok,
-                );
-                let msg_fp32 = crate::provenance::fingerprint_word_32(&actor.exec.heap, msg);
-                local_ring.record_local(
-                    local_seq,
-                    sched_id,
-                    pid,
-                    actor.hot.home_tag as u8,
-                    DescheduleReason::None,
-                    FlightKind::Recv,
-                    actor.hot.reds,
-                    u64::from(msg_fp32),
-                    now_ns,
-                );
-                if mirror_flight {
-                    flight_ring.record(
-                        sched_id,
-                        pid,
-                        actor.hot.home_tag as u8,
-                        FlightKind::Recv,
-                        actor.hot.reds,
-                        u64::from(msg_fp32),
-                    );
-                }
-                if try_match_pending_call_msg(
+            let act_id = fh.activation_id;
+            let mut popped_traces = Vec::new();
+            let is_ext = fh.is_external();
+            let poll_res = if is_ext {
+                fh.satisfy_external_recv_demands(
+                    &mut actor.exec.mailbox,
+                    &mut actor.hot.msg_head,
+                    &mut actor.hot.save_cursor,
                     &mut actor.exec.heap,
-                    &mut fh.active_calls,
-                    msg,
-                    events,
-                    &mut actor.exec.cold_suspended,
-                ) {
-                    continue;
-                }
-                let det = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
-                fh.push_inbound_msg(det);
-            }
+                    &mut popped_traces,
+                );
+                fh.poll_future()
+            } else {
+                fh.poll_future_with_mailbox(
+                    &mut actor.exec.mailbox,
+                    &mut actor.hot.msg_head,
+                    &mut actor.hot.save_cursor,
+                    &mut actor.exec.heap,
+                    &mut popped_traces,
+                )
+            };
+            record_popped_mailbox_traces(
+                sched_id,
+                pid,
+                actor.hot.home_tag as u8,
+                actor.hot.reds,
+                &mut actor.hot.gates,
+                &mut actor.exec.cold_suspended,
+                &actor.exec.heap,
+                &popped_traces,
+                flight_ring,
+                local_ring,
+                local_seq,
+                now_ns,
+                mirror_flight,
+            );
 
-            // 3. Poll the Rust `Future` and process emitted `AsyncDriverCommand`s!
-            let poll_res = fh.poll_future();
             let cmds = fh.drain_commands();
             let mut pdict_answered = false;
             for cmd in cmds {
@@ -392,53 +548,19 @@ fn drive_home_turn(
                     AsyncDriverCommand::StartCall {
                         target,
                         req_payload,
+                        timeout_ms,
                         cell,
                     } => {
                         let alias_ref = cell.alias_ref;
                         let mon_ref = cell.mon_ref;
-                        actor
-                            .exec
-                            .cold_suspended
-                            .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
-                            .active_aliases
-                            .push(alias_ref);
-                        actor
-                            .exec
-                            .cold_suspended
-                            .as_mut()
-                            .unwrap()
-                            .outbound_monitors
-                            .push(OriginMonitor::by_id(mon_ref, target));
-                        events.push(KernelTurnEvent::Monitor {
-                            target,
-                            monitor_ref: mon_ref,
-                            named_target_atom: 0,
-                        });
-                        let req_w = req_payload.materialize_into(&mut actor.exec.heap);
-                        let alias_w = alloc_local_ref_on_owner(&mut actor.exec.heap, alias_ref);
-                        actor.exec.heap.reserve_young(7);
-                        let from_idx = actor.exec.heap.young_top;
-                        actor.exec.heap.young[from_idx] = RawWord::tuple_header(2);
-                        actor.exec.heap.young[from_idx + 1] = pid;
-                        actor.exec.heap.young[from_idx + 2] = alias_w;
-                        let from_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, from_idx);
-                        let call_idx = from_idx + 3;
-                        actor.exec.heap.young[call_idx] = RawWord::tuple_header(3);
-                        actor.exec.heap.young[call_idx + 1] = RawWord::atom(atom_gen_call);
-                        actor.exec.heap.young[call_idx + 2] = from_tup;
-                        actor.exec.heap.young[call_idx + 3] = req_w;
-                        actor.exec.heap.young_top = call_idx + 4;
-                        let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
-                        let det = DetachedTerm::from_owner(&mut actor.exec.heap, env_tup);
-                        events.push(KernelTurnEvent::Send {
-                            target,
-                            payload: det,
-                        });
-                        fh.active_calls.push(ActivePendingCall {
+                        pending_start_calls.push(PendingStartCall {
+                            act_id,
                             alias_ref,
                             mon_ref,
-                            target_pid: target,
-                            cell,
+                            target,
+                            req_payload,
+                            timeout_ms,
+                            sink: CallWaitSink::Async(cell),
                         });
                     }
                     AsyncDriverCommand::ApplyBeam {
@@ -451,21 +573,15 @@ fn drive_home_turn(
                             apply_req.is_none(),
                             "AsyncFutureHome::drain_commands must emit at most one ApplyBeam per turn"
                         );
-                        let mut raw_args = Vec::with_capacity(args.len());
-                        for a in &args {
-                            raw_args.push(a.materialize_into(&mut actor.exec.heap));
-                        }
-                        let unread = fh
-                            .take_inbound_msgs()
+                        let raw_args = args
                             .iter()
-                            .map(|m| m.materialize_into(&mut actor.exec.heap))
+                            .map(|a| a.materialize_into(&mut actor.exec.heap))
                             .collect();
                         apply_req = Some(SamePidApply {
                             mod_name,
                             fun_name,
                             args: raw_args,
                             catch_exceptions,
-                            unread,
                         });
                     }
                     AsyncDriverCommand::Pdict { key, value, seq } => {
@@ -481,27 +597,29 @@ fn drive_home_turn(
                 }
             }
 
-            // A same-pid apply's BEAM code may need the actor's wheel timer.
-            let slept = fh.settle_sleeps(
-                timer_wheel,
-                &mut actor.hot.active_timer,
-                pid,
-                apply_req.is_none(),
-            );
-            // An external body polls on its caller's executor; it consumes the
-            // messages and completions delivered in this turn.
+            let slept = fh.settle_sleeps(timer_wheel, pid);
             fh.wake_external();
             match poll_res {
-                Poll::Ready(ret_val) => TurnOutcome::completed(ret_val),
+                Poll::Ready(ret_val) => {
+                    fh.cancel_sleep_timer(timer_wheel);
+                    let slot_outcome = fh
+                        .outcome_slot
+                        .as_ref()
+                        .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
+                    native_done = Some(match slot_outcome {
+                        Some(out) => NativeDone::Outcome(out),
+                        None => NativeDone::Raw(ret_val),
+                    });
+                    TurnOutcome::completed(ret_val)
+                }
                 Poll::Pending => {
-                    // A scheduler-polled body runs again for what this turn
-                    // answered; an external one is woken instead.
-                    let repoll =
-                        (pdict_answered || slept || fh.has_buffered_inbound()) && !fh.is_external();
+                    let repoll = (pdict_answered || slept) && !is_ext;
                     if apply_req.is_some() || fh.has_pending_apply() || repoll {
                         TurnOutcome::YIELD
-                    } else {
+                    } else if fh.active_recv_demand().is_some() {
                         TurnOutcome::WAITING_RECV
+                    } else {
+                        TurnOutcome::WAITING_NATIVE
                     }
                 }
             }
@@ -514,21 +632,28 @@ fn drive_home_turn(
                 .then(|| svc.inspect_crash_summary(false))
                 .flatten()
                 .map(|s| crate::provenance::digest_str_fnv1a(&s));
-            // A step the service returned when it resumed from a same-pid apply
-            // runs before its next mailbox message.
             let pending = actor
                 .exec
                 .cold_suspended
                 .as_mut()
-                .and_then(|cold| cold.pending_service_step.take());
+                .and_then(|cold| cold.pending_service_step.take())
+                .or_else(|| {
+                    svc.step_pending(
+                        pid,
+                        &mut actor.exec.heap,
+                        &mut outbound,
+                        &mut alias_outbound,
+                    )
+                });
             let step = if let Some(step) = pending {
                 step
             } else {
-                let Some((msg, ctok)) = actor
-                    .exec
-                    .mailbox
-                    .pop_front_with_causal(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-                else {
+                let heap_ref = &actor.exec.heap;
+                let Some((msg, ctok)) = actor.exec.mailbox.pop_matching_with_causal(
+                    &mut actor.hot.msg_head,
+                    &mut actor.hot.save_cursor,
+                    |w| svc.accepts_message(heap_ref, w),
+                ) else {
                     return TurnOutcome::WAITING_RECV;
                 };
                 crate::provenance::apply_received_causal_token(
@@ -547,7 +672,7 @@ fn drive_home_turn(
                     let cold = actor
                         .exec
                         .cold_suspended
-                        .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty);
+                        .get_or_insert_with(ColdSuspendedState::new_empty);
                     let ring = cold.state_lineage.get_or_insert_with(|| {
                         Box::new(dreamvm_core_actor::StateLineageRing::new())
                     });
@@ -596,7 +721,7 @@ fn drive_home_turn(
                 let cold = actor
                     .exec
                     .cold_suspended
-                    .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty);
+                    .get_or_insert_with(ColdSuspendedState::new_empty);
                 let ring = cold
                     .state_lineage
                     .get_or_insert_with(|| Box::new(dreamvm_core_actor::StateLineageRing::new()));
@@ -617,7 +742,13 @@ fn drive_home_turn(
             match step {
                 ServiceTurnStep::WaitForMessage => TurnOutcome::WAITING_RECV,
                 ServiceTurnStep::YieldMore => {
-                    if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
+                    let heap_ref = &actor.exec.heap;
+                    if svc.has_pending_work()
+                        || actor
+                            .exec
+                            .mailbox
+                            .has_matching(actor.hot.msg_head, |w| svc.accepts_message(heap_ref, w))
+                    {
                         TurnOutcome::YIELD
                     } else {
                         TurnOutcome::WAITING_RECV
@@ -629,14 +760,11 @@ fn drive_home_turn(
                     args,
                     catch_exceptions,
                 } => {
-                    // A service takes one message per step, so its mail is
-                    // still in the mailbox.
                     apply_req = Some(SamePidApply {
                         mod_name,
                         fun_name,
                         args,
                         catch_exceptions,
-                        unread: Vec::new(),
                     });
                     TurnOutcome::YIELD
                 }
@@ -644,7 +772,7 @@ fn drive_home_turn(
                     if matches!(reason, DetachedTerm::Immediate(w)
                         if w == RawWord::atom(dreamvm_core_word::ATOM_NORMAL))
                     {
-                        TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK))
+                        TurnOutcome::completed(RawWord::atom(ATOM_OK))
                     } else if let Some(exit) =
                         proc_lib_exit(&mut actor.exec.heap, code_server, atoms, &reason)
                     {
@@ -659,7 +787,7 @@ fn drive_home_turn(
                     if matches!(reason, DetachedTerm::Immediate(w)
                         if w == RawWord::atom(dreamvm_core_word::ATOM_NORMAL))
                     {
-                        TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK))
+                        TurnOutcome::completed(RawWord::atom(ATOM_OK))
                     } else if let Some(exit) =
                         gen_server_exit(&mut actor.exec.heap, code_server, atoms, &reason, &report)
                     {
@@ -673,33 +801,43 @@ fn drive_home_turn(
             }
         }
         ExecutionHome::RustFiber(fib) => {
-            // A fiber resuming from a same-pid apply takes its outcome, not mail.
-            let apply_outcome = actor
-                .exec
-                .cold_suspended
-                .as_mut()
-                .and_then(|cold| cold.pending_fiber_outcome.take());
-            let next_msg = if apply_outcome.is_some() {
-                None
-            } else {
-                actor
-                    .exec
-                    .mailbox
-                    .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            };
+            let act_id = fib.activation_id;
+            let apply_outcome = fib.pending_resume.take();
+            let call_outcome = fib.call_outcome.take();
             let mut outbound = Vec::new();
+            let mut popped_traces = Vec::new();
             let step = {
                 let mut fctx = FiberCtx {
                     self_pid: pid,
+                    activation_id: act_id,
                     heap: &mut actor.exec.heap,
                     cold: &mut actor.exec.cold_suspended,
-                    next_message: next_msg,
+                    mailbox: &mut actor.exec.mailbox,
+                    msg_head: &mut actor.hot.msg_head,
+                    save_cursor: &mut actor.hot.save_cursor,
+                    popped_traces: &mut popped_traces,
                     apply_outcome,
+                    call_outcome,
                     outbound: &mut outbound,
                     traced_sends,
                 };
-                fib.resume(&mut fctx)
+                fib.coro.resume(&mut fctx)
             };
+            record_popped_mailbox_traces(
+                sched_id,
+                pid,
+                actor.hot.home_tag as u8,
+                actor.hot.reds,
+                &mut actor.hot.gates,
+                &mut actor.exec.cold_suspended,
+                &actor.exec.heap,
+                &popped_traces,
+                flight_ring,
+                local_ring,
+                local_seq,
+                now_ns,
+                mirror_flight,
+            );
             for (target, payload) in outbound {
                 events.push(KernelTurnEvent::Send { target, payload });
             }
@@ -712,35 +850,87 @@ fn drive_home_turn(
                         TurnOutcome::WAITING_RECV
                     }
                 }
+                FiberStep::WaitNative => {
+                    if fib.call_outcome.is_some() {
+                        TurnOutcome::YIELD
+                    } else {
+                        TurnOutcome::WAITING_NATIVE
+                    }
+                }
+                FiberStep::StartCall {
+                    target,
+                    req_payload,
+                    timeout_ms,
+                } => {
+                    let alias_ref = dreamvm_core_actor::pack_alias_ref_id_for_pid(pid, true, false);
+                    let mon_ref = dreamvm_core_actor::alloc_kernel_ref_id();
+                    pending_start_calls.push(PendingStartCall {
+                        act_id,
+                        alias_ref,
+                        mon_ref,
+                        target,
+                        req_payload,
+                        timeout_ms,
+                        sink: CallWaitSink::Fiber {
+                            activation_id: act_id,
+                        },
+                    });
+                    TurnOutcome::WAITING_NATIVE
+                }
                 FiberStep::ApplyBeam {
                     mod_name,
                     fun_name,
                     args,
                     catch_exceptions,
-                    unread,
                 } => {
                     apply_req = Some(SamePidApply {
                         mod_name,
                         fun_name,
                         args,
                         catch_exceptions,
-                        unread,
                     });
                     TurnOutcome::YIELD
                 }
-                FiberStep::Done(val) => TurnOutcome::completed(val),
+                FiberStep::Done(val) => {
+                    let slot_outcome = fib
+                        .outcome_slot
+                        .as_ref()
+                        .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
+                    native_done = Some(match slot_outcome {
+                        Some(out) => NativeDone::Outcome(out),
+                        None => NativeDone::Raw(val),
+                    });
+                    TurnOutcome::completed(val)
+                }
             }
         }
         ExecutionHome::RustThread(th) => {
-            while let Some(msg) = actor
-                .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            {
-                let det = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
-                th.bridge.push_to_thread(det);
-            }
+            let act_id = th.bridge.activation_id;
+            let mut popped_traces = Vec::new();
+            let still_demanding = th.bridge.satisfy_mailbox_demands(
+                &mut actor.exec.mailbox,
+                &mut actor.hot.msg_head,
+                &mut actor.hot.save_cursor,
+                &mut actor.exec.heap,
+                &mut popped_traces,
+            );
+            record_popped_mailbox_traces(
+                sched_id,
+                pid,
+                actor.hot.home_tag as u8,
+                actor.hot.reds,
+                &mut actor.hot.gates,
+                &mut actor.exec.cold_suspended,
+                &actor.exec.heap,
+                &popped_traces,
+                flight_ring,
+                local_ring,
+                local_seq,
+                now_ns,
+                mirror_flight,
+            );
             let effects = th.bridge.drain_from_thread();
+            let mut thread_outcome: Option<TurnOutcome> = None;
             for eff in effects {
                 match eff {
                     ThreadOutboundEffect::Send { to, payload } => {
@@ -776,59 +966,210 @@ fn drive_home_turn(
                             th.bridge.finish_demonitor(mon_ref, had_outbound);
                         }
                     }
+                    ThreadOutboundEffect::Pdict { key, value } => {
+                        let prev = dreamvm_core_actor::exchange_pdict_entry(
+                            &mut actor.exec.cold_suspended,
+                            &mut actor.exec.heap,
+                            key,
+                            value,
+                        );
+                        th.bridge.push_pdict_reply(prev);
+                    }
+                    ThreadOutboundEffect::StartCall {
+                        target,
+                        req_payload,
+                        timeout_ms,
+                    } => {
+                        let alias_ref =
+                            dreamvm_core_actor::pack_alias_ref_id_for_pid(pid, true, false);
+                        let mon_ref = dreamvm_core_actor::alloc_kernel_ref_id();
+                        pending_start_calls.push(PendingStartCall {
+                            act_id,
+                            alias_ref,
+                            mon_ref,
+                            target,
+                            req_payload,
+                            timeout_ms,
+                            sink: CallWaitSink::Thread(Arc::clone(&th.bridge)),
+                        });
+                    }
                     ThreadOutboundEffect::ApplyBeam {
                         mod_name,
                         fun_name,
                         args,
                         catch_exceptions,
-                        unread,
                     } => {
                         let raw_args = args
                             .iter()
                             .map(|a| a.materialize_into(&mut actor.exec.heap))
-                            .collect();
-                        // The thread's own stash is older than the messages
-                        // this scheduler handed it and it has not taken yet.
-                        let unread = unread
-                            .into_iter()
-                            .chain(th.bridge.take_messages())
-                            .map(|m| m.materialize_into(&mut actor.exec.heap))
                             .collect();
                         apply_req = Some(SamePidApply {
                             mod_name,
                             fun_name,
                             args: raw_args,
                             catch_exceptions,
-                            unread,
                         });
                     }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
-                        let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
-                        return TurnOutcome::completed(ret_w);
+                        let slot_outcome = th
+                            .outcome_slot
+                            .as_ref()
+                            .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
+                        match slot_outcome {
+                            Some(out) => {
+                                native_done = Some(NativeDone::Outcome(out));
+                                thread_outcome =
+                                    Some(TurnOutcome::completed(RawWord::atom(ATOM_OK)));
+                            }
+                            None => {
+                                let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
+                                native_done = Some(NativeDone::Raw(ret_w));
+                                thread_outcome = Some(TurnOutcome::completed(ret_w));
+                            }
+                        }
+                        break;
+                    }
+                    ThreadOutboundEffect::FinishedOutcome(out) => {
+                        native_done = Some(NativeDone::Outcome(out));
+                        thread_outcome = Some(TurnOutcome::completed(RawWord::atom(ATOM_OK)));
+                        break;
                     }
                     ThreadOutboundEffect::FinishedExit(reason_det) => {
-                        *self_term_out = Some(reason_det);
-                        return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
+                        let has_beam_caller = actor
+                            .exec
+                            .cold_suspended
+                            .as_deref()
+                            .and_then(|c| c.caller_frames.last())
+                            .is_some_and(|f| matches!(f, ParkedActivation::Beam(_)));
+                        if has_beam_caller {
+                            native_done = Some(NativeDone::Outcome(AsyncFunOutcome::Raised {
+                                class_atom: ATOM_ERROR,
+                                reason: reason_det,
+                                stacktrace: None,
+                                error_info_module: None,
+                            }));
+                            thread_outcome = Some(TurnOutcome::completed(RawWord::atom(ATOM_OK)));
+                        } else {
+                            *self_term_out = Some(reason_det);
+                            thread_outcome = Some(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION));
+                        }
+                        break;
                     }
                 }
             }
-            // The thread waits while its apply runs as this process.
-            if apply_req.is_some() {
+            if let Some(done_out) = thread_outcome {
+                done_out
+            } else if apply_req.is_some() {
                 TurnOutcome::YIELD
-            } else {
+            } else if still_demanding {
                 TurnOutcome::WAITING_RECV
+            } else {
+                TurnOutcome::WAITING_NATIVE
             }
         }
         ExecutionHome::Beam(_) | ExecutionHome::RustAsync(_) => unreachable!(),
     };
 
-    // Also retire any `PendingRequest`s dropped synchronously *during* `fh.poll_future()`!
-    drain_retired_pending_requests(actor, events);
+    for call in pending_start_calls {
+        emit_call_wait_events(
+            actor,
+            timer_wheel,
+            events,
+            atom_gen_call,
+            atom_alias,
+            call.act_id,
+            call.alias_ref,
+            call.mon_ref,
+            call.target,
+            call.req_payload,
+            call.timeout_ms,
+            call.sink,
+        );
+    }
+
+    drain_retired_pending_requests(actor, dir, timer_wheel, events);
+
+    // If an in-turn wakeup arrived for the active native activation while it was polling,
+    // convert `WaitingNative` / `WaitingRecv` into `Yield` so it re-polls immediately.
+    if native_done.is_none()
+        && apply_req.is_none()
+        && actor
+            .exec
+            .cold_suspended
+            .as_mut()
+            .is_some_and(|c| core::mem::take(&mut c.active_wake_pending))
+        && matches!(
+            outcome.kind,
+            dreamvm_core_actor::TurnKind::WaitingNative | dreamvm_core_actor::TurnKind::WaitingRecv
+        )
+    {
+        outcome = TurnOutcome::YIELD;
+    }
+
+    if let Some(done) = native_done {
+        if let Some(act_id) = actor.active_activation_id() {
+            for (target, monitor_ref) in
+                cancel_call_waits_for_activation_in_turn(actor, act_id, dir, timer_wheel)
+            {
+                events.push(KernelTurnEvent::Demonitor {
+                    target,
+                    monitor_ref,
+                });
+            }
+        }
+        let has_beam_caller = actor
+            .exec
+            .cold_suspended
+            .as_deref()
+            .and_then(|c| c.caller_frames.last())
+            .is_some_and(|f| matches!(f, ParkedActivation::Beam(_)));
+        if has_beam_caller {
+            let fun_out = match done {
+                NativeDone::Outcome(out) => out,
+                NativeDone::Raw(w) => {
+                    let parked_slot_out = actor
+                        .exec
+                        .cold_suspended
+                        .as_mut()
+                        .and_then(|c| c.caller_frames.last_mut())
+                        .and_then(|f| match f {
+                            ParkedActivation::Beam(b) => b
+                                .outcome_slot
+                                .as_ref()
+                                .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take()),
+                            ParkedActivation::Native(_) => None,
+                        });
+                    parked_slot_out.unwrap_or_else(|| {
+                        AsyncFunOutcome::Returned(DetachedTerm::from_owner(&mut actor.exec.heap, w))
+                    })
+                }
+            };
+            return resume_beam_caller_from_native(
+                sched_id,
+                actor,
+                code_server,
+                atoms,
+                dir,
+                timer_wheel,
+                events,
+                flight_ring,
+                local_ring,
+                local_seq,
+                now_ns,
+                self_term_out,
+                scratch,
+                fun_out,
+            );
+        }
+        return outcome;
+    }
 
     if apply_req.is_none()
         && matches!(
             outcome.kind,
-            dreamvm_core_actor::TurnKind::Yield | dreamvm_core_actor::TurnKind::WaitingRecv
+            dreamvm_core_actor::TurnKind::Yield
+                | dreamvm_core_actor::TurnKind::WaitingRecv
+                | dreamvm_core_actor::TurnKind::WaitingNative
         )
     {
         collect_native_home_young(actor);
@@ -839,18 +1180,14 @@ fn drive_home_turn(
         fun_name,
         args,
         catch_exceptions,
-        unread,
     }) = apply_req
     {
-        actor
-            .exec
-            .mailbox
-            .return_unread(actor.hot.msg_head, &mut actor.hot.save_cursor, &unread);
         return enter_same_pid_beam_apply(
             sched_id,
             actor,
             code_server,
             atoms,
+            dir,
             &mod_name,
             &fun_name,
             &args,
@@ -863,17 +1200,10 @@ fn drive_home_turn(
         );
     }
 
+    actor.reclaim_cold_if_quiescent();
     outcome
 }
 
-/// Runs a minor collection on a service, thread, or scoped home once its young
-/// generation has grown to twice what the previous collection left, and at
-/// least to the process's `min_heap_size`.
-///
-/// These homes keep no heap words between turns (see `ServiceHomeObj`), so the
-/// unread mailbox and the process dictionary are their only heap roots. A
-/// pending same-pid apply still holds raw argument words, so it defers the
-/// collection to a later turn.
 fn collect_native_home_young(actor: &mut Actor) {
     if !matches!(
         actor.exec.home,
@@ -892,10 +1222,8 @@ fn collect_native_home_young(actor: &mut Actor) {
     }
 }
 
-/// OTP's default `min_heap_size` in words (`H_DEFAULT_SIZE`, `erl_vm.h`).
 const DEFAULT_MIN_HEAP_WORDS: usize = 233;
 
-/// Records a Rust home's `effect` on `actor` and queues its signal.
 fn push_process_effect(
     links: &mut Vec<RawWord, OriginAlloc<Processes>>,
     cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
@@ -904,7 +1232,6 @@ fn push_process_effect(
     events: &mut Vec<KernelTurnEvent>,
 ) {
     effect.record(links, cold);
-    // Distribution carries a monitor of a remote process; only its record is local.
     if let ProcessEffect::Monitor { target, .. } | ProcessEffect::Demonitor { target, .. } = effect
         && target == RawWord::NIL
     {
@@ -929,7 +1256,6 @@ fn push_process_effect(
             monitor_ref,
         },
         ProcessEffect::Exit { target, reason } => {
-            // `exit(Pid, kill)` cannot be trapped.
             let direct_kill = reason.as_atom() == Some(atoms.intern("kill"));
             KernelTurnEvent::Exit {
                 target,
@@ -940,13 +1266,6 @@ fn push_process_effect(
     });
 }
 
-/// How a service that `proc_lib` started ends with `reason`: as the
-/// `proc_lib:init_p/5` frame ends a process, through `proc_lib:wake_up(
-/// '__dreamvm_host', raise_exit, [Reason])`. That frame catches the exit, logs
-/// `proc_lib:crash_report/4` for any reason but `normal`, `shutdown` and
-/// `{shutdown, _}` with the stack the exit was raised from, and raises it again
-/// as the process's exit. `None` when the process has no `'$initial_call'` or
-/// `proc_lib` is not loaded.
 fn proc_lib_exit(
     heap: &mut RegionOwner,
     code_server: &CodeServer,
@@ -976,16 +1295,9 @@ fn proc_lib_exit(
             exit_args,
         ],
         catch_exceptions: false,
-        unread: Vec::new(),
     })
 }
 
-/// How a Rust service that stops as a `gen_server` does ends: through
-/// `'__dreamvm_host':stop_service/5`, which logs the `{gen_server, terminate}`
-/// report (`gen_server:error_info/7`) and exits with the reason, run inside
-/// `proc_lib:wake_up/3` when the process is a `proc_lib` child so the crash
-/// report follows, as `gen_server:terminate/10` ends inside `proc_lib:init_p/5`.
-/// `None` when `logger` is not loaded.
 fn gen_server_exit(
     heap: &mut RegionOwner,
     code_server: &CodeServer,
@@ -1017,7 +1329,6 @@ fn gen_server_exit(
             fun_name: "stop_service".to_owned(),
             args,
             catch_exceptions: false,
-            unread: Vec::new(),
         });
     }
     let mut arg_list = RawWord::nil();
@@ -1032,7 +1343,6 @@ fn gen_server_exit(
         fun_name: "wake_up".to_owned(),
         args: vec![RawWord::atom(host), RawWord::atom(stop), arg_list],
         catch_exceptions: false,
-        unread: Vec::new(),
     })
 }
 
@@ -1042,6 +1352,7 @@ fn enter_same_pid_beam_apply(
     actor: &mut Actor,
     code_server: &CodeServer,
     atoms: &AtomTable,
+    dir: &PidSlotDirectory,
     mod_name: &str,
     fun_name: &str,
     args: &[RawWord],
@@ -1054,9 +1365,28 @@ fn enter_same_pid_beam_apply(
 ) -> TurnOutcome {
     let mod_atom = atoms.intern(mod_name);
     let fun_atom = atoms.intern(fun_name);
-    // No function takes more than `MAX_ARG` (255) arguments, so OTP's `apply`
-    // (`beam_common.c`) raises `undef` for a longer list, or `system_limit` once
-    // the list outgrows the `MAX_REG - 1` (1023) argument registers.
+    let cur_depth = actor
+        .exec
+        .cold_suspended
+        .as_deref()
+        .map_or(0, |c| c.caller_frames.len());
+    if cur_depth >= dreamvm_core_actor::MAX_ACTIVATION_DEPTH {
+        let reason = RawWord::atom(atoms.intern("system_limit"));
+        if catch_exceptions {
+            deliver_boundary_to_current_home(
+                actor,
+                BoundaryOutcome::Caught {
+                    class: RawWord::atom(ATOM_ERROR),
+                    reason,
+                    stacktrace: RawWord::nil(),
+                },
+                &mut Vec::new(),
+            );
+            return TurnOutcome::YIELD;
+        }
+        *self_term_out = Some(DetachedTerm::immediate(reason));
+        return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
+    }
     let Ok(arity) = u8::try_from(args.len()) else {
         let reason = RawWord::atom(atoms.intern(if args.len() < 1023 {
             "undef"
@@ -1069,6 +1399,7 @@ fn enter_same_pid_beam_apply(
                 BoundaryOutcome::Caught {
                     class: RawWord::atom(ATOM_ERROR),
                     reason,
+                    stacktrace: RawWord::nil(),
                 },
                 &mut Vec::new(),
             );
@@ -1077,9 +1408,7 @@ fn enter_same_pid_beam_apply(
         *self_term_out = Some(DetachedTerm::immediate(reason));
         return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
     };
-    // A one-call module runs `M:F(Args)` through the interpreter's external
-    // call, so a same-pid apply resolves as `erlang:apply/3` does: loaded
-    // exports, BIF exports, `error_handler` autoload, and `undef` otherwise.
+
     let mod_arc = Arc::new(CodeModule::new_ext_call_trampoline(
         mod_atom, fun_atom, arity,
     ));
@@ -1134,107 +1463,135 @@ fn enter_same_pid_beam_apply(
     }
     actor.hot.pc = entry_pc;
 
+    let activation_id = actor
+        .active_activation_id()
+        .unwrap_or_else(alloc_activation_id);
     let prev_tag = actor.hot.home_tag;
     actor.hot.home_tag = HomeTag::Beam;
     actor.hot.gates |= gate_bits::SUSPENDED_CONT;
     let prev_home = core::mem::replace(&mut actor.exec.home, ExecutionHome::Beam(beam_home));
-    let bkind = match prev_tag {
-        HomeTag::RustService => dreamvm_core_actor::BoundaryKind::Service,
-        _ => dreamvm_core_actor::BoundaryKind::Import,
+
+    let has_beam_caller = actor.exec.cold_suspended.as_deref().is_some_and(|c| {
+        c.caller_frames
+            .iter()
+            .any(|f| matches!(f, ParkedActivation::Beam(_)))
+    });
+    let (native_mfa, boundary_kind) = match actor
+        .exec
+        .cold_suspended
+        .as_deref()
+        .and_then(|c| c.caller_frames.last())
+    {
+        Some(ParkedActivation::Beam(b)) => {
+            let kind = match b.call_site.site_kind {
+                dreamvm_core_actor::NativeCallSiteKind::CapturedFun => BoundaryKind::Callback,
+                dreamvm_core_actor::NativeCallSiteKind::ExportBif { .. }
+                | dreamvm_core_actor::NativeCallSiteKind::PrivateNifStub => BoundaryKind::Bif,
+            };
+            (b.call_site.callee_mfa, kind)
+        }
+        _ => {
+            let m = atoms.intern("dreamvm_native");
+            let f = dir.native_type_name(actor.hot.pid).unwrap_or_else(|| {
+                let kind_str = match prev_tag {
+                    HomeTag::RustFiber => "fiber",
+                    HomeTag::RustThread => "thread",
+                    HomeTag::RustService => "gen_server",
+                    _ => "async",
+                };
+                atoms.intern(kind_str)
+            });
+            let kind = match prev_tag {
+                HomeTag::RustService => BoundaryKind::Service,
+                _ if has_beam_caller => BoundaryKind::Callback,
+                _ => BoundaryKind::Import,
+            };
+            ((m, f, 0), kind)
+        }
     };
-    // `proc_lib_exit` and `gen_server_exit` run `proc_lib:wake_up/3` / `__dreamvm_host`
-    // as the process's terminal OTP exit frame; suppress synthetic boundary markers from
-    // the BEAM stacktrace so `proc_lib:crash_report/4` ends in `proc_lib` as OTP expects.
     let suppress_in_beam_trace = !catch_exceptions
         && ((atoms.eq_str(mod_atom, "proc_lib") && atoms.eq_str(fun_atom, "wake_up"))
             || atoms.eq_str(mod_atom, "__dreamvm_host"));
+    let wake_pending = actor
+        .exec
+        .cold_suspended
+        .as_mut()
+        .is_some_and(|c| core::mem::take(&mut c.active_wake_pending));
     let cold = actor.cold_mut();
-    cold.boundary_stack
-        .push(dreamvm_core_actor::BoundaryMarker {
-            mod_atom,
-            fun_atom,
-            arity,
-            kind: bkind,
-            home_tag: prev_tag as u8,
+    cold.caller_frames
+        .push(ParkedActivation::Native(ParkedNativeActivation {
+            activation_id,
+            home_tag: prev_tag,
+            native: prev_home,
+            mfa: native_mfa,
+            boundary_kind,
             suppress_in_beam_trace,
-            _pad: [0; 4],
-        });
-    cold.suspended_continuations.push(SuspendedContinuation {
-        parked_home_tag: prev_tag,
-        parked_home: prev_home,
-        catch_exceptions,
-    });
+            wake_pending,
+            catch_beam_exceptions: catch_exceptions,
+            pending_resume: None,
+        }));
 
     TurnOutcome::YIELD
 }
 
-/// Checks if a completed or faulted `BeamHome` turn actually returns into a parked same-pid
-/// Rust `SuspendedContinuation` (`gate_bits::SUSPENDED_CONT`). Returns `true` if resumed!
+/// Restores the outer `ParkedBeamActivation` when a same-pid native activation completes or
+/// raises, advancing `pc` (`NextInsn`), popping `call_frames` (`TailReturn`), or unwinding into
+/// the outer `BeamHome`'s active `CatchFrame`s!
 #[allow(clippy::too_many_arguments)]
-pub fn try_resume_suspended_continuation(
+pub(crate) fn resume_beam_caller_from_native(
     sched_id: u16,
     actor: &mut Actor,
-    is_fault: bool,
-    ret_or_fault_code: u64,
+    code_server: &CodeServer,
     atoms: &AtomTable,
     dir: &PidSlotDirectory,
+    timer_wheel: &mut LocalTimerWheel,
     events: &mut Vec<KernelTurnEvent>,
     flight_ring: &FlightRing,
     local_ring: &FlightRing,
     local_seq: &mut u64,
     now_ns: u64,
-) -> bool {
-    if (actor.hot.gates & gate_bits::SUSPENDED_CONT) == 0 {
-        return false;
-    }
-    // A caught apply catches what `try` catches: a BEAM exception. A
-    // `max_heap_size` kill, like any other fault, ends the process.
-    let is_exception = ret_or_fault_code as u32 == FAULT_UNCAUGHT_EXCEPTION;
-    let can_catch = actor
+    self_term_out: &mut Option<DetachedTerm>,
+    scratch: &mut PolyglotTurnScratch<'_>,
+    outcome: AsyncFunOutcome,
+) -> TurnOutcome {
+    let Some(ParkedActivation::Beam(parked_beam)) = actor
         .exec
         .cold_suspended
-        .as_ref()
-        .and_then(|c| c.suspended_continuations.last())
-        .is_some_and(|sc| !is_fault || (sc.catch_exceptions && is_exception));
-    if !can_catch {
-        return false;
-    }
-    let Some(sc) = actor.exec.cold_suspended.as_mut().and_then(|c| {
-        let _ = c.boundary_stack.pop();
-        c.suspended_continuations.pop()
-    }) else {
-        return false;
+        .as_mut()
+        .and_then(|c| c.caller_frames.pop())
+    else {
+        return TurnOutcome::completed(RawWord::atom(ATOM_OK));
     };
     if actor
         .exec
         .cold_suspended
         .as_ref()
-        .is_none_or(|c| c.suspended_continuations.is_empty())
+        .is_none_or(|c| c.caller_frames.is_empty())
     {
         actor.hot.gates &= !gate_bits::SUSPENDED_CONT;
     }
 
-    let boundary = if is_fault {
-        BoundaryOutcome::Caught {
-            class: actor.reg(0),
-            reason: actor.reg(1),
-        }
-    } else {
-        BoundaryOutcome::Returned(RawWord(ret_or_fault_code))
-    };
-
-    actor.hot.home_tag = sc.parked_home_tag;
-    actor.exec.home = sc.parked_home;
-    if !matches!(actor.exec.home, ExecutionHome::Beam(_)) {
-        // A Rust home keeps no X registers beyond the inline ones.
-        actor.exec.x_ext = Vec::new_in(OriginAlloc::new()).into_boxed_slice();
+    let origin_slot = dir
+        .slot_for_pid(actor.hot.pid)
+        .map_or(0, |s| s.native_origin_slot());
+    actor.hot.home_tag = HomeTag::Beam;
+    actor.hot.pc = parked_beam.call_site.call_pc;
+    let old_home = core::mem::replace(&mut actor.exec.home, ExecutionHome::Beam(parked_beam.beam));
+    drop_contained(origin_slot, old_home);
+    if let Some(cold) = actor.exec.cold_suspended.as_deref_mut() {
+        cold.return_trace_frames = parked_beam.return_trace_frames;
+        crate::trace_ops::restore_and_rebase_profile_on_exit_native(
+            cold,
+            &mut actor.exec.heap,
+            &parked_beam.saved_profile_currents,
+        );
     }
 
     local_ring.record_local(
         local_seq,
         sched_id,
         actor.hot.pid,
-        actor.hot.home_tag as u8,
+        HomeTag::Beam as u8,
         DescheduleReason::None,
         FlightKind::BoundaryCross,
         actor.hot.reds,
@@ -1247,26 +1604,331 @@ pub fn try_resume_suspended_continuation(
         flight_ring.record(
             sched_id,
             actor.hot.pid,
-            actor.hot.home_tag as u8,
+            HomeTag::Beam as u8,
             FlightKind::BoundaryCross,
             actor.hot.reds,
             0,
         );
     }
 
-    let origin_slot = dir
-        .slot_for_pid(actor.hot.pid)
-        .map_or(0, |s| s.native_origin_slot());
-    let delivered = catch_unwind(AssertUnwindSafe(|| {
-        let _caught = CaughtDispatch::new();
-        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-        deliver_boundary_to_current_home(actor, boundary, events);
-    }));
-    if let Err(payload) = delivered {
-        let reason = rust_panic_exit_reason(&mut actor.exec.heap, atoms, &*payload);
-        actor.set_exit_term(reason);
+    let step_res = {
+        let pid = actor.hot.pid;
+        let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+            unreachable!()
+        };
+        let x_window = scratch.xregs.load(&actor.hot.x, &actor.exec.x_ext);
+        let active_mod: &CodeModule = if (actor.hot.gates & gate_bits::DEBUG_BREAK) != 0 {
+            code_server
+                .instrumented_ref_for_mod_id(beam.active_mod_id)
+                .or_else(|| code_server.get_by_id(beam.active_mod_id))
+                .unwrap_or(&beam.module)
+        } else {
+            code_server
+                .get_by_id(beam.active_mod_id)
+                .unwrap_or(&beam.module)
+        };
+        let mut active_id = beam.active_mod_id;
+        let mut env = InterpTurnEnv {
+            raising_bif: None,
+            self_pid: pid,
+            regs: scratch.xregs.regs(),
+            x_window,
+            fregs: scratch.fregs,
+            pc: &mut actor.hot.pc,
+            reductions_left: &mut actor.hot.reds,
+            msg_head: &mut actor.hot.msg_head,
+            save_cursor: &mut actor.hot.save_cursor,
+            heap: &mut actor.exec.heap,
+            gc_reductions: &mut actor.exec.gc_reductions,
+            mailbox: &mut actor.exec.mailbox,
+            cold_suspended: &mut actor.exec.cold_suspended,
+            call_frames: &mut beam.call_frames,
+            catch_frames: &mut beam.catch_frames,
+            saved_words: &mut beam.saved_words,
+            young_stack_watermark: &mut beam.young_stack_watermark,
+            ic_table: &mut beam.ic_table,
+            module: active_mod,
+            active_mod_id: &mut active_id,
+            code_server: Some(code_server),
+            atoms: Some(atoms),
+            timer_wheel,
+            outbox: scratch.outbox,
+        };
+        let mut kctx = KernelTurnCtx {
+            dir,
+            gates: &mut actor.hot.gates,
+            trap_exit: &mut actor.hot.trap_exit,
+            links: &mut actor.exec.links,
+            monitored_by: &actor.exec.monitors,
+            events,
+            terminate_self: None,
+            default_young_cap: scratch.default_young_cap,
+            default_old_cap: scratch.default_old_cap,
+            total_reds_base: actor.hot.total_reds,
+            turn_budget: 0,
+            answering_for_rust_home: false,
+        };
+        let res = crate::beam_ops::apply_native_outcome_to_beam(
+            &mut env,
+            Some(&mut kctx),
+            &parked_beam.call_site,
+            outcome,
+        );
+        let x_win = env.x_window;
+        if let Some(term) = kctx.terminate_self {
+            *self_term_out = Some(term);
+        }
+        beam.active_mod_id = active_id;
+        if let Some(cur_arc) = code_server.get_arc_by_id(active_id)
+            && !Arc::ptr_eq(&beam.module, cur_arc)
+        {
+            beam.module = Arc::clone(cur_arc);
+        }
+        scratch
+            .xregs
+            .save(x_win, &mut actor.hot.x, &mut actor.exec.x_ext);
+        actor.hot.y_top = beam.saved_words.len() as u32;
+        res
+    };
+
+    actor.reclaim_cold_if_quiescent();
+
+    match step_res {
+        Ok(_) => TurnOutcome::YIELD,
+        Err(out) => out,
     }
-    true
+}
+
+/// Checks if a completed or faulted `BeamHome` turn returns/unwinds into an outer activation on
+/// `ColdSuspendedState::caller_frames` (`gate_bits::SUSPENDED_CONT`). Returns `true` if resumed!
+#[allow(clippy::too_many_arguments)]
+pub fn try_resume_suspended_continuation(
+    sched_id: u16,
+    actor: &mut Actor,
+    is_fault: bool,
+    ret_or_fault_code: u64,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    timer_wheel: &mut LocalTimerWheel,
+    events: &mut Vec<KernelTurnEvent>,
+    flight_ring: &FlightRing,
+    local_ring: &FlightRing,
+    local_seq: &mut u64,
+    now_ns: u64,
+    scratch: &mut PolyglotTurnScratch<'_>,
+) -> bool {
+    if (actor.hot.gates & gate_bits::SUSPENDED_CONT) == 0 {
+        return false;
+    }
+    // Non-exception faults (`FAULT_MAX_HEAP_KILLED`, etc.) terminate the actor directly.
+    if is_fault && ret_or_fault_code as u32 != FAULT_UNCAUGHT_EXCEPTION {
+        return false;
+    }
+
+    loop {
+        let top_kind = actor
+            .exec
+            .cold_suspended
+            .as_ref()
+            .and_then(|c| c.caller_frames.last())
+            .map(|act| match act {
+                ParkedActivation::Native(n) => (true, n.catch_beam_exceptions),
+                ParkedActivation::Beam(_) => (false, true),
+            });
+        let Some((is_native, catches)) = top_kind else {
+            actor.hot.gates &= !gate_bits::SUSPENDED_CONT;
+            actor.reclaim_cold_if_quiescent();
+            return false;
+        };
+
+        if is_fault && is_native && !catches {
+            // Unwind past non-catching native frames (`AsyncCtx::apply` / `proc_lib_exit`),
+            // retiring their timers, call waits, and thread bridges cleanly.
+            let Some(ParkedActivation::Native(mut dropped_native)) = actor
+                .exec
+                .cold_suspended
+                .as_mut()
+                .and_then(|c| c.caller_frames.pop())
+            else {
+                break;
+            };
+            if let ExecutionHome::RustFuture(fh) = &mut dropped_native.native {
+                fh.cancel_sleep_timer(timer_wheel);
+            } else if let ExecutionHome::RustThread(th) = &dropped_native.native {
+                th.bridge.notify_actor_terminated();
+            }
+            for (target, monitor_ref) in cancel_call_waits_for_activation_in_turn(
+                actor,
+                dropped_native.activation_id,
+                dir,
+                timer_wheel,
+            ) {
+                events.push(KernelTurnEvent::Demonitor {
+                    target,
+                    monitor_ref,
+                });
+            }
+            let origin_slot = dir
+                .slot_for_pid(actor.hot.pid)
+                .map_or(0, |s| s.native_origin_slot());
+            drop_contained(origin_slot, dropped_native);
+            continue;
+        }
+
+        if is_native {
+            let Some(ParkedActivation::Native(parked_native)) = actor
+                .exec
+                .cold_suspended
+                .as_mut()
+                .and_then(|c| c.caller_frames.pop())
+            else {
+                return false;
+            };
+            if actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .is_none_or(|c| c.caller_frames.is_empty())
+            {
+                actor.hot.gates &= !gate_bits::SUSPENDED_CONT;
+            }
+            let boundary = if is_fault {
+                BoundaryOutcome::Caught {
+                    class: actor.reg(0),
+                    reason: actor.reg(1),
+                    stacktrace: actor.reg(2),
+                }
+            } else {
+                BoundaryOutcome::Returned(RawWord(ret_or_fault_code))
+            };
+            actor.hot.home_tag = parked_native.home_tag;
+            actor.exec.home = parked_native.native;
+            actor.hot.x.fill(RawWord::nil());
+            actor.hot.x_live = 0;
+            actor.exec.x_ext = Vec::new_in(OriginAlloc::new()).into_boxed_slice();
+            if parked_native.wake_pending {
+                actor.cold_mut().active_wake_pending = true;
+            }
+
+            local_ring.record_local(
+                local_seq,
+                sched_id,
+                actor.hot.pid,
+                actor.hot.home_tag as u8,
+                DescheduleReason::None,
+                FlightKind::BoundaryCross,
+                actor.hot.reds,
+                0,
+                now_ns,
+            );
+            if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+                && !std::ptr::eq(local_ring, flight_ring)
+            {
+                flight_ring.record(
+                    sched_id,
+                    actor.hot.pid,
+                    actor.hot.home_tag as u8,
+                    FlightKind::BoundaryCross,
+                    actor.hot.reds,
+                    0,
+                );
+            }
+
+            let origin_slot = dir
+                .slot_for_pid(actor.hot.pid)
+                .map_or(0, |s| s.native_origin_slot());
+            let caught_guard = CaughtDispatch::new();
+            let delivered = catch_unwind(AssertUnwindSafe(|| {
+                let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+                deliver_boundary_to_current_home(actor, boundary, events);
+            }));
+            if let Err(payload) = delivered {
+                let reason = rust_panic_exit_reason(&mut actor.exec.heap, atoms, &*payload);
+                dispose_panic_payload(payload);
+                actor.set_exit_term(reason);
+            }
+            drop(caught_guard);
+            actor.reclaim_cold_if_quiescent();
+            return true;
+        }
+
+        // `caller_frames.last()` is `ParkedActivation::Beam` (e.g. a non-catching native frame
+        // unwound into an outer BEAM caller, or a tail-called child `BeamHome` returned!).
+        let fun_out = if is_fault {
+            let class_atom = actor.reg(0).as_atom().unwrap_or(ATOM_ERROR);
+            let reason_w = actor.reg(1);
+            let trace_w = actor.reg(2);
+            let reason_det = DetachedTerm::from_owner(&mut actor.exec.heap, reason_w);
+            let trace_det = DetachedTerm::from_owner(&mut actor.exec.heap, trace_w);
+            AsyncFunOutcome::Raised {
+                class_atom,
+                reason: reason_det,
+                stacktrace: Some(trace_det),
+                error_info_module: None,
+            }
+        } else {
+            AsyncFunOutcome::Returned(DetachedTerm::from_owner(
+                &mut actor.exec.heap,
+                RawWord(ret_or_fault_code),
+            ))
+        };
+        let mut ignored_self_term = None;
+        let sub_out = resume_beam_caller_from_native(
+            sched_id,
+            actor,
+            code_server,
+            atoms,
+            dir,
+            timer_wheel,
+            events,
+            flight_ring,
+            local_ring,
+            local_seq,
+            now_ns,
+            &mut ignored_self_term,
+            scratch,
+            fun_out,
+        );
+        match sub_out.view() {
+            dreamvm_core_actor::TurnOutcomeView::Yield => return true,
+            dreamvm_core_actor::TurnOutcomeView::Completed(v) => {
+                // Tail-called outer `BeamHome` also completed — continue unwinding if more frames remain!
+                if (actor.hot.gates & gate_bits::SUSPENDED_CONT) == 0 {
+                    actor.set_reg(0, v);
+                    return false;
+                }
+                return try_resume_suspended_continuation(
+                    sched_id,
+                    actor,
+                    false,
+                    v.0,
+                    code_server,
+                    atoms,
+                    dir,
+                    timer_wheel,
+                    events,
+                    flight_ring,
+                    local_ring,
+                    local_seq,
+                    now_ns,
+                    scratch,
+                );
+            }
+            dreamvm_core_actor::TurnOutcomeView::Fault(code) => {
+                if code != FAULT_UNCAUGHT_EXCEPTION {
+                    return false;
+                }
+                // Uncaught in this outer `BeamHome` too — loop to check any deeper frame!
+                continue;
+            }
+            _ => return true,
+        }
+    }
+
+    actor.hot.gates &= !gate_bits::SUSPENDED_CONT;
+    actor.reclaim_cold_if_quiescent();
+    false
 }
 
 fn deliver_boundary_to_current_home(
@@ -1281,9 +1943,18 @@ fn deliver_boundary_to_current_home(
                 let det = DetachedTerm::from_owner(&mut actor.exec.heap, w);
                 fh.deliver_apply_outcome(Ok(det));
             }
-            BoundaryOutcome::Caught { class, reason } => {
-                let det = DetachedTerm::from_owner(&mut actor.exec.heap, reason);
-                fh.deliver_apply_outcome(Err((class, det)));
+            BoundaryOutcome::Caught {
+                class,
+                reason,
+                stacktrace,
+            } => {
+                let r_det = DetachedTerm::from_owner(&mut actor.exec.heap, reason);
+                let st_det = DetachedTerm::from_owner(&mut actor.exec.heap, stacktrace);
+                fh.deliver_apply_outcome(Err(CaughtBeamException {
+                    class,
+                    reason: r_det,
+                    stacktrace: st_det,
+                }));
             }
         },
         ExecutionHome::RustService(svc) => {
@@ -1300,7 +1971,6 @@ fn deliver_boundary_to_current_home(
                 &mut actor.exec.cold_suspended,
                 svc.take_flushed_monitors(),
             );
-            // These sends are not traced here; their names must not carry over.
             let _ = svc.take_send_names();
             actor.cold_mut().pending_service_step = Some(step);
             for (target, payload) in outbound {
@@ -1314,218 +1984,65 @@ fn deliver_boundary_to_current_home(
                 });
             }
         }
-        // The fiber takes it on its next turn, which also runs the step it returns.
-        ExecutionHome::RustFiber(_) => actor.cold_mut().pending_fiber_outcome = Some(boundary),
+        ExecutionHome::RustFiber(fib) => {
+            fib.pending_resume = Some(boundary);
+        }
         ExecutionHome::RustThread(th) => {
             let heap = &mut actor.exec.heap;
             th.bridge.push_apply_outcome(match boundary {
                 BoundaryOutcome::Returned(w) => Ok(DetachedTerm::from_owner(heap, w)),
-                BoundaryOutcome::Caught { class, reason } => {
-                    Err((class, DetachedTerm::from_owner(heap, reason)))
-                }
+                BoundaryOutcome::Caught {
+                    class,
+                    reason,
+                    stacktrace,
+                } => Err(CaughtBeamException {
+                    class,
+                    reason: DetachedTerm::from_owner(heap, reason),
+                    stacktrace: DetachedTerm::from_owner(heap, stacktrace),
+                }),
             });
-        }
-        ExecutionHome::Beam(_) => {
-            if let Some(cold) = actor.exec.cold_suspended.as_mut()
-                && let Some(frame) = cold.async_fun_beam_stack.pop()
-            {
-                let written = frame
-                    .outcome_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                let resume = match written {
-                    Some(dreamvm_core_actor::AsyncFunOutcome::Returned(val)) => {
-                        dreamvm_core_actor::AsyncFunResume::Returned {
-                            val,
-                            is_tail: frame.is_tail,
-                            tail_dealloc: frame.tail_dealloc,
-                            call_pc: frame.call_pc,
-                        }
-                    }
-                    Some(dreamvm_core_actor::AsyncFunOutcome::Raised { class_atom, reason }) => {
-                        dreamvm_core_actor::AsyncFunResume::Raised {
-                            class_atom,
-                            reason,
-                            call_pc: frame.call_pc,
-                        }
-                    }
-                    None => match boundary {
-                        BoundaryOutcome::Returned(w) => {
-                            dreamvm_core_actor::AsyncFunResume::Returned {
-                                val: DetachedTerm::from_owner(&mut actor.exec.heap, w),
-                                is_tail: frame.is_tail,
-                                tail_dealloc: frame.tail_dealloc,
-                                call_pc: frame.call_pc,
-                            }
-                        }
-                        BoundaryOutcome::Caught { class, reason } => {
-                            dreamvm_core_actor::AsyncFunResume::Raised {
-                                class_atom: class.as_atom().unwrap_or(ATOM_ERROR),
-                                reason: DetachedTerm::from_owner(&mut actor.exec.heap, reason),
-                                call_pc: frame.call_pc,
-                            }
-                        }
-                    },
-                };
-                actor.hot.pc = frame.call_pc;
-                cold.pending_async_fun_resume = Some(resume);
-            }
         }
         _ => {}
     }
 }
 
-fn try_match_pending_call_msg(
-    heap: &mut dreamvm_core_heap::RegionOwner,
-    active_calls: &mut Vec<ActivePendingCall>,
-    msg: RawWord,
+fn drain_retired_pending_requests(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    timer_wheel: &mut LocalTimerWheel,
     events: &mut Vec<KernelTurnEvent>,
-    cold: &mut Option<Box<dreamvm_core_actor::ColdSuspendedState, OriginAlloc<Processes>>>,
-) -> bool {
-    if active_calls.is_empty() || msg.tag() != TAG_TUPLE {
-        return false;
+) {
+    let mut retired_list = Vec::new();
+    if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
+        retired_list.extend(
+            fh.retired_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..),
+        );
     }
-
-    enum CallMatch {
-        Reply { call_idx: usize, reply_w: RawWord },
-        Down { call_idx: usize, reason_w: RawWord },
+    if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+        for frame in &mut cold.caller_frames {
+            if let ParkedActivation::Native(n) = frame
+                && let ExecutionHome::RustFuture(fh) = &mut n.native
+            {
+                retired_list.extend(
+                    fh.retired_sink
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain(..),
+                );
+            }
+        }
     }
-
-    let matched = heap
-        .with_turn_read(msg, |read, _| {
-            let s = read.space_slice(msg.0);
-            let idx = msg.ptr_index();
-            let hdr = s.get(idx)?.0;
-            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                return None;
-            }
-            let arity = RawWord::header_payload(hdr);
-            if arity == 2 {
-                let tag_w = *s.get(idx + 1)?;
-                if tag_w.tag() != TAG_BOXED {
-                    return None;
-                }
-                let rs = read.space_slice(tag_w.0);
-                let ri = tag_w.ptr_index();
-                let ref_id =
-                    dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)?;
-                let pos = active_calls.iter().position(|c| c.alias_ref == ref_id)?;
-                return Some(CallMatch::Reply {
-                    call_idx: pos,
-                    reply_w: *s.get(idx + 2)?,
-                });
-            }
-            if arity == 5 && s.get(idx + 1)?.as_atom() == Some(ATOM_DOWN) {
-                let ref_w = *s.get(idx + 2)?;
-                if ref_w.tag() != TAG_BOXED {
-                    return None;
-                }
-                let rs = read.space_slice(ref_w.0);
-                let ri = ref_w.ptr_index();
-                let ref_id =
-                    dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)?;
-                let pos = active_calls.iter().position(|c| c.mon_ref == ref_id)?;
-                return Some(CallMatch::Down {
-                    call_idx: pos,
-                    reason_w: *s.get(idx + 5)?,
-                });
-            }
-            None
-        })
-        .flatten();
-
-    match matched {
-        Some(CallMatch::Reply { call_idx, reply_w }) => {
-            let call = active_calls.swap_remove(call_idx);
-            let det = DetachedTerm::from_owner(heap, reply_w);
-            let _ = call.cell.complete_ok(det);
-            if let Some(c) = cold.as_mut() {
-                c.outbound_monitors
-                    .retain(|m| m.monitor_ref != call.mon_ref);
-                c.flushed_monitors.insert(call.mon_ref);
-            }
+    for req in retired_list {
+        if let Some((target, monitor_ref)) =
+            retire_cancelled_call_wait_in_turn(actor, req, dir, timer_wheel)
+        {
             events.push(KernelTurnEvent::Demonitor {
-                target: call.target_pid,
-                monitor_ref: call.mon_ref,
+                target,
+                monitor_ref,
             });
-            true
         }
-        Some(CallMatch::Down { call_idx, reason_w }) => {
-            let call = active_calls.swap_remove(call_idx);
-            let det = DetachedTerm::from_owner(heap, reason_w);
-            let _ = call.cell.complete_down(det);
-            if let Some(c) = cold.as_mut() {
-                c.active_aliases.retain(|&r| r != call.alias_ref);
-                c.outbound_monitors
-                    .retain(|m| m.monitor_ref != call.mon_ref);
-            }
-            true
-        }
-        None => false,
-    }
-}
-
-fn flush_alias_reply_from_mailbox(actor: &mut Actor, alias_ref: u64) {
-    let start = actor.hot.msg_head as usize;
-    for abs_idx in start..actor.exec.mailbox.entries.len() {
-        let msg = actor.exec.mailbox.entries[abs_idx];
-        if msg.tag() != TAG_TUPLE {
-            continue;
-        }
-        let is_match = actor
-            .exec
-            .heap
-            .with_turn_read(msg, |read, _| {
-                let s = read.space_slice(msg.0);
-                let idx = msg.ptr_index();
-                let hdr = s.get(idx)?.0;
-                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
-                    return Some(false);
-                }
-                let tag_w = *s.get(idx + 1)?;
-                if tag_w.tag() != TAG_BOXED {
-                    return Some(false);
-                }
-                let rs = read.space_slice(tag_w.0);
-                let ri = tag_w.ptr_index();
-                Some(
-                    dreamvm_core_word::decode_vm_local_ref_id(rs.get(ri)?.0, rs.get(ri + 1)?.0)
-                        == Some(alias_ref),
-                )
-            })
-            .flatten()
-            .unwrap_or(false);
-        if is_match {
-            let mut cur = (abs_idx - start) as u32;
-            actor
-                .exec
-                .mailbox
-                .remove_at_cursor(&mut actor.hot.msg_head, &mut cur);
-            break;
-        }
-    }
-}
-
-fn drain_retired_pending_requests(actor: &mut Actor, events: &mut Vec<KernelTurnEvent>) {
-    let retired_list = if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
-        let list: Vec<_> = fh.retired_sink.lock().unwrap().drain(..).collect();
-        for r in &list {
-            fh.active_calls.retain(|c| c.alias_ref != r.alias_ref);
-        }
-        list
-    } else {
-        Vec::new()
-    };
-    for r in retired_list {
-        let _ = actor.deactivate_alias(r.alias_ref);
-        let _ = actor.remove_outbound_monitor(r.mon_ref);
-        actor.mark_monitor_flushed(r.mon_ref);
-        let _ = flush_monitor_down_from_mailbox(actor, r.mon_ref);
-        flush_alias_reply_from_mailbox(actor, r.alias_ref);
-        events.push(KernelTurnEvent::Demonitor {
-            target: r.target_pid,
-            monitor_ref: r.mon_ref,
-        });
     }
 }

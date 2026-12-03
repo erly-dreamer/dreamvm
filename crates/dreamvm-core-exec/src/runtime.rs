@@ -228,11 +228,14 @@ pub fn poll_actor_turn_with_code(
             actor.hot.status = ActorStatus::Completed;
             actor.hot.x[0] = val;
         }
-        TurnOutcomeView::Yield | TurnOutcomeView::Trap => {
+        TurnOutcomeView::Yield | TurnOutcomeView::Trap | TurnOutcomeView::EnterNative => {
             actor.hot.status = ActorStatus::Runnable;
         }
         TurnOutcomeView::WaitingRecv => {
             actor.hot.status = ActorStatus::WaitingRecv;
+        }
+        TurnOutcomeView::WaitingNative => {
+            actor.hot.status = ActorStatus::WaitingNative;
         }
         TurnOutcomeView::WaitingTimer(tok_raw) => {
             actor.hot.active_timer = TimerToken(tok_raw);
@@ -501,9 +504,10 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                     };
                     self.settle_exit(pid, fault);
                 }
-                TurnOutcomeView::Yield | TurnOutcomeView::Trap => {
+                TurnOutcomeView::Yield | TurnOutcomeView::Trap | TurnOutcomeView::EnterNative => {
                     self.run_queue.push_back(pid);
                 }
+                TurnOutcomeView::WaitingNative => {}
                 TurnOutcomeView::WaitingRecv | TurnOutcomeView::WaitingTimer(_) => {
                     if let Some(actor) = self.actors.slots[slot].as_mut() {
                         let mut probe_cur = actor.hot.save_cursor;

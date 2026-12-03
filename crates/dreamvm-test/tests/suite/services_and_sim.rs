@@ -48,7 +48,7 @@ fn vm_calls_real_fixtures_and_reports_raised_exceptions() {
     let err = vm
         .call("arith", "div_", &[small(10), small(0)])
         .expect_err("division by zero must raise badarith");
-    let TestVmError::Eval(EvalError::Raised { class, reason }) = &err else {
+    let TestVmError::Eval(EvalError::Raised { class, reason, .. }) = &err else {
         panic!("expected a raised exception, got {err:?}");
     };
     assert_eq!(*class, dreamvm_nif::ExceptionClass::Error);

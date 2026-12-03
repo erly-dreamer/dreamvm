@@ -1891,21 +1891,85 @@ impl DapSession {
             }
         }
         if let Some(cold) = actor.exec.cold_suspended.as_deref() {
-            for bm in cold.boundary_stack.iter().rev() {
-                frames.push(json!({
-                    "id": next_synth_id,
-                    "name": format!(
-                        "[boundary:{}] {}:{}/{}",
-                        bm.kind.as_str(),
-                        self.atoms.resolve(bm.mod_atom).unwrap_or_default(),
-                        self.atoms.resolve(bm.fun_atom).unwrap_or_default(),
-                        bm.arity
-                    ),
-                    "line": 0,
-                    "column": 0,
-                    "presentationHint": "subtle"
-                }));
-                next_synth_id += 1;
+            for frame in cold.caller_frames.iter().rev() {
+                match frame {
+                    dreamvm_core_actor::ParkedActivation::Native(pna) => {
+                        let bm = pna.boundary_marker();
+                        frames.push(json!({
+                            "id": next_synth_id,
+                            "name": format!(
+                                "[boundary:{}] {}:{}/{}",
+                                bm.kind.as_str(),
+                                self.atoms.resolve(bm.mod_atom).unwrap_or_default(),
+                                self.atoms.resolve(bm.fun_atom).unwrap_or_default(),
+                                bm.arity
+                            ),
+                            "line": 0,
+                            "column": 0,
+                            "presentationHint": "subtle"
+                        }));
+                        next_synth_id += 1;
+                    }
+                    dreamvm_core_actor::ParkedActivation::Beam(pba) => {
+                        let outer_mod = shard
+                            .code_server
+                            .get_by_id(pba.beam.active_mod_id)
+                            .unwrap_or(&pba.beam.module);
+                        if matches!(
+                            pba.call_site.completion,
+                            dreamvm_core_actor::CallSiteCompletion::NextInsn { .. }
+                        ) {
+                            let cm = shard
+                                .code_server
+                                .get_by_id(pba.call_site.caller_mod_id)
+                                .unwrap_or(outer_mod);
+                            if let Some(fd) = cm.function_containing_pc(pba.call_site.call_pc) {
+                                let loc = cm.location_at_pc(pba.call_site.call_pc, fd.func_info_pc);
+                                frames.push(json!({
+                                    "id": next_synth_id,
+                                    "name": format!(
+                                        "{}:{}/{}",
+                                        self.atoms.resolve(cm.name_atom).unwrap_or_default(),
+                                        self.atoms.resolve(fd.fun_atom).unwrap_or_default(),
+                                        fd.arity
+                                    ),
+                                    "source": loc.map(|(fl, _)| json!({ "name": fl, "path": fl })),
+                                    "line": loc.map_or(0, |(_, ln)| ln),
+                                    "column": 1
+                                }));
+                                next_synth_id += 1;
+                            }
+                        }
+                        for cf in pba.beam.call_frames.iter().rev() {
+                            if cf.ret_dst == dreamvm_core_code::CALL_FRAME_BEAM_MARKER {
+                                let cpc = cf.ret_pc.saturating_sub(1);
+                                let cm_opt =
+                                    shard.code_server.get_by_id(cf.caller_mod_id).or_else(|| {
+                                        (cf.caller_mod_id == pba.beam.active_mod_id)
+                                            .then_some(outer_mod)
+                                    });
+                                if let Some(cm) = cm_opt
+                                    && let Some(fd) = cm.function_containing_pc(cpc)
+                                {
+                                    let loc = cm.location_at_pc(cpc, fd.func_info_pc);
+                                    frames.push(json!({
+                                        "id": next_synth_id,
+                                        "name": format!(
+                                            "{}:{}/{}",
+                                            self.atoms.resolve(cm.name_atom).unwrap_or_default(),
+                                            self.atoms.resolve(fd.fun_atom).unwrap_or_default(),
+                                            fd.arity
+                                        ),
+                                        "source": loc.map(|(fl, _)| json!({ "name": fl, "path": fl })),
+                                        "line": loc.map_or(0, |(_, ln)| ln),
+                                        "column": 1
+                                    }));
+                                    next_synth_id += 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         frames
@@ -2006,27 +2070,71 @@ impl DapSession {
                 }
             }
         }
-        if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) = actor.exec.home {
+        fn push_beam_y_frames<'a>(
+            beam: &'a dreamvm_core_actor::BeamHome,
+            include_top: bool,
+            dst: &mut Vec<(&'a [RawWord], usize, usize)>,
+        ) {
             let top = beam.saved_words.len();
             let mut base = 0usize;
-            let mut frame_ranges: Vec<(usize, usize)> =
-                Vec::with_capacity(beam.call_frames.len() + 1);
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(beam.call_frames.len() + 1);
             for cf in &beam.call_frames {
                 let end = (cf.saved_base as usize).clamp(base, top);
-                frame_ranges.push((base, end));
+                if cf.ret_dst == dreamvm_core_code::CALL_FRAME_BEAM_MARKER {
+                    ranges.push((base, end));
+                }
                 base = end;
             }
-            frame_ranges.push((base, top));
-            if let Some(pos) = frame_ranges.len().checked_sub(1 + frame_idx) {
-                let (frame_base, frame_end) = frame_ranges[pos];
-                for y_idx in 0..frame_end.saturating_sub(frame_base) {
-                    let w = beam.saved_words[frame_end - 1 - y_idx];
-                    out.push(json!({
-                        "name": format!("Y{y_idx}"),
-                        "value": self.render_dap_word(actor, w),
-                        "variablesReference": 0
-                    }));
+            if include_top {
+                ranges.push((base, top));
+            }
+            for (b, e) in ranges.into_iter().rev() {
+                dst.push((&beam.saved_words, b, e));
+            }
+        }
+        let mut y_frames_newest_first: Vec<(&[RawWord], usize, usize)> = Vec::new();
+        if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) = actor.exec.home {
+            push_beam_y_frames(beam, true, &mut y_frames_newest_first);
+        }
+        if let Some(cold) = actor.exec.cold_suspended.as_deref() {
+            for frame in cold.caller_frames.iter().rev() {
+                match frame {
+                    dreamvm_core_actor::ParkedActivation::Native(_) => {
+                        y_frames_newest_first.push((&[], 0, 0));
+                    }
+                    dreamvm_core_actor::ParkedActivation::Beam(pba) => {
+                        let include_top = matches!(
+                            pba.call_site.completion,
+                            dreamvm_core_actor::CallSiteCompletion::NextInsn { .. }
+                        );
+                        push_beam_y_frames(&pba.beam, include_top, &mut y_frames_newest_first);
+                    }
                 }
+            }
+        }
+        let mapped_idx = if frame_idx >= 10_000 {
+            let active_beam_count = match &actor.exec.home {
+                dreamvm_core_actor::ExecutionHome::Beam(beam) => {
+                    1 + beam
+                        .call_frames
+                        .iter()
+                        .filter(|cf| cf.ret_dst == dreamvm_core_code::CALL_FRAME_BEAM_MARKER)
+                        .count()
+                }
+                _ => 0,
+            };
+            active_beam_count + (frame_idx - 10_000)
+        } else {
+            frame_idx
+        };
+        if let Some(&(saved, frame_base, frame_end)) = y_frames_newest_first.get(mapped_idx) {
+            for y_idx in 0..frame_end.saturating_sub(frame_base) {
+                let w = saved[frame_end - 1 - y_idx];
+                out.push(json!({
+                    "name": format!("Y{y_idx}"),
+                    "value": self.render_dap_word(actor, w),
+                    "variablesReference": 0
+                }));
             }
         }
         if frame_idx == 0

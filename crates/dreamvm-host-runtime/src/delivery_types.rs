@@ -878,6 +878,8 @@ pub enum FiberApplyError {
         class: ExceptionClass,
         /// The exact exception reason.
         reason: OwnedTerm,
+        /// Symbolic BEAM stacktrace (`[]` when none).
+        stacktrace: OwnedTerm,
     },
     /// Argument failed `BeamEncode`.
     #[error("argument encode error: {0}")]
@@ -939,10 +941,15 @@ impl std::fmt::Debug for FiberApplyError {
                 .field("name", name)
                 .field("source", source)
                 .finish(),
-            Self::Caught { class, reason } => f
+            Self::Caught {
+                class,
+                reason,
+                stacktrace,
+            } => f
                 .debug_struct("Caught")
                 .field("class", class)
                 .field("reason", reason)
+                .field("stacktrace", stacktrace)
                 .finish(),
             Self::Encode(e) => f.debug_tuple("Encode").field(e).finish(),
             Self::Decode(e) => f.debug_tuple("Decode").field(e).finish(),

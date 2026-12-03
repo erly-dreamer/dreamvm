@@ -919,7 +919,10 @@ impl AotRuntimeEngine {
                 TurnOutcomeView::Fault(code) => {
                     return Ok((Some(BeamExecResult::Fault { actor, code }), stats));
                 }
-                TurnOutcomeView::WaitingRecv | TurnOutcomeView::WaitingTimer(_) => {
+                TurnOutcomeView::WaitingRecv
+                | TurnOutcomeView::WaitingTimer(_)
+                | TurnOutcomeView::EnterNative
+                | TurnOutcomeView::WaitingNative => {
                     return Ok((Some(BeamExecResult::Fault { actor, code: 999 }), stats));
                 }
             }

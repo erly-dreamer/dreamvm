@@ -62,6 +62,8 @@ pub const RAW_KIND_MODULE_SWITCH: u64 = 6;
 /// from there. A turn can end at any instruction: the interpreter stops wherever its
 /// reductions run out, and native code stops after an out-of-line instruction.
 pub const RAW_KIND_INTERPRET: u64 = 7;
+pub const RAW_KIND_ENTER_NATIVE: u64 = TurnKind::EnterNative as u64;
+pub const RAW_KIND_WAITING_NATIVE: u64 = TurnKind::WaitingNative as u64;
 
 impl RawOutcomePair {
     #[inline(always)]
@@ -81,6 +83,8 @@ impl RawOutcomePair {
             3 => TurnKind::WaitingTimer,
             4 => TurnKind::Trap,
             5 => TurnKind::Fault,
+            8 => TurnKind::EnterNative,
+            9 => TurnKind::WaitingNative,
             _ => return None,
         };
         Some(TurnOutcome {

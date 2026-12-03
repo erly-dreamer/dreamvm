@@ -751,7 +751,6 @@ impl CoreFiberCoroutine for BeamFiberCaller {
                 fun_name: "add".to_owned(),
                 args: vec![RawWord::small(19), RawWord::small(23)],
                 catch_exceptions: false,
-                unread: Vec::new(),
             }
         } else {
             let outcome = ctx.take_apply_outcome().expect("apply outcome present");
@@ -854,7 +853,7 @@ fn core_same_pid_rust_to_beam_apply_across_homes() {
                 let caught: Result<i64, EvalError> =
                     ctx.apply_caught("arith", "div_", &[42_i64, 0_i64]).await;
                 match caught {
-                    Err(EvalError::Raised { class, reason }) => {
+                    Err(EvalError::Raised { class, reason, .. }) => {
                         assert_eq!(class.as_str(), "error");
                         assert_eq!(reason.as_atom(), Some(Atom::known("badarith")));
                     }

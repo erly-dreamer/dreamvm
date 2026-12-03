@@ -643,6 +643,7 @@ pub(crate) fn answer_inspection(
     env: &mut InterpTurnEnv<'_, '_>,
     items: RawWord,
     suspended: bool,
+    active_native_mfa: Option<(u32, u32, u8)>,
 ) -> Option<RawWord> {
     let query = Inspection::from_term(env.heap, items)?;
     let atoms = env.atoms?;
@@ -652,6 +653,7 @@ pub(crate) fn answer_inspection(
     let stop = Stop::of(
         env,
         !matches!(query, Inspection::XregsCount | Inspection::PeekXreg { .. }),
+        active_native_mfa,
     );
     let undefined = RawWord::atom(ATOM_UNDEFINED);
     Some(match query {
@@ -695,9 +697,13 @@ struct Stop {
     /// Every activation, oldest first, from the `<terminate process normally>`
     /// return address at the bottom of OTP's stack to the current code.
     frames: Vec<Frame>,
-    /// The `saved_words` index of each active catch's tag slot, with the module and
+    /// Flattened `saved_words` across parked `BeamHome`s and the active `BeamHome`.
+    words: Vec<RawWord>,
+    /// The `words` index of each active catch's tag slot, with the module and
     /// handler it names.
     catches: Vec<(usize, u32, u32)>,
+    /// Fallback `CodeModule`s retained by parked `BeamHome`s when not registered in `CodeServer`.
+    fallback_mods: Vec<(u32, std::sync::Arc<CodeModule>)>,
 }
 
 /// The argument registers OTP holds for a stopped process (`rp->arg_reg`).
@@ -756,18 +762,33 @@ enum Site {
         pc: u32,
         return_address: bool,
     },
+    /// Same-pid native Rust frame (`fun_async` or reentrant `#[bif]`).
+    Native {
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+    },
 }
 
 impl Stop {
     /// `with_frames` builds the activations and catches; a register-only query skips them.
-    fn of(env: &InterpTurnEnv<'_, '_>, with_frames: bool) -> Self {
+    fn of(
+        env: &InterpTurnEnv<'_, '_>,
+        with_frames: bool,
+        active_native_mfa: Option<(u32, u32, u8)>,
+    ) -> Self {
         let pc = *env.pc;
+        let registers = if active_native_mfa.is_some() {
+            Registers::Live(0)
+        } else {
+            Registers::Live(live_registers(env.module, pc))
+        };
         let entered = env.module.find_function_by_entry_pc(pc);
         // `hibernate/3` empties the stack and leaves the process at the entry it wakes in.
-        let hibernated = env
-            .cold_suspended
-            .as_ref()
-            .is_some_and(|c| c.hibernated == Some(dreamvm_core_actor::Hibernation::DiscardStack));
+        let hibernated = active_native_mfa.is_none()
+            && env.cold_suspended.as_ref().is_some_and(|c| {
+                c.hibernated == Some(dreamvm_core_actor::Hibernation::DiscardStack)
+            });
         let normal_exit = Frame {
             site: Site::NormalExit,
             slots: 0..0,
@@ -796,43 +817,163 @@ impl Stop {
             return Self {
                 registers,
                 frames,
+                words: Vec::new(),
                 catches: Vec::new(),
+                fallback_mods: Vec::new(),
             };
         }
         if !with_frames {
             return Self {
-                registers: Registers::Live(live_registers(env.module, pc)),
+                registers,
                 frames: Vec::new(),
+                words: Vec::new(),
                 catches: Vec::new(),
+                fallback_mods: Vec::new(),
             };
         }
         let mut frames = vec![normal_exit];
-        let top = env.saved_words.len();
-        let mut base = 0;
-        for cf in env.call_frames.iter() {
-            let end = (cf.saved_base as usize).clamp(base, top);
+        let mut words = Vec::new();
+        let mut catches = Vec::new();
+        let mut fallback_mods: Vec<(u32, std::sync::Arc<CodeModule>)> = Vec::new();
+        if let Some(cold) = env.cold_suspended.as_deref() {
+            for act in cold.caller_frames.iter() {
+                match act {
+                    dreamvm_core_actor::ParkedActivation::Beam(b) => {
+                        let chunk_start = words.len();
+                        words.extend_from_slice(&b.beam.saved_words);
+                        let chunk_end = words.len();
+                        if !fallback_mods
+                            .iter()
+                            .any(|(id, _)| *id == b.beam.active_mod_id)
+                        {
+                            fallback_mods.push((
+                                b.beam.active_mod_id,
+                                std::sync::Arc::clone(&b.beam.module),
+                            ));
+                        }
+                        append_catch_slots(
+                            env,
+                            &b.beam.catch_frames,
+                            b.beam.active_mod_id,
+                            Some(&b.beam.module),
+                            chunk_start,
+                            &mut catches,
+                        );
+                        let top = b.beam.saved_words.len();
+                        let mut base = 0;
+                        for cf in b.beam.call_frames.iter() {
+                            let end = (cf.saved_base as usize).clamp(base, top);
+                            frames.push(Frame {
+                                site: Site::Code {
+                                    mod_id: cf.caller_mod_id,
+                                    pc: cf.ret_pc,
+                                    return_address: true,
+                                },
+                                slots: (chunk_start + base)..(chunk_start + end),
+                            });
+                            base = end;
+                        }
+                        if let dreamvm_core_actor::CallSiteCompletion::NextInsn { ret_pc } =
+                            b.call_site.completion
+                        {
+                            frames.push(Frame {
+                                site: Site::Code {
+                                    mod_id: b.call_site.caller_mod_id,
+                                    pc: ret_pc,
+                                    return_address: true,
+                                },
+                                slots: (chunk_start + base)..chunk_end,
+                            });
+                        }
+                        let (m, f, a) = b.call_site.callee_mfa;
+                        frames.push(Frame {
+                            site: Site::Native {
+                                mod_atom: m,
+                                fun_atom: f,
+                                arity: a,
+                            },
+                            slots: 0..0,
+                        });
+                    }
+                    dreamvm_core_actor::ParkedActivation::Native(n) => {
+                        // Avoid duplicating the native frame if an immediately preceding
+                        // `ParkedActivation::Beam` already recorded its callee `Site::Native`.
+                        let already_pushed = matches!(
+                            frames.last().map(|fr| fr.site),
+                            Some(Site::Native { mod_atom, fun_atom, arity })
+                                if (mod_atom, fun_atom, arity) == n.mfa
+                        );
+                        if !already_pushed {
+                            frames.push(Frame {
+                                site: Site::Native {
+                                    mod_atom: n.mfa.0,
+                                    fun_atom: n.mfa.1,
+                                    arity: n.mfa.2,
+                                },
+                                slots: 0..0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((m, f, a)) = active_native_mfa {
+            let already_pushed = matches!(
+                frames.last().map(|fr| fr.site),
+                Some(Site::Native { mod_atom, fun_atom, arity })
+                    if (mod_atom, fun_atom, arity) == (m, f, a)
+            );
+            if !already_pushed {
+                frames.push(Frame {
+                    site: Site::Native {
+                        mod_atom: m,
+                        fun_atom: f,
+                        arity: a,
+                    },
+                    slots: 0..0,
+                });
+            }
+        } else {
+            let chunk_start = words.len();
+            words.extend_from_slice(env.saved_words);
+            let chunk_end = words.len();
+            append_catch_slots(
+                env,
+                env.catch_frames,
+                *env.active_mod_id,
+                Some(env.module),
+                chunk_start,
+                &mut catches,
+            );
+            let top = env.saved_words.len();
+            let mut base = 0;
+            for cf in env.call_frames.iter() {
+                let end = (cf.saved_base as usize).clamp(base, top);
+                frames.push(Frame {
+                    site: Site::Code {
+                        mod_id: cf.caller_mod_id,
+                        pc: cf.ret_pc,
+                        return_address: true,
+                    },
+                    slots: (chunk_start + base)..(chunk_start + end),
+                });
+                base = end;
+            }
             frames.push(Frame {
                 site: Site::Code {
-                    mod_id: cf.caller_mod_id,
-                    pc: cf.ret_pc,
-                    return_address: true,
+                    mod_id: *env.active_mod_id,
+                    pc,
+                    return_address: false,
                 },
-                slots: base..end,
+                slots: (chunk_start + base)..chunk_end,
             });
-            base = end;
         }
-        frames.push(Frame {
-            site: Site::Code {
-                mod_id: *env.active_mod_id,
-                pc,
-                return_address: false,
-            },
-            slots: base..top,
-        });
         Self {
-            registers: Registers::Live(live_registers(env.module, pc)),
+            registers,
             frames,
-            catches: catch_slots(env),
+            words,
+            catches,
+            fallback_mods,
         }
     }
 }
@@ -885,15 +1026,24 @@ fn call_arguments(module: &CodeModule, insn: Insn) -> Option<usize> {
     }
 }
 
-/// The `saved_words` slot each active catch's tag occupies. DREAM keeps the catch
+/// The `words` slot each active catch's tag occupies. DREAM keeps the catch
 /// in a frame record; its slot is the `y` register its handler's `catch_end` or
 /// `try_case` names, in the frame that was on top when the catch began.
-fn catch_slots(env: &InterpTurnEnv<'_, '_>) -> Vec<(usize, u32, u32)> {
-    let mut slots = Vec::new();
-    for cf in env.catch_frames.iter() {
-        let Some(insn) =
-            module_by_id(env, cf.mod_id).and_then(|m| m.insns.get(cf.handler_pc as usize).copied())
-        else {
+fn append_catch_slots(
+    env: &InterpTurnEnv<'_, '_>,
+    catch_frames: &[dreamvm_core_code::CatchFrame],
+    fallback_mod_id: u32,
+    fallback_mod: Option<&CodeModule>,
+    chunk_start: usize,
+    slots: &mut Vec<(usize, u32, u32)>,
+) {
+    for cf in catch_frames.iter() {
+        let code = module_by_id(env, cf.mod_id).or_else(|| {
+            (cf.mod_id == fallback_mod_id)
+                .then_some(fallback_mod)
+                .flatten()
+        });
+        let Some(insn) = code.and_then(|m| m.insns.get(cf.handler_pc as usize).copied()) else {
             continue;
         };
         let op = insn.op_byte();
@@ -902,10 +1052,9 @@ fn catch_slots(env: &InterpTurnEnv<'_, '_>) -> Vec<(usize, u32, u32)> {
         }
         let y = usize::from(insn.a16());
         if let Some(slot) = (cf.y_stack_depth as usize).checked_sub(1 + y) {
-            slots.push((slot, cf.mod_id, cf.handler_pc));
+            slots.push((chunk_start + slot, cf.mod_id, cf.handler_pc));
         }
     }
-    slots
 }
 
 fn module_by_id<'code>(env: &InterpTurnEnv<'_, 'code>, mod_id: u32) -> Option<&'code CodeModule> {
@@ -930,7 +1079,7 @@ fn stack_frames(env: &mut InterpTurnEnv<'_, '_>, stop: &Stop, max_size: usize) -
     for (no, frame) in stop.frames.iter().enumerate() {
         let slots = slot_list(env, stop, frame.slots.clone(), max_size);
         env.saved_words.push(slots);
-        let info = fun_info(env, frame.site);
+        let info = fun_info(env, stop, frame.site);
         env.saved_words.push(info);
         let code = RawWord::small(code_address(frame.site));
         let slots = env.saved_words[base + 1];
@@ -976,6 +1125,7 @@ fn slot_term(
     if let Some(&(_, mod_id, handler_pc)) = stop.catches.iter().find(|c| c.0 == slot) {
         let info = fun_info(
             env,
+            stop,
             Site::Code {
                 mod_id,
                 pc: handler_pc,
@@ -984,7 +1134,7 @@ fn slot_term(
         );
         return alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("catch")), info]);
     }
-    let value = env.saved_words[slot];
+    let value = stop.words[slot];
     value_or_too_large(env, value, max_size)
 }
 
@@ -1018,11 +1168,16 @@ fn value_or_too_large(env: &mut InterpTurnEnv<'_, '_>, value: RawWord, max_size:
 
 /// `#{function => {M, F, A}, line => Line | undefined}`, or a description of code
 /// outside any function (`stack_frame_fun_info`). A return address names its call.
-fn fun_info(env: &mut InterpTurnEnv<'_, '_>, site: Site) -> RawWord {
+fn fun_info(env: &mut InterpTurnEnv<'_, '_>, stop: &Stop, site: Site) -> RawWord {
     let atoms = env.atoms.expect("an inspection has an atom table");
     let (module, function, arity, line) = match site {
         Site::NormalExit => return RawWord::atom(atoms.intern("<terminate process normally>")),
         Site::Hibernate => (ATOM_ERLANG, atoms.intern("hibernate"), 3, None),
+        Site::Native {
+            mod_atom,
+            fun_atom,
+            arity,
+        } => (mod_atom, fun_atom, arity, None),
         Site::Code {
             mod_id,
             pc,
@@ -1033,7 +1188,13 @@ fn fun_info(env: &mut InterpTurnEnv<'_, '_>, site: Site) -> RawWord {
             } else {
                 pc
             };
-            let Some(code) = module_by_id(env, mod_id) else {
+            let code = module_by_id(env, mod_id).or_else(|| {
+                stop.fallback_mods
+                    .iter()
+                    .find(|(id, _)| *id == mod_id)
+                    .map(|(_, m)| m.as_ref())
+            });
+            let Some(code) = code else {
                 return RawWord::atom(atoms.intern("unknown function"));
             };
             let Some(f) = code.function_containing_pc(at) else {
@@ -1070,6 +1231,14 @@ fn code_address(site: Site) -> i64 {
     match site {
         Site::NormalExit => 1,
         Site::Hibernate => 2,
+        Site::Native {
+            mod_atom,
+            fun_atom,
+            arity,
+        } => {
+            3 + (((i64::from(mod_atom) << 28) ^ (i64::from(fun_atom) << 8) ^ i64::from(arity))
+                & 0x7fff_ffff)
+        }
         Site::Code { mod_id, pc, .. } => ((i64::from(mod_id) + 1) << 32) | i64::from(pc),
     }
 }

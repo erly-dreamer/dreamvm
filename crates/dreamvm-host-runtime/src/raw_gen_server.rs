@@ -24,7 +24,7 @@
 //!   starting process runs `terminate` and exits with `Reason`.
 //! - A panicking callback exits the process with `{rust_panic, Message}`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -940,73 +940,6 @@ impl<G: Hibernate> HibernationMode<G::State> for WithHibernation<G> {
 const HIBERNATE_TICK: &str = "$dreamvm_gen_hibernate";
 /// Internal `{Tag, Generation}` receive-timeout message.
 const TIMEOUT_TICK: &str = "$dreamvm_gen_timeout";
-/// Tag of a service's private wake-up, `{Tag, Id}`.
-const WAKE_TAG: &str = "$dreamvm_gen_wake";
-
-/// The wake-up a service sends itself while it has work that must run before
-/// its next ordinary message: a continuation, or mail it deferred while
-/// suspended. The message is `{'$dreamvm_gen_wake', Id}` with an id only this
-/// service knows, so ordinary mail never matches it.
-pub(crate) struct WakeMarker {
-    id: i64,
-    in_flight: bool,
-}
-
-impl WakeMarker {
-    pub(crate) fn new() -> Self {
-        Self {
-            // Kept within a small integer, so the marker stays an immediate.
-            id: (alloc_kernel_ref_id() & 0x0FFF_FFFF_FFFF_FFFF) as i64,
-            in_flight: false,
-        }
-    }
-
-    /// Whether `msg` is this service's wake-up, which is then no longer in flight.
-    pub(crate) fn take(
-        &mut self,
-        heap: &RegionOwner,
-        atoms: &dreamvm_core_word::AtomTable,
-        msg: RawWord,
-    ) -> bool {
-        if msg.tag() != TAG_TUPLE {
-            return false;
-        }
-        let id = self.id;
-        let is_wake = heap
-            .with_turn_read(msg, |read, _| {
-                let tag = atoms.lookup(WAKE_TAG)?;
-                let s = read.space_slice(msg.0);
-                let idx = msg.ptr_index();
-                let header = s.get(idx)?.0;
-                let (first, second) = (*s.get(idx + 1)?, *s.get(idx + 2)?);
-                Some(
-                    RawWord::header_payload(header) == 2
-                        && first.as_atom() == Some(tag)
-                        && second == RawWord::small(id),
-                )
-            })
-            .flatten()
-            .unwrap_or(false);
-        if is_wake {
-            self.in_flight = false;
-        }
-        is_wake
-    }
-
-    /// Sends the wake-up to `pid` unless one is already on its way.
-    pub(crate) fn send(&mut self, inner: &CoreNodeInner, pid: RawWord) {
-        if self.in_flight {
-            return;
-        }
-        let wake = EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known(WAKE_TAG)),
-            integer_term(self.id as u64),
-        ]);
-        if let Ok(payload) = term_to_detached(inner, &wake) {
-            self.in_flight = inner.send_detached(pid, payload).is_ok();
-        }
-    }
-}
 
 enum Slot<S, D> {
     Active(S),
@@ -1063,11 +996,6 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     /// or when dormant so idle checks never pile up.
     hibernate_timer: Option<Ref>,
     suspended: bool,
-    /// Mail that arrived while suspended, then mail that arrived before it was
-    /// all handled after the resume, in arrival order.
-    deferred: VecDeque<DetachedTerm>,
-    /// Wakes this server for a pending continuation or deferred mail.
-    wake: WakeMarker,
     /// What [`GenServer::trap_exit`] answered once at start.
     trap_exit: bool,
     /// Replies this step sent, which the scheduler delivers as this process's sends.
@@ -1113,16 +1041,12 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             timeout_timer: None,
             hibernate_timer: None,
             suspended: false,
-            deferred: VecDeque::new(),
-            wake: WakeMarker::new(),
             trap_exit: G::trap_exit(),
             sent: TurnSends::default(),
             _marker: PhantomData,
         };
-        if home.pending_continue.is_some() {
-            // OTP runs the continue before any message; wake the process for it.
-            home.wake_for_pending();
-        } else if let Timeout::After { after_ms } = init_timeout
+        if home.pending_continue.is_none()
+            && let Timeout::After { after_ms } = init_timeout
             && let Err(msg) = home.arm_timeout(after_ms)
         {
             let reason = Self::timer_worker_spawn_reason(&msg);
@@ -1704,61 +1628,15 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         }
     }
 
-    /// Runs one unit of work for this step. A pending continuation runs
-    /// before any mail, which waits behind it; once resumed, mail deferred
-    /// while suspended runs before newer mail, one message per step.
-    fn handle_next(
-        &mut self,
-        heap: &mut RegionOwner,
-        msg: RawWord,
-        gen_call: u32,
-    ) -> ServiceTurnStep {
-        let inner = Arc::clone(&self.node.core.inner);
-        let wake = self.wake.take(heap, &inner.atoms, msg);
-        if self.pending_continue.is_some() {
-            if !wake {
-                self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
-            }
-            return self
-                .run_pending_continue()
-                .expect("a continuation is pending");
-        }
-        if self.suspended || self.deferred.is_empty() {
-            return if wake {
-                ServiceTurnStep::YieldMore
-            } else {
-                self.handle(heap, msg, gen_call)
-            };
-        }
-        if !wake {
-            self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
-        }
-        let oldest = self
-            .deferred
-            .pop_front()
-            .expect("deferred mail is not empty")
-            .materialize_into(heap);
-        self.handle(heap, oldest, gen_call)
-    }
-
-    /// Wakes this process while a continuation or, once resumed, deferred
-    /// mail is waiting (`sys.erl` leaves such mail in the mailbox in order).
-    fn wake_for_pending(&mut self) {
-        if self.pending_continue.is_some() || (!self.suspended && !self.deferred.is_empty()) {
-            let inner = Arc::clone(&self.node.core.inner);
-            self.wake.send(&inner, self.raw_pid);
-        }
-    }
-
     fn handle(&mut self, heap: &mut RegionOwner, msg: RawWord, gen_call: u32) -> ServiceTurnStep {
         let Some(message) = self.classify(heap, msg, gen_call) else {
             return ServiceTurnStep::YieldMore;
         };
         // A suspended server still takes system messages and its parent's
-        // `EXIT` (`sys.erl` `suspend_loop/6`); other messages wait.
+        // `EXIT` (`sys.erl` `suspend_loop/6`); other messages stay in `Actor::mailbox`
+        // via `accepts_message`.
         let parent_exit = matches!(&message, Message::Exit { from, .. } if self.is_parent(from));
         if self.suspended && !matches!(message, Message::System(..)) && !parent_exit {
-            self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
             return ServiceTurnStep::YieldMore;
         }
         if !matches!(message, Message::System(..)) {
@@ -1779,6 +1657,43 @@ impl<G: GenServer, H: HibernationMode<G::State>> Drop for RawGenServerHome<G, H>
 }
 
 impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServerHome<G, H> {
+    fn has_pending_work(&self) -> bool {
+        self.pending_continue.is_some()
+    }
+
+    fn step_pending(
+        &mut self,
+        _self_pid: RawWord,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> Option<ServiceTurnStep> {
+        self.pending_continue.as_ref()?;
+        let owner = self.owner.clone();
+        Some(dreamvm_resources::core_resource::with_core_resource_owner(
+            owner,
+            || {
+                let step = self
+                    .run_pending_continue()
+                    .expect("a continuation is pending");
+                let step = self.finish_step(heap, step);
+                self.sent.flush(outbound, alias_outbound);
+                step
+            },
+        ))
+    }
+
+    fn accepts_message(&self, heap: &RegionOwner, msg: RawWord) -> bool {
+        if !self.suspended {
+            return true;
+        }
+        let inner = &self.node.core.inner;
+        let system = inner.atoms.intern("system");
+        let exit = inner.atoms.intern("EXIT");
+        let parent = (self.trap_exit && self.parent != self.raw_pid).then_some(self.parent);
+        dreamvm_core_actor::is_sys_or_parent_exit_word(heap, msg, parent, system, exit)
+    }
+
     fn take_flushed_monitors(&mut self) -> Vec<u64> {
         core::mem::take(&mut self.flushed_monitors)
     }
@@ -1799,8 +1714,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
     ) -> ServiceTurnStep {
         let owner = self.owner.clone();
         dreamvm_resources::core_resource::with_core_resource_owner(owner, || {
-            let step = self.handle_next(heap, msg, atom_gen_call);
-            self.wake_for_pending();
+            let step = self.handle(heap, msg, atom_gen_call);
             let step = self.finish_step(heap, step);
             self.sent.flush(outbound, alias_outbound);
             step
@@ -1844,7 +1758,6 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
                     }
                 }
             };
-            self.wake_for_pending();
             let step = self.finish_step(heap, step);
             self.sent.flush(outbound, alias_outbound);
             step
@@ -1917,7 +1830,7 @@ pub(crate) fn import_reply(
                 creation: inner.creation(),
             })
         }
-        BoundaryOutcome::Caught { class, reason } => {
+        BoundaryOutcome::Caught { class, reason, .. } => {
             let class = class
                 .as_atom()
                 .and_then(|id| inner.atoms.resolve(id))

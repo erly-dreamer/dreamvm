@@ -686,7 +686,7 @@ fn fiber_apply_errors_carry_the_reason_and_reject_invalid_names() {
     .expect("fiber starts");
     let (caught, bad_module, bad_function) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
     match caught {
-        Err(FiberApplyError::Caught { class, reason }) => {
+        Err(FiberApplyError::Caught { class, reason, .. }) => {
             assert_eq!(class, ExceptionClass::Error);
             assert_eq!(reason.as_atom(), Some(atom("badarg")));
         }
