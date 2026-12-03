@@ -1,7 +1,7 @@
 //! Sans-I/O slack-gated continuous profiler coordinator (`msacc`, `cprof`, `eprof`, `fprof`)
 //! and observer-effect budget accounting.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use erly_symbols::{Atom, Mfa, Pid};
 
@@ -36,6 +36,11 @@ pub struct SlackGateConfig {
     /// Accounting window length (nanoseconds).
     pub window_duration_ns: u64,
     /// Maximum retained samples in the bounded ring buffer.
+    ///
+    /// Retention is always bounded and non-empty: a configured `0`
+    /// is clamped to `1` by [`SlackGatedProfiler::new`] so an
+    /// admitted sample is always observable via
+    /// [`SlackGatedProfiler::samples`].
     pub ring_capacity: usize,
 }
 
@@ -89,9 +94,15 @@ pub struct ContinuousSample {
 /// Quantitative observer-effect measurement produced by [`SlackGatedProfiler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObserverEffectReport {
-    /// Total simulated or wall elapsed nanoseconds across active windows.
+    /// Nanoseconds elapsed since the session started (the first
+    /// [`SlackGatedProfiler::record_sample`] or
+    /// [`SlackGatedProfiler::advance_window`]). `0` before the
+    /// session starts.
     pub active_elapsed_ns: u64,
     /// Total CPU nanoseconds consumed by profiler instrumentation.
+    ///
+    /// Includes the hook cost of rejected samples: the hook had
+    /// already run to produce the sample before the gate decided.
     pub total_profiler_cost_ns: u64,
     /// Total samples admitted into the bounded ring.
     pub admitted_samples: u64,
@@ -134,6 +145,7 @@ impl SlackGatedProfiler {
         Self {
             config: SlackGateConfig {
                 window_duration_ns: config.window_duration_ns.max(1),
+                ring_capacity: config.ring_capacity.max(1),
                 ..config
             },
             start_ns: None,
@@ -199,6 +211,14 @@ impl SlackGatedProfiler {
     ) -> AdmissionDecision {
         self.advance_window(now_ns);
 
+        // The profiler hook already ran to produce `sample`, so its CPU
+        // cost is spent whether or not the gate admits it: charge every
+        // path to the session total. Only admitted samples count
+        // against the window's forward-looking admission budget.
+        self.total_profiler_cost_ns = self
+            .total_profiler_cost_ns
+            .saturating_add(sample.profiler_cost_ns);
+
         if idle_slack_per_mille < self.config.min_idle_slack_per_mille {
             self.record_throttle();
             return AdmissionDecision::InsufficientSlack {
@@ -217,9 +237,6 @@ impl SlackGatedProfiler {
         }
 
         self.window_overhead_ns = projected;
-        self.total_profiler_cost_ns = self
-            .total_profiler_cost_ns
-            .saturating_add(sample.profiler_cost_ns);
         self.admitted_samples = self.admitted_samples.saturating_add(1);
 
         if self.config.ring_capacity > 0 {
@@ -243,12 +260,26 @@ impl SlackGatedProfiler {
     /// Compute the [`ObserverEffectReport`] at `now_ns`.
     #[must_use]
     pub fn observer_effect_report(&self, now_ns: u64) -> ObserverEffectReport {
+        // Publish the actual elapsed interval, not a window-floored
+        // substitute: flooring inflated the ratio denominator and
+        // understated the measured overhead on short sessions.
         let elapsed = self
             .start_ns
-            .map_or(self.config.window_duration_ns, |s| now_ns.saturating_sub(s))
-            .max(self.config.window_duration_ns);
-        let bps_u128 = (u128::from(self.total_profiler_cost_ns) * 10_000) / u128::from(elapsed);
-        let measured_overhead_bps = u32::try_from(bps_u128).unwrap_or(u32::MAX);
+            .map_or(0, |s| now_ns.saturating_sub(s));
+        // An empty interval has no denominator: 0 bps when no cost was
+        // measured inside it, saturated when cost exists without any
+        // elapsed time to spread it over.
+        let measured_overhead_bps = if elapsed == 0 {
+            if self.total_profiler_cost_ns == 0 {
+                0
+            } else {
+                u32::MAX
+            }
+        } else {
+            let bps_u128 = (u128::from(self.total_profiler_cost_ns) * 10_000)
+                / u128::from(elapsed);
+            u32::try_from(bps_u128).unwrap_or(u32::MAX)
+        };
         ObserverEffectReport {
             active_elapsed_ns: elapsed,
             total_profiler_cost_ns: self.total_profiler_cost_ns,
@@ -260,21 +291,32 @@ impl SlackGatedProfiler {
     }
 
     /// Aggregate retained `Msacc` samples into [`MsaccData`].
+    ///
+    /// Durations are summed in nanoseconds and converted to
+    /// microseconds once at the output boundary, so sub-microsecond
+    /// remainders survive per-sample rounding. Samples carry no
+    /// per-thread identity, so the aggregate is published as one
+    /// synthetic scheduler thread (type [`MsaccThreadType::Scheduler`],
+    /// id 1); it is a total across all sources, not an observed
+    /// per-scheduler breakdown.
     #[must_use]
     pub fn build_msacc_data(&self) -> MsaccData {
-        let mut us_by_state: BTreeMap<String, (MsaccState, u64)> = BTreeMap::new();
+        let mut ns_by_state: HashMap<MsaccState, u64> = HashMap::new();
         for s in &self.ring {
             if s.kind == ProfilerKind::Msacc
                 && let Some(state) = &s.msacc_state
             {
-                let key = format!("{state:?}");
-                let entry = us_by_state.entry(key).or_insert_with(|| (state.clone(), 0));
-                entry.1 = entry.1.saturating_add(s.duration_ns / 1_000);
+                let total = ns_by_state.entry(state.clone()).or_insert(0);
+                *total = total.saturating_add(s.duration_ns);
             }
         }
-        let counters = us_by_state
-            .into_values()
-            .map(|(state, us)| (state, MsaccCounter::Microseconds(us)))
+        // Preserve the historical output order: lexicographic by the
+        // states' Debug spelling.
+        let mut totals: Vec<(MsaccState, u64)> = ns_by_state.into_iter().collect();
+        totals.sort_by_cached_key(|(state, _)| format!("{state:?}"));
+        let counters = totals
+            .into_iter()
+            .map(|(state, ns)| (state, MsaccCounter::Microseconds(ns / 1_000)))
             .collect();
         let thread = MsaccThread {
             thread_type: MsaccThreadType::Scheduler,
@@ -325,27 +367,27 @@ impl SlackGatedProfiler {
     pub fn build_eprof_analysis(&self) -> EprofAnalysis {
         let mut by_mfa: BTreeMap<Mfa, (u64, u64)> = BTreeMap::new();
         let mut total_calls = 0u64;
-        let mut total_us = 0u64;
+        let mut total_ns = 0u64;
         for s in &self.ring {
             if s.kind == ProfilerKind::Eprof
                 && let Some(mfa) = &s.mfa
             {
-                let us = s.duration_ns / 1_000;
                 total_calls = total_calls.saturating_add(s.calls);
-                total_us = total_us.saturating_add(us);
+                total_ns = total_ns.saturating_add(s.duration_ns);
                 let entry = by_mfa.entry(mfa.clone()).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(s.calls);
-                entry.1 = entry.1.saturating_add(us);
+                entry.1 = entry.1.saturating_add(s.duration_ns);
             }
         }
 
         let rows: Vec<EprofRow> = by_mfa
             .into_iter()
-            .map(|(mfa, (calls, time_us))| {
-                let pct = if total_us == 0 {
+            .map(|(mfa, (calls, time_ns))| {
+                let time_us = time_ns / 1_000;
+                let pct = if total_ns == 0 {
                     0.0
                 } else {
-                    (time_us as f64 * 100.0) / total_us as f64
+                    (time_ns as f64 * 100.0) / total_ns as f64
                 };
                 let us_per_call = if calls == 0 {
                     0.0
@@ -362,6 +404,7 @@ impl SlackGatedProfiler {
             })
             .collect();
 
+        let total_us = total_ns / 1_000;
         let total = EprofTotalRow {
             calls: total_calls,
             time_us: total_us,
@@ -378,6 +421,15 @@ impl SlackGatedProfiler {
     }
 
     /// Aggregate retained `Fprof` samples into [`FprofAnalysis`].
+    ///
+    /// Each retained sample becomes one `Call`/`ReturnTo` event pair
+    /// spanning the sample's timestamp and duration, so the analysis
+    /// reflects retained samples, not the underlying call
+    /// multiplicity: [`ContinuousSample::calls`] is a `cprof`/`eprof`
+    /// quantity and is deliberately not expanded here. Emitting one
+    /// event pair per represented call would fabricate intermediate
+    /// timestamps and scale the event vector with the represented
+    /// counts.
     #[must_use]
     pub fn build_fprof_analysis(&self) -> FprofAnalysis {
         let pid = Pid::new(Atom::known("nonode@nohost"), 0, 1, 0);

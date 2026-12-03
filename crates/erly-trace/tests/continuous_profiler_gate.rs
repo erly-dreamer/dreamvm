@@ -47,6 +47,10 @@ fn slack_gating_admits_under_idle_slack_and_throttles_when_busy_or_saturated() {
     assert_eq!(profiler.throttled_windows(), 1);
     assert_eq!(profiler.dropped_samples(), 1);
     assert!(profiler.samples().is_empty());
+    // The hook already ran to produce the rejected sample, so its cost
+    // is part of the observer effect even though the sample was
+    // dropped and the window budget was untouched.
+    assert_eq!(profiler.observer_effect_report(1_000_000).total_profiler_cost_ns, 500);
 
     // 2. Sufficient slack admits samples up to max_overhead_ns_per_window (50_000 ns).
     for i in 0..5 {
@@ -88,6 +92,13 @@ fn slack_gating_admits_under_idle_slack_and_throttles_when_busy_or_saturated() {
         }
     );
     assert_eq!(profiler.dropped_samples(), 2);
+    // Rejected cost lands in the session total, not the window budget.
+    assert_eq!(
+        profiler
+            .observer_effect_report(3_000_000)
+            .total_profiler_cost_ns,
+        10_000 * 5 + 500 + 1_000
+    );
 
     // 4. Rolling into the next 10 ms window resets overhead budget with zero loss under slack.
     let next_win = profiler.record_sample(
@@ -108,12 +119,125 @@ fn slack_gating_admits_under_idle_slack_and_throttles_when_busy_or_saturated() {
     let report = profiler.observer_effect_report(21_000_000);
     assert_eq!(report.admitted_samples, 6);
     assert_eq!(report.dropped_samples, 2);
-    assert_eq!(report.total_profiler_cost_ns, 55_000);
-    // 55_000 ns / 20_000_000 ns = 27.5 bps -> <= 100 bps (1%) observer-effect budget!
+    // 5 admitted x 10_000 + admitted 5_000 + rejected 500 + rejected 1_000.
+    assert_eq!(report.total_profiler_cost_ns, 56_500);
+    assert_eq!(report.active_elapsed_ns, 20_000_000);
+    // 56_500 ns / 20_000_000 ns = 28.25 bps -> <= 100 bps (1%) observer-effect budget!
     assert!(
         report.within_budget(100),
         "observer effect {} bps exceeded 100 bps budget",
         report.measured_overhead_bps
+    );
+}
+
+#[test]
+fn observer_report_publishes_actual_elapsed_time() {
+    let mut profiler = SlackGatedProfiler::new(SlackGateConfig::default());
+
+    // Empty interval: the report must publish 0 elapsed and 0 bps
+    // instead of substituting a full configured window.
+    let empty = profiler.observer_effect_report(0);
+    assert_eq!(empty.active_elapsed_ns, 0);
+    assert_eq!(empty.measured_overhead_bps, 0);
+    assert_eq!(empty.total_profiler_cost_ns, 0);
+
+    // Start the session at t=50 and report 100 ns later: the elapsed
+    // denominator is the real 100 ns, not a floored full window.
+    profiler.record_sample(
+        50,
+        600,
+        ContinuousSample {
+            kind: ProfilerKind::Cprof,
+            timestamp_ns: 50,
+            mfa: Some(sample_mfa("work")),
+            duration_ns: 10,
+            calls: 1,
+            msacc_state: None,
+            profiler_cost_ns: 1_000,
+        },
+    );
+    let report = profiler.observer_effect_report(150);
+    assert_eq!(report.active_elapsed_ns, 100);
+    assert_eq!(report.total_profiler_cost_ns, 1_000);
+    // 1_000 ns over 100 ns = 100_000 bps; the short session must not
+    // be able to hide behind a window-sized denominator.
+    assert_eq!(report.measured_overhead_bps, 100_000);
+}
+
+#[test]
+fn zero_ring_capacity_still_retains_admitted_samples() {
+    let mut profiler = SlackGatedProfiler::new(SlackGateConfig {
+        min_idle_slack_per_mille: 0,
+        max_overhead_ns_per_window: u64::MAX,
+        window_duration_ns: 1_000,
+        ring_capacity: 0,
+    });
+    let decision = profiler.record_sample(
+        0,
+        500,
+        ContinuousSample {
+            kind: ProfilerKind::Cprof,
+            timestamp_ns: 0,
+            mfa: Some(sample_mfa("work")),
+            duration_ns: 10,
+            calls: 1,
+            msacc_state: None,
+            profiler_cost_ns: 1,
+        },
+    );
+    // `Admitted` promises the sample entered the ring; capacity is
+    // clamped to a bounded non-empty ring rather than admitting
+    // samples into nowhere.
+    assert_eq!(decision, AdmissionDecision::Admitted);
+    assert_eq!(profiler.config().ring_capacity, 1);
+    assert_eq!(profiler.samples().len(), 1);
+    // The retained ring still evicts down to the clamped bound.
+    profiler.record_sample(
+        1,
+        500,
+        ContinuousSample {
+            kind: ProfilerKind::Cprof,
+            timestamp_ns: 1,
+            mfa: Some(sample_mfa("work2")),
+            duration_ns: 10,
+            calls: 1,
+            msacc_state: None,
+            profiler_cost_ns: 1,
+        },
+    );
+    assert_eq!(profiler.samples().len(), 1);
+}
+
+#[test]
+fn msacc_aggregation_sums_sub_microsecond_samples_before_converting() {
+    // Two 1_500 ns samples in the same state: per-sample truncation
+    // would report 1 + 1 = 2 us; summing in the input unit and
+    // converting once reports the true 3 us.
+    let mut profiler = SlackGatedProfiler::new(SlackGateConfig {
+        min_idle_slack_per_mille: 0,
+        max_overhead_ns_per_window: u64::MAX,
+        window_duration_ns: 1_000,
+        ring_capacity: 8,
+    });
+    for timestamp_ns in [0u64, 1] {
+        profiler.record_sample(
+            timestamp_ns,
+            500,
+            ContinuousSample {
+                kind: ProfilerKind::Msacc,
+                timestamp_ns,
+                mfa: None,
+                duration_ns: 1_500,
+                calls: 0,
+                msacc_state: Some(MsaccState::Gc),
+                profiler_cost_ns: 0,
+            },
+        );
+    }
+    let msacc = profiler.build_msacc_data();
+    assert_eq!(
+        msacc.threads()[0].counters,
+        vec![(MsaccState::Gc, MsaccCounter::Microseconds(3))]
     );
 }
 
