@@ -994,6 +994,114 @@ fn error_display_missing_mandatory_flags() {
     );
 }
 
+/// Connect options with an insecure client posture pointed at `addr`.
+fn insecure_connect_opts(addr: SocketAddr) -> erly_dist::blocking::tls::TlsConnectOptions {
+    erly_dist::blocking::tls::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(10),
+        address_family: erly_dist::blocking::tls::AddressFamily::V4,
+        address: Some(addr.ip()),
+        tick: Default::default(),
+        tls: insecure_tls_config(),
+    }
+}
+
+/// The blocking TLS initiator reports the full accumulated missing mask when
+/// the peer's send_challenge strips several mandatory flags, mirroring the
+/// plaintext adapter and OTP `check_mandatory/3`.
+///
+/// Fail-when-reverted: returning on the first `MissingMandatoryFlag` event
+/// reports only one of the two stripped flags.
+#[test]
+fn initiator_accumulates_all_missing_mandatory_flags() {
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    // UnlinkId and V4Nc are outside the OTP-25 expand_mandatory_25_flag
+    // expansion set, so clearing them keeps them absent even though
+    // Mandatory25Digest is set; both must appear in the reported set.
+    let acceptor_flags = DFlags::default().clear(DFlag::UnlinkId).clear(DFlag::V4Nc);
+    let acceptor_id = HandshakeIdentity::new(
+        NodeName::parse("server@127.0.0.1").expect("valid node name"),
+        1,
+        HandshakeRole::Acceptor,
+        acceptor_flags,
+    );
+    let mut listener = TlsListener::bind(
+        addr,
+        acceptor_id,
+        COOKIE.to_owned(),
+        accept_opts(insecure_server_config(&certs)),
+    )
+    .expect("TlsListener::bind");
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let (local_id, _local_node) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    let err = connect_at(addr, &local_id, &peer, COOKIE, &insecure_connect_opts(addr))
+        .expect_err("peer missing mandatory flags must be rejected");
+
+    let missing = match err {
+        TlsDistBlockingError::MissingMandatoryFlags { missing } => missing,
+        other => panic!("expected MissingMandatoryFlags, got: {other}"),
+    };
+    assert_eq!(
+        missing.bits(),
+        DFlag::UnlinkId.bits() | DFlag::V4Nc.bits(),
+        "exactly the two stripped mandatory flags must be reported; got missing={:#x}",
+        missing.bits()
+    );
+    // The acceptor side fails on its own; join so no thread outlives the test.
+    let _ = server_handle.join();
+}
+
+/// The blocking TLS acceptor reports the full accumulated missing mask when
+/// the initiator's send_name strips several mandatory flags.
+///
+/// Fail-when-reverted: returning on the first `MissingMandatoryFlag` event
+/// reports only one of the two stripped flags.
+#[test]
+fn acceptor_accumulates_all_missing_mandatory_flags() {
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut listener = TlsListener::bind(
+        addr,
+        acceptor_id,
+        COOKIE.to_owned(),
+        accept_opts(insecure_server_config(&certs)),
+    )
+    .expect("TlsListener::bind");
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let node = NodeName::parse("client@127.0.0.1").expect("valid node name");
+    let initiator_flags = DFlags::default().clear(DFlag::UnlinkId).clear(DFlag::V4Nc);
+    let local_id = HandshakeIdentity::new(node, 1, HandshakeRole::Initiator, initiator_flags);
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    // The client outcome is not the contract here: the acceptor may reject
+    // with a status the client maps to PeerStatusNotAllowed, or the abort
+    // simply closes the socket. The accumulation is pinned on the acceptor's
+    // own typed result.
+    let _ = connect_at(addr, &local_id, &peer, COOKIE, &insecure_connect_opts(addr));
+
+    let server_err = server_handle
+        .join()
+        .expect("accept thread panicked")
+        .expect_err("missing mandatory flags must be rejected");
+    match server_err {
+        TlsDistBlockingError::MissingMandatoryFlags { missing } => {
+            assert_eq!(
+                missing.bits(),
+                DFlag::UnlinkId.bits() | DFlag::V4Nc.bits(),
+                "exactly the two stripped mandatory flags must be reported; got missing={:#x}",
+                missing.bits()
+            );
+        }
+        other => panic!("expected MissingMandatoryFlags, got: {other}"),
+    }
+}
+
 #[test]
 fn error_display_write_buffer_full() {
     let err = TlsDistBlockingError::WriteBufferFull {

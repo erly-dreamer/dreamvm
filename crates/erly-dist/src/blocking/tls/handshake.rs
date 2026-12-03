@@ -294,6 +294,10 @@ fn run_initiator_dist_handshake(
         };
 
         let mut events: VecDeque<_> = handshake.feed_bytes(&read_buf[..n]).into();
+        // Accumulate every MissingMandatoryFlag in this batch; report the full
+        // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
+        // Mirrors the plaintext blocking adapter.
+        let mut missing_flags = DFlags::from_bits(0);
         while let Some(event) = events.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
@@ -319,8 +323,11 @@ fn run_initiator_dist_handshake(
                     return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
+                }
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
                     return Err(TlsDistBlockingError::MissingMandatoryFlags {
-                        missing: DFlags::from_bits(flag.bits()),
+                        missing: missing_flags,
                     });
                 }
                 HandshakeEvent::Closed { reason } => {
@@ -340,9 +347,16 @@ fn run_initiator_dist_handshake(
                 }
                 // StatusAlive: machine paused in AwaitingAliveDecision.
                 // Per OTP's dist_util.erl::recv_status, status "alive" means
-                // simultaneous-connect. The TLS initiator always accepts
-                // (resolve_alive(true) -> "strue" -> AwaitingChallenge).
-                // Mirrors crate::blocking::handshake.rs:242-270.
+                // simultaneous-connect: the acceptor is asking whether this
+                // initiator wants to replace an existing connection. This
+                // adapter always claims the takeover (resolve_alive(true) ->
+                // "strue" -> AwaitingChallenge). Unlike the plaintext blocking
+                // adapter, whose `ConnectOptions::alive_resolution` knob lets
+                // the caller decline, no such knob exists here yet -- the
+                // erly TLS acceptor never sends "alive" (up_pending is not
+                // wired into `run_acceptor_dist_handshake`), so this arm only
+                // fires against a foreign acceptor running OTP's
+                // simultaneous-connect flow.
                 HandshakeEvent::StatusAlive { .. } => {
                     let resolve_events = handshake.resolve_alive(true);
                     for rev in resolve_events {
@@ -380,7 +394,6 @@ fn run_initiator_dist_handshake(
                 HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch
                 | HandshakeEvent::CookieEncodingError { .. }
-                | HandshakeEvent::FlagNegotiationFailed { .. }
                 // AcceptorUpPending: only emitted on the acceptor path; not
                 // expected in the initiator loop.
                 | HandshakeEvent::AcceptorUpPending { .. }
@@ -647,6 +660,10 @@ fn run_acceptor_dist_handshake(
     let mut handshake = Handshake::accept(local.clone(), cookie, framing);
 
     let events = handshake.feed_bytes(&full_frame);
+    // Accumulate every MissingMandatoryFlag in this batch; report the full
+    // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
+    // Mirrors the plaintext blocking adapter.
+    let mut missing_flags = DFlags::from_bits(0);
     for event in events {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
@@ -666,8 +683,13 @@ fn run_acceptor_dist_handshake(
                 return Err(TlsDistBlockingError::AuthFailed { stage });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
+                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
+            }
+            // FlagNegotiationFailed: terminal event after the per-flag
+            // MissingMandatoryFlag sequence; report the full accumulated set.
+            HandshakeEvent::FlagNegotiationFailed { .. } => {
                 return Err(TlsDistBlockingError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
+                    missing: missing_flags,
                 });
             }
             // UnsupportedVersion: the peer sent a legacy 'n' (OTP 22 or older)
@@ -677,10 +699,6 @@ fn run_acceptor_dist_handshake(
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
             }
-            // FlagNegotiationFailed: diagnostic companion to MissingMandatoryFlag;
-            // the blocking adapter already returns on the first MissingMandatoryFlag
-            // arm above.  Informational only at this site.
-            HandshakeEvent::FlagNegotiationFailed { .. } => {}
             // The following variants cannot fire from AwaitingName (the only
             // state active when this initial feed_bytes call processes the
             // send_name frame on the TLS acceptor path).
@@ -752,6 +770,10 @@ fn run_acceptor_dist_handshake(
         };
 
         let events = handshake.feed_bytes(&read_buf[..n]);
+        // Accumulate every MissingMandatoryFlag in this batch; report the full
+        // set on the terminal FlagNegotiationFailed (OTP check_mandatory/3).
+        // Mirrors the plaintext blocking adapter.
+        let mut missing_flags = DFlags::from_bits(0);
         for event in events {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
@@ -777,8 +799,11 @@ fn run_acceptor_dist_handshake(
                     return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
+                }
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
                     return Err(TlsDistBlockingError::MissingMandatoryFlags {
-                        missing: DFlags::from_bits(flag.bits()),
+                        missing: missing_flags,
                     });
                 }
                 HandshakeEvent::Closed { reason } => {
@@ -788,8 +813,7 @@ fn run_acceptor_dist_handshake(
                 | HandshakeEvent::DynamicNameProposed { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch
-                | HandshakeEvent::CookieEncodingError { .. }
-                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                | HandshakeEvent::CookieEncodingError { .. } => {}
                 // AcceptorUpPending / WaitPending: unreachable on the TLS
                 // acceptor path because run_acceptor_dist_handshake never
                 // calls mark_up_pending. A silent drop here would cause an
@@ -933,6 +957,7 @@ fn handle_dynamic_peer_name_tls(
     // Feed the assignment back into the state machine. assign_dynamic_peer
     // transitions from AwaitingDynamicNameAssignment to AwaitingStatus and
     // emits the WriteBytes frames the acceptor must send to the initiator.
+    let mut missing_flags = DFlags::from_bits(0);
     for event in handshake.assign_dynamic_peer(name, creation) {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
@@ -952,14 +977,16 @@ fn handle_dynamic_peer_name_tls(
                 return Err(TlsDistBlockingError::AuthFailed { stage });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(TlsDistBlockingError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
-                });
+                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
             }
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
             }
-            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            HandshakeEvent::FlagNegotiationFailed { .. } => {
+                return Err(TlsDistBlockingError::MissingMandatoryFlags {
+                    missing: missing_flags,
+                });
+            }
             other => unreachable!(
                 "assign_dynamic_peer cannot emit {other:?}; \
                  sans-io contract: WriteBytes or terminal errors only"
@@ -989,6 +1016,15 @@ fn validate_tick(tick: &TickConfig) -> Result<(), TlsDistBlockingError> {
     if !(4..=1000).contains(&tick.tick_intensity) {
         return Err(TlsDistBlockingError::InvalidTickConfig {
             reason: "tick_intensity must be in 4..=1000",
+        });
+    }
+    // Integer division rounds toward zero, so a tiny `net_ticktime`
+    // computes a zero interval, which would fire a tick on every poll
+    // slice. Same 1ms floor as `BlockingDistState::set_net_ticktime`.
+    if tick.tick_interval() < Duration::from_millis(1) {
+        return Err(TlsDistBlockingError::InvalidTickConfig {
+            reason: "net_ticktime / tick_intensity must be at least 1ms; \
+                     increase net_ticktime or decrease tick_intensity",
         });
     }
     if tick.backpressure_warn_pct == 0
