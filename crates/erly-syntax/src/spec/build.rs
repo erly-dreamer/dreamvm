@@ -119,13 +119,16 @@ fn insert_type(
     anno: Anno,
     types: &mut BTreeMap<TypeRef, TypeDecl>,
 ) -> Result<(), SpecError> {
-    // Type-parameter arity is bounded by Vec::len; OTP's documented
-    // arity bound is 255 and the parser already rejects anything that
-    // would not fit a u32 there, so checking u8 here is the only
-    // remaining width concern.
-    let arity_u32: u32 = params.len() as u32;
-    let arity = u8_arity(arity_u32, &anno)?;
-    let builtin = is_builtin_type_name(name.as_str(), arity_u32);
+    // DREAM's `TypeRef` identity carries `u8` arity. OTP's own tables do
+    // not bound type arity (`erl_lint` derives the key from the argument
+    // list length), but no producer emits more than 255 type parameters;
+    // a larger declaration is refused with `InvalidArity` rather than
+    // narrowed silently.
+    let arity = u8::try_from(params.len()).map_err(|_| SpecError::InvalidArity {
+        actual: u32::try_from(params.len()).unwrap_or(u32::MAX),
+        anno: Box::new(anno.clone()),
+    })?;
+    let builtin = is_builtin_type_name(name.as_str(), u32::from(arity));
     let type_ref = TypeRef::new(module.clone(), name, arity);
     let param_atoms: Vec<Atom> = params.into_iter().map(|tv| tv.name).collect();
 

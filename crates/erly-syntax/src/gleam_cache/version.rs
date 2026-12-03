@@ -14,31 +14,36 @@
 //!
 //! - each of `major`, `minor`, and `patch` is ASCII digits with no leading
 //!   zero (`01.0.0` is rejected),
-//! - each dot-separated pre-release identifier is `[0-9A-Za-z-]`, non-empty,
-//!   and numeric only when it has no leading zero -- `1.0.0-01` is rejected
-//!   rather than read as `1.0.0-1`; an all-digit run beyond `u32` is
+//! - each dot-separated pre-release identifier is alphanumeric runs joined
+//!   by single hyphens -- no leading, trailing, or doubled hyphen -- and
+//!   numeric only when it has no leading zero: `1.0.0-01` and `1.0.0--a`
+//!   are rejected rather than mis-read; an all-digit run beyond `u32` is
 //!   alphanumeric, matching hexpm's lexer fallback (`component()` in
 //!   `version/lexer.rs`),
 //! - build metadata is `[0-9A-Za-z.]`, non-empty, and appears at most once.
 //!
 //! Those are hexpm's rules, from `hexpm/src/version/lexer.rs` (`component`
 //! splits a leading-zero run out as its own token, which only build metadata
-//! accepts) and `parser.rs` (`plus_build_metadata` accumulates alphanumerics
-//! and dots and errors on anything else, including a hyphen or a second `+`).
-//! Matching them matters in both directions: a string erly accepts but hexpm
-//! does not is a [`Version`] that serialises into a cache the Gleam compiler
-//! then refuses to read, and a numeric identifier with a leading zero would
-//! additionally round-trip to a *different* string.
+//! accepts) and `parser.rs` (`identifier` concatenates alphanumeric or
+//! numeric tokens through single hyphens; `plus_build_metadata` accumulates
+//! alphanumerics and dots and errors on anything else, including a hyphen
+//! or a second `+`). Matching them matters in both directions: a string
+//! erly accepts but hexpm does not is a [`Version`] that serialises into a
+//! cache the Gleam compiler then refuses to read, and a numeric identifier
+//! with a leading zero would additionally round-trip to a *different*
+//! string.
 //!
-//! Two deliberate divergences, both erly being stricter:
+//! Two deliberate divergences, both erly being stricter or broader in ways
+//! hexpm cannot defend:
 //!
 //! - hexpm skips leading and trailing whitespace. erly does not; Gleam writes
 //!   `Version::to_string()` output, which never has any, and accepting padding
 //!   at a format boundary is coercion.
-//! - hexpm's lexer tokenises `or` and `and` wherever they appear, so it
-//!   rejects an otherwise-valid pre-release identifier that starts with either
-//!   (`1.0.0-orange`). That is an upstream defect, not a rule of the format,
-//!   and replicating it would reject strings semver and Hex's own
+//! - hexpm's lexer tokenises `or` and `and` wherever a component would start
+//!   with them, so it rejects an otherwise-valid pre-release identifier or
+//!   build-metadata run beginning with either (`1.0.0-orange`,
+//!   `1.0.0+original`). That is an upstream lexer defect, not a rule of the
+//!   format, and replicating it would reject strings semver and Hex's own
 //!   documentation allow. erly accepts them.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -118,9 +123,10 @@ impl Version {
     /// Returns the offending input when the string is not `major.minor.patch`
     /// optionally followed by `-pre` and/or `+build`, when any of the three
     /// numbers carries a leading zero, when a pre-release identifier is empty,
-    /// carries a leading zero on an otherwise-numeric identifier, or uses a
-    /// character outside `[0-9A-Za-z-]`, or when build metadata is empty or
-    /// uses a character outside `[0-9A-Za-z.]`.
+    /// carries a leading zero on an otherwise-numeric identifier, starts,
+    /// ends, or doubles a hyphen, or uses a character outside
+    /// `[0-9A-Za-z-]`, or when build metadata is empty or uses a character
+    /// outside `[0-9A-Za-z.]`.
     pub fn parse(input: &str) -> Result<Self, VersionParseError> {
         let malformed = || VersionParseError {
             input: input.to_string(),
@@ -172,8 +178,13 @@ impl Version {
             Some(pre) => {
                 let mut identifiers = Vec::new();
                 for part in pre.split('.') {
+                    // hexpm's `identifier()` builds each dot-separated
+                    // identifier from alphanumeric or numeric tokens joined
+                    // by single hyphens: a leading, trailing, or doubled
+                    // hyphen has no token to start with and errors.
                     if part.is_empty()
                         || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        || part.split('-').any(str::is_empty)
                     {
                         return Err(malformed());
                     }

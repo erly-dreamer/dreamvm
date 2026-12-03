@@ -351,7 +351,12 @@ fn version_rejects_what_hexpm_rejects() {
         // second `+` is an `UnexpectedToken` in `plus_build_metadata`.
         "1.0.0+has-hyphen",
         "1.0.0+one+two",
-        // Pre-release identifiers are `[0-9A-Za-z-]`.
+        // Pre-release identifiers are alphanumeric runs joined by single
+        // hyphens (hexpm's `identifier()`): a leading, trailing, or doubled
+        // hyphen has no token to start with.
+        "1.0.0--a",
+        "1.0.0-a-",
+        "1.0.0-a--b",
         "1.0.0-under_score",
         "1.0.0-a.b.",
     ] {
