@@ -8,7 +8,7 @@ use std::fmt;
 
 use erly_symbols::{Atom, Mfa, write_atom_name};
 
-use crate::dialect::Dialect;
+use crate::dialect::{Dialect, atom_fmt};
 
 /// Render `mfa` in `dialect` into `f`.
 ///
@@ -25,7 +25,7 @@ pub(crate) fn fmt_mfa(f: &mut fmt::Formatter<'_>, dialect: Dialect, mfa: &Mfa) -
             // Elixir MFA convention: `Module.function/arity` (dot, not colon).
             fmt_elixir_module_atom(f, mfa.module.as_str())?;
             write!(f, ".")?;
-            fmt_function_name(f, &mfa.function)?;
+            atom_fmt::write_elixir_function_name(f, mfa.function.as_str())?;
             write!(f, "/{}", mfa.arity)
         }
         Dialect::Gleam => {
@@ -72,10 +72,18 @@ fn fmt_function_name(f: &mut fmt::Formatter<'_>, name: &Atom) -> fmt::Result {
 }
 
 fn fmt_elixir_module_atom(f: &mut fmt::Formatter<'_>, module: &str) -> fmt::Result {
+    // Same alias classification as `module_fmt`'s `ModuleRef::Elixir`
+    // arm: `Elixir` renders bare, the reserved `Elixir.Elixir...`
+    // prefix stays verbatim, and everything else under the `Elixir.`
+    // prefix drops the prefix.
     if module == "Elixir" {
         f.write_str("Elixir")
-    } else if let Some(alias) = module.strip_prefix("Elixir.") {
-        f.write_str(alias)
+    } else if let Some(rest) = module.strip_prefix("Elixir.") {
+        if rest == "Elixir" || rest.starts_with("Elixir.") {
+            f.write_str(module)
+        } else {
+            f.write_str(rest)
+        }
     } else {
         f.write_str(":")?;
         write_atom_name(f, module)

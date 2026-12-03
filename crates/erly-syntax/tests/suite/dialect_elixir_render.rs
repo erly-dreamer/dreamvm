@@ -29,19 +29,23 @@ fn elixir_bare_atom_gets_colon() {
 #[test]
 fn elixir_uppercase_atom_gets_colon_and_quotes() {
     let a = Atom::known("Foo");
-    assert_eq!(elx().atom(&a).to_string(), ":'Foo'");
+    // Alias-shaped names take the quoted form; Elixir's own literal
+    // inspector renders `:Foo` bare, so the quoted spelling is the
+    // conservative choice that stays valid for any name.
+    assert_eq!(elx().atom(&a).to_string(), ":\"Foo\"");
 }
 
 #[test]
 fn elixir_reserved_keyword_gets_colon_and_quotes() {
     let a = Atom::known("case");
-    assert_eq!(elx().atom(&a).to_string(), ":'case'");
+    // Keywords are bare-safe after the `:` prefix in Elixir.
+    assert_eq!(elx().atom(&a).to_string(), ":case");
 }
 
 #[test]
 fn elixir_empty_atom() {
     let a = Atom::known("");
-    assert_eq!(elx().atom(&a).to_string(), ":''");
+    assert_eq!(elx().atom(&a).to_string(), ":\"\"");
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +153,9 @@ fn elixir_function_quoted_function_name() {
         Atom::known("odd name"),
         0,
     );
-    assert_eq!(elx().function(&f).to_string(), ":lists.'odd name'/0");
+    // A name with a space is neither a bare identifier nor alias-shaped,
+    // so it renders escaped inside double quotes.
+    assert_eq!(elx().function(&f).to_string(), ":lists.\"odd name\"/0");
 }
 
 // ---------------------------------------------------------------------------
@@ -255,10 +261,11 @@ fn elixir_function_and_mfa_byte_equal_for_quoted_function_name() {
 
 #[test]
 fn elixir_mfa_quoted_function_name() {
-    // Function names that require atom quoting still get it.
+    // Function names that require quoting still get it, in Elixir's
+    // double-quoted form.
     assert_eq!(
         elx().mfa(&mfa("lists", "odd name", 0)).to_string(),
-        ":lists.'odd name'/0"
+        ":lists.\"odd name\"/0"
     );
 }
 
@@ -396,11 +403,12 @@ fn elixir_term_atom_false_renders_bare() {
 
 #[test]
 fn elixir_bare_latin1_atom() {
-    // U+00E9 (`é`) is a Latin-1 atom-start char in OTP's erl_scan; it renders
-    // bare in Erlang quoting. Elixir dialect prepends `:` but does not add
-    // inner quotes.
+    // U+00E9 (`é`) is printable per Elixir's escaping rules
+    // (0xA0..=0xD7FF), so the conservative non-ASCII predicate quotes the
+    // atom but keeps the characters verbatim: the rendering reparses to
+    // the same atom.
     let a = Atom::known("élan");
-    assert_eq!(elx().atom(&a).to_string(), ":élan");
+    assert_eq!(elx().atom(&a).to_string(), ":\"élan\"");
 }
 
 #[test]
@@ -408,7 +416,7 @@ fn elixir_quoted_latin1_uppercase_atom() {
     // U+00C0 (`À`) triggers quoting in push_atom_name (variable-start char).
     // Elixir dialect prepends `:` and wraps with single quotes.
     let a = Atom::known("Àla");
-    assert_eq!(elx().atom(&a).to_string(), ":'Àla'");
+    assert_eq!(elx().atom(&a).to_string(), ":\"Àla\"");
 }
 
 // ---------------------------------------------------------------------------
@@ -417,32 +425,34 @@ fn elixir_quoted_latin1_uppercase_atom() {
 
 #[test]
 fn elixir_function_operator_name_div() {
-    // `div` is an Erlang reserved keyword; push_atom_name quotes it.
-    // Elixir dialect: `Kernel.'div'/2`.
+    // `div` is an Erlang reserved keyword; Erlang quoting quotes it.
+    // Elixir reads keyword names bare after the call dot, so it renders
+    // plain.
     let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), Atom::known("div"), 2);
-    assert_eq!(elx().function(&f).to_string(), "Kernel.'div'/2");
+    assert_eq!(elx().function(&f).to_string(), "Kernel.div/2");
 }
 
 #[test]
 fn elixir_function_operator_name_rem() {
     // `rem` is an Erlang reserved keyword; push_atom_name quotes it.
     let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), Atom::known("rem"), 2);
-    assert_eq!(elx().function(&f).to_string(), "Kernel.'rem'/2");
+    assert_eq!(elx().function(&f).to_string(), "Kernel.rem/2");
 }
 
 #[test]
 fn elixir_function_operator_name_not() {
     // `not` is an Erlang reserved keyword; push_atom_name quotes it.
     let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), Atom::known("not"), 1);
-    assert_eq!(elx().function(&f).to_string(), "Kernel.'not'/1");
+    assert_eq!(elx().function(&f).to_string(), "Kernel.not/1");
 }
 
 #[test]
 fn elixir_mfa_operator_name_div() {
-    // Elixir dialect via Mfa (raw BEAM atoms). `div` is reserved; quoted.
+    // Elixir dialect via Mfa (raw BEAM atoms). Keyword names render bare
+    // after the call dot.
     assert_eq!(
         elx().mfa(&mfa("Elixir.Kernel", "div", 2)).to_string(),
-        "Kernel.'div'/2"
+        "Kernel.div/2"
     );
 }
 
@@ -576,4 +586,51 @@ fn elixir_binary_display_escapes_interpolation_opener() {
         "Erlang display keeps literal interpolation text; got: {erlang}"
     );
     assert!(!erlang.contains("\\#{"));
+}
+
+#[test]
+fn elixir_control_char_atom_escapes_for_elixir() {
+    // Erlang's `\001` octal spelling re-parses in Elixir as the bytes
+    // 0, '0', '1'; Elixir's own `\x01` spelling keeps the codepoint.
+    let a = Atom::from_utf8(&[0x01]).unwrap();
+    assert_eq!(elx().atom(&a).to_string(), ":\"\\x01\"");
+}
+
+#[test]
+fn elixir_at_sign_atom_is_quoted() {
+    // `@` is Erlang-bare but not an Elixir identifier character; the
+    // quoted form stays valid Elixir and keeps the atom's bytes.
+    let a = Atom::known("foo@bar");
+    assert_eq!(elx().atom(&a).to_string(), ":\"foo@bar\"");
+}
+
+#[test]
+fn elixir_remote_function_name_forms() {
+    // Identifier names render bare; alias-shaped names render in plain
+    // double quotes; anything else renders escaped.
+    let module = ModuleRef::elixir(&["Kernel"]);
+    let bare = FunctionRef::new(module.clone(), Atom::known("foo?"), 1);
+    assert_eq!(elx().function(&bare).to_string(), "Kernel.foo?/1");
+    let alias = FunctionRef::new(module.clone(), Atom::known("Foo"), 1);
+    assert_eq!(elx().function(&alias).to_string(), "Kernel.\"Foo\"/1");
+    let spaced = FunctionRef::new(module, Atom::from_utf8(&[0x01]).unwrap(), 1);
+    assert_eq!(elx().function(&spaced).to_string(), "Kernel.\"\\x01\"/1");
+}
+
+#[test]
+fn elixir_mfa_reserved_nested_alias_keeps_prefix() {
+    assert_eq!(
+        elx().mfa(&mfa("Elixir.Elixir.Foo", "run", 0)).to_string(),
+        "Elixir.Elixir.Foo.run/0"
+    );
+}
+
+#[test]
+fn elixir_empty_gleam_module_renders_in_every_dialect() {
+    // An empty parts slice is outside the construction invariants but
+    // must not panic: the renderer is total over variant values.
+    let m = ModuleRef::gleam(&[]);
+    assert_eq!(Dialect::Erlang.module(&m).to_string(), "''");
+    assert_eq!(Dialect::Elixir.module(&m).to_string(), ":''");
+    assert_eq!(Dialect::Gleam.module(&m).to_string(), "");
 }

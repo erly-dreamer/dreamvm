@@ -4,7 +4,7 @@ use std::fmt;
 
 use erly_symbols::{FunctionRef, ModuleRef, write_atom_name};
 
-use crate::dialect::{Dialect, module_fmt};
+use crate::dialect::{Dialect, atom_fmt, module_fmt};
 
 /// Render `func` in `dialect` into `f`.
 pub(crate) fn fmt_function(
@@ -31,12 +31,13 @@ pub(crate) fn fmt_function(
         Dialect::Elixir => {
             // Elixir MFA convention: `Module.function/arity` (dot, not colon).
             // This matches Elixir's qualified-call capture syntax and how iex
-            // shows MFAs for Elixir modules. Function name is canonical-quoted
-            // via the canonical atom writer to match the Erlang path's quoting
-            // contract.
+            // shows MFAs for Elixir modules. The name uses Elixir's
+            // remote-call spelling (`atom_fmt::write_elixir_function_name`);
+            // the Erlang writer's octal escapes re-parse in Elixir as
+            // different bytes.
             module_fmt::fmt_module(f, dialect, func.module())?;
             f.write_str(".")?;
-            write_atom_name(f, func.name().as_str())?;
+            atom_fmt::write_elixir_function_name(f, func.name().as_str())?;
             write!(f, "/{}", func.arity())
         }
         Dialect::Gleam => {

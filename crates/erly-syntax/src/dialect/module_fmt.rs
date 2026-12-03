@@ -53,6 +53,10 @@ pub(crate) fn fmt_module(
                     // `["Elixir", "Foo", "Bar"]`   -> `Foo.Bar`.
                     let slice = parts.as_slice();
                     match slice {
+                        // `["Elixir"]` is the bare module. An empty slice
+                        // (outside the construction invariant) renders the
+                        // bare prefix too, rather than indexing past the end.
+                        [] => f.write_str("Elixir"),
                         [_only] => f.write_str("Elixir"),
                         [_, second, ..] if second.as_ref() == "Elixir" => {
                             // The reserved prefix stays: render the whole

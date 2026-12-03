@@ -167,7 +167,10 @@ impl Dialect {
     /// - **Erlang**: bare if safe (`foo`), single-quoted otherwise (`'Foo'`,
     ///   `'hello world'`). Uses the canonical `erly_symbols::write_atom_name`
     ///   quoting rules.
-    /// - **Elixir**: colon-prefixed (`:foo`, `:'Foo'`).
+    /// - **Elixir**: colon-prefixed (`:foo`); names that are not bare-safe
+    ///   Elixir identifiers use the quoted `:"name"` form with Elixir's own
+    ///   escape rules (`Code.Identifier.escape`), so control characters and
+    ///   other names never re-parse as different bytes.
     /// - **Gleam**: same as Erlang (Gleam has no widely-established atom
     ///   display convention distinct from Erlang's).
     pub fn atom<'a>(&self, atom: &'a Atom) -> AtomDisplay<'a> {
@@ -180,8 +183,9 @@ impl Dialect {
     /// Render a [`erly_symbols::ModuleRef`] in this dialect.
     ///
     /// - **Erlang**: BEAM atom verbatim (`lists`, `Elixir.Foo.Bar`, `mod@sub`).
-    /// - **Elixir**: Elixir source alias (strip `Elixir.` prefix -> `Foo.Bar`);
-    ///   Erlang modules rendered as atom (`:lists`); Gleam modules as atom
+    /// - **Elixir**: Elixir source alias (strip `Elixir.` prefix -> `Foo.Bar`),
+    ///   with the reserved `Elixir.Elixir...` prefix kept verbatim; Erlang
+    ///   modules rendered as atom (`:lists`); Gleam modules as atom
     ///   (`:"mod@sub"`).
     /// - **Gleam**: Gleam module `mod@sub` rendered as `mod/sub`; others
     ///   rendered as Erlang-form BEAM atom.
@@ -197,7 +201,9 @@ impl Dialect {
     /// - **Erlang**: `module:function/arity` (colon separator, BEAM-canonical
     ///   form).
     /// - **Elixir**: `Module.function/arity` (dot separator per Elixir's
-    ///   qualified-call capture syntax).
+    ///   qualified-call capture syntax). The name uses Elixir's remote-call
+    ///   spelling, so names that are not bare-safe identifiers render
+    ///   escaped inside double quotes and never re-parse as different bytes.
     /// - **Gleam**: `mod/sub.function/arity` for Gleam modules; Erlang-form
     ///   for others.
     pub fn function<'a>(&self, func: &'a FunctionRef) -> FunctionDisplay<'a> {
@@ -218,8 +224,11 @@ impl Dialect {
     ///   `format!("{}", mfa)` (the `Mfa::Display` impl).
     /// - **Elixir**: dispatch on the classified module variant:
     ///   - Erlang module (`lists`) -> `:lists.function/arity`
-    ///   - Elixir module (`Elixir.Foo.Bar`) -> `Foo.Bar.function/arity`
+    ///   - Elixir module (`Elixir.Foo.Bar`) -> `Foo.Bar.function/arity`,
+    ///     with the reserved `Elixir.Elixir...` prefix kept verbatim
     ///   - Gleam module (`mod@sub`) -> `:mod@sub.function/arity`
+    ///
+    ///   Names use Elixir's remote-call spelling (see [`Dialect::function`]).
     /// - **Gleam**: dispatch on the classified module variant:
     ///   - Gleam module (`mod@sub`) -> `mod/sub.function/arity`
     ///   - Others -> Erlang-form fallback `module:function/arity`
