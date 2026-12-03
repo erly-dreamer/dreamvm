@@ -560,11 +560,9 @@ impl fmt::Display for TlsDistBlockingError {
             Self::DecodeAfterHandshake { source } => {
                 write!(f, "distribution frame decode error: {source}")
             }
-            Self::WriteBufferFull { pending_bytes } => write!(
-                f,
-                "write buffer full: {pending_bytes} bytes pending \
-                 (max_pending_writes_bytes reached)"
-            ),
+            Self::WriteBufferFull { pending_bytes } => {
+                write!(f, "write buffer full: {pending_bytes} bytes pending")
+            }
             Self::PeerNotResponding => write!(
                 f,
                 "peer not responding: no inbound data within net_ticktime"

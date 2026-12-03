@@ -18,7 +18,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use erly_dist::blocking::tls::{
     ClientCertVerifier, ConfigError, ServerCertVerifier, TlsAcceptOptions, TlsClientMode,
     TlsConfig, TlsDistBlockingError, TlsListener, TlsServerConfig, TlsServerMode, VerifyError,
-    connect_at,
+    connect_at, tls_config_server_auth_from_pem_bytes, tls_config_server_auth_from_pem_files,
 };
 use erly_dist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_symbols::NodeName;
@@ -1000,12 +1000,13 @@ fn error_display_write_buffer_full() {
         pending_bytes: 1024,
     };
     let s = err.to_string();
-    assert!(s.contains("write buffer full"), "display: {s}");
-    // The admission check is `>=`: equality is refused too, so the message
-    // must state the watermark was reached, not exceeded.
+    // The message reports the pending count and infers no cause: a write
+    // buffer is refused at the watermark cap, and on the tokio tier also
+    // while a prepared write is outstanding, so no single-cause claim is
+    // truthful for every refusal site.
     assert!(
-        s.contains("max_pending_writes_bytes reached"),
-        "display must include the equality boundary: {s}"
+        s.contains("write buffer full: 1024 bytes pending"),
+        "display must report the pending count: {s}"
     );
 }
 
@@ -1070,16 +1071,48 @@ fn config_error_io() {
 }
 
 #[test]
-fn config_error_invalid_pem() {
-    let err = ConfigError::InvalidPem {
-        path: std::path::PathBuf::from("/bad.pem"),
-        source: rustls::pki_types::pem::Error::NoItemsFound,
+fn config_error_invalid_pem_reports_parser_cause_from_loaders() {
+    // Unterminated CERTIFICATE section: the PEM parser fails with a typed
+    // error that the CA loaders must preserve, not flatten to a string.
+    let garbage = b"-----BEGIN CERTIFICATE-----\nAAAA\n";
+
+    // Blocking CA file loader: path and typed cause survive.
+    let tmp = std::env::temp_dir().join("erly_tls_invalid_pem");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let ca_path = tmp.join("ca.pem");
+    std::fs::write(&ca_path, garbage).expect("write unterminated pem");
+
+    let err = tls_config_server_auth_from_pem_files(&ca_path)
+        .expect_err("unterminated PEM must fail the CA file loader");
+    let ConfigError::InvalidPem { path, .. } = &err else {
+        panic!("expected InvalidPem, got: {err:?}");
     };
-    assert!(err.to_string().contains("invalid PEM"));
-    // The typed parser cause survives the error chain.
+    assert_eq!(path, &ca_path, "InvalidPem must carry the CA path");
+    let source = std::error::Error::source(&err)
+        .expect("InvalidPem must expose a source")
+        .downcast_ref::<rustls::pki_types::pem::Error>()
+        .expect("source must downcast to the typed PEM parser error");
     assert!(
-        std::error::Error::source(&err).is_some(),
-        "InvalidPem must expose the typed PEM parser cause via source()"
+        matches!(
+            source,
+            rustls::pki_types::pem::Error::MissingSectionEnd { .. }
+        ),
+        "unterminated section must surface as MissingSectionEnd, got: {source:?}"
+    );
+
+    // Blocking in-memory CA loader: label and typed cause survive.
+    let err = tls_config_server_auth_from_pem_bytes(garbage)
+        .expect_err("unterminated PEM bytes must fail the CA byte loader");
+    let ConfigError::InvalidPemBytes { label, .. } = &err else {
+        panic!("expected InvalidPemBytes, got: {err:?}");
+    };
+    assert_eq!(*label, "ca");
+    assert!(
+        std::error::Error::source(&err)
+            .expect("InvalidPemBytes must expose a source")
+            .downcast_ref::<rustls::pki_types::pem::Error>()
+            .is_some(),
+        "source must downcast to the typed PEM parser error"
     );
 }
 

@@ -192,7 +192,7 @@ pub enum DistTokioError {
     DecodeAfterHandshake(#[source] DistError),
 
     /// The internal write buffer exceeded `net_ticktime`-derived cap.
-    #[error("write buffer full: {pending_bytes} bytes pending (exceeds cap)")]
+    #[error("write buffer full: {pending_bytes} bytes pending")]
     WriteBufferFull {
         /// Current number of bytes queued in the write buffer.
         pending_bytes: usize,

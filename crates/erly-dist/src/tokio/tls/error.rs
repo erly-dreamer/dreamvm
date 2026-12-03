@@ -194,7 +194,7 @@ pub enum TlsDistTokioError {
     DecodeAfterHandshake(#[source] DistError),
 
     /// The internal write buffer exceeded the cap.
-    #[error("write buffer full: {pending_bytes} bytes pending (exceeds cap)")]
+    #[error("write buffer full: {pending_bytes} bytes pending")]
     WriteBufferFull {
         /// Current number of bytes queued in the write buffer.
         pending_bytes: usize,

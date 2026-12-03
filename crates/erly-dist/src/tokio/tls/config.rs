@@ -77,7 +77,7 @@ impl VerifyError {
 
 impl fmt::Display for VerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "cert verification failed: {}", self.reason)
+        write!(f, "{}", self.reason)
     }
 }
 

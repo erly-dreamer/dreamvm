@@ -2095,6 +2095,52 @@ fn up_pending_arm_surfaces_internal_invariant_not_invalid_config() {
     );
 }
 
+#[test]
+fn tls_config_invalid_pem_reports_parser_cause_from_ca_file_loader() {
+    use erly_dist::tokio::tls::tls_config_server_auth_from_pem_files;
+
+    // Unterminated CERTIFICATE section: the PEM parser fails with a typed
+    // error that the CA file loader must preserve, not flatten to a string.
+    let tmp = std::env::temp_dir().join("erly_tls_tokio_invalid_pem");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let ca_path = tmp.join("ca.pem");
+    std::fs::write(&ca_path, b"-----BEGIN CERTIFICATE-----\nAAAA\n")
+        .expect("write unterminated pem");
+
+    let err = tls_config_server_auth_from_pem_files(&ca_path)
+        .expect_err("unterminated PEM must fail the CA file loader");
+    let ConfigError::InvalidPem { path, .. } = &err else {
+        panic!("expected InvalidPem, got: {err:?}");
+    };
+    assert_eq!(path, &ca_path, "InvalidPem must carry the CA path");
+    assert!(
+        std::error::Error::source(&err)
+            .expect("InvalidPem must expose a source")
+            .downcast_ref::<rustls::pki_types::pem::Error>()
+            .is_some(),
+        "source must downcast to the typed PEM parser error"
+    );
+}
+
+#[test]
+fn error_display_cert_verification_states_the_phase_once() {
+    // The typed VerifyError source renders only its reason, so the wrapper's
+    // display must present the verification phase exactly once. (The QUIC
+    // error composes the same VerifyError Display.)
+    let err = TlsDistTokioError::TlsCertVerification(VerifyError::new("certificate expired"));
+    let s = err.to_string();
+    assert!(s.contains("certificate expired"), "display: {s}");
+    assert_eq!(
+        s.matches("verification").count(),
+        1,
+        "verification phase must appear exactly once: {s}"
+    );
+    assert!(
+        std::error::Error::source(&err).is_some(),
+        "TlsCertVerification must keep the typed VerifyError source"
+    );
+}
+
 /// A multi-megabyte fragmented message must surface within a handful of polls
 /// over TLS too, not one read per park.
 ///
