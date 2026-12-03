@@ -71,9 +71,10 @@
 //!   caller's alias.
 //!
 //! [`Rpc`] exposes both: the `call` / `cast` / `block_call` verbs speak the
-//! legacy rex envelope, usable against any peer that clears the mandatory
-//! distribution-flag check, including hidden nodes and C nodes, while the
-//! `erpc_call` / `erpc_cast` verbs speak the modern path.
+//! legacy rex envelope and require a peer that serves it, meaning a `rex`
+//! gen_server registered under the name `rex`; the dist handshake
+//! establishes the connection but not that registration. The `erpc_call` /
+//! `erpc_cast` verbs speak the modern path.
 //!
 //! If you are coming from Rust and have not worked with BEAM distribution:
 //! every wire value below is an Erlang term, modelled here by

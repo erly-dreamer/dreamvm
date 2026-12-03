@@ -382,9 +382,9 @@ pub enum AtomCacheError {
     /// or per-ref entry.  `position` is the byte offset from the start of
     /// the decoded header slice, which begins at the `NumberOfAtomCacheRefs`
     /// count byte immediately after the `'D'` tag; on a fragmented message
-    /// the header travels on the first fragment, so the slice is that
-    /// fragment's payload after the fragment frame.  `needed` is how many
-    /// additional bytes were required at that point.
+    /// the count byte rides inside the first fragment, immediately after
+    /// its `FragmentId` field, and the slice starts there.  `needed` is how
+    /// many additional bytes were required at that point.
     Truncated {
         /// Byte offset where the short read began.
         position: usize,

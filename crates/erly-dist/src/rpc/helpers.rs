@@ -20,10 +20,11 @@ use erly_etf::Term;
 ///
 /// # When to call
 ///
-/// The helper checks only the term shape: a 2-tuple tagged `badrpc`. Such a
-/// term can appear wherever an `rpc:call` result is decoded, so check the
-/// reply term at the reply-decoding layer, after the exchange has completed
-/// at the transport level:
+/// The helper checks only the term shape: a 2-tuple tagged `badrpc`. OTP
+/// builds that envelope inside the peer's `rex` worker, and locally in the
+/// caller without a completed exchange (`rpcify_exception/2` maps
+/// `noconnection` to `{badrpc, nodedown}` at `rpc.erl:554`), so any reply
+/// term decoded from an `rpc:call`-shaped exchange can carry it:
 ///
 /// ```ignore
 /// let reply = self.0.run_rpc(...)?;        // transport-level errors propagate here
@@ -33,11 +34,9 @@ use erly_etf::Term;
 /// // ... now safe to pattern-match on the success shape
 /// ```
 ///
-/// Transport-level errors (adapter I/O failure, RPC timeout) surface via
-/// the `?` on `run_rpc` and never reach `is_badrpc`: they are produced
-/// before any reply term exists. The check is purely for the "exchange
-/// completed and the reply term is `{badrpc, _}`" case, whichever side
-/// OTP built that envelope on.
+/// In that Rust shape, transport-level errors (adapter I/O failure, RPC
+/// timeout) surface via the `?` on `run_rpc` and never reach `is_badrpc`;
+/// the check applies to whatever reply term the exchange hands back.
 ///
 /// Call `is_badrpc` BEFORE any pattern match on the reply's success shape.
 /// A `{badrpc, _}` envelope is structurally a 2-tuple and will silently
