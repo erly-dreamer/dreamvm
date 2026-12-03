@@ -543,3 +543,37 @@ fn elixir_term_native_record_not_exported() {
         "records:create(:user_mod, :point, [{:x, :undefined}], #{is_exported => false})"
     );
 }
+
+#[test]
+fn elixir_nested_reserved_alias_keeps_prefix() {
+    // `Elixir.Elixir.Foo` is a distinct BEAM atom; Elixir's inspect keeps
+    // the reserved `Elixir.Elixir.` prefix verbatim instead of stripping
+    // it down to `Elixir.Foo`.
+    let m = ModuleRef::elixir(&["Elixir", "Elixir", "Foo"]);
+    assert_eq!(elx().module(&m).to_string(), "Elixir.Elixir.Foo");
+}
+
+#[test]
+fn elixir_two_part_reserved_alias_unchanged() {
+    let m = ModuleRef::elixir(&["Elixir", "Elixir"]);
+    assert_eq!(elx().module(&m).to_string(), "Elixir.Elixir");
+}
+
+#[test]
+fn elixir_binary_display_escapes_interpolation_opener() {
+    // A literal `#{` inside displayed binary text must not re-evaluate as
+    // interpolation when the rendering is pasted into Elixir source.
+    let bytes = b"a#{2 + 3}b".to_vec();
+    let elixir = elx().term(&Term::Binary(bytes.clone())).to_string();
+    assert!(
+        elixir.contains("\\#{"),
+        "Elixir display must escape the interpolation opener; got: {elixir}"
+    );
+    // The Erlang dialect has no interpolation and keeps the literal text.
+    let erlang = Dialect::Erlang.term(&Term::Binary(bytes)).to_string();
+    assert!(
+        erlang.contains("#{"),
+        "Erlang display keeps literal interpolation text; got: {erlang}"
+    );
+    assert!(!erlang.contains("\\#{"));
+}

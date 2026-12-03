@@ -38,18 +38,27 @@ pub(crate) fn fmt_module(
                     write_atom_name(f, atom.as_str())
                 }
                 ModuleRef::Elixir(parts) => {
-                    // Strip the `"Elixir"` prefix and join with `.`.
-                    // Parts always start with `"Elixir"` per ModuleRef invariant.
-                    // `["Elixir"]`          -> `"Elixir"` (the bare `Elixir` module).
-                    // `["Elixir", "Elixir"]` -> `"Elixir.Elixir"` (the reserved
+                    // Strip the leading `"Elixir"` and join with `.`, but keep
+                    // the reserved `Elixir.Elixir...` prefix verbatim, exactly
+                    // as Elixir's `Macro.inspect_atom` alias classification
+                    // does (macro.ex: `Elixir.Elixir` and `"Elixir.Elixir." <> _
+                    // render whole; `"Elixir." <> rest` renders `rest`):
+                    // `["Elixir"]`                 -> `Elixir` (the bare module).
+                    // `["Elixir", "Elixir"]`       -> `Elixir.Elixir` (reserved
                     //   child module; must not collapse to `"Elixir"` as that
                     //   conflates two distinct BEAM atoms per
                     //   elixir_module.erl:364-366).
-                    // `["Elixir", "Foo", "Bar"]` -> `"Foo.Bar"`.
+                    // `["Elixir", "Elixir", "Foo"]` -> `Elixir.Elixir.Foo`
+                    //   (reserved nested alias, prefix preserved).
+                    // `["Elixir", "Foo", "Bar"]`   -> `Foo.Bar`.
                     let slice = parts.as_slice();
                     match slice {
                         [_only] => f.write_str("Elixir"),
-                        [_, second] if second.as_ref() == "Elixir" => f.write_str("Elixir.Elixir"),
+                        [_, second, ..] if second.as_ref() == "Elixir" => {
+                            // The reserved prefix stays: render the whole
+                            // atom verbatim.
+                            fmt_module_parts(f, slice, '.')
+                        }
                         _ => fmt_module_parts(f, &slice[1..], '.'),
                     }
                 }

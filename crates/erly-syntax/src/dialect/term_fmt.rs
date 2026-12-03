@@ -405,7 +405,10 @@ fn fmt_binary(f: &mut fmt::Formatter<'_>, dialect: Dialect, bytes: &[u8]) -> fmt
 
 fn fmt_string_binary(f: &mut fmt::Formatter<'_>, dialect: Dialect, s: &str) -> fmt::Result {
     f.write_str("<<\"")?;
-    escape_erl_string(f, s)?;
+    match dialect {
+        Dialect::Elixir => escape_elixir_string(f, s)?,
+        Dialect::Erlang | Dialect::Gleam => escape_erl_string(f, s)?,
+    }
     if !s.is_ascii() && matches!(dialect, Dialect::Erlang | Dialect::Gleam) {
         f.write_str("\"/utf8>>")
     } else {
@@ -424,6 +427,29 @@ fn escape_erl_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
         match c {
             '"' => f.write_str("\\\"")?,
             '\\' => f.write_str("\\\\")?,
+            c => write!(f, "{c}")?,
+        }
+    }
+    Ok(())
+}
+
+/// Escape a UTF-8 string for inclusion in an Elixir `"..."` literal.
+///
+/// Like Erlang, plus one Elixir-specific rule: binary literals interpolate
+/// `#{...}`, so the opener is escaped as `\#{` exactly as Elixir's own
+/// `Identifier.escape` spells it (elixir/lib/code/identifier.ex:89-91).
+/// Without this, displayed text containing a literal `#{` re-evaluates as
+/// interpolation instead of round-tripping.
+fn escape_elixir_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => f.write_str("\\\"")?,
+            '\\' => f.write_str("\\\\")?,
+            '#' if chars.peek() == Some(&'{') => {
+                f.write_str("\\#{")?;
+                chars.next();
+            }
             c => write!(f, "{c}")?,
         }
     }
