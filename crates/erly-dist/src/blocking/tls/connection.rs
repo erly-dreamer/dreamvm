@@ -310,7 +310,6 @@ impl TlsDistConnection {
     /// way in. A failure is fatal to the connection -- every driver function
     /// is written against non-blocking semantics -- so it surfaces as
     /// `SocketOption` instead of being discarded.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         mut stream: TlsStream,
         state: crate::blocking::BlockingDistState,
@@ -396,11 +395,11 @@ impl TlsDistConnection {
     /// The peer's leaf certificate, as presented during the TLS handshake.
     ///
     /// Returns the first element of the peer certificate chain (the end-entity
-    /// certificate). `None` in two cases:
-    ///
-    /// - The connection was established in `TlsClientMode::Insecure` or
-    ///   `TlsServerMode::Insecure` and the peer sent no certificate.
-    /// - The connection has been closed (the stream has been taken on drop).
+    /// certificate). `None` when the peer presented no certificate -- the
+    /// ordinary case for a client peer: the listener-side modes
+    /// `TlsServerMode::ServerAuth` and `TlsServerMode::Insecure` request no
+    /// client certificate, so the accepted side sees none. Also `None` after
+    /// the connection has been closed (the stream has been taken on drop).
     ///
     /// OTP equivalent: `ssl:peercert/1`. rustls retains the negotiated peer
     /// certificate chain for the connection's lifetime via
@@ -510,11 +509,13 @@ impl TlsDistConnection {
     }
 
     /// Send a minimal health-check probe to the peer's `rex` server and
-    /// wait for a reply.
+    /// wait for the correlated reply.
     ///
-    /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], none}}`
-    /// `RegSend` to `rex` and waits for the first `DistEvent::Message` reply
-    /// within `timeout`.
+    /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], user}}`
+    /// `RegSend` to `rex` and waits within `timeout` for the reply addressed
+    /// to this probe's own alias. Other inbound traffic is buffered and
+    /// delivered by the next `poll`; a `{badrpc, _}` reply from the peer's
+    /// worker reports `Err(HealthCheckMismatch)`.
     ///
     /// Returns the elapsed round-trip time on success.
     pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, TlsDistBlockingError> {
@@ -541,8 +542,11 @@ impl TlsDistConnection {
     /// 7. Loops until `timeout` elapses or at least one event is ready.
     ///
     /// Returns `Ok(Vec<DistEvent>)`, possibly empty if `timeout` elapsed
-    /// without inbound data. Returns `Err(PeerNotResponding)` if the
-    /// dead-peer deadline fires.
+    /// without inbound data. The first observation of a terminal condition
+    /// (dead-peer deadline, peer drop, transport failure) returns `Ok` with
+    /// `DistEvent::Closed { .. }` in the batch; every later call returns
+    /// `Err` -- `PeerNotResponding` when the dead-peer deadline fired,
+    /// `Closed` otherwise.
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
         crate::blocking::driver::poll(&mut self.state, stream, self.wakeup_rx.as_fd(), timeout)
@@ -590,7 +594,10 @@ impl Adapter for TlsDistConnection {
     /// Waits over the underlying TCP socket fd and the wakeup pipe.
     /// A `wake()` call interrupts the blocked select promptly, allowing the
     /// dist pool worker to drain its command queue without waiting the full
-    /// timeout. Mirrors the same wake-up contract as `DistConnection::poll`.
+    /// timeout. Closure follows the same contract as
+    /// [`TlsDistConnection::poll`]: the first terminal observation returns
+    /// `Ok` with `DistEvent::Closed` in the batch, later calls return the
+    /// typed error. Mirrors the same wake-up contract as `DistConnection::poll`.
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
         crate::blocking::driver::poll(&mut self.state, stream, self.wakeup_rx.as_fd(), timeout)

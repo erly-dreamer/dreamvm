@@ -999,7 +999,35 @@ fn error_display_write_buffer_full() {
     let err = TlsDistBlockingError::WriteBufferFull {
         pending_bytes: 1024,
     };
-    assert!(err.to_string().contains("write buffer full"));
+    let s = err.to_string();
+    assert!(s.contains("write buffer full"), "display: {s}");
+    // The admission check is `>=`: equality is refused too, so the message
+    // must state the watermark was reached, not exceeded.
+    assert!(
+        s.contains("max_pending_writes_bytes reached"),
+        "display must include the equality boundary: {s}"
+    );
+}
+
+#[test]
+fn error_display_cert_verification_states_the_phase_once() {
+    let err = TlsDistBlockingError::TlsCertVerification {
+        source: VerifyError::new("certificate expired"),
+    };
+    let s = err.to_string();
+    assert!(s.contains("certificate expired"), "display: {s}");
+    // The inner VerifyError also renders "cert verification failed"; the
+    // wrapper must not repeat the phase alongside it.
+    assert_eq!(
+        s.matches("verification").count(),
+        1,
+        "verification phase must appear exactly once: {s}"
+    );
+    // The typed source stays reachable for callers that need it.
+    assert!(
+        std::error::Error::source(&err).is_some(),
+        "TlsCertVerification must keep the typed VerifyError source"
+    );
 }
 
 #[test]
@@ -1045,9 +1073,14 @@ fn config_error_io() {
 fn config_error_invalid_pem() {
     let err = ConfigError::InvalidPem {
         path: std::path::PathBuf::from("/bad.pem"),
-        reason: "garbage".to_owned(),
+        source: rustls::pki_types::pem::Error::NoItemsFound,
     };
     assert!(err.to_string().contains("invalid PEM"));
+    // The typed parser cause survives the error chain.
+    assert!(
+        std::error::Error::source(&err).is_some(),
+        "InvalidPem must expose the typed PEM parser cause via source()"
+    );
 }
 
 #[test]

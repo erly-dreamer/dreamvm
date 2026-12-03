@@ -568,7 +568,7 @@ fn load_ca_store(ca_pem: &Path) -> Result<rustls::RootCertStore, ConfigError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ConfigError::InvalidPem {
             path: ca_pem.to_owned(),
-            reason: e.to_string(),
+            source: e,
         })?;
     if certs.is_empty() {
         return Err(ConfigError::NoCertsInChain {
@@ -594,7 +594,7 @@ fn load_cert_chain(cert_pem: &Path) -> Result<Vec<CertificateDer<'static>>, Conf
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ConfigError::InvalidPem {
             path: cert_pem.to_owned(),
-            reason: e.to_string(),
+            source: e,
         })?;
     if certs.is_empty() {
         return Err(ConfigError::NoCertsInChain {
@@ -613,7 +613,7 @@ fn load_private_key(key_pem: &Path) -> Result<PrivateKeyDer<'static>, ConfigErro
     // Accepts PKCS8, RSA, and EC private key PEM sections.
     let key = PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| ConfigError::InvalidPem {
         path: key_pem.to_owned(),
-        reason: e.to_string(),
+        source: e,
     })?;
     Ok(key)
 }
@@ -625,10 +625,7 @@ fn parse_ca_store_from_bytes(
     let mut reader = BufReader::new(std::io::Cursor::new(bytes));
     let certs = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| ConfigError::InvalidPemBytes {
-            label,
-            reason: e.to_string(),
-        })?;
+        .map_err(|e| ConfigError::InvalidPemBytes { label, source: e })?;
     if certs.is_empty() {
         return Err(ConfigError::NoCertsInBytes { label });
     }
@@ -648,10 +645,7 @@ fn parse_cert_chain_from_bytes(
     let mut reader = BufReader::new(std::io::Cursor::new(bytes));
     let certs = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| ConfigError::InvalidPemBytes {
-            label,
-            reason: e.to_string(),
-        })?;
+        .map_err(|e| ConfigError::InvalidPemBytes { label, source: e })?;
     if certs.is_empty() {
         return Err(ConfigError::NoCertsInBytes { label });
     }
@@ -663,10 +657,8 @@ fn parse_private_key_from_bytes(
     label: &'static str,
 ) -> Result<PrivateKeyDer<'static>, ConfigError> {
     let mut reader = BufReader::new(std::io::Cursor::new(bytes));
-    PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| ConfigError::InvalidPemBytes {
-        label,
-        reason: e.to_string(),
-    })
+    PrivateKeyDer::from_pem_reader(&mut reader)
+        .map_err(|e| ConfigError::InvalidPemBytes { label, source: e })
 }
 
 // ---------------------------------------------------------------------------

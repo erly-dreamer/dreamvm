@@ -725,8 +725,10 @@ fn try_flush_write_buf<T: BlockingTransport>(
 /// 9. Loops until `timeout` elapses or at least one event is ready.
 ///
 /// Returns `Ok(Vec<DistEvent>)`, possibly empty if `timeout` elapsed
-/// without inbound data or the waker fired. Returns `Err(PeerNotResponding)`
-/// if the dead-peer deadline fires.
+/// without inbound data or the waker fired. The first observation of a
+/// terminal condition returns `Ok` with `DistEvent::Closed { .. }` in the
+/// batch; every later call returns `Err` -- `PeerNotResponding` when the
+/// dead-peer deadline fired, `Closed` otherwise.
 ///
 /// `wakeup_rx` is the read end of the wakeup descriptor from the owning
 /// adapter. The readiness wait watches it alongside the socket so `wake()` calls

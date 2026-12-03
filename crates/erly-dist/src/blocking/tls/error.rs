@@ -96,8 +96,8 @@ pub enum ConfigError {
     InvalidPem {
         /// Path that caused the failure.
         path: PathBuf,
-        /// Reason string from the PEM parser.
-        reason: String,
+        /// Typed PEM parser error.
+        source: rustls_pki_types::pem::Error,
     },
     /// The PEM file exists and is valid PEM but contains no certificates.
     NoCertsInChain {
@@ -108,8 +108,8 @@ pub enum ConfigError {
     InvalidPemBytes {
         /// Human-readable label for the source (e.g. `"ca"`, `"cert"`, `"key"`).
         label: &'static str,
-        /// Reason string from the PEM parser.
-        reason: String,
+        /// Typed PEM parser error.
+        source: rustls_pki_types::pem::Error,
     },
     /// The PEM bytes supplied in memory are valid PEM but contain no certificates.
     NoCertsInBytes {
@@ -143,14 +143,14 @@ impl fmt::Display for ConfigError {
             Self::Io { path, source } => {
                 write!(f, "I/O error reading {}: {source}", path.display())
             }
-            Self::InvalidPem { path, reason } => {
-                write!(f, "invalid PEM at {}: {reason}", path.display())
+            Self::InvalidPem { path, source } => {
+                write!(f, "invalid PEM at {}: {source}", path.display())
             }
             Self::NoCertsInChain { path } => {
                 write!(f, "no certificates found in {}", path.display())
             }
-            Self::InvalidPemBytes { label, reason } => {
-                write!(f, "invalid PEM in {label} bytes: {reason}")
+            Self::InvalidPemBytes { label, source } => {
+                write!(f, "invalid PEM in {label} bytes: {source}")
             }
             Self::NoCertsInBytes { label } => {
                 write!(f, "no certificates found in {label} bytes")
@@ -172,6 +172,8 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
+            Self::InvalidPem { source, .. } => Some(source),
+            Self::InvalidPemBytes { source, .. } => Some(source),
             Self::VerifierBuild { source } => Some(source),
             Self::TlsConfig { source } => Some(source),
             _ => None,
@@ -257,10 +259,11 @@ pub enum TlsDistBlockingError {
     ///
     /// rustls wraps protocol-level errors (bad certificate, alert, record
     /// framing violations) as `io::Error::new(InvalidData, rustls_error)`.
-    /// The inner `rustls::Error` is reachable via
-    /// `source().downcast_ref::<rustls::Error>()` on the `io::Error`'s
-    /// `get_ref()` result. Socket-level errors (broken pipe, connection
-    /// reset, unexpected EOF) surface identically through this variant.
+    /// The inner `rustls::Error` is reachable by downcasting the value
+    /// returned by `get_ref()`:
+    /// `io_error.get_ref()?.downcast_ref::<rustls::Error>()`. Socket-level
+    /// errors (broken pipe, connection reset, unexpected EOF) surface
+    /// identically through this variant.
     TlsHandshakeIo {
         /// Underlying I/O error from `complete_io` during the TLS
         /// handshake. May carry a `rustls::Error` wrapped as
@@ -388,7 +391,9 @@ pub enum TlsDistBlockingError {
     /// No inbound data was received within `TickConfig::net_ticktime`.
     PeerNotResponding,
     /// `TickConfig::tick_intensity` is outside the required `4..=1000` range,
-    /// or backpressure thresholds are invalid.
+    /// or backpressure thresholds are invalid. Also raised by
+    /// `set_net_ticktime` when the rescaled tick cadence
+    /// (`net_ticktime / tick_intensity`) would drop below one millisecond.
     InvalidTickConfig {
         /// Human-readable explanation.
         reason: &'static str,
@@ -487,7 +492,7 @@ impl fmt::Display for TlsDistBlockingError {
                 )
             }
             Self::TlsCertVerification { source } => {
-                write!(f, "TLS certificate verification failed: {source}")
+                write!(f, "TLS certificate verification failed: {}", source.reason)
             }
             Self::TlsConfiguration { source } => {
                 write!(f, "TLS configuration error: {source}")
@@ -558,7 +563,7 @@ impl fmt::Display for TlsDistBlockingError {
             Self::WriteBufferFull { pending_bytes } => write!(
                 f,
                 "write buffer full: {pending_bytes} bytes pending \
-                 (exceeds max_pending_writes_bytes)"
+                 (max_pending_writes_bytes reached)"
             ),
             Self::PeerNotResponding => write!(
                 f,
