@@ -63,8 +63,17 @@ pub fn is_guard_test(expr: &Expr) -> bool {
                 }
                 is_gexpr_list(args)
             }
-            // `erlang:is_record/3` rewrites to the local `is_record` form in
-            // OTP; both reduce to the general gexpr check below otherwise.
+            // `erlang:is_record/2` rewrites to the local `is_record` form in
+            // OTP (erl_lint:is_guard_test2's remote clause), so it shares the
+            // literal-record-name rule: a non-atom record name means the call
+            // is an ordinary body expression, not a guard test.
+            Expr::Remote { module, function, .. }
+                if args.len() == 2
+                    && matches!(module.as_ref(), Expr::Atom { value, .. } if value.as_str() == "erlang")
+                    && matches!(function.as_ref(), Expr::Atom { value, .. } if value.as_str() == "is_record") =>
+            {
+                matches!(&args[1], Expr::Atom { .. }) && is_gexpr_list(args)
+            }
             _ => is_gexpr(expr),
         },
         // "Everything else is a guard expression."
@@ -100,15 +109,19 @@ fn is_gexpr(expr: &Expr) -> bool {
         Expr::Map { entries, .. } => is_map_fields(entries),
         Expr::MapUpdate { base, entries, .. } => is_gexpr(base) && is_map_fields(entries),
 
-        // Records. Without a resolved record table we accept the construction
-        // when every supplied field value is a guard expression (see module
-        // doc -- conservative toward classifying as a guard test).
+        // Records. OTP's is_gexpr has a construction clause only
+        // (`{record,_,Name,Inits}`, erl_lint.erl:2978); a record *update*
+        // (`{record,_,E,Name,Inits}`) falls to the `false` fallback
+        // (erl_lint.erl:3008). Without a resolved record table the
+        // construction is accepted when every supplied field value is a
+        // guard expression (see module doc -- conservative toward
+        // classifying as a guard test).
         Expr::RecordIndex { .. } => true,
         Expr::RecordFieldAccess { base, .. } => is_gexpr(base),
-        Expr::Record { base, fields, .. } => {
-            base.as_ref().map(|b| is_gexpr(b)).unwrap_or(true)
-                && fields.iter().all(|fi| is_gexpr(&fi.value))
+        Expr::Record { base: None, fields, .. } => {
+            fields.iter().all(|fi| is_gexpr(&fi.value))
         }
+        Expr::Record { base: Some(_), .. } => false,
 
         // Bitstrings: each element value is a gexpr; size is `default` or gexpr.
         Expr::Bin { elements, .. } => elements
@@ -346,7 +359,7 @@ fn op_type(name: &str, arity: usize) -> Option<OpType> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::erl_ast::Anno;
+    use crate::erl_ast::{Anno, RecordFieldInit};
     use erly_symbols::Atom;
 
     fn atom(s: &str) -> Expr {
@@ -587,5 +600,61 @@ mod tests {
             anno: Anno::new(1),
         };
         assert!(!is_guard_test(&block));
+    }
+
+    #[test]
+    fn remote_is_record_2_with_atom_record_name_is_a_guard_test() {
+        let call = remote_call("erlang", "is_record", vec![var("X"), atom("rec")]);
+        assert!(is_guard_test(&call));
+    }
+
+    #[test]
+    fn remote_is_record_2_with_variable_record_name_is_not_a_guard_test() {
+        // OTP rewrites `erlang:is_record/2` to the local form before the
+        // literal-record-name rule applies (erl_lint:is_guard_test2), so
+        // the remote spelling obeys the same rule.
+        let call = remote_call("erlang", "is_record", vec![var("X"), var("Name")]);
+        assert!(!is_guard_test(&call));
+    }
+
+    #[test]
+    fn record_construction_with_guard_expr_fields_is_a_guard_test() {
+        let rec = Expr::Record {
+            base: None,
+            name: crate::erl_ast::RecordName::Local {
+                name: "rec".parse::<Atom>().unwrap(),
+            },
+            fields: vec![RecordFieldInit {
+                name: crate::erl_ast::RecordFieldInitName::Named("rec"
+                    .parse::<Atom>()
+                    .unwrap()),
+                value: var("V"),
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        };
+        assert!(is_gexpr(&rec));
+    }
+
+    #[test]
+    fn record_update_is_not_a_guard_expression() {
+        // OTP's is_gexpr has no clause for a record update; it falls to
+        // the false fallback (erl_lint.erl:3008).
+        let update = Expr::Record {
+            base: Some(Box::new(var("R"))),
+            name: crate::erl_ast::RecordName::Local {
+                name: "rec".parse::<Atom>().unwrap(),
+            },
+            fields: vec![RecordFieldInit {
+                name: crate::erl_ast::RecordFieldInitName::Named("rec"
+                    .parse::<Atom>()
+                    .unwrap()),
+                value: var("V"),
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        };
+        assert!(!is_gexpr(&update));
+        assert!(!is_guard_test(&update));
     }
 }

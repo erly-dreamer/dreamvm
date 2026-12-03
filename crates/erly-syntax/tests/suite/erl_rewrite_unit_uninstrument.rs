@@ -464,3 +464,49 @@ fn round_trip_receive_after_every_branch() {
         "Uninstrument(Instrument(m)) must equal original for receive-after (EveryBranch)"
     );
 }
+
+#[test]
+fn round_trip_branch_nested_in_expression_positions() {
+    // EveryBranch instruments a branch node nested in ANY expression
+    // position (the forward walker is exhaustive). The inverse must
+    // mirror that descent: a case inside a match RHS, a tuple element,
+    // and a call argument all round-trip to the original tree.
+    let inner_case = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(1),
+        }),
+        clauses: vec![Clause {
+            patterns: vec![atom_expr("ok")],
+            guards: vec![],
+            body: vec![atom_expr("done")],
+            anno: Anno::new(1),
+        }],
+        anno: Anno::new(1),
+    };
+    let original = simple_module(vec![Expr::Match {
+        pattern: Box::new(Expr::Var {
+            name: "Y".parse::<Atom>().unwrap(),
+            anno: Anno::new(1),
+        }),
+        expr: Box::new(Expr::Tuple {
+            elements: vec![
+                inner_case.clone(),
+                Expr::Call {
+                    callee: Box::new(atom_expr("g")),
+                    args: vec![inner_case],
+                    anno: Anno::new(1),
+                },
+            ],
+            anno: Anno::new(1),
+        }),
+        anno: Anno::new(1),
+    }]);
+
+    let restored = instrument_uninstrument(original.clone());
+    assert_eq!(
+        first_body(&restored),
+        first_body(&original),
+        "deep round trip must restore the original tree exactly"
+    );
+}

@@ -330,7 +330,21 @@ fn collect_vars_in_expr(expr: &Expr, vars: &mut HashSet<Atom>) {
             collect_vars_in_expr(name, vars);
             collect_vars_in_expr(arity, vars);
         }
-        Expr::LambdaFun { clauses, .. } | Expr::NamedFun { clauses, .. } => {
+        Expr::LambdaFun { clauses, .. } => {
+            for c in clauses {
+                collect_vars_in_exprs(&c.patterns, vars);
+                for g in &c.guards {
+                    collect_vars_in_exprs(g, vars);
+                }
+                collect_vars_in_exprs(&c.body, vars);
+            }
+        }
+        Expr::NamedFun {
+            name, clauses, ..
+        } => {
+            // The binder itself is a binding: an aux var must not collide
+            // with a named fun's self-reference name.
+            vars.insert(name.clone());
             for c in clauses {
                 collect_vars_in_exprs(&c.patterns, vars);
                 for g in &c.guards {

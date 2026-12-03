@@ -249,14 +249,56 @@ fn aux_var_avoids_collision() {
     let body = first_body(&result);
     match &body[0] {
         Expr::Case { clauses, .. } => {
-            // The third clause's pattern must NOT be named Cov1.
-            if let Expr::Var { name, .. } = &clauses[2].patterns[0] {
-                assert_ne!(
-                    name.as_str(),
-                    "Cov1",
-                    "synthetic var must not collide with existing Cov1"
+            // The third clause's pattern IS the synthetic var (a catch-all
+            // for the case subject); require it rather than skipping a
+            // non-variable shape.
+            let Expr::Var { name, .. } = &clauses[2].patterns[0] else {
+                panic!(
+                    "third clause pattern must be the synthetic var, got {:?}",
+                    clauses[2].patterns[0]
                 );
-            }
+            };
+            assert_ne!(
+                name.as_str(),
+                "Cov1",
+                "synthetic var must not collide with existing Cov1"
+            );
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}
+
+#[test]
+fn aux_var_avoids_named_fun_binder() {
+    // A named fun self-referencing Cov1 must reserve that name: the
+    // synthetic var becomes Cov2, otherwise the desugared switch's
+    // subject would shadow the fun's self-reference.
+    let named_fun = Expr::NamedFun {
+        name: "Cov1".parse::<Atom>().unwrap(),
+        clauses: vec![Clause {
+            patterns: vec![],
+            guards: vec![],
+            body: vec![atom("ok")],
+            anno: Anno::new(1),
+        }],
+        anno: Anno::new(1),
+    };
+    let module = simple_module(vec![binop(BinOpKind::AndAlso, named_fun, atom("true"))]);
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+    let body = first_body(&result);
+    match &body[0] {
+        Expr::Case { clauses, .. } => {
+            let Expr::Var { name, .. } = &clauses[2].patterns[0] else {
+                panic!(
+                    "third clause pattern must be the synthetic var, got {:?}",
+                    clauses[2].patterns[0]
+                );
+            };
+            assert_ne!(
+                name.as_str(),
+                "Cov1",
+                "synthetic var must not collide with the named fun binder"
+            );
         }
         other => panic!("expected Case, got {other:?}"),
     }

@@ -290,9 +290,155 @@ impl Uninstrument {
                     anno,
                 })
             }
+            // Expression-valued children: the forward walkers
+            // (`walk_expr_bottom_up`, `instrument_expr_every_line`) descend
+            // into every position an expression can occupy, so a branch node
+            // nested in a match RHS, tuple, list, map, bitstring, record,
+            // operand, or call argument is instrumented and must be mirrored
+            // here or leftover bumps survive the round trip.
+            Expr::Match { pattern, expr, anno } => Ok(Expr::Match {
+                pattern,
+                expr: Box::new(self.uninstrument_expr(*expr, func)?),
+                anno,
+            }),
+            Expr::Tuple { elements, anno } => Ok(Expr::Tuple {
+                elements: elements
+                    .into_iter()
+                    .map(|e| self.uninstrument_expr(e, func))
+                    .collect::<Result<Vec<_>, _>>()?,
+                anno,
+            }),
+            Expr::Cons { head, tail, anno } => Ok(Expr::Cons {
+                head: Box::new(self.uninstrument_expr(*head, func)?),
+                tail: Box::new(self.uninstrument_expr(*tail, func)?),
+                anno,
+            }),
+            Expr::Map { entries, anno } => Ok(Expr::Map {
+                entries: self.uninstrument_map_entries(entries, func)?,
+                anno,
+            }),
+            Expr::MapUpdate { base, entries, anno } => Ok(Expr::MapUpdate {
+                base: Box::new(self.uninstrument_expr(*base, func)?),
+                entries: self.uninstrument_map_entries(entries, func)?,
+                anno,
+            }),
+            Expr::Bin { elements, anno } => Ok(Expr::Bin {
+                elements: elements
+                    .into_iter()
+                    .map(|mut el| {
+                        el.value = Box::new(self.uninstrument_expr(*el.value, func)?);
+                        if let Some(size) = el.size.take() {
+                            el.size = Some(Box::new(self.uninstrument_expr(*size, func)?));
+                        }
+                        Ok(el)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                anno,
+            }),
+            Expr::Record {
+                base,
+                name,
+                fields,
+                anno,
+            } => Ok(Expr::Record {
+                base: base
+                    .map(|b| self.uninstrument_expr(*b, func))
+                    .transpose()?
+                    .map(Box::new),
+                name,
+                fields: fields
+                    .into_iter()
+                    .map(|mut fi| {
+                        fi.value = self.uninstrument_expr(fi.value, func)?;
+                        Ok(fi)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                anno,
+            }),
+            Expr::RecordFieldAccess {
+                base,
+                name,
+                field,
+                anno,
+            } => Ok(Expr::RecordFieldAccess {
+                base: Box::new(self.uninstrument_expr(*base, func)?),
+                name,
+                field,
+                anno,
+            }),
+            Expr::Call { callee, args, anno } => Ok(Expr::Call {
+                callee: Box::new(self.uninstrument_expr(*callee, func)?),
+                args: args
+                    .into_iter()
+                    .map(|a| self.uninstrument_expr(a, func))
+                    .collect::<Result<Vec<_>, _>>()?,
+                anno,
+            }),
+            Expr::Remote {
+                module,
+                function,
+                anno,
+            } => Ok(Expr::Remote {
+                module: Box::new(self.uninstrument_expr(*module, func)?),
+                function: Box::new(self.uninstrument_expr(*function, func)?),
+                anno,
+            }),
+            Expr::LocalFun {
+                module,
+                name,
+                arity,
+                anno,
+            } => Ok(Expr::LocalFun {
+                module: module
+                    .map(|m| self.uninstrument_expr(*m, func))
+                    .transpose()?
+                    .map(Box::new),
+                name: Box::new(self.uninstrument_expr(*name, func)?),
+                arity: Box::new(self.uninstrument_expr(*arity, func)?),
+                anno,
+            }),
+            Expr::UnaryOp {
+                op,
+                operand,
+                anno,
+            } => Ok(Expr::UnaryOp {
+                op,
+                operand: Box::new(self.uninstrument_expr(*operand, func)?),
+                anno,
+            }),
+            Expr::BinOp {
+                op,
+                left,
+                right,
+                anno,
+            } => Ok(Expr::BinOp {
+                op,
+                left: Box::new(self.uninstrument_expr(*left, func)?),
+                right: Box::new(self.uninstrument_expr(*right, func)?),
+                anno,
+            }),
+            Expr::Catch { expr, anno } => Ok(Expr::Catch {
+                expr: Box::new(self.uninstrument_expr(*expr, func)?),
+                anno,
+            }),
             // Pass through all other variants unchanged.
             other => Ok(other),
         }
+    }
+
+    fn uninstrument_map_entries(
+        &self,
+        entries: Vec<crate::erl_ast::MapEntry>,
+        func: &FunctionRef,
+    ) -> Result<Vec<crate::erl_ast::MapEntry>, RewriteError> {
+        entries
+            .into_iter()
+            .map(|mut e| {
+                e.key = self.uninstrument_expr(e.key, func)?;
+                e.value = self.uninstrument_expr(e.value, func)?;
+                Ok(e)
+            })
+            .collect()
     }
 
     fn uninstrument_qualifiers(
