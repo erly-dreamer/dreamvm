@@ -9,9 +9,9 @@ use thiserror::Error;
 /// A parse failure with source position.
 ///
 /// `line` and `col` are 1-indexed character columns from the start of the
-/// input. They point to the offending token or character; when the input
-/// ends unexpectedly there is no offending token, so the position is the
-/// start of the last token in the input (1:1 for empty input). `col`
+/// input. They point to the offending token or character; for
+/// `UnexpectedEndOfInput` there is no offending token, so the position is
+/// the start of the last token in the input (1:1 for empty input). `col`
 /// counts Unicode characters, not bytes, matching OTP's `erl_scan` column
 /// semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]

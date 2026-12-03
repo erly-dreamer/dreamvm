@@ -303,7 +303,7 @@ fn error_trailing_content() {
 }
 
 /// Trailing content reports the extra content's first token, per the
-/// `ParseError` position contract -- not the top of the file.
+/// `ParseError` position contract, not the top of the file.
 #[test]
 fn error_trailing_content_positions_at_the_extra_term() {
     let err = parse_term(b"foo. bar.").unwrap_err();
@@ -319,6 +319,22 @@ fn error_trailing_content_positions_at_the_extra_term() {
 
     // Multi-line: the extra term's own line, not line 1.
     let err = parse_term(b"ok.\n{two, terms}.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::TrailingContent),
+        "expected TrailingContent, got {err:?}"
+    );
+    assert_eq!(
+        (err.line, err.col),
+        (2, 1),
+        "expected the opening brace on line 2, got {err:?}"
+    );
+}
+
+/// A malformed tail is still classified as trailing content at its first
+/// token once tokenization succeeded; the tail is not parsed further.
+#[test]
+fn error_trailing_content_does_not_parse_the_tail() {
+    let err = parse_term(b"ok.\n{").unwrap_err();
     assert!(
         matches!(err.kind, ParseErrorKind::TrailingContent),
         "expected TrailingContent, got {err:?}"

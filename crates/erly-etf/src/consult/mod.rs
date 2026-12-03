@@ -2,10 +2,12 @@
 //! into [`Term`] values.
 //!
 //! Hand the parser bytes from a `.appup`, `.rel`, `.app`, or any other
-//! file that Erlang's `file:consult/1` accepts, and get back typed
+//! file in the `file:consult/1`-acceptable subset, and get back typed
 //! [`Term`] values in the same shape the rest of the erly ecosystem
 //! uses. No conversion is needed before passing the result to a
-//! caller's `from_term` entry point.
+//! caller's `from_term` entry point. Source OTP accepts can still be
+//! rejected here by this parser's resource limits; see "Runtime stance
+//! and limitations" below.
 //!
 //! ## Quick start
 //!

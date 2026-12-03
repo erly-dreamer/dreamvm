@@ -60,7 +60,10 @@ fn parse_terms_with_encoding_scan_limit(
 
 /// Parse exactly one period-terminated Erlang term from `bytes`.
 ///
-/// Returns `ParseError` for empty input or trailing content after the period.
+/// Returns `ParseError` for empty input or trailing content after the
+/// period. Once tokenization succeeds and the first term plus its period
+/// parse, any remaining tokens are classified as trailing content at
+/// their first token, without parsing them further.
 pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError> {
     let tokens = tokenize(bytes, Some(FILE_ENCODING_SCAN_LIMIT))?;
     let mut parser = Parser::new(&tokens);
