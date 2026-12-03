@@ -1,9 +1,10 @@
 use dreamvm_test_support::otp_harness::mock_async::{
     MockAsyncAdapter, MockAsyncError, mock_peer_info, mock_rpc,
 };
-use erly_dist::{DistEvent, DistMessage, MonitorTarget, NodeDownReason};
+use erly_dist::tokio::ConnectOptions;
+use erly_dist::{DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, MonitorTarget, NodeDownReason};
 use erly_etf::Term;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use erly_inspect::cluster::tokio::{ClusterTokioClient, ClusterTokioClientError};
 
@@ -54,6 +55,31 @@ async fn close_completes_cleanly() {
 async fn set_timeout_is_callable() {
     let mut live = build_live(vec![]);
     live.set_timeout(std::time::Duration::from_secs(10));
+}
+
+/// `ClusterTokioClient::connect` validates the local identity before
+/// starting the fallible network setup: a `creation == 0` identity must
+/// surface as `ZeroCreation` even though the handshake to a nonexistent
+/// peer would also fail. Mirrors the blocking constructor's ordering.
+#[tokio::test]
+async fn connect_with_zero_creation_returns_typed_error_before_setup() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("erly@127.0.0.1").expect("valid node name"),
+        0, // creation == 0 -- invalid for distribution-tier RPC
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let peer = NodeName::parse("nonexistent@127.0.0.1").expect("valid node name");
+    let result =
+        ClusterTokioClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).await;
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("expected ZeroCreation error, but connect succeeded"),
+    };
+    assert!(
+        matches!(err, ClusterTokioClientError::ZeroCreation(_)),
+        "expected ZeroCreation before any network setup, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

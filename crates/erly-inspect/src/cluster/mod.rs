@@ -915,20 +915,23 @@ impl<'a, A: Adapter> Session<'a, A> {
                                 module,
                             }));
                         }
-                        // Success: charlist path (STRING_EXT -> List of SmallInteger,
-                        // or LIST_EXT for paths > 65535 bytes -- both decode to the
-                        // same Term::List shape).
-                        // `cover_compiled` / `preloaded` atoms are also success: the
+                        // `cover_compiled` / `preloaded` atoms are success: the
                         // module is reachable, just not backed by a file path.
-                        // Nil (empty charlist) is accepted defensively.
-                        erly_etf::Term::List { .. } | erly_etf::Term::Nil => return Ok(()),
                         erly_etf::Term::Atom(ref a)
                             if a.as_str() == "cover_compiled" || a.as_str() == "preloaded" =>
                         {
                             return Ok(());
                         }
-                        // Anything else is a wire surprise.
+                        // Every other reply follows the typed filename contract
+                        // shared with the code module (`code::parse_which_reply`):
+                        // a proper charlist of codepoint integers (including the
+                        // defensive empty charlist) is a reachable module; an
+                        // improper or non-integer list is a wire surprise, not an
+                        // availability signal.
                         other => {
+                            if crate::code::parse_which_reply(other.clone()).is_ok() {
+                                return Ok(());
+                            }
                             return Err(SessionError::BadReply {
                                 reason: ReplyParseError::UnexpectedShape {
                                     context: "code:which reply",
@@ -1072,8 +1075,13 @@ fn is_badarg_badrpc_reason(reason: &Term) -> bool {
         Term::Atom(a) => a.as_str() == "badarg",
         Term::Tuple(elems) => match elems.as_slice() {
             [Term::Atom(exit), Term::Atom(a)] => exit.as_str() == "EXIT" && a.as_str() == "badarg",
+            // Structured remote-exit shape: {'EXIT', {Reason, Stack}}. The
+            // inner tuple is a reason/stack pair; anything with a different
+            // arity is not the documented form, even when its first element
+            // happens to be the `badarg` atom.
             [Term::Atom(exit), Term::Tuple(inner_elems)] => {
                 exit.as_str() == "EXIT"
+                    && inner_elems.len() == 2
                     && matches!(
                         inner_elems.first(),
                         Some(Term::Atom(a)) if a.as_str() == "badarg"

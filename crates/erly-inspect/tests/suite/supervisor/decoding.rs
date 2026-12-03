@@ -444,6 +444,21 @@ fn count_children_unknown_extra_key_tolerated() {
 }
 
 #[test]
+fn count_children_repeated_key_keeps_first_value() {
+    // First occurrence wins per OTP's proplist lookup convention; a later
+    // row does not overwrite the decoded counter.
+    let reply = proper_list(vec![
+        count_pair("specs", 3),
+        count_pair("specs", 9),
+        count_pair("active", 2),
+        count_pair("supervisors", 1),
+        count_pair("workers", 2),
+    ]);
+    let counts = parse_count_children_reply(reply, COUNT_CHILDREN).expect("count_children");
+    assert_eq!(counts.specs, 3, "first occurrence wins");
+}
+
+#[test]
 fn count_children_missing_specs_key_is_missing_count_key() {
     // Deliberately omit `specs`.
     let reply = proper_list(vec![

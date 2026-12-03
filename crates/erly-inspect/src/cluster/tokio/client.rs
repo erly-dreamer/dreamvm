@@ -104,11 +104,14 @@ impl ClusterTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
         cookie: &str,
         options: &crate::deps::erly_erldist_tokio::ConnectOptions,
     ) -> Result<Self, ClusterTokioClientError> {
+        // Validate the local identity before starting the fallible network
+        // setup, mirroring the blocking constructor: an invalid `local` must
+        // surface as `ZeroCreation` even when the handshake would also fail.
+        let lc = LocalCaller::try_from(local).map_err(ClusterTokioClientError::ZeroCreation)?;
         let conn = crate::deps::erly_erldist_tokio::connect(local, peer, cookie, options)
             .await
             .map_err(ClusterTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(ClusterTokioClientError::ZeroCreation)?;
         let rpc = Rpc::new(lc, false);
         Ok(Self::with_adapter(conn, rpc, peer_info))
     }

@@ -379,7 +379,9 @@ fn parse_master_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
 /// Build a request for `supervisor:count_children/1`.
 ///
 /// Reply is a proplist with `specs`, `active`, `supervisors`, and
-/// `workers` counters. Unknown proplist keys are ignored.
+/// `workers` counters. Unknown proplist keys are ignored before their
+/// value is validated, and a repeated recognized counter keeps its first
+/// occurrence (OTP's proplist lookup convention).
 /// Reference: `lib/stdlib/src/supervisor.erl::count_children/1`.
 pub fn count_children(
     rpc: &mut Rpc,
@@ -414,22 +416,28 @@ fn parse_count_children(t: Term) -> Result<ChildCounts, ReplyParseError> {
     for item in expect_list(&t, "count_children reply")? {
         let elems = expect_tuple(item, 2, "count_children entry")?;
         let key = expect_atom(&elems[0], "count_children key")?;
-        let value = expect_nonneg_integer(&elems[1], "count_children value")?;
+        // Classify the key before validating the value: the request contract
+        // ignores unknown property keys, so a well-formed extension property
+        // whose value is outside the integer domain must not abort the
+        // decode. Required counters keep the numeric contract below, and the
+        // first occurrence of a counter wins (OTP's proplist lookup
+        // convention selects the first matching property).
         match key.as_str() {
-            "specs" => {
-                counts.specs = value;
+            "specs" if !seen_specs => {
+                counts.specs = expect_nonneg_integer(&elems[1], "count_children specs value")?;
                 seen_specs = true;
             }
-            "active" => {
-                counts.active = value;
+            "active" if !seen_active => {
+                counts.active = expect_nonneg_integer(&elems[1], "count_children active value")?;
                 seen_active = true;
             }
-            "supervisors" => {
-                counts.supervisors = value;
+            "supervisors" if !seen_supervisors => {
+                counts.supervisors =
+                    expect_nonneg_integer(&elems[1], "count_children supervisors value")?;
                 seen_supervisors = true;
             }
-            "workers" => {
-                counts.workers = value;
+            "workers" if !seen_workers => {
+                counts.workers = expect_nonneg_integer(&elems[1], "count_children workers value")?;
                 seen_workers = true;
             }
             _ => {}

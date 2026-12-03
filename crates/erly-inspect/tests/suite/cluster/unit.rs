@@ -966,6 +966,47 @@ fn count_children_parser_classifies_badrpc() {
     );
 }
 
+#[test]
+fn count_children_ignores_unknown_key_with_non_integer_value() {
+    // The request contract ignores unknown property keys, and that ignore
+    // happens before value validation: a well-formed extension property
+    // outside the integer value domain must not abort the decode.
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(Atom::known("kernel_sup"));
+    let (_, _, parser) =
+        erly_inspect::cluster::app::count_children(&mut rpc, root).expect("count_children");
+    let reply = make_list(vec![
+        tuple2(Term::Atom(Atom::known("specs")), int(4)),
+        tuple2(Term::Atom(Atom::known("active")), int(3)),
+        tuple2(Term::Atom(Atom::known("supervisors")), int(1)),
+        tuple2(Term::Atom(Atom::known("workers")), int(2)),
+        tuple2(Term::Atom(Atom::known("ext_prop")), Term::Atom(Atom::known("not_a_count"))),
+    ]);
+    let counts = parser.parse(reply).expect("unknown key is ignored");
+    assert_eq!(counts.specs, 4);
+    assert_eq!(counts.workers, 2);
+}
+
+#[test]
+fn count_children_repeated_counter_keeps_first_value() {
+    // A repeated recognized counter keeps its first occurrence, matching
+    // OTP's proplist lookup convention; later rows do not overwrite it.
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(Atom::known("kernel_sup"));
+    let (_, _, parser) =
+        erly_inspect::cluster::app::count_children(&mut rpc, root).expect("count_children");
+    let reply = make_list(vec![
+        tuple2(Term::Atom(Atom::known("specs")), int(4)),
+        tuple2(Term::Atom(Atom::known("specs")), int(9)),
+        tuple2(Term::Atom(Atom::known("active")), int(3)),
+        tuple2(Term::Atom(Atom::known("supervisors")), int(1)),
+        tuple2(Term::Atom(Atom::known("workers")), int(2)),
+    ]);
+    let counts = parser.parse(reply).expect("parse count_children");
+    assert_eq!(counts.specs, 4, "first occurrence wins");
+    assert_eq!(counts.active, 3);
+}
+
 // ---------------------------------------------------------------------------
 // app::application_master
 // ---------------------------------------------------------------------------
@@ -2407,7 +2448,7 @@ mod session_companion_tests {
     use erly_dist::rpc::{LocalCaller, Rpc};
     use erly_etf::Term;
     use erly_inspect::cluster::ets::EtsTableId;
-    use erly_inspect::cluster::{ClusterError, Session, SessionError};
+    use erly_inspect::cluster::{ClusterError, ReplyParseError, Session, SessionError};
     use erly_symbols::{Atom, NodeName};
     use std::time::Duration;
 
@@ -2551,6 +2592,68 @@ mod session_companion_tests {
             .expect("cover_compiled companion should be accepted");
         assert_eq!(keys.len(), 1);
         assert!(matches!(&keys[0], Term::Atom(a) if a.as_str() == "k"));
+    }
+
+    /// code:which -> a list that is not a codepoint charlist (atom
+    /// elements, non-Nil tail): NOT a filename under the typed contract
+    /// shared with `code::parse_which_reply`, so the probe surfaces
+    /// `BadReply` instead of treating any list as a location.
+    #[test]
+    fn probe_companion_rejects_non_charlist_list() {
+        let mut rpc = test_rpc();
+        let atoms_list = Term::List {
+            elements: vec![atom_term("not"), atom_term("a"), atom_term("path")],
+            tail: Box::new(Term::Nil),
+        };
+        let (mut adapter, _sent) = MockAdapter::new(vec![atoms_list]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let table = EtsTableId::Name(Atom::known("my_table"));
+        let err = session
+            .ets_first_keys(table, 10, Duration::from_secs(1))
+            .expect_err("non-charlist list must not pass the probe");
+        assert!(
+            matches!(
+                err,
+                SessionError::BadReply {
+                    reason: ReplyParseError::UnexpectedShape {
+                        context: "code:which reply",
+                        ..
+                    }
+                }
+            ),
+            "got: {err:?}"
+        );
+    }
+
+    /// code:which -> improper list (non-Nil tail): rejected under the same
+    /// typed filename contract.
+    #[test]
+    fn probe_companion_rejects_improper_list() {
+        let mut rpc = test_rpc();
+        let improper = Term::List {
+            elements: vec![Term::SmallInteger(b'/')],
+            tail: Box::new(atom_term("improper_tail")),
+        };
+        let (mut adapter, _sent) = MockAdapter::new(vec![improper]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let table = EtsTableId::Name(Atom::known("my_table"));
+        let err = session
+            .ets_first_keys(table, 10, Duration::from_secs(1))
+            .expect_err("improper list must not pass the probe");
+        assert!(
+            matches!(
+                err,
+                SessionError::BadReply {
+                    reason: ReplyParseError::UnexpectedShape {
+                        context: "code:which reply",
+                        ..
+                    }
+                }
+            ),
+            "got: {err:?}"
+        );
     }
 
     /// code:which -> `{badrpc, {'EXIT', system_limit}}`: the remote `rex`
@@ -2851,7 +2954,23 @@ mod session_system_info_badrpc {
                 ),
             ),
         );
-        for second_reply in [nodedown, undef_with_badarg_in_stack] {
+        // A structured EXIT whose inner tuple does not have the documented
+        // reason/stack arity (3 elements) is not the badarg form even though
+        // its first element is the `badarg` atom: treating a field of such a
+        // reply as "absent" would fabricate a missing field.
+        let badarg_wrong_inner_arity = tuple2(
+            Term::Atom(Atom::known("badrpc")),
+            tuple2(
+                Term::Atom(Atom::known("EXIT")),
+                tuple4(
+                    Term::Atom(Atom::known("badarg")),
+                    make_list(vec![]),
+                    Term::Atom(Atom::known("extra")),
+                    Term::Atom(Atom::known("more")),
+                ),
+            ),
+        );
+        for second_reply in [nodedown, undef_with_badarg_in_stack, badarg_wrong_inner_arity] {
             let mut rpc = test_rpc();
             let replies = vec![otp_release_reply(), second_reply, schedulers_online_reply()];
             let (mut adapter, sent) = MockAdapter::new(replies);

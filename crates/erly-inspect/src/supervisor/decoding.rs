@@ -315,11 +315,15 @@ pub fn parse_count_children_reply(
                 key,
                 got: describe_term(value_term),
             })?;
+        // First occurrence wins: OTP's proplist lookup convention selects
+        // the first matching property, so a repeated counter does not
+        // overwrite the value already decoded.
         match key {
-            "specs" => specs = Some(value),
-            "active" => active = Some(value),
-            "supervisors" => supervisors = Some(value),
-            _ => workers = Some(value),
+            "specs" if specs.is_none() => specs = Some(value),
+            "active" if active.is_none() => active = Some(value),
+            "supervisors" if supervisors.is_none() => supervisors = Some(value),
+            "workers" if workers.is_none() => workers = Some(value),
+            _ => {}
         }
     }
 
