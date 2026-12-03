@@ -56,7 +56,7 @@ fn connect_tls_and_rpc_call_returns_node_name() {
     let fixtures = fixtures_dir();
     // The committed fixture set is five files; the config below names all of
     // them. A missing set is a fixture-integrity failure naming the absent
-    // files -- only an absent external OTP toolchain skips the test (handled
+    // files; only an absent external OTP toolchain skips the test (handled
     // by OtpFixture::start below).
     let required = [
         "ca.pem",

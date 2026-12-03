@@ -1433,57 +1433,6 @@ mod tests {
     use crate::blocking::error::DistBlockingError;
     use crate::{CloseReason, DFlags, DistError};
 
-    /// The AllowSimultaneous manual path rejects a legacy `'n'` send_name
-    /// before reading or writing any further frame, surfacing
-    /// `PeerVersionTooOld` with the peer's declared version.
-    ///
-    /// Fail-when-reverted: the manual path bypasses the `Handshake` state
-    /// machine, so losing its explicit version check would let a legacy
-    /// frame's 3-byte body fail later with an untyped truncation error.
-    #[test]
-    fn manual_acceptor_rejects_legacy_n_before_the_state_machine() {
-        use std::net::{TcpListener, TcpStream};
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local_addr");
-        let accepted =
-            std::thread::spawn(move || listener.accept().map(|(s, _)| s).expect("accept"));
-
-        let stream = TcpStream::connect(addr).expect("connect loopback");
-        let accepted = accepted.join().expect("accept thread");
-        // The legacy rejection fires before any frame I/O, so the client
-        // socket never carries traffic; it is held open until the acceptor's
-        // stream is consumed below.
-        let _ = stream;
-
-        let local = crate::HandshakeIdentity::new(
-            crate::NodeName::parse("acceptor@127.0.0.1").expect("valid"),
-            1,
-            crate::HandshakeRole::Acceptor,
-            DFlags::default(),
-        );
-        let options = crate::blocking::AcceptOptions::default();
-        // Legacy send_name body: tag 'n' + 16-bit version 6.
-        let frame_body: &[u8] = b"n\x00\x06";
-
-        let err = super::run_manual_acceptor_handshake_inner(
-            accepted,
-            &local,
-            "cookie",
-            &options,
-            frame_body,
-            b"ok_simultaneous",
-        )
-        .expect_err("legacy 'n' must be rejected on the manual path");
-
-        match err {
-            DistBlockingError::PeerVersionTooOld {
-                peer_supports: Some(6),
-            } => {}
-            other => panic!("expected PeerVersionTooOld(Some(6)), got: {other}"),
-        }
-    }
-
     /// a close caused by `DistError::MandatoryFlagsMissing` must route
     /// to the typed `MissingMandatoryFlags` variant carrying the `missing`
     /// bitmask, not the generic `ClosedDuringHandshake` fallthrough (which

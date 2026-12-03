@@ -2689,7 +2689,7 @@ fn into_connection_with_remainder_returns_err_when_incomplete() {
 ///
 /// The local (initiator) mask below sets `DFLAG_MANDATORY_25_DIGEST` but
 /// explicitly clears two of the individual mandatory-25 flags
-/// (`EXTENDED_REFERENCES`, `FUN_TAGS`) -- a word that only the expansion can
+/// (`EXTENDED_REFERENCES`, `FUN_TAGS`): a word that only the expansion can
 /// normalise. The peer sends those individual bits explicitly, without the
 /// digest shorthand, so peer-side expansion has no effect on them: their
 /// presence in the negotiated set can only come from expanding the LOCAL
@@ -3206,7 +3206,7 @@ fn mark_up_pending_after_feed_bytes_is_no_op() {
     // The guarded MODE, not only the state, must be unchanged: the late
     // marker must not switch the challenge_reply handling onto the up_pending
     // path. Feeding a valid challenge_reply therefore completes the handshake
-    // directly -- no WaitPending pause, no AwaitingPendingResolution.
+    // directly, with no WaitPending pause and no AwaitingPendingResolution.
     let digest = test_digest(cookie, acc_challenge);
     let events = hs.feed_bytes(&build_challenge_reply(0x1122_3344, &digest));
     assert!(
