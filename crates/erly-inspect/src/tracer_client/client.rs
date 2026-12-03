@@ -241,9 +241,12 @@ impl TracerClientBuilder {
     /// Set the TCP connect timeout.
     ///
     /// When `Some(dur)`, each address returned by [`ToSocketAddrs`] is tried
-    /// in order with [`TcpStream::connect_timeout`]. The connection attempt
-    /// fails with [`TracerError::Io`] after every address fails. `None` (the
-    /// default) falls back to [`TcpStream::connect`] and the OS-level timeout.
+    /// in order with [`TcpStream::connect_timeout`], and `dur` is the *total*
+    /// budget across all attempts: each address gets whatever remains of it,
+    /// so N unresponsive addresses cannot consume N times the configured
+    /// bound. The connection attempt fails with [`TracerError::Io`] after the
+    /// budget is exhausted or every address failed. `None` (the default)
+    /// falls back to [`TcpStream::connect`] and the OS-level timeout.
     pub fn connect_timeout(mut self, dur: Duration) -> Self {
         self.connect_timeout = Some(dur);
         self
@@ -268,9 +271,10 @@ impl TracerClientBuilder {
     /// Connect to `addr` and return a [`TracerClient`] with the configured
     /// timeouts applied.
     ///
-    /// Fails with [`TracerError::Io`] if the connection cannot be established
-    /// after trying every resolved address. When `connect_timeout` is set, its
-    /// duration applies separately to each address.
+    /// Fails with [`TracerError::Io`] if the connection cannot be
+    /// established. When `connect_timeout` is set, it bounds the whole
+    /// connect phase across every resolved address (each attempt gets the
+    /// remaining budget), not per address.
     pub fn connect<A: ToSocketAddrs>(
         self,
         addr: A,
@@ -286,16 +290,23 @@ impl TracerClientBuilder {
     }
 }
 
-/// Connect to `addr`, trying every resolved address with `timeout` applied
-/// to each attempt. Shared by the trace session setup paths, which bound
-/// the tracer-stream connect by the caller's read timeout.
+/// Connect to `addr`, trying every resolved address under one shared
+/// `timeout` budget: the first attempt gets the full budget, and each
+/// later attempt gets whatever remains, so a peer resolving to several
+/// unresponsive addresses cannot consume multiples of the configured
+/// bound.
 pub(crate) fn connect_with_timeout<A: ToSocketAddrs>(
     addr: A,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
+    let deadline = std::time::Instant::now() + timeout;
     let mut last_error = None;
     for addr in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
             Ok(stream) => return Ok(stream),
             Err(error) => last_error = Some(error),
         }

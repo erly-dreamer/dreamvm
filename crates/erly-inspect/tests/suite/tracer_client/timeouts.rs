@@ -119,3 +119,37 @@ fn read_timeout_fires_on_silent_server() {
         Some(Err(e)) => panic!("unexpected error variant: {e:?}"),
     }
 }
+
+/// The connect timeout is one shared budget across every resolved address:
+/// two unresponsive addresses must consume roughly one budget, not one
+/// budget each. Regression for the per-address timeout, which let a peer
+/// resolving to N black-holed addresses stall the connect phase N times
+/// the configured bound.
+#[test]
+fn connect_timeout_is_one_budget_across_all_addresses() {
+    let bound = Duration::from_millis(150);
+    let start = Instant::now();
+
+    let result = TracerClient::builder()
+        .connect_timeout(bound)
+        .connect(ResolvedAddrs(vec![
+            SocketAddr::from(([192, 0, 2, 1], 1234)),
+            SocketAddr::from(([192, 0, 2, 2], 1234)),
+        ]));
+
+    let elapsed = start.elapsed();
+    match result {
+        Err(TracerError::Io(_)) => {}
+        Ok(_) => panic!("expected connect to fail against black-holed addresses"),
+        Err(e) => panic!("unexpected error variant: {e:?}"),
+    }
+
+    // One budget with slack for scheduling; the per-address behavior
+    // spends the full bound on the first address and again on the second,
+    // landing well above this ceiling.
+    assert!(
+        elapsed < bound + Duration::from_millis(100),
+        "two addresses consumed {elapsed:?}; expected roughly the single \
+         {bound:?} budget",
+    );
+}

@@ -238,6 +238,11 @@ pub struct Limits {
     /// only when `max_duration` is also `None`; otherwise the remaining
     /// duration supplies the timeout. `read_timeout` MUST NOT exceed
     /// `max_duration` when both are set (see [`Limits::validate`]).
+    ///
+    /// The same value also bounds the tracer-stream TCP connect during
+    /// session setup, as one budget across every resolved address (see
+    /// `tracer_client`'s `connect_timeout`); DNS resolution of the peer
+    /// hostname stays outside that bound.
     pub read_timeout: Option<Duration>,
 }
 
