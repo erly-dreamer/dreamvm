@@ -352,6 +352,63 @@ fn continuation_preserves_more_percent_spaces_than_one_chunk() {
     assert_eq!(tag.body, format!("first\n{}continued", " ".repeat(96)));
 }
 
+#[test]
+fn empty_opening_body_retains_first_continuation_separator() {
+    // OTP's `scan_tag_2` pushes the (empty) opening line as the tag's
+    // first body line (edoc_tags.erl:184: `scan_tag_2([], ...) ->
+    // scan_tag_lines(Ss, T, [[]], ...)`), and `append_lines`
+    // (edoc_tags.erl:215-224) joins successive lines with a newline. A
+    // tag opened with an empty body therefore starts its first
+    // continuation with a newline, not glued onto the empty line.
+    let src = "%% @doc\n%% first continuation\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(tag.name, TagName::Doc);
+    // `\n` (after the retained empty opening line) + two percent spaces +
+    // the original ` first continuation`.
+    assert_eq!(tag.body, "\n   first continuation");
+}
+
+#[test]
+fn invalid_continuation_marker_closes_tag_and_drops_line() {
+    // OTP's `scan_tag_lines` closes the open tag as soon as the line
+    // begins `@`+LETTER (edoc_tags.erl:201-208), BEFORE the marker is
+    // validated; the invalid-separator catch-all (`scan_tag_2`, line 185)
+    // then drops the line entirely. `@foo.bar` must therefore close
+    // `@doc` and contribute NO body text, and the next line starts with
+    // no tag open: block-start rules, where `@_foo` IS a valid tag.
+    let src = "%% @doc the doc body\n%% @foo.bar dropped\n%% @_foo now a tag\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(
+        sec.tags.len(),
+        2,
+        "expected closed @doc plus @_foo: {sec:?}"
+    );
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+    assert_eq!(
+        sec.tags[0].body, "the doc body",
+        "the dropped line must not be appended as body text"
+    );
+    assert_eq!(sec.tags[1].name, TagName::Unknown("_foo".to_owned()));
+    assert_eq!(sec.tags[1].body, "now a tag");
+}
+
+#[test]
+fn non_otp_whitespace_before_marker_is_not_a_tag() {
+    // OTP's marker scanners skip only space and tab before looking for
+    // `@` (edoc_tags.erl:139-143,197-200); other Unicode whitespace (e.g.
+    // NBSP U+00A0) leaves the line as ordinary text, not a tag marker.
+    let src = "%%\u{00A0}@doc not a tag\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert!(
+        sections.sections.is_empty(),
+        "NBSP before the marker must not open a tag: {sections:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // probe() -- ADR 0018 format-detection entry point
 // ---------------------------------------------------------------------------

@@ -11,22 +11,24 @@ pub struct DocSections {
     pub sections: Vec<DocSection>,
 }
 
-/// A contiguous block of `%%` comment lines that contains at least one EDoc
-/// tag.
+/// A contiguous block of `%`-prefixed comment lines that contains at least
+/// one EDoc tag.
 ///
-/// The block boundaries are the first and last `%%` lines in the sequence,
-/// not the surrounding code or blank lines.
+/// Any nonzero `%` prefix is eligible (`%`, `%%`, `%%%`, ...), matching
+/// OTP's uniform `remove_percent_chars/1` handling. The block boundaries
+/// are the first and last `%`-prefixed comment lines in the sequence, not
+/// the surrounding code or blank lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocSection {
-    /// Line of the first `%%` line in this section (1-based).
+    /// Line of the first `%`-prefixed comment line in this section
+    /// (1-based).
     pub start_line: u32,
-    /// Line of the last `%%` line in this section (1-based, inclusive).
-    /// Equals `start_line` for single-line sections.
+    /// Line of the last `%`-prefixed comment line in this section
+    /// (1-based, inclusive). Equals `start_line` for single-line sections.
     pub end_line: u32,
-    /// Free-form prose preceding the first tag in the section.
-    ///
-    /// Typically the `@doc` text when written without an explicit `@doc`
-    /// marker, or the body of a single-tag-less block. Empty for sections
+    /// Prose lines preceding the first tag marker in the section,
+    /// whitespace-stripped and joined with `\n`. OTP's scanner drops these
+    /// lines; retaining them is an erly convenience. Empty for sections
     /// that start immediately with a tag marker.
     pub leading_body: String,
     /// Tags found within the section, in source order.
@@ -43,10 +45,13 @@ pub struct EdocTag {
     pub name: TagName,
     /// Raw text following the tag marker.
     ///
-    /// Leading whitespace on the first line is stripped; each continuation
-    /// line has its leading `%%` prefix and adjacent whitespace stripped.
-    /// Blank lines inside the body are preserved as empty `\n`-separated
-    /// entries. The body does NOT have a trailing newline.
+    /// The opening line keeps everything after the tag name's ONE
+    /// separator character (space, tab, or colon) verbatim, including any
+    /// further leading whitespace; an empty opening line is retained.
+    /// Each continuation line contributes its leading `%` count as that
+    /// many spaces (OTP's `remove_percent_chars/1`) followed by the rest
+    /// of the line verbatim. Lines join with `\n`; there is no trailing
+    /// newline.
     pub body: String,
     /// Source line of the `@<tag>` marker (1-based).
     pub line: u32,
