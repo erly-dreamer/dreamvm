@@ -115,7 +115,7 @@ fn is_gexpr(expr: &Expr) -> bool {
         // (`{record,_,E,Name,Inits}`) falls to the `false` fallback
         // (erl_lint.erl:3008). Without a resolved record table the
         // construction is accepted when every supplied field value is a
-        // guard expression (see module doc -- conservative toward
+        // guard expression (see the module doc; conservative toward
         // classifying as a guard test).
         Expr::RecordIndex { .. } => true,
         Expr::RecordFieldAccess { base, .. } => is_gexpr(base),

@@ -1890,14 +1890,15 @@ binop_test!(binop_eq, "==", BinOpKind::Eq);
 
 #[test]
 fn record_init_rejects_wrong_nested_tag() {
-    // {record, 1, r, [{map_field_assoc, 1, k, v}]}: an arity-4 tuple
-    // with the wrong discriminator must be rejected, not silently
-    // decoded as a record-field initializer.
+    // {record, 1, r, [{map_field_assoc, 1, {atom,1,k}, {atom,1,v}}]}: a
+    // payload valid for its own tag must be rejected at the record-field
+    // boundary, not silently decoded as a record-field initializer. The
+    // pre-fix reader accepted exactly this term as a field named k.
     let field = tuple(vec![
         term_atom("map_field_assoc"),
         small_int(1),
-        term_atom("k"),
-        term_atom("v"),
+        tuple(vec![term_atom("atom"), small_int(1), term_atom("k")]),
+        tuple(vec![term_atom("atom"), small_int(1), term_atom("v")]),
     ]);
     let term = tuple(vec![
         term_atom("record"),

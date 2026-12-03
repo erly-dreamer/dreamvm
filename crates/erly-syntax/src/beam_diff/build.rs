@@ -616,7 +616,7 @@ mod behaviour_value_tests {
 
     #[test]
     fn empty_behaviour_list_is_accepted() {
-        // `[]` is `Term::Nil`, a proper list with no elements -- not
+        // `[]` is `Term::Nil`, a proper list with no elements, not
         // wire-shape drift.
         let attrs = vec![(Atom::known("behaviour"), Term::Nil)];
         let got = extract_behaviours(&attrs).expect("empty behaviour list decodes");
