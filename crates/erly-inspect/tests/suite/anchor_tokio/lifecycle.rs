@@ -1,14 +1,17 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use dreamvm_test_support::otp_harness::mock::{atom_term, charlist, mock_rpc, ok_reply};
+use dreamvm_test_support::otp_harness::mock::{
+    atom_term, charlist, extract_alias, mock_rpc, ok_reply,
+};
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
 use erly_beam::companion::COMPANION_PROTOCOL_VSN;
-use erly_dist::DistMessage;
+use erly_dist::{AsyncAdapter, DistEvent, DistMessage, EnqueueError};
 use erly_etf::Term;
 use erly_inspect::anchor::tokio::{AnchorTokioClientError, AsyncAnchorClient, CleanupAction};
-use erly_symbols::{Atom, NodeName, Pid};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 const TIMEOUT: Duration = Duration::from_millis(500);
 /// `cleanup_now` rejects timeouts shorter than the companion's
@@ -395,6 +398,111 @@ async fn install_adapter_error_surfaces_as_node_down_not_adapter() {
     );
 }
 
+/// Adapter that delivers the scripted replies, then panics from `poll`
+/// only once the `install_anchor` request has actually been sent. The
+/// shared `panic_after_n_replies` mock panics on reply count, which can
+/// fire before the client submits the third request -- that fixture's
+/// orphan projection then covers a request that never reached the wire.
+struct PanicAfterInstallSentAdapter {
+    sent: Arc<Mutex<Vec<DistMessage>>>,
+    pending_alias: Option<(Ref, Pid)>,
+    replies: VecDeque<Term>,
+    replies_delivered: usize,
+    install_anchor_sent: bool,
+}
+
+#[derive(Debug)]
+struct PanicAdapterError(&'static str);
+impl std::fmt::Display for PanicAdapterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "panic-adapter: {}", self.0)
+    }
+}
+impl std::error::Error for PanicAdapterError {}
+
+fn is_install_anchor_send(msg: &DistMessage) -> bool {
+    let DistMessage::RegSend { message, .. } = msg else {
+        return false;
+    };
+    let Term::Tuple(envelope) = message else {
+        return false;
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        return false;
+    };
+    request.len() >= 3
+        && matches!(&request[1], Term::Atom(m) if m.as_str() == "erly_companion")
+        && matches!(&request[2], Term::Atom(f) if f.as_str() == "install_anchor")
+}
+
+impl AsyncAdapter for PanicAfterInstallSentAdapter {
+    type Error = PanicAdapterError;
+
+    async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+        if let Some(alias) = extract_alias(&msg) {
+            self.pending_alias = Some(alias);
+        }
+        if is_install_anchor_send(&msg) {
+            self.install_anchor_sent = true;
+        }
+        self.sent.lock().unwrap().push(msg);
+        Ok(())
+    }
+
+    fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+        if let Some(alias) = extract_alias(&msg) {
+            self.pending_alias = Some(alias);
+        }
+        if is_install_anchor_send(&msg) {
+            self.install_anchor_sent = true;
+        }
+        self.sent.lock().unwrap().push(msg);
+        Ok(())
+    }
+
+    fn try_flush(&mut self) -> Result<usize, Self::Error> {
+        Ok(0)
+    }
+
+    fn pending_write_bytes(&self) -> usize {
+        0
+    }
+
+    async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+        if self.replies_delivered < self.replies.len() {
+            // Do not consume a reply without a matching alias: a poll that
+            // races the client's next send must keep the reply queued.
+            let Some((alias, from)) = self.pending_alias.take() else {
+                tokio::task::yield_now().await;
+                return Ok(vec![]);
+            };
+            let reply = self.replies[self.replies_delivered].clone();
+            self.replies_delivered += 1;
+            let tag = Term::List {
+                elements: vec![Term::Atom(Atom::known("alias"))],
+                tail: Box::new(Term::Reference(alias.clone())),
+            };
+            return Ok(vec![DistEvent::Message(Box::new(DistMessage::AliasSend {
+                from,
+                alias,
+                message: Term::Tuple(vec![tag, reply]),
+                trace_token: None,
+            }))]);
+        }
+        if !self.install_anchor_sent {
+            // The client has not submitted the install_anchor request yet:
+            // yield so the driver task can make progress, then re-check.
+            tokio::task::yield_now().await;
+            return Ok(vec![]);
+        }
+        panic!("mock poll panic after install_anchor submission");
+    }
+
+    fn negotiated_flags(&self) -> erly_dist::DFlags {
+        erly_dist::DFlags::default()
+    }
+}
+
 /// Mid-install driver panic surfaces as `DriverGone`, not an orphan claim.
 ///
 /// Scenario: system_info + version replies arrive normally; before the
@@ -413,13 +521,20 @@ async fn install_driver_panic_mid_install_surfaces_driver_gone() {
     //   1. erlang:system_info(otp_release)
     //   2. erly_companion:version
     //   3. erly_companion:install_anchor
-    // panic_after_n_replies(2, _) delivers the first two replies, then the
-    // next poll() (which would deliver the install_anchor reply) panics.
-    let replies = vec![
-        charlist("27"),
-        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
-    ];
-    let (adapter, sent) = MockAsyncAdapter::panic_after_n_replies(2, replies);
+    // The adapter delivers the first two replies, then panics on the next
+    // poll -- but only after install_anchor has reached the wire, so the
+    // orphan projection covers a request that was actually submitted.
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let adapter = PanicAfterInstallSentAdapter {
+        sent: sent.clone(),
+        pending_alias: None,
+        replies: VecDeque::from(vec![
+            charlist("27"),
+            Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ]),
+        replies_delivered: 0,
+        install_anchor_sent: false,
+    };
     let mut client = AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
 
