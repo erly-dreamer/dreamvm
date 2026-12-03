@@ -122,10 +122,12 @@ pub fn prime_2039_hash(name_bytes: &[u8]) -> usize {
 /// Tracks the outbound cache (atoms we have taught the peer) and the inbound
 /// cache (atoms the peer has taught us) independently, matching the
 /// `erts_atom_cache`'s `out_arr` / `in_arr` layout in `external.h:102-107`.
-/// Also owns reusable per-message `tix` and scratch tables so steady-state
-/// header and body packing of flat (non-nested) terms allocates nothing per
-/// message; the explicit parent stacks that walk nested terms still push one
-/// frame per nesting level onto a growable `Vec`.
+/// Also owns reusable per-message `tix` and scratch tables: those buffers
+/// are cleared and reused across messages rather than reallocated. Two
+/// things still grow per message: the explicit parent stacks that walk
+/// nested terms push one frame per nesting level onto a growable `Vec`, and
+/// the caller's output `Vec` grows with the encoded message regardless of
+/// nesting.
 #[derive(Debug)]
 pub struct AtomCache {
     /// Inbound table: index = cache slot, value = atom the peer taught us.
@@ -377,10 +379,12 @@ pub struct AtomCacheStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtomCacheError {
     /// The decoder ran out of bytes before finishing a distribution header
-    /// or per-ref entry.  `position` is the byte offset (from the start of
-    /// the header slice handed to `decode_dist_header_into`, i.e. the
-    /// bytes immediately after the `'D'` tag) where the short read began;
-    /// `needed` is how many additional bytes were required at that point.
+    /// or per-ref entry.  `position` is the byte offset from the start of
+    /// the decoded header slice, which begins at the `NumberOfAtomCacheRefs`
+    /// count byte immediately after the `'D'` tag; on a fragmented message
+    /// the header travels on the first fragment, so the slice is that
+    /// fragment's payload after the fragment frame.  `needed` is how many
+    /// additional bytes were required at that point.
     Truncated {
         /// Byte offset where the short read began.
         position: usize,
@@ -498,8 +502,10 @@ pub fn encode_dist_header_into(
 }
 
 /// Encode `control_tuple` and optional `payload` (preceded by a `'D'`
-/// distribution header) into `out` using `cache`'s reusable `tix` and scratch
-/// tables with zero per-message heap collection allocations.
+/// distribution header) into `out`.  `cache`'s `tix` and scratch tables are
+/// reused across messages, cleared and refilled per encode; the explicit
+/// parent stacks that walk nested terms and the `out` buffer itself still
+/// grow with the message's size and nesting.
 ///
 /// New outbound atoms are *staged*, not taught: the caller commits with
 /// [`AtomCache::commit_pending_outbound`] once the completed frame has
@@ -2048,18 +2054,63 @@ mod tests {
         assert_eq!(atoms, vec![node, module, function, free]);
 
         let encoded = encode_term_with_refs(&term, &atoms);
-        // Structural proof, not a byte scan: a plain decoder has no
-        // ATOM_CACHE_REF tag, so it must reject the encoding; the
-        // cache-resolving decoder must fail without table entries to
-        // resolve and reproduce the term from the full table.
-        assert!(
-            erly_etf::decode_term(&encoded).is_err(),
-            "encoding must contain ATOM_CACHE_REF tags, which plain ETF decoding rejects"
-        );
-        assert!(
-            erly_etf::decode_term_resolving_cache_refs(&encoded, &[]).is_err(),
-            "cache refs must require the translation table to resolve"
-        );
+        // Assert the cache tag and index at all eight atom positions:
+        // Pid node, Port node, Reference node, Export module, Export
+        // function, NewFun module, NewFun pid node, and the free variable.
+        // Each atom field must encode as the two bytes [82, tix]; a walk to
+        // the exact end also proves no atom was left encoded in full.
+        fn expect_cache_ref(encoded: &[u8], cursor: &mut usize, expected_tix: u8, what: &str) {
+            assert_eq!(
+                &encoded[*cursor..*cursor + 2],
+                &[82u8, expected_tix],
+                "{what}: expected an ATOM_CACHE_REF with tix {expected_tix}"
+            );
+            *cursor += 2;
+        }
+        assert_eq!(&encoded[..2], &[104, 5], "SMALL_TUPLE_EXT with arity 5");
+        let mut cur = 2;
+
+        // Pid: NEW_PID_EXT + node ref + id/serial/creation.
+        assert_eq!(encoded[cur], 88, "NEW_PID_EXT");
+        cur += 1;
+        expect_cache_ref(&encoded, &mut cur, 0, "Pid node");
+        cur += 12;
+
+        // Port: V4_PORT_EXT + node ref + u64 id/creation.
+        assert_eq!(encoded[cur], 120, "V4_PORT_EXT");
+        cur += 1;
+        expect_cache_ref(&encoded, &mut cur, 0, "Port node");
+        cur += 12;
+
+        // Reference: NEWER_REFERENCE_EXT + u16 count + node ref + creation
+        // + two u32 ids.
+        assert_eq!(encoded[cur], 90, "NEWER_REFERENCE_EXT");
+        assert_eq!(&encoded[cur + 1..cur + 3], &[0, 2], "two reference ids");
+        cur += 3;
+        expect_cache_ref(&encoded, &mut cur, 0, "Reference node");
+        cur += 12;
+
+        // Export: EXPORT_EXT + module ref + function ref + arity.
+        assert_eq!(encoded[cur], 113, "EXPORT_EXT");
+        cur += 1;
+        expect_cache_ref(&encoded, &mut cur, 1, "Export module");
+        expect_cache_ref(&encoded, &mut cur, 2, "Export function");
+        cur += 2;
+
+        // NewFun: NEW_FUN_EXT + u32 size + arity + 16-byte uniq + u32 index
+        // + u32 num_free + module ref + old_index + old_uniq + pid + bare
+        // free variables.
+        assert_eq!(encoded[cur], 112, "NEW_FUN_EXT");
+        cur += 1 + 4 + 1 + 16 + 4 + 4;
+        expect_cache_ref(&encoded, &mut cur, 1, "NewFun module");
+        cur += 2; // old_index 9 as SMALL_INTEGER_EXT
+        cur += 5; // old_uniq -1 as INTEGER_EXT (tag + four payload bytes)
+        assert_eq!(encoded[cur], 88, "NEW_PID_EXT for the fun pid");
+        cur += 1;
+        expect_cache_ref(&encoded, &mut cur, 0, "NewFun pid node");
+        cur += 12;
+        expect_cache_ref(&encoded, &mut cur, 3, "NewFun free variable");
+        assert_eq!(cur, encoded.len(), "walk must cover the full encoding");
 
         let (decoded, rest) = erly_etf::decode_term_resolving_cache_refs(&encoded, &atoms).unwrap();
         assert!(rest.is_empty());
