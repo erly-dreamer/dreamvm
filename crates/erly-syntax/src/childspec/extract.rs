@@ -44,8 +44,9 @@ use crate::childspec::types::{
     SupervisorChildSpecs,
 };
 use crate::core_erlang::{
-    CCase, CClause, CCons, CLet, CLiteral, CMap, CMapPair, CSeq, CTuple, CValues, CVar, Cerl,
-    FunctionName, Module, VarName,
+    CApply, CBinary, CBitstr, CCall, CCase, CCatch, CClause, CCons, CFun, CLet, CLetrec, CLiteral,
+    CMap, CMapPair, CPrimop, CReceive, CRecord, CRecordPair, CSeq, CTry, CTuple, CValues, CVar,
+    Cerl, FunctionName, Module, VarName,
 };
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -1074,16 +1075,32 @@ const MAX_DEEP_RESOLVE_DEPTH: usize = 128;
 /// Core Erlang is SSA: every free variable of a `c_let` right-hand side
 /// is bound before the binding, so resolving eagerly gives each stored
 /// value its lexical meaning and a later rebinding of the same name
-/// cannot be read through it. Cons, tuple, and values spines are
-/// substituted element-wise; deeper shapes are returned verbatim.
+/// cannot be read through it. Every node kind is substituted, including
+/// arm families: a case bound to a name keeps the values its clause
+/// bodies referenced at the binding, and clause patterns, `c_fun`
+/// parameters, and `c_try` binder lists mask the names they bind so an
+/// inner shadowing binder is not substituted away. Nested `c_let`
+/// bindings resolve their argument in the enclosing scope and extend the
+/// mask over their own binders.
+///
 /// Alias chains are followed with a seen-set, so a hand-assembled cycle
-/// terminates and leaves the variable in place.
+/// terminates and leaves the variable in place; `depth` bounds the walk
+/// for hand-assembled inputs.
 fn resolve_deep(env: &Env, node: &Cerl, depth: usize) -> Cerl {
+    resolve_deep_masked(env, &HashSet::new(), node, depth)
+}
+
+fn resolve_deep_masked(env: &Env, mask: &HashSet<VarName>, node: &Cerl, depth: usize) -> Cerl {
     if depth >= MAX_DEEP_RESOLVE_DEPTH {
         return node.clone();
     }
     match node {
         Cerl::Var(var) => {
+            if mask.contains(&var.name) {
+                // An enclosing binder in the copied value shadows the
+                // environment; the reference stays as written.
+                return node.clone();
+            }
             let mut seen = HashSet::new();
             seen.insert(var.name.clone());
             let mut current = env.get(&var.name).cloned();
@@ -1097,17 +1114,137 @@ fn resolve_deep(env: &Env, node: &Cerl, depth: usize) -> Cerl {
             }
             node.clone()
         }
+        // Arm families and binders.
+        Cerl::Case(c) => Cerl::Case(CCase {
+            anno: c.anno.clone(),
+            arg: Box::new(resolve_deep_masked(env, mask, &c.arg, depth + 1)),
+            clauses: c
+                .clauses
+                .iter()
+                .map(|cl| resolve_clause_deep(env, mask, cl, depth + 1))
+                .collect(),
+        }),
+        Cerl::Receive(r) => Cerl::Receive(CReceive {
+            anno: r.anno.clone(),
+            clauses: r
+                .clauses
+                .iter()
+                .map(|cl| resolve_clause_deep(env, mask, cl, depth + 1))
+                .collect(),
+            timeout: Box::new(resolve_deep_masked(env, mask, &r.timeout, depth + 1)),
+            action: Box::new(resolve_deep_masked(env, mask, &r.action, depth + 1)),
+        }),
+        Cerl::Try(t) => {
+            let mut body_mask = mask.clone();
+            mask_cerl_vars(&t.vars, &mut body_mask);
+            let mut handler_mask = mask.clone();
+            mask_cerl_vars(&t.evars, &mut handler_mask);
+            Cerl::Try(CTry {
+                anno: t.anno.clone(),
+                arg: Box::new(resolve_deep_masked(env, mask, &t.arg, depth + 1)),
+                vars: t.vars.clone(),
+                body: Box::new(resolve_deep_masked(env, &body_mask, &t.body, depth + 1)),
+                evars: t.evars.clone(),
+                handler: Box::new(resolve_deep_masked(
+                    env,
+                    &handler_mask,
+                    &t.handler,
+                    depth + 1,
+                )),
+            })
+        }
+        Cerl::Fun(f) => {
+            let mut body_mask = mask.clone();
+            mask_cerl_vars(&f.vars, &mut body_mask);
+            Cerl::Fun(CFun {
+                anno: f.anno.clone(),
+                vars: f.vars.clone(),
+                body: Box::new(resolve_deep_masked(env, &body_mask, &f.body, depth + 1)),
+            })
+        }
+        Cerl::Let(l) => {
+            let arg = resolve_deep_masked(env, mask, &l.arg, depth + 1);
+            let mut body_mask = mask.clone();
+            mask_cerl_vars(&l.vars, &mut body_mask);
+            Cerl::Let(CLet {
+                anno: l.anno.clone(),
+                vars: l.vars.clone(),
+                arg: Box::new(arg),
+                body: Box::new(resolve_deep_masked(env, &body_mask, &l.body, depth + 1)),
+            })
+        }
+        Cerl::Letrec(lr) => {
+            let mut def_mask = mask.clone();
+            for (name, _) in &lr.defs {
+                if let Cerl::Var(CVar { name, .. }) = name {
+                    def_mask.insert(name.clone());
+                }
+            }
+            let defs = lr
+                .defs
+                .iter()
+                .map(|(name, fun)| {
+                    (
+                        name.clone(),
+                        resolve_deep_masked(env, &def_mask, fun, depth + 1),
+                    )
+                })
+                .collect();
+            Cerl::Letrec(CLetrec {
+                anno: lr.anno.clone(),
+                defs,
+                body: Box::new(resolve_deep_masked(env, &def_mask, &lr.body, depth + 1)),
+            })
+        }
+        Cerl::Seq(seq) => Cerl::Seq(CSeq {
+            anno: seq.anno.clone(),
+            arg: Box::new(resolve_deep_masked(env, mask, &seq.arg, depth + 1)),
+            body: Box::new(resolve_deep_masked(env, mask, &seq.body, depth + 1)),
+        }),
+        Cerl::Catch(c) => Cerl::Catch(CCatch {
+            anno: c.anno.clone(),
+            body: Box::new(resolve_deep_masked(env, mask, &c.body, depth + 1)),
+        }),
+        // Expression containers.
+        Cerl::Apply(a) => Cerl::Apply(CApply {
+            anno: a.anno.clone(),
+            op: Box::new(resolve_deep_masked(env, mask, &a.op, depth + 1)),
+            args: a
+                .args
+                .iter()
+                .map(|e| resolve_deep_masked(env, mask, e, depth + 1))
+                .collect(),
+        }),
+        Cerl::Call(c) => Cerl::Call(CCall {
+            anno: c.anno.clone(),
+            module: Box::new(resolve_deep_masked(env, mask, &c.module, depth + 1)),
+            name: Box::new(resolve_deep_masked(env, mask, &c.name, depth + 1)),
+            args: c
+                .args
+                .iter()
+                .map(|e| resolve_deep_masked(env, mask, e, depth + 1))
+                .collect(),
+        }),
+        Cerl::Primop(p) => Cerl::Primop(CPrimop {
+            anno: p.anno.clone(),
+            name: Box::new(resolve_deep_masked(env, mask, &p.name, depth + 1)),
+            args: p
+                .args
+                .iter()
+                .map(|e| resolve_deep_masked(env, mask, e, depth + 1))
+                .collect(),
+        }),
         Cerl::Cons(cons) => Cerl::Cons(CCons {
             anno: cons.anno.clone(),
-            hd: Box::new(resolve_deep(env, &cons.hd, depth + 1)),
-            tl: Box::new(resolve_deep(env, &cons.tl, depth + 1)),
+            hd: Box::new(resolve_deep_masked(env, mask, &cons.hd, depth + 1)),
+            tl: Box::new(resolve_deep_masked(env, mask, &cons.tl, depth + 1)),
         }),
         Cerl::Tuple(tuple) => Cerl::Tuple(CTuple {
             anno: tuple.anno.clone(),
             es: tuple
                 .es
                 .iter()
-                .map(|e| resolve_deep(env, e, depth + 1))
+                .map(|e| resolve_deep_masked(env, mask, e, depth + 1))
                 .collect(),
         }),
         Cerl::Values(values) => Cerl::Values(CValues {
@@ -1115,10 +1252,90 @@ fn resolve_deep(env: &Env, node: &Cerl, depth: usize) -> Cerl {
             es: values
                 .es
                 .iter()
-                .map(|e| resolve_deep(env, e, depth + 1))
+                .map(|e| resolve_deep_masked(env, mask, e, depth + 1))
                 .collect(),
         }),
-        other => other.clone(),
+        Cerl::Map(m) => Cerl::Map(CMap {
+            anno: m.anno.clone(),
+            arg: Box::new(resolve_deep_masked(env, mask, &m.arg, depth + 1)),
+            es: m
+                .es
+                .iter()
+                .map(|e| resolve_deep_masked(env, mask, e, depth + 1))
+                .collect(),
+            is_pat: m.is_pat,
+        }),
+        Cerl::MapPair(p) => Cerl::MapPair(CMapPair {
+            anno: p.anno.clone(),
+            op: Box::new(resolve_deep_masked(env, mask, &p.op, depth + 1)),
+            key: Box::new(resolve_deep_masked(env, mask, &p.key, depth + 1)),
+            val: Box::new(resolve_deep_masked(env, mask, &p.val, depth + 1)),
+        }),
+        Cerl::Record(r) => Cerl::Record(CRecord {
+            anno: r.anno.clone(),
+            arg: Box::new(resolve_deep_masked(env, mask, &r.arg, depth + 1)),
+            id: Box::new(resolve_deep_masked(env, mask, &r.id, depth + 1)),
+            es: r
+                .es
+                .iter()
+                .map(|e| resolve_deep_masked(env, mask, e, depth + 1))
+                .collect(),
+        }),
+        Cerl::RecordPair(p) => Cerl::RecordPair(CRecordPair {
+            anno: p.anno.clone(),
+            key: Box::new(resolve_deep_masked(env, mask, &p.key, depth + 1)),
+            val: Box::new(resolve_deep_masked(env, mask, &p.val, depth + 1)),
+        }),
+        Cerl::Binary(b) => Cerl::Binary(CBinary {
+            anno: b.anno.clone(),
+            segments: b
+                .segments
+                .iter()
+                .map(|seg| CBitstr {
+                    anno: seg.anno.clone(),
+                    val: Box::new(resolve_deep_masked(env, mask, &seg.val, depth + 1)),
+                    size: Box::new(resolve_deep_masked(env, mask, &seg.size, depth + 1)),
+                    unit: Box::new(resolve_deep_masked(env, mask, &seg.unit, depth + 1)),
+                    type_: Box::new(resolve_deep_masked(env, mask, &seg.type_, depth + 1)),
+                    flags: Box::new(resolve_deep_masked(env, mask, &seg.flags, depth + 1)),
+                })
+                .collect(),
+        }),
+        // Pattern-position nodes carry binders, not references.
+        Cerl::Alias(_) | Cerl::Bitstr(_) | Cerl::Clause(_) => node.clone(),
+        // Leaves.
+        Cerl::Literal(_) | Cerl::Opaque(_) => node.clone(),
+    }
+}
+
+/// Resolve one `c_clause` of an arm family: patterns stay verbatim (they
+/// bind), while the guard and body resolve with the pattern-bound names
+/// masked over the enclosing scope.
+fn resolve_clause_deep(env: &Env, mask: &HashSet<VarName>, clause: &Cerl, depth: usize) -> Cerl {
+    let Cerl::Clause(c) = clause else {
+        return resolve_deep_masked(env, mask, clause, depth);
+    };
+    let mut body_mask = mask.clone();
+    let mut bound = Vec::new();
+    collect_pattern_vars(&c.pats, &mut bound);
+    for name in bound {
+        body_mask.insert(name.clone());
+    }
+    Cerl::Clause(CClause {
+        anno: c.anno.clone(),
+        pats: c.pats.clone(),
+        guard: Box::new(resolve_deep_masked(env, &body_mask, &c.guard, depth)),
+        body: Box::new(resolve_deep_masked(env, &body_mask, &c.body, depth)),
+    })
+}
+
+/// Insert every name bound by a binder list (`c_let`, `c_fun`, `c_try`)
+/// into `mask`.
+fn mask_cerl_vars(binders: &[Cerl], mask: &mut HashSet<VarName>) {
+    for binder in binders {
+        if let Cerl::Var(CVar { name, .. }) = binder {
+            mask.insert(name.clone());
+        }
     }
 }
 
@@ -2179,6 +2396,48 @@ mod tests {
             ctx.specs[0].id,
             Resolved::Known(Term::Atom(Atom::known("old"))),
             "the child list must resolve X where L was bound"
+        );
+        assert_eq!(ctx.completeness, Completeness::Complete);
+    }
+
+    #[test]
+    fn returned_case_binding_resolves_in_its_defining_scope() {
+        // let X = old in
+        //   let R = case A of P -> {ok, {#{}, [X]}} end in
+        //     let X = new in R
+        // R's binding captured X where R was bound, so the case clause
+        // body keeps the value X had there and the child stays `old`.
+        let case_node = Cerl::Case(CCase {
+            anno: Vec::new(),
+            arg: Box::new(ssa_var("A")),
+            clauses: vec![Cerl::Clause(CClause {
+                anno: Vec::new(),
+                pats: vec![ssa_var("P")],
+                guard: Box::new(lit_atom("true")),
+                body: Box::new(cerl_supervisor_return(Cerl::Cons(CCons {
+                    anno: Vec::new(),
+                    hd: Box::new(ssa_var("X")),
+                    tl: Box::new(lit_term(Term::Nil)),
+                }))),
+            })],
+        });
+        let root = let_one(
+            "X",
+            lit_term(child_map("old")),
+            let_one(
+                "R",
+                case_node,
+                let_one("X", lit_term(child_map("new")), ssa_var("R")),
+            ),
+        );
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&root);
+
+        assert_eq!(ctx.specs.len(), 1);
+        assert_eq!(
+            ctx.specs[0].id,
+            Resolved::Known(Term::Atom(Atom::known("old"))),
+            "the case clause body must resolve X where R was bound"
         );
         assert_eq!(ctx.completeness, Completeness::Complete);
     }
