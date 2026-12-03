@@ -114,6 +114,13 @@ fn empty_entries_writer_round_trips() {
     let bytes = print_releases(&[]);
     let reparsed = parse_releases(bytes.as_bytes()).expect("empty list parses");
     assert!(reparsed.is_empty());
+    // The empty registry uses the canonical empty-list term (`[]` = Nil),
+    // matching `libs_to_term`'s empty form.
+    assert_eq!(
+        erly_release::releases_to_term(&[]),
+        erly_etf::Term::Nil,
+        "empty registry must be Term::Nil"
+    );
 }
 
 #[test]
@@ -143,6 +150,25 @@ fn rejects_unknown_status_atom() {
     match err {
         ReleaseError::ReleasesMalformed { detail } => {
             assert!(detail.contains("status"), "detail: {detail}");
+        }
+        other => panic!("expected ReleasesMalformed, got {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_non_string_name_with_leaf_shape() {
+    // Field role and the failing leaf's actual shape are both carried.
+    let err = parse_releases(b"[{release, name, \"1\", \"14\", [], permanent}].").unwrap_err();
+    match err {
+        ReleaseError::ReleasesMalformed { detail } => {
+            assert!(
+                detail.contains("name (element 2) must be a string"),
+                "field role carried: {detail}"
+            );
+            assert!(
+                detail.contains("atom `name`"),
+                "leaf shape carried: {detail}"
+            );
         }
         other => panic!("expected ReleasesMalformed, got {other:?}"),
     }

@@ -97,8 +97,11 @@ impl ReleaseStatus {
 /// One library entry inside a release's `libs` list: `{Lib, Vsn, Dir}`.
 ///
 /// `lib` is the application atom; `vsn` its version string; `dir` the library
-/// directory as recorded on disk (relative to `$ROOT` unless the original
-/// `AppDirs` carried absolute paths -- see `create_RELEASES/4` doc).
+/// directory as recorded on disk. OTP's `check_rel_data/4`
+/// (`lib/sasl/src/release_handler.erl`) records either the release's
+/// `AppDirs`-supplied directory joined with `<Lib>-<Vsn>`, or the default
+/// library location `<Root>/lib/<Lib>-<Vsn>` (just `lib/<Lib>-<Vsn>`,
+/// relative, when `Root` is the empty string, for a relocatable registry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibEntry {
     /// The application name (the `Lib` atom).
@@ -192,9 +195,12 @@ fn parse_release_tuple(term: &Term) -> Result<ReleaseEntry, String> {
         }
         _ => return Err("tag (element 1) must be the atom 'release'".into()),
     }
-    let name = decode_string(&elems[1]).map_err(|_| "name (element 2) must be a string")?;
-    let vsn = decode_string(&elems[2]).map_err(|_| "vsn (element 3) must be a string")?;
-    let erts_vsn = decode_string(&elems[3]).map_err(|_| "erts_vsn (element 4) must be a string")?;
+    let name = decode_string(&elems[1])
+        .map_err(|shape| format!("name (element 2) must be a string, got {shape}"))?;
+    let vsn = decode_string(&elems[2])
+        .map_err(|shape| format!("vsn (element 3) must be a string, got {shape}"))?;
+    let erts_vsn = decode_string(&elems[3])
+        .map_err(|shape| format!("erts_vsn (element 4) must be a string, got {shape}"))?;
     let libs = parse_libs(&elems[4])?;
     let status = match &elems[5] {
         Term::Atom(a) => ReleaseStatus::from_atom_str(a.as_str()).ok_or_else(|| {
@@ -233,8 +239,10 @@ fn parse_lib_tuple(term: &Term) -> Result<LibEntry, String> {
         Term::Atom(a) => a.clone(),
         _ => return Err("Lib (field 1) must be an atom".into()),
     };
-    let vsn = decode_string(&elems[1]).map_err(|_| "Vsn (field 2) must be a string")?;
-    let dir = decode_string(&elems[2]).map_err(|_| "Dir (field 3) must be a string")?;
+    let vsn = decode_string(&elems[1])
+        .map_err(|shape| format!("Vsn (field 2) must be a string, got {shape}"))?;
+    let dir = decode_string(&elems[2])
+        .map_err(|shape| format!("Dir (field 3) must be a string, got {shape}"))?;
     Ok(LibEntry { lib, vsn, dir })
 }
 
@@ -246,8 +254,13 @@ fn parse_lib_tuple(term: &Term) -> Result<LibEntry, String> {
 ///
 /// The inverse of [`from_releases_term`]. Strings are emitted as Erlang
 /// charlists (`Term::List` of small integers), matching how `systools` and
-/// `release_handler` encode `.rel`/`RELEASES` string fields.
+/// `release_handler` encode `.rel`/`RELEASES` string fields. An empty
+/// registry is `Term::Nil` (`[]`), matching the empty form of the
+/// `libs` list field.
 pub fn releases_to_term(entries: &[ReleaseEntry]) -> Term {
+    if entries.is_empty() {
+        return Term::Nil;
+    }
     let elements = entries.iter().map(release_to_term).collect();
     Term::List {
         elements,
@@ -298,6 +311,13 @@ fn libs_to_term(libs: &[LibEntry]) -> Term {
 /// output -- `erly_etf::consult::print_term` is not the canonical OTP pretty-form
 /// (whitespace and charlist-vs-string rendering differ). `RELEASES` is a term
 /// file, so term-equality is the correctness bar, not byte-equality.
+///
+/// The supplied entries are encoded verbatim: unlike OTP's
+/// `write_releases/3` (`release_handler.erl`), this renderer performs no
+/// status normalization -- OTP rewrites a `current` entry to `unpacked`
+/// before writing so a restart never reads a non-running release as
+/// current. Callers who want that policy must apply it themselves; see
+/// [`ReleaseStatus::Current`].
 pub fn print_releases(entries: &[ReleaseEntry]) -> String {
     let term = releases_to_term(entries);
     let mut out = String::from("%% coding: utf-8\n");
@@ -319,10 +339,9 @@ fn string_to_charlist(s: &str) -> Term {
     if s.is_empty() {
         return Term::Nil;
     }
-    // `Chars::size_hint` reports a lower bound of `len / 4`, so `collect`
-    // reserves a quarter of what an ASCII string needs and grows from there.
-    // Every field here is a release name, version, or library path, so the
-    // byte count is the exact element count in practice.
+    // One element per Unicode scalar value. `s.len()` counts UTF-8 bytes,
+    // which is the exact element count for ASCII and an upper bound
+    // otherwise (a multi-byte scalar emits fewer elements than bytes).
     let mut elements: Vec<Term> = Vec::with_capacity(s.len());
     elements.extend(s.chars().map(|c| {
         let cp = c as u32;
