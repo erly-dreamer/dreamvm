@@ -1608,12 +1608,7 @@ fn alias_binder_must_be_a_c_var() {
 fn primop_name_must_be_an_atom_literal() {
     // {c_primop, [], {c_var, [], "foo"}, []} -- the primop name role is
     // an atom literal per cerl.erl and core_lint.
-    let primop = Term::Tuple(vec![
-        atom_term("c_primop"),
-        nil(),
-        c_var_atom("foo"),
-        nil(),
-    ]);
+    let primop = Term::Tuple(vec![atom_term("c_primop"), nil(), c_var_atom("foo"), nil()]);
     assert_bad_shape(&module_with_body("m", "f", primop), "c_primop.name");
 }
 

@@ -296,7 +296,11 @@ impl Uninstrument {
             // nested in a match RHS, tuple, list, map, bitstring, record,
             // operand, or call argument is instrumented and must be mirrored
             // here or leftover bumps survive the round trip.
-            Expr::Match { pattern, expr, anno } => Ok(Expr::Match {
+            Expr::Match {
+                pattern,
+                expr,
+                anno,
+            } => Ok(Expr::Match {
                 pattern,
                 expr: Box::new(self.uninstrument_expr(*expr, func)?),
                 anno,
@@ -317,7 +321,11 @@ impl Uninstrument {
                 entries: self.uninstrument_map_entries(entries, func)?,
                 anno,
             }),
-            Expr::MapUpdate { base, entries, anno } => Ok(Expr::MapUpdate {
+            Expr::MapUpdate {
+                base,
+                entries,
+                anno,
+            } => Ok(Expr::MapUpdate {
                 base: Box::new(self.uninstrument_expr(*base, func)?),
                 entries: self.uninstrument_map_entries(entries, func)?,
                 anno,
@@ -397,11 +405,7 @@ impl Uninstrument {
                 arity: Box::new(self.uninstrument_expr(*arity, func)?),
                 anno,
             }),
-            Expr::UnaryOp {
-                op,
-                operand,
-                anno,
-            } => Ok(Expr::UnaryOp {
+            Expr::UnaryOp { op, operand, anno } => Ok(Expr::UnaryOp {
                 op,
                 operand: Box::new(self.uninstrument_expr(*operand, func)?),
                 anno,

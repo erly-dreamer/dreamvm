@@ -295,9 +295,7 @@ impl ExtractCtx {
                             // supervisor return shape; per the published
                             // contract it is classified partial, not silently
                             // ignored.
-                            self.mark_partial(
-                                "branch does not match the supervisor return shape",
-                            );
+                            self.mark_partial("branch does not match the supervisor return shape");
                         }
                         for (name, old) in saved.into_iter().rev() {
                             restore_binding(env, name, old);

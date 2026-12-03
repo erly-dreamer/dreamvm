@@ -278,7 +278,10 @@ fn anno_rejects_zero_bigint_column() {
 fn anno_rejects_oversized_bigint_line() {
     // 2^128 - 1 does not fit i64, let alone u32; the decoder must
     // report the width error, not a wrapped line value.
-    let anno_term = list(vec![tuple(vec![term_atom("location"), bigint(vec![0xff; 16])])]);
+    let anno_term = list(vec![tuple(vec![
+        term_atom("location"),
+        bigint(vec![0xff; 16]),
+    ])]);
     match parse_form(attribute(anno_term, "module", term_atom("m"))) {
         Err(ParseError::BadIntegerWidth { context: "line" }) => {}
         other => panic!("expected BadIntegerWidth(line), got {other:?}"),
@@ -289,10 +292,15 @@ fn anno_rejects_oversized_bigint_line() {
 fn file_attribute_rejects_oversized_bigint_line() {
     // The -file line goes through the shared i64 conversion; an
     // oversized magnitude must surface as BadIntegerWidth.
-    let value = tuple(vec![Term::Binary(b"f.erl".to_vec()), bigint(vec![0xff; 16])]);
+    let value = tuple(vec![
+        Term::Binary(b"f.erl".to_vec()),
+        bigint(vec![0xff; 16]),
+    ]);
     let form_term = attribute(small_int(1), "file", value);
     match parse_form(form_term) {
-        Err(ParseError::BadIntegerWidth { context: "file_line" }) => {}
+        Err(ParseError::BadIntegerWidth {
+            context: "file_line",
+        }) => {}
         other => panic!("expected BadIntegerWidth(file_line), got {other:?}"),
     }
 }

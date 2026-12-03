@@ -72,7 +72,11 @@ pub(crate) fn expect_integer_i64(term: &Term, context: &'static str) -> Result<i
             // so the accumulation itself must detect magnitude overflow;
             // an oversized value must surface as `BadIntegerWidth`, never
             // as a silently wrapped result.
-            let significant = big.digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1);
+            let significant = big
+                .digits
+                .iter()
+                .rposition(|&d| d != 0)
+                .map_or(0, |i| i + 1);
             let mut mag: u128 = 0;
             for (i, digit) in big.digits[..significant].iter().enumerate() {
                 let shifted = u128::from(*digit)

@@ -63,7 +63,10 @@ fn decode_optional_callbacks(value: &Term, out: &mut Vec<FunRef>) {
     let mut current = value;
     loop {
         match current {
-            Term::List { elements: seg, tail } => {
+            Term::List {
+                elements: seg,
+                tail,
+            } => {
                 elements.extend(seg.iter());
                 current = tail;
             }

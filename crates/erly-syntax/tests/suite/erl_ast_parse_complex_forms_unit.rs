@@ -586,8 +586,7 @@ fn spec_name_spec_wrong_arity_error() {
     let term = attribute(anno(1), "spec", value);
     match parse_form(term) {
         Err(ParseError::WrongArity {
-            form: "spec_name",
-            ..
+            form: "spec_name", ..
         }) => {}
         other => panic!("expected WrongArity for 1-element spec name_spec, got {other:?}"),
     }

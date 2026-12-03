@@ -67,10 +67,11 @@ pub fn is_guard_test(expr: &Expr) -> bool {
             // OTP (erl_lint:is_guard_test2's remote clause), so it shares the
             // literal-record-name rule: a non-atom record name means the call
             // is an ordinary body expression, not a guard test.
-            Expr::Remote { module, function, .. }
-                if args.len() == 2
-                    && matches!(module.as_ref(), Expr::Atom { value, .. } if value.as_str() == "erlang")
-                    && matches!(function.as_ref(), Expr::Atom { value, .. } if value.as_str() == "is_record") =>
+            Expr::Remote {
+                module, function, ..
+            } if args.len() == 2
+                && matches!(module.as_ref(), Expr::Atom { value, .. } if value.as_str() == "erlang")
+                && matches!(function.as_ref(), Expr::Atom { value, .. } if value.as_str() == "is_record") =>
             {
                 matches!(&args[1], Expr::Atom { .. }) && is_gexpr_list(args)
             }
@@ -118,9 +119,9 @@ fn is_gexpr(expr: &Expr) -> bool {
         // classifying as a guard test).
         Expr::RecordIndex { .. } => true,
         Expr::RecordFieldAccess { base, .. } => is_gexpr(base),
-        Expr::Record { base: None, fields, .. } => {
-            fields.iter().all(|fi| is_gexpr(&fi.value))
-        }
+        Expr::Record {
+            base: None, fields, ..
+        } => fields.iter().all(|fi| is_gexpr(&fi.value)),
         Expr::Record { base: Some(_), .. } => false,
 
         // Bitstrings: each element value is a gexpr; size is `default` or gexpr.
@@ -625,9 +626,7 @@ mod tests {
                 name: "rec".parse::<Atom>().unwrap(),
             },
             fields: vec![RecordFieldInit {
-                name: crate::erl_ast::RecordFieldInitName::Named("rec"
-                    .parse::<Atom>()
-                    .unwrap()),
+                name: crate::erl_ast::RecordFieldInitName::Named("rec".parse::<Atom>().unwrap()),
                 value: var("V"),
                 anno: Anno::new(1),
             }],
@@ -646,9 +645,7 @@ mod tests {
                 name: "rec".parse::<Atom>().unwrap(),
             },
             fields: vec![RecordFieldInit {
-                name: crate::erl_ast::RecordFieldInitName::Named("rec"
-                    .parse::<Atom>()
-                    .unwrap()),
+                name: crate::erl_ast::RecordFieldInitName::Named("rec".parse::<Atom>().unwrap()),
                 value: var("V"),
                 anno: Anno::new(1),
             }],

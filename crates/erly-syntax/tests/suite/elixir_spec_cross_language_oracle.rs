@@ -447,11 +447,7 @@ fn exported_types_are_correct() {
         .collect();
     exported.sort();
 
-    let mut expected = vec![
-        ("plain_type", 0),
-        ("parameterised", 1),
-        ("opaque_type", 0),
-    ];
+    let mut expected = vec![("plain_type", 0), ("parameterised", 1), ("opaque_type", 0)];
     expected.sort();
 
     assert_eq!(exported, expected, "exported_types must match exactly");

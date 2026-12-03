@@ -919,7 +919,8 @@ fn decode_typedef(
 /// The `opaque` payload is `{name, type_expr, [type_vars]}`. Visibility is
 /// always `TypeVisibility::Opaque`. Returns `Err(DbgiError::UnexpectedShape)`
 /// when the payload is malformed.
-fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError> {    match &payload {
+fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError> {
+    match &payload {
         Term::Tuple(elems) if elems.len() == 3 => {
             let name = match &elems[0] {
                 Term::Atom(a) => a.clone(),
