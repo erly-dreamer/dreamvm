@@ -56,9 +56,10 @@ pub enum Identifier {
     /// An alphanumeric identifier, compared lexically.
     ///
     /// Hand-built values must satisfy the grammar [`Version::parse`]
-    /// accepts: a nonempty run of `[0-9A-Za-z-]` that is not an
-    /// all-digit canonical number. An all-digit run is semver-numeric,
-    /// so a hand-built `AlphaNumeric` carrying canonical numeric text
+    /// accepts: alphanumeric runs joined by single hyphens -- no
+    /// leading, trailing, or doubled hyphen, and not an all-digit
+    /// canonical number. An all-digit run is semver-numeric, so a
+    /// hand-built `AlphaNumeric` carrying canonical numeric text
     /// serialises to a string that reparses as
     /// [`Identifier::Numeric`] -- the wire form cannot tell the two
     /// spellings apart, and semver says the digits-only one is numeric.
