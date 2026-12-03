@@ -133,6 +133,22 @@ fn oracle_matches_every_fixture() {
                 .map(|r| (r.mfa.to_string(), (r.calls, r.time_us)))
                 .collect();
 
+            // The oracle captures the top 20 MFAs by call count. When a
+            // workload produced fewer than 20 MFAs the oracle lists every
+            // row, so our row cardinality must match exactly; the
+            // filtered-empty fixture's empty expected list is what pins
+            // "no detail rows" rather than "unchecked".
+            if oracle_proc.top_mfa_calls.len() < 20 {
+                assert_eq!(
+                    our_proc.rows().len(),
+                    oracle_proc.top_mfa_calls.len(),
+                    "{fixture} pid={}: row count mismatch (ours={} oracle={})",
+                    oracle_proc.pid,
+                    our_proc.rows().len(),
+                    oracle_proc.top_mfa_calls.len()
+                );
+            }
+
             for (mfa_str, oracle_calls, oracle_us) in &oracle_proc.top_mfa_calls {
                 let (our_calls, our_us) =
                     our_by_mfa.get(mfa_str.as_str()).copied().unwrap_or((0, 0));
