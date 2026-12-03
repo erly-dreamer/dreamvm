@@ -613,10 +613,11 @@ impl BlockingDistState {
     /// `Closed`, and returns `Err(source)` carrying the decode error; the
     /// caller maps it to the adapter-specific error type (e.g.
     /// `TlsDistBlockingError::DecodeAfterHandshake`). All non-error events are
-    /// queued internally, with ticks counted into `ticks_received` /
-    /// `TickReceived` the same way the steady-state read loop counts them.
-    /// Returns `Ok(())` when all events are accepted cleanly or `remainder`
-    /// is empty.
+    /// queued internally with the same byte, message, and tick accounting the
+    /// steady-state read loop applies (bytes into `bytes_received`, ticks into
+    /// `ticks_received` / `TickReceived`, messages into `messages_received`,
+    /// and the read / dead-peer / event clocks advanced once). Returns
+    /// `Ok(())` when all events are accepted cleanly or `remainder` is empty.
     pub fn feed_remainder(&mut self, remainder: Vec<u8>) -> Result<(), crate::DistError> {
         if remainder.is_empty() {
             return Ok(());
@@ -625,7 +626,17 @@ impl BlockingDistState {
             Some(c) => c,
             None => return Ok(()),
         };
+        // The remainder arrived on the wire, so the byte and keepalive
+        // accounting matches what the read loop would have applied to these
+        // bytes: they advance `bytes_received`, the read clock, and the
+        // dead-peer deadline.
+        let now = self.tick.clock_now();
+        self.bytes_received += remainder.len() as u64;
+        self.last_read_at = now;
+        self.not_responding_at = dead_peer_deadline(now, self.tick.net_ticktime);
+        let mut any_event = false;
         for event in conn.feed_bytes(&remainder) {
+            any_event = true;
             match event {
                 DistEvent::BadFrame { source } => {
                     self.closed_signaled = true;
@@ -637,16 +648,23 @@ impl BlockingDistState {
                 }
                 DistEvent::Tick => {
                     // Count ticks from the remainder path the same way the
-                    // main read loop does (driver.rs:743-745) so that any Tick
-                    // in event_queue is pre-counted regardless of path.
+                    // main read loop does so that any Tick in event_queue is
+                    // pre-counted regardless of path.
                     self.ticks_received += 1;
                     self.push_lifecycle(DistConnectionEvent::TickReceived);
                     self.event_queue.push_back(DistEvent::Tick);
+                }
+                DistEvent::Message(msg) => {
+                    self.messages_received += 1;
+                    self.event_queue.push_back(DistEvent::Message(msg));
                 }
                 other => {
                     self.event_queue.push_back(other);
                 }
             }
+        }
+        if any_event {
+            self.last_event_at = Some(now);
         }
         Ok(())
     }
@@ -683,14 +701,27 @@ fn maybe_hexdump_send(bytes: &[u8]) {
 /// `WouldBlock` is the normal outcome under backpressure. Callers test
 /// `buf.is_empty()` to learn whether the queue drained. `Err` is reserved for
 /// errors that are the socket's own -- a peer reset, a broken pipe, an
-/// `ETIMEDOUT` the kernel raised after exhausting retransmits.
+/// `ETIMEDOUT` the kernel raised after exhausting retransmits -- plus the
+/// terminal non-progress case: a transport that returns `Ok(0)` for a
+/// non-empty buffer has, per the [`io::Write`] contract, given no indication
+/// that retrying would ever make progress, so it is surfaced as `WriteZero`
+/// instead of being folded with the `WouldBlock` backpressure that leaves the
+/// residual queued.
 fn try_flush_write_buf<T: BlockingTransport>(
     buf: &mut BytesMut,
     transport: &mut T,
 ) -> io::Result<()> {
     while !buf.is_empty() {
         match transport.write(buf) {
-            Ok(0) => break,
+            // Terminal non-progress: unlike `WouldBlock`, nothing here says a
+            // retry would succeed. Surface it rather than silently treating a
+            // wedged writer as temporary pressure.
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "transport accepted no bytes from a non-empty write buffer",
+                ));
+            }
             Ok(n) => {
                 buf.advance(n);
             }
@@ -1332,6 +1363,26 @@ pub fn send_blocking<T: BlockingTransport>(
         state.check_backpressure();
 
         if state.write_buf.is_empty() {
+            // The plaintext queue drained. rustls's `Stream::write` returns
+            // the plaintext-accepted count and deliberately discards the
+            // underlying record-layer I/O result ("callers will learn of
+            // permanent errors on the next call", rustls 0.23 stream.rs), so
+            // a flush is required before reporting socket-write success: it
+            // drives any record bytes still inside the TLS layer onto the
+            // socket and surfaces a swallowed transport error now instead of
+            // on a later call. Plain TCP flush is a no-op. `WouldBlock` on
+            // the non-blocking socket means the record layer still holds
+            // output -- ordinary backpressure, not failure; the next poll's
+            // flush continues draining it.
+            match transport.flush() {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    reinject_pending_events(state, &mut pending_events);
+                    state.mark_closed(NodeDownReason::ConnectionClosed);
+                    return Err(DriverError::Write { source: e });
+                }
+                Ok(()) => {}
+            }
             state.note_write_drained();
             reinject_pending_events(state, &mut pending_events);
             return Ok(());
@@ -1438,7 +1489,10 @@ fn probe_identity(
 /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], user}}`
 /// `RegSend` to `rex` and polls for the matching reply within `timeout`.
 ///
-/// Returns the elapsed round-trip time on success.
+/// Returns the elapsed round-trip time on success. Success requires the
+/// correlated reply body to be exactly the clean `erlang:node/0` result --
+/// the peer's node name atom. A correctly-addressed `{badrpc, _}` (the rex
+/// worker failed) or any other body is a `HealthCheckMismatch`.
 pub fn health_check<T: BlockingTransport>(
     state: &mut BlockingDistState,
     transport: &mut T,
@@ -1462,6 +1516,15 @@ pub fn health_check<T: BlockingTransport>(
     // that would break legacy-peer reply matching at `Send { to: self_pid }`.
     let local_atom: Atom = state
         .local_node_name
+        .to_string()
+        .parse()
+        .expect("NodeName roundtrips through Atom by construction (255-codepoint cap)");
+    // The probe runs `erlang:node/0` on the peer, so a clean reply body is
+    // exactly the peer's node name atom; keep it for the reply validation
+    // below. Same round-trip invariant as `local_atom` above.
+    let peer_atom: Atom = state
+        .peer_info
+        .name
         .to_string()
         .parse()
         .expect("NodeName roundtrips through Atom by construction (255-codepoint cap)");
@@ -1576,17 +1639,21 @@ pub fn health_check<T: BlockingTransport>(
                     if let Some(reply) =
                         health_reply_term(&msg, &expected_alias, &probe_self_pid, &alias_atom_match)
                     {
-                        // rex replied to *our* probe, but with `{badrpc, Reason}`
-                        // -- the rex worker failed (system_limit on spawn,
-                        // code_server crash, node going down mid-call). The
-                        // round trip completed, but the probe did not get a
-                        // clean `erlang:node/0` result; surfacing this as health
-                        // success is the exact masquerade the alias filter was
-                        // meant to prevent. Treat it as a mismatch.
+                        // rex replied to *our* probe, but the body must still
+                        // be the clean `erlang:node/0` result: the peer's node
+                        // name atom. A `{badrpc, Reason}` means the rex worker
+                        // failed (system_limit on spawn, code_server crash,
+                        // node going down mid-call), and any other body means
+                        // the reply is not what this probe asked for. Surfacing
+                        // either as health success is the exact masquerade the
+                        // alias filter was meant to prevent. Treat both as a
+                        // mismatch.
                         let result = if crate::rpc::is_badrpc(reply).is_some() {
                             Err(DriverError::HealthCheckMismatch)
-                        } else {
+                        } else if matches!(reply, Term::Atom(node) if node == &peer_atom) {
                             Ok(start.elapsed())
+                        } else {
+                            Err(DriverError::HealthCheckMismatch)
                         };
                         // Preserve any events in the current batch that follow
                         // the probe reply, then re-inject everything in order.
@@ -1917,6 +1984,13 @@ mod tests {
         /// write fails hard with `BrokenPipe`.
         fail_after_bytes: Option<usize>,
         write_ready: bool,
+        /// Whether `flush` fails hard (models a TLS record-layer error the
+        /// transport `write` swallowed, which `send_blocking` surfaces on
+        /// its post-drain flush).
+        flush_fail: bool,
+        /// Whether `flush` reports `WouldBlock` (residual TLS record output
+        /// under backpressure, not a failure).
+        flush_would_block: bool,
         /// Pre-signaled pipe so the readiness wait immediately sees the socket as ready.
         fake_fd: FakeSocketFd,
     }
@@ -1932,6 +2006,8 @@ mod tests {
                 max_write_len: None,
                 fail_after_bytes: None,
                 write_ready: true,
+                flush_fail: false,
+                flush_would_block: false,
                 fake_fd: FakeSocketFd::new(),
             }
         }
@@ -1949,6 +2025,8 @@ mod tests {
                 max_write_len: None,
                 fail_after_bytes: None,
                 write_ready: true,
+                flush_fail: false,
+                flush_would_block: false,
                 fake_fd: FakeSocketFd::new(),
             }
         }
@@ -2021,6 +2099,15 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            if self.flush_fail {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "scripted flush failure",
+                ));
+            }
+            if self.flush_would_block {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
             Ok(())
         }
     }
@@ -2109,6 +2196,64 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(&buf[..], &payload[6..]);
         assert_eq!(&*transport.written.borrow(), &payload[..6]);
+    }
+
+    /// A transport that accepts nothing and reports `Ok(0)` for a non-empty
+    /// buffer: terminal non-progress, not backpressure.
+    struct ZeroWriteTransport {
+        fake_fd: FakeSocketFd,
+    }
+
+    impl io::Read for ZeroWriteTransport {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+    }
+
+    impl io::Write for ZeroWriteTransport {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl BlockingTransport for ZeroWriteTransport {
+        fn set_nonblocking(&mut self, _nonblocking: bool) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn shutdown_write(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn socket_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
+            self.fake_fd.borrow()
+        }
+    }
+
+    /// A transport that returns `Ok(0)` for a non-empty buffer reports
+    /// terminal non-progress (`WriteZero`), not silent backpressure.
+    ///
+    /// Fail-when-reverted: the old `Ok(0) => break` folded zero progress into
+    /// the `WouldBlock` disposition, so a wedged writer kept reporting `Ok`
+    /// with a residual and no error ever surfaced.
+    #[test]
+    fn a_zero_byte_write_on_a_non_empty_buffer_is_terminal() {
+        let payload = vec![1_u8, 2, 3];
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&payload);
+        let mut transport = ZeroWriteTransport {
+            fake_fd: FakeSocketFd::new(),
+        };
+
+        let err = try_flush_write_buf(&mut buf, &mut transport)
+            .expect_err("a zero-byte write on a non-empty buffer is terminal");
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        // Nothing was consumed from the buffer.
+        assert_eq!(&buf[..], &payload[..]);
     }
 
     /// Once closure is published, `poll` does no transport I/O at all: the
@@ -2576,6 +2721,21 @@ mod tests {
             "visible peer must NOT get a tick queued when write_buf is non-empty; \
              before={write_buf_before}, after={write_buf_after}"
         );
+        // The poll outcome itself must be checked: an early error (a dead
+        // peer, a transport failure) would also leave `write_buf` untouched,
+        // so only a clean `Ok` batch with no events proves the tick step was
+        // evaluated on a live connection.
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(10),
+        )
+        .expect("the poll must not fail: the peer is alive and writes are merely stalled");
+        assert!(
+            events.is_empty(),
+            "no events are expected during an active write; got {events:?}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2649,8 +2809,8 @@ mod tests {
     /// scripted inbound read before timing out.
     struct DripTransport {
         read_queue: RefCell<VecDeque<Vec<u8>>>,
-        /// Toggles each `write` call: accept one byte, then report `Ok(0)` so
-        /// `try_flush_write_buf` returns with the buffer still non-empty and
+        /// Toggles each `write` call: accept one byte, then report `WouldBlock`
+        /// so `try_flush_write_buf` returns with the buffer still non-empty and
         /// `send_blocking`'s flush loop is forced into its poll branch.
         write_stall: Cell<bool>,
         /// Pre-signaled pipe so the readiness wait immediately sees the socket as ready.
@@ -2691,10 +2851,12 @@ mod tests {
             }
             // Accept one byte, then stall on the next call so the buffer
             // drains across many flush-loop iterations, each separated by a
-            // poll (where the scripted inbound read is delivered).
+            // poll (where the scripted inbound read is delivered). The stall
+            // is `WouldBlock` -- the ordinary non-blocking backpressure
+            // outcome -- not `Ok(0)`, which the flush treats as terminal.
             if self.write_stall.get() {
                 self.write_stall.set(false);
-                Ok(0)
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
             } else {
                 self.write_stall.set(true);
                 Ok(1)
@@ -4085,6 +4247,148 @@ mod tests {
         );
     }
 
+    /// Encode a peer-side `Send` to `to` carrying `message`, the frame shape
+    /// the probe's reply matcher matches on the legacy pid-addressed path.
+    fn inbound_send_frame(flags: DFlags, to: Pid, message: Term) -> Vec<u8> {
+        let mut peer = Connection::establish(flags, 7, 1);
+        let msg = DistMessage::Send {
+            to,
+            message,
+            trace_token: None,
+        };
+        peer.send(msg).expect("peer encodes Send")
+    }
+
+    /// The alias-tagged `{[alias|Mref], body}` reply frame a peer would send
+    /// to the probe's pid, derived from the same identity arithmetic
+    /// `health_check` uses (`probe_identity` with the fresh state's instance
+    /// and the pre-send message counter).
+    fn health_reply_frame(flags: DFlags, probe_pid: Pid, probe_ref: Ref, body: Term) -> Vec<u8> {
+        let alias_atom: Atom = "alias".parse().expect("static valid atom");
+        let tag = Term::List {
+            elements: vec![Term::Atom(alias_atom)],
+            tail: Box::new(Term::Reference(probe_ref)),
+        };
+        inbound_send_frame(flags, probe_pid, Term::Tuple(vec![tag, body]))
+    }
+
+    /// A reply correlated with the probe's alias but whose body is neither
+    /// `{badrpc, _}` nor `erlang:node/0`'s answer (the peer's node name atom)
+    /// fails the probe instead of masquerading as health success.
+    ///
+    /// Fail-when-reverted: the old classifier returned success for any
+    /// non-badrpc body, so an arbitrary correlated atom reported a healthy
+    /// peer.
+    #[test]
+    fn health_check_rejects_a_correlated_reply_that_is_not_the_node_name() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        let local_atom: Atom = "local@127.0.0.1".parse().expect("valid atom");
+        let (probe_pid, probe_ref) = probe_identity(
+            &local_atom,
+            state.local_creation,
+            state.instance,
+            state.messages_sent.wrapping_add(1),
+        );
+        let frame = health_reply_frame(
+            flags,
+            probe_pid,
+            probe_ref,
+            Term::Atom("unrelated".parse().expect("valid atom")),
+        );
+        let mut transport = ScriptedTransport::with_read(frame);
+        let wakeup = test_wakeup_pipe();
+
+        let err = health_check(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(500),
+        )
+        .expect_err("a non-node reply body must fail the probe");
+        assert!(
+            matches!(err, DriverError::HealthCheckMismatch),
+            "got: {err:?}"
+        );
+        // The mismatched reply is consumed by the probe, not delivered.
+        assert!(state.event_queue.is_empty(), "got {:?}", state.event_queue);
+    }
+
+    /// The clean reply -- body exactly the peer's node name atom, the result
+    /// of `erlang:node/0` on the peer -- completes the probe.
+    #[test]
+    fn health_check_accepts_the_peer_node_name_reply_body() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        let local_atom: Atom = "local@127.0.0.1".parse().expect("valid atom");
+        let (probe_pid, probe_ref) = probe_identity(
+            &local_atom,
+            state.local_creation,
+            state.instance,
+            state.messages_sent.wrapping_add(1),
+        );
+        let peer_atom: Atom = "peer@127.0.0.1".parse().expect("valid atom");
+        let frame = health_reply_frame(flags, probe_pid, probe_ref, Term::Atom(peer_atom));
+        let mut transport = ScriptedTransport::with_read(frame);
+        let wakeup = test_wakeup_pipe();
+
+        health_check(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(500),
+        )
+        .expect("the clean node-name reply completes the probe");
+    }
+
+    /// `feed_remainder` applies the read loop's byte / message accounting to
+    /// the bytes the peer pipelined after the handshake.
+    ///
+    /// Fail-when-reverted: counting only ticks left `bytes_received`,
+    /// `messages_received`, and `last_event_at` untouched for pipelined
+    /// post-handshake bytes, so statistics and the event clock silently
+    /// missed traffic the connection did receive.
+    #[test]
+    fn feed_remainder_counts_bytes_and_messages_like_the_read_path() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        let remainder = inbound_regsend_frame(flags);
+        state
+            .feed_remainder(remainder.clone())
+            .expect("a clean pipelined frame is accepted");
+
+        let stats = state.stats();
+        assert_eq!(
+            stats.messages_received, 1,
+            "the pipelined message is counted"
+        );
+        assert_eq!(
+            stats.bytes_received,
+            remainder.len() as u64,
+            "the pipelined bytes are counted"
+        );
+        assert_eq!(
+            state.last_event_at,
+            Some(t0),
+            "the event clock reflects the pipelined frame"
+        );
+        assert_eq!(state.last_read_at, t0, "the read clock reflects the bytes");
+        assert!(
+            matches!(state.event_queue.front(), Some(DistEvent::Message(_))),
+            "the pipelined message is queued; got {:?}",
+            state.event_queue
+        );
+    }
+
     /// A flush error in `send_blocking` must re-inject held inbound events in
     /// FIFO order and then publish `Closed` after them, refusing subsequent
     /// sends with `DriverError::Closed`.
@@ -4121,6 +4425,56 @@ mod tests {
         let err2 = send(&mut state, &mut transport, second)
             .expect_err("closed connection must refuse subsequent send");
         assert!(matches!(err2, DriverError::Closed));
+    }
+
+    /// A transport error that a TLS-style `write` defers ("callers will learn
+    /// of permanent errors on the next call") surfaces on `send_blocking`'s
+    /// post-drain flush instead of reporting socket-write success.
+    ///
+    /// Fail-when-reverted: without the flush, the drained plaintext queue
+    /// reports `Ok` and the connection stays open despite the dead transport.
+    #[test]
+    fn send_blocking_surfaces_a_swallowed_transport_error_on_the_final_flush() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        let mut transport = ScriptedTransport::idle();
+        transport.flush_fail = true;
+        let wakeup = test_wakeup_pipe();
+
+        let msg = watermark_reg_send("final_flush_fail_target", 32);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let err = send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect_err("the deferred transport error must fail the send");
+        assert!(matches!(err, DriverError::Write { .. }), "got: {err:?}");
+        assert!(
+            state.closed_signaled,
+            "a terminal flush error closes the connection"
+        );
+    }
+
+    /// `WouldBlock` on the post-drain flush is residual TLS record output --
+    /// ordinary backpressure, not a failure: the send succeeds and the
+    /// connection stays open.
+    #[test]
+    fn send_blocking_treats_a_would_block_final_flush_as_backpressure() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        let mut transport = ScriptedTransport::idle();
+        transport.flush_would_block = true;
+        let wakeup = test_wakeup_pipe();
+
+        let msg = watermark_reg_send("final_flush_would_block_target", 32);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect("a WouldBlock flush is backpressure, not failure");
+        assert!(
+            !state.closed_signaled,
+            "a WouldBlock flush must not close the connection"
+        );
     }
 
     /// Multiple deferred ticks queued behind a stalled hidden-peer write are
