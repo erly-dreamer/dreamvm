@@ -160,7 +160,24 @@ fn parse_properties(name: Atom, props: Vec<Term>) -> Result<App, AppResourceErro
                 optional_applications = parse_atom_list(&val, "optional_applications")?;
             }
             "env" if seen.insert("env") => {
-                env = parse_proplist(val, "env")?;
+                let pairs = parse_proplist(val, "env")?;
+                // OTP's application_controller rejects a duplicate
+                // environment parameter name when the application is loaded
+                // (`check_para/2` -> "duplicate parameter"), so an `.app`
+                // carrying one never loads. Reject it here at the same
+                // admission boundary rather than silently keeping one of
+                // the two values.
+                let mut names = HashSet::new();
+                for (key, _) in &pairs {
+                    if !names.insert(key.clone()) {
+                        return Err(AppResourceError::PropertyValueShape {
+                            property: "env",
+                            detail: "duplicate environment parameter",
+                            got: erly_etf::describe_term(&Term::Atom(key.clone())),
+                        });
+                    }
+                }
+                env = pairs;
             }
             "mod" if seen.insert("mod") => {
                 mod_callback = parse_mod_callback(val)?;

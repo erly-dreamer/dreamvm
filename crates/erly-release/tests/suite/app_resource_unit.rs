@@ -195,6 +195,36 @@ fn err_property_not_key_value_key_not_atom() {
     ));
 }
 
+/// OTP's application_controller rejects a duplicate environment parameter
+/// name when the application is loaded (`check_para/2` -> "duplicate
+/// parameter"), so an `.app` carrying one never loads; the typed parse
+/// must reject it at the same admission boundary rather than silently
+/// keep one of the two values.
+#[test]
+fn err_env_duplicate_parameter_rejected() {
+    let term = app_tuple(
+        "foo",
+        vec![kv(
+            "env",
+            Term::List {
+                elements: vec![
+                    tuple(vec![atom("a"), Term::SmallInteger(1)]),
+                    tuple(vec![atom("b"), Term::SmallInteger(2)]),
+                    tuple(vec![atom("a"), Term::SmallInteger(3)]),
+                ],
+                tail: Box::new(nil()),
+            },
+        )],
+    );
+    match from_term(term) {
+        Err(AppResourceError::PropertyValueShape { property, detail, .. }) => {
+            assert_eq!(property, "env");
+            assert_eq!(detail, "duplicate environment parameter");
+        }
+        other => panic!("expected PropertyValueShape for duplicate env key, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Error variant: PropertyValueShape
 // ---------------------------------------------------------------------------
@@ -833,6 +863,14 @@ fn render_source_unrepresentable_bignum_does_not_silently_change_variant() {
             sign: erly_etf::Sign::Positive,
             digits: noncanonical_digits,
         },
+        // Canonical digit shape (no trailing zero, top bit clear) whose
+        // magnitude still fits an `i32`: re-parses as `Integer`, not
+        // `BigInt`. This case isolates the numeric narrowing guard from
+        // the trailing-zero detection the cases above also exercise.
+        erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: i32::MAX.to_le_bytes().to_vec(),
+        },
     ];
 
     for big in cases {
@@ -898,11 +936,13 @@ fn render_reserved_key_in_other_is_dropped() {
 // Regression guard: api_funs in source routes through App.other
 // ---------------------------------------------------------------------------
 
-/// An `api_funs` property in a real `.app` file must round-trip through
-/// `App.other` now that typed `ApiSurface` support is removed. This pins
-/// the routing decision: the parse loop's wildcard arm pushes unrecognised
+/// An `api_funs` property must round-trip through `App.other` now that
+/// typed `ApiSurface` support is removed. This pins the routing decision
+/// at term ingress: the parse loop's wildcard arm pushes unrecognised
 /// `(key, val)` pairs into `other`, and the renderer emits them verbatim
-/// (the key is no longer in the reserved-key filter).
+/// (the key is no longer in the reserved-key filter). The fixture builds
+/// the term directly with `from_term`; the source readback is pinned
+/// separately below via `render` -> `from_source_bytes`.
 #[test]
 fn api_funs_routes_through_other() {
     // Build a term with {api_funs, [{foo, 1}]} and verify it lands in other.
@@ -998,7 +1038,7 @@ fn err_max_p_negative() {
 }
 
 #[test]
-fn happy_max_t_round_trip() {
+fn happy_max_t_integer() {
     let term = app_tuple("foo", vec![kv("maxT", Term::Integer(5000))]);
     let app = from_term(term).expect("maxT positive integer parses");
     assert_eq!(app.max_t, Some(MaxLimit::Limit(5000)));

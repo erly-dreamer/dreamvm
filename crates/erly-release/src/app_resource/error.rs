@@ -35,10 +35,12 @@ pub enum AppResourceError {
         got: TermDescription,
     },
 
-    /// A property entry is not a `{Key, Value}` 2-tuple.
-    #[error("property entry is not a {{Key, Value}} 2-tuple: {got}")]
+    /// A property entry is not a `{Key, Value}` 2-tuple, or its key is
+    /// not an atom.
+    #[error("property entry is not a {{Key, Value}} 2-tuple with an atom key: {got}")]
     PropertyNotKeyValue {
-        /// Description of what was found instead.
+        /// Description of what was found instead: either the entry that
+        /// should have been a 2-tuple, or the non-atom key.
         got: TermDescription,
     },
 
