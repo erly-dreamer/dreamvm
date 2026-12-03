@@ -34,6 +34,18 @@ const COVWORKER_SRC: &str = concat!(
 ///
 /// Returns the tmp dir path, or an error string. Both the `.erl` and `.beam`
 /// files are written to the returned directory.
+/// Fixture setup failures worth another attempt: fresh dist connections
+/// can surface a first-contact race (nodedown, channel closed, refused)
+/// or an undelivered coverage-support reply. Only connect/begin errors
+/// carry the matching prefix, so scenario and assertion failures surface
+/// on their first occurrence and the coverage assertions never re-run.
+fn is_transient_setup_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let transient = ["nodedown", "closed", "refused", "timed out", "timeout"];
+    (error.starts_with("connect:") || error.starts_with("begin:"))
+        && transient.iter().any(|marker| lower.contains(marker))
+}
+
 fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
     use std::fs;
 
@@ -192,21 +204,22 @@ fn drive_covworker(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result<(
 /// exclusive `&mut` to `sess_rpc`/`sess_conn`; reload and drive use `aux_*`.
 #[test]
 fn native_function_mode_begin_snapshot_reset_end() {
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fn1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_covworker(tmpdir).is_err() {
         return; // Skip if erlc is not available.
     }
+    // Start the peer once, before the retry loop: a missing fixture skips
+    // the run and must not be accepted as success after a transient
+    // setup failure.
+    let Some(fixture) = start_cover_node("coverlive_fn1", tmpdir) else {
+        return; // Skip if a peer node cannot be started at all.
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
-            let fixture = match start_cover_node("coverlive_fn1", tmpdir) {
-                Some(f) => f,
-                None => return Ok(()),
-            };
-
             // Session connection (held by CoverSession for its lifetime).
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fn1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
@@ -291,21 +304,22 @@ fn native_function_mode_begin_snapshot_reset_end() {
 /// snapshot: go/0 has call_count == Some(3).
 #[test]
 fn native_function_counters_mode_snapshot_has_call_counts() {
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fc1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_covworker(tmpdir).is_err() {
         return;
     }
+    // Start the peer once, before the retry loop: a missing fixture skips
+    // the run and must not be accepted as success after a transient
+    // setup failure.
+    let Some(fixture) = start_cover_node("coverlive_fc1", tmpdir) else {
+        return; // Skip if a peer node cannot be started at all.
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
-            let fixture = match start_cover_node("coverlive_fc1", tmpdir) {
-                Some(f) => f,
-                None => return Ok(()),
-            };
-
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fc1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
 
@@ -364,21 +378,22 @@ fn native_function_counters_mode_snapshot_has_call_counts() {
 /// drive 3 -> snapshot has line hits for covworker.
 #[test]
 fn native_line_mode_snapshot_has_line_hits() {
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_line1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_covworker(tmpdir).is_err() {
         return;
     }
+    // Start the peer once, before the retry loop: a missing fixture skips
+    // the run and must not be accepted as success after a transient
+    // setup failure.
+    let Some(fixture) = start_cover_node("coverlive_line1", tmpdir) else {
+        return; // Skip if a peer node cannot be started at all.
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
-            let fixture = match start_cover_node("coverlive_line1", tmpdir) {
-                Some(f) => f,
-                None => return Ok(()),
-            };
-
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_line1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
 
@@ -434,21 +449,22 @@ fn native_line_mode_snapshot_has_line_hits() {
 /// drive 3 -> snapshot: at least one LineCoverage has call_count > 0.
 #[test]
 fn native_line_counters_mode_snapshot_has_call_counts() {
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_lc1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_covworker(tmpdir).is_err() {
         return;
     }
+    // Start the peer once, before the retry loop: a missing fixture skips
+    // the run and must not be accepted as success after a transient
+    // setup failure.
+    let Some(fixture) = start_cover_node("coverlive_lc1", tmpdir) else {
+        return; // Skip if a peer node cannot be started at all.
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
-            let fixture = match start_cover_node("coverlive_lc1", tmpdir) {
-                Some(f) => f,
-                None => return Ok(()),
-            };
-
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_lc1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
 
@@ -570,23 +586,24 @@ fn fp_function_mode_begin_snapshot_reset_end() {
     if !epmd_available() || !erl_available() {
         return;
     }
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fp_fn1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     // form-patch requires abstract_code in the Dbgi chunk; +line_coverage
     // replaces it with `none`. Use +debug_info for the form-patch beam.
     if prepare_covworker_debug_info(tmpdir).is_err() {
         return;
     }
+    // Start the peer once, before the retry loop: a missing fixture skips
+    // the run and must not be accepted as success after a transient
+    // setup failure.
+    let Some(fixture) = start_form_patch_node("coverlive_fp_fn1", tmpdir, "covworker") else {
+        return; // Skip if a peer node cannot be started at all.
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
-            let fixture = match start_form_patch_node("coverlive_fp_fn1", tmpdir, "covworker") {
-                Some(f) => f,
-                None => return Ok(()),
-            };
-
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fp_fn1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
 
@@ -673,22 +690,23 @@ fn fp_branch_mode_snapshot_has_branch_hits() {
     if !epmd_available() || !erl_available() {
         return;
     }
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fp_br1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_branch_worker(tmpdir).is_err() {
         return;
     }
+    // Start the peer once, before the retry loop: a missing fixture skips
+    // the run and must not be accepted as success after a transient
+    // setup failure.
+    let Some(fixture) = start_form_patch_node("coverlive_fp_br1", tmpdir, "covworker_branch")
+    else {
+        return; // Skip if a peer node cannot be started at all.
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
-            let fixture =
-                match start_form_patch_node("coverlive_fp_br1", tmpdir, "covworker_branch") {
-                    Some(f) => f,
-                    None => return Ok(()),
-                };
-
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fp_br1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
 
@@ -767,21 +785,22 @@ fn fp_line_counters_mode_snapshot_has_line_hits() {
     if !epmd_available() || !erl_available() {
         return;
     }
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fp_lc1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_covworker_debug_info(tmpdir).is_err() {
         return;
     }
+    // Start the peer once, before the retry loop: a missing fixture skips
+    // the run and must not be accepted as success after a transient
+    // setup failure.
+    let Some(fixture) = start_form_patch_node("coverlive_fp_lc1", tmpdir, "covworker") else {
+        return; // Skip if a peer node cannot be started at all.
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
-            let fixture = match start_form_patch_node("coverlive_fp_lc1", tmpdir, "covworker") {
-                Some(f) => f,
-                None => return Ok(()),
-            };
-
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fp_lc1_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
 
@@ -998,15 +1017,15 @@ fn drive_elixir_calc(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result
 /// - Snapshot: assert non-empty line coverage with at least one hit.
 #[test]
 fn fp_elixir_line_mode_snapshot_has_line_hits() {
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_elixir_line1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     let Some(elixir_ebin) = prepare_elixir_calc_or_skip(tmpdir) else {
         return;
     };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
             let fixture = start_elixir_node(
                 "coverlive_elixir_line1",
@@ -1069,15 +1088,15 @@ fn fp_elixir_line_mode_snapshot_has_line_hits() {
 /// - Assert at least one line has `call_count > 0`.
 #[test]
 fn fp_elixir_line_counters_mode_snapshot_has_call_counts() {
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_elixir_lc1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     let Some(elixir_ebin) = prepare_elixir_calc_or_skip(tmpdir) else {
         return;
     };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
             let fixture = start_elixir_node(
                 "coverlive_elixir_lc1",
@@ -1143,15 +1162,15 @@ fn fp_elixir_line_counters_mode_snapshot_has_call_counts() {
 /// fresh hits. Validates the reset path on the Elixir branch end-to-end.
 #[test]
 fn fp_elixir_line_mode_reset_clears_and_reaccumulates() {
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_elixir_rst1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     let Some(elixir_ebin) = prepare_elixir_calc_or_skip(tmpdir) else {
         return;
     };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
             let fixture = start_elixir_node(
                 "coverlive_elixir_rst1",
@@ -1254,22 +1273,23 @@ fn fp_branch_mode_snapshot_has_real_labels_and_node_lines() {
     if !epmd_available() || !erl_available() {
         return;
     }
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_fp_br2", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_branch_worker(tmpdir).is_err() {
         return;
     }
+    // Start the peer once, before the retry loop: a missing fixture skips
+    // the run and must not be accepted as success after a transient
+    // setup failure.
+    let Some(fixture) = start_form_patch_node("coverlive_fp_br2", tmpdir, "covworker_branch")
+    else {
+        return; // Skip if a peer node cannot be started at all.
+    };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
-            let fixture =
-                match start_form_patch_node("coverlive_fp_br2", tmpdir, "covworker_branch") {
-                    Some(f) => f,
-                    None => return Ok(()),
-                };
-
             let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fp_br2_sess")?;
             let mut sess_rpc = Rpc::new(sess_lc, false);
 
@@ -1510,15 +1530,15 @@ fn prepare_elixir_branchy_or_skip(tmpdir: &str) -> Option<String> {
 
 #[test]
 fn fp_elixir_branch_mode_generated_flag_and_node_lines() {
-    let tmpdir = format!("{}_{}", "/tmp/erly_cov_elixir_br1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     let Some(elixir_ebin) = prepare_elixir_branchy_or_skip(tmpdir) else {
         return;
     };
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
-        |_e: &String| true,
+        |e: &String| is_transient_setup_error(e),
         || {
             let fixture = start_elixir_node(
                 "coverlive_elixir_br1",

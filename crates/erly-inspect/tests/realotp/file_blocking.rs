@@ -84,7 +84,7 @@ fn file_live_against_real_otp() {
         "list_dir('/') should contain 'etc'; got: {entries:?}"
     );
 
-    // -- read_file_info("/etc/hostname") -> FileType::Regular with size > 0 --
+    // read_file_info on the fixture-owned file: field-level invariants
     //
     // Field-level invariants against real OTP. The wire shape is a
     // 14-element {file_info, ...} tuple decoded positionally; an
@@ -92,7 +92,10 @@ fn file_live_against_real_otp() {
     // file_type / size alone (those happen to be early in the tuple).
     // The SysStatus.module bug had exactly this shape -- positional
     // decoder, constructed-input tests that author-chose the field,
-    // realotp test the only thing that surfaces the divergence.
+    // realotp test the only thing that surfaces the divergence. The
+    // invariants run on the file this test wrote, whose properties it
+    // controls: the host-resolved read below is only a shape check,
+    // because the readiness sentinel cannot promise any host file.
     let info = live
         .read_file_info(path_str(&fixture_path))
         .expect("read_file_info known.txt");
@@ -107,6 +110,7 @@ fn file_live_against_real_otp() {
         known.len() as u64,
         "size is the exact byte count this test wrote, not merely non-zero"
     );
+    assert_regular_file_invariants(&info);
 
     // The same read against a path OTP resolves rather than one we created.
     // Only the shape is asserted: an empty `/etc/hostname` is legal. The
@@ -136,26 +140,24 @@ fn file_live_against_real_otp() {
                 host_bytes.len(),
                 "size from read_file_info should match bytes read"
             );
-            assert_host_file_shape(&host_info);
         }
     }
 
     live.close();
 }
 
-/// Field-level invariants for the host-resolved `/etc/hostname` read.
+/// Field-level invariants for a regular file this test owns.
 ///
-/// /etc/hostname is owned by root (uid 0) on every distribution we know
-/// of. links is 1 for a regular file with no hardlinks. mode is non-zero
-/// permission bits (POSIX file mode word). inode is non-zero on any real
-/// filesystem. major_device / minor_device vary, but the *encoded value*
-/// must be a u64-decodeable integer -- read_file_info will already have
-/// failed if the positional decoder misaligned, so simply touching the
-/// field through the struct API exercises the position.
-fn assert_host_file_shape(info: &erly_inspect::file::FileInfo) {
+/// A freshly written file has no extra hardlinks (links is 1), non-zero
+/// permission bits (POSIX file mode word), and a non-zero inode on any
+/// real filesystem. major_device / minor_device vary, but the *encoded
+/// value* must be a u64-decodeable integer: read_file_info will already
+/// have failed if the positional decoder misaligned, so simply touching
+/// the field through the struct API exercises the position.
+fn assert_regular_file_invariants(info: &erly_inspect::file::FileInfo) {
     assert!(
         matches!(info.access.as_ref(), Some(Access::Read | Access::ReadWrite)),
-        "/etc/hostname should be at least readable; got {:?}",
+        "a written file should be readable; got {:?}",
         info.access
     );
     assert!(
@@ -165,7 +167,7 @@ fn assert_host_file_shape(info: &erly_inspect::file::FileInfo) {
     assert_eq!(
         info.links,
         Some(1),
-        "/etc/hostname is conventionally a single hardlink; got {:?}",
+        "a fresh file is a single hardlink; got {:?}",
         info.links
     );
     assert!(

@@ -437,8 +437,8 @@ fn three_node_survey_all_succeed() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmpdir = format!("{}_{}", "/tmp/erly_covcluster1", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_covworker(tmpdir).is_err() {
         return;
     }
@@ -572,8 +572,8 @@ fn one_node_down_mid_session_lands_in_non_successes() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmpdir = format!("{}_{}", "/tmp/erly_covcluster2", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_covworker(tmpdir).is_err() {
         return;
     }
@@ -676,8 +676,8 @@ fn three_node_form_patch_survey_all_succeed() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmpdir = format!("{}_{}", "/tmp/erly_covcluster3", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_covworker_debug_info(tmpdir).is_err() {
         return;
     }
@@ -778,8 +778,8 @@ fn form_patch_one_node_down_mid_session() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmpdir = format!("{}_{}", "/tmp/erly_covcluster4", std::process::id());
-    let tmpdir = tmpdir.as_str();
+    let tmp = tempfile::tempdir().expect("owned scratch dir");
+    let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
     if prepare_covworker_debug_info(tmpdir).is_err() {
         return;
     }

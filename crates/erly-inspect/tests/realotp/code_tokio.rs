@@ -1,12 +1,32 @@
+use std::io;
 use std::time::{Duration, Instant};
 
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec};
+use erly_dist::tokio::DistTokioError;
 use erly_inspect::code::tokio::{
     AtomicLoadErrorReason, AtomicLoadItem, AtomicLoadOutcome, CodeMode, CodeTokioClient,
     CodeTokioClientError, ConnectOptions, DebugInfo, DocOutcome, DocSource, ModuleSource,
     ModuleStatus, PathCache, PathNameOrDir,
 };
 use erly_symbols::Atom;
+
+/// Connect failures worth another warmup attempt: the fixture peer may
+/// still be booting, so an unregistered EPMD name, a failed EPMD lookup,
+/// or a refused/unready dist socket is transient. Every other error is a
+/// permanent setup failure and surfaces immediately with its context.
+fn is_transient_connect_error(error: &CodeTokioClientError) -> bool {
+    let CodeTokioClientError::Connect(dist) = error else {
+        return false;
+    };
+    match dist {
+        DistTokioError::PeerNotRegistered { .. } | DistTokioError::EpmdLookup(_) => true,
+        DistTokioError::Connect { source, .. } => matches!(
+            source.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+        _ => false,
+    }
+}
 
 fn connect_options(fixture: &OtpFixture) -> ConnectOptions {
     ConnectOptions {
@@ -32,10 +52,11 @@ async fn connect_to_fixture(
         );
         let client = match CodeTokioClient::connect(&local, &peer, &cookie, &options).await {
             Ok(client) => client,
-            Err(_) => {
+            Err(error) if is_transient_connect_error(&error) => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
+            Err(error) => panic!("permanent connect failure: {error:?}"),
         };
         match client.all_loaded().await {
             Ok(_) => return client,
