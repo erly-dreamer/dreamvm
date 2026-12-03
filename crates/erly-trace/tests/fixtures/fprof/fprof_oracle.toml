@@ -1,12 +1,13 @@
-# fprof_oracle.toml -- committed differential oracle for erly-fprof
+# fprof_oracle.toml -- committed differential oracle for erly-trace's fprof reader
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-fprof-fixtures
-#   cargo xtask gen-fprof-oracle
+# Committed test data captured against the OTP release named below; the
+# fprof.trace files in the fixture directories beside it are the
+# recorded workloads. No xtask generator exists for this oracle, so it
+# is maintained by hand: if an expectation changes, inspect the diff
+# against real OTP output for the same input and explain the change in
+# the commit message.
 #
 # OTP release: 28
-# Probe:       crates/xtask/oracles/fprof/probe.erl
-# Fixtures:    crates/erly-fprof/tests/fixtures/
 #
 # Schema:
 #   kind = "profile" -- one per fixture; decode-layer oracle.

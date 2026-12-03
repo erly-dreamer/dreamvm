@@ -1,19 +1,23 @@
-# trace_events_oracle.toml -- committed differential oracle for erly-trace-events
+# trace_events_oracle.toml -- committed differential oracle for erly-trace's event reader
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-trace-events-oracle
+# Committed test data captured against the OTP release named below; the
+# .trc files listed in the entries are the recorded workloads. No xtask
+# generator exists for this oracle, so it is maintained by hand: if an
+# expectation changes, inspect the diff against real OTP output for the
+# same input and explain the change in the commit message.
 #
 # OTP release: 29
-# Probe:       crates/xtask/oracles/trace-events/probe.erl
-# Fixtures:    crates/erly-trace-events/tests/fixtures/
 #
 # Schema:
 #   [[entry]]
 #   fixture           -- fixture filename
 #   frame_count       -- total frames in the file
-#   drop_frame_count  -- number of Op==1 or in-band drop frames
+#   drop_frame_count  -- sum of dropped-message counts across all drop
+#                        sources (Op==1 drop frames carry a count in the
+#                        header; in-band {drop, N} terms add N). Named
+#                        for the historical frame-oriented reading.
 #   event_tags        -- sorted list of distinct trace tag names seen
-#   has_timestamps    -- true if any event carried a timestamp
+#   has_timestamps    -- true if any decoded event carried a timestamp
 
 [[entry]]
 fixture = "basic-procs.trc"

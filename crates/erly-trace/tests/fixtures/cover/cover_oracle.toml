@@ -1,12 +1,13 @@
-# cover_oracle.toml -- committed differential oracle for erly-cover
+# cover_oracle.toml -- committed differential oracle for erly-trace's cover reader
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-cover-fixtures
-#   cargo xtask gen-cover-oracle
+# Committed test data captured against the OTP release named below; the
+# .coverdata files in the fixture directories beside it are the
+# recorded workloads. No xtask generator exists for this oracle, so it
+# is maintained by hand: if an expectation changes, inspect the diff
+# against real OTP output for the same input and explain the change in
+# the commit message.
 #
 # OTP release: 29
-# Probe:       crates/xtask/oracles/cover/probe.erl
-# Fixtures:    crates/erly-cover/tests/fixtures/
 #
 # Schema:
 #   kind = "cover" -- one per fixture; fields:

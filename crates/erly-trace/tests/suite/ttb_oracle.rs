@@ -1,18 +1,14 @@
-//! Differential oracle (ADR 0008 / 0010) for erly-ttb.
+//! Differential oracle (ADR 0008 / 0010) for erly-trace's ttb reader.
 //!
 //! The probe drives `ttb:format/1` against each fixture session
 //! directory and records per-fixture counts. We open the same
 //! directory with `erly_trace::ttb::open`, walk `read_merged`, and
 //! compare node_count and event_count against the pinned oracle.
 //!
-//! The oracle currently pins structural counts only. Pinning the
-//! full rendered event hex requires a bridge from erly-ttb's
-//! `TraceEvent` type to the `{trace, ...}` / `{trace_ts, ...}`
-//! tuple shape that `ttb:format/1` emits; building that mapping
-//! across all `TraceEventKind` variants is non-trivial and is
-//! deferred until a consumer surfaces wanting the dbg-tuple shape
-//! directly (see the "hex-comparison oracle upgrade" deferred
-//! entry in the scope doc).
+//! The oracle pins structural counts only; comparing rendered event
+//! hex would additionally require a bridge from `TraceEvent` to the
+//! `{trace, ...}` / `{trace_ts, ...}` tuple shape that `ttb:format/1`
+//! emits.
 
 use std::fs;
 use std::path::PathBuf;

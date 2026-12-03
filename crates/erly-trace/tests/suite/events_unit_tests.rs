@@ -1601,8 +1601,8 @@ fn seq_trace_message_new_with_timestamp() {
 #[test]
 fn gc_known_key_wrong_type_goes_to_extra() {
     // heap_size with a non-integer value: should land in GcInfo::extra, not
-    // silently discarded (the "anything else" clause in the scope doc applies
-    // to keys with unexpected types, not just unknown keys).
+    // silently discarded (the parser routes every key whose value type does
+    // not match its typed field to `extra`, not just unknown keys).
     let proplist = proper_list(vec![
         tuple(vec![atom("heap_size"), atom("not_an_integer")]),
         tuple(vec![atom("stack_size"), Term::SmallInteger(10)]),

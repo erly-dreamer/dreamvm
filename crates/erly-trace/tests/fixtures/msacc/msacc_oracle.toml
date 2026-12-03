@@ -1,12 +1,12 @@
-# msacc_oracle.toml -- committed differential oracle for erly-msacc
+# msacc_oracle.toml -- committed differential oracle for erly-trace's msacc reader
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-msacc-fixtures
-#   cargo xtask gen-msacc-oracle
+# Committed test data captured against the OTP release named below; the
+# fixture directories beside it hold the recorded workloads. No xtask
+# generator exists for this oracle, so it is maintained by hand: if an
+# expectation changes, inspect the diff against real OTP output for the
+# same input and explain the change in the commit message.
 #
 # OTP release: 28
-# Probe:       crates/xtask/oracles/msacc/probe.erl
-# Fixtures:    crates/erly-msacc/tests/fixtures/
 #
 # Schema:
 #   kind = "msacc" -- one per fixture; fields:
