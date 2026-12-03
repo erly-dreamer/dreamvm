@@ -1190,8 +1190,18 @@ fn bigint_to_i64(b: &erly_etf::BigInt) -> Option<i64> {
     }
 }
 
+/// Semantic integer-zero test across the supported numeric forms.
+///
+/// Scheduling sentinels (`in`/`out` MFA slot, port running idle) are
+/// documented as "integer 0"; an integer zero encoded as a
+/// boxed `BigInt` is the same value and must be recognized the same
+/// way, independent of its ETF representation.
 fn is_integer_zero(term: &Term) -> bool {
-    matches!(term, Term::SmallInteger(0) | Term::Integer(0))
+    match term {
+        Term::SmallInteger(0) | Term::Integer(0) => true,
+        Term::BigInt(b) => b.digits.iter().all(|&d| d == 0),
+        _ => false,
+    }
 }
 
 fn parse_mfa_arity_only(term: &Term, tag: &'static str) -> Result<Mfa, TraceError> {
@@ -1254,7 +1264,16 @@ fn parse_mfa_with_args(
                         });
                     }
                     let elems = std::mem::take(elements);
-                    let len = elems.len() as u32;
+                    // The published arity must equal the retained
+                    // argument count: a checked conversion keeps
+                    // `Mfa.arity` and `args.len()` in agreement on
+                    // platforms where `usize` is wider than `u32`.
+                    let len = u32::try_from(elems.len()).map_err(|_| {
+                        TraceError::InvalidTagPayload {
+                            tag,
+                            detail: "MFA arg list length exceeds the u32 arity range",
+                        }
+                    })?;
                     (len, Some(elems))
                 }
                 // Integer arity (spawn/spawned emit arity when undef MFA)
@@ -1377,7 +1396,12 @@ fn parse_exception_class_val(
 }
 
 fn parse_gc_info(term: &mut Term, tag: &'static str) -> Result<GcInfo, TraceError> {
-    // GC info is a proplist: [{Key, Value}, ...]
+    // GC info is a proplist: [{Key, Value}, ...]. Each recognized
+    // integer key assigns its typed slot on every occurrence, so a
+    // repeated key's last occurrence wins; repeats are not retained
+    // in `extra` (which holds only unrecognized keys and recognized
+    // keys with non-integer values). OTP's gc_info emitter writes
+    // each key once.
     let items = take_proplist_items(term).ok_or(TraceError::InvalidTagPayload {
         tag,
         detail: "GC info is not a list",

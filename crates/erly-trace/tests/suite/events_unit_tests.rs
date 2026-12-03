@@ -570,6 +570,38 @@ fn happy_gc_minor_start() {
 }
 
 // ---------------------------------------------------------------------------
+// Repeated gc proplist keys: last occurrence wins, repeats not in extra
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_repeated_key_last_occurrence_wins() {
+    // OTP's gc_info emitter writes each key once; if a repeated key
+    // appears anyway, the typed field records the last occurrence and
+    // the repeats do not land in `extra` (documented on `GcInfo`).
+    let proplist = proper_list(vec![
+        tuple(vec![atom("heap_size"), Term::SmallInteger(100)]),
+        tuple(vec![atom("heap_size"), Term::Integer(300)]),
+    ]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::GcMinorStart { info } => {
+                assert_eq!(info.heap_size, Some(300));
+                assert!(info.extra.is_empty(), "repeats must not leak into extra");
+            }
+            other => panic!("expected GcMinorStart, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Timestamp: trace_ts with now-style timestamp
 // ---------------------------------------------------------------------------
 
@@ -1312,6 +1344,31 @@ fn proc_in_port_boundary() {
             TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::ProcIn { mfa: None })
         ),
         "expected ProcIn {{ mfa: None }}, got {ev:?}"
+    );
+}
+
+#[test]
+fn proc_in_accepts_boxed_bigint_zero_sentinel() {
+    // The scheduling sentinel is the integer value 0, independent of
+    // its ETF representation: a boxed BigInt zero must lift to
+    // `mfa: None` exactly like the small-integer zero the ordinary
+    // producer emits.
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("in"),
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0],
+        }),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::ProcIn { mfa: None })
+        ),
+        "expected ProcIn {{ mfa: None }} for BigInt zero, got {ev:?}"
     );
 }
 

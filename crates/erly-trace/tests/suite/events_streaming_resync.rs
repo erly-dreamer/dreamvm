@@ -333,3 +333,32 @@ fn iter_frames_truncated_body_resyncs_to_next_drop() {
         "expected Drop(5) after resync; items: {items:?}"
     );
 }
+
+#[test]
+fn iter_frames_resync_accepts_drop_frames_with_counts_above_body_cap() {
+    // An Op==1 header's word is a drop COUNT, not a body length; the
+    // main scanner accepts any u32 count, so the recovery scanner must
+    // not reject a legitimate drop frame for exceeding the 16 MiB
+    // *body* cap. A truncated Op==0 frame forces the resync; the
+    // candidate must be the large-count drop frame that follows.
+    const BIG_DROP_COUNT: u32 = 16 * 1024 * 1024 + 1; // just over the body cap
+
+    let mut data = vec![0x00u8];
+    data.extend_from_slice(&20u32.to_be_bytes()); // declared_size = 20
+    data.extend_from_slice(&[0x83, 0x77]); // only 2 body bytes (truncated)
+    data.extend(drop_frame(BIG_DROP_COUNT));
+
+    let items: Vec<_> = iter_frames(&data).collect();
+
+    let corruption_pos = items
+        .iter()
+        .position(|i| matches!(i, StreamItem::Corruption { .. }))
+        .expect("expected a Corruption item");
+    let resumed = &items[corruption_pos + 1..];
+    assert!(
+        resumed
+            .iter()
+            .any(|i| matches!(i, StreamItem::Event(Frame::Drop { dropped }) if *dropped == BIG_DROP_COUNT)),
+        "expected the over-cap drop count to survive resync; items: {items:?}"
+    );
+}

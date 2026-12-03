@@ -236,20 +236,18 @@ fn negative_truncated_arity_4_body() {
 // Outside-family negatives
 // ---------------------------------------------------------------------------
 
-// Proprietary binary formats added in the ADR 0018 sweep.
-const DETS_BYTES: &[u8] =
-    include_bytes!("../../../erly-storage/tests/fixtures/dets/set-typical.dets");
-const GLEAM_BYTES: &[u8] =
-    include_bytes!("../../../erly-syntax/tests/fixtures/gleam_external.cache");
+// Outside-family negatives. The committed bytes live under this
+// package's own fixtures (copies of the erly-storage / erly-syntax
+// corpus files) so the published crate's tests compile standalone.
+const DETS_BYTES: &[u8] = include_bytes!("../fixtures/probe/set-typical.dets");
+const GLEAM_BYTES: &[u8] = include_bytes!("../fixtures/probe/gleam_external.cache");
 
 // disk_log halt and wrap segments share the Op==1 lead byte via the
 // ?LOGMAGIC = <<1,2,3,4>> header (kernel/src/disk_log.hrl); the probe
 // excludes the magic so a detection ladder routes them to the disk-log
 // reader instead of misclassifying them as drop-opener trace files.
-const DISK_LOG_HALT_BYTES: &[u8] =
-    include_bytes!("../../../erly-storage/tests/fixtures/disk_log/halt-typical.log");
-const DISK_LOG_WRAP_BYTES: &[u8] =
-    include_bytes!("../../../erly-storage/tests/fixtures/disk_log/wrap-typical.1");
+const DISK_LOG_HALT_BYTES: &[u8] = include_bytes!("../fixtures/probe/halt-typical.log");
+const DISK_LOG_WRAP_BYTES: &[u8] = include_bytes!("../fixtures/probe/wrap-typical.1");
 
 #[test]
 fn probe_false_for_dets() {
@@ -314,6 +312,36 @@ fn negative_size_exceeds_cap() {
     bytes.extend_from_slice(&over.to_be_bytes());
     bytes.extend_from_slice(&[0x83, 0x68, 0x05]); // valid ETF header
     assert!(!probe(&bytes), "size over 16 MiB should probe false");
+}
+
+#[test]
+fn negative_declared_size_smaller_than_inspected_prefix() {
+    // The header declares a 1-byte body, but the probe inspects the
+    // version byte at offset 5 (inside the body) and the tag byte at
+    // offset 6 (outside it). A declared body that cannot cover the
+    // inspected metadata is not structurally consistent and must
+    // probe false, even though the bytes themselves are present in
+    // the slice. ATOM_EXT (100) as the tag keeps the tuple-content
+    // decode out of the picture so this pins the extent rule itself.
+    let bytes = [0x00u8, 0x00, 0x00, 0x00, 0x01, 0x83, 0x64];
+    assert!(
+        !probe(&bytes),
+        "declared 1-byte body cannot cover the inspected tag byte"
+    );
+    // Two-byte body: version + tag fit, but the tuple arity byte at
+    // offset 7 would fall outside the declared body.
+    let bytes = [0x00u8, 0x00, 0x00, 0x00, 0x02, 0x83, 0x68, 0x04];
+    assert!(
+        !probe(&bytes),
+        "declared 2-byte body cannot cover the inspected tuple arity"
+    );
+    // The same layout with a body that covers the full inspected
+    // prefix is the well-formed control.
+    let bytes = [0x00u8, 0x00, 0x00, 0x00, 0x03, 0x83, 0x64];
+    assert!(
+        probe(&bytes),
+        "3-byte body over version/tag is the well-formed shape"
+    );
 }
 
 #[test]

@@ -220,7 +220,8 @@ pub fn events(bytes: &[u8]) -> Events<'_> {
 ///
 /// - **Op==0 frame**: first byte is `0x00`; the 4-byte big-endian size
 ///   field is nonzero and at most 16 MiB (the same cap the resync
-///   scanner uses); the ETF body begins at offset 5 with the version
+///   scanner uses) and covers every prefix byte the probe inspects;
+///   the ETF body begins at offset 5 with the version
 ///   byte `0x83` (131, `VERSION_MAGIC`). When the body opens with
 ///   `SMALL_TUPLE_EXT` (104) at arity >= 4 -- a shape generic trace
 ///   tuples share with fprof's call records -- the body is decoded and
@@ -276,12 +277,21 @@ pub fn probe(bytes: &[u8]) -> bool {
             if size == 0 || size > MAX_FRAME_SIZE {
                 return false;
             }
+            // The declared body must cover every byte this probe
+            // inspects: the version byte at offset 5 and the tag at
+            // offset 6 (plus the tuple arity at offset 7 below) all
+            // belong to the frame body, so a header declaring fewer
+            // body bytes than it inspects is not structurally
+            // consistent.
+            if size < 2 {
+                return false;
+            }
             if bytes[5] != ETF_VERSION {
                 return false;
             }
             let tag = bytes[6];
             if tag == SMALL_TUPLE_EXT {
-                if bytes.len() < 8 {
+                if bytes.len() < 8 || size < 3 {
                     return false;
                 }
                 if bytes[7] < 4 {

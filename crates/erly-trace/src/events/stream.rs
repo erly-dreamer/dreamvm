@@ -266,8 +266,12 @@ impl std::iter::FusedIterator for EventStream<'_> {}
 /// A candidate is accepted when all of the following hold:
 ///
 /// 1. The byte at `p` is `0x00` or `0x01`.
-/// 2. The four bytes at `p+1..p+5` decode as a big-endian `u32` whose
-///    value is at most `MAX_FRAME_SIZE` (16 MiB).
+/// 2. For Op `0x00`, the four bytes at `p+1..p+5` decode as a
+///    big-endian `u32` body length at most `MAX_FRAME_SIZE` (16 MiB).
+///    For Op `0x01` the word is a drop *count*, not a length, and any
+///    `u32` is accepted -- the main scanner accepts every drop count
+///    (`Frame::Drop`), so the recovery heuristic must not be stricter
+///    than the path it resumes into.
 /// 3. For Op `0x00`: the declared body fits within the remaining bytes
 ///    (`p + 5 + size <= input.len()`).
 /// 4. For Op `0x00`: the byte at `p + 5` is `0x83` (ETF version
@@ -293,6 +297,18 @@ fn resync<E>(bytes: &[u8], scan_start: usize, cause: TraceError) -> Option<(usiz
         }
 
         let size = u32::from_be_bytes(bytes[p + 1..p + 5].try_into().unwrap());
+        if op == 0x01 {
+            // Drop-count header: the word is a count, not a body
+            // length. Accept it like the main scanner does.
+            let bytes_skipped = p - scan_start;
+            return Some((
+                p,
+                StreamItem::Corruption {
+                    bytes_skipped,
+                    cause,
+                },
+            ));
+        }
         if size > MAX_FRAME_SIZE {
             p += 1;
             continue;
