@@ -268,7 +268,8 @@ if shutdown != ShutdownOutcome::Drained {
 children in reverse order, then remaining hosted services retire. `Drained`
 confirms their state and captures have finished; `TimedOut` reports that
 retirement exceeded the shutdown deadline; `Halted { status }` reports that
-BEAM code called `init:stop/1` or `halt/1`. See
+BEAM code halted the VM, via a direct `halt/1` or orderly `init:stop/1`
+(which shuts the kernel down first). See
 [Errors and process lifecycle](errors-and-lifecycle.md) for all shutdown
 outcomes.
 

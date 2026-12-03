@@ -51,10 +51,13 @@ stop action with an `OwnedTerm` from `TypedGenServer`.
 
 ### Initialization readiness (`ctx.ready()`)
 
-Calling `ctx.ready()` (or entering the first receive, sleeping, or returning
-`Ok(())`) completes process startup so the caller's `spawn_process` or
-supervisor start call can return. Startup failures before readiness report
-distinct `SpawnError` variants:
+Calling `ctx.ready()` (or entering the first receive, or returning `Ok(())`)
+completes process startup so the caller's `spawn_process` or supervisor start
+call can return; in `Async` and `Fiber` bodies, the first sleep (such as
+`AsyncCtx::sleep`) also acknowledges it. The
+[lifecycle reference](../reference/rust-sdk/lifecycle.md) lists every
+acknowledgement. Startup failures before readiness report distinct
+`SpawnError` variants:
 
 - Returning an error or panicking inside a `ProcessSpec` body before
   `ctx.ready()` (or returning `Err` from a service initializer) fails the spawn
@@ -155,10 +158,14 @@ each child's `Shutdown` policy and returns a `ShutdownOutcome`; the async
 match vm.stop_blocking() {
     ShutdownOutcome::Drained => println!("all supervised children retired cleanly"),
     ShutdownOutcome::TimedOut => eprintln!("shutdown deadline elapsed before all actors exited"),
-    ShutdownOutcome::Halted { status } => eprintln!("BEAM code called halt({status})"),
+    ShutdownOutcome::Halted { status } => eprintln!("VM halted with status {status}"),
 }
 # }
 ```
+
+`Halted { status }` covers both paths: a direct `erlang:halt/1` stops at
+once, while `init:stop/1` shuts the booted kernel down first and then halts
+with the requested status.
 
 Log or return an error whenever shutdown reports `TimedOut` or `Halted` rather
 than `Drained`. Dropping `Vm` without calling `stop` tears the VM down

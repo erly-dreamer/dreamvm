@@ -176,13 +176,13 @@ fn spawn_coordinator(
 
 Inside `TypedGenServer` (`HandleCall` and `handle_cast`), DREAM passes
 `&mut ServiceContext<'_>`. Its methods return without suspending the service:
-sends join the current turn's outgoing buffer (or route directly outside a
-turn), timers hand off to the timer owner, and monitors submit their signal;
-none of them waits for another actor to act:
+live local sends join the current turn's outgoing buffer (remote or dead
+destinations route or drop directly), timers hand off to the timer owner, and
+monitors submit their signal; none of them waits for another actor to act:
 
 - `self_pid()` and `node()`: inspect this actor's `Pid` or clone the `Node`
   handle.
-- `send(...)` and `send_self(...)`: enqueue a message to another destination or
+- `send(...)` and `send_self(...)`: send a message to another destination or
   this actor's own mailbox.
 - `start_timer(...)` and `send_after(...)`: schedule future timer messages.
 - `monitor(...)` and `demonitor(...)`: watch peers for `Delivery::Down` /
@@ -192,9 +192,11 @@ none of them waits for another actor to act:
 - `resource_owner()`: lend this service's owner capability to
   `Resource::new_owned`.
 
-Keep synchronous `TypedGenServer` turns short; offload multi-millisecond CPU or
-blocking I/O work to a `Thread` actor, an async task replying via `ReplyTo`, or
-a dirty-scheduled `#[bif(typed, schedule = "dirty_cpu")]` helper.
+Keep synchronous `TypedGenServer` turns short; move multi-millisecond CPU or
+blocking I/O to a `Thread` actor or the Tokio blocking pool
+(`tokio::task::spawn_blocking`), and yielding I/O to an async task replying
+via `ReplyTo` or a dirty-scheduled `#[bif(typed, schedule = "dirty_cpu")]`
+helper.
 
 ## Preserving caller identity when entering BEAM
 
