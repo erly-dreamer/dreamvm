@@ -232,11 +232,12 @@ async fn cleanup_now_timeout_still_running() {
         panic!("expected CleanupTimeoutStillRunning");
     };
     // The reply arrives from the mock immediately, so the measured
-    // elapsed time is local round-trip overhead, nowhere near the 60 s
-    // budget.
+    // elapsed time is local round-trip overhead: strictly positive (the
+    // round trip awaits the driver at least once), nowhere near the
+    // 60 s budget, and not a constant zero.
     assert!(
-        elapsed < Duration::from_secs(1),
-        "the retained elapsed time must be the measured round trip, not the budget; got {elapsed:?}"
+        !elapsed.is_zero() && elapsed < Duration::from_secs(1),
+        "the retained elapsed time must be the measured round trip, not a constant or the budget; got {elapsed:?}"
     );
 }
 
