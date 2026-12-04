@@ -41,7 +41,10 @@
 //!   (closure).
 //! - Atoms single-quote iff the first char is not lowercase or any
 //!   char is not `[A-Za-z0-9_@]`: `ei`'s rule (`!islower` plus
-//!   `isalnum || _ || @`), narrower than the Erlang lexer's.
+//!   `isalnum || _ || @`), narrower than the Erlang lexer's. Atom
+//!   names render as Rust text, so a non-ASCII name emits UTF-8
+//!   bytes; `libei` writes the atom's Latin-1 bytes and refuses
+//!   codepoints beyond Latin-1.
 //! - Identity words (`pid.num`, `pid.serial`, `port.id`,
 //!   `port.creation`, ref words) print with C's signed `%d`, so a
 //!   32-bit word with bit 31 set renders negative. Distributed pids
@@ -85,12 +88,14 @@
 //! owns its own allocation; [`write_term`] writes into a caller-supplied
 //! sink and fails only when that sink returns an error.
 //!
-//! The output for every shape above is pinned by a differential oracle:
-//! a C harness compiled against the pinned OTP `libei` drives the real
-//! `ei_print_term` over a battery of inputs, and this crate's output is
-//! compared byte-for-byte. The signed-char `\xffffffNN` string escapes
-//! and the signed-`%d` identity-word renderings come from that oracle,
-//! not from a re-derivation of the C source.
+//! Every shape above except atom names is pinned by a differential
+//! oracle: a C harness compiled against the pinned OTP `libei` drives
+//! the real `ei_print_term` over a battery of inputs, and this crate's
+//! output is compared byte-for-byte. The signed-char `\xffffffNN`
+//! string escapes and the signed-`%d` identity-word renderings come
+//! from that oracle, not from a re-derivation of the C source. A
+//! byte-exact atom rendering would belong with the `erl_call`
+//! consumer, which owns the wire-side Latin-1 conversion.
 
 use std::fmt;
 
@@ -99,11 +104,12 @@ mod render;
 // Re-export Term so callers can use it without importing the root.
 pub use crate::Term;
 
-/// Format `term` to the exact text `erl_call` prints for it.
+/// Format `term` to the text `erl_call` prints for it.
 ///
 /// Returns a freshly allocated `String` with no trailing newline
-/// (`erl_call` adds its own). For the allocation-light path, use
-/// [`write_term`].
+/// (`erl_call` adds its own). Atom names outside ASCII are the one
+/// deviation from byte parity (see the module limitations). For the
+/// allocation-light path, use [`write_term`].
 pub fn print_term(term: &Term) -> String {
     let mut out = String::new();
     // Writing into a String is infallible; the only fmt::Error source

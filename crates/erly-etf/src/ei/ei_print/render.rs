@@ -417,17 +417,18 @@ fn write_export<W: Write>(out: &mut W, e: &Export) -> fmt::Result {
 /// `closure.uniq` for a NEW_FUN_EXT, per `decode_fun.c`'s
 /// `ei_decode_long` into the `long` field of `ei.h`'s closure struct).
 ///
-/// `ei` prints `closure.uniq` with `%lu` over that C `long`, so a
-/// NEGATIVE `old_uniq` sign-extends into the 64-bit `long` and prints as
-/// a large unsigned value; the `i64 as u64` conversion reproduces that
-/// LP64 rendering exactly, and positive values pass through unchanged.
+/// `ei` prints `closure.uniq` with `%lu` over that C `long`, so the
+/// rendered value follows the platform's `long` width: the `c_ulong`
+/// cast sign-extends a negative `old_uniq` where `long` is 64 bits and
+/// keeps its 32-bit pattern where `long` is 32 bits, matching `%lu` on
+/// both.
 fn write_newfun<W: Write>(out: &mut W, nf: &NewFun) -> fmt::Result {
     write!(
         out,
         "#Fun{{{}.{}.{}}}",
         nf.module.as_str(),
         nf.index,
-        (nf.old_uniq as i64) as u64
+        nf.old_uniq as core::ffi::c_ulong
     )
 }
 
@@ -761,8 +762,9 @@ mod tests {
     #[test]
     fn closure_fun_negative_old_uniq_sign_extends_like_c_long() {
         // `ei` decodes old_uniq into a C `long` (ei_decode_fun) and prints
-        // it with `%lu`, so a negative value sign-extends to 64 bits:
-        // -1 prints as 18446744073709551615 on LP64.
+        // it with `%lu`, so the unsigned rendering follows the platform's
+        // long width: -1 sign-extends to u64::MAX where long is 64 bits
+        // and keeps its 32-bit pattern where long is 32 bits.
         let node = erly_symbols::Atom::known("nonode@nohost");
         let nf = NewFun {
             size: 0,
@@ -775,7 +777,11 @@ mod tests {
             pid: erly_symbols::Pid::new(node, 0, 0, 0),
             free_vars: vec![],
         };
-        assert_eq!(p(&Term::new_fun(nf)), "#Fun{mymod.5.18446744073709551615}");
+        let expected_uniq = (-1_i64) as core::ffi::c_ulong;
+        assert_eq!(
+            p(&Term::new_fun(nf)),
+            format!("#Fun{{mymod.5.{expected_uniq}}}")
+        );
     }
 
     // ----- nested realistic RPC result -----

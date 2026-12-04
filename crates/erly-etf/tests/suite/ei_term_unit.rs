@@ -606,17 +606,26 @@ fn err_unexpected_byte() {
 #[test]
 fn err_unterminated_string() {
     assert_eq!(err("\"unclosed"), ParseErrorKind::UnterminatedString);
+    // An embedded NUL terminator names the NUL's own byte, not the end
+    // of the whole input.
+    let e = parse_term_only(b"\"a\0rest\"").expect_err("rejected");
+    assert_eq!(e.offset, 2);
 }
 
 #[test]
 fn err_unterminated_quoted_atom() {
     assert_eq!(err("'unclosed"), ParseErrorKind::UnterminatedQuotedAtom);
+    let e = parse_term_only(b"'a\0rest'").expect_err("rejected");
+    assert_eq!(e.offset, 2);
 }
 
 #[test]
 fn err_bad_list() {
     assert_eq!(err("[1,]"), ParseErrorKind::BadList);
     assert_eq!(err("[1|2,3]"), ParseErrorKind::BadList);
+    // The lookahead sits on the offending byte itself.
+    let e = parse_term_only(b"[1|2,3]").expect_err("rejected");
+    assert_eq!(e.offset, 4);
 }
 
 #[test]
@@ -631,6 +640,9 @@ fn err_bad_map() {
     // missing pair separator.
     assert_eq!(err("#{a 1}"), ParseErrorKind::BadMap);
     assert_eq!(err("#{a => 1 b => 2}"), ParseErrorKind::BadMap);
+    // The `=>` lookahead names the byte where `=>` was expected.
+    let e = parse_term_only(b"#{a 1}").expect_err("rejected");
+    assert_eq!(e.offset, 4);
 }
 
 #[test]
