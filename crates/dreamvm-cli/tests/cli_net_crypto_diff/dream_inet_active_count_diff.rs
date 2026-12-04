@@ -10,7 +10,7 @@ use crate::support;
 use std::path::Path;
 use std::process::Command;
 
-use support::{TempFile, dream_bin, otp_root, tempfile, tool_bin};
+use support::{TempFile, dream_bin, otp_root, tagged_lines, tempfile, tool_bin};
 
 const PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
@@ -257,7 +257,14 @@ fn write_framed_binary_probe() -> TempFile {
     tempfile("inet-active-framed-binary", ".escript", FRAMED_BINARY_PROBE)
 }
 
-fn run(command: &Path, args: &[&std::ffi::OsStr]) -> String {
+/// The probe's captured stdout plus stderr, so a verdict comparison can report
+/// diagnostics from a successful child too, not only from a failed one.
+struct Run {
+    stdout: String,
+    stderr: String,
+}
+
+fn run(command: &Path, args: &[&std::ffi::OsStr]) -> Run {
     let output = Command::new(command)
         .args(args)
         .env("RUST_LOG", "off")
@@ -270,11 +277,29 @@ fn run(command: &Path, args: &[&std::ffi::OsStr]) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    Run {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
 }
 
-fn result_lines(output: &str) -> Vec<&str> {
-    output.lines().filter(|line| line.contains('=')).collect()
+/// Keep only the probe's `tag=value` verdict lines, with the tag validated by
+/// the shared projection so an incidental stdout diagnostic carrying an equals
+/// sign cannot enter the inventory comparison.
+fn result_lines(run: &Run) -> Vec<String> {
+    tagged_lines(&run.stdout, '=')
+}
+
+impl Run {
+    /// Captured output for a failure message: stdout, then stderr when the
+    /// child wrote any, so diagnostics from a successful leg are not dropped.
+    fn report(&self) -> String {
+        if self.stderr.trim().is_empty() {
+            self.stdout.clone()
+        } else {
+            format!("{}\n--- stderr ---\n{}", self.stdout, self.stderr)
+        }
+    }
 }
 
 #[test]
@@ -312,12 +337,15 @@ fn classic_active_count_transitions_match_otp() {
     assert_eq!(
         result_lines(&otp),
         expected,
-        "pinned OTP active-count baseline changed:\n{otp}"
+        "pinned OTP active-count baseline changed:\n{}",
+        otp.report()
     );
     assert_eq!(
         result_lines(&dream),
         result_lines(&otp),
-        "DREAM classic active-count behavior diverged from OTP:\nDREAM:\n{dream}\nOTP:\n{otp}"
+        "DREAM classic active-count behavior diverged from OTP:\nDREAM:\n{}\nOTP:\n{}",
+        dream.report(),
+        otp.report()
     );
 }
 
@@ -339,12 +367,15 @@ fn raw_tcp_active_two_fifo_matches_otp() {
     assert_eq!(
         result_lines(&otp),
         ["raw_exhaust={{tcp,<<1>>},{tcp,<<2,3>>},tcp_passive,false}"],
-        "pinned OTP raw active-count baseline changed:\n{otp}",
+        "pinned OTP raw active-count baseline changed:\n{}",
+        otp.report(),
     );
     assert_eq!(
         result_lines(&dream),
         result_lines(&otp),
-        "DREAM raw active-count FIFO diverged from OTP:\nDREAM:\n{dream}\nOTP:\n{otp}",
+        "DREAM raw active-count FIFO diverged from OTP:\nDREAM:\n{}\nOTP:\n{}",
+        dream.report(),
+        otp.report(),
     );
 }
 
@@ -366,12 +397,15 @@ fn packet_line_list_active_two_fifo_matches_otp() {
     assert_eq!(
         result_lines(&otp),
         ["list_exhaust={{tcp_list,<<\"one\\n\">>},{tcp_list,<<\"two\\n\">>},tcp_passive,false}"],
-        "pinned OTP line/list active-count baseline changed:\n{otp}",
+        "pinned OTP line/list active-count baseline changed:\n{}",
+        otp.report(),
     );
     assert_eq!(
         result_lines(&dream),
         result_lines(&otp),
-        "DREAM line/list active-count FIFO diverged from OTP:\nDREAM:\n{dream}\nOTP:\n{otp}",
+        "DREAM line/list active-count FIFO diverged from OTP:\nDREAM:\n{}\nOTP:\n{}",
+        dream.report(),
+        otp.report(),
     );
 }
 
@@ -395,11 +429,14 @@ fn packet_line_binary_header_shapes_match_otp() {
         [
             "framed_binary={{binary,<<\"plain\\n\">>},{improper,<<\"eig\">>,<<\"ht\\n\">>},{proper,<<\"ok\\n\">>},tcp_passive}"
         ],
-        "pinned OTP framed binary header baseline changed:\n{otp}",
+        "pinned OTP framed binary header baseline changed:\n{}",
+        otp.report(),
     );
     assert_eq!(
         result_lines(&dream),
         result_lines(&otp),
-        "DREAM framed binary header behavior diverged from OTP:\nDREAM:\n{dream}\nOTP:\n{otp}",
+        "DREAM framed binary header behavior diverged from OTP:\nDREAM:\n{}\nOTP:\n{}",
+        dream.report(),
+        otp.report(),
     );
 }

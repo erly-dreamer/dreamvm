@@ -177,8 +177,10 @@ fn run_probe(
     }
 }
 
-/// DREAM must report the same `session_id` shape as OTP: a 32-byte binary on
-/// both TLS 1.3 and TLS 1.2 under the default `middlebox_comp_mode = true`.
+/// DREAM must report the same `session_id` shape as OTP: a 32-byte binary for
+/// both versions. Under TLS 1.3 the value comes from the default
+/// `middlebox_comp_mode = true` substitution; under TLS 1.2 the session id is
+/// inherent to the protocol handshake.
 #[test]
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn session_id_matches_otp_shape() {
@@ -195,7 +197,7 @@ fn session_id_matches_otp_shape() {
         assert_eq!(
             otp.all, "{present,32}",
             "OTP/OTP baseline ({version}): connection_information/1 must carry a \
-             32-byte session_id under the default middlebox_comp_mode=true"
+             32-byte session_id"
         );
         assert_eq!(
             otp.selected, "{present,32}",

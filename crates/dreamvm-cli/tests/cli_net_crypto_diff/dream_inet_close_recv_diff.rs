@@ -24,16 +24,17 @@
 //!    longer than the close. This one does not hang, which is why it matters:
 //!    it turns the defect into a wrong *value* (`{error, timeout}` for
 //!    `{error, closed}`) that a caller distinguishing the two acts on.
-//! 4. **owner closes** vs **a third process closes** -- OTP wakes the acceptor
-//!    either way, and DREAM's close plumbing runs from both.
+//! 4. **owner closes** vs **a third process closes** -- OTP wakes the parked
+//!    receive either way, and DREAM's close plumbing runs from both.
 //! 5. **`inet:close/1`** rather than `gen_udp:close/1` -- the same wake through
 //!    the other public entry point.
 //!
 //! A sixth shape checks the one accepted receive and refused second caller
 //! on the same descriptor: see [`TWO_RECVS_TAG`].
 //!
-//! Every shape runs over both `gen_udp` and `gen_sctp`, but only the UDP half
-//! is unconditional. See [`SCTP_TAGS`] for when the SCTP half is compared and
+//! Shapes 1-4 run over both `gen_udp` and `gen_sctp`; the `inet:close/1`
+//! variant and the two-receiver shape are UDP-only. Only the UDP half is
+//! unconditional -- see [`SCTP_TAGS`] for when the SCTP half is compared and
 //! what makes it drop out.
 //!
 //! A wall bound is mandatory: the regression is a hang, so an unbounded test
@@ -49,8 +50,10 @@ use std::process::Command;
 use std::time::Duration;
 
 /// Generous next to the ~15s the probe needs on either engine, and far under
-/// nextest's slow-timeout, so a parked receive reports as a test failure naming
-/// the shape rather than as an aborted run.
+/// nextest's slow-timeout, so a parked receive fails the test inside the bound
+/// with the captured output: each verdict prints only after its case returns,
+/// so the first shape missing a verdict in that output names the case that
+/// hung.
 const WALL: Duration = Duration::from_secs(120);
 
 /// The datagram verdict tags compared between the two engines, in order.
