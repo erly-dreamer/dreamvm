@@ -39,6 +39,11 @@ fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
 
+/// Build a finite ETF float term for Stats-family percentage rows.
+fn stats_float(v: f64) -> Term {
+    Term::Float(erly_etf::EtfFloat::try_from(v).expect("finite"))
+}
+
 fn exit_tuple(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("EXIT"), reason])
 }
@@ -230,6 +235,47 @@ async fn stats_list_with_malformed_thread_map_yields_decode() {
     );
 }
 
+/// The shared offline parser admits the wider msacc result domain
+/// (including `msacc_stats` percentage rows with a `system` field).
+/// The live `msacc:stats/0` contract promises the Data family, so a
+/// fully well-formed Stats-family list must surface as `Decode` rather
+/// than be returned as an `MsaccData` of the wrong kind.
+#[tokio::test]
+async fn stats_family_list_yields_decode_not_data() {
+    let stats_thread = Term::Map(vec![
+        (atom_term("$type"), atom_term("msacc_stats")),
+        (atom_term("type"), atom_term("scheduler")),
+        (atom_term("id"), Term::SmallInteger(1)),
+        (atom_term("system"), stats_float(0.5)),
+        (
+            atom_term("counters"),
+            Term::Map(vec![(
+                atom_term("sleep"),
+                Term::Map(vec![
+                    (atom_term("thread"), stats_float(1.5)),
+                    (atom_term("system"), stats_float(0.5)),
+                ]),
+            )]),
+        ),
+    ]);
+    let list = Term::List {
+        elements: vec![stats_thread],
+        tail: Box::new(Term::Nil),
+    };
+    let live = build_live(vec![list]);
+    let err = live.stats().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccTokioClientError::Decode {
+                call: "msacc:stats",
+                ..
+            }
+        ),
+        "expected Decode for msacc_stats rows, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // sample() success path
 // ---------------------------------------------------------------------------
@@ -353,4 +399,16 @@ async fn decode_error_does_not_prevent_subsequent_call() {
         second.is_ok(),
         "second call on same MsaccTokioClient should succeed; got {second:?}"
     );
+}
+
+/// The tokio `sample_start_timeout` saturates instead of panicking on a
+/// window whose addition to the fixed base overflows `Duration`
+/// (mirrors the blocking sibling in `msacc_blocking/window_timeout.rs`).
+#[test]
+fn sample_start_timeout_saturates_on_overflow() {
+    use std::time::Duration;
+
+    use erly_inspect::msacc::tokio::_internals::sample_start_timeout;
+
+    assert_eq!(sample_start_timeout(Duration::MAX), Duration::MAX);
 }

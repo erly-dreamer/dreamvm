@@ -73,3 +73,12 @@ fn sample_start_timeout_zero_window_yields_default() {
     // helper itself is total -- the formula is well-defined.
     assert_eq!(sample_start_timeout(Duration::ZERO), DEFAULT_RPC_TIMEOUT);
 }
+
+/// The base-plus-window addition saturates instead of panicking: a window
+/// whose addition to the fixed base overflows `Duration` yields
+/// `Duration::MAX` (matching `duration_to_ms`'s clamp), so `sample` never
+/// panics on a caller-supplied window.
+#[test]
+fn sample_start_timeout_saturates_on_overflow() {
+    assert_eq!(sample_start_timeout(Duration::MAX), Duration::MAX);
+}

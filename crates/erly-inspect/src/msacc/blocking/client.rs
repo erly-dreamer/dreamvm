@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::deps::erly_erldist::HandshakeIdentity;
 use crate::deps::erly_erldist::PeerInfo;
 use crate::deps::erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
-use crate::deps::erly_msacc::{MsaccData, parse_term};
+use crate::deps::erly_msacc::{MsaccData, MsaccError, MsaccKind, parse_term};
 use crate::deps::erly_rpc::{Rpc, take_badrpc_reason};
 use crate::deps::erly_rpc_blocking::{BlockingClient, DEFAULT_RPC_TIMEOUT};
 use erly_etf::Term;
@@ -58,8 +58,9 @@ impl<A: Adapter> MsaccClient<A> {
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
     /// for a reply before returning [`MsaccClientError::RpcTimeout`]).
-    /// Defaults to 5s. For `sample(duration)` the effective deadline is
-    /// this value plus `duration`.
+    /// Defaults to 5s. The `msacc:start/1` leg of
+    /// [`sample`](Self::sample) uses the fixed `DEFAULT_RPC_TIMEOUT +
+    /// duration` budget instead, independent of this setting.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
     }
@@ -67,8 +68,9 @@ impl<A: Adapter> MsaccClient<A> {
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment: a short timeout for interactive use, a longer one for
     /// slow operations. Applies to every subsequent query on this client.
-    /// For `sample(duration)` the effective deadline is this value plus
-    /// `duration`.
+    /// The `msacc:start/1` leg of [`sample`](Self::sample) uses the fixed
+    /// `DEFAULT_RPC_TIMEOUT + duration` budget instead, independent of
+    /// this setting.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.0.set_rpc_timeout(timeout);
     }
@@ -113,7 +115,8 @@ impl<A: Adapter> MsaccClient<A> {
     /// return the resulting `msacc:stats/0` snapshot.
     ///
     /// The remote BEAM blocks for `duration`; the per-call RPC timeout
-    /// is the underlying envelope timeout (5s default) plus `duration`.
+    /// for the start leg is the fixed `DEFAULT_RPC_TIMEOUT + duration`
+    /// budget, independent of the configured per-call timeout.
     /// Returns [`MsaccData`] of kind [`MsaccKind::Data`](crate::msacc::blocking::MsaccKind::Data).
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
@@ -178,7 +181,10 @@ impl<A: Adapter> MsaccClient<A> {
 /// `stats/0` returns the list of msacc maps directly, with no `{ok, _}`
 /// envelope. Anything that is not a proper list (or `Nil` for an empty
 /// result) is `UnexpectedReply`. A list that fails
-/// `erly_trace::msacc::parse_term` maps to `Decode`.
+/// `erly_trace::msacc::parse_term` maps to `Decode`, as does a list the
+/// shared offline parser accepts but whose rows are outside the live
+/// `stats/0` contract (the parser also admits the wider offline result
+/// domain, e.g. `msacc_stats` percentage rows).
 fn decode_stats_reply(mut reply: Term) -> Result<MsaccData, MsaccClientError> {
     let call = "msacc:stats";
     if let Some(reason) = take_badrpc_reason(&mut reply) {
@@ -197,7 +203,19 @@ fn decode_stats_reply(mut reply: Term) -> Result<MsaccData, MsaccClientError> {
             });
         }
     }
-    parse_term(reply).map_err(|source| MsaccClientError::Decode { call, source })
+    let data = parse_term(reply).map_err(|source| MsaccClientError::Decode { call, source })?;
+    if data.kind() != MsaccKind::Data {
+        return Err(MsaccClientError::Decode {
+            call,
+            source: MsaccError::InvalidShape {
+                detail: format!(
+                    "live msacc:stats/0 reply carries {:?} rows; expected msacc_data",
+                    data.kind()
+                ),
+            },
+        });
+    }
+    Ok(data)
 }
 
 // ---------------------------------------------------------------------------
@@ -206,14 +224,16 @@ fn decode_stats_reply(mut reply: Term) -> Result<MsaccData, MsaccClientError> {
 
 /// Compute the per-call `run_rpc` timeout for the `msacc:start/1` leg
 /// of a `sample(duration)` call. The remote BIF blocks for `duration`,
-/// so the deadline must include it on top of the base envelope budget;
-/// otherwise any window above the current `rpc_timeout` would always trip
-/// `RpcTimeout`.
+/// so the deadline must include it on top of the fixed base budget;
+/// otherwise any window above the default `rpc_timeout` would always trip
+/// `RpcTimeout`. The addition saturates at `Duration::MAX`: an
+/// unrepresentable budget means "wait as long as representable", matching
+/// [`duration_to_ms`]'s clamp.
 ///
 /// Used both by `sample()` (production) and by the window-arithmetic
 /// tests via `_internals`.
 pub fn sample_start_timeout(duration: Duration) -> Duration {
-    DEFAULT_RPC_TIMEOUT + duration
+    DEFAULT_RPC_TIMEOUT.saturating_add(duration)
 }
 
 /// Convert a `Duration` to milliseconds, rounding up so any non-zero

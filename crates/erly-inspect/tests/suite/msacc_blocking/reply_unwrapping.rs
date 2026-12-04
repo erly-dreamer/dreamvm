@@ -33,6 +33,11 @@ fn valid_msacc_data_list() -> Term {
     }
 }
 
+/// Build a finite ETF float term for Stats-family percentage rows.
+fn stats_float(v: f64) -> Term {
+    Term::Float(erly_etf::EtfFloat::try_from(v).expect("finite"))
+}
+
 // ---------------------------------------------------------------------------
 // available() tests
 // ---------------------------------------------------------------------------
@@ -224,6 +229,47 @@ fn stats_list_with_malformed_thread_map_yields_decode() {
             }
         ),
         "expected Decode, got {err:?}"
+    );
+}
+
+/// The shared offline parser admits the wider msacc result domain
+/// (including `msacc_stats` percentage rows with a `system` field).
+/// The live `msacc:stats/0` contract promises the Data family, so a
+/// fully well-formed Stats-family list must surface as `Decode` rather
+/// than be returned as an `MsaccData` of the wrong kind.
+#[test]
+fn stats_family_list_yields_decode_not_data() {
+    let stats_thread = Term::Map(vec![
+        (atom_term("$type"), atom_term("msacc_stats")),
+        (atom_term("type"), atom_term("scheduler")),
+        (atom_term("id"), Term::SmallInteger(1)),
+        (atom_term("system"), stats_float(0.5)),
+        (
+            atom_term("counters"),
+            Term::Map(vec![(
+                atom_term("sleep"),
+                Term::Map(vec![
+                    (atom_term("thread"), stats_float(1.5)),
+                    (atom_term("system"), stats_float(0.5)),
+                ]),
+            )]),
+        ),
+    ]);
+    let list = Term::List {
+        elements: vec![stats_thread],
+        tail: Box::new(Term::Nil),
+    };
+    let (mut live, _sent) = build_live(vec![list]);
+    let err = live.stats().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccClientError::Decode {
+                call: "msacc:stats",
+                ..
+            }
+        ),
+        "expected Decode for msacc_stats rows, got {err:?}"
     );
 }
 
