@@ -7,9 +7,9 @@
 //! - [`CoreDistPeer`] (`OutAtomCache`,
 //!   `InAtomCache`, `64 KiB` `DFLAG_FRAGMENTS`, ordered `FairPeerTxQueue`, and direct
 //!   `SignalEnvelope` routing into [`PidSlotDirectory`]),
-//! - `erly_erldist`'s 5-step OTP 29 distribution handshake (`Framing::Packet2` on
+//! - `erly_dist`'s 5-step OTP 29 distribution handshake (`Framing::Packet2` on
 //!   TCP, `Framing::Packet4` on TLS) plus `net_ticktime` keepalive/timeout,
-//! - [`EpmdLease`] and `erly_epmd_tokio::EpmdClient` for EPMD
+//! - [`EpmdLease`] and `erly_epmd::tokio::EpmdClient` for EPMD
 //!   ownership, registration, and discovery,
 //! - `net_kernel:monitor_nodes/1,2` and `erlang:monitor_node/2,3` notifications
 //!   constructed in [`DetachedTerm`] (`InlineWords` / `ProcessSlab`).
@@ -103,9 +103,14 @@ pub const MAX_RETAINED_NODE_EVENTS: usize = 4096;
 
 /// Classifies the length-prefixed distribution wire frame header without panics or `sret` spills.
 ///
-/// `lo` returns the declared 4-byte payload length; `hi & 1 == 1` indicates a complete frame
-/// header is present and `(hi >> 8) & 0xFF` returns the frame kind (`0` = tick, `1` = `'p'`,
-/// `2` = `'D'`, `3` = `'E'`, `4` = `'F'`, `255` = unknown/invalid).
+/// `lo` returns the declared 4-byte payload length. A declared length of zero
+/// is the keepalive tick: `{lo: 0, hi: 1}` without reading any payload byte.
+/// Otherwise `hi & 1 == 1` indicates the frame's first payload byte is a
+/// recognized kind prefix (not that the whole frame body is present) and
+/// `(hi >> 8) & 0xFF` returns that kind (`1` = `'p'`, `2` = `'D'`, `3` = `'E'`,
+/// `4` = `'F'`, `5` = hub meta, `6` = hub route). With `lo > 0`, `hi == 0`
+/// means the prefix byte is absent, and `hi & 1 == 0` with kind bits `255`
+/// means the prefix byte is unrecognized.
 #[inline(never)]
 pub fn core_node_probe_wire_frame(frame_with_len: &[u8]) -> ScalarPair {
     let Some((len_bytes, rest)) = frame_with_len.split_first_chunk::<4>() else {
@@ -4696,7 +4701,9 @@ impl CoreDreamNode {
 // ============================================================================
 
 /// Runtime ownership wrapper combining [`CoreDreamNode`], optional [`EpmdLease`], and
-/// the background inbound accept task.
+/// the background inbound accept task. A terminal accept failure on the
+/// listener is logged and ends the accept task; the runtime stays usable for
+/// outbound dials.
 #[must_use = "keep CoreDistributionRuntime alive while serving distribution"]
 pub struct CoreDistributionRuntime {
     node: Arc<CoreDreamNode>,
@@ -4711,6 +4718,10 @@ impl CoreDistributionRuntime {
     /// Call [`CoreDreamNode::listen`] before calling this constructor, or use
     /// [`Self::start_with_epmd`].
     ///
+    /// # Panics
+    /// Panics if called outside a Tokio runtime context: the accept task is
+    /// spawned with `tokio::spawn`, which requires a running runtime.
+    ///
     /// # Errors
     /// Returns [`DistNodeError::NotListening`] if `node` has no bound listener.
     pub fn start(
@@ -4721,6 +4732,10 @@ impl CoreDistributionRuntime {
     }
 
     /// Starts an inbound accept loop around a shared `Arc<CoreDreamNode>`.
+    ///
+    /// # Panics
+    /// Panics if called outside a Tokio runtime context: the accept task is
+    /// spawned with `tokio::spawn`, which requires a running runtime.
     ///
     /// # Errors
     /// Returns [`DistNodeError::NotListening`] if `node` has no bound listener.
@@ -4816,7 +4831,13 @@ impl CoreDistributionRuntime {
                                     .await;
                                 });
                             }
-                            Err(_) => break,
+                            Err(err) => {
+                                // The listener itself failed (EMFILE, EBADF, ...): no
+                                // further inbound connections can be accepted, so the
+                                // loop ends and the runtime's accept task finishes.
+                                tracing::warn!(%err, "distribution listener stopped accepting");
+                                break;
+                            }
                         }
                     }
                 }
@@ -6497,9 +6518,12 @@ impl PendingTxBatch {
 
     fn refill_from(&mut self, peer: &mut CoreDistPeer) {
         const MAX_BATCH_FRAMES: usize = 8;
-        const MAX_BATCH_BYTES: usize = 512 * 1024;
+        // Refill watermark, not a hard byte cap: once the batch holds at least
+        // one frame, another whole frame is taken only while the accumulated
+        // byte count stays below this, so a single large frame always passes.
+        const REFILL_WATERMARK_BYTES: usize = 512 * 1024;
         while self.frames.len() < MAX_BATCH_FRAMES
-            && (self.frames.is_empty() || self.bytes < MAX_BATCH_BYTES)
+            && (self.frames.is_empty() || self.bytes < REFILL_WATERMARK_BYTES)
         {
             let Some((hdr, body)) = peer.tx_queue.pop_next_wire_parts() else {
                 break;
