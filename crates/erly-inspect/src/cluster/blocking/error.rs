@@ -5,8 +5,10 @@
 //! ([`Connect`](ClusterClientError::Connect)), adapter transport errors
 //! ([`Adapter`](ClusterClientError::Adapter)), session-level encode, decode,
 //! and bad-rpc failures ([`Cluster`](ClusterClientError::Cluster)), the
-//! per-call deadline ([`RpcTimeout`](ClusterClientError::RpcTimeout)), and
-//! connection loss ([`NodeDown`](ClusterClientError::NodeDown)).
+//! per-call deadline ([`RpcTimeout`](ClusterClientError::RpcTimeout)),
+//! connection loss ([`NodeDown`](ClusterClientError::NodeDown)), and the
+//! zero-creation identity rejection
+//! ([`ZeroCreation`](ClusterClientError::ZeroCreation)).
 
 use crate::cluster::SessionError;
 use crate::deps::erly_erldist::NodeDownReason;
@@ -16,9 +18,11 @@ use crate::deps::erly_rpc::ZeroCreation;
 /// Errors returned by [`crate::cluster::blocking::ClusterClient`] methods.
 ///
 /// Covers the full failure space for a single-peer live client:
-/// connection setup (`Connect`), adapter transport errors (`Adapter`),
-/// all sans-io session errors (`Cluster`), and the live-only per-call
-/// deadline (`RpcTimeout`) and channel-lost (`NodeDown`) variants.
+/// connection setup (`Connect`), the zero-creation identity rejection
+/// (`ZeroCreation`), adapter transport errors (`Adapter`), the live-only
+/// per-call deadline (`RpcTimeout`) and channel-lost (`NodeDown`)
+/// variants, and `Cluster` for the remaining session errors (encode,
+/// decode, and bad-rpc) that have no dedicated variant.
 #[derive(Debug, thiserror::Error)]
 pub enum ClusterClientError {
     /// The EPMD lookup or dist handshake failed during
@@ -81,8 +85,12 @@ pub enum ClusterClientError {
     /// `call` names the `ClusterClient` method that saw the node-down event.
     /// `reason` carries the dist-layer close reason captured from the
     /// `DistEvent::Closed` event that purged the pending entry, or `None` if
-    /// no `Closed` was observed in the same poll batch.
-    #[error("node down during {call}")]
+    /// no `Closed` was observed in the same poll batch. A captured reason
+    /// is included in the default display.
+    #[error(
+        "node down during {call}{}",
+        reason.as_ref().map(|r| format!(" ({r:?})")).unwrap_or_default()
+    )]
     NodeDown {
         /// Name of the ClusterClient method that saw the node-down event.
         call: &'static str,
@@ -139,3 +147,32 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<ClusterClientError>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_down_display_includes_captured_reason() {
+        let err = ClusterClientError::NodeDown {
+            call: "process_list",
+            reason: Some(NodeDownReason::NetTickTimeout),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("node down during process_list"), "{msg}");
+        assert!(
+            msg.contains("NetTickTimeout"),
+            "display must include the captured close reason, got {msg}"
+        );
+
+        let without_reason = ClusterClientError::NodeDown {
+            call: "process_list",
+            reason: None,
+        };
+        assert_eq!(
+            without_reason.to_string(),
+            "node down during process_list",
+            "a missing close reason must render as before"
+        );
+    }
+}

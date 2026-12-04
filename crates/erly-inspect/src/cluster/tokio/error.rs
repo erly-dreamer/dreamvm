@@ -66,8 +66,12 @@ pub enum ClusterTokioClientError {
     /// `call` names the `ClusterTokioClient` method that saw node-down.
     /// `reason` carries the dist-layer close reason captured from the
     /// `DistEvent::Closed` event that purged the pending entry, or `None`
-    /// if no `Closed` was observed in the same poll batch.
-    #[error("node down during {call}")]
+    /// if no `Closed` was observed in the same poll batch. A captured
+    /// reason is included in the default display.
+    #[error(
+        "node down during {call}{}",
+        reason.as_ref().map(|r| format!(" ({r:?})")).unwrap_or_default()
+    )]
     NodeDown {
         /// Name of the method that saw the node-down event.
         call: &'static str,
