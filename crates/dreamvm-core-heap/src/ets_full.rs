@@ -34,8 +34,9 @@ pub const ETS_SHARDS: usize = 16;
 pub const ETS_SHARD_MASK: usize = ETS_SHARDS - 1;
 pub const ETS_COUNTER_STRIPES: usize = 64;
 
-/// `128 B` cache-line-pair aligned `RwLock` wrapper preventing cross-core spatial-prefetcher
-/// false sharing across adjacent hash stripes and `DbTableCATree` base nodes.
+/// `128 B`-aligned `RwLock` wrapper (`repr(align(128))`) for adjacent hash stripes and
+/// CATree base nodes. The type guarantees only the alignment; whether that prevents
+/// cross-core false sharing on a given part is a hardware observation.
 #[repr(align(128))]
 pub struct CacheAlignedRwLock<T>(pub RwLock<T>);
 
@@ -153,6 +154,11 @@ pub enum EtsTableType {
 /// Appends `{Id, Size, Refc}` for each off-heap reference-counted binary reference
 /// held by `row` (both direct `HDR_REFC_BIN` words and `HDR_SUB_BIN` slices backed
 /// by an off-heap `HDR_REFC_BIN`).
+///
+/// `Id` is the backing `Arc`'s allocation address (process-local identity, not a
+/// stable cross-process identifier). The walk visits at most `1 << 20` term nodes
+/// per row and stops silently at that bound, so a deeply shared row can report a
+/// truncated, per-visit (not per-distinct-binary) list.
 fn row_binary_refs(row: &DetachedRow, out: &mut Vec<(u64, usize, usize)>) {
     if row.shared_bins.is_empty() {
         return;
@@ -269,6 +275,11 @@ impl Drop for EtsBinQuotaGuard {
 }
 
 /// Self-contained compact `SPACE_DETACHED` (`0b11`) row slab accounted under `OriginAlloc<Ets>`.
+///
+/// Treat a row as immutable once admitted: `ets_bin_guard` charged the retained
+/// bin bytes captured by `from_parts`, so mutating `shared_bins` (or swapping in a
+/// new row other than through the crate's replace-and-retire helpers) afterwards
+/// desynchronizes that charge from the row's contents.
 pub struct DetachedRow {
     pub words: EtsWordVec,
     pub shared_bins: EtsBinVec,
@@ -392,6 +403,10 @@ impl DetachedRow {
     /// Extracts a self-contained key-only `SPACE_DETACHED` pivot for `CatreeRouteNode`
     /// with **zero `ColdRef`s** and **zero `Arc<TrackedBinBox>` handles** (inlining any
     /// `HDR_REFC_BIN` key bytes into `OriginAlloc<Ets>` `HDR_HEAP_BIN` words).
+    ///
+    /// A refc key whose backing lookup fails inlines as the empty byte string; every
+    /// other shape assumption fails fast, so callers must pass keys from a valid row.
+    /// The inlined bytes are charged as row words, not as retained bin bytes.
     fn extract_key_only_pivot(&self, key_word: RawWord) -> (Self, RawWord) {
         if !key_word.is_direct_ptr() || key_word.ptr_space() != SPACE_DETACHED {
             return (
@@ -525,6 +540,9 @@ impl DetachedRow {
     }
 
     /// Copies an arbitrary term DAG from `RegionOwner` into a `SPACE_DETACHED` `DetachedRow`.
+    ///
+    /// A `with_heap_mut` closure that cannot open (unavailable old-space extent)
+    /// is reported as the `HeapErr::BadArg` sentinel.
     pub fn from_owner(owner: &mut RegionOwner, root: RawWord) -> Result<Self, HeapErr> {
         let mut res = Err(HeapErr::BadArg);
         let _ = owner.with_heap_mut(|heap| {
@@ -535,6 +553,10 @@ impl DetachedRow {
 
     /// Copies `word` (which may be `self.root` or any sub-DAG inside `self`) into `heap`
     /// (`SPACE_YOUNG` / `OverflowScratch`), sharing `Arc<TrackedBinBox>` binaries zero-copy.
+    ///
+    /// Source words that cannot be classified or whose backing lookup fails pass
+    /// through unchanged rather than erroring; valid row storage (and, for kept
+    /// literals, literal-space leaves) is therefore a caller-side guarantee.
     pub fn copy_to_heap(&self, heap: &mut HeapMut<'_>, word: RawWord) -> RawWord {
         copy_term_source_to_heap(self, word, heap)
     }
@@ -585,7 +607,9 @@ pub fn copy_shared_to_heap(
 }
 
 /// A `SPACE_DETACHED` row whose references into the literal area are leaves to
-/// keep, not row objects to copy.
+/// keep, not row objects to copy. The copy destination must be able to resolve
+/// `SPACE_LITERAL` (as a process heap with a literal snapshot can) for such
+/// leaves to stay meaningful.
 #[derive(Clone, Copy)]
 struct KeptLiterals<'a>(&'a DetachedRow);
 
@@ -673,16 +697,14 @@ pub fn estimate_ets_term_bytes(heap: &HeapMut<'_>, root: RawWord) -> usize {
             ptr_tag
         };
         if norm_tag == TAG_CONS {
-            if let Some(s) = copy_read_tail(heap, w, TAG_CONS)
-                && let Some(pair) = s.get(..2)
-            {
+            if let Some(pair) = heap.object_tail(w, TAG_CONS).and_then(|s| s.get(..2)) {
                 words = words.saturating_add(2);
                 stack.push(pair[1]);
                 stack.push(pair[0]);
             }
             continue;
         }
-        let Some(tail) = copy_read_tail(heap, w, norm_tag) else {
+        let Some(tail) = heap.object_tail(w, norm_tag) else {
             continue;
         };
         let Some(&hdr) = tail.first() else {
@@ -920,8 +942,9 @@ pub(crate) fn copy_term_source_to_heap<'a, S: TermSource<'a>>(
         return root;
     }
 
-    // Zero-alloc fast paths for flat immediate tuples and non-traced boxed leaves
-    // (floats, bignums, heap binaries, local refs, external ids, cold handles).
+    // Staging-free fast paths for flat immediate tuples and non-traced boxed
+    // leaves (`0` template/memo/work `Vec`s): they write straight into young
+    // headroom, spilling to the overflow owner only when it is exhausted.
     if let Some(ptr_tag) = src.ptr_tag(root) {
         if ptr_tag == TAG_TUPLE {
             if let Some(tail) = src.object_tail(root, TAG_TUPLE)
@@ -1765,6 +1788,9 @@ impl Default for SetShard {
 }
 
 impl SetShard {
+    /// Rounds `cap` up to a power of two with a minimum of eight slots. Slot
+    /// representability and the backing allocation itself follow the Rust `Vec`
+    /// operations (allocation failure aborts, as everywhere in this engine).
     pub fn with_capacity_pow2(cap: usize) -> Self {
         let cap = cap.next_power_of_two().max(8);
         Self {
@@ -6162,6 +6188,9 @@ impl EtsTable {
 
     /// OTP `ets:lookup_element(Tab, Key, Pos)`: returns element for `Set`/`OrderedSet`,
     /// or list of elements in insertion order for `Bag`/`DuplicateBag`.
+    ///
+    /// A missing key and an out-of-range `Pos` on a found row both return
+    /// `HeapErr::BadArg`, as does `Pos == 0`.
     pub fn lookup_element_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -6211,6 +6240,9 @@ impl EtsTable {
     }
 
     /// Single-probe `ets:lookup_element(Tab, Key, Pos, Default)` (OTP 26+/29).
+    ///
+    /// A missing key yields `Ok(default_val)`, while `Pos == 0` or an out-of-range
+    /// `Pos` on a found row still returns `HeapErr::BadArg`.
     pub fn lookup_element_default_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -6688,6 +6720,10 @@ impl EtsTable {
         if op.threshold.is_none()
             && let Some(incr_i) = op.incr.as_small()
         {
+            // One scalar probe per entry point: the Set probe below and the
+            // CATree inline update both return the new value directly, and a
+            // miss falls straight to the general storage branch, so no path
+            // probes the same row twice.
             if !key.is_direct_ptr()
                 && (key.0 & TAG_MASK) != TAG_OVERFLOW
                 && let Some(res) = self.update_counter_small_probe(key, op.pos_1based, incr_i)
@@ -6713,7 +6749,7 @@ impl EtsTable {
                 }
             }
         }
-        let mut results = self.update_counter_many_in_heap(heap, key, &[op])?;
+        let mut results = self.update_counter_general_in_heap(heap, key, &[op])?;
         Ok(results.pop().unwrap_or(RawWord::small(0)))
     }
 
@@ -6749,6 +6785,17 @@ impl EtsTable {
             return Ok(vec![res]);
         }
 
+        self.update_counter_general_in_heap(heap, key, ops)
+    }
+
+    /// The general counter storage branch shared by both `update_counter`
+    /// entry points after their (single) scalar probe has missed.
+    fn update_counter_general_in_heap(
+        &self,
+        heap: &mut HeapMut<'_>,
+        key: RawWord,
+        ops: &[CounterOp],
+    ) -> Result<Vec<RawWord>, HeapErr> {
         match &self.storage {
             EtsStorage::Set(shards) => {
                 let atoms = self.atoms.as_deref();
@@ -7215,6 +7262,10 @@ impl EtsTable {
     }
 
     /// Exports a clone of every live [`DetachedRow`] in `self`, for capturing a boot image.
+    ///
+    /// Ordered stores export under one read guard, while hash shards and CATree
+    /// bases are visited through separate read windows; the aggregate is a
+    /// consistent whole only when writers are quiescent during the capture.
     #[must_use]
     pub fn export_rows(&self) -> Vec<DetachedRow> {
         let mut rows = Vec::new();
@@ -7579,6 +7630,10 @@ impl EtsTable {
     /// One pass of `erl_db_hash.c`'s select over a hash table, from slot
     /// `slot_ix` of the table's slots numbered in order, pushing each match
     /// onto the front of `match_list`.
+    ///
+    /// Shard slot counts are sampled once for the numbering; a shard that grows
+    /// between that sample and its walk can shift the numbering of later slots
+    /// within this pass.
     #[allow(clippy::too_many_arguments)]
     pub fn hash_select_walk(
         &self,
@@ -7807,10 +7862,15 @@ impl EtsTable {
 
 #[inline(always)]
 fn copy_single_row_as_list(row: &DetachedRow, heap: &mut HeapMut<'_>) -> RawWord {
-    if row.root.0 == RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0
+    let flat_immediate_tuple = row.root.0 == RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0
         && row.shared_bins.is_empty()
         && row.cold_refs.is_empty()
-    {
+        && row
+            .words
+            .first()
+            .is_some_and(|hdr| (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE)
+        && row.words[1..].iter().all(|&w| is_immediate_word(w));
+    if flat_immediate_tuple {
         let n = row.words.len();
         let top = heap.young_top;
         let total = n + 2;
@@ -8185,7 +8245,8 @@ fn can_match_step<'a, S: TermSource<'a>>(
 }
 
 /// Evaluates `ms` on `row`, appending its heap value to `found` and counting in `got`,
-/// or without `found` counting only matches whose value is `true` (`0` heap/scratch words!).
+/// or without `found` counting only matches whose value is `true` (no result-list
+/// writes; evaluation still runs through the caller-provided scan scratch).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn eval_and_take_match(
@@ -8213,7 +8274,8 @@ fn eval_and_take_match(
     }
 }
 
-/// Where one `EtsTable::ordered_select_walk` pass starts.
+/// Where one `EtsTable::ordered_select_walk` pass starts. Key words in `After` and
+/// `PartlyBound` are read through the `HeapMut` passed to that walk.
 #[derive(Clone, Copy)]
 pub enum WalkFrom {
     /// The table's first object, or its last walking backward.
@@ -8299,6 +8361,10 @@ fn rebuild_row_with_updates(
     ))
 }
 
+/// Copies a sub-DAG of an already-valid detached `row` into the destination slab,
+/// sharing bin `Arc`s and carrying cold custody over. `src.words` is indexed
+/// directly and headers are `expect`ed valid, so callers pass roots that resolve
+/// inside a well-formed row (as every in-tree caller does).
 fn copy_detached_subdag(
     src: &DetachedRow,
     root: RawWord,
@@ -8465,15 +8531,17 @@ fn apply_counter_ops_on_row(
         words.extend_from_slice(&new_elems);
         words.shrink_to_fit();
         shared_bins.shrink_to_fit();
-        *row = DetachedRow::from_parts(
+        let updated = DetachedRow::from_parts(
             words,
             shared_bins,
             cold_refs,
             RawWord::direct(TAG_TUPLE, SPACE_DETACHED, tuple_idx),
         );
-        *key_word = row
+        let new_key = updated
             .root_tuple_element_1based(keypos_1based)
             .ok_or(HeapErr::BadArg)?;
+        *row = updated;
+        *key_word = new_key;
     }
 
     Ok(out_vals
@@ -9053,13 +9121,16 @@ mod tests {
             let elem2 = tab.lookup_element_in_heap(h, RawWord::small(1), 2).unwrap();
             assert_eq!(elem2, b);
             assert!(elem1.is_direct_ptr(), "replaced key must be float 1.0");
+            let key_tail = h.object_tail(elem1, TAG_BOXED).unwrap();
+            assert_eq!(key_tail[0].0 & HDR_SUBTAG_MASK, HDR_FLOAT);
+            assert_eq!(f64::from_bits(key_tail[1].0), 1.0);
             // insert_new with integer 1 must return false when 1.0 is present.
             assert!(!tab.insert_new_in_heap(h, r1).unwrap());
         });
     }
 
     #[test]
-    fn flat_immediate_tuple_overwrite_and_update_element_allocate_zero_ets_bytes() {
+    fn flat_immediate_tuple_overwrite_and_update_element_net_zero_ets_bytes() {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let ok = RawWord::atom(atoms.intern("ok"));
         let next = RawWord::atom(atoms.intern("next"));
@@ -9078,7 +9149,7 @@ mod tests {
                 assert_eq!(
                     Ets::live_bytes(),
                     ets_after_insert,
-                    "flat immediate overwrite must not allocate for {ty:?}"
+                    "flat immediate overwrite must not retain extra ETS bytes for {ty:?}"
                 );
                 assert_eq!(
                     tab.lookup_element_in_heap(h, RawWord::small(7), 2).unwrap(),
@@ -9101,7 +9172,7 @@ mod tests {
                 assert_eq!(
                     Ets::live_bytes(),
                     ets_after_insert,
-                    "immediate update_element must not allocate for {ty:?}"
+                    "immediate update_element must not retain extra ETS bytes for {ty:?}"
                 );
                 let found = tab.lookup_in_heap(h, RawWord::small(7));
                 let cell = h.object_tail(found, TAG_CONS).unwrap();
@@ -9221,5 +9292,49 @@ mod tests {
             });
         }
         assert_eq!(Ets::live_bytes(), base_ets);
+    }
+
+    #[test]
+    fn take_rebases_boxed_fields_when_a_root_at_zero_row_is_not_all_immediate() {
+        // A caller-built row whose root sits at index 0 but whose fields include a
+        // boxed float. The bulk-list fast path must not claim it: general copying
+        // has to rebase the inner pointer out of `SPACE_DETACHED`.
+        let mut words: EtsWordVec = Vec::with_capacity_in(5, OriginAlloc::new());
+        words.push(RawWord::tuple_header(2));
+        words.push(RawWord::small(1));
+        words.push(RawWord::direct(TAG_BOXED, SPACE_DETACHED, 3));
+        words.push(RawWord::float_header());
+        words.push(RawWord(1.0_f64.to_bits()));
+        let row = DetachedRow::from_parts(
+            words,
+            Vec::new_in(OriginAlloc::new()),
+            Vec::new_in(OriginAlloc::new()),
+            RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0),
+        );
+        let table = EtsTable::new(EtsTableType::Set, 1).unwrap();
+        table.insert_detached_row(row).unwrap();
+
+        RegionOwner::with_capacity(128, 64)
+            .with_heap_mut(|heap| {
+                let list = table.take_in_heap(heap, RawWord::small(1));
+                let (copied, rest) = heap
+                    .object_tail(list, TAG_CONS)
+                    .unwrap()
+                    .split_first()
+                    .map(|(&h, t)| (h, t))
+                    .unwrap();
+                assert!(rest.is_empty() || rest == [RawWord::NIL]);
+                let tup = heap.object_tail(copied, TAG_TUPLE).unwrap();
+                let boxed = tup[2];
+                assert_eq!(
+                    boxed.ptr_space(),
+                    SPACE_YOUNG,
+                    "taken row must not leak a SPACE_DETACHED pointer"
+                );
+                let float = heap.object_tail(boxed, TAG_BOXED).unwrap();
+                assert_eq!(float[0].0 & HDR_SUBTAG_MASK, HDR_FLOAT);
+                assert_eq!(f64::from_bits(float[1].0), 1.0);
+            })
+            .unwrap();
     }
 }
