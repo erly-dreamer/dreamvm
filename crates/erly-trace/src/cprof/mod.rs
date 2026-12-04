@@ -31,9 +31,12 @@
 //! If you are coming from Rust and have not used cprof: it is the
 //! lightest of Erlang's three built-in profilers. `eprof` produces a
 //! text report, `fprof` writes a binary trace file, and `cprof` only
-//! bumps per-function counters, so it adds near-zero runtime overhead.
-//! The trade-off is that cprof gives call counts and nothing else: no
-//! timing, no call graph, no allocations. The return term of
+//! bumps per-function counters without generating trace messages.
+//! Lightweight is relative, not free: OTP's own docs measure roughly
+//! ten percent degradation on their workload (cprof.erl), so the
+//! overhead is real but small and workload-dependent. The trade-off
+//! is that cprof gives call counts and nothing else: no timing, no
+//! call graph, no allocations. The return term of
 //! `cprof:analyse/0` has the shape
 //! `{AllCallCount, [{Module, ModCallCount, [{{Module, Function, Arity}, FuncCallCount}, ...]}, ...]}`,
 //! sorted by descending call count. [`parse_bytes`] and [`parse_term`]
@@ -81,8 +84,8 @@
 //! than persisted.
 //!
 //! Read-only: this crate decodes recorded cprof output. Starting,
-//! stopping, and driving cprof live is the job of the sibling client
-//! crates.
+//! stopping, and driving cprof live is the job of the runtime clients
+//! in `erly-inspect`.
 
 mod error;
 mod parse;

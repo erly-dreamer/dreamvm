@@ -333,12 +333,12 @@ fn extract_count(term: Term, field: &'static str) -> Result<u64, CprofError> {
 ///
 /// The conversion itself is [`erly_etf::bigint_to_u64`]; this wrapper only
 /// attaches the cprof diagnostic -- `field` names the slot in the term
-/// being decoded (e.g. `"AllCallCount"`), and the detail reports the digit
-/// count, which is what tells a reader how far past `u64::MAX` the value
-/// was. Both arms report a digit count rather than the `BigInt` itself:
-/// `LARGE_BIG_EXT` admits up to `2^32 - 1` digit bytes, so rendering the
-/// value into an error string reached from a network reply is unbounded
-/// output on a decode path.
+/// being decoded (e.g. `"total_call_count"`), and the detail reports the
+/// digit count, which is what tells a reader how far past `u64::MAX` the
+/// value was. Both arms report a digit count rather than the `BigInt`
+/// itself: `LARGE_BIG_EXT` admits up to `2^32 - 1` digit bytes, so
+/// rendering the value into an error string reached from a network reply
+/// is unbounded output on a decode path.
 fn bigint_to_u64(b: &BigInt, field: &'static str) -> Result<u64, CprofError> {
     erly_etf::bigint_to_u64(b).ok_or_else(|| CprofError::InvalidCount {
         field,

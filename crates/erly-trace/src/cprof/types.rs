@@ -21,21 +21,25 @@ pub struct CprofAnalysis {
     /// For the single-module 3-tuple form, this is set to
     /// `ModCallCount` (the only module's sum).
     pub(crate) total_call_count: u64,
-    /// One entry per module that had any call-count data.
-    ///
-    /// Order matches the source term (cprof returns modules sorted by
-    /// descending call count). For the single-module 3-tuple form,
-    /// this contains exactly one entry.
     pub(crate) modules: Vec<CprofModule>,
 }
 
 impl CprofAnalysis {
-    /// `AllCallCount` from the source term.
+    /// The total call count: `AllCallCount` from the aggregate source
+    /// form, `ModCallCount` lifted from the single-module form, or the
+    /// caller-supplied total from [`CprofAnalysis::new`].
     pub fn total_call_count(&self) -> u64 {
         self.total_call_count
     }
 
-    /// Per-module call-count entries in source-term order.
+    /// One entry per module in the analysis.
+    ///
+    /// Aggregate form: cprof itself filters the result to modules
+    /// with a positive call count (cprof.erl `analyse(Limit)`), so
+    /// zero-count modules never appear there. Single-module form:
+    /// exactly one entry, even when its call count is zero. Order
+    /// matches the source term (cprof returns modules sorted by
+    /// descending call count).
     pub fn modules(&self) -> &[CprofModule] {
         &self.modules
     }

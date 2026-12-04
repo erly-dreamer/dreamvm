@@ -126,8 +126,16 @@ fn analyse_2_single_module() {
     // Lifts to a single-module CprofAnalysis; total_call_count == mod_call_count.
     assert_eq!(analysis.total_call_count(), 10);
     assert_eq!(analysis.modules().len(), 1);
-    assert_eq!(analysis.modules()[0].module.as_str(), "worker");
-    assert_eq!(analysis.modules()[0].mod_call_count, 10);
+    let m = &analysis.modules()[0];
+    assert_eq!(m.module.as_str(), "worker");
+    assert_eq!(m.mod_call_count, 10);
+    // The supplied function row is lifted verbatim.
+    assert_eq!(m.functions.len(), 1);
+    let f = &m.functions[0];
+    assert_eq!(f.mfa.module.as_str(), "worker");
+    assert_eq!(f.mfa.function.as_str(), "sum_to");
+    assert_eq!(f.mfa.arity, 1);
+    assert_eq!(f.call_count, 10);
 }
 
 #[test]
