@@ -1,5 +1,7 @@
 //! Qualification suite for `S6-C` Part 2:
-//! - BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVM.Grain` (`0` `tokio` required on `beam-core + grains`)
+//! - BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVM.Grain` (`0` `tokio` required on `beam-core + grains`;
+//!   the Tokio-free witness is the run built with `--no-default-features --features beam-core,grains`,
+//!   under which the gate admits no Tokio; under default features the same cases run with Tokio linked)
 //! - `SandboxSurface::PureScript` isolation (`dreamvm_grain:*` rejected with `ScriptEvalError::Undef`)
 //! - Real BEAM `Actor` identity (`Pid`, `process_info`, `monitor`, reductions) & `StatelessWorker` pools
 //! - `state_rev: u64` lost-update guard across `call_chain` and `interleave` (`put_state/1`, `state/0`,
@@ -31,7 +33,7 @@ use dreamvm_host_runtime::grain_host::{
 use dreamvm_host_runtime::script_sandbox::{ScriptEvalError, ScriptSandboxBuilder};
 use dreamvm_nif::core_codec::OwnedTerm;
 use dreamvm_test_toolchain::{
-    ElixirInstallation, ElixirToolchainError, OtpInstallation, output_bounded,
+    ElixirInstallation, OtpInstallation, output_bounded,
 };
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -83,14 +85,9 @@ fn compile_elixir_file(
     ebin: &Path,
     name: &str,
     src: &str,
-) -> Option<ElixirInstallation> {
+) -> ElixirInstallation {
     let elixir = match ElixirInstallation::discover() {
         Ok(inst) => inst,
-        Err(ElixirToolchainError::Discovery { .. })
-            if std::env::var_os("DREAMVM_EMBED_ELIXIR_ARCHIVE").is_some() =>
-        {
-            return None;
-        }
         Err(err) => panic!("pinned Elixir installation required: {err}"),
     };
     let ex_path = dir.join(format!("{name}.ex"));
@@ -115,7 +112,7 @@ fn compile_elixir_file(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    Some(elixir)
+    elixir
 }
 
 fn new_core_vm_with_ebin(ebin: &Path, elixir_opt: Option<&ElixirInstallation>) -> VmIsolate {
@@ -262,7 +259,7 @@ handle_call({mul, X}, _From, State) ->
 
     let driver_erl = r#"
 -module(core_grain_driver).
--export([run_base/0, run_elixir/0]).
+-export([run_base/0]).
 
 wait_until_waiting(Pid, 0) ->
     erlang:error({caller_not_waiting, erlang:process_info(Pid, status)});
@@ -364,12 +361,6 @@ run_base() ->
     {worker, WPid, 63} = dreamvm_grain:call({core_stateless_hash, 0}, {mul, 7}),
     true = is_pid(WPid),
     ok.
-
-run_elixir() ->
-    ok = 'Elixir.CoreElixirCounter':register_grain(),
-    {ok, 15} = 'Elixir.DreamVM.Grain':call({'Elixir.CoreElixirCounter', <<"elx-1">>}, {inc, 15}),
-    {ok, 22} = dreamvm_grain:call({'Elixir.CoreElixirCounter', <<"elx-1">>}, {inc, 7}),
-    ok.
 "#;
 
     let ebin = compile_erl_batch(
@@ -382,24 +373,6 @@ run_elixir() ->
         ],
     );
 
-    let elixir_src = r#"
-defmodule CoreElixirCounter do
-  use DreamVM.Grain,
-    mode: :single,
-    durability: :snapshot
-
-  @impl true
-  def activate(_id, :fresh), do: {:ok, 0}
-  def activate(_id, {:snapshot, s}), do: {:ok, s}
-
-  @impl true
-  def handle_call({:inc, n}, _from, s) do
-    s1 = s + n
-    {:reply, {:ok, s1}, s1}
-  end
-end
-"#;
-    let elixir_opt = compile_elixir_file(tmp.path(), &ebin, "core_elixir_counter", elixir_src);
 
     // 1. Verify `ScriptSandbox` (`SandboxSurface::PureScript`) strictly rejects `dreamvm_grain`!
     let probe_beam = fs::read(ebin.join("sandbox_grain_probe.beam")).expect("read probe beam");
@@ -432,16 +405,55 @@ end
         "expected Undef or undef Exception in PureScript sandbox, got {indirect_err:?}"
     );
 
-    // 2. Verify Tokio-free `VmIsolate` runs Erlang grains, Elixir `DreamVM.Grain`, and Rust `SyncGrainSpec`!
-    let mut vm = new_core_vm_with_ebin(&ebin, elixir_opt.as_ref());
+    // 2. Verify Tokio-free `VmIsolate` runs Erlang grains and the Rust `SyncGrainSpec`!
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
     let host = GrainHost::get_or_init_for_atoms(vm.atoms());
     host.register_sync_grain::<SyncPricingGrain>(Arc::new(InMemoryGrainStore::new()))
         .expect("register SyncPricingGrain");
 
     assert_eval_ok(&mut vm, "core_grain_driver", "run_base");
-    if elixir_opt.is_some() {
-        assert_eval_ok(&mut vm, "core_grain_driver", "run_elixir");
-    }
+}
+
+/// The Elixir grain leg has its own named outcome and requires the pinned
+/// Elixir compiler: an absent toolchain fails here instead of a combined
+/// test reporting success over a skipped leg.
+#[test]
+fn an_elixir_grain_counter_roundtrips_through_dreamvm_grain() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let driver_erl = r#"
+-module(core_elixir_driver).
+-export([run_elixir/0]).
+
+run_elixir() ->
+    ok = 'Elixir.CoreElixirCounter':register_grain(),
+    {ok, 15} = 'Elixir.DreamVM.Grain':call({'Elixir.CoreElixirCounter', <<"elx-1">>}, {inc, 15}),
+    {ok, 22} = dreamvm_grain:call({'Elixir.CoreElixirCounter', <<"elx-1">>}, {inc, 7}),
+    ok.
+"#;
+
+    let elixir_src = r#"
+defmodule CoreElixirCounter do
+  use DreamVM.Grain,
+    mode: :single,
+    durability: :snapshot
+
+  @impl true
+  def activate(_id, :fresh), do: {:ok, 0}
+  def activate(_id, {:snapshot, s}), do: {:ok, s}
+
+  @impl true
+  def handle_call({:inc, n}, _from, s) do
+    s1 = s + n
+    {:reply, {:ok, s1}, s1}
+  end
+end
+"#;
+
+    let ebin = compile_erl_batch(tmp.path(), &[("core_elixir_driver", driver_erl)]);
+    let elixir = compile_elixir_file(tmp.path(), &ebin, "core_elixir_counter", elixir_src);
+    let mut vm = new_core_vm_with_ebin(&ebin, Some(&elixir));
+    assert_eval_ok(&mut vm, "core_elixir_driver", "run_elixir");
 }
 
 // ============================================================================
@@ -1461,10 +1473,7 @@ defmodule PolyElixirTaxGrain do
   end
 end
 "#;
-        let Some(elx) = compile_elixir_file(tmp.path(), &ebin, "poly_elixir_tax_grain", elixir_src)
-        else {
-            return;
-        };
+        let elx = compile_elixir_file(tmp.path(), &ebin, "poly_elixir_tax_grain", elixir_src);
 
         ELIXIR_BOUNCE_CALLS.store(0, Ordering::SeqCst);
 
