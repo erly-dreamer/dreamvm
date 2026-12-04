@@ -283,10 +283,7 @@ fn system_info_many_short_circuits_on_decode_error() {
     // the THIRD queued reply (the first unconsumed one), not the fourth.
     let subsequent = live.system_info(SystemInfoKey::SchedulersOnline);
     assert!(
-        matches!(
-            subsequent,
-            Ok(SystemInfoValue::UnsignedInteger(42_000))
-        ),
+        matches!(subsequent, Ok(SystemInfoValue::UnsignedInteger(42_000))),
         "recovery call must consume the next queued reply (42_000), got {subsequent:?}"
     );
 }

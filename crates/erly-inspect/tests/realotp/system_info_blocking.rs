@@ -119,6 +119,20 @@ fn system_info_blocking_against_real_otp() {
         matches!(prev, SystemFlagPrevious::UnsignedInteger(_)),
         "expected UnsignedInteger previous value for BacktraceDepth, got {prev:?}"
     );
+    // Restore the captured previous depth: `system_flag(BacktraceDepth, _)`
+    // updates a node-wide setting on the shared fixture, and a later test
+    // in the same process must observe the stock value, not this test's 8.
+    let prev_value = match &prev {
+        SystemFlagPrevious::UnsignedInteger(value) => u32::try_from(*value).unwrap_or(8),
+        _ => 8,
+    };
+    let restored = live
+        .system_flag(SystemFlag::BacktraceDepth(prev_value))
+        .expect("restore backtrace_depth");
+    assert!(
+        matches!(restored, SystemFlagPrevious::UnsignedInteger(8)),
+        "expected restored previous depth 8, got {restored:?}"
+    );
 
     // -- statistics(RunQueue) --
     let run_queue = live

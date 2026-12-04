@@ -1,7 +1,5 @@
 use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
-use erly_inspect::anchor::tokio::{
-    AsyncAnchorClient, AnchorTokioClientError, ConnectOptions,
-};
+use erly_inspect::anchor::tokio::{AnchorTokioClientError, AsyncAnchorClient, ConnectOptions};
 use erly_symbols::NodeName;
 
 #[tokio::test]

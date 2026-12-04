@@ -122,7 +122,10 @@ mod tests {
             max_duration: None,
             read_timeout: None,
         };
-        assert!(limits.validate().is_err(), "zero max_events must be rejected");
+        assert!(
+            limits.validate().is_err(),
+            "zero max_events must be rejected"
+        );
         assert!(
             Limits {
                 max_events: Some(1),

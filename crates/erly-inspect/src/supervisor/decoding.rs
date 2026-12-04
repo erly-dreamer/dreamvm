@@ -523,7 +523,7 @@ pub fn parse_start_child_reply(
                 unreachable!("validated start_child error tuple");
             };
             let reason = fields.pop().expect("validated start_child error reason");
-            decode_start_child_error(reason, call)
+            decode_start_child_error(reason)
         }
         Shape::Unexpected => Err(SupervisorError::UnexpectedReply {
             call,
@@ -549,26 +549,22 @@ fn decode_child_pid_or_undefined(t: &Term) -> Option<Option<Pid>> {
 }
 
 /// Decode the error payload from `{error, Reason}` in a `start_child` reply.
-fn decode_start_child_error(
-    reason: Term,
-    call: &'static str,
-) -> Result<StartChildResult, SupervisorError> {
+fn decode_start_child_error(reason: Term) -> Result<StartChildResult, SupervisorError> {
     if matches!(&reason, Term::Atom(atom) if atom.as_str() == "already_present") {
         return Ok(StartChildResult::AlreadyPresent);
     }
-    if let Term::Tuple(fields) = &reason {
-        if fields.len() == 2
-            && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "already_started")
-        {
-            // Only the complete known shape (`Child` is a `pid()` or
-            // `undefined`) classifies as `AlreadyStarted`. OTP forwards the
-            // start function's error reason verbatim, so an
-            // `{already_started, Other}` tuple is an opaque callback reason
-            // that falls through to `StartError` with the reason preserved --
-            // not a wire violation.
-            if let Some(child) = decode_child_pid_or_undefined(&fields[1]) {
-                return Ok(StartChildResult::AlreadyStarted { child });
-            }
+    if let Term::Tuple(fields) = &reason
+        && fields.len() == 2
+        && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "already_started")
+    {
+        // Only the complete known shape (`Child` is a `pid()` or
+        // `undefined`) classifies as `AlreadyStarted`. OTP forwards the
+        // start function's error reason verbatim, so an
+        // `{already_started, Other}` tuple is an opaque callback reason
+        // that falls through to `StartError` with the reason preserved --
+        // not a wire violation.
+        if let Some(child) = decode_child_pid_or_undefined(&fields[1]) {
+            return Ok(StartChildResult::AlreadyStarted { child });
         }
     }
     Ok(StartChildResult::StartError { reason })

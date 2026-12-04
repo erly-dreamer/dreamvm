@@ -2526,9 +2526,8 @@ fn system_info_wordsize_rejects_out_of_domain_value() {
 fn system_info_creation_rejects_negative_and_accepts_positive() {
     // The producer builds creation from the unsigned epmd creation
     // (erl_bif_info.c), so a negative reply is malformed.
-    let err =
-        parse_system_info_reply(Term::Integer(-3), SystemInfoKey::Creation, SYSTEM_INFO)
-            .unwrap_err();
+    let err = parse_system_info_reply(Term::Integer(-3), SystemInfoKey::Creation, SYSTEM_INFO)
+        .unwrap_err();
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
     let val = parse_system_info_reply(uint(2), SystemInfoKey::Creation, SYSTEM_INFO).unwrap();
     assert_eq!(val, SystemInfoValue::Integer(2));

@@ -92,8 +92,7 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
         let mut opts = fixture.connect_options();
         opts.connect_timeout = deadline.saturating_duration_since(Instant::now());
         // Open a fresh connection for each poll -- see doc comment above.
-        let mut conn = match erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &opts)
-        {
+        let mut conn = match erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &opts) {
             Ok(c) => c,
             Err(_) => {
                 // Connect failed (peer cleaning up); retry after a brief wait.

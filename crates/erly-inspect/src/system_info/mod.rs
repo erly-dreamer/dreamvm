@@ -119,12 +119,13 @@ pub use cpu_topology::{
     validate_cpu_topology_term, validate_internal_cpu_topology_term,
 };
 
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub(crate) use decoding::describe_u64;
 pub use decoding::{
     apply_system_info_value, parse_memory_one_reply, parse_memory_reply, parse_nodes_reply,
     parse_nodes_with_info_reply, parse_statistics_reply, parse_system_flag_reply,
     parse_system_info_reply,
 };
-pub(crate) use decoding::describe_u64;
 pub use encoding::{
     RpcEnvelope, encode_memory_call, encode_memory_one_call, encode_nodes_call,
     encode_nodes_filtered_call, encode_nodes_with_info_call, encode_statistics_call,

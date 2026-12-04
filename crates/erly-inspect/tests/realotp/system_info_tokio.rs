@@ -142,16 +142,22 @@ async fn system_info_tokio_methods_round_trip_against_real_otp() {
         .system_flag(SystemFlag::BacktraceDepth(8))
         .await
         .expect("set backtrace_depth");
-    let previous = match previous {
-        SystemFlagPrevious::UnsignedInteger(value) => {
-            u32::try_from(value).expect("backtrace depth fits u32")
-        }
-        other => panic!("expected previous backtrace depth, got {other:?}"),
+    // Restore before asserting on the captured value so no assertion can
+    // leave the shared fixture node at depth 8. An unexpected previous
+    // variant falls back to the stock initial depth (bif.c updates a
+    // node-wide setting whose documented initial value is 8).
+    let previous_value = match &previous {
+        SystemFlagPrevious::UnsignedInteger(value) => u32::try_from(*value).unwrap_or(8),
+        _ => 8,
     };
     client
-        .system_flag(SystemFlag::BacktraceDepth(previous))
+        .system_flag(SystemFlag::BacktraceDepth(previous_value))
         .await
         .expect("restore backtrace_depth");
+    assert!(
+        matches!(previous, SystemFlagPrevious::UnsignedInteger(_)),
+        "expected UnsignedInteger previous value for BacktraceDepth, got {previous:?}"
+    );
     assert!(client.schedulers_online().await.expect("schedulers_online") >= 1);
 
     assert!(client.close().await.clean);

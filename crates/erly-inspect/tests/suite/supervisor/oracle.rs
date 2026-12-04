@@ -106,9 +106,9 @@ fn parse_children(children: &str) -> Vec<(&str, &str)> {
         .map(|spec| {
             let mut parts = spec.split(':');
             let name = parts.next().expect("child name");
-            let typ = parts.next().unwrap_or_else(|| {
-                panic!("child spec must be name:type, got {spec:?}")
-            });
+            let typ = parts
+                .next()
+                .unwrap_or_else(|| panic!("child spec must be name:type, got {spec:?}"));
             assert!(
                 parts.next().is_none(),
                 "child spec must be name:type, got {spec:?}"
@@ -144,7 +144,10 @@ fn parse_setup_ops(setup_ops: &str) -> Vec<(&str, &str)> {
                 SUPPORTED_VERBS.contains(&verb),
                 "setup op verb {verb:?} is not a producer-supported form"
             );
-            assert!(!arg.is_empty(), "setup op argument must be nonempty: {op:?}");
+            assert!(
+                !arg.is_empty(),
+                "setup op argument must be nonempty: {op:?}"
+            );
             (verb, arg)
         })
         .collect()
