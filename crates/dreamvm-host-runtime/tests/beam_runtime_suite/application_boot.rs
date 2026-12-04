@@ -62,9 +62,11 @@ fn a_refused_start_is_a_typed_boot_error_with_the_otp_reason() {
         panic!("expected an application apply failure, got {beam:?}");
     };
     // application:ensure_all_started/1 fails with {App, {Reason, {Mod, start, Args}}},
-    // where Reason is what start/2 returned inside {error, Reason}.
-    type Failure = (Atom, ((Atom, Atom), (Atom, Atom, OwnedTerm)));
-    let (app, ((refused, why), (module, function, _args))): Failure = reason
+    // where Reason is what start/2 returned inside {error, Reason} and Args is
+    // the full callback argument list `[Type, Args]` reported by
+    // application_master's start_supervisor/3.
+    type Failure = (Atom, ((Atom, Atom), (Atom, Atom, Vec<OwnedTerm>)));
+    let (app, ((refused, why), (module, function, args))): Failure = reason
         .decode()
         .expect("OTP's application start failure shape");
     assert_eq!(app, atom("boot_refusing_app"));
@@ -72,5 +74,17 @@ fn a_refused_start_is_a_typed_boot_error_with_the_otp_reason() {
     assert_eq!(
         (module, function),
         (atom("boot_refusing_app"), atom("start"))
+    );
+    let [start_type, start_args] = args.as_slice() else {
+        panic!("expected OTP's [Type, Args] callback argument list, got {args:?}");
+    };
+    assert_eq!(
+        start_type.decode::<Atom>().expect("start type"),
+        atom("normal")
+    );
+    let start_args: Vec<OwnedTerm> = start_args.decode().expect("start args list");
+    assert!(
+        start_args.is_empty(),
+        "the descriptor supplies no application argument, got {start_args:?}"
     );
 }
