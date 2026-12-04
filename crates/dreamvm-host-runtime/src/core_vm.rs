@@ -2937,7 +2937,7 @@ impl VmIsolate {
                 // A call that finished between checks still had to fit the limit.
                 if !pool.has_completed_record(root_pid) || used_turns(&self.dir) > max_turns as u64
                 {
-                    self.kill_and_reap_multi_runner(root_pid);
+                    self.retire_multi_runner_bounded(root_pid);
                     self.drain_resource_finalizers();
                     return Err(limit_exceeded());
                 }
@@ -3155,7 +3155,7 @@ impl VmIsolate {
                     }
                     let used = total_dir_reductions(&self.dir).saturating_sub(start_reds);
                     if used > budget.max_reductions {
-                        self.kill_and_reap_multi_runner(root_pid);
+                        self.retire_multi_runner_bounded(root_pid);
                         break Err(BoundedRunError::ReductionLimit { used });
                     }
                     let started_running = total_dir_turns(&self.dir) > start_turns
@@ -3167,7 +3167,7 @@ impl VmIsolate {
                     if started_running && !dir_has_active_work(&self.dir) {
                         let step = idle_left.min(BOUNDED_MULTI_IDLE_POLL);
                         if step.is_zero() {
-                            self.kill_and_reap_multi_runner(root_pid);
+                            self.retire_multi_runner_bounded(root_pid);
                             break Err(BoundedRunError::IdleLimit);
                         }
                         let t0 = std::time::Instant::now();
@@ -3191,7 +3191,11 @@ impl VmIsolate {
         }
     }
 
-    fn kill_and_reap_multi_runner(&self, root_pid: RawWord) {
+    /// Asks the bounded runner to exit and best-effort waits for it to die,
+    /// discarding its completion record either way. Termination is not
+    /// confirmed: the 50 ms grace can elapse first, and the caller still owns
+    /// the typed budget error it is about to report.
+    fn retire_multi_runner_bounded(&self, root_pid: RawWord) {
         let _ = self.dir.send_signal(
             root_pid,
             dreamvm_core_actor::SignalEnvelope::Exit {
@@ -3202,8 +3206,8 @@ impl VmIsolate {
                 seq_token: None,
             },
         );
-        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
-        while self.dir.is_alive(root_pid) && std::time::Instant::now() < reap_deadline {
+        let retire_deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while self.dir.is_alive(root_pid) && std::time::Instant::now() < retire_deadline {
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
         if let CoreClusterBackend::Multi(pool) = &self.cluster {
@@ -3282,7 +3286,12 @@ impl VmIsolate {
     }
 
     /// Formats an [`EtfTerm`] using OTP's `io_lib:format("~p", [Term])` and `iolist_to_binary`
-    /// when `io_lib` is available on the code path, or returns `Ok(None)` when `io_lib` is absent.
+    /// when `io_lib` is available on the code path.
+    ///
+    /// Returns `Ok(None)` — telling the caller to use its own display fallback —
+    /// when `io_lib` is absent, for the trivial terms this host prints directly
+    /// (integers and `nil`), or when either scheduled call does not produce the
+    /// expected value shape (a non-`Value` outcome, or a non-binary result).
     #[doc(hidden)]
     pub fn format_term_pretty(
         &mut self,
