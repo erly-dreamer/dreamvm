@@ -10123,8 +10123,6 @@ mod tty_tests {
     /// Each scheduler thread carries a `prim_tty` output binding whose writes
     /// route to the VM's host writer, as the CLI's VM does, so tty output
     /// reaches the embedding application rather than the process's stdout.
-    /// The end-to-end BEAM write path is witnessed by the embedded user-io
-    /// probe test in `dreamvm-core-exec`.
     #[test]
     fn scheduler_threads_bind_tty_output_to_the_host_writer() {
         let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");

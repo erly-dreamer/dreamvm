@@ -62,7 +62,8 @@ fn count(counter: &AtomicUsize) -> usize {
 
 /// `process_info(Pid, current_function)` names `function` in `module`.
 /// A failed or timed-out request is a broken probe, not a "not yet": surface
-/// it. `undefined` (the pid is alive but running elsewhere) reads as not yet.
+/// it. An `undefined` answer, whether the pid runs elsewhere or has already
+/// terminated, counts as a non-match.
 /// Each request is bounded by the wait's remaining budget so a wedged VM
 /// reports at the deadline.
 fn runs(node: &Node, pid: &Pid, module: &str, function: &str, timeout: Duration) -> bool {
