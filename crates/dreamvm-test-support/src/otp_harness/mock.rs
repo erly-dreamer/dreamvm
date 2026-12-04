@@ -41,16 +41,19 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 /// No-op waker for [`MockAdapter`].
 ///
-/// The mock adapter never blocks in `poll` (it returns immediately in all
-/// modes) so a real interrupt mechanism is not needed. `MockWaker::wake`
-/// is a no-op; it exists so `MockAdapter` satisfies the `Adapter::Waker`
-/// associated-type contract.
+/// `MockAdapter::poll` blocks only on its idle path: when a mode has no
+/// event ready it sleeps for the caller's `timeout` before returning `[]`
+/// (see the `poll` docs). `MockWaker::wake` is a no-op; it cannot
+/// interrupt that sleep and exists so `MockAdapter` satisfies the
+/// `Adapter::Waker` associated-type contract. Tests that need
+/// prompt idle wakeups should poll with a small `timeout` instead.
 #[derive(Clone)]
 pub struct MockWaker;
 
 impl AdapterWaker for MockWaker {
     fn wake(&self) {
-        // No-op: MockAdapter::poll never blocks, so there is nothing to interrupt.
+        // No-op: MockAdapter::poll sleeps out its idle timeout; nothing to
+        // interrupt. Use a small poll timeout for prompt idle checks.
     }
 }
 
@@ -79,9 +82,12 @@ impl std::error::Error for MockError {}
 
 /// Recording control-plane adapter for unit tests.
 ///
-/// Records every `DistMessage` sent through `send` into a shared
-/// `Arc<Mutex<Vec<_>>>` the caller can inspect, and returns one
-/// canned reply per outgoing `RegSend` from its `replies` queue,
+/// Records every `DistMessage` accepted by `send` into a shared
+/// `Arc<Mutex<Vec<_>>>` the caller can inspect (a `send` that fails,
+/// in `Failing` mode or after the channel has closed, returns
+/// `Err` and is not recorded), and returns one
+/// canned reply per outgoing `$gen_call` (named `RegSend` or
+/// pid-targeted `Send`) from its `replies` queue,
 /// re-using the outgoing alias for the inbound `AliasSend` so the
 /// upstream `Rpc` state machine pairs the request with the reply.
 ///
@@ -117,11 +123,12 @@ enum Mode {
     /// polls return `[]`. The bool tracks whether the close event has
     /// already been emitted.
     DroppingAfterSend { closed_emitted: bool },
-    /// Replies-mode for the first `replies.len()` sends, then on the
-    /// next send (the (N+1)th) records the envelope but does NOT
-    /// capture an alias; the subsequent `poll` emits
-    /// [`DistEvent::Closed`] exactly once. Models a multi-RPC install
-    /// flow where the first N RPCs complete normally and the last
+    /// Reply-mode until a `poll` observes an empty reply queue. A send
+    /// captures the outgoing alias only while canned replies remain queued
+    /// (one is consumed per `poll`); the first `poll` that finds the queue
+    /// empty after a recorded send emits [`DistEvent::Closed`] exactly
+    /// once. With no recorded send, polls return `[]`. Models a multi-RPC
+    /// install flow where the first N RPCs complete normally and the last
     /// RPC's reply is lost to a dist-channel close.
     RepliesThenDrop {
         pending_alias: Option<(Ref, Pid)>,
@@ -371,7 +378,7 @@ impl MockAdapter {
     /// name with creation 1 and ids `[1, 2, 3]`. Both are deterministic so
     /// tests can pin them in assertions.
     ///
-    /// **`send` behaviour.** Silently records every inbound `DistMessage`
+    /// **`send` behaviour.** Silently records every outgoing `DistMessage`
     /// into `sent`. No alias is captured and no reply is synthesised; the test
     /// asserts the recorded messages directly.
     ///
@@ -420,10 +427,10 @@ impl MockAdapter {
         (adapter, sent, from_pid, tag_term)
     }
 
-    /// Build a `MockAdapter` that replies normally for the first
-    /// `replies.len()` sends, then on the next send (the (N+1)th)
-    /// records the envelope but does NOT capture an alias; the
-    /// subsequent `poll` emits [`DistEvent::Closed`] exactly once.
+    /// Build a `MockAdapter` that replies from `replies` until a `poll`
+    /// finds the queue empty after a recorded send, then emits
+    /// [`DistEvent::Closed`] exactly once (a send captures an alias only
+    /// while replies remain; with no recorded send, polls return `[]`).
     ///
     /// Use for testing the orphan-aware error path of multi-RPC
     /// install flows: the first N RPCs of the sequence complete
@@ -444,25 +451,21 @@ impl MockAdapter {
         (adapter, sent)
     }
 
-    /// Build a `MockAdapter` that models a slow peer by requiring
-    /// `per_send_polls` calls to `poll` per `send` before the caller's
-    /// drain loop considers the channel flushed.
+    /// Build a `MockAdapter` whose sends debit an internal poll budget,
+    /// modelling a peer whose sends need several polls to settle.
     ///
-    /// **Caller test pattern.** A `send_blocking`-style drain loop
-    /// calls `send` then repeatedly calls `poll` until "drained" (e.g.
-    /// a deadline fires or a drain-budget counter reaches zero). With
-    /// `MockAdapter::with_slow_drain(N)`, each `send` increments an
-    /// internal `pending_polls` counter by `N`; each `poll` decrements
-    /// it by 1 (saturating). The caller's loop therefore takes at
-    /// least `N` polls after each `send` to drain, exercising the
-    /// blocks-until-drain-or-deadline path without blocking the send
-    /// itself (the `Adapter::send` signature is synchronous -- "latency"
-    /// is expressed as poll-count, not wall-time blocking).
+    /// **Counter semantics.** Each `send` adds `per_send_polls` to the
+    /// internal `pending_polls` counter; each `poll` decrements it by 1
+    /// (saturating). `poll` always returns `[]`: the counter is internal
+    /// bookkeeping with no poll-observable event, so a caller bounds its
+    /// own drain loop with its own deadline or budget rather than any
+    /// completion signal from this adapter (the `Adapter::send` signature
+    /// is synchronous, so latency is expressed as poll-count rather than
+    /// wall-time blocking).
     ///
-    /// **Counter semantics.** Calls to `send` accumulate: two sends
-    /// with `per_send_polls = 3` leave `pending_polls = 6`. Polls
-    /// saturate at zero. `poll` always returns `[]`; no events are
-    /// emitted. `send` always records into `sent` and returns `Ok(())`.
+    /// **Accumulation.** Two sends with `per_send_polls = 3` leave
+    /// `pending_polls = 6`. Polls saturate at zero. `send` always records
+    /// into `sent` and returns `Ok(())`.
     ///
     /// **`per_send_polls = 0`.** The counter stays at zero after each
     /// send; the first `poll` observes `pending_polls == 0` without
@@ -482,8 +485,10 @@ impl MockAdapter {
     }
 
     /// Build a `MockAdapter` that delivers messages addressed to N
-    /// distinct local pids in a single `poll`, for `erly-node-blocking`
-    /// mailbox-routing tests.
+    /// local pids in a single `poll`, for `erly-node-blocking`
+    /// mailbox-routing tests. Distinctness of the supplied pids is a
+    /// caller-owned test condition: the constructor delivers exactly the
+    /// pairs it is given.
     ///
     /// **Caller test pattern.** Construct with a `Vec<(Pid, Term)>`
     /// where each pair is a destination pid and its message. Call
@@ -603,7 +608,7 @@ impl Adapter for MockAdapter {
                 // signalled to the caller (via the prior poll's `Closed`
                 // event), subsequent sends fail immediately rather than
                 // hanging in a drive loop waiting for a reply that will
-                // never come. See `erly-erldist-blocking::connection`'s
+                // never come. See `erly-dist::blocking::connection`'s
                 // `send`, which returns `DistBlockingError::Closed` when
                 // the socket has been taken.
                 if *closed_emitted {
@@ -833,10 +838,9 @@ fn synthesise_alias_reply(
     };
     let Some(reply_term) = replies.pop_front() else {
         // Alias captured but queue empty (shouldn't happen in well-formed
-        // tests, but put the alias back so it is available for a future
-        // call when the queue is refilled -- though MockAdapter queues are
-        // fixed at construction time, this keeps the invariant symmetric
-        // with the async sibling).
+        // tests). Put the alias back so the most recent send's captured
+        // state is preserved. Reply queues are fixed at construction time
+        // and cannot refill; a later send simply overwrites the slot.
         *pending_alias = Some((alias, from));
         return Ok(vec![]);
     };
@@ -1028,8 +1032,10 @@ mod tests {
     // Helpers
     // -----------------------------------------------------------------------
 
-    /// Build a `RegSend` carrying a proper `$gen_call` envelope via
-    /// [`Rpc::gen_server_call`]. Returns `(rpc, pending_id, dist_message)`.
+    /// Build a `RegSend` carrying a proper `$gen_call` envelope by
+    /// calling [`Rpc::gen_server_call`] on the caller-owned `rpc`.
+    /// Returns the outgoing dist message; the pending id is discarded
+    /// (these helpers only exercise the adapter, not reply correlation).
     fn make_named_call(rpc: &mut Rpc, target: &str, request: Term) -> erly_dist::DistMessage {
         let (_pending_id, msg) = rpc.gen_server_call(GenServerTarget::Named(atom(target)), request);
         msg
@@ -1039,10 +1045,8 @@ mod tests {
     /// pid-targeted call. Uses a dummy `nonode@nohost` pid as the target.
     fn make_pid_call(rpc: &mut Rpc, request: Term) -> erly_dist::DistMessage {
         use erly_dist::DistMessage;
-        use erly_symbols::{NodeName, Pid};
-        let node = NodeName::parse("nonode@nohost").unwrap();
+        use erly_symbols::Pid;
         let target_pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
-        drop(node); // only needed for Pid construction
         let (_pending_id, msg) = rpc.gen_server_call(GenServerTarget::Pid(target_pid), request);
         assert!(matches!(msg, DistMessage::Send { .. }), "expected Send");
         msg
@@ -1660,19 +1664,18 @@ mod tests {
 
     #[test]
     fn with_slow_drain_send_records_message() {
-        use erly_dist::DistMessage;
-
         let (mut adapter, sent) = MockAdapter::with_slow_drain(5);
         let mut rpc = mock_rpc();
         let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("my_request")));
-        // Capture variant discriminant before sending (msg is moved).
-        let is_reg_send = matches!(msg, DistMessage::RegSend { .. });
+        // The recorded envelope must equal the sent message, not merely
+        // share its variant (the original is moved into `send`).
+        let expected = msg.clone();
         adapter.send(msg).expect("send ok");
         let recorded = sent.lock().unwrap();
         assert_eq!(recorded.len(), 1, "expected one recorded send");
-        assert!(
-            is_reg_send && matches!(recorded[0], DistMessage::RegSend { .. }),
-            "recorded message should be the RegSend we sent"
+        assert_eq!(
+            &recorded[0], &expected,
+            "recorded message should equal the sent RegSend envelope"
         );
     }
 

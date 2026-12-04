@@ -133,7 +133,9 @@ impl MockAsyncAdapter {
     /// Build a `MockAsyncAdapter` in reply mode.
     ///
     /// Each `poll()` delivers the next reply from `replies` as an `AliasSend`
-    /// using the alias captured from the most recent outgoing `RegSend`.
+    /// using the alias captured from the most recent outgoing `$gen_call`
+    /// (a named `RegSend` or a pid-targeted `Send`; both go through the
+    /// shared `extract_alias` helper).
     pub fn new(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
@@ -473,8 +475,9 @@ fn synthesise_alias_reply(
     };
     let Some(reply_term) = replies.pop_front() else {
         // Alias captured but queue empty (shouldn't happen in well-formed
-        // tests, but put the alias back so it is available for a future
-        // call from this test's next send).
+        // tests). Put the alias back so the most recent send's captured
+        // state is preserved. Reply queues are fixed at construction time
+        // and cannot refill; a later send simply overwrites the slot.
         *pending_alias = Some((alias, from));
         return vec![];
     };
@@ -654,9 +657,24 @@ mod tests {
             let _ = adapter.poll().await;
         });
         let join_result = handle.await;
+        let Err(join_error) = join_result else {
+            panic!("second poll should have panicked, got {join_result:?}");
+        };
         assert!(
-            join_result.as_ref().is_err_and(|e| e.is_panic()),
-            "second poll should have panicked, got {join_result:?}"
+            join_error.is_panic(),
+            "expected a panic, got {join_error:?}"
+        );
+        // The panic payload must be the configured threshold panic, not an
+        // incidental panic anywhere inside the spawned poll.
+        let payload = join_error.into_panic();
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .expect("panic payload should be a formatted string");
+        assert!(
+            message.contains("panic_after_n_replies(1)"),
+            "panic should name the configured threshold, got {message:?}"
         );
     }
 
