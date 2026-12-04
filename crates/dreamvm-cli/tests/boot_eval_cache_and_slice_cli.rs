@@ -1,5 +1,5 @@
-//! End-to-end CLI tests for `S2-C1`:
-//! 1. Private `0o700` `PrevalidatedBootImage` boot cache (hit, miss, corrupt recovery, opt-out, parity).
+//! End-to-end CLI tests for DREAM's private boot and expression caches:
+//! 1. Private per-user boot cache under `XDG_CACHE_HOME` (hit, miss, corrupt recovery, opt-out, parity; the `0o700` permission check runs on Unix only).
 //! 2. Content-addressed `-eval` / `-e` expression cache (hit, miss, opt-out, `defmodule`/syntax/warning parity).
 //! 3. CLI `--slice-reductions` flag validation and runtime behavior.
 
@@ -33,13 +33,18 @@ fn run_with_stdin(args: &[&str], cache_home: &Path, input: &[u8]) -> std::proces
     child.wait_with_output().expect("wait child")
 }
 
+/// Collect files under `dir` with the given extension, recursively. An absent
+/// subtree scans as empty; any other enumeration failure panics, so an
+/// incomplete scan can never satisfy an assertion.
 fn find_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(dir) else {
-        return out;
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => panic!("scan {}: {e}", dir.display()),
     };
-    for entry in rd.flatten() {
-        let p = entry.path();
+    let mut out = Vec::new();
+    for entry in rd {
+        let p = entry.expect("dir entry").path();
         if p.is_dir() {
             out.extend(find_files_with_ext(&p, ext));
         } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {

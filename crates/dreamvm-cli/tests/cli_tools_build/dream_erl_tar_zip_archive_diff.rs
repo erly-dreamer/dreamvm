@@ -334,9 +334,11 @@ fn zip_open_archive_api_and_foldl() {
 }
 
 /// zip mixed compression: `{compress, [Ext]}` selects deflate per extension
-/// (the rest are stored). The per-entry comp-size/uncomp-size pairs and the
-/// archive length show the method selection; the round-trip must recover the
-/// originals.
+/// (the rest are stored). Each emitted row reports, per entry, the
+/// compressed-smaller-than-raw and stored-equals-raw size relations plus the
+/// raw size, followed by a round-trip extraction-equality boolean; the probe
+/// asserts the round trip recovered the originals. The differential pins the
+/// same rows on both engines.
 #[test]
 fn zip_mixed_compression() {
     let Some(otp_root) = otp_root() else {
@@ -352,7 +354,8 @@ fn zip_mixed_compression() {
          \x20\x20{ok, {_, Z}} = zip:create(\"m.zip\", Files, [memory, {compress, [\".txt\"]}]),\n\
          \x20\x20{ok, T} = zip:table(Z),\n\
          \x20\x20io:format(\"ROWS ~p~n\", [[{N, CS > 0 andalso CS < element(2, Info), CS =:= element(2, Info), element(2, Info)} || {zip_file,N,Info,_,_Off,CS} <- T]]),\n\
-         \x20\x20io:format(\"OK ~p~n\", [lists:sort(element(2, zip:unzip(Z, [memory]))) =:= lists:sort(Files)]).\n",
+         \x20\x20true = lists:sort(element(2, zip:unzip(Z, [memory]))) =:= lists:sort(Files),\n\
+         \x20\x20io:format(\"OK ~p~n\", [true]).\n",
     );
 }
 
@@ -499,8 +502,9 @@ fn cross_read_zip_otp_dream() {
 ///   `Fun(read2, {Fd, Len}) -> {ok, Bin} | eof`
 ///   `Fun(position, {Fd, Pos}) -> {ok, AbsPos}`
 ///   `Fun(close, Fd) -> ok`
-/// DREAM must thread the same Fd through every call without copying the
-/// entire archive on each operation -- verified here via a `ram_file` backend.
+/// The probe drives `erl_tar:init/3` with those callbacks over a `ram_file`
+/// fd and pins the plain and verbose tables both engines read back; internal
+/// handle threading and copy behavior are not observable from this script.
 #[test]
 fn erl_tar_init3_read_mode_via_ram_file() {
     let Some(otp_root) = otp_root() else {

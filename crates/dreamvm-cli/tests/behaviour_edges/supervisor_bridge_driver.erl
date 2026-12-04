@@ -3,7 +3,8 @@
 %% Proves that DREAM supports supervisor_bridge:start_link/2 correctly:
 %%   9. supervisor_bridge:start_link/2 with a callback that bridges a plain
 %%      process: the bridge starts, the supervisor tree includes it as a live
-%%      child, and the bridged plain process is alive.
+%%      child, the bridged plain process is alive under its own registration,
+%%      and stopping the supervisor retires the worker.
 %%
 %% run/0 returns `ok` on full success; any divergence is a badmatch crash.
 -module(supervisor_bridge_driver).
@@ -27,7 +28,24 @@ run() ->
     true = is_pid(BridgePid),
     true = is_process_alive(BridgePid),
 
+    %% The bridged plain worker itself: registered by the callback, alive
+    %% while the bridge holds it.
+    WorkerPid = whereis(sb_bridge_worker),
+    true = is_pid(WorkerPid),
+    true = is_process_alive(WorkerPid),
+
     %% Shut down the supervisor tree cleanly.
     ok = supervisor:stop(SupPid),
 
+    %% terminate/2 only REQUESTED the stop; wait for the worker to process the
+    %% message and unregister.
+    wait_worker_gone(50),
+
     ok.
+
+wait_worker_gone(0) -> erlang:error(worker_still_registered);
+wait_worker_gone(N) ->
+    case whereis(sb_bridge_worker) of
+        undefined -> ok;
+        _ -> timer:sleep(10), wait_worker_gone(N - 1)
+    end.

@@ -30,7 +30,7 @@
 //!
 //! ## Discipline
 //!
-//! Each scenario runs in a SEPARATE bounded `dreamvm escript` / OTP `escript`
+//! Each scenario runs in a SEPARATE `dreamvm escript` / OTP `escript`
 //! subprocess. The crash app's top process is a bare `spawn_link`ed process
 //! that `exit/1`s after a short delay (NOT a supervisor: `exit(Sup, normal)`
 //! from an unlinked peer is a no-op for a trapping supervisor and would never
@@ -99,11 +99,7 @@ fn compile_erl(otp_root: &Path, dir: &Path, name: &str, src: &str) {
 /// `start/2` returns `{ok, Pid}` for a bare process that exits with `reason`
 /// after a short delay. `normal` is the clean reason; any other atom is abnormal.
 fn write_crash_fixture(otp_root: &Path, dir: &Path, reason: &str) {
-    let exit_call = if reason == "normal" {
-        "exit(normal)".to_string()
-    } else {
-        format!("exit({reason})")
-    };
+    let exit_call = format!("exit({reason})");
     let app_erl = format!(
         "-module(crash_app).\n\
          -behaviour(application).\n\
@@ -153,7 +149,6 @@ fn run_scenario(otp_root: &Path, start_type: &str, reason: &str) -> (Run, Run) {
     let script = write_crash_script(&dir, &dir, start_type);
     let otp = run_otp_escript(otp_root, &script);
     let dream = run_dream_escript(otp_root, &script);
-    let _ = std::fs::remove_dir_all(&dir);
     (otp, dream)
 }
 
