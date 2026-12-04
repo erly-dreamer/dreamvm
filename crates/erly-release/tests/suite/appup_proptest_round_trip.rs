@@ -625,13 +625,21 @@ fn test_print_parse_bare_atom_instructions() {
         Instruction::RestartEmulator,
     ] {
         let printed = print_instruction(instr);
-        // The printed form of bare atoms is just the atom name.
-        // Build the corresponding term and verify it round-trips.
+        // The printed text must parse back to exactly this instruction's
+        // term: the printed form of a bare atom is the atom itself.
         let term_repr = instruction_to_term(instr);
+        let reparsed = erly_etf::consult::parse_term(format!("{printed}.").as_bytes())
+            .unwrap_or_else(|e| {
+                panic!("printed {instr:?} does not re-parse: {e}; printed: {printed:?}")
+            });
+        assert_eq!(
+            reparsed, term_repr,
+            "printed text diverges from the instruction term: {printed:?}"
+        );
+        // The typed round trip through the appup parser still holds.
         let appup_term = wrap_in_appup(term_repr);
         let parsed_appup = from_term(appup_term).unwrap();
         assert_eq!(&parsed_appup.upgrades[0].instructions[0], instr);
-        // Verify the print is sane (not empty, ASCII only).
         assert!(!printed.is_empty());
         assert!(
             printed.is_ascii(),
@@ -674,10 +682,13 @@ fn test_print_appup_round_trip() {
 
 #[test]
 fn test_print_appup_with_downgrades() {
-    // Verify that print_appup correctly renders non-empty downgrade entries.
-    // Without this, an asymmetry between upgrade and downgrade printing
-    // (push_versioned_list called for both) would go undetected.
-    use erly_release::appup::{Appup, VersionMatch, print_appup};
+    // Verify that print_appup correctly renders non-empty downgrade
+    // entries at their own slots. The upgrade and downgrade entries are
+    // deliberately distinct (different version matches, different
+    // instructions) and the printed output must re-parse to the exact
+    // typed value, so repeated upgrade content cannot satisfy a
+    // downgrade check.
+    use erly_release::appup::{Appup, VersionMatch, from_source_bytes, print_appup};
 
     let appup = Appup {
         current_vsn: Version("2.0".to_string()),
@@ -686,8 +697,8 @@ fn test_print_appup_with_downgrades() {
             instructions: vec![Instruction::RestartNewEmulator],
         }],
         downgrades: vec![VersionedInstructions {
-            from_or_to: VersionMatch::Exact(Version("1.0".to_string())),
-            instructions: vec![Instruction::RestartNewEmulator],
+            from_or_to: VersionMatch::Exact(Version("0.9".to_string())),
+            instructions: vec![Instruction::Restart],
         }],
     };
 
@@ -698,12 +709,13 @@ fn test_print_appup_with_downgrades() {
         "expected trailing ., got: {printed}"
     );
     assert!(printed.contains("2.0"), "missing current vsn: {printed}");
-    // The version string "1.0" must appear at least twice: once in upgrades
-    // and once in downgrades.
-    let count = printed.matches("1.0").count();
-    assert!(
-        count >= 2,
-        "expected '1.0' at least twice (upgrades + downgrades), got {count}: {printed}"
+
+    let reparsed =
+        from_source_bytes(printed.as_bytes()).expect("printed appup must re-parse cleanly");
+    assert_eq!(
+        reparsed, appup,
+        "print -> parse must reproduce the upgrade and downgrade entries at their \
+         own slots; printed:\n{printed}"
     );
 }
 

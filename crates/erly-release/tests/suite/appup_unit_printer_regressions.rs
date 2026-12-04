@@ -237,11 +237,13 @@ fn render_improper_list_with_no_elements_emits_valid_syntax() {
         !rendered.contains("[ |"),
         "empty improper list rendered as invalid syntax:\n{rendered}"
     );
+    // The tail atom must survive at its exact typed location: the args
+    // list carries exactly `foo` as its single element.
     let reparsed = parse_term(format!("{rendered}.").as_bytes())
         .unwrap_or_else(|e| panic!("improper-list rendering does not re-parse: {e}\n{rendered}"));
-    let rendered_atoms = format!("{reparsed:?}");
-    assert!(
-        rendered_atoms.contains("foo"),
-        "tail atom lost across the round trip: {reparsed:?}"
+    assert_eq!(
+        reparsed,
+        parse_term(br#"{apply, {m, f, [foo]}}."#).expect("expected term shape parses"),
+        "tail atom lost or misplaced across the round trip:\n{rendered}"
     );
 }
