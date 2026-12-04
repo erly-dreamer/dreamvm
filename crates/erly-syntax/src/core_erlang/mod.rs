@@ -107,8 +107,8 @@ pub use types::{
 /// The input must be a `c_module` 6-tuple
 /// `{c_module, Anno, Name, Exports, Attrs, Defs}` as produced by
 /// `compile:forms(Forms, [to_core, binary])` and serialised via
-/// `term_to_binary/1`. See the crate-root documentation for a worked
-/// example.
+/// `term_to_binary/1`. See the module-level quick start above for a
+/// worked example.
 ///
 /// Decoding checks each node's shape and the record kind its field
 /// requires (a definition is a `c_fun`, a `case` clause is a `c_clause`,

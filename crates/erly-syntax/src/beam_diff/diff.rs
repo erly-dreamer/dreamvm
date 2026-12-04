@@ -74,6 +74,9 @@ fn exports_to_set(home: &ModuleRef, exports: &[erly_beam::Export]) -> BTreeSet<F
 
 /// Convert a `Vec<Import>` into a `BTreeSet<FunctionRef>` keyed on
 /// the *imported* module (not the home module).
+///
+/// Like [`exports_to_set`], rows whose arity overflows `u8` are
+/// silently dropped: OTP-valid bytecode cannot carry them.
 fn imports_to_set(imports: &[erly_beam::Import]) -> BTreeSet<FunctionRef> {
     let mut out = BTreeSet::new();
     for i in imports {

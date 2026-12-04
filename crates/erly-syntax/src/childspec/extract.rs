@@ -6,7 +6,7 @@
 //! The entry point [`extract_child_specs`] finds `init/1` in the module's
 //! `defs`, then analyses its body for the supervisor return shape
 //! `{ok, {SupFlags, ChildList}}`. When `init/1` branches (a `c_case`), the
-//! extractor unions specs across branches that match the shape and marks
+//! extractor accumulates specs across branches that match the shape and marks
 //! completeness `Partial` if any non-failure branch does not match.
 //!
 //! ## Let-binding resolution
@@ -59,13 +59,16 @@ use erly_symbols::Atom;
 ///
 /// Returns `Some(SupervisorChildSpecs)` when the module contains an
 /// `init/1` whose return value matches the supervisor shape
-/// `{ok, {SupFlags, ChildList}}`. Returns `None` when there is no
-/// `init/1` (not a supervisor) or when its return is not the supervisor
+/// `{ok, {SupFlags, ChildList}}`. The match is purely structural: it
+/// identifies a supervisor-shaped candidate, not a module that is a
+/// supervisor at runtime. Returns `None` when there is no
+/// `init/1` (nothing to analyse) or when its return is not the supervisor
 /// shape (e.g. a `gen_server` returning `{ok, State}`).
 ///
-/// When `init/1` has multiple return branches (a `case`/`if`), specs
-/// are unioned across all branches that match the shape; branches that
-/// do not match are classified as `Completeness::Partial`.
+/// When `init/1` has multiple return branches (a `case`/`if`), specs from
+/// every branch that matches the shape are accumulated; branches that
+/// do not match are classified as `Completeness::Partial`. Identical
+/// specs appearing in several branches are appended, not deduplicated.
 pub fn extract_child_specs(module: &Module) -> Option<SupervisorChildSpecs> {
     let init1 = FunctionName {
         name: Atom::known("init"),
@@ -104,8 +107,8 @@ struct ExtractCtx {
     specs: Vec<ChildSpec>,
     completeness: Completeness,
     /// True when at least one branch matched the supervisor return shape,
-    /// even if it yielded no children (e.g. `simple_one_for_one` with one
-    /// template child).
+    /// even if it yielded no children (e.g. a literal
+    /// `{ok, {SupFlags, []}}` return).
     found_sup_shape: bool,
 }
 
@@ -293,8 +296,9 @@ impl ExtractCtx {
                         }
                         // Descend into all non-failure clauses unconditionally.
                         // The static extractor cannot evaluate guards, so it
-                        // conservatively surfaces all reachable return shapes
-                        // regardless of whether a runtime guard would fire.
+                        // surfaces every branch's return shapes as syntactic
+                        // candidates, whether or not a runtime guard would
+                        // select that branch.
                         // found_sup_shape is tracked per branch: cleared
                         // before the body and OR-ed back afterwards, so a
                         // branch is judged on its own outcome rather than an
@@ -1523,7 +1527,7 @@ mod tests {
         })
     }
 
-    fn ssa_var(name: &str) -> Cerl {
+    fn cerl_var(name: &str) -> Cerl {
         Cerl::Var(CVar {
             anno: Vec::new(),
             name: VarName::Atom(Atom::known(name)),
@@ -1616,7 +1620,7 @@ mod tests {
 
         let wrapped = Cerl::Let(CLet {
             anno: Vec::new(),
-            vars: vec![ssa_var("Ignored")],
+            vars: vec![cerl_var("Ignored")],
             arg: Box::new(primop),
             body: Box::new(lit_atom("unreached")),
         });
@@ -1632,7 +1636,7 @@ mod tests {
             hd: Box::new(lit_atom("child")),
             tl: Box::new(lit_term(Term::Nil)),
         })));
-        assert!(is_list_shaped(&ssa_var("RuntimeValue")));
+        assert!(is_list_shaped(&cerl_var("RuntimeValue")));
 
         assert!(!is_list_shaped(&lit_atom("not_a_list")));
         assert!(!is_list_shaped(&Cerl::Tuple(CTuple {
@@ -1702,7 +1706,7 @@ mod tests {
 
     #[test]
     fn let_binding_does_not_leak_between_case_clauses() {
-        let child_specs_var = ssa_var("ChildSpecs");
+        let child_specs_var = cerl_var("ChildSpecs");
         let first_clause_body = Cerl::Let(CLet {
             anno: Vec::new(),
             vars: vec![child_specs_var.clone()],
@@ -1742,7 +1746,7 @@ mod tests {
 
     #[test]
     fn shadowed_let_binding_restores_previous_value() {
-        let child_specs_var = ssa_var("ChildSpecs");
+        let child_specs_var = cerl_var("ChildSpecs");
         let singleton_child_list = proper_term_list(vec![Term::Map(Vec::new())]);
         let first_clause_body = Cerl::Let(CLet {
             anno: Vec::new(),
@@ -1806,7 +1810,7 @@ mod tests {
                 // Non-literal value: an unresolved variable. Must yield
                 // `shutdown = Unknown`, NOT cause the whole extraction to
                 // bail out.
-                map_pair(lit_atom("shutdown"), ssa_var("DynShutdown")),
+                map_pair(lit_atom("shutdown"), cerl_var("DynShutdown")),
             ],
             is_pat: false,
         });
@@ -1840,14 +1844,14 @@ mod tests {
         let tuple_node = Cerl::Tuple(CTuple {
             anno: Vec::new(),
             es: vec![
-                ssa_var("Id"),
+                cerl_var("Id"),
                 lit_term(Term::Tuple(vec![
                     Term::Atom(Atom::known("my_worker")),
                     Term::Atom(Atom::known("start_link")),
                     Term::Nil,
                 ])),
                 lit_atom("permanent"),
-                ssa_var("DynShutdown"),
+                cerl_var("DynShutdown"),
                 lit_atom("worker"),
                 lit_term(Term::List {
                     elements: vec![Term::Atom(Atom::known("my_worker"))],
@@ -1897,8 +1901,8 @@ mod tests {
         // the child list at all, and `Id` is needed for the 6-tuple's id
         // field to resolve. This exercises the multi-var env extension end
         // to end through `analyse_with_env`.
-        let id_var = ssa_var("Id");
-        let child_specs_var = ssa_var("ChildSpecs");
+        let id_var = cerl_var("Id");
+        let child_specs_var = cerl_var("ChildSpecs");
 
         // A partially-literal 6-tuple whose id element is the bound `Id`
         // var; every other element is a literal.
@@ -1965,8 +1969,8 @@ mod tests {
         // extraction is Partial (safe fallback, no fabricated binding).
         //   let <A, ChildSpecs> = <one_value_only>
         //   in {ok, {#{}, ChildSpecs}}
-        let a_var = ssa_var("A");
-        let child_specs_var = ssa_var("ChildSpecs");
+        let a_var = cerl_var("A");
+        let child_specs_var = cerl_var("ChildSpecs");
 
         let node = Cerl::Let(CLet {
             anno: Vec::new(),
@@ -1999,7 +2003,7 @@ mod tests {
         // returns None and the caller marks Partial. This is the
         // pre-env-threading behaviour; it must still hold for unresolvable
         // vars.
-        let head = ssa_var("Unbound");
+        let head = cerl_var("Unbound");
         let env: Env = HashMap::new();
         let ctx = ExtractCtx::default();
         assert!(ctx.extract_one_spec_from_cerl(&head, &env).is_none());
@@ -2042,7 +2046,7 @@ mod tests {
     fn partial_map_update_does_not_default_absent_keys() {
         // `Base#{id => w}`: the base may already carry restart and the rest.
         let spec = partial_map(
-            ssa_var("Base"),
+            cerl_var("Base"),
             vec![map_pair(lit_atom("id"), lit_atom("w"))],
         );
         assert_eq!(spec.id, Resolved::Known(Term::Atom(Atom::known("w"))));
@@ -2059,7 +2063,7 @@ mod tests {
             empty_map_base(),
             vec![
                 map_pair(lit_atom("id"), lit_atom("w")),
-                map_pair(ssa_var("Key"), ssa_var("V")),
+                map_pair(cerl_var("Key"), cerl_var("V")),
             ],
         );
         assert_eq!(spec.id, Resolved::Unknown);
@@ -2071,7 +2075,7 @@ mod tests {
     fn unknown_type_leaves_default_shutdown_unknown() {
         let spec = partial_map(
             empty_map_base(),
-            vec![map_pair(lit_atom("type"), ssa_var("Dyn"))],
+            vec![map_pair(lit_atom("type"), cerl_var("Dyn"))],
         );
         assert_eq!(spec.child_type, Resolved::Unknown);
         assert_eq!(spec.shutdown, Resolved::Unknown);
@@ -2089,13 +2093,13 @@ mod tests {
         )]);
         let inner = Cerl::Let(CLet {
             anno: Vec::new(),
-            vars: vec![ssa_var("Specs"), ssa_var("Other")],
+            vars: vec![cerl_var("Specs"), cerl_var("Other")],
             arg: Box::new(lit_atom("opaque")),
-            body: Box::new(cerl_supervisor_return(ssa_var("Specs"))),
+            body: Box::new(cerl_supervisor_return(cerl_var("Specs"))),
         });
         let node = Cerl::Let(CLet {
             anno: Vec::new(),
-            vars: vec![ssa_var("Specs")],
+            vars: vec![cerl_var("Specs")],
             arg: Box::new(lit_term(proper_term_list(vec![child]))),
             body: Box::new(inner),
         });
@@ -2135,7 +2139,7 @@ mod tests {
     fn let_one(name: &str, arg: Cerl, body: Cerl) -> Cerl {
         Cerl::Let(CLet {
             anno: Vec::new(),
-            vars: vec![ssa_var(name)],
+            vars: vec![cerl_var(name)],
             arg: Box::new(arg),
             body: Box::new(body),
         })
@@ -2150,15 +2154,15 @@ mod tests {
             let cons = Cerl::Cons(CCons {
                 anno: Vec::new(),
                 hd: Box::new(new_head),
-                tl: Box::new(ssa_var("Alias")),
+                tl: Box::new(cerl_var("Alias")),
             });
             let node = let_one(
                 "L",
                 lit_term(proper_term_list(vec![child_map("old")])),
                 let_one(
                     "Alias",
-                    ssa_var("L"),
-                    let_one("L", cons, cerl_supervisor_return(ssa_var("L"))),
+                    cerl_var("L"),
+                    let_one("L", cons, cerl_supervisor_return(cerl_var("L"))),
                 ),
             );
             let mut ctx = ExtractCtx::default();
@@ -2175,9 +2179,9 @@ mod tests {
             let cons = Cerl::Cons(CCons {
                 anno: Vec::new(),
                 hd: Box::new(lit_term(child_map("new"))),
-                tl: Box::new(ssa_var("L")),
+                tl: Box::new(cerl_var("L")),
             });
-            let node = let_one("L", cons, cerl_supervisor_return(ssa_var("L")));
+            let node = let_one("L", cons, cerl_supervisor_return(cerl_var("L")));
             let mut ctx = ExtractCtx::default();
             ctx.analyse_body(&node);
             (ctx.specs.len(), ctx.completeness)
@@ -2193,7 +2197,7 @@ mod tests {
         let base = empty_map_base();
         let ctx = ExtractCtx::default();
         let missing = [
-            map_pair_op("exact", lit_atom("shutdown"), ssa_var("I")),
+            map_pair_op("exact", lit_atom("shutdown"), cerl_var("I")),
             map_pair_op("assoc", lit_atom("id"), lit_atom("ghost")),
         ];
         assert!(
@@ -2204,7 +2208,7 @@ mod tests {
         // After an assoc of the same key the exact update is fine.
         let present = [
             map_pair_op("assoc", lit_atom("shutdown"), lit_term(Term::Integer(1))),
-            map_pair_op("exact", lit_atom("shutdown"), ssa_var("I")),
+            map_pair_op("exact", lit_atom("shutdown"), cerl_var("I")),
         ];
         assert!(
             ctx.extract_partial_map_cerl(&base, &present, &env)
@@ -2212,7 +2216,7 @@ mod tests {
         );
 
         // Over an unknown base the key may exist.
-        let var_base = ssa_var("Base");
+        let var_base = cerl_var("Base");
         assert!(
             ctx.extract_partial_map_cerl(&var_base, &missing, &env)
                 .is_some()
@@ -2241,15 +2245,15 @@ mod tests {
             anno: Vec::new(),
             pats: vec![Cerl::Alias(crate::core_erlang::CAlias {
                 anno: Vec::new(),
-                var: Box::new(ssa_var("L")),
-                pat: Box::new(ssa_var("_Pat")),
+                var: Box::new(cerl_var("L")),
+                pat: Box::new(cerl_var("_Pat")),
             })],
             guard: Box::new(lit_atom("true")),
-            body: Box::new(cerl_supervisor_return(ssa_var("L"))),
+            body: Box::new(cerl_supervisor_return(cerl_var("L"))),
         });
         let case_expr = Cerl::Case(CCase {
             anno: Vec::new(),
-            arg: Box::new(ssa_var("Arg")),
+            arg: Box::new(cerl_var("Arg")),
             clauses: vec![clause],
         });
         let root = let_one("L", outer_list, case_expr);
@@ -2278,7 +2282,7 @@ mod tests {
         // non-matching branch as partial.
         let case_expr = Cerl::Case(CCase {
             anno: Vec::new(),
-            arg: Box::new(ssa_var("Arg")),
+            arg: Box::new(cerl_var("Arg")),
             clauses: vec![
                 clause_with(literal_supervisor_return(Term::Nil)),
                 clause_with(lit_term(Term::Tuple(vec![
@@ -2301,7 +2305,7 @@ mod tests {
     fn case_with_only_matching_branches_stays_complete() {
         let case_expr = Cerl::Case(CCase {
             anno: Vec::new(),
-            arg: Box::new(ssa_var("Arg")),
+            arg: Box::new(cerl_var("Arg")),
             clauses: vec![
                 clause_with(literal_supervisor_return(Term::Nil)),
                 clause_with(literal_supervisor_return(proper_term_list(vec![
@@ -2324,7 +2328,7 @@ mod tests {
         // though completeness recorded partial branches.
         let case_expr = Cerl::Case(CCase {
             anno: Vec::new(),
-            arg: Box::new(ssa_var("Arg")),
+            arg: Box::new(cerl_var("Arg")),
             clauses: vec![
                 clause_with(lit_term(Term::Tuple(vec![
                     Term::Atom(Atom::known("ok")),
@@ -2350,12 +2354,12 @@ mod tests {
         // analyse the shape the variable names.
         let case_node = Cerl::Case(CCase {
             anno: Vec::new(),
-            arg: Box::new(ssa_var("Arg")),
+            arg: Box::new(cerl_var("Arg")),
             clauses: vec![clause_with(literal_supervisor_return(proper_term_list(
                 vec![child_map("worker")],
             )))],
         });
-        let body = let_one("R", case_node, ssa_var("R"));
+        let body = let_one("R", case_node, cerl_var("R"));
         let mut ctx = ExtractCtx::default();
         ctx.analyse_body(&body);
 
@@ -2371,7 +2375,7 @@ mod tests {
         // bound, so the child keeps `old`, not the later rebinding.
         let aliased_list = Cerl::Cons(CCons {
             anno: Vec::new(),
-            hd: Box::new(ssa_var("X")),
+            hd: Box::new(cerl_var("X")),
             tl: Box::new(lit_term(Term::Nil)),
         });
         let root = let_one(
@@ -2383,7 +2387,7 @@ mod tests {
                 let_one(
                     "X",
                     lit_term(child_map("new")),
-                    cerl_supervisor_return(ssa_var("L")),
+                    cerl_supervisor_return(cerl_var("L")),
                 ),
             ),
         );
@@ -2409,14 +2413,14 @@ mod tests {
         // body keeps the value X had there and the child stays `old`.
         let case_node = Cerl::Case(CCase {
             anno: Vec::new(),
-            arg: Box::new(ssa_var("A")),
+            arg: Box::new(cerl_var("A")),
             clauses: vec![Cerl::Clause(CClause {
                 anno: Vec::new(),
-                pats: vec![ssa_var("P")],
+                pats: vec![cerl_var("P")],
                 guard: Box::new(lit_atom("true")),
                 body: Box::new(cerl_supervisor_return(Cerl::Cons(CCons {
                     anno: Vec::new(),
-                    hd: Box::new(ssa_var("X")),
+                    hd: Box::new(cerl_var("X")),
                     tl: Box::new(lit_term(Term::Nil)),
                 }))),
             })],
@@ -2427,7 +2431,7 @@ mod tests {
             let_one(
                 "R",
                 case_node,
-                let_one("X", lit_term(child_map("new")), ssa_var("R")),
+                let_one("X", lit_term(child_map("new")), cerl_var("R")),
             ),
         );
         let mut ctx = ExtractCtx::default();

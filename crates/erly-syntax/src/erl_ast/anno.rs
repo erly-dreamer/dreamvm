@@ -3,9 +3,12 @@
 //! Per `erl_anno.erl`:
 //! - `line()` is `non_neg_integer()`; `0` denotes "no source position".
 //! - `column()` is `pos_integer()`.
-//! - `location()` is `line() | {line(), column()}`.
-//! - The richer property-list shape is keyed by `location`, `column`,
-//!   `file`, `generated`, `record`, `text`, `end_location`.
+//! - `location()` is `line() | {line(), column()}`; OTP models the column
+//!   inside the location value, not as a property key of its own.
+//! - The richer property-list shape is keyed by `location`, `file`,
+//!   `generated`, `record`, `text`, `end_location`. This reader
+//!   additionally accepts a standalone `column` property, an import-side
+//!   extension beyond `erl_anno`'s tagged property grammar.
 
 use std::fmt;
 use std::sync::Arc;
@@ -21,9 +24,12 @@ pub struct Anno {
     /// End location (line + optional column), per OTP 28's
     /// `set_end_location/2`.
     pub end_location: Option<EndLocation>,
-    /// File path when the annotation diverges from the enclosing
-    /// module's `-file` (re-set by `-file` directives or `-include`
-    /// boundaries).
+    /// File path carried by the annotation's `file` property, as set by
+    /// `-file` directives or `-include` boundaries. The reader stores
+    /// any present `file` property verbatim; it does not compare the
+    /// path against an enclosing module's `-file`, so presence here
+    /// records the annotation's own filename rather than a validated
+    /// divergence.
     ///
     /// OTP's filename domain admits binaries of arbitrary bytes
     /// (`file:name_all()`); this field is a UTF-8 `str`, so the reader

@@ -48,6 +48,10 @@ pub(crate) fn describe(term: &Term) -> TermDescription {
 // ---------------------------------------------------------------------------
 
 /// Consume a term and return the atom, or `ParseError::ExpectedAtom`.
+///
+/// The atom is cloned because `Term` carries a custom `Drop` impl, so
+/// its fields cannot be partially moved out; the clone is one `Arc`
+/// refcount bump.
 pub(crate) fn expect_atom(term: Term) -> Result<Atom, ParseError> {
     match &term {
         Term::Atom(a) => Ok(a.clone()),
@@ -188,7 +192,9 @@ pub(crate) fn expect_tuple_arity(
 /// - `Term::List` (proper) of `SmallInteger` / `Integer(>=0)` codepoints.
 /// - `Term::Nil`: empty string.
 ///
-/// Returns `ParseError::ExpectedString` on any shape or encoding mismatch.
+/// Returns `ParseError::ExpectedString` on any shape mismatch or invalid
+/// UTF-8 binary; a charlist carrying an integer that is not a Unicode
+/// scalar surfaces as `ParseError::InvalidCodepoint` instead.
 pub(crate) fn expect_string(mut term: Term) -> Result<String, ParseError> {
     match &mut term {
         Term::Binary(bytes) => String::from_utf8(std::mem::take(bytes)).map_err(|e| {
@@ -270,6 +276,11 @@ pub(crate) fn expect_list_proper(mut term: Term) -> Result<Vec<Term>, ParseError
 /// keep that shape distinct from a field named `'_'`, so they go through
 /// [`parse_record_field_init_name`] instead; this helper maps the var
 /// shape onto the `_` atom unchanged for the atom-only positions.
+///
+/// Diagnostic note: a `{var, ANNO, Name}` whose `Name` is not `_` is
+/// reported as [`ParseError::UnknownFormTag`] carrying the *variable
+/// name*, not a form tag — there is no dedicated "expected the
+/// wildcard variable" variant.
 pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
     let mut elems = expect_tuple_arity(term, 3, "atom or var")?;
     let tag = expect_atom(elems.next_field())?;
@@ -327,7 +338,13 @@ pub(crate) fn parse_record_field_init_name(term: Term) -> Result<RecordFieldInit
 /// - `Name`
 /// - `{Module, Name}`
 /// - `[]`
+///
+/// Any other shape reports `ParseError::ExpectedAtom` naming the
+/// rejected term's top-level shape; tuples of the wrong arity report
+/// `ParseError::WrongArity` with form `record_name`.
 pub(crate) fn parse_record_name_term(mut term: Term) -> Result<RecordName, ParseError> {
+    // Matched by reference with a clone: `Term` has a custom `Drop`
+    // impl, so the name atom cannot be moved out of the matched enum.
     match &mut term {
         Term::Atom(name) => Ok(RecordName::Local { name: name.clone() }),
         Term::Tuple(parts) => {
@@ -370,8 +387,10 @@ pub(crate) fn tuple_tag(term: &Term) -> Option<&Atom> {
 /// `expected_tag`, verify total element count equals `expected_arity`, and
 /// return the remaining elements (tag stripped).
 ///
-/// Error map:
+/// Error map (checked in this order):
 /// - Not a tuple                     -> `ParseError::ExpectedTuple`
+/// - Empty tuple                     -> `ParseError::ExpectedTuple`
+/// - First element not an atom       -> `ParseError::ExpectedAtom`
 /// - Tag atom doesn't match          -> `ParseError::UnknownFormTag`
 /// - Wrong element count             -> `ParseError::WrongArity`
 pub(crate) fn expect_tagged_tuple(
@@ -588,7 +607,11 @@ fn decode_anno_proplist(pairs: Vec<Term>) -> Result<Anno, ParseError> {
             "end_location" => {
                 end_location = Some(decode_end_location(val)?);
             }
-            // Unknown keys are silently ignored per erl_anno semantics.
+            // Unknown keys are dropped: this reader imports annotations
+            // permissively. That is DREAM's own import policy, not
+            // `erl_anno` validation semantics: `from_term/1` stores a
+            // property list unchanged, while `is_anno/1` rejects any key
+            // outside its vocabulary (`is_anno2/2`).
             _ => {}
         }
     }

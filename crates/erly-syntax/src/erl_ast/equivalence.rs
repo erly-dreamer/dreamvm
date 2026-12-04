@@ -213,9 +213,10 @@ fn normalise_type_expr(te: TypeExpr) -> TypeExpr {
             value,
             anno: Anno::default(),
         },
-        // Same collapse as Expr::Char -> Expr::Integer above: erl_pp emits
-        // char literals in type positions as bare integers, so after re-parse
-        // they arrive as TypeExpr::Integer. Both sides must normalise to the
+        // Same collapse as Expr::Char -> Expr::Integer above: DREAM's
+        // printer emits char literals in type positions as bare integers,
+        // so after its print -> re-parse cycle they arrive as
+        // TypeExpr::Integer. Both sides must normalise to the
         // same form for PartialEq to report them as equivalent.
         TypeExpr::Char { value, .. } => TypeExpr::Integer {
             value: value as i64,
@@ -413,8 +414,10 @@ fn normalise_expr(expr: Expr) -> Expr {
             anno: Anno::default(),
         },
         // Collapse Char to Integer so that a round-tripped module compares
-        // equal to the original. erl_pp emits `{char, _, C}` as bare integer
-        // C; OTP re-parses that as `{integer, _, C}`. BEAM compatibility
+        // equal to the original. DREAM's printer emits `{char, _, C}` as
+        // bare decimal integer C (print.rs), so its own print -> reparse
+        // cycle yields `{integer, _, C}`; `erl_pp` itself would print a
+        // character literal (`$A`, `$\n`). BEAM compatibility
         // ("Why does Char {value: 10} equate to Integer {value: 10}?")
         // requires the equivalence relation to flatten
         // both to the same normalised form. Codepoints are non-negative u32
@@ -743,8 +746,9 @@ mod tests {
     }
 
     /// for_equivalence must collapse Expr::Char to Expr::Integer so that
-    /// a round-tripped module (where erl_pp emits the char as a bare integer
-    /// and OTP re-parses it as Expr::Integer) compares equal to the original.
+    /// a module round-tripped through DREAM's printer (which emits the
+    /// char as a bare integer, so re-parsing yields Expr::Integer)
+    /// compares equal to the original.
     #[test]
     fn char_normalises_to_integer() {
         let char_mod = make_module_with_function_body(Expr::Char {
@@ -765,8 +769,9 @@ mod tests {
     }
 
     /// TypeExpr::Char must collapse to TypeExpr::Integer in the same way, for
-    /// the same reason: erl_pp emits char literals in type positions as bare
-    /// integers, so after re-parse they arrive as TypeExpr::Integer.
+    /// the same reason: DREAM's printer emits char literals in type positions
+    /// as bare integers, so after its print -> re-parse cycle they arrive as
+    /// TypeExpr::Integer.
     #[test]
     fn type_char_normalises_to_integer() {
         use crate::erl_ast::form::TypeKind;

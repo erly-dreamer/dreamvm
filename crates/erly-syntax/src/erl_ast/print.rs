@@ -647,9 +647,11 @@ impl Printer {
             }
             Expr::Float { value, .. } => erly_etf::push_float_literal(&mut self.buf, *value),
             Expr::Char { value, .. } => {
-                // Print chars as integers -- erl_pp emits the integer
-                // form for non-printable codepoints, and the equivalence
-                // relation equates Char{10} to Integer{10}.
+                // Print chars as decimal integers. That is DREAM's own
+                // printer policy (`erl_pp` prints character literals such
+                // as `$A` / `$\n`); the equivalence relation equates
+                // Char{10} to Integer{10} because this print -> re-parse
+                // cycle yields Integer.
                 self.push_display(value);
             }
             Expr::String { value, .. } => {
@@ -1299,9 +1301,10 @@ impl Printer {
                 print_bigint(self, value);
             }
             TypeExpr::Char { value, .. } => {
-                // Print as the integer value -- erl_pp normalises char
-                // literals to their integer form, and the equivalence
-                // relation in the scope doc equates Char{97} to Integer{97}.
+                // Print as the decimal integer value -- DREAM's own printer
+                // policy (not `erl_pp`, which prints `$A`-style literals);
+                // the equivalence relation equates Char{97} to Integer{97}
+                // because this print -> re-parse cycle yields Integer.
                 self.push_display(value);
             }
             TypeExpr::Range { low, high, .. } => {

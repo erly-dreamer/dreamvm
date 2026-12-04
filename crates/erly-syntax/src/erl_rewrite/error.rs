@@ -12,8 +12,10 @@ use erly_symbols::FunctionRef;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RewriteError {
     /// The AST violated an invariant the pass assumed (e.g. a function
-    /// arity exceeding the OTP bound of 255). Fatal; reaching here means
-    /// an earlier pass produced a malformed `Module`.
+    /// arity exceeding the OTP bound of 255). Fatal for the pass. The
+    /// violating `Module` may have come from an earlier pass or directly
+    /// from the caller; this variant reports the detected invariant, not
+    /// the input's origin.
     InvariantViolation {
         /// Name of the pass that detected the violation.
         pass: &'static str,

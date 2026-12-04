@@ -31,11 +31,16 @@
 
 use crate::erl_ast::{BinOpKind, Expr, MapEntry, UnaryOpKind};
 
-/// Returns `true` if `expr` is a valid Erlang guard test.
+/// Returns `true` if `expr` passes this module's context-limited
+/// syntactic approximation of a guard test.
 ///
 /// Mirrors `erl_lint:is_guard_test/1`: the top level recognises a call to
 /// a type test specially (so `is_record/2` with a literal record name is a
 /// guard test), then falls through to the general guard-expression grammar.
+/// A `true` result means "this filter stays a guard under the module-level
+/// exclusions documented above"; it is not OTP's full context-sensitive
+/// verdict (see the record-definition and override caveats in the module
+/// documentation).
 pub fn is_guard_test(expr: &Expr) -> bool {
     match expr {
         // A local call to a type-test BIF is a guard test when its arguments
