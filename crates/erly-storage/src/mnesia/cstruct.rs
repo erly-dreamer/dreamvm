@@ -9,7 +9,9 @@ use crate::mnesia::error::MnesiaError;
 /// Parsed schema. Includes the schema's own row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
-    /// Every table in declaration order.
+    /// Every table row, in `DetsFile::objects` traversal order of the
+    /// source `schema.DAT` (DETS slot order -- not the order tables
+    /// were declared in mnesia).
     pub tables: Vec<Cstruct>,
 }
 
@@ -168,9 +170,10 @@ pub enum Storage {
 /// The full set of per-class node lists for one table, retained
 /// verbatim from the cstruct proplist.
 ///
-/// Mnesia concatenates all storage node lists without enforcing
-/// mutual exclusivity, so a table can hold replicas of different
-/// classes on different nodes (`ram_copies=[a@h]`,
+/// Mnesia concatenates the storage node lists and rejects any node
+/// that appears in more than one class (`mnesia_schema.erl:1266-1275`),
+/// so each node holds at most one replica class; distinct nodes can
+/// still hold different classes (`ram_copies=[a@h]`,
 /// `disc_copies=[b@h]`). [`Cstruct::storage`] reports a single
 /// table-level *dominant* class for the common homogeneous case;
 /// this layout retains every list so [`Cstruct::storage_for_node`]
@@ -585,11 +588,15 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
         //   1. bare integer or atom  -> {attr_to_pos(P), Preferred}
         //   2. single-atom tuple {A} -> {{A}, Preferred}
         //   3. 2-tuple {P, Type}     -> {attr_to_pos(P), Type}
-        // Erly maps those to IndexSpec { attribute, kind } where kind
-        // is the caller-supplied `Preferred` sentinel (the atom
-        // `ordered`, as written by `cs2list/1` at mnesia_schema.erl:771)
-        // for shapes 1 and 2, and the explicit Type for shape 3.
-        // Any other shape is a format error; fail loud.
+        // Erly maps those to IndexSpec { attribute, kind }. For shapes 1
+        // and 2 the persisted form carries no kind, so the parser
+        // substitutes the fixed sentinel `Preferred` (the atom
+        // `ordered`, which is what `cs2list/1` serialises for those
+        // bare forms at mnesia_schema.erl:765-770). OTP's own choice of
+        // `Preferred` is backend-aware and made at table creation
+        // (mnesia_schema.erl:1029-1051); that runtime decision is not
+        // recoverable from the persisted bytes. Shape 3 keeps the
+        // explicit Type. Any other shape is a format error; fail loud.
         let preferred = Term::Atom(Atom::from_latin1(b"ordered").expect("static"));
         let spec = match el {
             // Shape 3: {P, Type} 2-tuple where P is a non-negative integer,
@@ -682,10 +689,12 @@ fn is_valid_index_attr(term: &Term) -> bool {
 
 /// Select the dominant storage class from the four node lists.
 ///
-/// Mnesia concatenates all storage node lists without enforcing
-/// mutual exclusivity (`mnesia_schema.erl:1256-1262`: `Ram ++
-/// Disc ++ DiscOnly ++ Ext`). A table can legitimately have
-/// `ram_copies=[A]` and `disc_copies=[B]`. This function picks
+/// Mnesia concatenates the storage node lists and rejects duplicate
+/// nodes across classes (`mnesia_schema.erl:1256-1262`: `Ram ++ Disc
+/// ++ DiscOnly ++ Ext`, with the duplicate check at `:1266-1275`), so
+/// a node holds at most one class, while distinct nodes may hold
+/// different classes (`ram_copies=[A]`, `disc_copies=[B]` is legal).
+/// This function picks
 /// the highest-priority non-empty class matching OTP's
 /// `cs_to_storage_type/2` check order (`mnesia_lib.erl:344-348`
 /// via `search_key/2` at `:377-380`): `disc_copies` ->

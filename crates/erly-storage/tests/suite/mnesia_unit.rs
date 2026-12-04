@@ -88,14 +88,16 @@ fn dcd_empty_segment_returns_empty() {
 
 #[test]
 fn dcd_with_records_skips_header() {
-    let bytes = disk_log_bytes(&[
-        log_header("dcd_log", "1.0"),
-        Term::Tuple(vec![small_atom("accounts"), integer(1), integer(100)]),
-        Term::Tuple(vec![small_atom("accounts"), integer(2), integer(200)]),
-    ]);
+    let header = log_header("dcd_log", "1.0");
+    let first = Term::Tuple(vec![small_atom("accounts"), integer(1), integer(100)]);
+    let second = Term::Tuple(vec![small_atom("accounts"), integer(2), integer(200)]);
+    let bytes = disk_log_bytes(&[header, first.clone(), second.clone()]);
     let records = parse_dcd(&bytes).expect("parses");
-    assert_eq!(records.len(), 2);
-    assert!(matches!(&records[0], Term::Tuple(t) if t.len() == 3));
+    assert_eq!(
+        records,
+        vec![first, second],
+        "both records decode, in write order, with header skipped"
+    );
 }
 
 #[test]
@@ -207,11 +209,55 @@ fn dcl_decodes_every_op_kind() {
     ]);
     let ops = parse_dcl(&bytes).expect("parses");
     assert_eq!(ops.len(), 5);
-    assert!(matches!(ops[0], DclOp::Write { .. }));
-    assert!(matches!(ops[1], DclOp::Delete { .. }));
-    assert!(matches!(ops[2], DclOp::DeleteObject { .. }));
-    assert!(matches!(ops[3], DclOp::UpdateCounter { increment: 50, .. }));
-    assert!(matches!(ops[4], DclOp::ClearTable { .. }));
+    // Full decode: each op carries the table, key, and value (or
+    // increment) exactly as written above, not just the variant tag.
+    assert_eq!(
+        ops[0],
+        DclOp::Write {
+            tab: Atom::known("accounts"),
+            key: integer(1),
+            value: Term::Tuple(vec![small_atom("accounts"), integer(1), integer(100)]),
+        }
+    );
+    assert_eq!(
+        ops[1],
+        DclOp::Delete {
+            tab: Atom::known("accounts"),
+            key: integer(2),
+            value: small_atom("undefined"),
+        }
+    );
+    assert_eq!(
+        ops[2],
+        DclOp::DeleteObject {
+            tab: Atom::known("tags"),
+            key: small_atom("alpha"),
+            value: Term::Tuple(vec![
+                small_atom("tags"),
+                small_atom("alpha"),
+                small_atom("red")
+            ]),
+        }
+    );
+    let DclOp::UpdateCounter {
+        tab,
+        key,
+        record_name,
+        increment,
+    } = &ops[3]
+    else {
+        panic!("expected UpdateCounter, got {:?}", ops[3]);
+    };
+    assert_eq!(tab.as_str(), "counters");
+    assert_eq!(*key, integer(1));
+    assert_eq!(record_name.as_str(), "counters");
+    assert_eq!(*increment, 50);
+    assert_eq!(
+        ops[4],
+        DclOp::ClearTable {
+            tab: Atom::known("ephemeral")
+        }
+    );
 }
 
 #[test]
@@ -302,20 +348,13 @@ fn dcl_update_counter_accepts_i64_range_bigint_increment() {
 
 /// A schema row that declares all four storage lists empty has no
 /// storage location at all and must be rejected (matches OTP's
-/// `mnesia_schema:verify_cstruct/1`). The schema rows are in DETS
-/// rather than reachable via a public API; we exercise the
-/// `CstructNoStorage` path via a hand-built DETS file is overkill,
-/// so we drive it through `parse_schema` over a synthesised
-/// `schema.DAT`-shaped DETS payload via the disc-only-typical
-/// fixture: that schema's `blobs` row has `disc_only_copies =
-/// [node()]`, so `CstructNoStorage` cannot fire there. The
-/// canonical exercise is in oracle.rs, which loads every schema
-/// row mnesia produced; we are happy to leave the no-storage path
-/// asserted via type-level coverage (the compiler enforces
-/// exhaustive matching across `MnesiaError`'s variants). When a
-/// fixture appears
-/// where mnesia genuinely emits a no-storage cstruct (it cannot
-/// today), this test gets a real input.
+/// `mnesia_schema:verify_cstruct/1`). No committed fixture can carry
+/// such a row (mnesia never emits one), and synthesising a full
+/// `schema.DAT`-shaped DETS payload for a single error variant is out
+/// of proportion here, so this test is only a Display smoke test for
+/// the `CstructNoStorage` variant. The decoder owns the rejection at
+/// `mnesia/cstruct.rs` (`dominant_storage`); if a fixture that trips
+/// it ever appears, the parser-level assertion belongs in the oracle.
 #[test]
 fn cstruct_no_storage_variant_exists() {
     // Smoke test: the variant is constructible and Display-able.
@@ -403,12 +442,14 @@ fn read_disc_copies_intact_has_no_dcl_recovery() {
     }
 }
 
-// F-0004: a corrupt DCL must NOT discard the successfully-read DCD
-// records. OTP's dcd2ets/2 (mnesia_log.erl:942-994) loads the DCD
+// A corrupt DCL must NOT discard the successfully-read DCD records.
+// OTP's dcd2ets/2 (mnesia_log.erl:942-994) loads the DCD
 // independently and then reads the DCL; a bad DCL contributes zero
-// ops without dropping the DCD. Before the fix, read_disc_copies
-// propagated the DCL parse error with `?`, returning Err and
-// discarding the already-read DCD records entirely.
+// ops without dropping the DCD. This test asserts full retention --
+// the corrupt-DCL view carries exactly the intact fixture's DCD
+// records -- plus zero replay ops and the exact typed error the
+// garbage bytes produce (the bytes do not open with ?LOGMAGIC, so
+// the segment parse fails before the header check).
 #[test]
 fn read_disc_copies_corrupt_dcl_preserves_dcd_records() {
     let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -434,6 +475,15 @@ fn read_disc_copies_corrupt_dcl_preserves_dcd_records() {
         .read_table(&accounts)
         .expect("read_table must succeed despite corrupt DCL (DCD survives)");
 
+    let intact = erly_storage::mnesia::open(&src).expect("opens intact fixture");
+    let TableView::DiscCopies {
+        records: intact_records,
+        ..
+    } = intact.read_table(&accounts).expect("intact reads")
+    else {
+        panic!("expected DiscCopies from the intact fixture");
+    };
+
     match view {
         TableView::DiscCopies {
             records,
@@ -441,22 +491,18 @@ fn read_disc_copies_corrupt_dcl_preserves_dcd_records() {
             dcl_recovery,
             ..
         } => {
-            assert!(
-                !records.is_empty(),
-                "DCD records must survive a corrupt DCL, not be discarded"
+            assert_eq!(
+                records, intact_records,
+                "DCD records must survive a corrupt DCL exactly as stored"
             );
             assert!(ops.is_empty(), "corrupt DCL yields zero replay ops");
-            // The DCL error is surfaced as a value, not swallowed.
+            // The DCL error is surfaced as a value, not swallowed. The
+            // garbage bytes lack the disk_log file magic, so the typed
+            // cause is `Dcl` wrapping the segment-level error.
             let err = dcl_recovery.expect("corrupt DCL must surface a recovery error");
             assert!(
-                matches!(
-                    *err,
-                    MnesiaError::Dcl { .. }
-                        | MnesiaError::DclBadHeader { .. }
-                        | MnesiaError::DclOpShape { .. }
-                        | MnesiaError::Io { .. }
-                ),
-                "expected a typed DCL error, got {err:?}"
+                matches!(&*err, MnesiaError::Dcl { .. }),
+                "expected MnesiaError::Dcl, got {err:?}"
             );
         }
         other => panic!("expected DiscCopies, got {other:?}"),
@@ -646,7 +692,8 @@ fn directory_state_surfaces_standalone_log_files() {
 
 #[test]
 fn directory_state_latest_log_not_in_table_logs() {
-    // LATEST.LOG must remain in latest_log_present, not table_logs.
+    // LATEST.LOG and PREVIOUS.LOG take their dedicated fields, not
+    // table_logs.
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
 
@@ -659,8 +706,27 @@ fn directory_state_latest_log_not_in_table_logs() {
     let state = dir.state();
     assert!(state.latest_log_present, "LATEST.LOG in dedicated field");
     assert!(
+        !state.previous_log_present,
+        "PREVIOUS.LOG absent -> field false"
+    );
+    assert!(
         state.table_logs.is_empty(),
         "LATEST.LOG must not appear in table_logs"
+    );
+
+    // The parallel previous-transaction log takes its own field and is
+    // likewise excluded from table_logs.
+    std::fs::write(root.join("PREVIOUS.LOG"), b"").expect("write PREVIOUS.LOG");
+    let dir = erly_storage::mnesia::open(root).expect("reopens");
+    let state = dir.state();
+    assert!(state.latest_log_present, "LATEST.LOG still dedicated");
+    assert!(
+        state.previous_log_present,
+        "PREVIOUS.LOG in dedicated field"
+    );
+    assert!(
+        state.table_logs.is_empty(),
+        "PREVIOUS.LOG must not appear in table_logs"
     );
 }
 
