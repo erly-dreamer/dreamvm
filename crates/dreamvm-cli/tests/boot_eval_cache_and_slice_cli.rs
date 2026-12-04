@@ -34,7 +34,7 @@ fn run_with_stdin(args: &[&str], cache_home: &Path, input: &[u8]) -> std::proces
 }
 
 /// Collect files under `dir` with the given extension, recursively. An absent
-/// subtree scans as empty; any other enumeration failure panics, so an
+/// subtree scans as empty; any other enumeration or stat failure panics, so an
 /// incomplete scan can never satisfy an assertion.
 fn find_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let rd = match fs::read_dir(dir) {
@@ -44,8 +44,13 @@ fn find_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
     };
     let mut out = Vec::new();
     for entry in rd {
-        let p = entry.expect("dir entry").path();
-        if p.is_dir() {
+        let entry = entry.expect("dir entry");
+        let p = entry.path();
+        let is_dir = entry
+            .metadata()
+            .unwrap_or_else(|e| panic!("stat {}: {e}", p.display()))
+            .is_dir();
+        if is_dir {
             out.extend(find_files_with_ext(&p, ext));
         } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(p);
