@@ -162,9 +162,12 @@ snapshot_barrier([_Other]) ->
 snapshot_barrier([]) ->
     snapshot_barrier([otp]).
 
-%% Awaits full `init` completion (`{started, _}`), installs `init_proxy_loop/2` under
-%% registered name `init` so subsequent snapshot restores can rebind `init` flags and
-%% plain arguments cleanly, marks `boot_started`, and exits `ok`.
+%% Awaits full `init` completion (`{started, _}`) and marks `boot_started`, so
+%% the caller knows it is safe to capture the snapshot.  It does not touch the
+%% registered `init` authority: installing `init_proxy_loop/2` under the
+%% registered name `init` is a separate phase that only a cached restore
+%% performs (`set_proxy_init_args/2`), so restored runs can rebind `init` flags
+%% and plain arguments cleanly.
 await_snapshot_ready() ->
     await_started(),
     wait_init_status_started(),
@@ -417,6 +420,11 @@ is_safe_eval_ast(_Other) ->
 
 %% Restores CLI arguments on a cached OTP boot snapshot and executes `-s`, `-run`, `-eval`
 %% start instructions in exact `init:start_em/1` order.
+%%
+%% The "Runtime terminating during boot" formatting below covers only the
+%% start instructions (`run_erl_instructions/1`).  A failure in the preceding
+%% proxy/stdin setup crashes the boot process without that formatting; the
+%% launcher observes the crashed background MFA.
 run_cached_erl(RawFlags, PlainBins, Instructions) ->
     ok = set_proxy_init_args(RawFlags, PlainBins),
     ok = ensure_noshell_stdin(RawFlags),

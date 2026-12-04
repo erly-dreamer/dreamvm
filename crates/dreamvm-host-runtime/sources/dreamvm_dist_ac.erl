@@ -176,11 +176,16 @@
 
 %% Per-application record tracking distributed placement.
 %%
-%% `id` mirrors OTP's appl.id field:
+%% `id` mirrors OTP's appl.id field (plus a pending-takeover value):
 %%   undefined         -- not yet started anywhere
 %%   {distributed, N}  -- running on node N, we are standby
 %%   local             -- running locally
-%%   {failover, N}     -- we started it as failover from N
+%%   {failover, N}     -- failover pending after node N died; the start
+%%                        decision (this node / another survivor / still
+%%                        pending) is re-elected by `internal_restart_appl`
+%%   {takeover, N}     -- `application:takeover/2` from N is in flight; the
+%%                        deferred caller is answered by our AC's
+%%                        `{ac_application_run, ...}` ack
 %%
 %% `restart_time` is the delay (ms) before triggering failover after nodedown;
 %% 0 is the default (immediate).  Pulled from the three-element config tuple
@@ -331,8 +336,11 @@ handle_call(_Req, _From, S) ->
 %%
 %% OTP `dist_ac.erl:268-299` (`handle_cast(init_sync, _S)` after `{go, _}`).
 %% Everything that decides where an application runs executes under the
-%% `dist_ac` global lock so it cannot interleave with another node's
-%% `sync_dacs` or with an `application:takeover/2` in flight
+%% `dist_ac` global lock so it cannot interleave with an
+%% `application:takeover/2` in flight.  The `{dist_ac, sync_dacs}` requester
+%% identity (as in OTP) is shared by every node's sync, and `global` grants a
+%% lock immediately when the requester identity matches an existing holder, so
+%% the lock does not serialise two nodes' syncs against each other
 %% (`dist_ac.erl:252-260` explains the ordering rule).
 %%
 %% `global:trans/2` defaults to `Retries = infinity`, so this waits for a
@@ -800,8 +808,13 @@ already_started_elsewhere(AppName, S) ->
 %% sync_dacs/1 -- the body of the cluster-wide start-up transaction.
 %%
 %% OTP `dist_ac.erl:203-241` (`sync_dacs/1`, `introduce_me/2`, `wait_dacs/4`).
-%% Runs with the `{dist_ac, sync_dacs}` global lock held, so no other node's
-%% sync and no `application:takeover/2` can interleave with it.
+%% Runs under `global:trans({dist_ac, sync_dacs}, ...)`.  OTP uses the same
+%% shared requester identity, and `global` grants a lock immediately when the
+%% requester identity matches an existing holder (`can_set_lock/1`), so this
+%% lock does NOT serialise two nodes' syncs against each other.  It excludes
+%% differently-identified holders of the `dist_ac` resource: an
+%% `application:takeover/2` in flight (locked as `{dist_ac, self()}`) cannot
+%% interleave with it, and vice versa.
 %%
 %% Returns `{Appls, Known, RemoteStarted}`.  With no distributed applications
 %% configured there is nothing to agree on, so the transaction body is trivial
