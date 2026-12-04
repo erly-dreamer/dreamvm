@@ -287,6 +287,29 @@ impl std::iter::FusedIterator for EventStream<'_> {}
 /// trace-event tuples are small (a few hundred bytes at most). If a
 /// genuine frame exceeds 16 MiB in a future OTP release, raise
 /// `MAX_FRAME_SIZE` without changing the API.
+/// The resync candidate test applied to a slice that starts at a
+/// prospective frame header. Used to judge whether the bytes after an
+/// over-cap drop-count header look like a plausible frame boundary.
+/// Op `0x00` applies the same checks as the main candidate rule
+/// (nonzero capped body length that fits the input, ETF version
+/// prefix); Op `0x01` needs only the 5-byte header.
+fn plausible_frame_start(bytes: &[u8]) -> bool {
+    if bytes.len() < 5 {
+        return false;
+    }
+    match bytes[0] {
+        0x01 => true,
+        0x00 => {
+            let size = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            size > 0
+                && size <= MAX_FRAME_SIZE
+                && size as usize + 5 <= bytes.len()
+                && bytes[5] == 0x83
+        }
+        _ => false,
+    }
+}
+
 fn resync<E>(bytes: &[u8], scan_start: usize, cause: TraceError) -> Option<(usize, StreamItem<E>)> {
     let mut p = scan_start;
     while p + 5 <= bytes.len() {
@@ -298,16 +321,37 @@ fn resync<E>(bytes: &[u8], scan_start: usize, cause: TraceError) -> Option<(usiz
 
         let size = u32::from_be_bytes(bytes[p + 1..p + 5].try_into().unwrap());
         if op == 0x01 {
-            // Drop-count header: the word is a count, not a body
-            // length. Accept it like the main scanner does.
-            let bytes_skipped = p - scan_start;
-            return Some((
-                p,
-                StreamItem::Corruption {
-                    bytes_skipped,
-                    cause,
-                },
-            ));
+            if size <= MAX_FRAME_SIZE {
+                // Drop-count header: the word is a count, not a body
+                // length. Accept it like the main scanner does.
+                let bytes_skipped = p - scan_start;
+                return Some((
+                    p,
+                    StreamItem::Corruption {
+                        bytes_skipped,
+                        cause,
+                    },
+                ));
+            }
+            // Over-cap drop count: any count is valid in a well-formed
+            // file, but mid-corruption a stray `0x01` with a huge tail
+            // word is a common false candidate that would swallow the
+            // start of the following real frame. Accept it only when
+            // the header ends the input or the bytes after it look
+            // like a plausible frame boundary.
+            let after = p + 5;
+            if after == bytes.len() || plausible_frame_start(&bytes[after..]) {
+                let bytes_skipped = p - scan_start;
+                return Some((
+                    p,
+                    StreamItem::Corruption {
+                        bytes_skipped,
+                        cause,
+                    },
+                ));
+            }
+            p += 1;
+            continue;
         }
         if size > MAX_FRAME_SIZE {
             p += 1;

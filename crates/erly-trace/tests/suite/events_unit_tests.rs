@@ -3,7 +3,8 @@
 use erly_etf::{BigInt, Sign, Term, TermDescription};
 use erly_symbols::{Atom, Pid};
 use erly_trace::events::{
-    ReceiveMessage, TraceError, TraceEvent, TraceEventKind, Tracee, frames, parse_event,
+    PortRunningWhat, ReceiveMessage, TraceError, TraceEvent, TraceEventKind, Tracee, frames,
+    parse_event,
 };
 use std::str::FromStr;
 
@@ -576,11 +577,13 @@ fn happy_gc_minor_start() {
 #[test]
 fn gc_repeated_key_last_occurrence_wins() {
     // OTP's gc_info emitter writes each key once; if a repeated key
-    // appears anyway, the typed field records the last occurrence and
-    // the repeats do not land in `extra` (documented on `GcInfo`).
+    // appears anyway, the typed field records the last valid numeric
+    // occurrence, and a repeated key with a non-integer value still
+    // lands in `extra` (documented on `GcInfo`).
     let proplist = proper_list(vec![
-        tuple(vec![atom("heap_size"), Term::SmallInteger(100)]),
+        tuple(vec![atom("heap_size"), Term::Integer(100)]),
         tuple(vec![atom("heap_size"), Term::Integer(300)]),
+        tuple(vec![atom("heap_size"), atom("not_an_integer")]),
     ]);
     let t = tuple(vec![
         atom("trace"),
@@ -593,7 +596,10 @@ fn gc_repeated_key_last_occurrence_wins() {
         TraceEvent::Trace(ref m) => match &m.event {
             TraceEventKind::GcMinorStart { info } => {
                 assert_eq!(info.heap_size, Some(300));
-                assert!(info.extra.is_empty(), "repeats must not leak into extra");
+                // The nonnumeric repeat is preserved in `extra` next
+                // to unknown keys.
+                assert_eq!(info.extra.len(), 1, "nonnumeric repeat stays in extra");
+                assert_eq!(info.extra[0].0.as_str(), "heap_size");
             }
             other => panic!("expected GcMinorStart, got {other:?}"),
         },
@@ -1372,6 +1378,35 @@ fn proc_in_accepts_boxed_bigint_zero_sentinel() {
     );
 }
 
+#[test]
+fn port_in_accepts_boxed_bigint_zero_sentinel() {
+    // Port scheduling's idle sentinel is likewise the integer value 0
+    // regardless of its ETF representation (parse_port_running_what).
+    let port_term = {
+        let node = Atom::from_str("nonode@nohost").unwrap();
+        Term::Port(erly_symbols::Port::new(node, 1, 1))
+    };
+
+    let t = tuple(vec![
+        atom("trace"),
+        port_term,
+        atom("in"),
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0],
+        }),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m)
+                if matches!(m.event, TraceEventKind::PortIn { what: PortRunningWhat::Idle })
+        ),
+        "expected PortIn {{ what: Idle }} for BigInt zero, got {ev:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Tracee type
 // ---------------------------------------------------------------------------
@@ -2096,7 +2131,7 @@ fn happy_call_with_integer_arity() {
 }
 
 // ---------------------------------------------------------------------------
-// gc_max_heap_size (F-0001)
+// gc_max_heap_size typed field
 //
 // OTP emits {trace, Pid, gc_max_heap_size, Info} when a process with
 // max_heap_size set exceeds the limit during GC (erl_gc.c:3767,
@@ -2134,7 +2169,7 @@ fn gc_max_heap_size_unknown_tag_before_fix() {
 }
 
 // ---------------------------------------------------------------------------
-// GcInfo typed heap_block_size / old_heap_block_size fields (F-0004)
+// GcInfo typed heap_block_size / old_heap_block_size fields
 //
 // OTP always emits both keys in the GC info proplist (erl_gc.c:3631-3632).
 // Previously they fell to GcInfo::extra; now they are typed fields.
@@ -2252,7 +2287,7 @@ fn seq_trace_label_beyond_i64_is_preserved() {
 }
 
 // ---------------------------------------------------------------------------
-// Send PAM result (F-0003 fix)
+// Send PAM result
 // ---------------------------------------------------------------------------
 
 /// 5-element send tuple: no PamResult -- pam_result must be None.
@@ -2312,7 +2347,7 @@ fn send_6el_pam_result_is_captured() {
 }
 
 // ---------------------------------------------------------------------------
-// GcInfo u64 strict overflow (F-0005 fix)
+// GcInfo u64 strict overflow
 // ---------------------------------------------------------------------------
 
 /// A BigInt exceeding u64 range on a gc_info u64 field must surface

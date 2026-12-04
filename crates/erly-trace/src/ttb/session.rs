@@ -115,20 +115,19 @@ impl TtbSession {
         pid_info_at(&self.nodes, *location)
     }
 
-    /// Read all events across all nodes, merged in timestamp
-    /// order. Events without a timestamp sort to the front
-    /// (matching `ttb:format/1`'s `timestamp/1` returning `0`
-    /// for untimestamped events).
+    /// Read all events across all nodes, merged by merging the
+    /// per-file heads in timestamp order. Events without a timestamp
+    /// carry key `0` (matching `ttb:format/1`'s `timestamp/1`), so a
+    /// negative monotonic timestamp sorts before them.
     ///
-    /// The merge preserves each node's file order: it repeatedly
-    /// publishes the smallest head across the per-node queues and
-    /// only then advances that queue, mirroring `ttb.erl`'s collector
-    /// (`init_collector`/`collector`/`sort`, one client head at a
-    /// time). A node whose timestamps are not internally monotonic
-    /// therefore keeps its recorded sequence instead of having its
-    /// events reordered against each other. Timestamp ties across
-    /// nodes resolve by node order (the sorted sidecar order the
-    /// session was opened in).
+    /// This is a merge of file heads, mirroring `ttb.erl`'s collector
+    /// (`init_collector`/`collector`/`sort`): the smallest head across
+    /// all files is published and only then is that file advanced, so
+    /// each file's recorded sequence survives even where its
+    /// timestamps are not monotonic. On an exact timestamp tie the
+    /// file that was just advanced wins (OTP prepends the newly
+    /// advanced head before its stable keysort); otherwise the
+    /// earliest file in session order wins.
     pub fn read_merged(&self) -> Result<Vec<NodeTraceEvent>, TtbError> {
         let mut queues: Vec<VecDeque<NodeTraceEvent>> = Vec::with_capacity(self.nodes.len());
         for entry in &self.nodes {
@@ -144,16 +143,29 @@ impl TtbSession {
         }
 
         let mut merged = Vec::new();
+        // The file whose head was published last, per the tie rule
+        // above.
+        let mut last_published: Option<usize> = None;
         loop {
-            // Smallest head wins; strict `<` keeps the earliest node
-            // in the session order on ties.
             let mut best: Option<(usize, (i128, i128))> = None;
             for (queue_index, queue) in queues.iter().enumerate() {
                 let Some(next) = queue.front() else {
                     continue;
                 };
                 let key = event_timestamp(&next.event);
-                if best.is_none_or(|(_, best_key)| key < best_key) {
+                let takes_over = match best {
+                    None => true,
+                    Some((best_index, best_key)) => match key.cmp(&best_key) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => match last_published {
+                            Some(last) if last == queue_index => true,
+                            Some(last) if last == best_index => false,
+                            _ => queue_index < best_index,
+                        },
+                    },
+                };
+                if takes_over {
                     best = Some((queue_index, key));
                 }
             }
@@ -165,6 +177,7 @@ impl TtbSession {
                     .pop_front()
                     .expect("head was just inspected"),
             );
+            last_published = Some(queue_index);
         }
         Ok(merged)
     }
@@ -235,11 +248,12 @@ fn read_node_events(entry: &NodeEntry) -> Result<Vec<TraceEvent>, TtbError> {
 }
 
 /// Extract a sortable timestamp key from a trace event. Returns
-/// `(i128::MIN, 0)` for events with no timestamp so untimestamped
-/// events sort to the front (matching `ttb:timestamp/1` returning
-/// `0` for unstamped events). The first key element is signed
-/// because `Timestamp::Monotonic` is signed; the second is a
-/// tie-breaker for `StrictMonotonic`'s unique-integer field.
+/// `(0, 0)` for events with no timestamp, matching `ttb:timestamp/1`
+/// returning `0` for unstamped events, so a negative monotonic
+/// timestamp sorts before an untimestamped event. The first key
+/// element is signed because `Timestamp::Monotonic` is signed; the
+/// second is a tie-breaker for `StrictMonotonic`'s unique-integer
+/// field.
 fn event_timestamp(ev: &TraceEvent) -> (i128, i128) {
     let ts = match ev {
         TraceEvent::Trace(msg) => msg.timestamp.as_ref(),
@@ -247,7 +261,7 @@ fn event_timestamp(ev: &TraceEvent) -> (i128, i128) {
         TraceEvent::Drop(_) => None,
     };
     match ts {
-        None => (i128::MIN, 0),
+        None => (0, 0),
         Some(Timestamp::NowStyle {
             mega_seconds,
             seconds,

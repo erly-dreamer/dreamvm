@@ -207,12 +207,13 @@ fn decode_size_indirection(term: &Term, prefix_offset: usize) -> Result<Option<u
 /// `cover:import/1` itself crashes with `function_clause` on
 /// OTP 26 files; the parser matches that decision and surfaces
 /// [`CoverError::Otp26ClauseDataNotSupported`] when a 2-tuple has an
-/// atom head and a list tail. Detecting it before
+/// atom head and a proper list of five-field clause tuples (see
+/// [`is_otp26_clause_shape`]). Detecting it before
 /// [`decode_bump_pair`] runs avoids a misleading
 /// `InvalidInteger { field: "bump.count", .. }` (the bump-pair
 /// decoder would otherwise try to read the clauses list as a
-/// non-negative integer count). An atom-led 2-tuple with a non-list
-/// tail is neither recognized shape and surfaces as
+/// non-negative integer count). An atom-led 2-tuple without that
+/// shape is neither recognized shape and surfaces as
 /// [`CoverError::InvalidItemShape`].
 ///
 /// Everything else is an `InvalidItemShape` error.
@@ -231,19 +232,21 @@ fn classify_item(mut term: Term, item_index: usize) -> Result<CoverItem, CoverEr
         3 => decode_file_decl(outer, item_index),
         2 => {
             // The canonical bump-pair shape always has a tuple
-            // (`{bump, M, F, A, C, L}`) as its first element. An
-            // atom first element with a clauses *list* second
-            // element identifies the OTP 26 clause-data shape
-            // (`{Module, Clauses}`); reject it with a typed error
+            // (`{bump, M, F, A, C, L}`) as its first element. An atom
+            // first element with a clauses *list* of five-field
+            // tuples identifies the OTP 26 clause-data shape
+            // (`{Module, Clauses}`; OTP-26 cover.erl wrote clause
+            // rows `{Module, Function, Arity, Clause, Lines}` via
+            // write_module_data/2); reject it with a typed error
             // rather than coercing the second element as a bump
-            // count. An atom-led 2-tuple whose tail is not a list
-            // is neither recognized shape and surfaces as the
-            // generic invalid-item error instead of being labeled
-            // legacy clause data.
+            // count. An atom-led 2-tuple without that shape is
+            // neither recognized shape and surfaces as the generic
+            // invalid-item error instead of being labeled legacy
+            // clause data.
+            if is_otp26_clause_shape(&outer) {
+                return Err(CoverError::Otp26ClauseDataNotSupported { item_index });
+            }
             if matches!(outer.first(), Some(Term::Atom(_))) {
-                if matches!(outer.get(1), Some(Term::List { .. }) | Some(Term::Nil)) {
-                    return Err(CoverError::Otp26ClauseDataNotSupported { item_index });
-                }
                 return Err(CoverError::InvalidItemShape {
                     item_index,
                     detail: format!(
@@ -258,6 +261,30 @@ fn classify_item(mut term: Term, item_index: usize) -> Result<CoverItem, CoverEr
             item_index,
             detail: format!("outer tuple arity {n} is neither 2 (bump) nor 3 (file)"),
         }),
+    }
+}
+
+/// Whether a 2-tuple has the OTP 26 clause-data shape: an atom head
+/// and a proper list of five-field clause tuples. OTP 26's
+/// `cover.erl` collected clause rows
+/// `{Module, Function, Arity, Clause, Lines}`
+/// (OTP-26 cover.erl:1986-1991) and wrote them as `{Module, Clauses}`
+/// through `write_module_data/2` (:3018-3026); OTP 27 removed the
+/// write and the matching import case.
+fn is_otp26_clause_shape(outer: &[Term]) -> bool {
+    if !matches!(outer.first(), Some(Term::Atom(_))) {
+        return false;
+    }
+    match outer.get(1) {
+        // The proper empty clause list.
+        Some(Term::Nil) => true,
+        Some(Term::List { elements, tail }) => {
+            matches!(tail.as_ref(), Term::Nil)
+                && elements
+                    .iter()
+                    .all(|el| matches!(el, Term::Tuple(v) if v.len() == 5))
+        }
+        _ => false,
     }
 }
 

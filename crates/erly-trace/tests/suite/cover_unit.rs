@@ -364,19 +364,22 @@ fn neither_two_nor_three_tuple_is_invalid() {
 #[test]
 fn classify_item_rejects_otp26_clause_data_shape() {
     // OTP 26 cover.erl::write_module_data/2 wrote a third
-    // `{Module, Clauses}` shape backed by COLLECTION_CLAUSE_TABLE
-    // (cover.erl:3018-3026 at tag OTP-26.0). OTP 27 removed both
-    // the write and the matching import case (cover.erl:2904-2952
-    // at tag OTP-27.0); OTP 27+ `cover:import/1` itself crashes
-    // with function_clause on these files. erly-cover surfaces a
-    // typed error rather than misclassifying the term as a
-    // bump-pair whose count failed integer decode.
+    // `{Module, Clauses}` shape backed by COLLECTION_CLAUSE_TABLE,
+    // where Clauses is a proper list of five-field clause rows
+    // `{Module, Function, Arity, Clause, Lines}` (OTP-26
+    // cover.erl:1986-1991 and :3018-3026). OTP 27 removed both the
+    // write and the matching import case; OTP 27+
+    // `cover:import/1` itself crashes with function_clause on
+    // these files. erly-cover surfaces a typed error rather than
+    // misclassifying the term as a bump-pair whose count failed
+    // integer decode.
     let clauses_list = Term::List {
         elements: vec![Term::Tuple(vec![
             Term::Atom(Atom::known("m")),
             Term::Atom(Atom::known("f")),
             Term::Integer(0),
             Term::Integer(1),
+            Term::Integer(3),
         ])],
         tail: Box::new(Term::Nil),
     };
@@ -389,6 +392,37 @@ fn classify_item_rejects_otp26_clause_data_shape() {
             assert_eq!(item_index, 0);
         }
         other => panic!("expected Otp26ClauseDataNotSupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn atom_led_tuple_with_wrong_clause_shape_is_invalid_item() {
+    // The legacy label requires the exact documented shape: a proper
+    // list of five-field clause tuples. A list of non-clause terms or
+    // an improper list is neither recognized shape and surfaces as
+    // the generic invalid-item error.
+    let wrong_element = Term::List {
+        elements: vec![Term::Atom(Atom::known("hello"))],
+        tail: Box::new(Term::Nil),
+    };
+    let improper = Term::List {
+        elements: vec![Term::Tuple(vec![
+            Term::Atom(Atom::known("m")),
+            Term::Atom(Atom::known("f")),
+            Term::Integer(0),
+            Term::Integer(1),
+            Term::Integer(1),
+        ])],
+        tail: Box::new(Term::Integer(9)),
+    };
+    for clauses in [wrong_element, improper] {
+        let term = Term::Tuple(vec![Term::Atom(Atom::known("m")), clauses]);
+        let blob = encode_with_prefix(&term);
+        let bytes = frame_byte_prefix(&blob);
+        match erly_trace::cover::parse(&bytes).unwrap_err() {
+            CoverError::InvalidItemShape { .. } => {}
+            other => panic!("expected InvalidItemShape, got {other:?}"),
+        }
     }
 }
 
@@ -580,7 +614,8 @@ fn dollar_size_lookalike_atom_is_invalid_item_not_clause_data() {
 fn atom_led_tuple_with_list_tail_is_still_otp26_clause_data() {
     // The clauses-list tail is what identifies the legacy shape; an
     // atom-led 2-tuple keeps the typed Otp26ClauseDataNotSupported
-    // error when the tail really is a list (including an empty one).
+    // error when the tail really is a list of clause rows (including
+    // an empty one).
     for tail in [
         Term::List {
             elements: vec![Term::Tuple(vec![
@@ -588,6 +623,7 @@ fn atom_led_tuple_with_list_tail_is_still_otp26_clause_data() {
                 Term::Atom(Atom::known("f")),
                 Term::Integer(0),
                 Term::Integer(1),
+                Term::Integer(3),
             ])],
             tail: Box::new(Term::Nil),
         },

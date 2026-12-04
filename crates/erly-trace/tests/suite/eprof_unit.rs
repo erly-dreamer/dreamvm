@@ -335,12 +335,14 @@ fn zero_padded_hex_escape_roundtrips() {
     // Leading zeros never change the escape's value: OTP's scanner
     // collects every hex digit and validates the resulting integer
     // against the scalar range (erl_scan.erl scan_hex_end), so
-    // `\x{00000041}` (8 digits, value 65) decodes exactly like
-    // `\x{41}`. Validation is value-based, not spelling-width-based.
+    // `\x{000000041}` (nine digits, value 65) decodes exactly like
+    // `\x{41}`. Validation is value-based, not spelling-width-based:
+    // a digit-count guard would reject this spelling while accepting
+    // the same value written shorter.
     let text = make_procs_block(
         "<0.84.0>",
         "100.00",
-        "'\\x{00000041}':f/0  1  0.00  0  [0.00]\n",
+        "'\\x{000000041}':f/0  1  0.00  0  [0.00]\n",
         1,
         0,
     );

@@ -216,15 +216,15 @@ fn streaming_corrupted_middle_yields_corruption_then_resumes() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Fix 1 (F-0001): Structural parse failures surface as StreamItem::Error
+// 4. Structural parse failures surface as StreamItem::Error
 // ---------------------------------------------------------------------------
 
 #[test]
 fn streaming_structural_parse_failure_surfaces_as_error_not_unknown() {
     // Build a frame containing a well-formed ETF term that represents
     // a 5-element {trace_ts, Pid, call, MFA, TS} tuple (no {cp, _}).
-    // This is the structural shape rejected by Fix 2 (F-0002), which
-    // in turn verifies Fix 1 (F-0001): the streaming path must surface
+    // This is the structural shape the parser rejects as
+    // inconsistent trace data; the streaming path must surface
     // StreamItem::Error(FprofError::FrameShape), NOT StreamItem::Event(Unknown).
     //
     // We take the exception-throw fixture (which contains 2 such records)

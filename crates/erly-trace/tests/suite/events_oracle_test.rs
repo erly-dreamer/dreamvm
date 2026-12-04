@@ -5,12 +5,12 @@
 //!
 //! Per ADR 0008: the oracle is committed and tests run against it; OTP is
 //! only needed to re-capture the oracle when a fixture workload changes.
-//!
-//! NOTE: Some fixture frames may carry pids with creation=0 (legitimate OTP
-//! output for non-distributed nodes, encoded as NEW_PID_EXT). The erly-etf
-//! decoder rejects creation=0 per the erly-symbols invariant. Those frames
-//! are counted but the contained events are not extracted; the test pins
-//! the decoded + skipped accounting per fixture.
+//! Every committed fixture frame decodes and projects successfully
+//! (`erly-etf` decodes NEW_PID_EXT creation 0, which is legitimate
+//! non-distributed-node output), so the test requires a successful
+//! typed projection for every frame; if a future fixture carries
+//! frames the decoder must reject, pin the OTP-established skip count
+//! per fixture instead of defaulting to success.
 
 use erly_trace::events::TraceError;
 use serde::Deserialize;
@@ -44,6 +44,17 @@ fn oracle_matches_parser() {
     let oracle: OracleFile =
         toml::from_str(&oracle_text).unwrap_or_else(|e| panic!("failed to parse oracle: {e}"));
     assert!(!oracle.entry.is_empty(), "oracle TOML must contain entries");
+    // A duplicated fixture name would silently shadow another row:
+    // the duplicate is checked twice and the shadowed fixture never
+    // runs.
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &oracle.entry {
+        assert!(
+            seen.insert(entry.fixture.as_str()),
+            "duplicate oracle entry for fixture {}",
+            entry.fixture
+        );
+    }
 
     for entry in &oracle.entry {
         check_entry(entry);
@@ -57,11 +68,12 @@ fn check_entry(entry: &OracleEntry) {
 
     let mut frame_count = 0u64;
     let mut term_frame_count = 0u64;
-    // Frames whose ETF decode or typed projection failed (e.g. creation=0
-    // pids on non-distributed nodes, per the module comment). Every Op==0
-    // frame must land in exactly one of the two buckets below; the
-    // decoded + skipped == term frames assertion at the end pins that.
     let mut decoded_count = 0u64;
+    // Every committed fixture frame decodes and projects successfully
+    // (see the module comment); the count below must stay 0. A frame
+    // that fails ETF decode or typed projection here is a regression:
+    // the tag set, drop sum, and timestamp bit cannot detect a frame
+    // that silently stops projecting.
     let mut skipped_count = 0u64;
     // Accumulates the *sum* of dropped-message counts across all drop sources:
     // Op==1 frames carry a count N in the header, and in-band {drop, N} terms
@@ -85,8 +97,6 @@ fn check_entry(entry: &OracleEntry) {
                 let term = match erly_etf::decode_with_prefix(payload) {
                     Ok(t) => t,
                     Err(_) => {
-                        // ETF decode failure (e.g. creation=0 pids on non-distributed
-                        // nodes). The frame is counted but events cannot be extracted.
                         skipped_count += 1;
                         continue;
                     }
@@ -94,8 +104,6 @@ fn check_entry(entry: &OracleEntry) {
                 let ev = match erly_trace::events::parse_event(term) {
                     Ok(e) => e,
                     Err(TraceError::Etf(_)) => {
-                        // ETF-level decode failure (e.g. creation=0 pids from
-                        // non-distributed nodes fail inside erly_etf::decode).
                         skipped_count += 1;
                         continue;
                     }
@@ -129,9 +137,14 @@ fn check_entry(entry: &OracleEntry) {
         entry.fixture
     );
     assert_eq!(
-        decoded_count + skipped_count,
-        term_frame_count,
-        "fixture {}: every term frame must decode or be counted as skipped",
+        skipped_count, 0,
+        "fixture {}: {skipped_count} frame(s) failed to decode or project; \
+         every committed frame must surface as a typed event (see module comment)",
+        entry.fixture
+    );
+    assert_eq!(
+        decoded_count, term_frame_count,
+        "fixture {}: every term frame must produce a typed event",
         entry.fixture
     );
     assert_eq!(

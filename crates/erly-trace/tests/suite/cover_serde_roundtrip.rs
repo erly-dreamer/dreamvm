@@ -3,10 +3,11 @@
 //! Validates the `serde` feature's contract for the cover typed
 //! projection: `CoverData`, `CoverItem` (both variants), and `Bump`
 //! survive JSON serialize-then-deserialize unchanged, and the
-//! embedded `Atom` enforces OTP's 255-byte name cap on deserialize
-//! (via `erly-symbols`'s `TryFrom<String>`), so an over-long name
-//! fails rather than constructing a value the constructor would
-//! refuse. Empty atom names are legal and carry through unchanged.
+//! embedded `Atom` enforces OTP's 255-character name cap on
+//! deserialize (via `erly-symbols`'s `TryFrom<String>`), so an
+//! over-long name fails rather than constructing a value the
+//! constructor would refuse. Empty atom names are legal and carry
+//! through unchanged.
 //!
 //! Skipped (compiles to no tests) when the `serde` feature is off.
 
@@ -75,7 +76,9 @@ fn bump_deserialize_rejects_over_long_atom() {
     // enforces OTP's 255-character cap, so a Bump payload carrying a
     // 256-character module atom must fail to deserialize rather than
     // constructing a value the constructor would have refused. The
-    // error is attributed to that cap, not to an unrelated failure.
+    // error is attributed to that cap message, not to a JSON syntax
+    // or column position.
+    const ATOM_CAP_MESSAGE: &str = "atom exceeds OTP's 255-character cap";
     let long_module: String = "a".repeat(256);
     let json = format!(
         r#"{{
@@ -90,7 +93,7 @@ fn bump_deserialize_rejects_over_long_atom() {
     let err = serde_json::from_str::<Bump>(&json)
         .expect_err("over-long Atom should be rejected on deserialize");
     assert!(
-        err.to_string().contains("255"),
-        "deserialize error should name the atom cap, got: {err}"
+        err.to_string().contains(ATOM_CAP_MESSAGE),
+        "deserialize error should carry the atom-cap message {ATOM_CAP_MESSAGE:?}, got: {err}"
     );
 }

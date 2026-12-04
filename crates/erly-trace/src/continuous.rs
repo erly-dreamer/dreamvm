@@ -298,22 +298,29 @@ impl SlackGatedProfiler {
     /// per-scheduler breakdown.
     #[must_use]
     pub fn build_msacc_data(&self) -> MsaccData {
-        let mut ns_by_state: HashMap<MsaccState, u64> = HashMap::new();
+        // u128 accumulation keeps the sum exact for any retained set;
+        // the single division and clamp happen at the output boundary.
+        let mut ns_by_state: HashMap<MsaccState, u128> = HashMap::new();
         for s in &self.ring {
             if s.kind == ProfilerKind::Msacc
                 && let Some(state) = &s.msacc_state
             {
                 let total = ns_by_state.entry(state.clone()).or_insert(0);
-                *total = total.saturating_add(s.duration_ns);
+                *total = total.saturating_add(u128::from(s.duration_ns));
             }
         }
         // Preserve the historical output order: lexicographic by the
         // states' Debug spelling.
-        let mut totals: Vec<(MsaccState, u64)> = ns_by_state.into_iter().collect();
+        let mut totals: Vec<(MsaccState, u128)> = ns_by_state.into_iter().collect();
         totals.sort_by_cached_key(|(state, _)| format!("{state:?}"));
         let counters = totals
             .into_iter()
-            .map(|(state, ns)| (state, MsaccCounter::Microseconds(ns / 1_000)))
+            .map(|(state, ns)| {
+                (
+                    state,
+                    MsaccCounter::Microseconds(u64::try_from(ns / 1_000).unwrap_or(u64::MAX)),
+                )
+            })
             .collect();
         let thread = MsaccThread {
             thread_type: MsaccThreadType::Scheduler,
@@ -362,25 +369,25 @@ impl SlackGatedProfiler {
     /// Aggregate retained `Eprof` samples into [`EprofAnalysis`].
     #[must_use]
     pub fn build_eprof_analysis(&self) -> EprofAnalysis {
-        let mut by_mfa: BTreeMap<Mfa, (u64, u64)> = BTreeMap::new();
+        let mut by_mfa: BTreeMap<Mfa, (u64, u128)> = BTreeMap::new();
         let mut total_calls = 0u64;
-        let mut total_ns = 0u64;
+        let mut total_ns = 0u128;
         for s in &self.ring {
             if s.kind == ProfilerKind::Eprof
                 && let Some(mfa) = &s.mfa
             {
                 total_calls = total_calls.saturating_add(s.calls);
-                total_ns = total_ns.saturating_add(s.duration_ns);
+                total_ns = total_ns.saturating_add(u128::from(s.duration_ns));
                 let entry = by_mfa.entry(mfa.clone()).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(s.calls);
-                entry.1 = entry.1.saturating_add(s.duration_ns);
+                entry.1 = entry.1.saturating_add(u128::from(s.duration_ns));
             }
         }
 
         let rows: Vec<EprofRow> = by_mfa
             .into_iter()
             .map(|(mfa, (calls, time_ns))| {
-                let time_us = time_ns / 1_000;
+                let time_us = u64::try_from(time_ns / 1_000).unwrap_or(u64::MAX);
                 let pct = if total_ns == 0 {
                     0.0
                 } else {
@@ -401,7 +408,7 @@ impl SlackGatedProfiler {
             })
             .collect();
 
-        let total_us = total_ns / 1_000;
+        let total_us = u64::try_from(total_ns / 1_000).unwrap_or(u64::MAX);
         let total = EprofTotalRow {
             calls: total_calls,
             time_us: total_us,

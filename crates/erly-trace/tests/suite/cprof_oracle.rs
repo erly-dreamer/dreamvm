@@ -1,9 +1,10 @@
-//! Differential oracle (ADR 0008) for erly-cprof.
+//! Differential oracle (ADR 0008) for the cprof reader.
 //!
-//! The probe drives `cprof:analyse` against each fixture workload and
-//! captures `term_to_binary(Result)` bytes. `gen-cprof-oracle` drives
-//! `oracles/cprof/probe.erl` which decodes those bytes via OTP's
-//! `binary_to_term/1` and emits a TOML reduction.
+//! The probe drove `cprof:analyse` against each fixture workload and
+//! captured `term_to_binary(Result)` bytes; a companion probe decoded
+//! those bytes via OTP's `binary_to_term/1` and emitted the committed
+//! TOML reduction. The probe and its generator are not part of this
+//! tree; the TOML is maintained committed data.
 //!
 //! Here we parse each fixture's ETF bytes with `erly_trace::cprof::parse_bytes`,
 //! collapse the result to the same shape as the oracle, and compare

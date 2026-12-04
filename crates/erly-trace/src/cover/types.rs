@@ -17,8 +17,10 @@ use erly_symbols::Atom;
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CoverData {
-    /// File-system path the data was loaded from. `Some` only when
-    /// constructed via [`crate::cover::open`]; `None` for [`crate::cover::parse`].
+    /// File-system path the data was loaded from. `Some` when
+    /// constructed via [`crate::cover::open`]; `None` for
+    /// [`crate::cover::parse`]. Under the `serde` feature a
+    /// deserialize restores whatever path was serialized.
     pub(crate) path: Option<PathBuf>,
     /// All items in file order.
     pub(crate) items: Vec<CoverItem>,

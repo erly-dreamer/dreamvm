@@ -670,6 +670,84 @@ fn read_merged_preserves_each_source_sequence_over_global_timestamp_order() {
 }
 
 #[test]
+fn read_merged_prefers_the_advanced_file_on_timestamp_ties() {
+    // On an exact tie, OTP prepends the newly advanced head before its
+    // stable keysort (ttb.erl collector: `sort([Next|Rest])`), so the
+    // file that was just published wins. With file A = [2] and file B
+    // = [1, 2], B1 publishes first; the tie between A2 and B2 must
+    // resolve to B2 (B was just advanced), giving B1, B2, A2.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_node_pair_with_trace(
+        tmp.path(),
+        "a_mod@host-log",
+        "a_mod@host",
+        &trace_ts_exit(20),
+    );
+    write_node_pair_with_trace(
+        tmp.path(),
+        "b_mod@host-log",
+        "b_mod@host",
+        &[trace_ts_exit(10), trace_ts_exit(20)].concat(),
+    );
+
+    let session = erly_trace::ttb::open(tmp.path()).expect("opens");
+    let merged = session.read_merged().expect("read merged");
+    let order: Vec<(&str, i64)> = merged
+        .iter()
+        .map(|event| {
+            let ts = match &event.event {
+                TraceEvent::Trace(m) => match m.timestamp {
+                    Some(Timestamp::Monotonic(t)) => t,
+                    ref other => panic!("expected monotonic timestamp, got {other:?}"),
+                },
+                ref other => panic!("expected trace event, got {other:?}"),
+            };
+            (event.node.as_str(), ts)
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [("b_mod@host", 10), ("b_mod@host", 20), ("a_mod@host", 20)],
+        "tie must prefer the file that was just advanced"
+    );
+}
+
+#[test]
+fn read_merged_orders_untimestamped_events_by_zero_key_across_files() {
+    // `ttb:timestamp/1` returns 0 for untimestamped events, so a drop
+    // frame (no timestamp) sorts with key 0: a negative monotonic
+    // timestamp in another file publishes first.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_node_pair_with_trace(
+        tmp.path(),
+        "a_mod@host-log",
+        "a_mod@host",
+        &[0x01, 0, 0, 0, 7],
+    );
+    write_node_pair_with_trace(
+        tmp.path(),
+        "b_mod@host-log",
+        "b_mod@host",
+        &trace_ts_exit(-1),
+    );
+
+    let session = erly_trace::ttb::open(tmp.path()).expect("opens");
+    let merged = session.read_merged().expect("read merged");
+    let first_is_negative_ts = match &merged[0].event {
+        TraceEvent::Trace(m) => matches!(m.timestamp, Some(Timestamp::Monotonic(-1))),
+        ref other => panic!("expected trace event, got {other:?}"),
+    };
+    assert!(
+        first_is_negative_ts,
+        "monotonic -1 must publish before the key-0 drop; got {merged:?}"
+    );
+    assert!(
+        matches!(&merged[1].event, TraceEvent::Drop(7)),
+        "the drop follows with its zero key; got {merged:?}"
+    );
+}
+
+#[test]
 fn open_binds_relative_session_paths_to_the_opening_directory() {
     // A session opened through a relative path reads its metadata
     // during the walk but its trace files later, at read_node time.
@@ -1103,5 +1181,17 @@ fn parse_metadata_long_form_huge_declared_size_is_truncated() {
     assert!(
         matches!(overflow_err, TtbError::MetadataFrameShape { .. }),
         "expected MetadataFrameShape for 2^64 declared size, got: {overflow_err:?}"
+    );
+}
+
+#[test]
+fn open_rejects_an_empty_session_path() {
+    // An empty path must surface the typed I/O error instead of
+    // silently resolving to the current working directory and
+    // inspecting whatever is there.
+    let err = erly_trace::ttb::inspect("").expect_err("empty path is rejected");
+    assert!(
+        matches!(&err, TtbError::Io { path, .. } if path.as_os_str().is_empty()),
+        "expected Io on the empty input path, got {err:?}"
     );
 }

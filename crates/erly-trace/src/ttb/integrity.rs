@@ -26,6 +26,7 @@ use crate::ttb::session::{NodeEntry, TtbSession};
 /// even if earlier ones are broken.
 #[derive(Debug, Clone)]
 pub struct SessionIntegrity {
+    /// The session directory, as an absolute path (see [`inspect`]).
     pub root: PathBuf,
     pub nodes: Vec<NodeIntegrity>,
     /// Files that have no matching `.ti` sidecar.
@@ -144,22 +145,20 @@ pub enum IntegrityIssue {
 /// the session and `ttb:format/2` reads like the root) are part of
 /// discovery: their `.ti` sidecars and trace companions are inspected
 /// like root-level files. Only errors on `read_dir()` failure.
+///
+/// Every path stored in the report (the session root, per-node
+/// sidecar and trace paths, orphans, wrap segments) is absolute:
+/// [`std::path::absolute`] resolves the input against the current
+/// working directory up front, so the deferred trace-file reads bind
+/// to the directory at open time rather than re-resolving a relative
+/// path against whatever the process cwd is later. An empty path is
+/// rejected instead of silently resolving to the working directory.
 pub fn inspect(path: impl AsRef<Path>) -> Result<SessionIntegrity, TtbError> {
-    let root = path.as_ref().to_path_buf();
-    // Bind the session to the opening directory: metadata sidecars are
-    // read during this walk, but trace files are opened later at
-    // `read_node` / `read_merged` time. Retaining relative paths would
-    // re-resolve them against whatever the process working directory
-    // is by then, independently of the earlier metadata reads.
-    let root = if root.is_relative() {
-        let cwd = std::env::current_dir().map_err(|source| TtbError::Io {
-            path: root.clone(),
-            source,
-        })?;
-        cwd.join(root)
-    } else {
-        root
-    };
+    let input = path.as_ref().to_path_buf();
+    let root = std::path::absolute(&input).map_err(|source| TtbError::Io {
+        path: input,
+        source,
+    })?;
     let mut ti_paths: Vec<PathBuf> = Vec::new();
     let mut other_files: Vec<PathBuf> = Vec::new();
     scan_session_files(&root, true, &mut ti_paths, &mut other_files)?;

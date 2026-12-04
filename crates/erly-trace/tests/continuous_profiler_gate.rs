@@ -247,6 +247,43 @@ fn msacc_aggregation_sums_sub_microsecond_samples_before_converting() {
 }
 
 #[test]
+fn msacc_aggregation_stays_exact_until_the_microsecond_ceiling() {
+    // The ns sum must not saturate the u64 accumulator before the
+    // single conversion: two u64::MAX ns samples are 36_893_488_147_
+    // 419_103 us, not u64::MAX/1_000. The clamp applies only past the
+    // counter's own range.
+    let mut profiler = SlackGatedProfiler::new(SlackGateConfig {
+        min_idle_slack_per_mille: 0,
+        max_overhead_ns_per_window: u64::MAX,
+        window_duration_ns: 1_000,
+        ring_capacity: 8,
+    });
+    for timestamp_ns in [0u64, 1] {
+        profiler.record_sample(
+            timestamp_ns,
+            500,
+            ContinuousSample {
+                kind: ProfilerKind::Msacc,
+                timestamp_ns,
+                mfa: None,
+                duration_ns: u64::MAX,
+                calls: 0,
+                msacc_state: Some(MsaccState::Other),
+                profiler_cost_ns: 0,
+            },
+        );
+    }
+    let msacc = profiler.build_msacc_data();
+    assert_eq!(
+        msacc.threads()[0].counters,
+        vec![(
+            MsaccState::Other,
+            MsaccCounter::Microseconds(36_893_488_147_419_103)
+        )]
+    );
+}
+
+#[test]
 fn profiler_bridges_msacc_cprof_eprof_and_fprof_reports_within_100_bps() {
     let mut profiler = SlackGatedProfiler::new(SlackGateConfig::default());
 

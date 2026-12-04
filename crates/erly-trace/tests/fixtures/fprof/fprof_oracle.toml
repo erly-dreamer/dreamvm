@@ -40,7 +40,7 @@ event_count = 68
 # Two plain 5-element {trace_ts,Pid,call,MFA,TS} records (no {cp,_}) are
 # produced by erlang:trace_pattern with {exception_trace} and appear alongside
 # exception_from events.  OTP's fprof.erl:2345-2350 throws
-# {incorrect_trace_data}; we surface FprofError::FrameShape (Fix 2 / F-0002).
+# {incorrect_trace_data}; we surface FprofError::FrameShape.
 # event_count=68 includes them (OTP dbg:trace_client counts them);
 # parse_errors=2 reflects our correct structural rejection.
 # tag_counts reflects our successfully-decoded events (call=30, not 32).

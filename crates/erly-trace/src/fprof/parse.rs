@@ -6,7 +6,7 @@
 //! shape.
 
 use crate::events::{ExceptionClass, Timestamp};
-use erly_etf::{BigInt, Sign, Term};
+use erly_etf::Term;
 use erly_symbols::{Atom, Mfa, Pid};
 
 use crate::fprof::error::FprofError;
@@ -292,7 +292,9 @@ where
             ),
         });
     }
-    if matches!(&payload[0], Term::SmallInteger(0) | Term::Integer(0)) {
+    // The sentinel is the integer value 0 independent of its ETF
+    // representation (small, i32, or boxed BigInt).
+    if erly_etf::term_to_i64(&payload[0]) == Some(0) {
         return Ok(build(None));
     }
     parse_mfa_reducing_args(&payload[0])
@@ -628,24 +630,14 @@ fn atom_of(term: &Term) -> Option<Atom> {
 }
 
 fn term_to_u32(term: &Term) -> Option<u32> {
-    match term {
-        Term::SmallInteger(n) => Some(*n as u32),
-        Term::Integer(n) if *n >= 0 => Some(*n as u32),
-        // A value that fits u32 but exceeds i32 can only arrive boxed
-        // (erly-etf's Integer is i32); timestamp components and drop
-        // counts are u32 domains, so a fitting BigInt is in range.
-        Term::BigInt(b) => bigint_to_i64(b).and_then(|v| u32::try_from(v).ok()),
-        _ => None,
-    }
+    // Numeric conversion is erly-etf's job: term_to_i64 handles all
+    // three integer variants (including padded BigInt encodings) with
+    // the signed-range check; the u32 narrowing is checked here.
+    erly_etf::term_to_i64(term).and_then(|v| u32::try_from(v).ok())
 }
 
 fn term_to_i64(term: &Term) -> Option<i64> {
-    match term {
-        Term::SmallInteger(n) => Some(*n as i64),
-        Term::Integer(n) => Some(*n as i64),
-        Term::BigInt(b) => bigint_to_i64(b),
-        _ => None,
-    }
+    erly_etf::term_to_i64(term)
 }
 
 /// Decode `term` as an `i64`, or return a `FieldShape` error.
@@ -661,45 +653,10 @@ fn term_to_i64_or_field_shape(
     })
 }
 
-/// Decode a `BigInt` as an `i64`. Returns `None` when the magnitude
-/// exceeds the i64 range. Mirrors the equivalent in
-/// `erly-trace`'s `events` module for consistent handling of large monotonic
-/// timestamps.
-fn bigint_to_i64(b: &BigInt) -> Option<i64> {
-    // Only values fitting in 8 bytes can be represented.
-    if b.digits.len() > 8 {
-        return None;
-    }
-    let mut val: u64 = 0;
-    for (i, &byte) in b.digits.iter().enumerate() {
-        val |= (byte as u64) << (8 * i);
-    }
-    match b.sign {
-        Sign::Positive => {
-            if val > i64::MAX as u64 {
-                None
-            } else {
-                Some(val as i64)
-            }
-        }
-        Sign::Negative => {
-            // -(magnitude). The magnitude 2^63 maps to i64::MIN
-            // directly; negating the i64 cast of that magnitude would
-            // overflow because the cast already lands on i64::MIN.
-            if val == (i64::MAX as u64) + 1 {
-                Some(i64::MIN)
-            } else if val <= i64::MAX as u64 {
-                Some(-(val as i64))
-            } else {
-                None
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_etf::{BigInt, Sign};
     use erly_symbols::Atom;
 
     fn atom(s: &str) -> Term {
@@ -832,6 +789,48 @@ mod tests {
         match parse_event(term, 0).unwrap() {
             FprofEvent::In { mfa: None, .. } => {}
             other => panic!("expected In(None), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_in_boxed_bigint_zero() {
+        // The zero sentinel is the integer value 0 independent of its
+        // ETF representation: a boxed BigInt zero lifts to In(None)
+        // like the small-integer zero the ordinary producer emits.
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("in"),
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits: vec![0],
+            }),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::In { mfa: None, .. } => {}
+            other => panic!("expected In(None) for BigInt zero, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn timestamp_components_accept_padded_bigint_terms() {
+        // ETF BigInt encodings may carry redundant trailing zero bytes
+        // (magnitude 1 in nine digits); erly-etf::term_to_i64 trims
+        // them, so a padded boxed 1 decodes as a u32 timestamp
+        // component rather than failing the frame.
+        let padded_one = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![1, 0, 0, 0, 0, 0, 0, 0, 0],
+        });
+        let term = Term::Tuple(vec![
+            padded_one,
+            Term::SmallInteger(0),
+            Term::SmallInteger(0),
+        ]);
+        match parse_timestamp(&term, 3).expect("padded BigInt 1 fits every u32 domain") {
+            Timestamp::NowStyle { mega_seconds, .. } => assert_eq!(mega_seconds, 1),
+            other => panic!("expected NowStyle, got {other:?}"),
         }
     }
 
@@ -1437,7 +1436,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Fix 2 (F-0002): 5-element call record (no {cp, _} annotation)
+    // A 5-element call record (no {cp, _} annotation)
     // rejects with FrameShape.
     //
     // {trace_ts, Pid, call, MFA, TS} -- the 5-element shape produced
@@ -1472,7 +1471,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Fix 3 (F-0003): Plain {trace, ...} tuple (no _ts) rejects with
+    // A plain {trace, ...} tuple (no _ts) rejects with
     // FrameShape.
     //
     // fprof.erl::trace_flags (lines 2140-2148) always sets the
@@ -1518,27 +1517,27 @@ mod tests {
     }
 
     #[test]
-    fn bigint_to_i64_handles_signed_lower_endpoint() {
-        // Magnitude 2^63 with a negative sign is exactly i64::MIN; the
-        // conversion must return it directly instead of negating the
-        // already-converted lower endpoint (which overflows).
-        let b = BigInt {
+    fn bigint_i64_conversion_handles_signed_lower_endpoint() {
+        // Numeric conversion delegates to erly-etf; pin through the
+        // term path that the magnitude-2^63 lower endpoint round-trips
+        // instead of overflowing on negate.
+        let min = Term::BigInt(BigInt {
             sign: Sign::Negative,
             digits: vec![0, 0, 0, 0, 0, 0, 0, 0x80], // LE 2^63
-        };
-        assert_eq!(bigint_to_i64(&b), Some(i64::MIN));
+        });
+        assert_eq!(term_to_i64(&min), Some(i64::MIN));
         // One step larger in magnitude is out of range.
-        let b = BigInt {
+        let over = Term::BigInt(BigInt {
             sign: Sign::Negative,
             digits: vec![0, 0, 0, 0, 0, 0, 0, 0x81],
-        };
-        assert_eq!(bigint_to_i64(&b), None);
+        });
+        assert_eq!(term_to_i64(&over), None);
         // Just inside stays representable through the negation path.
-        let b = BigInt {
+        let inside = Term::BigInt(BigInt {
             sign: Sign::Negative,
             digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F], // -(2^63 - 1)
-        };
-        assert_eq!(bigint_to_i64(&b), Some(i64::MIN + 1));
+        });
+        assert_eq!(term_to_i64(&inside), Some(i64::MIN + 1));
     }
 
     #[test]

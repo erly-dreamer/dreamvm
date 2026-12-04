@@ -235,11 +235,11 @@ fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
     match term {
         Term::SmallInteger(n) => Ok(Timestamp::Monotonic(*n as i64)),
         Term::Integer(n) => Ok(Timestamp::Monotonic(*n as i64)),
-        Term::BigInt(b) => {
+        Term::BigInt(_) => {
             // Convert BigInt to i64 for Monotonic. Reasonable for monotonic
             // timestamps in practice (unlikely to exceed i64 range); fail
             // loud if a value ever does rather than silently truncate.
-            let val = bigint_to_i64(b).ok_or_else(|| TraceError::IntegerOverflow {
+            let val = erly_etf::term_to_i64(term).ok_or_else(|| TraceError::IntegerOverflow {
                 context: "timestamp monotonic component",
                 term: describe_term(term),
             })?;
@@ -1076,9 +1076,9 @@ fn term_to_u32(term: &Term) -> Result<u32, TermConvertError> {
         Term::Integer(n) => {
             u32::try_from(*n).map_err(|_| TermConvertError::Overflow(describe_term(term)))
         }
-        Term::BigInt(b) => {
-            let as_i64 =
-                bigint_to_i64(b).ok_or_else(|| TermConvertError::Overflow(describe_term(term)))?;
+        Term::BigInt(_) => {
+            let as_i64 = erly_etf::term_to_i64(term)
+                .ok_or_else(|| TermConvertError::Overflow(describe_term(term)))?;
             u32::try_from(as_i64).map_err(|_| TermConvertError::Overflow(describe_term(term)))
         }
         _ => Err(TermConvertError::NotInteger),
@@ -1139,10 +1139,14 @@ fn parse_strict_monotonic_i64(
     match term {
         Term::SmallInteger(n) => Ok(*n as i64),
         Term::Integer(n) => Ok(*n as i64),
-        Term::BigInt(b) => bigint_to_i64(b).ok_or_else(|| TraceError::IntegerOverflow {
-            context: overflow_context,
-            term: describe_term(term),
-        }),
+        Term::BigInt(_) => {
+            let as_i64 =
+                erly_etf::term_to_i64(term).ok_or_else(|| TraceError::IntegerOverflow {
+                    context: overflow_context,
+                    term: describe_term(term),
+                })?;
+            Ok(as_i64)
+        }
         _ => Err(TraceError::InvalidTagPayload {
             tag: "timestamp",
             detail: not_integer_detail,
@@ -1150,58 +1154,8 @@ fn parse_strict_monotonic_i64(
     }
 }
 
-/// Decode a `BigInt` as an `i64`, returning `None` when the magnitude
-/// exceeds the i64 range.
-///
-/// Three overflow conditions are caught:
-///
-/// 1. More than 8 magnitude bytes: any higher-order bytes would be
-///    dropped by a `take(8)` and the result silently truncated.
-/// 2. Positive value exceeding `i64::MAX`: the low 8 bytes accumulate
-///    into a `u64` whose high bit lands in the i64 sign bit, producing
-///    a negative `i64` for a value that does not fit.
-/// 3. Negative value with magnitude exceeding `i64::MAX`: only
-///    `-(2^63)` (`i64::MIN`) is representable; any larger magnitude
-///    overflows on negate.
-fn bigint_to_i64(b: &erly_etf::BigInt) -> Option<i64> {
-    use erly_etf::Sign;
-
-    if b.digits.len() > 8 {
-        return None;
-    }
-
-    let mut buf = [0u8; 8];
-    buf[..b.digits.len()].copy_from_slice(&b.digits);
-    let magnitude = u64::from_le_bytes(buf);
-
-    match b.sign {
-        Sign::Positive => i64::try_from(magnitude).ok(),
-        Sign::Negative => {
-            // -(magnitude). Only `-(i64::MAX as u64 + 1) == i64::MIN` and
-            // anything smaller in magnitude is representable.
-            if magnitude <= i64::MAX as u64 {
-                Some(-(magnitude as i64))
-            } else if magnitude == (i64::MAX as u64) + 1 {
-                Some(i64::MIN)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Semantic integer-zero test across the supported numeric forms.
-///
-/// Scheduling sentinels (`in`/`out` MFA slot, port running idle) are
-/// documented as "integer 0"; an integer zero encoded as a
-/// boxed `BigInt` is the same value and must be recognized the same
-/// way, independent of its ETF representation.
 fn is_integer_zero(term: &Term) -> bool {
-    match term {
-        Term::SmallInteger(0) | Term::Integer(0) => true,
-        Term::BigInt(b) => b.digits.iter().all(|&d| d == 0),
-        _ => false,
-    }
+    erly_etf::term_to_i64(term) == Some(0)
 }
 
 fn parse_mfa_arity_only(term: &Term, tag: &'static str) -> Result<Mfa, TraceError> {
@@ -1326,7 +1280,9 @@ fn parse_port_running_what(term: &Term) -> Result<PortRunningWhat, TraceError> {
         Term::Atom(a) => Ok(PortRunningWhat::Callback(a.clone())),
         // Normal port scheduling emits integer 0 (make_small(0)) via
         // trace_sched_ports in erl_trace.c:2300 and erl_port_task.c:1112,1715.
-        Term::SmallInteger(0) | Term::Integer(0) => Ok(PortRunningWhat::Idle),
+        // The sentinel is the value 0 independent of its ETF
+        // representation.
+        _ if erly_etf::term_to_i64(term) == Some(0) => Ok(PortRunningWhat::Idle),
         _ => Err(TraceError::InvalidTagPayload {
             tag: "port_running",
             detail: "expected atom or integer 0 for port running info",
@@ -1396,11 +1352,10 @@ fn parse_exception_class_val(
 
 fn parse_gc_info(term: &mut Term, tag: &'static str) -> Result<GcInfo, TraceError> {
     // GC info is a proplist: [{Key, Value}, ...]. Each recognized
-    // integer key assigns its typed slot on every occurrence, so a
-    // repeated key's last occurrence wins; repeats are not retained
-    // in `extra` (which holds only unrecognized keys and recognized
-    // keys with non-integer values). OTP's gc_info emitter writes
-    // each key once.
+    // integer key assigns its typed slot on every numeric occurrence,
+    // so the last valid numeric value wins. A recognized key with a
+    // non-integer value enters `extra` every time it appears, next to
+    // unknown keys. OTP's gc_info emitter writes each key once.
     let items = take_proplist_items(term).ok_or(TraceError::InvalidTagPayload {
         tag,
         detail: "GC info is not a list",

@@ -362,3 +362,46 @@ fn iter_frames_resync_accepts_drop_frames_with_counts_above_body_cap() {
         "expected the over-cap drop count to survive resync; items: {items:?}"
     );
 }
+
+#[test]
+fn iter_frames_resync_rejects_false_drop_candidate_before_a_real_frame() {
+    // A stray `0x01` with a huge tail word (here from junk `ff 01 ff`
+    // preceding a valid term frame) is a common false drop-header
+    // candidate: taking it would consume the start of the following
+    // real frame and lose it. An over-cap recovery candidate must be
+    // followed by EOF or a plausible frame boundary, so the scanner
+    // skips it and recovers the real frame.
+    let mut data = vec![0xFF, 0x01, 0xFF];
+    data.extend(term_frame(&etf_drop_seven()));
+
+    let items: Vec<_> = iter_frames(&data).collect();
+
+    let corruption_pos = items
+        .iter()
+        .position(|i| matches!(i, StreamItem::Corruption { .. }))
+        .expect("expected a Corruption item");
+    assert!(
+        !items[..corruption_pos]
+            .iter()
+            .any(|i| matches!(i, StreamItem::Event(Frame::Drop { .. }))),
+        "the stray 0x01 must not surface as a drop frame; items: {items:?}"
+    );
+    // The real term frame is recovered intact right after the
+    // corruption marker.
+    assert!(
+        matches!(
+            items.get(corruption_pos + 1),
+            Some(StreamItem::Event(Frame::Term { .. }))
+        ),
+        "expected the valid term frame after the Corruption; items: {items:?}"
+    );
+}
+
+/// ETF body for the term `{drop, 7}`, as a parser would produce.
+fn etf_drop_seven() -> Vec<u8> {
+    // 0x83 | SMALL_TUPLE_EXT(104), arity 2 | SMALL_ATOM_UTF8_EXT(119),
+    // len 4, "drop" | SMALL_INTEGER(97), 7
+    vec![
+        0x83, 0x68, 0x02, 0x77, 0x04, b'd', b'r', b'o', b'p', 0x61, 0x07,
+    ]
+}

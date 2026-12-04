@@ -1,10 +1,11 @@
-//! Differential oracle (ADR 0008) for erly-cover.
+//! Differential oracle (ADR 0008) for the cover reader.
 //!
-//! The probe `oracles/cover/probe.erl` is a faithful reimplementation
-//! of `cover.erl::get_term/1`. `gen-cover-oracle` drives it against
-//! each fixture's `.coverdata` file and emits a TOML reduction with
-//! one row per `(module, function, arity, clause, line) -> count`
-//! bump.
+//! The committed oracle was produced by a probe that reimplemented
+//! `cover.erl::get_term/1`, driven against each fixture's
+//! `.coverdata` file to emit a TOML reduction with one row per
+//! `(module, function, arity, clause, line) -> count` bump. The
+//! probe and its generator are not part of this tree; the TOML is
+//! maintained committed data.
 //!
 //! Here we parse each fixture with `erly_trace::cover::open`, collapse the
 //! result to the same shape as the oracle, and compare entry-for-

@@ -318,7 +318,7 @@ fn prime_fold_fixture_yields_expected_call_counts() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: init_cnt=2 first-call uses FirstInTS, not TS
+// The init_cnt=2 first-call uses FirstInTS, not TS
 // (fprof.erl:1427, 2596-2602, 2617-2627, 2864-2874, 3004-3005)
 // ---------------------------------------------------------------------------
 
@@ -403,7 +403,7 @@ fn spawned_process_first_call_uses_first_in_ts() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: Three-level Func0/Func0/CP pattern for tail-recursive collapse
+// Three-level Func0/Func0/CP pattern for tail-recursive collapse
 // (fprof.erl:2654-2664)
 // ---------------------------------------------------------------------------
 
@@ -441,7 +441,7 @@ fn trace_call_three_level_collapse_pattern_charges_acc() {
         // Second call to foo with caller=foo pushes a new level:
         // stack becomes [[{foo,2}],[{foo,1}],[{cp,0}]].
         call(foo.clone(), Some(foo.clone()), 2),
-        // F-0003 arm: Func0=foo at levels 0&1, CP=cp at level 2.
+        // Tail-recursive arm: Func0=foo at levels 0&1, CP=cp at level 2.
         call(baz.clone(), Some(cp.clone()), 10),
         return_to(Some(cp.clone()), 15),
         return_to(None, 20),
@@ -602,7 +602,7 @@ fn trace_call_multilevel_catchall_with_unknown_cp_pins_catchall_outcome() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 7 (F-0007): Double-suspend stack pattern pops only the outer suspend.
+// Double-suspend stack pattern pops only the outer suspend.
 // (fprof.erl:2932-2934)
 // ---------------------------------------------------------------------------
 
@@ -753,7 +753,7 @@ fn return_to_absent_target_preserves_original_stack() {
 // inconsistent_trace_data guards (OTP fprof.erl throw sites)
 // ---------------------------------------------------------------------------
 
-/// F-0002: Call arrives while pid stack top is `suspend`.
+/// Call arrives while pid stack top is `suspend`.
 ///
 /// OTP's `trace_call` at fprof.erl:2628-2630 throws
 /// `{inconsistent_trace_data,...}` when
@@ -792,7 +792,7 @@ fn call_with_suspend_at_stack_top_returns_inconsistent_trace_error() {
     );
 }
 
-/// F-0002 (gc variant): Call arrives while pid stack top is `garbage_collect`.
+/// GC variant: Call arrives while pid stack top is `garbage_collect`.
 ///
 /// OTP's `trace_call` at fprof.erl:2631-2633 throws
 /// `{inconsistent_trace_data,...}` for `[[{garbage_collect,_}|_]|_]`.
@@ -828,7 +828,7 @@ fn call_with_gc_at_stack_top_returns_inconsistent_trace_error() {
     );
 }
 
-/// F-0003: ReturnTo arrives while pid stack top is `suspend`.
+/// ReturnTo arrives while pid stack top is `suspend`.
 ///
 /// OTP's `trace_return_to` at fprof.erl:2776-2779 throws
 /// `{inconsistent_trace_data,...}` for `[[{suspend,_}|_]|_]`.
@@ -862,7 +862,7 @@ fn return_to_with_suspend_at_stack_top_returns_inconsistent_trace_error() {
     );
 }
 
-/// F-0003 (gc variant): ReturnTo arrives while pid stack top is `garbage_collect`.
+/// GC variant: ReturnTo arrives while pid stack top is `garbage_collect`.
 ///
 /// OTP's `trace_return_to` at fprof.erl:2780-2782 throws for
 /// `[[{garbage_collect,_}|_]|_]`.
@@ -896,7 +896,7 @@ fn return_to_with_gc_at_stack_top_returns_inconsistent_trace_error() {
     );
 }
 
-/// F-0004: `In` event arrives while pid stack top is NOT `suspend`.
+/// `In` event arrives while pid stack top is NOT `suspend`.
 ///
 /// OTP's `trace_in` at fprof.erl:2940-2942 throws
 /// `{inconsistent_trace_data,...}` for any stack state not matching the
@@ -932,7 +932,7 @@ fn in_event_with_non_suspend_stack_top_returns_inconsistent_trace_error() {
     );
 }
 
-/// F-0005: `GcEnd` event arrives while pid stack top is NOT `garbage_collect`.
+/// `GcEnd` event arrives while pid stack top is NOT `garbage_collect`.
 ///
 /// OTP's `trace_gc_end` at fprof.erl:2966-2968 throws
 /// `{inconsistent_trace_data,...}` for any non-empty stack whose top is not

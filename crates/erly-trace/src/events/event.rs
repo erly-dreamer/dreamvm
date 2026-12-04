@@ -741,8 +741,9 @@ pub enum ExceptionClass {
 /// Fields are lifted from the proplist emitted by
 /// `erts_process_gc_info`. All sizes are in heap words unless
 /// otherwise noted. OTP's emitter writes each proplist key once; if
-/// a repeated key ever appears, the parser's typed field records the
-/// last occurrence and the repeats are not added to `extra`.
+/// a repeated key ever appears, the typed field records the last
+/// *valid numeric* occurrence, and a repeated key with a
+/// non-integer value still lands in `extra` alongside unknown keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GcInfo {
