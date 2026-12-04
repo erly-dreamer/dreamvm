@@ -4275,6 +4275,11 @@ fn wire_live_io_registries(
     shared_lits: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
     res_key: usize,
 ) -> LiveIoRegistries {
+    // Each registry consumes only its own feature's parameter.
+    #[cfg(not(feature = "fs"))]
+    let _ = code_path;
+    #[cfg(not(feature = "net"))]
+    let _ = shared_lits;
     #[cfg(feature = "fs")]
     let file_registry = {
         let reg = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
@@ -4311,7 +4316,7 @@ struct LiveIoRegistries {
 }
 
 #[cfg(feature = "fs")]
-fn install_file_virtual_fs_hooks(
+pub(crate) fn install_file_virtual_fs_hooks(
     file_registry: &Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
     code_path: &Arc<RwLock<CodePath>>,
 ) {

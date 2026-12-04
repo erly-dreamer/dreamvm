@@ -9104,44 +9104,7 @@ impl CoreVm {
             #[cfg(feature = "fs")]
             let file_registry = {
                 let file_registry = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
-                let cp1 = Arc::clone(&cp);
-                let cp2 = Arc::clone(&cp);
-                let cp3 = Arc::clone(&cp);
-                let cp4 = Arc::clone(&cp);
-                let cp5 = Arc::clone(&cp);
-                file_registry.set_virtual_fs(dreamvm_bif_io::core_file::CoreVirtualFsHooks {
-                    owns: Some(Arc::new(move |path| {
-                        cp1.read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .embedded_owns(path)
-                    })),
-                    read_file: Some(Arc::new(move |path| {
-                        cp2.read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .read_loader_virtual_file(path)
-                    })),
-                    stat_file: Some(Arc::new(move |path| {
-                        let meta = cp3
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .embedded_metadata(path)?;
-                        Some((
-                            meta.size,
-                            meta.file_type == EmbeddedFileType::Directory,
-                            meta.mode,
-                        ))
-                    })),
-                    list_dir: Some(Arc::new(move |path| {
-                        cp4.read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .loader_virtual_list_dir(path)
-                    })),
-                    materialize_file: Some(Arc::new(move |path| {
-                        cp5.read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .materialize_embedded_file(path)
-                    })),
-                });
+                crate::core_vm::install_file_virtual_fs_hooks(&file_registry, &cp);
                 file_registry
             };
 
