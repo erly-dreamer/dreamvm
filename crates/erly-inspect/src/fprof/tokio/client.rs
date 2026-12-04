@@ -227,17 +227,20 @@ impl FprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// without the standard io stack) the default is left unset and the
     /// behaviour above applies; provide a real io server in that
     /// environment.
+    ///
+    /// A local identity with a zero creation is rejected with
+    /// [`FprofTokioClientError::ZeroCreation`] before any network I/O.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &crate::deps::erly_erldist_tokio::ConnectOptions,
     ) -> Result<Self, FprofTokioClientError> {
+        let lc = LocalCaller::try_from(local).map_err(FprofTokioClientError::ZeroCreation)?;
         let conn = crate::deps::erly_erldist_tokio::connect(local, peer, cookie, options)
             .await
             .map_err(FprofTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(FprofTokioClientError::ZeroCreation)?;
         let mut rpc = Rpc::new(lc, false);
         // Bootstrap: run one synchronous whereis(user) RPC against the raw
         // adapter before handing it to AsyncClient. This must happen before
@@ -830,6 +833,13 @@ async fn drive_one_rpc<A: AsyncAdapter>(
             };
             rpc.on_event(event);
             if let Some(reason) = closed {
+                // Reply-wins (matching the shared driver): a reply that
+                // arrived before the close in this batch is retained by
+                // `Rpc::on_disconnect`; honor it instead of reporting the
+                // disconnect.
+                if let Status::Ready(term) = rpc.poll(pending_id) {
+                    return Ok(term);
+                }
                 return Err(FprofTokioClientError::NodeDown {
                     call: label,
                     reason,
@@ -897,12 +907,22 @@ fn expect_ok(mut reply: Term, call: &'static str) -> Result<(), FprofTokioClient
                     reason: Box::new(reason.clone()),
                 })
             }
-            [Term::Atom(tag), Term::Atom(server_atom), reason]
-                if tag.as_str() == "EXIT" && server_atom.as_str() == "fprof_server" =>
+            // OTP's only atom-marked EXIT shape is `{'EXIT', fprof_server,
+            // noproc}` (the not-started short-circuit in
+            // `fprof.erl::just_call/1`); a server exit mid-call carries the
+            // real pid instead. Any other reason paired with the atom
+            // marker is not a shape OTP produces and stays UnexpectedReply.
+            [
+                Term::Atom(tag),
+                Term::Atom(server_atom),
+                Term::Atom(reason_atom),
+            ] if tag.as_str() == "EXIT"
+                && server_atom.as_str() == "fprof_server"
+                && reason_atom.as_str() == "noproc" =>
             {
                 Err(FprofTokioClientError::ServerDown {
                     server: FprofServerIdentity::NotRegistered,
-                    reason: Box::new(reason.clone()),
+                    reason: Box::new(Term::Atom(reason_atom.clone())),
                 })
             }
             _ => Err(FprofTokioClientError::UnexpectedReply {
@@ -959,4 +979,94 @@ fn decode_start_reply(mut reply: Term) -> Result<FprofStartOutcome, FprofTokioCl
         call: "fprof:start/0",
         term: Box::new(reply),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use erly_symbols::Atom;
+
+    use super::*;
+
+    /// OTP's only atom-marked EXIT shape is `{'EXIT', fprof_server,
+    /// noproc}` (`fprof.erl::just_call/1`, the not-started
+    /// short-circuit). The atom marker paired with any other reason is a
+    /// shape OTP does not produce, so it stays `UnexpectedReply` rather
+    /// than adopting the `NotRegistered` identity.
+    #[test]
+    fn exit_tuple_with_fprof_server_atom_and_other_reason_surfaces_as_unexpected_reply() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Atom(Atom::known("fprof_server")),
+            Term::Atom(Atom::known("killed")),
+        ]);
+        let err = expect_ok(reply, "fprof:profile/1")
+            .expect_err("expected Err from EXIT atom tuple with non-noproc reason");
+        assert!(
+            matches!(err, FprofTokioClientError::UnexpectedReply { .. }),
+            "expected UnexpectedReply for non-noproc reason, got {err:?}"
+        );
+    }
+
+    /// `{'EXIT', fprof_server, noproc}` -- the shape OTP produces when the
+    /// server is not registered -- surfaces as `ServerDown` with the
+    /// `NotRegistered` identity.
+    #[test]
+    fn exit_tuple_with_fprof_server_atom_and_noproc_surfaces_as_not_registered() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Atom(Atom::known("fprof_server")),
+            Term::Atom(Atom::known("noproc")),
+        ]);
+        let err = expect_ok(reply, "fprof:profile/1")
+            .expect_err("expected Err from EXIT atom noproc tuple");
+        match err {
+            FprofTokioClientError::ServerDown { server, .. } => {
+                assert!(
+                    matches!(server, FprofServerIdentity::NotRegistered),
+                    "expected NotRegistered identity, got {server:?}"
+                );
+            }
+            other => panic!("expected ServerDown, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod connect_order_tests {
+    use crate::deps::erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+    use erly_symbols::NodeName;
+
+    use super::*;
+
+    /// A local identity with creation 0 is rejected with `ZeroCreation`
+    /// before any transport setup: no EPMD lookup or handshake runs, so
+    /// an unreachable peer cannot preempt the local-identity error.
+    #[tokio::test]
+    async fn connect_rejects_zero_creation_before_transport_setup() {
+        let local = HandshakeIdentity::new(
+            NodeName::parse("erly@127.0.0.1").expect("valid node name"),
+            0,
+            HandshakeRole::Initiator,
+            DFlags::default(),
+        );
+        let peer = NodeName::parse("nosuchpeer@127.0.0.1").expect("valid node name");
+        let result = FprofTokioClient::connect(
+            &local,
+            &peer,
+            "cookie",
+            &crate::deps::erly_erldist_tokio::ConnectOptions::default(),
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("expected ZeroCreation before transport setup, got Ok");
+        };
+        assert!(
+            matches!(err, FprofTokioClientError::ZeroCreation(_)),
+            "expected ZeroCreation before transport setup, got {err:?}"
+        );
+    }
 }

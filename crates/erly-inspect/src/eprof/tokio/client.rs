@@ -135,6 +135,9 @@ impl EprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// [`erly_dist::tokio::connect`], bootstraps the default group leader
     /// (see struct-level doc), then synthesises the local caller identity.
     ///
+    /// A local identity with a zero creation is rejected with
+    /// [`EprofTokioClientError::ZeroCreation`] before any network I/O.
+    ///
     /// The bootstrap runs before the async driver task is spawned so the
     /// `Rpc` state machine can be configured with the real peer-side `user`
     /// pid before the first profiling RPC is issued.
@@ -144,11 +147,11 @@ impl EprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
         cookie: &str,
         options: &crate::deps::erly_erldist_tokio::ConnectOptions,
     ) -> Result<Self, EprofTokioClientError> {
+        let lc = LocalCaller::try_from(local).map_err(EprofTokioClientError::ZeroCreation)?;
         let conn = crate::deps::erly_erldist_tokio::connect(local, peer, cookie, options)
             .await
             .map_err(EprofTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(EprofTokioClientError::ZeroCreation)?;
         let mut rpc = Rpc::new(lc, false);
         // Bootstrap the group leader before handing the adapter to AsyncClient.
         // Bounded by DEFAULT_RPC_TIMEOUT (5s); the driver task does not exist
@@ -836,15 +839,15 @@ pub(crate) async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
     };
 
     let (pending_id, msg) = rpc.call(erlang_atom, whereis_atom, args);
-    adapter
-        .send(msg)
-        .await
-        .map_err(|e| EprofTokioClientError::Adapter(Box::new(e)))?;
-
-    let mut reply = match tokio::time::timeout(
-        timeout,
-        drive_one_rpc(adapter, rpc, pending_id, WHEREIS_LABEL),
-    )
+    // The whole bootstrap is bounded: the initial `send` is covered by the
+    // same budget as the reply wait, matching the documented contract.
+    let mut reply = match tokio::time::timeout(timeout, async {
+        adapter
+            .send(msg)
+            .await
+            .map_err(|e| EprofTokioClientError::Adapter(Box::new(e)))?;
+        drive_one_rpc(adapter, rpc, pending_id, WHEREIS_LABEL).await
+    })
     .await
     {
         Ok(result) => result?,
@@ -906,6 +909,13 @@ async fn drive_one_rpc<A: AsyncAdapter>(
             };
             rpc.on_event(event);
             if let Some(reason) = closed {
+                // Reply-wins (matching the shared driver): a reply that
+                // arrived before the close in this batch is retained by
+                // `Rpc::on_disconnect`; honor it instead of reporting the
+                // disconnect.
+                if let Status::Ready(term) = rpc.poll(pending_id) {
+                    return Ok(term);
+                }
                 return Err(EprofTokioClientError::NodeDown {
                     call: label,
                     reason,
@@ -1209,6 +1219,35 @@ mod tests {
 
     use super::*;
 
+    /// A local identity with creation 0 is rejected with `ZeroCreation`
+    /// before any transport setup: no EPMD lookup or handshake runs, so
+    /// an unreachable peer cannot preempt the local-identity error.
+    #[tokio::test]
+    async fn connect_rejects_zero_creation_before_transport_setup() {
+        use crate::deps::erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+        let local = HandshakeIdentity::new(
+            NodeName::parse("erly@127.0.0.1").expect("valid node name"),
+            0,
+            HandshakeRole::Initiator,
+            DFlags::default(),
+        );
+        let peer = NodeName::parse("nosuchpeer@127.0.0.1").expect("valid node name");
+        let result = EprofTokioClient::connect(
+            &local,
+            &peer,
+            "cookie",
+            &crate::deps::erly_erldist_tokio::ConnectOptions::default(),
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("expected ZeroCreation before transport setup, got Ok");
+        };
+        assert!(
+            matches!(err, EprofTokioClientError::ZeroCreation(_)),
+            "expected ZeroCreation before transport setup, got {err:?}"
+        );
+    }
+
     /// Two instances with different peer names produce distinct log paths.
     #[tokio::test]
     async fn log_path_differs_across_peer_names() {
@@ -1279,5 +1318,191 @@ mod tests {
         let live_a = make_live();
         let live_b = make_live();
         assert_ne!(live_a.log_path(), live_b.log_path());
+    }
+
+    /// A reply delivered in the same poll batch as the `Closed` event is
+    /// retained by `Rpc` across the disconnect; the bootstrap must honor
+    /// it instead of reporting `NodeDown` (reply-wins, matching the
+    /// shared async driver's contract).
+    #[tokio::test]
+    async fn bootstrap_honors_reply_delivered_before_close() {
+        use dreamvm_test_support::otp_harness::mock::extract_alias;
+
+        use crate::deps::erly_erldist::{
+            AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason,
+        };
+
+        /// Delivers the scripted reply and a `Closed` event in one poll
+        /// batch: a peer reply that races the disconnect on the wire.
+        struct ReplyThenClose {
+            sent: std::sync::Arc<std::sync::Mutex<Vec<DistMessage>>>,
+            reply: Term,
+            batch_emitted: bool,
+        }
+
+        #[derive(Debug)]
+        struct PollError;
+        impl std::fmt::Display for PollError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("poll error")
+            }
+        }
+        impl std::error::Error for PollError {}
+
+        impl AsyncAdapter for ReplyThenClose {
+            type Error = PollError;
+
+            async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+                self.sent.lock().unwrap().push(msg);
+                Ok(())
+            }
+
+            fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+                self.sent.lock().unwrap().push(msg);
+                Ok(())
+            }
+
+            fn try_flush(&mut self) -> Result<usize, Self::Error> {
+                Ok(0)
+            }
+
+            fn pending_write_bytes(&self) -> usize {
+                0
+            }
+
+            async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+                if self.batch_emitted {
+                    return Ok(vec![]);
+                }
+                self.batch_emitted = true;
+                let sent = self.sent.lock().unwrap();
+                let Some(msg) = sent.first() else {
+                    return Ok(vec![]);
+                };
+                let Some((alias, from)) = extract_alias(msg) else {
+                    return Ok(vec![]);
+                };
+                let tag = Term::List {
+                    elements: vec![Term::Atom(Atom::known("alias"))],
+                    tail: Box::new(Term::Reference(alias.clone())),
+                };
+                let message = Term::Tuple(vec![tag, self.reply.clone()]);
+                drop(sent);
+                Ok(vec![
+                    DistEvent::Message(Box::new(DistMessage::AliasSend {
+                        from,
+                        alias,
+                        message,
+                        trace_token: None,
+                    })),
+                    DistEvent::Closed {
+                        reason: NodeDownReason::ConnectionClosed,
+                    },
+                ])
+            }
+
+            fn negotiated_flags(&self) -> DFlags {
+                DFlags::default()
+            }
+        }
+
+        let reply_pid = Term::Pid(Pid::new(Atom::known("nonode@nohost"), 9, 0, 1));
+        let mut adapter = ReplyThenClose {
+            sent: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            reply: reply_pid.clone(),
+            batch_emitted: false,
+        };
+        let mut rpc = mock_rpc();
+
+        bootstrap_gleader_on_rpc(&mut adapter, &mut rpc, Duration::from_secs(5))
+            .await
+            .expect("a reply delivered before the close must be honored, not NodeDown");
+    }
+
+    /// The bootstrap budget covers the initial send too: an adapter that
+    /// stalls inside `send` must surface `RpcTimeout` at the configured
+    /// budget instead of hanging past it (mirrors the fprof sibling in
+    /// `tests/suite/fprof_tokio/bootstrap_timeout.rs`).
+    #[tokio::test]
+    async fn bootstrap_bounds_the_initial_send_too() {
+        use crate::deps::erly_erldist::{
+            AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError,
+        };
+
+        struct SendStallsForever {
+            sent: std::sync::Arc<std::sync::Mutex<Vec<DistMessage>>>,
+        }
+
+        #[derive(Debug)]
+        struct StalledSendError;
+        impl std::fmt::Display for StalledSendError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("send stalled")
+            }
+        }
+        impl std::error::Error for StalledSendError {}
+
+        impl AsyncAdapter for SendStallsForever {
+            type Error = StalledSendError;
+
+            async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+                self.sent.lock().unwrap().push(msg);
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+
+            fn enqueue(&mut self, _msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+                Err(EnqueueError::Fatal(StalledSendError))
+            }
+
+            fn try_flush(&mut self) -> Result<usize, Self::Error> {
+                Ok(0)
+            }
+
+            fn pending_write_bytes(&self) -> usize {
+                0
+            }
+
+            async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+                tokio::task::yield_now().await;
+                Ok(vec![])
+            }
+
+            fn negotiated_flags(&self) -> DFlags {
+                DFlags::default()
+            }
+        }
+
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut adapter = SendStallsForever { sent: sent.clone() };
+        let mut rpc = mock_rpc();
+
+        let budget = Duration::from_millis(50);
+        let start = std::time::Instant::now();
+
+        // Outer guard far larger than the inner bound so a regression
+        // (lost bound -> hang) fails the test instead of hanging the suite.
+        let outer = tokio::time::timeout(
+            Duration::from_secs(5),
+            bootstrap_gleader_on_rpc(&mut adapter, &mut rpc, budget),
+        )
+        .await
+        .expect("bootstrap must observe its own bound even when the send stalls");
+
+        let elapsed = start.elapsed();
+        match outer {
+            Err(EprofTokioClientError::RpcTimeout { call }) => {
+                assert!(
+                    call.contains("whereis"),
+                    "timeout should name the bootstrap call, got {call:?}"
+                );
+            }
+            other => panic!("expected RpcTimeout from a stalled send, got {other:?}"),
+        }
+        assert!(
+            elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(4),
+            "expected configured 50ms budget to govern the send phase (got {elapsed:?})"
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1);
     }
 }

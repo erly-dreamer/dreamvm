@@ -35,18 +35,21 @@ impl InstrumentTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`erly_dist::tokio::connect`], then synthesises the local
-    /// caller identity for the RPC state machine.
+    /// caller identity for the RPC state machine. A local identity
+    /// with a zero creation is rejected with
+    /// [`InstrumentTokioClientError::ZeroCreation`] before any network
+    /// I/O.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &crate::deps::erly_erldist_tokio::ConnectOptions,
     ) -> Result<Self, InstrumentTokioClientError> {
+        let lc = LocalCaller::try_from(local).map_err(InstrumentTokioClientError::ZeroCreation)?;
         let conn = crate::deps::erly_erldist_tokio::connect(local, peer, cookie, options)
             .await
             .map_err(InstrumentTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(InstrumentTokioClientError::ZeroCreation)?;
         let rpc = Rpc::new(lc, false);
         let inner = AsyncClient::spawn(conn, rpc);
         Ok(Self(inner, peer_info))
@@ -169,5 +172,45 @@ fn check_not_enabled_or_unexpected(
             call,
             term: Box::new(term.clone()),
         }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use crate::deps::erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+    use erly_symbols::NodeName;
+
+    use super::*;
+
+    /// A local identity with creation 0 is rejected with `ZeroCreation`
+    /// before any transport setup: no EPMD lookup or handshake runs, so
+    /// an unreachable peer cannot preempt the local-identity error.
+    #[tokio::test]
+    async fn connect_rejects_zero_creation_before_transport_setup() {
+        let local = HandshakeIdentity::new(
+            NodeName::parse("erly@127.0.0.1").expect("valid node name"),
+            0,
+            HandshakeRole::Initiator,
+            DFlags::default(),
+        );
+        let peer = NodeName::parse("nosuchpeer@127.0.0.1").expect("valid node name");
+        let result = InstrumentTokioClient::connect(
+            &local,
+            &peer,
+            "cookie",
+            &crate::deps::erly_erldist_tokio::ConnectOptions::default(),
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("expected ZeroCreation before transport setup, got Ok");
+        };
+        assert!(
+            matches!(err, InstrumentTokioClientError::ZeroCreation(_)),
+            "expected ZeroCreation before transport setup, got {err:?}"
+        );
     }
 }
