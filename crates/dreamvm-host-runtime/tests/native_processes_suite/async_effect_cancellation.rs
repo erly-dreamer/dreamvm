@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    Delivery, Node, ProcessHandle, ProcessSpec, ShutdownOutcome, Vm, VmConfig, atom,
+    Delivery, DownObject, Node, ProcessHandle, ProcessSpec, ShutdownOutcome, Vm, VmConfig, atom,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::{Atom, Pid};
@@ -94,11 +94,21 @@ fn a_timed_receive_that_gets_mail_leaves_no_timer_behind() {
         .node()
         .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
             ctx.ready();
-            // Tell the caller the body is about to arm its first timer, so the
-            // mail below cannot race that receive's admission.
-            let _ = armed_tx.send(());
-            // Mail arrives while the first receive's 300 ms timer runs.
-            let first = ctx.recv_timeout::<i64>(Duration::from_millis(300)).await;
+            // Mail must arrive while the first receive's 300 ms timer runs, so
+            // poll that receive once and require it to be waiting: the timer is
+            // armed by that Pending poll, while mail already in the mailbox
+            // would return without ever polling it.
+            let first = {
+                let mut first = std::pin::pin!(ctx.recv_timeout::<i64>(Duration::from_millis(300)));
+                let waiting = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(first.as_mut().poll(cx).is_pending())
+                })
+                .await;
+                assert!(waiting, "the timed receive was still waiting for mail");
+                let _ = armed_tx.send(());
+                // Mail arrives while that timer runs.
+                first.await
+            };
             // That timer must not end this receive or this sleep early.
             let started = Instant::now();
             let second = ctx.recv_timeout::<i64>(Duration::from_millis(600)).await;
@@ -112,7 +122,7 @@ fn a_timed_receive_that_gets_mail_leaves_no_timer_behind() {
         .expect("receiver starts");
     armed_rx
         .recv_timeout(TIMEOUT)
-        .expect("the receiver armed its first timer");
+        .expect("the timed receive was pending with its timer armed");
     process.send_blocking(1_i64).expect("send");
     let (first, timed_out, waited, slept) = rx.recv_timeout(TIMEOUT).expect("receiver reports");
     assert!(first, "the first receive took the message");
@@ -211,12 +221,20 @@ fn a_timer_for_an_exited_process_is_already_cancelled() {
             ctx.exit(&doomed, "kill").expect("kill");
             match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
                 Ok(Delivery::Down {
-                    mref, reason_atom, ..
+                    mref,
+                    object,
+                    reason_atom,
+                    ..
                 }) => {
                     assert_eq!(
                         mref,
                         monitor.reference().clone(),
                         "the DOWN names the killed target's monitor"
+                    );
+                    assert_eq!(
+                        object,
+                        DownObject::Pid(doomed.clone()),
+                        "the DOWN names the killed target"
                     );
                     assert_eq!(
                         reason_atom.as_deref(),
