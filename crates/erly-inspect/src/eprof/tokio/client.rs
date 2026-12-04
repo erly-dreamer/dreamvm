@@ -671,8 +671,8 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     ///
     /// Not cancellation-safe as a whole: dropping the future loses the
     /// measurement result. The *cleanup* is custody-owned: once the
-    /// `eprof:start/0` reply is accepted, the window holds a
-    /// [`SampleCleanupOwner`], and dropping the future at any later point
+    /// `eprof:start/0` reply is accepted, the window holds a private
+    /// cleanup owner, and dropping the future at any later point
     /// hands the still-owed `eprof:stop_profiling/0` / `eprof:stop/0` to a
     /// task spawned on the runtime captured at construction (fprof's
     /// custody pattern), so a peer that acknowledged this window's
