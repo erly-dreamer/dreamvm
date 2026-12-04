@@ -312,7 +312,7 @@ fn vm_args_parse_matches_otp_get_arguments() {
 
 /// The `+`-flags and `-env` excluded from the differential are not a
 /// hole in our parser: for every fixture, the excluded rows the parse
-/// recovers must equal this table exactly -- same flags, same order,
+/// recovers must equal this table exactly (same flags, same order,
 /// same arguments. The expectations are hand-written from the committed
 /// fixture content, independent of `parse_vm_args`, so a dropped row
 /// (e.g. `+W warn` lost from the emulator fixture) fails even though

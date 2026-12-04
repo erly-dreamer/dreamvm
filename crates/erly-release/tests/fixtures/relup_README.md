@@ -4,7 +4,7 @@ ETF-encoded `.relup` terms for the real-fixture round-trip tests.
 
 ## Contents
 
-- `relup_fixtures.toml` -- the fixture corpus, a committed static
+- `relup_fixtures.toml`: the fixture corpus, a committed static
   capture of the source `.relup` files below against the mise-pinned
   OTP. No regeneration command exists in this tree; a re-capture
   means consulting `term_to_binary` of each source file's consult

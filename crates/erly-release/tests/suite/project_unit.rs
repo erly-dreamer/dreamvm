@@ -236,7 +236,7 @@ fn gleam_config_parse_error_on_malformed_toml() {
 }
 
 /// Returns true (after restoring permissions) when the process can
-/// still read the path despite mode bits -- a privileged process such as
+/// still read the path despite mode bits; a privileged process such as
 /// root bypasses permission checks, and the tests below need a real
 /// denial to exercise the error paths. For files.
 #[cfg(unix)]
@@ -264,7 +264,7 @@ fn mix_io_error_on_unreadable_file() {
     std::fs::set_permissions(&mix_path, std::fs::Permissions::from_mode(0o000)).unwrap();
     if can_read_despite_mode(&mix_path) {
         std::fs::set_permissions(&mix_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        eprintln!("process bypasses mode-bit denial -- skipping");
+        eprintln!("process bypasses mode-bit denial; skipping");
         return;
     }
 
@@ -290,7 +290,7 @@ fn rebar3_io_error_on_unreadable_config() {
     std::fs::set_permissions(&rebar_path, std::fs::Permissions::from_mode(0o000)).unwrap();
     if can_read_despite_mode(&rebar_path) {
         std::fs::set_permissions(&rebar_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        eprintln!("process bypasses mode-bit denial -- skipping");
+        eprintln!("process bypasses mode-bit denial; skipping");
         return;
     }
 
@@ -315,7 +315,7 @@ fn gleam_io_error_on_unreadable_toml() {
     std::fs::set_permissions(&toml_path, std::fs::Permissions::from_mode(0o000)).unwrap();
     if can_read_despite_mode(&toml_path) {
         std::fs::set_permissions(&toml_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        eprintln!("process bypasses mode-bit denial -- skipping");
+        eprintln!("process bypasses mode-bit denial; skipping");
         return;
     }
 
@@ -346,7 +346,7 @@ fn unreadable_project_root_surfaces_io_error() {
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
     if can_read_despite_mode(&dir.path().join("mix.exs")) {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        eprintln!("process bypasses mode-bit denial -- skipping");
+        eprintln!("process bypasses mode-bit denial; skipping");
         return;
     }
 
@@ -378,7 +378,7 @@ fn gleam_build_scan_surfaces_env_metadata_error() {
     // unsearchable directory.
     if can_stat_despite_mode(&env_dir.join("erlang").join("p")) {
         std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        eprintln!("process bypasses mode-bit denial -- skipping");
+        eprintln!("process bypasses mode-bit denial; skipping");
         return;
     }
 

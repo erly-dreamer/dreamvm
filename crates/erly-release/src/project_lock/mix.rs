@@ -15,9 +15,9 @@
 //!
 //! Quoted literals: in Elixir a double-quoted string is a UTF-8 binary while
 //! a single-quoted one is a charlist (a list of integers). The scanner reads
-//! both spellings as string data -- the charlist category is not preserved --
-//! because every string-valued field Mix writes into mix.lock is a
-//! double-quoted binary, so a single-quoted literal only appears in
+//! both spellings as string data (the charlist category is not
+//! preserved) because every string-valued field Mix writes into
+//! mix.lock is a double-quoted binary, so a single-quoted literal only appears in
 //! hand-edited locks where reading it as its text content is the useful
 //! behaviour.
 
