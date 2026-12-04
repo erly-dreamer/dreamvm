@@ -12,7 +12,14 @@
 //!
 //! ## Quick start
 //!
+//! The example below is gated on the `blocking` feature: this module is
+//! also published when only `tokio` is enabled (the async sibling shares
+//! the recipe types), and the client types it names do not exist without
+//! the feature.
+//!
 //! ```no_run
+//! #[cfg(feature = "blocking")]
+//! fn main() {
 //! use std::time::Duration;
 //! use erly_inspect::trace::blocking::{
 //!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole, Limits,
@@ -54,6 +61,7 @@
 //! }
 //! let summary = session.stop().unwrap();
 //! eprintln!("saw {} events, stopped: {:?}", summary.events_seen, summary.stop_reason);
+//! }
 //! ```
 //!
 //! ## Background
