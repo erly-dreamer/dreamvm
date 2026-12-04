@@ -1,29 +1,16 @@
-// Per-ParseError-variant unit tests for variants not yet directly exercised
-// in any other test file.
+// Per-ParseError-variant unit tests.
 //
-// Covered here (variants with no prior direct test):
+// Covered here:
 //   - ExpectedInteger
-//   - ExpectedList (also exercised for the function-clause slot by
-//     parse_complex_forms_unit's `function_form_non_list_clauses_error`;
-//     the export-list shapes below are this file's own)
+//   - ExpectedList (the export-list shapes below; the function-clause
+//     slot is also exercised by parse_complex_forms_unit's
+//     `function_form_non_list_clauses_error`)
 //   - ExpectedString
 //   - UnknownFormTag (top-level form with unrecognised tag)
 //   - BadAtomInForm (Display + Error::source coverage; triggering via parsing
 //     requires a term whose tag atom string exceeds 255 chars, which the Atom
 //     type rejects at construction -- so we verify the Display impl directly)
 //   - NestingTooDeep
-//
-// Variants already directly tested elsewhere are *not* duplicated:
-//   ExpectedTuple       -- parse_forms_unit / parse_complex_forms_unit
-//   ExpectedAtom        -- parse_forms_unit
-//   WrongArity          -- parse_forms_unit / parse_expr_unit / parse_type_unit
-//   UnknownExpressionTag -- parse_expr_unit
-//   UnknownTypeTag      -- parse_type_unit
-//   BadAnnotation       -- parse_forms_unit
-//   BadIntegerWidth     -- parse_forms_unit
-//   ModuleAttributeMissing   -- parse_forms_unit
-//   DuplicateModuleAttribute -- parse_forms_unit
-//   ParseMarkerInDbgi   -- parse_forms_unit
 
 use erly_etf::Term;
 use erly_symbols::Atom;

@@ -5,9 +5,9 @@
 // resulting Module value.
 //
 // Fixture provenance:
-//   gen_server.beam            -- committed under
+//   gen_server.beam            committed under
 //                                 dreamvm-test-support/fixtures/otp/.
-//   supervisor.beam            -- committed under
+//   supervisor.beam            committed under
 //                                 dreamvm-test-support/fixtures/otp/.
 //   minimal_gen_server.beam    -- compiled from tests/fixtures/sources/
 //   incomplete_gen_server.beam -- compiled from tests/fixtures/sources/
@@ -112,22 +112,27 @@ fn gen_server_optional_callbacks() {
     let m = load_module(GEN_SERVER_BEAM, "gen_server");
     let surface = extract_callback_surface(&m);
 
-    let opt_names: Vec<&str> = surface.optional.iter().map(|fr| fr.name.as_str()).collect();
+    // The optional set as complete (name, arity) identities.
+    let mut optional: Vec<(String, u32)> = surface
+        .optional
+        .iter()
+        .map(|fr| (fr.name.as_str().to_owned(), fr.arity))
+        .collect();
+    optional.sort();
 
-    // Optional in OTP 28: handle_info/2, terminate/2, code_change/3,
-    //                     format_status/1, format_status/2, handle_continue/2
-    for expected in &[
-        "handle_info",
-        "terminate",
-        "code_change",
-        "format_status",
-        "handle_continue",
-    ] {
-        assert!(
-            opt_names.contains(expected),
-            "{expected} should be optional; optional={opt_names:?}"
-        );
-    }
+    let mut expected = vec![
+        ("code_change".to_owned(), 3),
+        ("format_status".to_owned(), 1),
+        ("format_status".to_owned(), 2),
+        ("handle_continue".to_owned(), 2),
+        ("handle_info".to_owned(), 2),
+        ("terminate".to_owned(), 2),
+    ];
+    expected.sort();
+    assert_eq!(
+        optional, expected,
+        "optional callbacks must be exactly these six identities"
+    );
 }
 
 // ----------------------------------------------------------------

@@ -23,6 +23,9 @@ pub fn small_atom_strategy() -> impl Strategy<Value = Atom> {
         Just("vsn".parse().unwrap()),
         Just("behaviour".parse().unwrap()),
         Just("gen_server".parse().unwrap()),
+        // `options` so compile-info maps can carry the first-class
+        // options axis the diff exposes.
+        Just("options".parse().unwrap()),
     ]
 }
 

@@ -85,8 +85,8 @@ fn intentional_surface_deltas_exports_behaviour_attribute_and_absform() {
         d.behaviours
     );
 
-    // -vsn value changed (present on both sides with different values,
-    // per the fixture recipe -- not added on one side only).
+    // -vsn value changed (present on both sides with different values
+    // per the fixture recipe, not added on one side only).
     let vsn: Atom = "vsn".parse().unwrap();
     let vsn_diff = d
         .attributes

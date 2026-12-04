@@ -144,7 +144,7 @@ fn single_callback_clause_content_preserved() {
 #[test]
 fn multi_clause_callback_clause_contents_preserved() {
     // Multi-clause callback: each clause reaches the consumer intact and
-    // in order -- compared as complete clause values, distinguishable by
+    // in order, compared as complete clause values, distinguishable by
     // arity and anno.
     let clause_a = FunctionType {
         args: vec![any_type()],

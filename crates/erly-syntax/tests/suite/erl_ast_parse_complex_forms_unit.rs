@@ -7,7 +7,7 @@
 use erly_etf::Term;
 use erly_symbols::Atom;
 use erly_syntax::erl_ast::{
-    Anno, Expr, Form, ParseError, SpecTarget, TypeExpr, TypeKind, parse_form,
+    Anno, Expr, Form, ParseError, SpecTarget, TermDescription, TypeExpr, TypeKind, parse_form,
 };
 
 // ---------------------------------------------------------------------------
@@ -330,6 +330,62 @@ fn record_form_non_tuple_field_error() {
     }
 }
 
+#[test]
+fn record_field_named_var_reports_expected_wildcard() {
+    // A `{var, ANNO, Name}` with a concrete name in the field-name slot
+    // must be reported as the wildcard-variable diagnostic, not as an
+    // unknown form tag carrying the variable name.
+    let field = tuple(vec![term_atom("record_field"), anno(1), var_term("X")]);
+    let value = tuple(vec![term_atom("r"), list(vec![field])]);
+    let term = attribute(anno(1), "record", value);
+    let err = parse_form(term).expect_err("a named var is not a field name");
+    let message = err.to_string();
+    match err {
+        ParseError::ExpectedWildcard { got } => {
+            assert_eq!(got, Atom::known("X"));
+            assert!(
+                message.contains("wildcard variable `_`") && message.contains("`X`"),
+                "diagnostic must name the expected wildcard and the variable: {message}"
+            );
+        }
+        other => panic!("expected ExpectedWildcard, got {other:?}"),
+    }
+}
+
+#[test]
+fn record_expr_non_shape_name_reports_expected_record_name() {
+    // A record-name slot carrying a term outside the atom / {Module,
+    // Name} / [] shapes must be reported as the record-name diagnostic
+    // naming the rejected shape. The slot is reached through a record
+    // expression in a function body.
+    let record_expr = tuple(vec![term_atom("record"), anno(1), small_int(7), nil()]);
+    let fn_form = tuple(vec![
+        term_atom("function"),
+        anno(1),
+        term_atom("f"),
+        small_int(0),
+        list(vec![tuple(vec![
+            term_atom("clause"),
+            anno(1),
+            list(vec![]),
+            list(vec![]),
+            list(vec![record_expr]),
+        ])]),
+    ]);
+    let err = parse_form(fn_form).expect_err("an integer is not a record name");
+    let message = err.to_string();
+    match err {
+        ParseError::ExpectedRecordName { got } => {
+            assert_eq!(got, TermDescription::Integer);
+            assert!(
+                message.contains("record name") && message.contains("integer"),
+                "diagnostic must name the accepted shapes and the rejection: {message}"
+            );
+        }
+        other => panic!("expected ExpectedRecordName, got {other:?}"),
+    }
+}
+
 // parse_record_field_inner error paths
 //
 // The inner record_field shape (inside typed_record_field) takes a different
@@ -490,11 +546,11 @@ fn local_spec_form() {
 
 #[test]
 fn multi_clause_spec_form() {
-    // Two fun-type clauses, separated by `;` in source. The clauses are
-    // distinguishable (0-arg vs 1-arg) so the assertion pins their
-    // retained order, not just the count.
-    let ft1 = fun_type(vec![], type_any());
-    let ft2 = fun_type(vec![var_term("T")], type_any());
+    // Two fun-type clauses, separated by `;` in source. The clauses share
+    // one arity but carry distinct result types, so the assertion pins
+    // their retained order by result, not just the count.
+    let ft1 = fun_type(vec![var_term("T")], type_any());
+    let ft2 = fun_type(vec![var_term("T")], var_term("T"));
     let name_spec = tuple(vec![term_atom("bar"), small_int(0)]);
     let value = tuple(vec![name_spec, list(vec![ft1, ft2])]);
     let term = attribute(anno(1), "spec", value);
@@ -502,10 +558,23 @@ fn multi_clause_spec_form() {
     match form {
         Form::Spec { clauses, .. } => {
             assert_eq!(clauses.len(), 2);
-            assert!(
-                clauses[0].args.is_empty() && clauses[1].args.len() == 1,
-                "clauses must retain source order; got arg counts {:?}",
-                clauses.iter().map(|c| c.args.len()).collect::<Vec<_>>()
+            assert_eq!(
+                clauses[0].result,
+                TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("any"),
+                    args: vec![],
+                    anno: Anno::new(0),
+                },
+                "clause 0 must be the any()-result clause"
+            );
+            assert_eq!(
+                clauses[1].result,
+                TypeExpr::Var {
+                    name: Atom::known("T"),
+                    anno: Anno::new(0),
+                },
+                "clause 1 must be the T-result clause"
             );
         }
         other => panic!("expected Spec, got {other:?}"),
