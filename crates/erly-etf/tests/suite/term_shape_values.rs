@@ -68,3 +68,19 @@ fn a_charlist_built_in_segments_reads_through_its_tails() {
     // A borrowed slice cannot span segments, so the slice accessor refuses.
     assert!(erly_etf::expect_list_ref(&segmented).is_err());
 }
+
+#[test]
+fn a_bitbinary_descriptor_renders_wide_byte_counts() {
+    // A descriptor is a public value: a hand-built byte count of
+    // usize::MAX must render its widened bit total instead of
+    // overflowing the usize arithmetic.
+    use std::fmt::Write as _;
+    let descriptor = erly_etf::TermDescription::BitBinary {
+        bytes: usize::MAX,
+        bits_in_last_byte: 8,
+    };
+    let expected = ((usize::MAX as u128) - 1) * 8 + 8;
+    let mut rendered = String::new();
+    write!(&mut rendered, "{descriptor}").unwrap();
+    assert_eq!(rendered, format!("bitbinary({expected}b)"));
+}

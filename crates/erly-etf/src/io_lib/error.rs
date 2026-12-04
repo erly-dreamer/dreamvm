@@ -128,10 +128,12 @@ pub enum IoLibError {
         expected: &'static str,
     },
 
-    /// A digit-run field value, `*`-supplied integer, absolute width, or field
-    /// padding difference overflowed `i32`. OTP uses arbitrary-precision
-    /// integers for fields; we surface an error rather than wrapping or
-    /// truncating.
+    /// A field value, `*`-supplied integer, or field padding difference
+    /// overflowed `i32`. OTP uses arbitrary-precision integers for
+    /// fields; we surface an error rather than wrapping or truncating.
+    /// A digit-run literal too large for `i64` has no representable
+    /// value at all and reports [`IoLibError::FieldValueUnrepresentable`]
+    /// instead of this variant with a placeholder number.
     #[error("field value {value} overflows i32 in control sequence `~{control}`")]
     FieldValueOverflow {
         /// The directive character.
@@ -139,6 +141,12 @@ pub enum IoLibError {
         /// The overflowing value.
         value: i64,
     },
+
+    /// A digit-run field literal was too large to represent, so its
+    /// value is unavailable and the field is rejected rather than
+    /// reported with a placeholder number.
+    #[error("field literal overflowed before its value could be represented")]
+    FieldValueUnrepresentable,
 
     /// Rendering would exceed the cumulative budget for retained output.
     ///

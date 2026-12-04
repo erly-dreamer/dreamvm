@@ -92,8 +92,10 @@ pub enum TermDescription {
 /// whose final byte carries `bits_in_last_byte` significant bits.
 ///
 /// The empty bitstring (`bytes == 0`, `bits_in_last_byte == 0`) is zero bits.
-fn bit_total(bytes: usize, bits_in_last_byte: u8) -> usize {
-    bytes.saturating_sub(1) * 8 + bits_in_last_byte as usize
+/// The arithmetic is u128-wide because a descriptor is a public value: a
+/// hand-built `usize::MAX`-byte count must render, not overflow.
+fn bit_total(bytes: usize, bits_in_last_byte: u8) -> u128 {
+    (bytes.saturating_sub(1) as u128) * 8 + u128::from(bits_in_last_byte)
 }
 
 /// Produce a [`TermDescription`] from any `Term`.

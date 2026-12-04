@@ -821,10 +821,9 @@ fn resolve_precision(raw: Option<RawFieldValue<'_>>) -> Result<Option<i32>, IoLi
 fn resolve_field_i64(raw: RawFieldValue<'_>) -> Result<i64, IoLibError> {
     match raw {
         RawFieldValue::Literal(Some(value)) => Ok(value),
-        RawFieldValue::Literal(None) => Err(IoLibError::FieldValueOverflow {
-            control: '?',
-            value: i64::MAX,
-        }),
+        // The digit run overflowed i64 during the scan, so no truthful
+        // value exists to report.
+        RawFieldValue::Literal(None) => Err(IoLibError::FieldValueUnrepresentable),
         RawFieldValue::Dynamic(value) => int_arg(value, '*'),
     }
 }
@@ -1234,8 +1233,8 @@ struct DeepListFrame<'a> {
 }
 
 /// OTP `io_lib:deep_char_list/1` (io_lib.erl:1303-1317): a possibly deep
-/// list of integer codepoints in the Unicode scalar range -- surrogates
-/// and the noncharacters 0xFFFE/0xFFFF excluded -- nested lists allowed,
+/// list of integer codepoints in the Unicode scalar range (surrogates
+/// and the noncharacters 0xFFFE/0xFFFF excluded), nested lists allowed,
 /// binaries rejected, improper tails rejected. Walks iteratively so a
 /// deep prefix needs no Rust call-stack depth.
 fn is_deep_char_list(term: &Term) -> bool {
@@ -1817,7 +1816,7 @@ fn flatten_chardata_one<'a>(
 /// Gate and append one integer chardata codepoint, applying OTP's value
 /// gates: latin1 `~s` accepts `0..=255` (`iolist_to_chars/1`,
 /// io_lib_format.erl:789-793), unicode `~ts` accepts any non-negative
-/// integer OTP's `cdata_to_chars/1` keeps -- which for this crate's
+/// integer OTP's `cdata_to_chars/1` keeps, which for this crate's
 /// `String` output is the Unicode scalar values (`char::from_u32`).
 fn push_chardata_codepoint(
     cp: u32,

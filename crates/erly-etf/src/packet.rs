@@ -462,6 +462,13 @@ pub enum DecodeResult {
 impl DecodeResult {
     /// Project this outcome into the `{ok, Packet, Rest}` / `{more, _}` /
     /// `{error, invalid}` [`PacketValue`] tree for `source`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a caller-constructed `More(Some(total))` carries a
+    /// total past the `i64` [`PacketValue::Integer`] field.
+    /// [`decode_packet`] itself never produces one: its declared lengths
+    /// are capped at `i32::MAX` before a `More` result is built.
     #[must_use]
     pub fn into_packet_value(self, source: &[u8]) -> PacketValue {
         match self {
@@ -476,10 +483,15 @@ impl DecodeResult {
                     len: source.len() - rest_offset,
                 },
             ]),
-            Self::More(Some(total)) => PacketValue::Tuple(vec![
-                PacketValue::Atom(Atom::from_static("more")),
-                PacketValue::Integer(total as i64),
-            ]),
+            Self::More(Some(total)) => {
+                // A wrapped count would project as a negative length.
+                let total =
+                    i64::try_from(total).expect("packet length exceeds the i64 PacketValue field");
+                PacketValue::Tuple(vec![
+                    PacketValue::Atom(Atom::from_static("more")),
+                    PacketValue::Integer(total),
+                ])
+            }
             Self::More(None) => PacketValue::Tuple(vec![
                 PacketValue::Atom(Atom::from_static("more")),
                 PacketValue::Atom(Atom::from_static("undefined")),
@@ -1420,6 +1432,15 @@ mod tests {
             decode(asn1, &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff], &opts()),
             invalid()
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "packet length exceeds the i64 PacketValue field")]
+    fn a_caller_built_more_past_i64_does_not_project_as_a_negative_length() {
+        // decode_packet caps its totals at i32::MAX; this exercises the
+        // projection of a caller-built More carrying usize::MAX, which
+        // must fail loudly instead of wrapping to a negative length.
+        let _ = DecodeResult::More(Some(usize::MAX)).into_packet_value(&[]);
     }
 
     #[test]

@@ -1013,6 +1013,16 @@ fn field_value_overflow_paths() {
         ),
         "field width overflowing i32 should be FieldValueOverflow"
     );
+    // A digit run too large for i64 has no truthful value to report, so
+    // it surfaces the unrepresentable-literal error instead of a
+    // placeholder number.
+    assert!(
+        matches!(
+            format("~9223372036854775808s", &[i(1)]),
+            Err(erly_etf::io_lib::IoLibError::FieldValueUnrepresentable)
+        ),
+        "field width overflowing i64 should be FieldValueUnrepresentable"
+    );
 }
 
 /// Wrap `inner` in `levels` singleton lists: `[[[...inner...]]]`.
