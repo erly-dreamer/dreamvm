@@ -163,6 +163,13 @@ pub fn decompress_if_gzip_limited(
 /// rather than falling through to the tar walker and surfacing as a cryptic
 /// [`ReleaseError::Tar`] parse failure.
 ///
+/// Two archive shapes are refused rather than silently misread: GNU sparse
+/// entries (whose logical content is chunked archive data a single raw
+/// byte range cannot represent) surface [`ReleaseError::Tar`], and two
+/// entries whose normalized paths collide (for a singleton slot or in the
+/// release or application extras) surface [`ReleaseError::DuplicatePath`]
+/// instead of one entry silently replacing the other.
+///
 /// All `&'a [u8]` fields in the returned [`Release`] borrow from the
 /// input slice `'a`; callers must keep the decompressed bytes alive.
 pub fn from_tarball_bytes(bytes: &[u8]) -> Result<Release<'_>, ReleaseError> {
