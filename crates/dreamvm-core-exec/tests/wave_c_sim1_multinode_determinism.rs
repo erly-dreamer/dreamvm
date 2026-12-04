@@ -2,8 +2,8 @@
 //! 1. Single-OS-thread `MultiNodeSimCluster` (`3` isolated nodes × `2` schedulers) with real
 //!    ETF v131 wire transcoding (`{Reg, RemoteNode} ! {ping, self()}` -> `HDR_EXTERNAL_ID` ->
 //!    `FromPid ! {pong, self()}`), bit-for-bit identical `trace_digest` across repeated runs!
-//! 2. `O(1)` virtual-clock timeout compression (`65_000ms` `erlang:send_after` + delayed
-//!    `SimNetFabric` links completing in `< 50ms` wall-clock time!).
+//! 2. Jump-to-epoch virtual-clock timeout compression (`65_000ms` `erlang:send_after` + delayed
+//!    `SimNetFabric` links completing in `< 50ms` wall-clock time, with no real sleeping!).
 //! 3. Asymmetric network partitions (`A -> B` blocked while `B -> A` flows), strict per-pair
 //!    causal FIFO under random link jitter, and link reset (`{nodedown, Peer}` + `noconnection`
 //!    remote process monitors).
@@ -62,7 +62,7 @@ orchestrate_3node() ->
     {svc, node_b@sim} ! {ping, 1, self()},
     {svc, node_c@sim} ! {ping, 2, self()},
 
-    %% Arm a 65-second timer (`O(1)` virtual-clock jump — 0ms real sleep!):
+    %% Arm a 65-second timer (virtual time jumps straight to the due epoch):
     _TimerRef = erlang:send_after(65000, self(), tick_65s),
     Pong2 = receive
         {pong, node_c@sim, 2, _} -> ok

@@ -353,8 +353,8 @@ compute(X) ->
             &[DetachedTerm::immediate(RawWord::small(7))],
         );
 
-        // Step until `v1_owner` completes (virtual clock advances 0 -> 25ms in 0.00ms real time while
-        // `early_caller` is parked without busy-spinning!).
+        // Step until `v1_owner` completes (virtual time advances 0 -> 25ms by jumping
+        // straight to the due epoch, without real sleeping or busy-spinning!).
         let mut steps = 0usize;
         while steps < 500 && sim.completed_record(v1_owner).is_none() {
             assert!(sim.step_one_cluster_turn(32));
