@@ -1,6 +1,6 @@
 %% The BEAM steps a Rust process asks its scheduler to run in its own
-%% process -- `set_trap_exit/1`, `raise_exit/1`, `stop_service/5`,
-%% `apply_caught/3`, and `ensure_exported/3` -- act on that process as OTP
+%% process (`set_trap_exit/1`, `raise_exit/1`, `stop_service/5`,
+%% `apply_caught/3`, and `ensure_exported/3`) act on that process as OTP
 %% code would. The module's other functions, `start_native_child/6` and
 %% `halt_vm/1`, are native BIFs that `native_children` registers.
 -module('__dreamvm_host').

@@ -225,8 +225,8 @@
 %% The `init_sync` cast is sent exactly as OTP does, and for the same reason:
 %% `init/1` must return before the cluster-wide `sync_dacs` transaction runs,
 %% or `start_link/0` (and with it the whole boot instruction list) would block
-%% behind a peer's lock.  DREAM has no `kernel_config` to send `{go, _}` --
-%% its sync_nodes barrier is a Rust one -- so the cast is the go-ahead:
+%% behind a peer's lock.  DREAM has no `kernel_config` to send `{go, _}`;
+%% its sync_nodes barrier is a Rust one, so the cast is the go-ahead:
 %% `handle_cast(init_sync, ...)` re-arms the transaction as a self-message
 %% that polls until distribution is up, keeping this process responsive to
 %% other messages in the meantime.
@@ -1006,7 +1006,7 @@ flat_nodes(Nodes) when is_list(Nodes) ->
 %%     end, lists:reverse(Appls)).
 %%
 %% DREAM: every case schedules the `{internal_restart_appl, Name}` event
-%% through `send_after/2` -- `restart_time = 0` delivers it into this
+%% through `send_after/2`: `restart_time = 0` delivers it into this
 %% process's own mailbox at once, and a finite delay spawns a `send_timeout`
 %% helper that delivers after the delay. The `internal_restart_appl` handler
 %% then decides whether to request the start from the AC.

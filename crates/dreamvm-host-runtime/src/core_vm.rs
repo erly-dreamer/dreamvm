@@ -2,8 +2,8 @@
 
 //! Assembled virtual machine over the generational `dreamvm-core-*` runtime.
 //!
-//! [`VmIsolate`] pairs an execution backend -- a [`SimCluster`], or with
-//! `multi_threaded` a [`MultiSchedulerPool`] of worker schedulers -- with the
+//! [`VmIsolate`] pairs an execution backend (a [`SimCluster`], or with
+//! `multi_threaded` a [`MultiSchedulerPool`] of worker schedulers) with the
 //! two-generation `dreamvm-core-code` [`CodeServer`], lazy `.beam`
 //! autoloading from [`CodePath`] (including embedded OTP and Elixir archives),
 //! non-interactive kernel I/O (`user`, `standard_error`, `init`, `user_drv`),
@@ -488,8 +488,8 @@ impl Default for VmIsolateConfig {
 /// Whether the host locale's character encoding is UTF-8: the first non-empty
 /// of `LC_ALL`, `LC_CTYPE`, or `LANG` (the variables `setlocale(LC_CTYPE, "")`
 /// consults) contains a `UTF-8` or `UTF8` marker, case-insensitively. With
-/// none set, or a value without the marker -- including the `C`/`POSIX`
-/// locale, whose encoding OTP reports as `latin1` -- this returns `false`.
+/// none set, or a value without the marker (including the `C`/`POSIX`
+/// locale, whose encoding OTP reports as `latin1`), this returns `false`.
 #[must_use]
 pub fn host_locale_is_utf8() -> bool {
     for var in ["LC_ALL", "LC_CTYPE", "LANG"] {

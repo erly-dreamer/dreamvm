@@ -35,7 +35,7 @@
 %%
 %% Note: `process_flag(trap_exit, true)` is intentional. Without it a
 %% linked process exiting *abnormally* would kill this driver mid-boot;
-%% with it every linked exit -- including a *normal* one -- arrives as
+%% with it every linked exit, including a *normal* one, arrives as
 %% an `{'EXIT', Pid, Reason}` message the driver does not act on, and
 %% boot continues (the OTP do_boot equivalent). That is also why each
 %% started kernel process is unlinked below: a trapping process still
