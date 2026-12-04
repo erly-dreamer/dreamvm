@@ -975,6 +975,9 @@ pub fn compute_flatmap_flags(keys: &[RawWord]) -> u8 {
 /// Statistics returned by `RegionOwner::collect_minor`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct MinorGcStats {
+    /// Minor GC: words copied into the fresh young semi-space. Full GC: total words
+    /// evacuated into the compacted young destination, which also includes the
+    /// existing `SPACE_OLD` words Full relocates.
     pub copied_young_words: usize,
     pub promoted_old_words: usize,
     pub materialized_overflow_words: usize,
@@ -2270,6 +2273,11 @@ impl RegionOwner {
 
     /// Appends a sorted flatmap keys tuple (an ordinary tuple) into the literal pool
     /// (reserving index `0` as `Nil`). No keys yield the immediate empty tuple.
+    ///
+    /// Private-literal authority: the result lives in this region's literal snapshot
+    /// for the snapshot's lifetime, and every key word must be an immediate or a
+    /// reference already inside that snapshot; nothing here interns or relocates
+    /// subterms.
     pub fn intern_literal_key_tuple(&mut self, keys: &[RawWord]) -> RawWord {
         if keys.is_empty() {
             return RawWord::EMPTY_TUPLE;
@@ -2288,6 +2296,11 @@ impl RegionOwner {
     }
 
     /// Appends a `FlatMap` into the literal pool (e.g. compile-time Elixir `%Struct{}` template).
+    ///
+    /// `keys_word` must be a keys tuple produced by [`RegionOwner::intern_literal_key_tuple`]
+    /// (or the immediate empty tuple), and `vals` must be pre-aligned to that sorted key
+    /// order — sorting keys separately does not align values automatically. Values must be
+    /// immediates or references already inside this literal snapshot.
     pub fn intern_literal_flatmap(&mut self, keys_word: RawWord, vals: &[RawWord]) -> RawWord {
         let mut vec = self.lit.to_vec();
         if vec.is_empty() {
@@ -2311,7 +2324,10 @@ impl RegionOwner {
         RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
     }
 
-    /// Appends an inline `HeapBin` literal (`<= 64` bytes) into the literal pool.
+    /// Appends an inline `HeapBin` literal into the literal pool. This helper always
+    /// writes the inline form: `bytes` is expected to respect the canonical on-heap
+    /// binary limit (`ON_HEAP_BIN_LIMIT`, 64 bytes), and longer payloads are neither
+    /// validated nor rerouted to refc storage here.
     pub fn intern_literal_heap_bin(&mut self, bytes: &[u8]) -> RawWord {
         let mut vec = self.lit.to_vec();
         if vec.is_empty() {
@@ -2334,7 +2350,11 @@ impl RegionOwner {
         self.with_turn_read_detached(raw_root, &[], f)
     }
 
-    /// Opens a turn read scope with an explicit `SPACE_DETACHED` (`0b11`) slab (e.g. an ETS entry).
+    /// Opens a turn read scope with an explicit `SPACE_DETACHED` (`0b11`) slab. The
+    /// slab shares this region's binary table, so it fits storage whose words and
+    /// off-heap custody live together (as for in-region ETS slabs); a `DetachedRow`
+    /// owning its own backing needs a joint words-and-bins read authority instead.
+    /// `raw_root` must resolve within the region's live prefixes or the slab.
     #[inline(always)]
     pub fn with_turn_read_detached<R>(
         &self,
@@ -2349,6 +2369,8 @@ impl RegionOwner {
         Some(f(&read, root))
     }
 
+    /// Allocates a cons cell directly on `Young`, or `None` when `young` lacks two
+    /// words. Unlike the `HeapMut` allocators there is no `OverflowScratch` fallback.
     #[inline(always)]
     pub fn try_alloc_cons(&mut self, head: RawWord, tail: RawWord) -> Option<RawWord> {
         let top = self.young_top;
@@ -2383,6 +2405,8 @@ impl RegionOwner {
         Some(RawWord::direct(TAG_CONS, SPACE_YOUNG, top))
     }
 
+    /// Allocates a two-element tuple directly on `Young`, or `None` when `young`
+    /// lacks three words. No `OverflowScratch` fallback.
     #[inline(always)]
     pub fn try_alloc_tuple2(&mut self, a: RawWord, b: RawWord) -> Option<RawWord> {
         let top = self.young_top;
@@ -2395,6 +2419,10 @@ impl RegionOwner {
         Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top))
     }
 
+    /// Allocates a tuple directly on `Young`, or `None` when `young` lacks room. No
+    /// `OverflowScratch` fallback. A zero-arity call writes a header word and returns
+    /// a pointer-form empty tuple rather than the immediate `RawWord::EMPTY_TUPLE`
+    /// canonical form.
     pub fn try_alloc_tuple(&mut self, elems: &[RawWord]) -> Option<RawWord> {
         let top = self.young_top;
         let end = top.checked_add(1 + elems.len())?;
@@ -2405,6 +2433,9 @@ impl RegionOwner {
         Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top))
     }
 
+    /// Allocates a refc binary whose two young words point at freshly admitted backing.
+    /// The young extent is checked first, so a `None` return has not charged backing;
+    /// a `Some` return owns the admitted backing and its vheap charge.
     pub fn try_alloc_refc_bin(&mut self, bytes: &[u8]) -> Option<RawWord> {
         let top = self.young_top;
         let end = top.checked_add(2)?;
@@ -2446,8 +2477,12 @@ impl RegionOwner {
         })
     }
 
-    /// Zero-allocation visitor Minor GC: invokes `visit_roots` once with an in-place
-    /// root-relocation callback, then runs a single-pass Cheney scan over `to_space` and `old`.
+    /// Visitor Minor GC without root staging: invokes `visit_roots` once with an
+    /// in-place root-relocation callback (no root `Vec` is built), then runs a
+    /// single-pass Cheney scan over `to_space` and `old`. The callback must visit
+    /// every live root slot exactly once and must not unwind. First reuse or growth
+    /// may still allocate to-space, and spilled terms allocate an index-aligned
+    /// forwarder, so only the root staging claim is `0`.
     pub fn collect_minor_visit(
         &mut self,
         overflow: Option<&OverflowScratch>,
@@ -2748,8 +2783,14 @@ impl RegionOwner {
         self.collect_full_visit(overflow, 0, true, visit_roots)
     }
 
-    /// Zero-allocation visitor Full GC: evacuates all reachable `Young`, `Old`, and
-    /// `OverflowScratch` objects into a single compacted `SPACE_YOUNG` buffer.
+    /// Visitor Full GC without root staging: evacuates all reachable `Young`, `Old`, and
+    /// `OverflowScratch` objects into a single compacted `SPACE_YOUNG` buffer. The
+    /// callback must visit every live root slot exactly once and must not unwind.
+    /// On completion the collection itself recomputes the vheap accounting and
+    /// resets `needs_gc` to `false`; callers that want survivor pressure to trigger
+    /// another collection re-check via [`RegionOwner::should_trigger_minor_gc`].
+    /// Fresh destination storage or overflow forwarders may still be allocated,
+    /// so only the root staging claim is `0`.
     pub fn collect_full_visit(
         &mut self,
         overflow: Option<&OverflowScratch>,
@@ -3123,9 +3164,10 @@ fn relocate_one(
 
 /// Evacuates a `TAG_CONS` spine iteratively (`0` Rust call-stack recursion), following
 /// unforwarded `SPACE_YOUNG` (and `OverflowScratch`) `TAG_CONS` tails linearly while
-/// keeping `to_top`/`young_scan` pinned in CPU registers across pre-reserved `to_space`
-/// slices and advancing Cheney scan immediately over non-relocating heads (`0` second-pass
-/// Cheney scan for pure immediate/atom/PID/old/literal lists).
+/// batching the `to_top`/`young_scan` cursor write-backs into locals and advancing
+/// the Cheney scan immediately over non-relocating heads (`0` second-pass Cheney
+/// scan for pure immediate/atom/PID/old/literal lists). Each fast-loop progression
+/// still checks destination capacity before reserving the next two words.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn evacuate_cons_spine(
@@ -3209,8 +3251,9 @@ fn evacuate_cons_spine(
     let mut local_promoted = 0usize;
 
     loop {
-        // Hot register-pinned fast loop for ephemeral young cons spines (`>= mature_limit`)
-        // writing directly into pre-reserved `to_space` with zero `Vec` capacity checks.
+        // Hot fast loop for ephemeral young cons spines (`>= mature_limit`),
+        // batching cursor writes into locals and reserving the next destination
+        // pair with one capacity check per progression.
         if dst_space == SPACE_YOUNG && (tail.0 & 0x1F) == TAG_CONS {
             let to_slice = to_space.as_mut_slice();
             while (tail.0 & 0x1F) == TAG_CONS {
@@ -4086,8 +4129,12 @@ fn relocate_full_non_cons(
     }
 }
 
+/// Grows `buf` so that writing `add` words at `top` fits, doubling with a minimum.
+/// Callers pass proven extents: `top + add` must not overflow `usize`
+/// (debug-asserted; any out-of-bounds write still fails Rust's bounds checks).
 #[inline(always)]
 pub fn ensure_proc_vec_space(buf: &mut ProcWordVec, top: usize, add: usize) {
+    debug_assert!(add <= usize::MAX - top, "proc vec extent overflow");
     let needed = top + add;
     if needed > buf.len() {
         cold_path();
@@ -4565,7 +4612,7 @@ mod tests {
         // (a) 100,000-element proper cons list (`0` stack overflow across Minor and Full GC).
         const N: usize = 100_000;
         let mut big = RegionOwner::with_capacity(2 * N + 64, 0);
-        // Allocate dead interleaved garbage and build `[0, 1, ..., N - 1]`.
+        // Build `[0, 1, ..., N - 1]`, then allocate one dead cons cell afterwards.
         let mut list = RawWord::nil();
         for i in (0..N).rev() {
             list = big.try_alloc_cons(RawWord::small(i as i64), list).unwrap();
