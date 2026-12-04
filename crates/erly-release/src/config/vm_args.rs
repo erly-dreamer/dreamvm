@@ -65,6 +65,13 @@ pub enum VmArgsError {
 /// than starting a new one. Lines are split on `\n`, `\r\n`, and bare
 /// `\r` (classic-Mac endings); OTP treats every one of these as
 /// whitespace in its flat stream, so each ends a logical line here.
+///
+/// Known divergence from OTP's flat argument-file stream
+/// (`erlexec.c` `build_args_from_string` keeps quoted and escaped
+/// token state across the whole file): a quoted token spanning a line
+/// break, an escape before a line break, and an argument on the line
+/// after its flag all parse differently here. Real vm.args files and
+/// the launcher's own parser follow the one-flag-per-line convention.
 pub fn parse_vm_args(bytes: &[u8]) -> Result<VmArgs, VmArgsError> {
     let text = std::str::from_utf8(bytes).map_err(|e| VmArgsError::InvalidUtf8 {
         offset: e.valid_up_to(),
