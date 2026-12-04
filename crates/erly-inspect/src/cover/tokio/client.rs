@@ -364,10 +364,14 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// # Panics
     ///
     /// This method does not panic itself, but if `f()` panics, the panic
-    /// propagates and `end` is not run. The peer's coverage mode stays
-    /// active until the caller recovers via a subsequent `begin`/`end`
-    /// cycle or a peer restart. Wrap `f` in `AssertUnwindSafe` plus a
-    /// drop guard if you need panic-safe cleanup.
+    /// propagates and `end` is not run. The session stays active: the
+    /// peer's coverage mode is still set and `begin` would refuse a
+    /// replacement with `SessionAlreadyBegun`. Recover by calling
+    /// [`end`](Self::end) on this client, which collects the final
+    /// snapshot and stops the peer's coverage mode; only a peer restart
+    /// is needed if `end` itself cannot reach the peer. Wrap `f` in
+    /// `AssertUnwindSafe` plus a drop guard if you need panic-safe
+    /// cleanup.
     pub async fn between<F, Fut, R>(
         &mut self,
         config: CoverConfig,
