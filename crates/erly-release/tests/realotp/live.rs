@@ -50,34 +50,44 @@ const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Returns true if `name` is available on PATH.  Used to self-skip live tests
 /// when the required build tool has not been installed (e.g. `mise install` not
 /// yet run in a fresh checkout).
+///
+/// The child runs through the bounded subprocess owner, so a hung tool
+/// (and any process it starts) is killed with its process group at the
+/// deadline instead of hanging the suite.
 fn tool_available(name: &str) -> bool {
-    let Ok(mut child) = Command::new(name)
-        .arg("--version")
+    let mut cmd = Command::new(name);
+    cmd.arg("--version")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let deadline = Instant::now() + TOOL_PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    eprintln!(
-                        "{name} --version did not exit within {TOOL_PROBE_TIMEOUT:?} -- \
-                         treating as unavailable"
-                    );
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => return false,
-        }
+        .stderr(Stdio::null());
+    let run = dreamvm_test_toolchain::run_bounded(cmd, TOOL_PROBE_TIMEOUT);
+    if run.timed_out {
+        eprintln!(
+            "{name} --version did not exit within {TOOL_PROBE_TIMEOUT:?} -- \
+             treating as unavailable"
+        );
     }
+    run.status.success()
+}
+
+/// The bounded availability probe kills a hung child (and the processes
+/// it starts) at its deadline: a shell shim that starts a sleeping child
+/// and waits must come back as unavailable quickly.
+#[cfg(unix)]
+#[test]
+fn tool_probe_bounds_a_hung_tool() {
+    let started = Instant::now();
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 30 & wait $!"]);
+    let run = dreamvm_test_toolchain::run_bounded(cmd, Duration::from_millis(200));
+    let elapsed = started.elapsed();
+    assert!(
+        run.timed_out,
+        "the hung shim must be killed at the bound, not run to completion"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the bound must take effect promptly, took {elapsed:?}"
+    );
 }
 
 fn fixture_cache_ready(root: &std::path::Path, relative: &str, hint: &str) -> bool {

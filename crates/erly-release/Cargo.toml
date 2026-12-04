@@ -31,6 +31,7 @@ toml = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
+dreamvm-test-toolchain = { workspace = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }

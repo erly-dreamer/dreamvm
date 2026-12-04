@@ -2101,6 +2101,7 @@ dependencies = [
 name = "erly-release"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-test-toolchain",
  "erly-beam",
  "erly-etf",
  "erly-symbols",
