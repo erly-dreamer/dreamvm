@@ -862,11 +862,7 @@ async fn start_profiling_all_processes_expands_pid_list_and_starts() {
         ],
         "expected the discovery call followed by start_profiling; got {targets:?}"
     );
-    let any_pattern = Term::Tuple(vec![
-        atom_term("_"),
-        atom_term("_"),
-        atom_term("_"),
-    ]);
+    let any_pattern = Term::Tuple(vec![atom_term("_"), atom_term("_"), atom_term("_")]);
     assert_eq!(
         extract_args(&msgs[2]),
         vec![pid_list, any_pattern],
