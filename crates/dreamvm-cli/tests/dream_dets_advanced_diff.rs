@@ -310,6 +310,10 @@ fn run_driver(
 /// that `update_counter/3`, `insert_new/2`, `info/2` key shapes, the chunked
 /// `select/3` + `match/3` continuation drain, and the reopen-after-close
 /// persistence round-trip all match C BEAM.
+/// The number of `p/2` probes the driver prints. Exact, so a driver that died
+/// part-way cannot pass the sanity gate on a truncated transcript.
+const PROBE_LINES: usize = 55;
+
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dets_advanced_matches_otp() {
@@ -331,10 +335,11 @@ fn dream_dets_advanced_matches_otp() {
         &otp_work,
         &otp_root,
     );
-    assert!(
-        otp_lines.len() >= 40,
-        "sanity: pinned OTP dets driver emitted too few lines ({}); the driver \
-         likely failed before completing -- output:\n{}",
+    assert_eq!(
+        otp_lines.len(),
+        PROBE_LINES,
+        "sanity: pinned OTP dets driver emitted {} lines (want {PROBE_LINES}); \
+         the driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );

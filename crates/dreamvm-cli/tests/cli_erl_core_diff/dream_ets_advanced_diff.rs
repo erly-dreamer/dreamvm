@@ -548,7 +548,8 @@ table_info() ->
     p("rename", fun() ->
         ets:new(oldname, [named_table]), ets:insert(oldname, {x, 1}),
         New = ets:rename(oldname, newname),
-        {New, ets:lookup(newname, x)}
+        %% The old name must stop resolving: the directory entry moves.
+        {New, ets:lookup(newname, x), ets:info(oldname)}
     end),
     p("rename_identity_and_collision_atomicity", fun() ->
         T = ets:new(rename_anon_before, [public]),
@@ -636,9 +637,10 @@ table_info() ->
         Child ! finish,
         receive {'DOWN', Monitor, process, Child, normal} -> ok
         after 3000 -> error(exit_timeout) end,
-        {Time, [{_, 2}]} = ets:info(T, safe_fixed_monotonic_time),
+        %% The child's fixation is gone; the surviving holder is this process.
+        {Time, [{Parent, 2}]} = ets:info(T, safe_fixed_monotonic_time),
         true = ets:safe_fixtable(T, false),
-        {Time, [{_, 1}]} = ets:info(T, safe_fixed_monotonic_time),
+        {Time, [{Parent, 1}]} = ets:info(T, safe_fixed_monotonic_time),
         true = ets:delete_all_objects(T),
         true = ets:safe_fixtable(T, false),
         {lists:sort([N || {_, N} <- Counts]), Seen, ets:info(T, safe_fixed)}
@@ -685,8 +687,9 @@ errors() ->
         T = ets:new(t, [set]),
         ets:info(T, no_such_ets_info_key_xyz)
     end),
-    %% ets:info/2 on a dead table returns `undefined` (not badarg) for ANY key,
-    %% including unknown ones -- distinct from the live-table case above.
+    %% ets:info/2 on a nonexistent table name returns `undefined` (not badarg)
+    %% for the valid `size` key -- distinct from the live-table unknown-key
+    %% case above.
     p("info2_dead_table_undefined", fun() ->
         ets:info(no_table_named_like_this_xyz_abc, size)
     end).
