@@ -28,7 +28,7 @@ fn connect_to_fixture(fixture: &OtpFixture) -> GlobalClient {
                 Ok(_) => SentinelStep::Ready,
                 Err(GlobalClientError::NodeDown { .. })
                 | Err(GlobalClientError::RpcTimeout { .. })
-                | Err(GlobalClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                | Err(GlobalClientError::BadRpc { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("registered_names sentinel: {e:?}")),
             },
         )
@@ -44,12 +44,14 @@ fn connect_to_fixture(fixture: &OtpFixture) -> GlobalClient {
 ///
 /// - `Ok(vec![])` -- global module running but the spawned process hasn't
 ///   registered yet.
-/// - `Err(UnexpectedReply { ... {badrpc, ...} ... })` -- transient RPC
-///   issue during boot. Treated as "not yet ready"; we retry.
+/// - `Err(BadRpc { ... })` -- `global:registered_names/0` reads the
+///   `global_names` ETS table (`global.erl:530-535`); before the global
+///   name server has created it the call raises and `rex` wraps the exit
+///   as `{badrpc, _}`. Treated as "not yet ready"; we retry.
 ///
-/// Any other error variant (Adapter, RpcTimeout, NodeDown) propagates
-/// immediately since it indicates an infrastructure fault, not a
-/// transient race.
+/// Any other error variant (Adapter, RpcTimeout, NodeDown, UnexpectedReply)
+/// propagates immediately: infrastructure faults, or a semantic reply
+/// shape that no amount of retrying will fix.
 fn wait_for_test_name(live: &mut GlobalClient, budget: Duration) {
     let target = TEST_NAME;
     poll_until(
@@ -64,7 +66,7 @@ fn wait_for_test_name(live: &mut GlobalClient, budget: Duration) {
                     PollStep::NotYet
                 }
             }
-            Err(GlobalClientError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(GlobalClientError::BadRpc { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("unexpected live error: {e:?}")),
         },
         budget,

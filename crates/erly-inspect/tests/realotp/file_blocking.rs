@@ -279,10 +279,14 @@ fn file_mutations_and_links_against_real_otp() {
     let error = live
         .del_dir(path_str(&remote_dir))
         .expect_err("non-empty directory");
+    // The fixture state is a directory that still holds entries: OTP
+    // specifies `eexist` for that (`file.erl` del_dir docs, "The
+    // directory is not empty"). `enotdir` is the distinct wrong-type
+    // path-component category and cannot arise for this fixture.
     assert!(matches!(
         error,
         FileClientError::Codec(FileError::Posix {
-            reason: PosixError::Eexist | PosixError::Enotdir,
+            reason: PosixError::Eexist,
             ..
         })
     ));

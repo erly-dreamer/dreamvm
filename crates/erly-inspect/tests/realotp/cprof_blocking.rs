@@ -11,12 +11,13 @@ fn connect_to_fixture(fixture: &OtpFixture) -> CprofClient {
             |local, peer, cookie, opts| CprofClient::connect(local, peer, cookie, opts).ok(),
             // analyse() is read-only and works whether or not profiling
             // has been started -- safe sentinel that doesn't mutate
-            // peer-side state.
+            // peer-side state. A reply-shape mismatch is semantic, not
+            // transient: it must be reported, not retried into the
+            // generic deadline.
             |live| match live.analyse() {
                 Ok(_) => SentinelStep::Ready,
                 Err(CprofClientError::NodeDown { .. })
-                | Err(CprofClientError::RpcTimeout { .. })
-                | Err(CprofClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                | Err(CprofClientError::RpcTimeout { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("analyse sentinel: {e:?}")),
             },
         )

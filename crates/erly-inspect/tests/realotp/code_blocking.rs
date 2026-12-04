@@ -10,11 +10,20 @@ use erly_symbols::Atom;
 
 fn connect_to_fixture(fixture: &OtpFixture) -> CodeClient {
     let client_name = crate::unique_client_name("codeclient");
+    // Retain the last connect failure so an exhausted budget reports the
+    // cause, not just the deadline.
+    let mut last_connect_error = None;
     fixture
         .connect_live_with_retry(
             &client_name,
             Duration::from_secs(10),
-            |local, peer, cookie, opts| CodeClient::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| match CodeClient::connect(local, peer, cookie, opts) {
+                Ok(live) => Some(live),
+                Err(e) => {
+                    last_connect_error = Some(e);
+                    None
+                }
+            },
             |live| match live.all_loaded() {
                 Ok(_) => SentinelStep::Ready,
                 Err(CodeClientError::NodeDown { .. }) | Err(CodeClientError::RpcTimeout { .. }) => {
@@ -23,7 +32,12 @@ fn connect_to_fixture(fixture: &OtpFixture) -> CodeClient {
                 Err(e) => SentinelStep::Fatal(format!("all_loaded sentinel: {e:?}")),
             },
         )
-        .expect("warmed CodeClient within 10s")
+        .unwrap_or_else(|| {
+            panic!(
+                "warmed CodeClient within 10s (last connect error: {:?})",
+                last_connect_error
+            )
+        })
 }
 
 /// End-to-end test: all read verbs against a real OTP node.
