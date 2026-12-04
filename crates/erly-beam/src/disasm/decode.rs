@@ -241,7 +241,15 @@ fn disassemble_inner(
     let source = if tables.is_some() {
         Arc::<str>::from(format!("{}.erl", module.as_str()))
     } else {
-        Arc::<str>::from(cinf_source(beam)?.unwrap_or_default())
+        // beam_disasm names line locations with
+        // `filename:basename(proplists:get_value(source, CompInfo, ""))`,
+        // so the tooling projection basenames the CInf source too.
+        let full = cinf_source(beam)?.unwrap_or_default();
+        let base = std::path::Path::new(&full)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&full);
+        Arc::<str>::from(base)
     };
     let line_files: Vec<Arc<str>> = lines
         .as_ref()

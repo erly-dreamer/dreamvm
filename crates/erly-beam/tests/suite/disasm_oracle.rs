@@ -328,37 +328,52 @@ fn ref_operand(t: &Term) -> Cmp {
 /// `{x|y|fr|f|atom|float|literal,...}`, `{extfunc,M,F,A}`,
 /// `{string,Bin}`, `{list,L}`, `{integer,N}`, `{alloc,L}`, or a `#tr`
 /// typed-register record.
+/// Narrow a reference signed integer to `u32`, rejecting values outside
+/// the target domain instead of letting a cast fabricate another value.
+fn narrow_ref_u32(t: &Term, what: &str) -> u32 {
+    let value = int_of(t);
+    u32::try_from(value).unwrap_or_else(|_| panic!("{what} {value} outside the u32 domain"))
+}
+
 fn ref_tuple_operand(elems: &[Term]) -> Cmp {
     let tag = match elems.first() {
         Some(Term::Atom(a)) => a.as_str(),
         _ => panic!("operand tuple without an atom tag: {elems:?}"),
     };
     match (tag, &elems[1..]) {
-        ("x", [Term::SmallInteger(n)]) => Cmp::X(*n as u32),
-        ("x", [Term::Integer(n)]) => Cmp::X(*n as u32),
-        ("y", [Term::SmallInteger(n)]) => Cmp::Y(*n as u32),
-        ("y", [Term::Integer(n)]) => Cmp::Y(*n as u32),
-        ("fr", [Term::SmallInteger(n)]) => Cmp::Fr(*n as u32),
-        ("fr", [Term::Integer(n)]) => Cmp::Fr(*n as u32),
-        ("f", [Term::SmallInteger(n)]) => Cmp::Label(*n as u32),
-        ("f", [Term::Integer(n)]) => Cmp::Label(*n as u32),
+        ("x", [n]) => Cmp::X(narrow_ref_u32(n, "{x,..} register")),
+        ("y", [n]) => Cmp::Y(narrow_ref_u32(n, "{y,..} register")),
+        ("fr", [n]) => Cmp::Fr(narrow_ref_u32(n, "{fr,..} register")),
+        ("f", [n]) => Cmp::Label(narrow_ref_u32(n, "{f,..} label")),
         ("atom", [Term::Atom(a)]) => Cmp::Atom(Some(a.as_str().to_string())),
         ("integer", [Term::SmallInteger(n)]) => Cmp::Int(*n as i64),
         ("integer", [Term::Integer(n)]) => Cmp::Int(*n as i64),
         ("integer", [Term::BigInt(b)]) => normalize_bigint(b),
         ("float", [Term::Float(f)]) => Cmp::Float(f.value().to_bits()),
-        ("char", [Term::SmallInteger(n)]) => Cmp::Char(*n as u32),
-        ("char", [Term::Integer(n)]) => Cmp::Char(*n as u32),
+        ("char", [n]) => Cmp::Char(narrow_ref_u32(n, "{char,..} codepoint")),
         // {literal,T}: compare by ETF-encoding T (matches our side,
         // which encodes its resolved literal term).
         ("literal", [t]) => Cmp::Literal(encode_term(t)),
-        // {string,Bin}: resolved string-table bytes.
+        // {string,Bin}: resolved string-table bytes. beam_disasm's
+        // resolve_inst emits `binary_to_list` output, so a nonempty
+        // string may also arrive as a charlist.
         ("string", [Term::Binary(bytes)]) => Cmp::Str(bytes.clone()),
+        ("string", [Term::List { elements, tail }]) if matches!(**tail, Term::Nil) => {
+            let mut bytes = Vec::with_capacity(elements.len());
+            for element in elements {
+                let value = int_of(element);
+                let byte = u8::try_from(value).unwrap_or_else(|_| {
+                    panic!("{{string,..}} element {value} outside the u8 domain")
+                });
+                bytes.push(byte);
+            }
+            Cmp::Str(bytes)
+        }
         ("string", [Term::Nil]) => Cmp::Str(Vec::new()),
         ("extfunc", [Term::Atom(m), Term::Atom(f), arity]) => Cmp::ExtFunc(
             m.as_str().to_string(),
             f.as_str().to_string(),
-            int_of(arity) as u32,
+            narrow_ref_u32(arity, "{extfunc,..} arity"),
         ),
         // {list,L}: a z=1 list wrapped by beam_disasm.
         ("list", [Term::List { elements, tail }]) => {
@@ -405,7 +420,10 @@ fn ref_alloc_entry(t: &Term) -> (u8, u64) {
                 },
                 other => panic!("alloc entry tag not an atom: {other:?}"),
             };
-            (kind, int_of(&pair[1]) as u64)
+            let value = int_of(&pair[1]);
+            let count = u64::try_from(value)
+                .unwrap_or_else(|_| panic!("alloc entry count {value} is negative"));
+            (kind, count)
         }
         other => panic!("alloc entry not a pair: {other:?}"),
     }
@@ -471,11 +489,12 @@ fn ref_beam_type_tuple(elems: &[Term]) -> BeamType {
     };
     match (tag, &elems[1..]) {
         ("t_atom", [_]) => beam_type(vec![BeamTypeKind::Atom], None, None),
-        ("t_bs_matchable" | "t_bitstring", [unit]) => beam_type(
-            vec![BeamTypeKind::Bitstring],
-            None,
-            Some(int_of(unit) as u16),
-        ),
+        ("t_bs_matchable" | "t_bitstring", [unit]) => {
+            let value = int_of(unit);
+            let unit16 = u16::try_from(value)
+                .unwrap_or_else(|_| panic!("bitstring unit {value} outside the u16 domain"));
+            beam_type(vec![BeamTypeKind::Bitstring], None, Some(unit16))
+        }
         ("t_cons", [_, _]) => beam_type(vec![BeamTypeKind::Cons], None, None),
         ("t_float", [_]) => beam_type(vec![BeamTypeKind::Float], None, None),
         ("t_fun", [_, _, _]) => beam_type(vec![BeamTypeKind::Fun], None, None),
@@ -605,6 +624,7 @@ fn ref_inst_parts(t: &Term) -> (&str, &[Term]) {
 fn compare_inst(
     ours: &Instruction,
     their_inst: &Term,
+    our_module: &str,
     label_to_mfa: &std::collections::HashMap<u32, (String, u32)>,
     where_: &str,
 ) -> Result<(), String> {
@@ -625,7 +645,14 @@ fn compare_inst(
         // the import operand to ExtFunc, so a straight compare works
         // EXCEPT beam_disasm orders operands as {call_ext,N,Ext} (wire
         // order N, MFAix) -- same order as ours. resolve_inst ~880/882/1029.
+        // The reference opcode name must match ours: cmp_lists only uses
+        // the name in its error text.
         "call_ext" | "call_ext_last" | "call_ext_only" => {
+            if our_name != their_name {
+                return Err(format!(
+                    "{where_}: opcode name mismatch: ours={our_name:?} theirs={their_name:?}"
+                ));
+            }
             cmp_lists(&our, their_name, their_rest, where_)
         }
 
@@ -774,17 +801,19 @@ fn compare_inst(
         // entries -- to the MFA beam_disasm reports, so this is a real
         // differential, not a dropped operand.
         "call" | "call_only" => cmp_local_call(
-            &ours.args,
+            ours,
             their_name,
             their_rest,
+            our_module,
             label_to_mfa,
             false,
             where_,
         ),
         "call_last" => cmp_local_call(
-            &ours.args,
+            ours,
             their_name,
             their_rest,
+            our_module,
             label_to_mfa,
             true,
             where_,
@@ -1041,7 +1070,9 @@ fn ref_line_location(t: &Term, where_: &str) -> Result<Option<(String, u32)>, St
             }
             Ok(Some((
                 charlist_to_string(file, where_)?,
-                int_of(line) as u32,
+                u32::try_from(int_of(line)).map_err(|_| {
+                    format!("{where_}: line location {} out of u32 range", int_of(line))
+                })?,
             )))
         }
         other => Err(format!("{where_}: line location list shape: {other:?}")),
@@ -1057,9 +1088,11 @@ fn charlist_to_string(t: &Term, where_: &str) -> Result<String, String> {
     }
     let mut out = String::new();
     for element in elements {
-        let cp = int_of(element) as u32;
-        let ch = char::from_u32(cp)
-            .ok_or_else(|| format!("{where_}: invalid charlist codepoint {cp}"))?;
+        let value = int_of(element);
+        let ch = u32::try_from(value)
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or_else(|| format!("{where_}: invalid charlist codepoint {value}"))?;
         out.push(ch);
     }
     Ok(out)
@@ -1079,16 +1112,33 @@ fn line_file_key(file: &str) -> String {
 
 /// Local-call comparison. Our wire: [N, Label] (call/call_only) or
 /// [N, Label, Dealloc] (call_last). beam_disasm: {Name, N, {M,F,A}}
-/// (+ Dealloc). Verify N, the target Label resolves via the label->MFA
-/// map to beam_disasm's MFA, and (for call_last) the dealloc count.
+/// (+ Dealloc). Verify the opcode names match, the wire operand count is
+/// exact, N, and the target Label resolves via the label->MFA map to
+/// beam_disasm's MFA (module included: a local call targets this same
+/// module), and (for call_last) the dealloc count.
 fn cmp_local_call(
-    our_args: &[Operand],
+    ours: &Instruction,
     their_name: &str,
     their_rest: &[Term],
+    our_module: &str,
     label_to_mfa: &std::collections::HashMap<u32, (String, u32)>,
     has_dealloc: bool,
     where_: &str,
 ) -> Result<(), String> {
+    let our_name = ours.op.name;
+    let our_args: &[Operand] = &ours.args;
+    if our_name != their_name {
+        return Err(format!(
+            "{where_}: opcode name mismatch: ours={our_name:?} theirs={their_name:?}"
+        ));
+    }
+    let expected_wire_args = if has_dealloc { 3 } else { 2 };
+    if our_args.len() != expected_wire_args {
+        return Err(format!(
+            "{where_}: {our_name} wire arity {}: expected {expected_wire_args}",
+            our_args.len()
+        ));
+    }
     let (their_n, their_mfa, their_dealloc) = if has_dealloc {
         let [n, mfa, d] = their_rest else {
             return Err(format!("{where_}: {their_name} arity {}", their_rest.len()));
@@ -1118,16 +1168,19 @@ fn cmp_local_call(
     let Term::Tuple(mfa) = their_mfa else {
         return Err(format!("{where_}: call MFA not a tuple: {their_mfa:?}"));
     };
-    let [_m, Term::Atom(f), a] = mfa.as_slice() else {
+    let [Term::Atom(m), Term::Atom(f), a] = mfa.as_slice() else {
         return Err(format!("{where_}: call MFA shape: {mfa:?}"));
     };
-    if resolved.0 != f.as_str() || resolved.1 as i64 != int_of(a) {
+    let their_arity = u32::try_from(int_of(a))
+        .map_err(|_| format!("{where_}: call MFA arity {} out of u32 range", int_of(a)))?;
+    if m.as_str() != our_module || resolved.0 != f.as_str() || resolved.1 != their_arity {
         return Err(format!(
-            "{where_}: call target ours-label {our_label}->({},{}) theirs=({},{})",
+            "{where_}: call target ours-label {our_label}->({},{}) theirs=({}, {}, {})",
             resolved.0,
             resolved.1,
+            m.as_str(),
             f.as_str(),
-            int_of(a)
+            their_arity
         ));
     }
 
@@ -1203,7 +1256,7 @@ fn cmp_make_fun2(
         return Err(format!("{where_}: expected make_fun2, got {their_name}"));
     }
     // {make_fun2, MFA, OldIndex, OldUniq, NumFree}
-    let [their_mfa, their_old_index, their_old_uniq, _num_free] = their_rest else {
+    let [their_mfa, their_old_index, their_old_uniq, their_num_free] = their_rest else {
         return Err(format!("{where_}: make_fun2 arity {}", their_rest.len()));
     };
     let [our_lambda] = our_args else {
@@ -1215,7 +1268,22 @@ fn cmp_make_fun2(
         their_old_index,
         their_old_uniq,
         where_,
-    )
+    )?;
+    // The lambda resolution carries the free-variable count; compare it
+    // too, not just the MFA and the Old* fields.
+    let Operand::Lambda(lambda) = our_lambda else {
+        return Err(format!(
+            "{where_}: make_fun operand is not a resolved Lambda: {our_lambda:?}"
+        ));
+    };
+    if lambda.num_free as i64 != int_of(their_num_free) {
+        return Err(format!(
+            "{where_}: make_fun2 NumFree mismatch ours={} theirs={}",
+            lambda.num_free,
+            int_of(their_num_free)
+        ));
+    }
+    Ok(())
 }
 
 fn cmp_make_fun3(
@@ -1333,6 +1401,15 @@ fn cmp_bs_match(
     for cmd in &cmds {
         let Term::Tuple(fields) = cmd else {
             return Err(format!("{where_}: bs_match command not a tuple: {cmd:?}"));
+        };
+        // Each command is a nonempty tuple whose first field is the tag
+        // atom; validate that boundary before flattening so a malformed
+        // reference shape surfaces here rather than comparing as if it
+        // were operand bytes.
+        let Some(Term::Atom(_)) = fields.first() else {
+            return Err(format!(
+                "{where_}: bs_match command without an atom tag: {cmd:?}"
+            ));
         };
         for (i, field) in fields.iter().enumerate() {
             // field 0 is the command tag atom; the rest are operands.
@@ -2195,12 +2272,23 @@ fn cmp_put_record(
         our_id,
         our_src,
         our_dst,
-        _our_live,
+        our_live,
         Operand::List(our_list),
     ] = our_args
     else {
         return Err(format!("{where_}: put_record wire shape: {our_args:?}"));
     };
+    // beam_disasm matches the live count as a plain `{u,_}` operand
+    // before dropping it (resolve_inst ~1402-1405); assert that class
+    // even though the value itself has no reference counterpart.
+    match our_live {
+        Operand::U(_) => {}
+        other => {
+            return Err(format!(
+                "{where_}: put_record live operand is not a u operand: {other:?}"
+            ));
+        }
+    }
     cmp_one(our_fail, their_fail, where_, "put_record fail")?;
     cmp_one(our_id, their_id, where_, "put_record id")?;
     cmp_one(our_src, their_src, where_, "put_record src")?;
@@ -2312,34 +2400,42 @@ struct RefFunction {
 /// Extract `(name, arity, entry_label)` from a `{function,...}` term.
 fn ref_function_entry(t: &Term) -> (String, u32, u32) {
     match t {
-        Term::Tuple(elems) if elems.len() == 5 => {
-            let name = match &elems[1] {
-                Term::Atom(a) => a.as_str().to_string(),
-                other => panic!("function name not atom: {other:?}"),
-            };
-            let arity = int_of(&elems[2]) as u32;
-            let entry = int_of(&elems[3]) as u32;
-            (name, arity, entry)
-        }
+        Term::Tuple(elems) if elems.len() == 5 => match elems.first() {
+            Some(Term::Atom(a)) if a.as_str() == "function" => {
+                let name = match &elems[1] {
+                    Term::Atom(a) => a.as_str().to_string(),
+                    other => panic!("function name not atom: {other:?}"),
+                };
+                let arity = narrow_ref_u32(&elems[2], "function arity");
+                let entry = narrow_ref_u32(&elems[3], "function entry label");
+                (name, arity, entry)
+            }
+            other => panic!("not a {{function,..}} 5-tuple: first element {other:?}"),
+        },
         other => panic!("not a 5-tuple function: {other:?}"),
     }
 }
 
 fn ref_function(t: &Term) -> RefFunction {
     match t {
-        Term::Tuple(elems) if elems.len() == 5 => {
-            let name = match &elems[1] {
-                Term::Atom(a) => a.as_str().to_string(),
-                other => panic!("function name not atom: {other:?}"),
-            };
-            let arity = int_of(&elems[2]) as u32;
-            let code = match &elems[4] {
-                Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements.clone(),
-                Term::Nil => Vec::new(),
-                other => panic!("function code not a list: {other:?}"),
-            };
-            RefFunction { name, arity, code }
-        }
+        Term::Tuple(elems) if elems.len() == 5 => match elems.first() {
+            Some(Term::Atom(a)) if a.as_str() == "function" => {
+                let name = match &elems[1] {
+                    Term::Atom(a) => a.as_str().to_string(),
+                    other => panic!("function name not atom: {other:?}"),
+                };
+                let arity = narrow_ref_u32(&elems[2], "function arity");
+                let code = match &elems[4] {
+                    Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                        elements.clone()
+                    }
+                    Term::Nil => Vec::new(),
+                    other => panic!("function code not a list: {other:?}"),
+                };
+                RefFunction { name, arity, code }
+            }
+            other => panic!("not a {{function,..}} 5-tuple: first element {other:?}"),
+        },
         other => panic!("not a 5-tuple function: {other:?}"),
     }
 }
@@ -2546,7 +2642,13 @@ fn beam_disasm_oracle_matches_our_decoder() {
                     our_lead_end + idx,
                     our_inst.op.name
                 );
-                if let Err(msg) = compare_inst(our_inst, their_inst, &label_to_mfa, &where_) {
+                if let Err(msg) = compare_inst(
+                    our_inst,
+                    their_inst,
+                    ours.module.as_str(),
+                    &label_to_mfa,
+                    &where_,
+                ) {
                     panic!("DIFFERENTIAL MISMATCH\n{msg}");
                 }
                 instructions_compared += 1;

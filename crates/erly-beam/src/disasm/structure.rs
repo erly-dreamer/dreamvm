@@ -86,7 +86,10 @@ fn validate_lambdas(bytes: &[u8], atoms: usize, labels: u32) -> Result<(), Disas
     for row in body.as_chunks::<24>().0.iter().take(count as usize) {
         let name = word(row, 0);
         let label = word(row, 8);
-        if name as usize > atoms || label == 0 || label >= labels {
+        // Name index 0 is the reserved nil slot; the resolve pass's
+        // `atom_at` rejects it, so the structural gate rejects it here
+        // where every other row field is validated.
+        if name == 0 || name as usize > atoms || label == 0 || label >= labels {
             return Err(bad());
         }
     }

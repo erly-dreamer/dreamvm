@@ -64,6 +64,30 @@ pub enum DisasmError {
         /// Byte offset of the operand in the stream.
         offset: usize,
     },
+    /// A nested operand position that the encoding guarantees to be an
+    /// unsigned (`u`) tag carried a different tag instead.
+    NestedTagMismatch {
+        /// The low tag bits of the byte that was not `u`.
+        tag: u8,
+        /// Byte offset of the operand in the stream.
+        offset: usize,
+    },
+    /// A `z=3` allocation-list entry carried a kind outside the known
+    /// range 0-2 (`words`, `floats`, `funs`).
+    InvalidAllocKind {
+        /// The kind value as read from the wire.
+        kind: u64,
+        /// Byte offset of the entry in the stream.
+        offset: usize,
+    },
+    /// Compact operands nested past the decoder's descent budget (each
+    /// operand-list or nested-unsigned level costs one). Real compiler
+    /// output nests at most a few levels; anything deeper is corrupt
+    /// input whose only further effect would be unbounded recursion.
+    OperandNestingTooDeep {
+        /// Byte offset of the operand that crossed the budget.
+        offset: usize,
+    },
     /// A `z`-tagged operand's first byte set bit 3 (signalling a
     /// multi-byte form); the extended tags are single-byte markers,
     /// so this is a malformed operand.
@@ -111,7 +135,7 @@ pub enum DisasmError {
     /// of the module's atom table.
     AtomIndexOutOfRange {
         /// The 1-based atom index referenced.
-        index: u32,
+        index: u64,
     },
     /// A `z=4` literal operand named an index past the end of the
     /// `LitT` table (or the module has no `LitT` chunk).
@@ -246,6 +270,18 @@ impl fmt::Display for DisasmError {
             DisasmError::InvalidExtendedTag { sub, offset } => write!(
                 f,
                 "invalid extended (z) tag sub-type {sub} at offset {offset} (known range 0-5)"
+            ),
+            DisasmError::NestedTagMismatch { tag, offset } => write!(
+                f,
+                "nested operand at offset {offset} must carry the unsigned (u) tag, found tag {tag}"
+            ),
+            DisasmError::InvalidAllocKind { kind, offset } => write!(
+                f,
+                "allocation-list entry at offset {offset} carries unknown kind {kind} (known range 0-2)"
+            ),
+            DisasmError::OperandNestingTooDeep { offset } => write!(
+                f,
+                "operand at offset {offset} nests past the decoder's descent budget"
             ),
             DisasmError::MalformedExtendedTag { byte, offset } => write!(
                 f,

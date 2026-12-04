@@ -273,7 +273,11 @@ fn source_location_file_survives_non_ascii_codepoints() {
         .flat_map(|function| &function.instructions)
         .find_map(|instruction| instruction.location.as_ref())
         .expect("fixture has line locations");
-    assert_eq!(location.file.as_ref(), PATH);
+    // beam_disasm names line locations with
+    // `filename:basename(proplists:get_value(source, CompInfo, ""))`, so
+    // the tooling projection basenames the stored path; the non-ASCII
+    // basename must survive the code-point round trip.
+    assert_eq!(location.file.as_ref(), "caf\u{e9}.erl");
 }
 
 fn executable_disassembly(

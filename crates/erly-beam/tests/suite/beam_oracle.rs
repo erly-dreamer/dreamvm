@@ -188,6 +188,9 @@ fn beam_oracle_matches_our_decoder() {
             our_atoms.len(),
             oracle_atoms.len()
         );
+        // Track which ordinals the oracle references so equal counts plus
+        // repeated references cannot pass for complete unique coverage.
+        let mut seen_atoms = vec![false; our_atoms.len()];
         for pair_term in &oracle_atoms {
             let pair = match pair_term {
                 Term::Tuple(t) if t.len() == 2 => t,
@@ -196,6 +199,11 @@ fn beam_oracle_matches_our_decoder() {
             let idx = as_u32(&pair[0], "atom index");
             let name = as_atom_str(&pair[1], "atom name");
             let our_idx = (idx as usize) - 1; // beam_lib emits 1-based.
+            assert!(
+                !seen_atoms[our_idx],
+                "[{desc}] oracle references atom index {idx} more than once"
+            );
+            seen_atoms[our_idx] = true;
             assert_eq!(
                 our_atoms[our_idx].as_str(),
                 name,
@@ -206,8 +214,10 @@ fn beam_oracle_matches_our_decoder() {
         }
 
         // -----------------------------------------------------------------
-        // Exports: oracle provides [{Atom, Arity, Label}]. Verify each
-        // (name, arity, label) triple appears in our exports() output.
+        // Exports: oracle provides [{Atom, Arity, Label}]. Verify the
+        // oracle rows and our exports() output are the same multiset:
+        // each oracle row consumes one matching our-row, so count
+        // equality plus membership cannot hide a duplicate.
         // -----------------------------------------------------------------
         let exports_term = get("exports").expect("oracle missing `exports` key");
         let oracle_exports = list_elements(&exports_term, "exports list");
@@ -219,6 +229,7 @@ fn beam_oracle_matches_our_decoder() {
             our_exports.len(),
             oracle_exports.len()
         );
+        let mut consumed_exports: Vec<bool> = vec![false; our_exports.len()];
         for triple_term in &oracle_exports {
             let t = match triple_term {
                 Term::Tuple(t) if t.len() == 3 => t,
@@ -227,17 +238,24 @@ fn beam_oracle_matches_our_decoder() {
             let name = as_atom_str(&t[0], "export name");
             let arity = as_u32(&t[1], "export arity");
             let label = as_u32(&t[2], "export label");
-            let found = our_exports
-                .iter()
-                .any(|e| e.name.as_str() == name && e.arity == arity && e.label == label);
+            let match_idx = our_exports.iter().enumerate().position(|(i, e)| {
+                !consumed_exports[i]
+                    && e.name.as_str() == name
+                    && e.arity == arity
+                    && e.label == label
+            });
             assert!(
-                found,
+                match_idx.is_some(),
                 "[{desc}] export ({name}, {arity}, label={label}) absent from our exports: {our_exports:?}"
             );
+            if let Some(i) = match_idx {
+                consumed_exports[i] = true;
+            }
         }
 
         // -----------------------------------------------------------------
-        // Imports: oracle provides [{Module, Function, Arity}]. Verify each.
+        // Imports: oracle provides [{Module, Function, Arity}]. Same
+        // multiset comparison as exports.
         // -----------------------------------------------------------------
         let imports_term = get("imports").expect("oracle missing `imports` key");
         let oracle_imports = list_elements(&imports_term, "imports list");
@@ -249,6 +267,7 @@ fn beam_oracle_matches_our_decoder() {
             our_imports.len(),
             oracle_imports.len()
         );
+        let mut consumed_imports: Vec<bool> = vec![false; our_imports.len()];
         for triple_term in &oracle_imports {
             let t = match triple_term {
                 Term::Tuple(t) if t.len() == 3 => t,
@@ -257,18 +276,24 @@ fn beam_oracle_matches_our_decoder() {
             let module = as_atom_str(&t[0], "import module");
             let func = as_atom_str(&t[1], "import function");
             let arity = as_u32(&t[2], "import arity");
-            let found = our_imports.iter().any(|i| {
-                i.module.as_str() == module && i.name.as_str() == func && i.arity == arity
+            let match_idx = our_imports.iter().enumerate().position(|(i, imp)| {
+                !consumed_imports[i]
+                    && imp.module.as_str() == module
+                    && imp.name.as_str() == func
+                    && imp.arity == arity
             });
             assert!(
-                found,
+                match_idx.is_some(),
                 "[{desc}] import ({module}:{func}/{arity}) absent from our imports: {our_imports:?}"
             );
+            if let Some(i) = match_idx {
+                consumed_imports[i] = true;
+            }
         }
 
         // -----------------------------------------------------------------
         // Locals: oracle provides [{Atom, Arity, Label}], same shape as
-        // exports. May be empty.
+        // exports. May be empty. Same multiset comparison as exports.
         // -----------------------------------------------------------------
         let locals_term = get("locals").expect("oracle missing `locals` key");
         let oracle_locals = list_elements(&locals_term, "locals list");
@@ -280,6 +305,7 @@ fn beam_oracle_matches_our_decoder() {
             our_locals.len(),
             oracle_locals.len()
         );
+        let mut consumed_locals: Vec<bool> = vec![false; our_locals.len()];
         for triple_term in &oracle_locals {
             let t = match triple_term {
                 Term::Tuple(t) if t.len() == 3 => t,
@@ -288,13 +314,19 @@ fn beam_oracle_matches_our_decoder() {
             let name = as_atom_str(&t[0], "local name");
             let arity = as_u32(&t[1], "local arity");
             let label = as_u32(&t[2], "local label");
-            let found = our_locals
-                .iter()
-                .any(|l| l.name.as_str() == name && l.arity == arity && l.label == label);
+            let match_idx = our_locals.iter().enumerate().position(|(i, l)| {
+                !consumed_locals[i]
+                    && l.name.as_str() == name
+                    && l.arity == arity
+                    && l.label == label
+            });
             assert!(
-                found,
+                match_idx.is_some(),
                 "[{desc}] local ({name}, {arity}, label={label}) absent from our locals"
             );
+            if let Some(i) = match_idx {
+                consumed_locals[i] = true;
+            }
         }
 
         // -----------------------------------------------------------------
@@ -302,7 +334,8 @@ fn beam_oracle_matches_our_decoder() {
         // binary_to_term so both sides hold the same ETF term (wire order,
         // not beam_lib's sorted/grouped normalisation). Compare directly.
         // The probe emits the atom `undefined` when the chunk is absent;
-        // our decoder returns None in that case, so skip the assertion.
+        // our decoder must then return None too -- an accessor that
+        // produces a value the oracle calls absent is a real divergence.
         // -----------------------------------------------------------------
         let attr_term = get("attributes").expect("oracle missing `attributes` key");
         if !matches!(&attr_term, Term::Atom(a) if a.as_str() == "undefined") {
@@ -313,6 +346,11 @@ fn beam_oracle_matches_our_decoder() {
             assert!(
                 terms_match_unordered_maps(&our_attr, &attr_term),
                 "[{desc}] attributes mismatch:\n ours: {our_attr:?}\n oracle: {attr_term:?}"
+            );
+        } else {
+            assert!(
+                parsed.attributes().is_none(),
+                "[{desc}] oracle has no attributes but our Attr accessor returned Some"
             );
         }
 
@@ -330,6 +368,11 @@ fn beam_oracle_matches_our_decoder() {
             assert!(
                 terms_match_unordered_maps(&our_cinf, &cinf_term),
                 "[{desc}] compile_info mismatch:\n ours: {our_cinf:?}\n oracle: {cinf_term:?}"
+            );
+        } else {
+            assert!(
+                parsed.compile_info().is_none(),
+                "[{desc}] oracle has no compile_info but our CInf accessor returned Some"
             );
         }
 
@@ -411,6 +454,9 @@ fn beam_oracle_matches_our_decoder() {
                 our_lits.len(),
                 oracle_lits.len()
             );
+            // The oracle ordinals must form a complete unique inventory of
+            // our literal table, not merely land in range individually.
+            let mut seen_lits = vec![false; our_lits.len()];
             for pair_term in &oracle_lits {
                 let pair = match pair_term {
                     Term::Tuple(t) if t.len() == 2 => t,
@@ -423,12 +469,22 @@ fn beam_oracle_matches_our_decoder() {
                     our_lits.len()
                 );
                 assert!(
+                    !seen_lits[idx],
+                    "[{desc}] oracle references literal index {idx} more than once"
+                );
+                seen_lits[idx] = true;
+                assert!(
                     terms_match_unordered_maps(&our_lits[idx], &pair[1]),
                     "[{desc}] literal[{idx}] mismatch:\n ours: {:?}\n oracle: {:?}",
                     our_lits[idx],
                     pair[1]
                 );
             }
+        } else {
+            assert!(
+                parsed.literals().is_none(),
+                "[{desc}] oracle has no literals but our LitT accessor returned Some"
+            );
         }
 
         // -----------------------------------------------------------------

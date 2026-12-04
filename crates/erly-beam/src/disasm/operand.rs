@@ -205,7 +205,18 @@ pub(crate) struct Cursor<'a> {
     atoms: &'a [Atom],
     literals: &'a [Term],
     types: TypeTable<'a>,
+    /// Current operand nesting depth, charged once per recursive
+    /// operand decode (`decode_operand`) and per nested-unsigned read
+    /// (`decode_nested_u`).
+    depth: u32,
 }
+
+/// Maximum operand nesting the decoder descends through. Compiler
+/// output nests operands at most a handful of levels (operand lists
+/// inside typed registers inside lists); anything past this bound is
+/// corrupt input whose only remaining effect would be unbounded
+/// recursion.
+const MAX_OPERAND_NESTING: u32 = 128;
 
 /// A borrowed executable debug operand. Lists expose their count so the
 /// record validator consumes each operand once without constructing an AST.
@@ -233,6 +244,7 @@ impl<'a> Cursor<'a> {
             atoms,
             literals,
             types,
+            depth: 0,
         }
     }
 
@@ -275,16 +287,21 @@ impl<'a> Cursor<'a> {
     /// Decode one operand. Mirrors `decode_arg`; `a`-tag and `z=4`
     /// resolve against the carried tables in this pass.
     pub(crate) fn decode_operand(&mut self) -> Result<Operand, DisasmError> {
+        self.depth += 1;
+        if self.depth > MAX_OPERAND_NESTING {
+            return Err(DisasmError::OperandNestingTooDeep { offset: self.pos });
+        }
         let start = self.pos;
         let b = self.next_byte()?;
         let tag = b & 0b111;
-        match tag {
+        let operand = match tag {
             7 => self.decode_z_tagged(b, start),
-            _ => {
-                let raw = self.decode_int(tag, b, start)?;
-                self.tag_to_operand(tag, raw, start)
-            }
-        }
+            _ => self
+                .decode_int(tag, b, start)
+                .and_then(|raw| self.tag_to_operand(tag, raw, start)),
+        };
+        self.depth -= 1;
+        operand
     }
 
     /// Read one ERTS debug argument using the same compact integer reader.
@@ -348,9 +365,9 @@ impl<'a> Cursor<'a> {
             return match tag {
                 0 => Ok(DebugOperand::U(value)),
                 2 if value == 0 => Ok(DebugOperand::Atom(None)),
-                2 => self
-                    .atoms
-                    .get(value as usize - 1)
+                2 => usize::try_from(value - 1)
+                    .ok()
+                    .and_then(|index| self.atoms.get(index))
                     .map(|atom| DebugOperand::Atom(Some(atom)))
                     .ok_or_else(bad),
                 3 | 4 if value < 1024 => Ok(DebugOperand::Register),
@@ -467,9 +484,7 @@ impl<'a> Cursor<'a> {
         let one_based = usize::try_from(index)
             .ok()
             .filter(|&i| i <= self.atoms.len())
-            .ok_or(DisasmError::AtomIndexOutOfRange {
-                index: index as u32,
-            })?;
+            .ok_or(DisasmError::AtomIndexOutOfRange { index })?;
         Ok(Operand::Atom(Some(self.atoms[one_based - 1].clone())))
     }
 
@@ -575,8 +590,8 @@ impl<'a> Cursor<'a> {
                 1 => AllocKind::Floats,
                 2 => AllocKind::Funs,
                 other => {
-                    return Err(DisasmError::InvalidExtendedTag {
-                        sub: u8::try_from(other).unwrap_or(u8::MAX),
+                    return Err(DisasmError::InvalidAllocKind {
+                        kind: other,
                         offset,
                     });
                 }
@@ -598,16 +613,24 @@ impl<'a> Cursor<'a> {
     /// `position` names what the value was going to be used for so the
     /// error points at that, not at the decoder.
     fn decode_nested_u(&mut self, position: &'static str) -> Result<u64, DisasmError> {
+        // Charge the shared nesting budget: this covers both the operand
+        // recursion above and the extended-integer length cycle here
+        // (`decode_int` n==7 re-enters this reader for its length).
+        self.depth += 1;
+        if self.depth > MAX_OPERAND_NESTING {
+            return Err(DisasmError::OperandNestingTooDeep { offset: self.pos });
+        }
         let start = self.pos;
         let b = self.next_byte()?;
         let tag = b & 0b111;
-        if tag != 0 {
-            return Err(DisasmError::InvalidExtendedTag {
-                sub: tag,
-                offset: start,
-            });
-        }
-        self.decode_int(0, b, start)?.into_u64(position, start)
+        let out = if tag != 0 {
+            Err(DisasmError::NestedTagMismatch { tag, offset: start })
+        } else {
+            self.decode_int(0, b, start)
+                .and_then(|raw| raw.into_u64(position, start))
+        };
+        self.depth -= 1;
+        out
     }
 
     /// Decode the integer magnitude that follows a tag byte. Mirrors
@@ -1304,6 +1327,63 @@ mod tests {
         assert!(matches!(
             c.decode_operand(),
             Err(DisasmError::LiteralIndexOutOfRange { index: 5 })
+        ));
+    }
+
+    #[test]
+    fn deeply_nested_lists_hit_the_descent_budget() {
+        // 200 one-element nested lists: each level costs one budget unit,
+        // so past MAX_OPERAND_NESTING the decoder reports the depth
+        // instead of recursing without bound.
+        let mut bytes = Vec::new();
+        for _ in 0..200 {
+            // z sub=1 (list) marker, then a nested-u count of 1.
+            bytes.extend_from_slice(&[0b0001_0_111, tag4(0, 1)]);
+        }
+        bytes.push(tag4(0, 0)); // innermost element
+        let mut c = cursor(&bytes, &[], &[]);
+        assert!(matches!(
+            c.decode_operand(),
+            Err(DisasmError::OperandNestingTooDeep { .. })
+        ));
+    }
+
+    #[test]
+    fn nested_u_with_a_nonzero_tag_names_the_nested_tag() {
+        // z sub=4 (literal) whose nested index byte carries tag `a` (2)
+        // instead of `u`: the error is a nested-tag mismatch, not an
+        // invalid extended z sub-type.
+        let bytes = [0b0100_0_111, tag4(2, 2)];
+        let mut c = cursor(&bytes, &[], &[]);
+        assert!(matches!(
+            c.decode_operand(),
+            Err(DisasmError::NestedTagMismatch { tag: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn alloc_list_unknown_kind_reports_the_kind() {
+        // z sub=3 (alloc list) with one entry of kind 5: the error
+        // carries the wire kind value, not a saturated u8 recast.
+        let bytes = [0b0011_0_111, tag4(0, 1), tag4(0, 5), tag4(0, 1)];
+        let mut c = cursor(&bytes, &[], &[]);
+        assert!(matches!(
+            c.decode_operand(),
+            Err(DisasmError::InvalidAllocKind { kind: 5, .. })
+        ));
+    }
+
+    #[test]
+    fn extended_integer_length_cycle_is_budget_bounded() {
+        // A chain of `n == 7` extended-integer length forms (each byte
+        // 0b11111_000) re-enters decode_nested_u once per byte; the
+        // shared budget bounds the cycle.
+        let mut bytes = vec![0b111_11_000; 200];
+        bytes.push(tag4(0, 0));
+        let mut c = cursor(&bytes, &[], &[]);
+        assert!(matches!(
+            c.decode_operand(),
+            Err(DisasmError::OperandNestingTooDeep { .. })
         ));
     }
 }

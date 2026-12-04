@@ -23,8 +23,8 @@ pub(crate) struct FunctionTable<'a> {
     pub(crate) lambdas: &'a [Lambda],
     pub(crate) lines: Option<&'a LineTable>,
     /// The implicit filename for [`LineFile::Source`] entries (wire index 0).
-    /// Tooling uses the CInf source projection or an empty string; executable
-    /// decoding uses ERTS's module name plus `.erl`.
+    /// Tooling uses the basenamed CInf source projection or an empty string;
+    /// executable decoding uses ERTS's module name plus `.erl`.
     pub(crate) source: &'a Arc<str>,
     pub(crate) line_files: &'a [Arc<str>],
 }
@@ -45,15 +45,25 @@ pub(crate) fn decode_funt(beam: &ParsedBeam, module: &Atom) -> Result<Vec<Lambda
             what: "chunk shorter than the 4-byte count word",
         });
     }
-    let count = be_u32(data, 0) as usize;
+    let count = be_u32(data, 0);
     let body = &data[4..];
-    // Each entry is six 32-bit words = 24 bytes.
+    // Each entry is six 32-bit words = 24 bytes. The required body
+    // length is computed at the wire width so a narrow `usize` target
+    // cannot wrap the product; trailing complete rows beyond the count
+    // are unread, matching OTP's reader, which walks exactly `Count`
+    // rows.
     const ENTRY: usize = 24;
-    if body.len() != count * ENTRY {
+    let Some(needed) = u64::from(count).checked_mul(ENTRY as u64) else {
+        return Err(DisasmError::MalformedFunT {
+            what: "body length is not Count * 24 bytes",
+        });
+    };
+    if usize::try_from(needed).map_or(true, |needed| body.len() < needed) {
         return Err(DisasmError::MalformedFunT {
             what: "body length is not Count * 24 bytes",
         });
     }
+    let count = count as usize;
     let atoms = beam.atoms();
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
@@ -305,7 +315,8 @@ fn resolve_location(
         return None;
     }
     let table = lines?;
-    let entry = table.entries.get((index - 1) as usize)?;
+    let row = usize::try_from(index - 1).ok()?;
+    let entry = table.entries.get(row)?;
     let file = match &entry.file {
         LineFile::Source => Arc::clone(source),
         LineFile::Named(i) => Arc::clone(line_files.get(*i as usize)?),
@@ -335,12 +346,16 @@ fn slice_strt(strt: &[u8], offset: u64, len: u64) -> Result<Vec<u8>, DisasmError
 /// 1-based atom lookup mirroring `lookup(I, Atoms)`.
 fn atom_at(atoms: &[Atom], index: u32) -> Result<Atom, DisasmError> {
     if index == 0 {
-        return Err(DisasmError::AtomIndexOutOfRange { index });
+        return Err(DisasmError::AtomIndexOutOfRange {
+            index: u64::from(index),
+        });
     }
     atoms
         .get((index - 1) as usize)
         .cloned()
-        .ok_or(DisasmError::AtomIndexOutOfRange { index })
+        .ok_or(DisasmError::AtomIndexOutOfRange {
+            index: u64::from(index),
+        })
 }
 
 fn be_u32(bytes: &[u8], offset: usize) -> u32 {

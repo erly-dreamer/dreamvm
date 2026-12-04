@@ -758,3 +758,74 @@ fn string_range_error_display_renders_wide_offset_and_length() {
         "unexpected diagnostic text: {text}"
     );
 }
+
+/// Hand-build a minimal executable-shaped BEAM: two atoms, a 20-byte
+/// `Code` header declaring two labels, empty `ExpT`/`ImpT` index tables,
+/// and the supplied `FunT` payload.
+fn executable_beam_with_funt(funt_payload: &[u8]) -> Vec<u8> {
+    fn push_chunk(out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        let pad = (4 - payload.len() % 4) % 4;
+        out.extend(std::iter::repeat_n(0u8, pad));
+    }
+    let mut atu8 = Vec::new();
+    atu8.extend_from_slice(&2u32.to_be_bytes());
+    for name in ["mymod", "other"] {
+        atu8.push(name.len() as u8);
+        atu8.extend_from_slice(name.as_bytes());
+    }
+    let mut code = Vec::new();
+    code.extend_from_slice(&16u32.to_be_bytes()); // SubSize
+    code.extend_from_slice(&0u32.to_be_bytes()); // InstructionSet
+    code.extend_from_slice(&181u32.to_be_bytes()); // OpcodeMax
+    code.extend_from_slice(&2u32.to_be_bytes()); // LabelCount
+    code.extend_from_slice(&0u32.to_be_bytes()); // FunctionCount
+    let mut empty_index = Vec::new();
+    empty_index.extend_from_slice(&0u32.to_be_bytes());
+
+    let mut out = Vec::new();
+    push_chunk(&mut out, b"AtU8", &atu8);
+    push_chunk(&mut out, b"Code", &code);
+    push_chunk(&mut out, b"ExpT", &empty_index);
+    push_chunk(&mut out, b"ImpT", &empty_index);
+    push_chunk(&mut out, b"StrT", &[]);
+    push_chunk(&mut out, b"FunT", funt_payload);
+    let form_size = (4 + out.len()) as u32;
+    let mut beam = Vec::new();
+    beam.extend_from_slice(b"FOR1");
+    beam.extend_from_slice(&form_size.to_be_bytes());
+    beam.extend_from_slice(b"BEAM");
+    beam.extend_from_slice(&out);
+    beam
+}
+
+#[test]
+fn executable_funt_zero_name_index_is_rejected_structurally() {
+    use erly_beam::disasm::validate_executable_structure;
+
+    // One 24-byte lambda row: [NameIdx, Arity, Label, Index, NumFree, OldUniq].
+    // Name index 0 is the reserved nil slot; the resolve pass's atom
+    // lookup rejects it, so the structural gate must reject it too --
+    // not defer the failure to a later phase.
+    let mut funt = Vec::new();
+    funt.extend_from_slice(&1u32.to_be_bytes());
+    for word in [0u32, 0, 1, 0, 0, 0] {
+        funt.extend_from_slice(&word.to_be_bytes());
+    }
+    let bytes = executable_beam_with_funt(&funt);
+    let beam = ParsedBeam::parse(&bytes).expect("parses");
+    let error = validate_executable_structure(&beam, &[])
+        .expect_err("name index 0 must fail structural validation");
+    assert!(
+        matches!(error, DisasmError::MalformedFunT { .. }),
+        "{error:?}"
+    );
+
+    // The same row naming atom 1 validates cleanly.
+    funt[4..8].copy_from_slice(&1u32.to_be_bytes());
+    let bytes = executable_beam_with_funt(&funt);
+    let beam = ParsedBeam::parse(&bytes).expect("parses");
+    validate_executable_structure(&beam, &[]).expect("name index 1 validates");
+}
