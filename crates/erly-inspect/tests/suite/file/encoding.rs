@@ -12,16 +12,21 @@ use erly_inspect::file::{
 
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
-        Term::List { elements, .. } => elements.as_slice(),
+        // A proper list is required: an improper tail would mean the
+        // encoded argument is not the complete term the predicates claim
+        // to check.
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.as_slice(),
         Term::Nil => &[],
-        _ => panic!("expected list, got {t:?}"),
+        other => panic!("expected proper list, got {other:?}"),
     }
 }
 
 fn charlist_to_str(t: &Term) -> String {
     match t {
         Term::Nil => String::new(),
-        Term::List { elements, .. } => elements
+        // A charlist must be properly terminated; an improper tail means
+        // the encoded filename is not the complete term under test.
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements
             .iter()
             .map(|e| match e {
                 Term::Integer(n) => char::from_u32(*n as u32).expect("valid codepoint"),
@@ -29,7 +34,7 @@ fn charlist_to_str(t: &Term) -> String {
                 other => panic!("expected integer in charlist, got {other:?}"),
             })
             .collect(),
-        other => panic!("expected charlist, got {other:?}"),
+        other => panic!("expected proper charlist, got {other:?}"),
     }
 }
 
