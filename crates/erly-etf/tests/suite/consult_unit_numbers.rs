@@ -424,7 +424,7 @@ fn integer_above_i128_max_is_bigint() {
 fn integer_far_above_i128_is_bigint() {
     // 10^40 has 133 bits, well beyond i128. The magnitude must spell the
     // parsed decimal exactly, checked against num-bigint rather than the
-    // crate's own printer.
+    // crate's own printer, and the printer must round-trip the value.
     let t = parse_term(b"10000000000000000000000000000000000000000.").unwrap();
     assert!(matches!(t, Term::BigInt(_)), "expected BigInt, got {t:?}");
     if let Term::BigInt(b) = &t {
@@ -434,12 +434,16 @@ fn integer_far_above_i128_is_bigint() {
                 .expect("reference value parses");
         assert_eq!(b.digits, expected.to_bytes_le().1);
     }
+    let printed = print_term(&t);
+    let reparsed = parse_term(format!("{printed}.").as_bytes()).expect("round-trip failed");
+    assert_eq!(reparsed, t, "round-trip mismatch: printed={printed}");
 }
 
 #[test]
 fn integer_below_i128_min_is_bigint() {
     // -(2^127) - 1 is below i128::MIN; must parse as a negative BigInt
-    // whose magnitude spells the decimal exactly.
+    // whose magnitude spells the decimal exactly, and the printer must
+    // round-trip the value.
     let t = parse_term(b"-170141183460469231731687303715884105729.").unwrap();
     assert!(matches!(t, Term::BigInt(_)), "expected BigInt, got {t:?}");
     if let Term::BigInt(b) = &t {
@@ -449,13 +453,15 @@ fn integer_below_i128_min_is_bigint() {
                 .expect("reference magnitude parses");
         assert_eq!(b.digits, expected.to_bytes_le().1);
     }
+    let printed = print_term(&t);
+    let reparsed = parse_term(format!("{printed}.").as_bytes()).expect("round-trip failed");
+    assert_eq!(reparsed, t, "round-trip mismatch: printed={printed}");
 }
 
 #[test]
 fn print_term_negative_zero_bigint_prints_without_sign() {
-    // A negative sign over all-zero digits prints as untyped zero in both
-    // the decimal route and the 17-digit shape that takes the hex
-    // fallback; insignificant high zero digits are trimmed there.
+    // A negative sign over all-zero digits prints as untyped zero in the
+    // decimal route and in padded shapes.
     let t = Term::BigInt(BigInt {
         sign: Sign::Negative,
         digits: vec![0],
@@ -466,15 +472,25 @@ fn print_term_negative_zero_bigint_prints_without_sign() {
         digits: vec![0; 17],
     });
     assert_eq!(print_term(&padded), "0");
-    // A nonzero magnitude past u128 keeps its sign through the hex
-    // fallback, with high zero digits trimmed.
+    // A nonzero magnitude on padded storage prints its true decimal
+    // value: the high zero digits are trimmed before the route choice,
+    // so a value within u128 never takes the hex fallback.
     let mut high_zeros = vec![1u8];
     high_zeros.resize(17, 0);
-    let huge = Term::BigInt(BigInt {
+    let padded_nonzero = Term::BigInt(BigInt {
         sign: Sign::Negative,
         digits: high_zeros,
     });
-    assert_eq!(print_term(&huge), "-16#01");
+    assert_eq!(print_term(&padded_nonzero), "-1");
+    // Only a genuinely wide magnitude takes the hex fallback, with its
+    // sign and no insignificant leading digits.
+    let wide = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![0xFF; 17],
+    });
+    let mut expected = String::from("-16#");
+    expected.push_str(&"FF".repeat(17));
+    assert_eq!(print_term(&wide), expected);
 }
 
 #[test]

@@ -165,58 +165,44 @@ fn write_atom(name: &str, out: &mut String) {
 }
 
 fn write_bigint(b: &BigInt, out: &mut String) {
-    // Reconstruct the decimal value from little-endian base-256 digits.
-    // u128 holds up to 2^128 - 1; the parser's i128 range covers magnitudes
-    // up to 2^127 (i128::MIN), so 17+ bytes is the true overflow threshold.
-    let mut mag: u128 = 0;
-    let mut shift = 0u32;
-    let mut overflowed = false;
-    for (i, &d) in b.digits.iter().enumerate() {
-        if i >= 16 {
-            // 17th byte -> beyond u128 range.
-            overflowed = true;
-            break;
-        }
-        match (d as u128).checked_shl(shift) {
-            Some(contribution) => match mag.checked_add(contribution) {
-                Some(v) => mag = v,
-                None => {
-                    overflowed = true;
-                    break;
-                }
-            },
-            None => {
-                overflowed = true;
-                break;
-            }
-        }
-        shift += 8;
-    }
-    // Zero magnitude carries no sign, whatever the digit storage looks
-    // like: `-0` would parse back as an untyped zero with a misleading
-    // leading minus.
-    if b.digits.iter().all(|&d| d == 0) {
+    // Trim insignificant high zero digits before choosing the route: the
+    // decimal route then covers every value within u128 regardless of
+    // padded digit storage, and the hex fallback only sees genuinely
+    // wide magnitudes. Zero magnitudes carry no sign, whatever their
+    // digit storage looks like: `-0` would parse back as an untyped
+    // zero with a misleading leading minus.
+    let end = b
+        .digits
+        .iter()
+        .rposition(|&d| d != 0)
+        .map_or(0, |last| last + 1);
+    let digits = &b.digits[..end];
+    if digits.is_empty() {
         out.push('0');
         return;
     }
     if matches!(b.sign, Sign::Negative) {
         out.push('-');
     }
-    if overflowed {
-        // Fallback: emit hex-encoded digits for bignums beyond u128 range.
-        // These cannot round-trip through the decimal parser, but they are
-        // outside the i128 value space this crate models, so the fallback
-        // is acceptable (the BigInt was constructed externally). Zero
-        // magnitudes returned above, so the hex form is nonzero.
-        let significant = match b.digits.iter().rposition(|&d| d != 0) {
-            Some(last) => &b.digits[..=last],
-            None => unreachable!("all-zero digits returned above"),
-        };
+    if digits.len() > 16 {
+        // Beyond u128: emit hex-encoded digits. These cannot round-trip
+        // through the decimal parser, but they are outside the i128
+        // value space this crate models, so the fallback is acceptable
+        // (the BigInt was constructed externally). The high zero trim
+        // above keeps the leading hex byte significant.
         out.push_str("16#");
-        for d in significant.iter().rev() {
+        for d in digits.iter().rev() {
             let _ = write!(out, "{d:02X}");
         }
     } else {
+        // Sixteen bytes exactly fill a u128; the shift below cannot
+        // overflow for a trimmed magnitude of this width.
+        let mut mag: u128 = 0;
+        let mut shift = 0u32;
+        for &d in digits {
+            mag |= (d as u128) << shift;
+            shift += 8;
+        }
         let _ = write!(out, "{mag}");
     }
 }
