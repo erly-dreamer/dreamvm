@@ -160,9 +160,9 @@ pub use session::{SessionPoll, StopReason, TraceClient, TraceSession, TraceSumma
 pub mod _recipe_internals {
     pub use crate::trace::blocking::limits::{LimitDecision, LimitTracker};
     pub use crate::trace::blocking::recipe::{
-        RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes,
-        encode_session_destroy_call, encode_trace_port_control_call, encode_trace_port_spec_call,
-        encode_tracer_call,
+        RpcEnvelope, accepts_saved_entries, encode_receive_match_spec_call,
+        encode_recipe_envelopes, encode_session_destroy_call, encode_trace_port_control_call,
+        encode_trace_port_spec_call, encode_tracer_call, is_zero_arg_fun,
     };
 }
 

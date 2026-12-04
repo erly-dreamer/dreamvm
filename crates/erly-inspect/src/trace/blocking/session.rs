@@ -17,9 +17,9 @@ use crate::deps::erly_erldist_blocking::Adapter;
 use crate::trace::blocking::error::TraceClientError;
 use crate::trace::blocking::limits::{LimitDecision, LimitTracker};
 use crate::trace::blocking::recipe::{
-    Recipe, RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes,
-    encode_session_destroy_call, encode_trace_port_control_call, encode_trace_port_spec_call,
-    encode_tracer_call,
+    Recipe, RpcEnvelope, accepts_saved_entries, encode_receive_match_spec_call,
+    encode_recipe_envelopes, encode_session_destroy_call, encode_trace_port_control_call,
+    encode_trace_port_spec_call, encode_tracer_call, is_zero_arg_fun,
 };
 
 type TraceStream = BufReader<TcpStream>;
@@ -213,12 +213,12 @@ impl<A: Adapter> TraceClient<A> {
                 reason: Box::new(reason),
             });
         }
-        // The spec-fun reply must be a fun term (`dbg:trace_port/2`'s
-        // documented result is `fun(() -> port())`). Anything else would
-        // be forwarded as the fun argument to `dbg:tracer/2` below and
-        // surface as a confusing `dbg:tracer` failure, so classify it
-        // against the call that produced it.
-        if !is_fun(&port_fun) {
+        // The spec-fun reply must be a zero-argument fun term (the
+        // remote tracer calls the factory with no arguments). Anything
+        // else would be forwarded as the fun argument to `dbg:tracer/2`
+        // below and surface as a confusing `dbg:tracer` failure, so
+        // classify it against the call that produced it.
+        if !is_zero_arg_fun(&port_fun) {
             return Err(TraceClientError::UnexpectedReply {
                 call: "dbg:trace_port",
                 term: Box::new(port_fun),
@@ -695,8 +695,10 @@ fn drive_pending<A: Adapter>(
 /// `dbg:p` setup call.
 ///
 /// A successful call returns `{ok, MatchDescList}` where each item is
-/// a `{matched, Node, Count}` tuple (or a `{saved, Id}` pattern id).
-/// A per-node failure is a `{matched, Node, 0, Else}` 4-tuple; a
+/// a `{matched, Node, Count}` tuple; pattern-setup replies
+/// (`dbg:tp` / `dbg:tpl` / `dbg:tpe`) may also carry a `{saved, Id}`
+/// entry, which the process-flag reply (`dbg:p`) never does. A
+/// per-node failure is a `{matched, Node, 0, Else}` 4-tuple; a
 /// remote error reply is a 2-tuple `{error, Reason}`. Any other shape
 /// is unexpected.
 fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceClientError> {
@@ -749,7 +751,8 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceClien
                             Term::Tuple(t)
                                 if t.len() == 2
                                     && atom_eq(&t[0], "saved")
-                                    && is_pattern_id(&t[1]) => {}
+                                    && is_pattern_id(&t[1])
+                                    && accepts_saved_entries(label) => {}
                             _ => {
                                 return Err(TraceClientError::UnexpectedReply {
                                     call: label,
@@ -904,12 +907,6 @@ fn atom_eq(t: &Term, name: &str) -> bool {
 
 fn is_pid(t: &Term) -> bool {
     matches!(t, Term::Pid(_))
-}
-
-/// Whether `t` is a fun term (`EXPORT_EXT` external fun or `NEW_FUN_EXT`
-/// compiled closure), the documented shape of `dbg:trace_port/2`'s result.
-fn is_fun(t: &Term) -> bool {
-    matches!(t, Term::Export(_) | Term::NewFun(_))
 }
 
 #[cfg(test)]
@@ -1395,9 +1392,8 @@ mod tests {
         assert!(check_setup_reply("dbg:tp", &reply).is_ok());
     }
 
-    #[test]
-    fn check_setup_reply_accepts_saved_pattern() {
-        let reply = Term::Tuple(vec![
+    fn saved_entry_reply() -> Term {
+        Term::Tuple(vec![
             Term::Atom(Atom::known("ok")),
             Term::List {
                 elements: vec![Term::Tuple(vec![
@@ -1406,9 +1402,25 @@ mod tests {
                 ])],
                 tail: Box::new(Term::Nil),
             },
-        ]);
+        ])
+    }
 
-        assert!(check_setup_reply("dbg:tp", &reply).is_ok());
+    #[test]
+    fn check_setup_reply_accepts_saved_pattern() {
+        assert!(check_setup_reply("dbg:tp", &saved_entry_reply()).is_ok());
+        assert!(check_setup_reply("dbg:tpl", &saved_entry_reply()).is_ok());
+        assert!(check_setup_reply("dbg:tpe", &saved_entry_reply()).is_ok());
+    }
+
+    #[test]
+    fn check_setup_reply_rejects_saved_entry_for_process_flags() {
+        // OTP reserves `{saved, Id}` for pattern setup; the dbg:p
+        // process-flag reply lists matched entries only.
+        let err = check_setup_reply("dbg:p", &saved_entry_reply()).unwrap_err();
+        assert!(
+            matches!(err, TraceClientError::UnexpectedReply { call: "dbg:p", .. }),
+            "expected UnexpectedReply for a saved entry on dbg:p, got {err:?}"
+        );
     }
 
     #[test]
@@ -1610,6 +1622,38 @@ mod tests {
                 }
             ),
             "expected UnexpectedReply for a non-fun trace_port reply, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn trace_port_spec_reply_arity_one_fun_is_rejected() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        // The remote tracer calls the factory with zero arguments, so an
+        // arity-1 fun cannot be the factory result and must not reach
+        // dbg:tracer.
+        let (adapter, _sent) = MockAdapter::new(vec![Term::Export(erly_etf::Export {
+            module: Atom::known("dbg"),
+            function: Atom::known("trace_port_ip"),
+            arity: 1,
+        })]);
+        let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let recipe = Recipe {
+            patterns: vec![],
+            processes: crate::trace::blocking::ProcessSelector::All,
+            flags: crate::trace::blocking::ProcessFlags::default(),
+            limits: crate::trace::blocking::Limits::default(),
+        };
+        let err = live.trace(&recipe).err().expect("expected error");
+        assert!(
+            matches!(
+                err,
+                TraceClientError::UnexpectedReply {
+                    call: "dbg:trace_port",
+                    ..
+                }
+            ),
+            "expected UnexpectedReply for an arity-1 factory fun, got {err:?}"
         );
     }
 

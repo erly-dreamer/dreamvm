@@ -633,7 +633,7 @@ fn match_spec_with_body(body: Vec<Term>) -> Term {
 ///
 /// List members are forwarded verbatim; their match-spec semantics are
 /// validated by the peer (`dbg:tp/4` rejects malformed clauses with
-/// `{error, _}`, which surfaces as `TracePatternRefused`). Only the local
+/// `{error, Reasons}`, which surfaces as `RemoteRefused`). Only the local
 /// carrier shape is checked here.
 ///
 /// `Term::Nil` (the empty list `[]`) is explicitly rejected: an empty match
@@ -651,6 +651,27 @@ fn is_valid_match_spec_arg(t: &Term) -> bool {
         Term::List { elements, tail } => matches!(tail.as_ref(), Term::Nil) && !elements.is_empty(),
         _ => false,
     }
+}
+
+/// Whether `t` is a zero-argument fun term (`EXPORT_EXT` or `NEW_FUN_EXT`
+/// with arity 0), the documented shape of `dbg:trace_port/2`'s result.
+/// The remote tracer invokes the factory with no arguments to open the
+/// trace-ip-driver port (`lib/runtime_tools/src/dbg.erl`, `trace_port/2`
+/// and `tracer/2`), so a fun of any other arity cannot be the factory.
+pub fn is_zero_arg_fun(t: &Term) -> bool {
+    match t {
+        Term::Export(fun) => fun.arity == 0,
+        Term::NewFun(fun) => fun.arity == 0,
+        _ => false,
+    }
+}
+
+/// Whether `label` names a pattern-setup call whose `{ok, ...}` list may
+/// carry `{saved, Id}` entries. OTP reserves `saved` for pattern setup
+/// (`lib/runtime_tools/src/dbg.erl` pattern save/restore paths); the
+/// `dbg:p` process-flag reply lists `{matched, _}` entries only.
+pub fn accepts_saved_entries(label: &str) -> bool {
+    label != "dbg:p"
 }
 
 /// Build a small atom term from a statically-known string.

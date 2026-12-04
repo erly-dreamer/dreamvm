@@ -144,19 +144,24 @@ impl TraceReader {
         }
 
         // The channel is closed: the reader task has dropped its sender.
-        // Join the task in place. The handle stays owned by `self` across
-        // cancellation, so a dropped await cannot lose the sole join
-        // handle (a taken-and-dropped `JoinHandle` detaches the worker
-        // and would panic the next call on the emptied field). The
-        // handle is `Unpin`, so it is polled through a pinned mutable
-        // reference; a completed handle keeps returning its stored
-        // result, keeping the abnormal-close outcome stable across
-        // repeated calls.
-        let task = self
-            .task
-            .as_mut()
-            .expect("trace reader task is only awaited after its channel closes");
-        match std::future::poll_fn(|cx| std::pin::Pin::new(&mut *task).poll(cx)).await {
+        // Poll the join handle in place so a cancelled await cannot lose
+        // the sole handle (a taken-and-dropped `JoinHandle` detaches the
+        // worker and would panic the next call on the emptied field).
+        // Await it exactly once: a completed `JoinHandle` panics if
+        // polled again, so the finished handle is removed before the
+        // error surfaces. `next_event` treats this outcome as terminal
+        // (it marks the session stopped and returns the error), so no
+        // later call re-enters the join.
+        let joined = std::future::poll_fn(|cx| {
+            let task = self
+                .task
+                .as_mut()
+                .expect("trace reader task is only awaited after its channel closes");
+            std::pin::Pin::new(task).poll(cx)
+        })
+        .await;
+        self.task = None;
+        match joined {
             Ok(()) => Err(TraceTokioClientError::TraceStream(TracerError::Io(
                 std::io::Error::other("trace reader exited without a terminal message"),
             ))),
@@ -325,12 +330,12 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
                 reason: Box::new(reason),
             });
         }
-        // The spec-fun reply must be a fun term (`dbg:trace_port/2`'s
-        // documented result is `fun(() -> port())`). Anything else would
-        // be forwarded as the fun argument to `dbg:tracer/2` below and
-        // surface as a confusing `dbg:tracer` failure, so classify it
-        // against the call that produced it.
-        if !is_fun(&port_fun) {
+        // The spec-fun reply must be a zero-argument fun term (the
+        // remote tracer calls the factory with no arguments). Anything
+        // else would be forwarded as the fun argument to `dbg:tracer/2`
+        // below and surface as a confusing `dbg:tracer` failure, so
+        // classify it against the call that produced it.
+        if !recipe::is_zero_arg_fun(&port_fun) {
             return Err(TraceTokioClientError::UnexpectedReply {
                 call: "dbg:trace_port",
                 term: Box::new(port_fun),
@@ -723,7 +728,8 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceTokio
                             Term::Tuple(t)
                                 if t.len() == 2
                                     && atom_eq(&t[0], "saved")
-                                    && is_pattern_id(&t[1]) => {}
+                                    && is_pattern_id(&t[1])
+                                    && recipe::accepts_saved_entries(label) => {}
                             _ => {
                                 return Err(TraceTokioClientError::UnexpectedReply {
                                     call: label,
@@ -869,12 +875,6 @@ fn atom_eq(t: &Term, name: &str) -> bool {
 
 fn is_pid(t: &Term) -> bool {
     matches!(t, Term::Pid(_))
-}
-
-/// Whether `t` is a fun term (`EXPORT_EXT` external fun or `NEW_FUN_EXT`
-/// compiled closure), the documented shape of `dbg:trace_port/2`'s result.
-fn is_fun(t: &Term) -> bool {
-    matches!(t, Term::Export(_) | Term::NewFun(_))
 }
 
 #[cfg(test)]
@@ -1376,6 +1376,63 @@ mod tests {
         ]);
 
         assert!(check_setup_reply("dbg:tp", &reply).is_ok());
+    }
+
+    #[test]
+    fn check_setup_reply_rejects_saved_entry_for_process_flags() {
+        // OTP reserves `{saved, Id}` for pattern setup; the dbg:p
+        // process-flag reply lists matched entries only.
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(Atom::known("saved")),
+                    Term::SmallInteger(1),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        let err = check_setup_reply("dbg:p", &reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceTokioClientError::UnexpectedReply { call: "dbg:p", .. }
+            ),
+            "expected UnexpectedReply for a saved entry on dbg:p, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_port_spec_reply_arity_one_fun_is_rejected() {
+        use dreamvm_test_support::otp_harness::mock::mock_rpc;
+        use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
+
+        // The remote tracer calls the factory with zero arguments, so an
+        // arity-1 fun cannot be the factory result and must not reach
+        // dbg:tracer.
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![Term::Export(erly_etf::Export {
+            module: Atom::known("dbg"),
+            function: Atom::known("trace_port_ip"),
+            arity: 1,
+        })]);
+        let mut live = TraceTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let recipe_cfg = crate::trace::blocking::Recipe {
+            patterns: vec![],
+            processes: crate::trace::blocking::ProcessSelector::All,
+            flags: crate::trace::blocking::ProcessFlags::default(),
+            limits: crate::trace::blocking::Limits::default(),
+        };
+        let err = live.trace(&recipe_cfg).await.err().expect("expected error");
+        assert!(
+            matches!(
+                err,
+                TraceTokioClientError::UnexpectedReply {
+                    call: "dbg:trace_port",
+                    ..
+                }
+            ),
+            "expected UnexpectedReply for an arity-1 factory fun, got {err:?}"
+        );
     }
 
     #[test]
