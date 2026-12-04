@@ -13,12 +13,15 @@ use dreamvm_core_actor::kernel::{
 };
 use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
 use dreamvm_core_heap::etf_wire::{
-    DetachedEtfSlab, EtfContext, EtfDecodeErr, VmIdentity, decode_etf_v131_to_detached,
-    encode_etf_v131,
+    DetachedEtfSlab, EXT_KIND_PID, EtfContext, EtfDecodeErr, VmIdentity,
+    decode_etf_v131_to_detached, encode_etf_v131,
 };
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, OriginAlloc, Processes};
-use dreamvm_core_heap::region::RegionOwner;
-use dreamvm_core_word::{AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, NodeIdentityTable, RawWord};
+use dreamvm_core_heap::region::{RegionOwner, TurnRead};
+use dreamvm_core_word::{
+    AtomTable, HDR_EXTERNAL_ID, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable,
+    RawWord,
+};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_dist::{DFlag, DFlags, NodeDownReason};
 
@@ -31,6 +34,22 @@ impl AsyncActorBody for NoopBody {
 
 fn make_actor(pid: RawWord) -> Actor {
     Actor::new_rust_async(pid, Box::new(NoopBody), 512, 256)
+}
+
+/// Asserts `word` is a 2-word external PID boxed term and returns its
+/// `(node_slot, packed_id_serial)` so callers can compare full identities.
+fn assert_external_pid(read: &TurnRead<'_, '_>, word: RawWord) -> (u32, u64) {
+    let tail = read.space_slice(word.0);
+    let idx = word.ptr_index();
+    let hdr = HeaderWord(tail[idx].0);
+    assert_eq!(
+        hdr.subtag_raw(),
+        HDR_EXTERNAL_ID,
+        "expected an external identity header"
+    );
+    assert_eq!(hdr.flags(), EXT_KIND_PID, "expected the PID kind");
+    let slot = u32::try_from(hdr.payload()).expect("node slot fits u32");
+    (slot, tail[idx + 1].0)
 }
 
 fn drain_actor_signals(
@@ -64,10 +83,7 @@ fn discover_otp() -> Option<OtpInstallation> {
 }
 
 #[test]
-fn two_node_fragmented_256kib_send_monitor_and_nodedown_zero_leak() {
-    // Capture `OriginAlloc` baseline (note: if running with other tests in parallel, verify
-    // local actor + slab drop restores exact local bytes; we also check `BinBacking` and
-    // `ProcessSlab` invariants directly).
+fn two_node_fragmented_256kib_send_monitor_and_nodedown() {
     let atoms_a = AtomTable::with_bootstrap();
     let nodes_a = NodeIdentityTable::new();
     let dir_a = PidSlotDirectory::new(
@@ -300,6 +316,30 @@ fn two_node_fragmented_256kib_send_monitor_and_nodedown_zero_leak() {
                     .as_deref(),
                 Some("DOWN")
             );
+            // `{DOWN, Ref, process, Pid, Reason}`: the ref is the monitor
+            // this fixture registered, the object is exactly the monitored
+            // remote pid.
+            let ref_w = read.tuple_element_1based(bw, 2).unwrap().raw();
+            let ref_tail = read.space_slice(ref_w.0);
+            let ref_idx = ref_w.ptr_index();
+            assert_eq!(ref_tail[ref_idx].0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
+            assert_eq!(ref_tail[ref_idx + 1].0, mon_ref);
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 3)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("process")
+            );
+            let (obj_slot, obj_packed) =
+                assert_external_pid(read, read.tuple_element_1based(bw, 4).unwrap().raw());
+            assert_eq!(obj_slot, peer_a_to_b.peer_slot.0);
+            assert_eq!(obj_packed, (u64::from(serial_b1) << 32) | u64::from(lid_b1));
             assert_eq!(
                 atoms_a
                     .resolve(
@@ -340,6 +380,11 @@ fn two_node_fragmented_256kib_send_monitor_and_nodedown_zero_leak() {
                     .as_deref(),
                 Some("EXIT")
             );
+            // The exiting sender is exactly the linked remote pid.
+            let (from_slot, from_packed) =
+                assert_external_pid(read, read.tuple_element_1based(bw, 2).unwrap().raw());
+            assert_eq!(from_slot, peer_a_to_b.peer_slot.0);
+            assert_eq!(from_packed, remote_b1.id_serial);
             assert_eq!(
                 atoms_a
                     .resolve(
@@ -355,12 +400,13 @@ fn two_node_fragmented_256kib_send_monitor_and_nodedown_zero_leak() {
         })
         .unwrap();
 
-    // Verify dropping actors, heaps, and slabs releases all `OriginAlloc` memory cleanly!
+    // Dropping the actors, heaps, and slabs exercises their `OriginAlloc`
+    // drop paths (a double free would trip here); live-bytes leak accounting
+    // has its dedicated `detached_slab_origin_alloc_zero_byte_leak_check`.
     drop(actor_a1);
     drop(actor_a2);
     drop(actor_b1);
     drop(owner_a);
-    let _ = (Processes::live_bytes(), Binary::live_bytes());
 }
 
 #[test]
@@ -641,12 +687,20 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
                     .as_deref(),
                 Some("ok")
             );
-            let spawned_pid_w = read.tuple_element_1based(bw, 4).unwrap().raw();
-            let tail = read.space_slice(spawned_pid_w.0);
-            assert_eq!(
-                tail[spawned_pid_w.ptr_index()].0 & HDR_SUBTAG_MASK,
-                HDR_EXTERNAL_ID
-            );
+            // The correlation ref in the tuple is the request ref this
+            // fixture allocated.
+            let req_ref_w = read.tuple_element_1based(bw, 2).unwrap().raw();
+            let req_ref_tail = read.space_slice(req_ref_w.0);
+            let req_ref_idx = req_ref_w.ptr_index();
+            assert_eq!(req_ref_tail[req_ref_idx].0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
+            assert_eq!(req_ref_tail[req_ref_idx + 1].0, req_ref_id);
+            // The spawned pid is exactly `pid_b` seen from node A's slot for
+            // node B.
+            let (_, gen_b, lid_b) = pid_b.as_pid().unwrap();
+            let (pid_slot, pid_packed) =
+                assert_external_pid(read, read.tuple_element_1based(bw, 4).unwrap().raw());
+            assert_eq!(pid_slot, peer_a.peer_slot.0);
+            assert_eq!(pid_packed, (u64::from(gen_b) << 32) | u64::from(lid_b));
         })
         .unwrap();
     // Verify `flags = 1` (`link`) established the link in `peer_a`!
@@ -661,15 +715,6 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
     actor_a.hot.save_cursor = sc_a;
 
     // 5. `DOP_PAYLOAD_EXIT (24)` via `notify_local_process_exit`!
-    let mut peer_a_no_ep = CoreDistPeer::new(
-        id_a,
-        "beta@localhost",
-        1,
-        DFlags::default().clear(DFlag::ExitPayload),
-        &atoms_a,
-        &nodes_a,
-    );
-    let _ = &mut peer_a_no_ep;
     // Link pid_a <-> pid_b on peer_b, then terminate pid_b with `shutdown`!
     let (_, gen_a, lid_a) = pid_a.as_pid().unwrap();
     let ser_a = u64::from(gen_a);
@@ -713,7 +758,8 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
         }]
     ));
 
-    // Hot control-tuple opcode probe check (`0` `sret` spills, `0` bounds panics).
+    // Control-tuple opcode probe: `lo` is the decoded opcode, `hi` its shape
+    // fields.
     let p = core_dist_ctrl_opcode_probe(&[104, 3, 97, DOP_SEND, 106]);
     assert_eq!(p.lo, u64::from(DOP_SEND));
     assert_eq!(p.hi & 3, 3);
@@ -763,7 +809,17 @@ fn otp_etf_wire_payload_decodes_zero_ast_in_core_dist() {
         Default::default(),
     )
     .unwrap();
-    assert_eq!(reencoded.len(), bytes.len());
+    // Round-trip fidelity: the decoded slab must re-encode to a payload
+    // carrying exactly the same term OTP produced, including integer/float
+    // distinctions; ETF permits equivalent maps with reordered pairs, so
+    // compare decoded terms rather than bytes.
+    let otp_term = erly_etf::decode_with_prefix(&bytes).expect("decode OTP bytes");
+    let round_term = erly_etf::decode_with_prefix(&reencoded).expect("decode re-encoded bytes");
+    assert_eq!(
+        erly_etf::compare_terms_exact(&otp_term, &round_term),
+        std::cmp::Ordering::Equal,
+        "zero-AST decode + re-encode must preserve the OTP term exactly"
+    );
 }
 
 #[test]
@@ -1087,6 +1143,37 @@ fn dop_exit_tt_13_18_remote_down_object_fidelity_and_demonitor_gate() {
         .heap
         .with_turn_read(down_reg, |read, bw| {
             assert_eq!(read.tuple_arity(bw), Some(5));
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 1)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("DOWN")
+            );
+            // `{DOWN, Ref, process, {RegName, Node}, noproc}`: the ref is the
+            // registered-name monitor this fixture registered.
+            let ref_w = read.tuple_element_1based(bw, 2).unwrap().raw();
+            let ref_tail = read.space_slice(ref_w.0);
+            let ref_idx = ref_w.ptr_index();
+            assert_eq!(ref_tail[ref_idx].0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
+            assert_eq!(ref_tail[ref_idx + 1].0, reg_mon_ref);
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 3)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("process")
+            );
             let obj = read.tuple_element_1based(bw, 4).unwrap();
             assert_eq!(read.tuple_arity(obj), Some(2));
             let n_atom = read
@@ -1108,6 +1195,18 @@ fn dop_exit_tt_13_18_remote_down_object_fidelity_and_demonitor_gate() {
             assert_eq!(
                 atoms_a.resolve(node_atom).as_deref(),
                 Some("tt_b@localhost")
+            );
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 5)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("noproc")
             );
         })
         .unwrap();
