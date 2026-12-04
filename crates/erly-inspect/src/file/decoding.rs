@@ -110,7 +110,12 @@ pub fn parse_list_dir_reply(mut term: Term) -> Result<Vec<String>, FileError> {
         ReplyTag::Ok => {
             let elements = match &mut payload {
                 Term::Nil => return Ok(vec![]),
-                Term::List { elements, .. } => std::mem::take(elements),
+                // A nonempty tail would silently truncate the listing, so
+                // an improper outer list is rejected (the per-element
+                // charlist decoder applies the same rule to each name).
+                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                    std::mem::take(elements)
+                }
                 other => {
                     return Err(FileError::UnexpectedReply {
                         call: CALL,
@@ -499,6 +504,10 @@ fn decode_access(t: &Term, call: &'static str) -> Result<Access, FileError> {
 /// by default and returns time as calendar `datetime()` tuples. The two-
 /// argument form with `{time, posix}` returns a non-negative integer.
 ///
+/// Calendar fields must lie in the `calendar:datetime()` domains (month
+/// 1-12, day 1-31, hour 0-23, minute 0-59, second 0-60); a value outside
+/// its domain is `WrongFieldType` even though its integer width fits.
+///
 /// Reference: `kernel/include/file.hrl:32-43`.
 fn decode_file_time(
     t: &Term,
@@ -567,6 +576,24 @@ fn decode_file_time(
     let hour = require_u8(&time_fields[0], field, call)?;
     let minute = require_u8(&time_fields[1], field, call)?;
     let second = require_u8(&time_fields[2], field, call)?;
+
+    // Calendar domains per the `FileTime::Calendar` contract (OTP's
+    // `calendar:datetime()`): month 1-12, day 1-31, hour 0-23, minute
+    // 0-59, second 0-59 or 60 for a leap second. Integer-width checks
+    // above cannot catch an out-of-domain value; publishing one would
+    // violate the typed value's documented ranges.
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return Err(FileError::WrongFieldType {
+            field,
+            call,
+            got: describe_term(t),
+        });
+    }
 
     Ok(FileTime::Calendar {
         year,

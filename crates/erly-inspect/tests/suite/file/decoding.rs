@@ -732,6 +732,23 @@ fn list_dir_improper_charlist_filename_is_error() {
     );
 }
 
+/// An improper outer listing (proper filename prefix + non-Nil tail) must
+/// be rejected as `UnexpectedReply`, not silently returned as the decoded
+/// prefix: a nonempty tail means the "list" is not a complete directory
+/// listing.
+#[test]
+fn list_dir_improper_outer_list_is_error() {
+    let reply = ok_reply(Term::List {
+        elements: vec![charlist("etc")],
+        tail: Box::new(atom_term("bad")),
+    });
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for improper outer list, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Timestamp field range checks -- narrowing cast correctness
 // ---------------------------------------------------------------------------
@@ -833,6 +850,122 @@ fn timestamp_second_over_u8_max_is_wrong_field_type() {
         matches!(err, FileError::WrongFieldType { .. }),
         "expected WrongFieldType for second 256, got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Calendar domain checks -- integer widths that fit u8/u16 but lie outside
+// the calendar:datetime() domains the FileTime::Calendar contract documents
+// (month 1-12, day 1-31, hour 0-23, minute 0-59, second 0-60).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timestamp_month_thirteen_is_wrong_field_type() {
+    let time = raw_time_tuple(
+        Term::Integer(2024),
+        Term::Integer(13),
+        Term::Integer(1),
+        Term::Integer(0),
+        Term::Integer(0),
+        Term::Integer(0),
+    );
+    let reply = ok_reply(file_info_with_raw_time(time));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::WrongFieldType { .. }),
+        "expected WrongFieldType for month 13, got {err:?}"
+    );
+}
+
+#[test]
+fn timestamp_day_zero_is_wrong_field_type() {
+    let time = raw_time_tuple(
+        Term::Integer(2024),
+        Term::Integer(3),
+        Term::Integer(0),
+        Term::Integer(0),
+        Term::Integer(0),
+        Term::Integer(0),
+    );
+    let reply = ok_reply(file_info_with_raw_time(time));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::WrongFieldType { .. }),
+        "expected WrongFieldType for day 0, got {err:?}"
+    );
+}
+
+#[test]
+fn timestamp_hour_twentyfour_is_wrong_field_type() {
+    let time = raw_time_tuple(
+        Term::Integer(2024),
+        Term::Integer(3),
+        Term::Integer(15),
+        Term::Integer(24),
+        Term::Integer(0),
+        Term::Integer(0),
+    );
+    let reply = ok_reply(file_info_with_raw_time(time));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::WrongFieldType { .. }),
+        "expected WrongFieldType for hour 24, got {err:?}"
+    );
+}
+
+#[test]
+fn timestamp_minute_sixty_is_wrong_field_type() {
+    let time = raw_time_tuple(
+        Term::Integer(2024),
+        Term::Integer(3),
+        Term::Integer(15),
+        Term::Integer(10),
+        Term::Integer(60),
+        Term::Integer(0),
+    );
+    let reply = ok_reply(file_info_with_raw_time(time));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::WrongFieldType { .. }),
+        "expected WrongFieldType for minute 60, got {err:?}"
+    );
+}
+
+#[test]
+fn timestamp_second_sixtyone_is_wrong_field_type() {
+    let time = raw_time_tuple(
+        Term::Integer(2024),
+        Term::Integer(3),
+        Term::Integer(15),
+        Term::Integer(10),
+        Term::Integer(30),
+        Term::Integer(61),
+    );
+    let reply = ok_reply(file_info_with_raw_time(time));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::WrongFieldType { .. }),
+        "expected WrongFieldType for second 61, got {err:?}"
+    );
+}
+
+/// Second 60 is a legal leap second per the `FileTime::Calendar` contract
+/// ("0-59, or 60 for a leap second"); it must still decode.
+#[test]
+fn timestamp_leap_second_sixty_is_calendar() {
+    let time = raw_time_tuple(
+        Term::Integer(2024),
+        Term::Integer(6),
+        Term::Integer(30),
+        Term::Integer(23),
+        Term::Integer(59),
+        Term::Integer(60),
+    );
+    let reply = ok_reply(file_info_with_raw_time(time));
+    let info = parse_read_file_info_reply(reply).expect("leap second decode");
+    match info.atime {
+        Some(FileTime::Calendar { second: 60, .. }) => {}
+        other => panic!("expected Calendar with second 60, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
