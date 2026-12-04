@@ -1013,6 +1013,25 @@ fn memory_proplist_rejects_known_key_with_non_integer_value() {
 }
 
 #[test]
+fn memory_proplist_first_occurrence_wins_on_repeated_category() {
+    // OTP's proplist lookup convention selects the first matching property:
+    // a repeated category's value is skipped before decoding, so a later
+    // malformed duplicate cannot fail a reply whose slot was already filled.
+    let reply = Term::List {
+        elements: vec![
+            Term::Tuple(vec![atom_term("total"), uint(42)]),
+            Term::Tuple(vec![atom_term("total"), atom_term("not_a_number")]),
+            Term::Tuple(vec![atom_term("ets"), uint(15)]),
+            Term::Tuple(vec![atom_term("ets"), uint(99)]),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let snap = parse_memory_reply(reply, MEMORY).unwrap();
+    assert_eq!(snap.total, Some(42));
+    assert_eq!(snap.ets, Some(15));
+}
+
+#[test]
 fn statistics_context_switches_requires_zero_reserved_slot() {
     let ok = Term::Tuple(vec![uint(1523), uint(0)]);
     let val = parse_statistics_reply(ok, StatisticsKey::ContextSwitches, STATISTICS).unwrap();
@@ -2487,6 +2506,57 @@ fn system_info_wordsize_internal_malformed() {
     )
     .unwrap_err();
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn system_info_wordsize_rejects_out_of_domain_value() {
+    // OTP declares wordsize() = 4 | 8 (erlang.erl:10505); an integer
+    // outside that domain is a malformed reply, not a word size.
+    for key in [
+        SystemInfoKey::Wordsize,
+        SystemInfoKey::WordsizeInternal,
+        SystemInfoKey::WordsizeExternal,
+    ] {
+        let err = parse_system_info_reply(uint(7), key.clone(), SYSTEM_INFO).unwrap_err();
+        assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+    }
+}
+
+#[test]
+fn system_info_creation_rejects_negative_and_accepts_positive() {
+    // The producer builds creation from the unsigned epmd creation
+    // (erl_bif_info.c), so a negative reply is malformed.
+    let err =
+        parse_system_info_reply(Term::Integer(-3), SystemInfoKey::Creation, SYSTEM_INFO)
+            .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+    let val = parse_system_info_reply(uint(2), SystemInfoKey::Creation, SYSTEM_INFO).unwrap();
+    assert_eq!(val, SystemInfoValue::Integer(2));
+}
+
+#[test]
+fn system_info_positive_count_keys_reject_zero() {
+    // logical_processors / cpu_quota / scheduler_id /
+    // outstanding_system_requests_limit are declared pos_integer() (or
+    // `unknown`); zero is a malformed reply. trace_control_word is a bit
+    // word and admits zero.
+    for key in [
+        SystemInfoKey::LogicalProcessors,
+        SystemInfoKey::LogicalProcessorsOnline,
+        SystemInfoKey::LogicalProcessorsAvailable,
+        SystemInfoKey::CpuQuota,
+        SystemInfoKey::SchedulerId,
+        SystemInfoKey::OutstandingSystemRequestsLimit,
+    ] {
+        let err = parse_system_info_reply(uint(0), key.clone(), SYSTEM_INFO).unwrap_err();
+        assert!(
+            matches!(err, SystemInfoError::DecodeKey { .. }),
+            "{key:?}: {err:?}"
+        );
+    }
+    let val =
+        parse_system_info_reply(uint(0), SystemInfoKey::TraceControlWord, SYSTEM_INFO).unwrap();
+    assert_eq!(val, SystemInfoValue::UnsignedInteger(0));
 }
 
 #[test]

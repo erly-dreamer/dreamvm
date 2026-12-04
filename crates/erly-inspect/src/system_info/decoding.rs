@@ -75,19 +75,44 @@ pub fn parse_system_info_reply(
         | SystemInfoKey::DirtyCpuSchedulers
         | SystemInfoKey::DirtyCpuSchedulersOnline
         | SystemInfoKey::DirtyIoSchedulers
-        | SystemInfoKey::Wordsize
-        // {wordsize, internal} and {wordsize, external} both return `4 | 8`.
-        // Reference: erlang.erl:10505; erl_bif_info.c:2520-2527.
-        | SystemInfoKey::WordsizeInternal
-        | SystemInfoKey::WordsizeExternal
         | SystemInfoKey::EndTime
         | SystemInfoKey::ThreadPoolSize => {
             let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
             Ok(SystemInfoValue::UnsignedInteger(n))
         }
 
+        // wordsize family: OTP declares `wordsize() = 4 | 8`
+        // (erlang.erl:10505); any other value is a malformed reply.
+        SystemInfoKey::Wordsize
+        | SystemInfoKey::WordsizeInternal
+        | SystemInfoKey::WordsizeExternal => {
+            let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            if n != 4 && n != 8 {
+                return Err(SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::SystemInfo(key),
+                    got: describe_u64(n),
+                });
+            }
+            Ok(SystemInfoValue::UnsignedInteger(n))
+        }
+
+        // Node creation: the producer builds it from the unsigned epmd
+        // creation (erl_bif_info.c builds an unsigned term), so a negative
+        // reply is malformed. The value stays `Integer` for the public
+        // surface; every real creation fits `i64` losslessly.
+        SystemInfoKey::Creation => {
+            let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let n64 = i64::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
+                call,
+                key: ErrorKey::SystemInfo(key),
+                got: describe_u64(n),
+            })?;
+            Ok(SystemInfoValue::Integer(n64))
+        }
+
         // Signed integer
-        SystemInfoKey::Creation | SystemInfoKey::StartTime => {
+        SystemInfoKey::StartTime => {
             let n = expect_integer(&term, ErrorKey::SystemInfo(key), call)?;
             Ok(SystemInfoValue::Integer(n))
         }
@@ -203,11 +228,20 @@ pub fn parse_system_info_reply(
                 Ok(SystemInfoValue::LogicalProcessors(None))
             }
             _ => {
+                // OTP documents a positive count or the atom `unknown`
+                // (erl_bif_info.c:3192-3199); zero is a malformed reply.
                 let n = expect_system_info_nonneg_integer(&term, &key, call)?;
+                if n == 0 {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: describe_u64(n),
+                    });
+                }
                 let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::SystemInfo(key),
-                    got: TermDescription::Integer(n as i64),
+                    got: describe_u64(n),
                 })?;
                 Ok(SystemInfoValue::LogicalProcessors(Some(n32)))
             }
@@ -315,11 +349,20 @@ pub fn parse_system_info_reply(
         SystemInfoKey::CpuQuota => match &term {
             Term::Atom(a) if a.as_str() == "unknown" => Ok(SystemInfoValue::CpuQuota(None)),
             _ => {
+                // OTP documents a positive integer or `unknown`; zero is a
+                // malformed reply.
                 let n = expect_system_info_nonneg_integer(&term, &key, call)?;
+                if n == 0 {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: describe_u64(n),
+                    });
+                }
                 let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::SystemInfo(key),
-                    got: TermDescription::Integer(n as i64),
+                    got: describe_u64(n),
                 })?;
                 Ok(SystemInfoValue::CpuQuota(Some(n32)))
             }
@@ -490,10 +533,23 @@ pub fn parse_system_info_reply(
             Ok(SystemInfoValue::MultiScheduling(ms))
         }
 
-        // outstanding_system_requests_limit / scheduler_id / trace_control_word
-        SystemInfoKey::OutstandingSystemRequestsLimit
-        | SystemInfoKey::SchedulerId
-        | SystemInfoKey::TraceControlWord => {
+        // outstanding_system_requests_limit / scheduler_id: positive per
+        // OTP's declared domains (erlang.erl declares both pos_integer()).
+        SystemInfoKey::OutstandingSystemRequestsLimit | SystemInfoKey::SchedulerId => {
+            let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            if n == 0 {
+                return Err(SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::SystemInfo(key),
+                    got: describe_u64(n),
+                });
+            }
+            Ok(SystemInfoValue::UnsignedInteger(n))
+        }
+
+        // trace_control_word is a bit word: the whole nonnegative domain
+        // is valid.
+        SystemInfoKey::TraceControlWord => {
             let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
             Ok(SystemInfoValue::UnsignedInteger(n))
         }
@@ -1089,7 +1145,13 @@ pub fn parse_statistics_reply(
 
 /// Parse the reply from `erlang:memory/0` -- a proplist of all categories.
 ///
-/// Unknown keys from newer OTP releases are silently ignored.
+/// Unknown keys from newer OTP releases are silently ignored. A known
+/// category missing from the reply leaves its field `None`: the snapshot
+/// type documents partial population as representable. A repeated
+/// category resolves first-occurrence-wins (OTP's proplist lookup
+/// convention, matching `parse_count_children_reply`); the duplicate's
+/// value is skipped before decoding so a later malformed row cannot fail
+/// a reply whose category was already decoded.
 pub fn parse_memory_reply(
     mut term: Term,
     call: &'static str,
@@ -1138,6 +1200,11 @@ pub fn parse_memory_reply(
             // Unknown keys from newer OTP releases are ignored unvalidated.
             _ => continue,
         };
+        if slot.is_some() {
+            // First occurrence wins; skip before decoding the duplicate's
+            // value so a later malformed row cannot fail the reply.
+            continue;
+        }
         *slot = Some(expect_nonneg_integer(
             &tup[1],
             ErrorKey::Memory(MemoryType::Total),
@@ -1543,6 +1610,17 @@ fn expect_label(
 
 fn expect_bool(t: &Term, key: ErrorKey, call: &'static str) -> Result<bool, SystemInfoError> {
     etf_expect_bool(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
+}
+
+/// Describe a decoded `u64` in a decode-error diagnostic without ever
+/// rendering a wrong-sign value: magnitudes above `i64::MAX` fall to
+/// [`TermDescription::OtherShape`], the same convention `erly-etf` uses for
+/// `BigInt` values it cannot fit in the integer descriptor.
+pub(crate) fn describe_u64(n: u64) -> TermDescription {
+    match i64::try_from(n) {
+        Ok(v) => TermDescription::Integer(v),
+        Err(_) => TermDescription::OtherShape,
+    }
 }
 
 fn expect_system_info_nonneg_integer(

@@ -87,6 +87,19 @@ pub enum SystemInfoTokioClientError {
     )]
     NestedMultiFilter,
 
+    /// A `system_info_many` key with no typed field in the aggregate
+    /// [`SystemInfo`] was requested (opaque-term keys such as
+    /// `cpu_topology`, and the parameterized `{wordsize, internal |
+    /// external}` variants). The wrapper would silently discard the
+    /// decoded value; fetch these keys with `system_info(key)` instead.
+    ///
+    /// [`SystemInfo`]: crate::system_info::SystemInfo
+    #[error("system_info_many key {key:?} has no SystemInfo aggregate field; use system_info(key)")]
+    NoAggregateProjection {
+        /// The requested key that does not project into the aggregate.
+        key: crate::system_info::SystemInfoKey,
+    },
+
     /// An erpc entry point was invoked against an `Rpc` built with
     /// `spawn_negotiated = false`. erpc requires `DFLAG_SPAWN` to have
     /// been negotiated at the dist handshake; construct the `Rpc` via

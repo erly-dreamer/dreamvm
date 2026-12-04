@@ -255,7 +255,7 @@ pub enum SystemLogger {
 /// "not queried" (`None`) from "queried and the BIF returned `unknown`"
 /// (`Some(None)`) -- the BIF returns the literal atom `unknown` on
 /// platforms where the count is unavailable.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SystemInfo {
     /// `system_version`.
     pub system_version: Option<String>,

@@ -124,6 +124,7 @@ pub use decoding::{
     parse_nodes_with_info_reply, parse_statistics_reply, parse_system_flag_reply,
     parse_system_info_reply,
 };
+pub(crate) use decoding::describe_u64;
 pub use encoding::{
     RpcEnvelope, encode_memory_call, encode_memory_one_call, encode_nodes_call,
     encode_nodes_filtered_call, encode_nodes_with_info_call, encode_statistics_call,

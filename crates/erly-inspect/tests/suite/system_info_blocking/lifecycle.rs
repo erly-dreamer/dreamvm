@@ -7,7 +7,8 @@ use erly_etf::Term;
 use erly_inspect::system_info::blocking::{
     MaxHeapSize, MaxHeapSizeOptions, MaxHeapSizeSettings, MemoryType, MicrostateAccountingAction,
     NodeFilter, NodeInfo, NodeTypeInfo, NodesInfoOptions, StatisticsKey, SystemFlag,
-    SystemFlagPrevious, SystemInfoClient, SystemInfoClientError, SystemInfoKey, TimeOffset,
+    SystemFlagPrevious, SystemInfoClient, SystemInfoClientError, SystemInfoKey, SystemInfoValue,
+    TimeOffset,
 };
 use erly_symbols::NodeName;
 
@@ -245,9 +246,12 @@ fn system_info_many_short_circuits_on_decode_error() {
     let good1 = uint(4);
     // Second reply: wrong shape -> DecodeKey error.
     let bad = Term::Tuple(vec![atom_term("bad")]);
-    // Third reply: valid integer (AtomCount) -- must not be consumed.
+    // Third reply: consumed by the post-recovery single call below -- the
+    // mock hands replies to pending aliases in queue order.
     let good3 = uint(42_000);
-    // Fourth reply: valid integer for the subsequent single call.
+    // Fourth reply: never consumed. Its presence pins the FIFO expectation:
+    // if the recovery call read this reply instead of the third, the exact
+    // value assertion below would fail.
     let good4 = uint(99);
 
     let (mut live, sent) = build_live_with_replies(vec![good1, bad, good3, good4]);
@@ -275,11 +279,51 @@ fn system_info_many_short_circuits_on_decode_error() {
         );
     }
 
-    // Connection remains usable for a subsequent valid call.
+    // Connection remains usable for a subsequent valid call, which consumes
+    // the THIRD queued reply (the first unconsumed one), not the fourth.
     let subsequent = live.system_info(SystemInfoKey::SchedulersOnline);
     assert!(
-        subsequent.is_ok(),
-        "connection must remain usable after short-circuit, got {subsequent:?}"
+        matches!(
+            subsequent,
+            Ok(SystemInfoValue::UnsignedInteger(42_000))
+        ),
+        "recovery call must consume the next queued reply (42_000), got {subsequent:?}"
+    );
+}
+
+/// `system_info_many` rejects a key with no aggregate projection instead of
+/// silently discarding its decoded value: opaque-term keys (here
+/// `cpu_topology`) and the parameterized wordsize variants must be fetched
+/// per-key with `system_info(key)`.
+#[test]
+fn system_info_many_rejects_keys_without_aggregate_projection() {
+    // First reply: valid integer (ProcessCount).
+    let good1 = uint(4);
+    // Second reply: opaque term for cpu_topology -- a valid decode with no
+    // aggregate field.
+    let opaque = atom_term("some_topology_shape");
+
+    let (mut live, sent) = build_live_with_replies(vec![good1, opaque]);
+
+    let keys = &[SystemInfoKey::ProcessCount, SystemInfoKey::CpuTopology];
+    let result = live.system_info_many(keys);
+    assert!(
+        matches!(
+            &result,
+            Err(SystemInfoClientError::NoAggregateProjection { key })
+                if matches!(key, SystemInfoKey::CpuTopology)
+        ),
+        "system_info_many must reject an unprojected key, got {result:?}"
+    );
+
+    // Both envelopes were sent: the projection check runs after the second
+    // reply decodes.
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected exactly 2 envelopes sent, got {}",
+        messages.len()
     );
 }
 

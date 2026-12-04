@@ -376,10 +376,17 @@ impl SystemInfoKey {
 
     /// The atom name OTP expects for this key.
     ///
-    /// Only valid for atom-keyed variants (all of `ALL`). Parameterized
-    /// variants (`WordsizeInternal`, `WordsizeExternal`, `AllocatorInfo`,
-    /// `AllocatorSizes`, `CpuTopologyVariant`) encode as 2-tuples; use
-    /// `key_term` for encoding.
+    /// Only valid for atom-keyed variants (all of `ALL`). The five
+    /// parameterized variants (`WordsizeInternal`, `WordsizeExternal`,
+    /// `AllocatorInfo`, `AllocatorSizes`, `CpuTopologyVariant`) have no
+    /// atom name: OTP addresses them with a `{KeyAtom, Arg}` tuple, which
+    /// the client query methods build for you.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a parameterized variant. Query such keys
+    /// through the client methods (which accept every variant) instead of
+    /// building the wire term by hand.
     pub fn atom_name(self) -> &'static str {
         match self {
             Self::SystemVersion => "system_version",

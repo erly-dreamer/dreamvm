@@ -101,3 +101,29 @@ async fn close_stops_driver_without_sending_an_rpc() {
     assert!(shutdown.clean);
     assert!(sent.lock().unwrap().is_empty());
 }
+
+/// `system_info_many` rejects a key with no aggregate projection instead of
+/// silently discarding its decoded value: opaque-term keys (here
+/// `cpu_topology`) and the parameterized wordsize variants must be fetched
+/// per-key with `system_info(key)`.
+#[tokio::test]
+async fn system_info_many_rejects_keys_without_aggregate_projection() {
+    // First reply: valid integer (ProcessCount). Second reply: opaque term
+    // for cpu_topology -- a valid decode with no aggregate field.
+    let (live, sent) = build_live(vec![Term::Integer(4), atom_term("some_topology_shape")]);
+
+    let keys = &[SystemInfoKey::ProcessCount, SystemInfoKey::CpuTopology];
+    let result = live.system_info_many(keys).await;
+    assert!(
+        matches!(
+            &result,
+            Err(SystemInfoTokioClientError::NoAggregateProjection { key })
+                if matches!(key, SystemInfoKey::CpuTopology)
+        ),
+        "system_info_many must reject an unprojected key, got {result:?}"
+    );
+
+    // Both envelopes were sent: the projection check runs after the second
+    // reply decodes.
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}
