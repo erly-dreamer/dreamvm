@@ -6,11 +6,15 @@
 //! For `code_change`, emits the shortest equivalent form: the 2-tuple form
 //! (mode omitted) when mode is the default `up`, the 3-tuple form otherwise.
 //!
-//! Contract: structural equivalence after re-parse for terms composed of
-//! atoms, integers, floats, lists, tuples, and binaries. Exotic `Term`
-//! variants (Pid, Port, Reference, Map, BitBinary, Export, NewFun) have no
-//! source-level Erlang literal form; attempting to print them surfaces a
-//! [`super::PrintError`].
+//! Contract: structural equivalence after re-parse for terms read from
+//! source, composed of atoms, integers, floats, lists, tuples, binaries,
+//! maps, and bitstrings. Exotic `Term` variants (Pid, Port, Reference,
+//! Export, NewFun) have no source-level Erlang literal form; attempting
+//! to print them surfaces a [`super::PrintError`]. A runtime-constructed
+//! ordinary integer within the small range prints as the same decimal
+//! literal and re-parses as the small variant (same value); a narrow or
+//! noncanonical `BigInt` is refused rather than silently changing
+//! variant.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -33,7 +37,8 @@ use super::types::{
 ///
 /// Returns [`PrintError`] if any [`Term`] field (such as `Descr` or a
 /// `code_change` extra) contains a variant without a source-level Erlang
-/// literal form (e.g. Pid, Port, Reference, Map, BitBinary, Export, NewFun).
+/// literal form (e.g. Pid, Port, Reference, Export, NewFun), or a
+/// noncanonical `BigInt` that would silently change variant on re-parse.
 pub fn print_relup(relup: &Relup) -> Result<String, PrintError> {
     let mut out = String::new();
     out.push('{');
@@ -50,7 +55,7 @@ pub fn print_relup(relup: &Relup) -> Result<String, PrintError> {
 ///
 /// Returns [`PrintError`] if any [`Term`] within the instruction (such as
 /// a `code_change` extra or `sync_nodes` id) contains a variant without a
-/// source-level Erlang literal form.
+/// source-level Erlang literal form, or a noncanonical `BigInt`.
 pub fn print_low_level_instruction(instr: &LowLevelInstruction) -> Result<String, PrintError> {
     let mut out = String::new();
     push_instruction(&mut out, instr)?;
@@ -344,113 +349,120 @@ fn push_term_list_inner(out: &mut String, terms: &[Term]) -> Result<(), PrintErr
 // ---------------------------------------------------------------------------
 // Generic Term printer (for `Descr`, `Extra` values, Apply args)
 //
-// Covers the shapes that realistically appear in relup terms.
-// Mirrors crate::appup::print::push_term.
+// Covers the shapes that realistically appear in relup terms. Mirrors
+// crate::appup::print (which delegates to crate::source_text): children
+// stay on an explicit heap stack, so a deeply nested term cannot exhaust
+// the native stack.
 // ---------------------------------------------------------------------------
 
+enum Part<'a> {
+    Term(&'a Term),
+    Text(&'static str),
+}
+
 fn push_term(out: &mut String, term: &Term) -> Result<(), PrintError> {
-    match term {
-        Term::Atom(a) => push_atom(out, a),
-        Term::SmallInteger(n) => push_display(out, n),
-        Term::Integer(n) => push_display(out, n),
-        Term::BigInt(big) => {
-            use erly_etf::Sign;
-            // `u128` holds 16 little-endian base-256 digits. Beyond that,
-            // `(b as u128) << (8 * i)` for `i >= 16` wraps to zero in
-            // release -- silently truncating the high-order digits.
-            // Return Err rather than emit a wrong decimal value.
-            if big.digits.len() > 16 {
-                return Err(PrintError {
-                    type_name: "bigint_overflow",
-                });
+    let mut pending = vec![Part::Term(term)];
+    while let Some(part) = pending.pop() {
+        let term = match part {
+            Part::Term(term) => term,
+            Part::Text(text) => {
+                out.push_str(text);
+                continue;
             }
-            let mut val: u128 = 0;
-            for (i, &b) in big.digits.iter().enumerate() {
-                val |= (b as u128) << (8 * i);
+        };
+        match term {
+            Term::Atom(a) => push_atom(out, a),
+            Term::SmallInteger(n) => push_display(out, n),
+            Term::Integer(n) => push_display(out, n),
+            Term::BigInt(big) => {
+                // A `BigInt` whose magnitude fits an `i32`, or carrying a
+                // non-canonical trailing zero digit, re-parses as
+                // `SmallInteger` / `Integer` or with a shorter digit
+                // vector -- either way a different `Term` than the one
+                // printed. OTP's encoder never emits `SMALL_BIG_EXT` in
+                // that range, so such a term came from our own
+                // construction; fail loud rather than narrow it. Canonical
+                // values of any width delegate to the consult printer.
+                if !crate::source_text::canonical_bigint(big) {
+                    return Err(PrintError {
+                        type_name: "bigint_narrow",
+                    });
+                }
+                out.push_str(&erly_etf::consult::print_term(term));
             }
-            // A `BigInt` small enough to fit an `i32`, or carrying a
-            // non-canonical trailing zero digit, re-parses as
-            // `SmallInteger` / `Integer` or as a shorter digit vector --
-            // either way a different `Term` than the one printed. OTP's
-            // encoder never emits `SMALL_BIG_EXT` in that range, so such a
-            // term came from our own construction; fail loud rather than
-            // let the round trip silently narrow it.
-            let reparses_as_small_or_integer = match big.sign {
-                Sign::Positive => val <= i32::MAX as u128,
-                Sign::Negative => val <= (i32::MAX as u128) + 1,
-            };
-            let has_noncanonical_digits = big.digits.last().copied() == Some(0);
-            if reparses_as_small_or_integer || has_noncanonical_digits {
-                return Err(PrintError {
-                    type_name: "bigint_narrow",
-                });
-            }
-            if big.sign == Sign::Negative {
-                out.push('-');
-            }
-            push_display(out, val);
-        }
-        Term::Float(f) => erly_etf::push_float_literal(out, *f),
-        Term::Nil => out.push_str("[]"),
-        Term::List { elements, tail } => {
-            // ETF allows LIST_EXT with zero elements and a non-nil tail.
-            // Erlang syntax requires at least one element before `|`, so
-            // `[ | foo]` is invalid. When the element list is empty and
-            // the tail is non-nil, emit just the tail directly (an empty
-            // list prepended to X is X).
-            if elements.is_empty() && !matches!(tail.as_ref(), Term::Nil) {
-                push_term(out, tail)?;
-            } else {
+            Term::Float(f) => erly_etf::push_float_literal(out, *f),
+            Term::Nil => out.push_str("[]"),
+            Term::List { elements, tail } => {
+                // ETF allows LIST_EXT with zero elements and a non-nil tail.
+                // Erlang syntax requires at least one element before `|`, so
+                // `[ | foo]` is invalid. When the element list is empty and
+                // the tail is non-nil, emit just the tail directly (an empty
+                // list prepended to X is X).
+                if elements.is_empty() && !matches!(tail.as_ref(), Term::Nil) {
+                    pending.push(Part::Term(tail));
+                    continue;
+                }
                 out.push('[');
-                let mut first = true;
-                for elem in elements {
-                    if !first {
-                        out.push_str(", ");
-                    }
-                    first = false;
-                    push_term(out, elem)?;
-                }
+                pending.push(Part::Text("]"));
                 if !matches!(tail.as_ref(), Term::Nil) {
-                    out.push_str(" | ");
-                    push_term(out, tail)?;
+                    pending.push(Part::Term(tail));
+                    pending.push(Part::Text(" | "));
                 }
-                out.push(']');
+                push_pending_elements(&mut pending, elements);
             }
-        }
-        Term::Tuple(elems) => {
-            out.push('{');
-            let mut first = true;
-            for elem in elems {
-                if !first {
-                    out.push_str(", ");
-                }
-                first = false;
-                push_term(out, elem)?;
+            Term::Tuple(elems) => {
+                out.push('{');
+                pending.push(Part::Text("}"));
+                push_pending_elements(&mut pending, elems);
             }
-            out.push('}');
-        }
-        Term::Binary(bytes) => {
-            out.push_str("<<\"");
-            for &byte in bytes {
-                match byte {
-                    b'"' => out.push_str("\\\""),
-                    b'\\' => out.push_str("\\\\"),
-                    b'\n' => out.push_str("\\n"),
-                    b'\r' => out.push_str("\\r"),
-                    b'\t' => out.push_str("\\t"),
-                    32..=126 => out.push(byte as char),
-                    other => push_display(out, format_args!("\\x{other:02X}")),
+            Term::Map(pairs) => {
+                out.push_str("#{");
+                pending.push(Part::Text("}"));
+                for (index, (key, value)) in pairs.iter().enumerate().rev() {
+                    pending.push(Part::Term(value));
+                    pending.push(Part::Text(" => "));
+                    pending.push(Part::Term(key));
+                    if index != 0 {
+                        pending.push(Part::Text(", "));
+                    }
                 }
             }
-            out.push_str("\">>");
-        }
-        other => {
-            return Err(PrintError {
-                type_name: super::parse::term_type_name(other),
-            });
+            Term::Binary(bytes) => {
+                out.push_str("<<\"");
+                for &byte in bytes {
+                    match byte {
+                        b'"' => out.push_str("\\\""),
+                        b'\\' => out.push_str("\\\\"),
+                        b'\n' => out.push_str("\\n"),
+                        b'\r' => out.push_str("\\r"),
+                        b'\t' => out.push_str("\\t"),
+                        32..=126 => out.push(byte as char),
+                        other => push_display(out, format_args!("\\x{other:02X}")),
+                    }
+                }
+                out.push_str("\">>");
+            }
+            // Sub-byte bitstrings have the `<<5:3>>` literal form; the
+            // consult printer renders it (and handles the sign and any
+            // digit width for canonical big integers).
+            Term::BitBinary(_) => out.push_str(&erly_etf::consult::print_term(term)),
+            other => {
+                return Err(PrintError {
+                    type_name: super::parse::term_type_name(other),
+                });
+            }
         }
     }
     Ok(())
+}
+
+fn push_pending_elements<'a>(pending: &mut Vec<Part<'a>>, elements: &'a [Term]) {
+    for (index, element) in elements.iter().enumerate().rev() {
+        pending.push(Part::Term(element));
+        if index != 0 {
+            pending.push(Part::Text(", "));
+        }
+    }
 }
 
 /// Append `value`'s `Display` rendering directly to `out`.

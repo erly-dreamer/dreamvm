@@ -74,7 +74,12 @@ pub(crate) fn push_term(out: &mut String, term: &Term) {
     }
 }
 
-fn canonical_bigint(big: &BigInt) -> bool {
+/// True when a `BigInt` prints as a decimal literal that re-parses to
+/// the same variant with the same digit vector: a nonzero top digit and
+/// (for the four-digit boundary width) a top bit that keeps the value
+/// outside `Integer`'s range, except the signed minimum which re-parses
+/// as `Integer`.
+pub(crate) fn canonical_bigint(big: &BigInt) -> bool {
     let Some(&last) = big.digits.last() else {
         return false;
     };

@@ -687,8 +687,67 @@ fn test_print_relup_exotic_descr_surfaces_print_error() {
     assert_eq!(err.type_name, "pid");
 }
 
+/// Maps and bitstrings have source-level Erlang literal forms and must
+/// round-trip through a print and re-parse instead of surfacing a
+/// `PrintError`.
 #[test]
-fn test_print_code_change_exotic_extra_surfaces_print_error() {
+fn test_print_map_and_bitstring_extras_round_trip() {
+    use erly_etf::consult::parse_term;
+    use erly_etf::Term;
+    use erly_release::relup::{
+        CodeChangeMode, LowLevelInstruction, print_low_level_instruction,
+    };
+    use erly_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+
+    let map_extra = Term::Map(vec![(
+        Term::Atom(Atom::from_utf8(b"k").unwrap()),
+        Term::Tuple(vec![Term::SmallInteger(42)]),
+    )]);
+    let bitstring_extra = Term::BitBinary(
+        erly_etf::BitBinary::new(vec![0b1010_0000], 3).expect("sub-byte bitstring"),
+    );
+
+    for extra in [map_extra, bitstring_extra] {
+        let instr = LowLevelInstruction::CodeChange {
+            mode: CodeChangeMode::Up,
+            targets: vec![(mod_a.clone(), extra.clone())],
+        };
+        let printed = print_low_level_instruction(&instr).expect("map/bitstring extras print");
+        let reparsed = parse_term(format!("{printed}.").as_bytes())
+            .unwrap_or_else(|e| panic!("rendering does not re-parse: {e}\n{printed}"));
+        assert_eq!(
+            reparsed,
+            code_change_term_shape(&instr, extra),
+            "print -> parse must reproduce the extra at its typed location:\n{printed}"
+        );
+    }
+}
+
+/// Rebuild the `{code_change, [{Mod, Extra}]}` term shape the printer
+/// emits, for exact comparison against the re-parsed output.
+fn code_change_term_shape(
+    instr: &erly_release::relup::LowLevelInstruction,
+    extra: Term,
+) -> Term {
+    let erly_release::relup::LowLevelInstruction::CodeChange { targets, .. } = instr else {
+        panic!("expected code_change");
+    };
+    let (module, _) = &targets[0];
+    Term::Tuple(vec![
+        Term::Atom(Atom::from_utf8(b"code_change").unwrap()),
+        Term::List {
+            elements: vec![Term::Tuple(vec![Term::Atom(module.clone()), extra])],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+/// A `Reference` has no source-level Erlang literal form and must surface
+/// a `PrintError`.
+#[test]
+fn test_print_reference_extra_surfaces_print_error() {
     use erly_etf::Term;
     use erly_release::relup::{
         CodeChangeMode, LowLevelInstruction, PrintError, print_low_level_instruction,
@@ -696,23 +755,22 @@ fn test_print_code_change_exotic_extra_surfaces_print_error() {
     use erly_symbols::Atom;
 
     let mod_a = Atom::from_utf8(b"mod_a").unwrap();
-
-    // Map has no source-level Erlang literal form.
-    let map_extra = Term::Map(vec![]);
+    let reference_extra =
+        Term::Reference(erly_symbols::Ref::new(Atom::known("node"), 1, &[0]).unwrap());
 
     let instr = LowLevelInstruction::CodeChange {
         mode: CodeChangeMode::Up,
-        targets: vec![(mod_a, map_extra)],
+        targets: vec![(mod_a, reference_extra)],
     };
 
     let result = print_low_level_instruction(&instr);
     assert!(
         result.is_err(),
-        "expected PrintError for Map extra, got Ok: {:?}",
+        "expected PrintError for Reference extra, got Ok: {:?}",
         result.ok()
     );
     let err: PrintError = result.unwrap_err();
-    assert_eq!(err.type_name, "map");
+    assert_eq!(err.type_name, "reference");
 }
 
 // ---------------------------------------------------------------------------
@@ -783,34 +841,38 @@ fn test_print_float_round_trips_bit_exactly() {
     }
 }
 
-/// BigInt with more than 16 base-256 digits cannot be reconstructed in a
-/// u128 without overflow; push_term must return PrintError rather than
-/// silently emit a truncated value.
+/// A `BigInt` wider than a `u128` (more than 16 base-256 digits) prints
+/// as its full decimal literal -- the consult printer reconstructs the
+/// value without a fixed-width accumulator -- and re-parses to an equal
+/// `BigInt`. An earlier writer accumulated the digits into a `u128` and
+/// silently truncated at 16 digits in release builds; the exact round
+/// trip below fails if any high-order digit is lost.
 #[test]
-fn test_print_bigint_overflow_surfaces_print_error() {
+fn test_print_wide_bignum_does_not_silently_truncate() {
+    use erly_etf::consult::parse_term;
     use erly_etf::{BigInt, Sign, Term};
     use erly_release::relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
     use erly_symbols::Atom;
 
     let mod_a = Atom::from_utf8(b"mod_a").unwrap();
 
-    // 17 digits -- exceeds the 16-digit u128 capacity.
-    let big_extra = Term::BigInt(BigInt {
+    // 17 digits -- beyond any fixed-width integer.
+    let big = Term::BigInt(BigInt {
         sign: Sign::Positive,
         digits: vec![0xFF; 17],
     });
     let instr = LowLevelInstruction::CodeChange {
         mode: CodeChangeMode::Up,
-        targets: vec![(mod_a, big_extra)],
+        targets: vec![(mod_a, big.clone())],
     };
-    let result = print_low_level_instruction(&instr);
-    assert!(
-        result.is_err(),
-        "expected PrintError for >16-digit BigInt, got Ok: {:?}",
-        result.ok()
+    let printed = print_low_level_instruction(&instr).expect("wide BigInt prints");
+    let reparsed = parse_term(format!("{printed}.").as_bytes())
+        .unwrap_or_else(|e| panic!("wide BigInt rendering does not re-parse: {e}\n{printed}"));
+    assert_eq!(
+        reparsed,
+        code_change_term_shape(&instr, big),
+        "print -> parse must reproduce the exact digit vector:\n{printed}"
     );
-    let err = result.unwrap_err();
-    assert_eq!(err.type_name, "bigint_overflow");
 }
 
 /// A `BigInt` small enough to fit an `i32`, or carrying a non-canonical
@@ -873,6 +935,49 @@ fn test_print_wide_bigint_round_trips() {
     );
     parse_term(format!("{printed}.").as_bytes())
         .unwrap_or_else(|e| panic!("wide BigInt rendering does not re-parse: {e}\n{printed}"));
+}
+
+/// The term printer keeps pending children on the heap, so printing a
+/// deeply nested term cannot exhaust the native stack. Mirrors the appup
+/// printer regression of the same shape.
+#[test]
+fn test_print_deep_code_change_extra_on_a_small_stack() {
+    use erly_etf::consult::parse_term;
+    use erly_etf::Term;
+    use erly_release::relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
+    use erly_symbols::Atom;
+
+    let depth = 4096;
+    let source = format!("{}ok{}.", "{".repeat(depth), "}".repeat(depth));
+    let extra = parse_term(source.as_bytes()).expect("deep term parses");
+    let instr = LowLevelInstruction::CodeChange {
+        mode: CodeChangeMode::Up,
+        targets: vec![(Atom::from_utf8(b"mod_a").unwrap(), extra)],
+    };
+    let (printed, instr) = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || (print_low_level_instruction(&instr), instr))
+        .expect("spawn small-stack thread")
+        .join()
+        .expect("printer thread must not crash on a deeply nested term");
+    let printed = printed.expect("deep term prints on a small stack");
+    let reparsed = parse_term(format!("{printed}.").as_bytes())
+        .unwrap_or_else(|e| panic!("deep rendering does not re-parse: {e}\n{printed}"));
+    let erly_release::relup::LowLevelInstruction::CodeChange { targets, .. } = &instr else {
+        panic!("expected code_change");
+    };
+    let (module, extra) = &targets[0];
+    assert_eq!(
+        reparsed,
+        Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"code_change").unwrap()),
+            Term::List {
+                elements: vec![Term::Tuple(vec![Term::Atom(module.clone()), extra.clone()])],
+                tail: Box::new(Term::Nil),
+            },
+        ]),
+        "deep rendering must round-trip exactly"
+    );
 }
 
 /// An ETF LIST_EXT with zero elements and a non-nil tail would produce
