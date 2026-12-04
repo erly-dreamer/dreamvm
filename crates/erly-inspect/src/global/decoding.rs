@@ -119,7 +119,9 @@ pub fn parse_info_reply(mut term: Term, call: &'static str) -> Result<Term, Glob
 /// preserves it verbatim (`global.erl` lines 534-535).
 ///
 /// Returns `Ok(vec![])` for an empty list. Returns
-/// `Err(GlobalError::UnexpectedReply)` when the term is not a list at all.
+/// `Err(GlobalError::UnexpectedReply)` when the term is not a proper list:
+/// neither a non-list term nor an improper tail (a tail would silently
+/// truncate the name list, so it is rejected instead).
 ///
 /// Reference: `lib/kernel/src/global.erl::registered_names/0` spec,
 /// lines 531-535.
@@ -135,7 +137,9 @@ pub fn parse_registered_names_reply(
     }
     match &mut term {
         Term::Nil => Ok(vec![]),
-        Term::List { elements, .. } => Ok(std::mem::take(elements)),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+            Ok(std::mem::take(elements))
+        }
         _ => Err(GlobalError::UnexpectedReply {
             call,
             term: Box::new(term),

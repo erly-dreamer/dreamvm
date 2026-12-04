@@ -222,6 +222,22 @@ fn registered_names_non_list_is_unexpected_reply() {
     );
 }
 
+/// An improper outer list (proper name prefix + non-Nil tail) must be
+/// rejected as `UnexpectedReply`, not silently returned as the decoded
+/// prefix: a nonempty tail means the reply is not a complete name list.
+#[test]
+fn registered_names_improper_outer_list_is_unexpected_reply() {
+    let reply = Term::List {
+        elements: vec![atom_term("my_server")],
+        tail: Box::new(atom_term("bad")),
+    };
+    let err = parse_registered_names_reply(reply, REGISTERED_NAMES).expect_err("should fail");
+    assert!(
+        matches!(err, GlobalError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for improper outer list, got {err:?}"
+    );
+}
+
 #[test]
 fn registered_names_atom_non_list_is_unexpected_reply() {
     let reply = atom_term("error");
